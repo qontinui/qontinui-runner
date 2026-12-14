@@ -2507,20 +2507,57 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     const GATE: &str = "pnpm audit gate";
     let security = job_steps(&doc, "security");
     let gate = find_step(&security, GATE);
-    let body = command_lines(gate, GATE);
-    // The body is matched EXACTLY, as the shared heavy-leg steps are above.
-    // Every other spelling can hand the step a status that is not the gate's:
-    // a `||` fallback or `set +e` (the old step's `|| true` made it zero
-    // evidence), a trailing `; true`, a pipe (the step runs under `bash -e`
-    // with no pipefail, so `| tee` reports tee's status), a backgrounded `&`,
-    // an `exit`, a `trap` or a function shadowing `node`. A list of forbidden
-    // tokens cannot name them all; an exact match closes every one at once.
+    // The RAW body (comment lines included: the runner expands `${{ }}` inside
+    // a shell comment too) is matched EXACTLY, as the shared heavy-leg steps
+    // are above. Every other spelling can hand the step a status that is not
+    // the gate's: a `||` fallback or `set +e` (the old step's `|| true` made it
+    // zero evidence), a trailing `; true`, a pipe (the step runs under
+    // `bash -e` with no pipefail, so `| tee` reports tee's status), a
+    // backgrounded `&`, an `exit`, a `trap` or a function shadowing `node`. A
+    // list of forbidden tokens cannot name them all; an exact match closes
+    // every spelling of the body at once.
     assert_eq!(
-        body.trim(),
+        run_body(gate, GATE).trim(),
         "node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs && node scripts/ci-pnpm-audit-gate.mjs",
         "`{GATE}` must run exactly the gate's own tests and then the gate, so the \
          gate's exit status is the step's (no fallback, pipe, background, `exit`, \
          `trap` or wrapper)"
+    );
+    // The body is not the only thing that decides the step's status: a
+    // `shell:` (say `true {0}`), an `env:` such as NODE_OPTIONS, or a
+    // `defaults.run.shell` on the job or the workflow can too. So the step's
+    // keys and its env are pinned as well.
+    let keys: Vec<&str> = gate
+        .as_mapping()
+        .unwrap_or_else(|| panic!("`{GATE}` is not a mapping"))
+        .keys()
+        .filter_map(|k| k.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        ["name", "env", "run"],
+        "`{GATE}` must carry only `name`, `env` and `run` (a `shell:`, \
+         `continue-on-error` or `if:` changes what its status means)"
+    );
+    let env: Vec<(&str, &str)> = gate["env"]
+        .as_mapping()
+        .unwrap_or_else(|| panic!("`{GATE}` env is not a mapping"))
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str()?, v.as_str()?)))
+        .collect();
+    assert_eq!(
+        env,
+        [
+            ("PR_BASE_SHA", "${{ github.event.pull_request.base.sha }}"),
+            ("PUSH_BEFORE", "${{ github.event.before }}"),
+        ],
+        "`{GATE}` env must be exactly the two BASE inputs; anything else (NODE_OPTIONS, \
+         a pnpm or npm setting) can change what the gate runs"
+    );
+    assert!(
+        doc.get("defaults").is_none() && doc["jobs"]["security"].get("defaults").is_none(),
+        "neither the workflow nor the `security` job may set `defaults`: a \
+         `defaults.run.shell` changes how `{GATE}`'s body runs"
     );
     assert!(
         gate.get("continue-on-error").is_none(),

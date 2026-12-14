@@ -114,7 +114,8 @@ export const GATED_FILES = ["package.json", "pnpm-lock.yaml"];
 export const WAIVERS_FILE = "scripts/pnpm-audit-waivers.json";
 export const AUDIT_REGISTRY = "https://registry.npmjs.org/";
 /**
- * Severities that are judged. An unrecognised or missing severity is judged too (it needs a human).
+ * Severities that are NOT judged (moderate, low, info). Every other severity is judged, including
+ * an unrecognised or missing one (it needs a human).
  * Defensive only: pnpm 10.33.2's (the version ci.yml pins) `--json` report already drops any advisory whose severity is not
  * low, moderate, high or critical, so through pnpm only those four reach the gate.
  */
@@ -146,6 +147,31 @@ const HAS_UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/;
 export function printable(v, max = 120) {
   const s = String(v).replace(UNPRINTABLE_RE, "?");
   return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+const CONTROL_RE = /[\u0000-\u001f\u007f]/g;
+
+/**
+ * One log line as it may reach the runner: any control character (a CR or LF
+ * above all) becomes `?`, so no value inside the line, PR-controlled or not,
+ * can start a physical line of its own and be read as a workflow command.
+ * main() prints every line through this, which is the boundary guarantee;
+ * printable() is the per-value one.
+ */
+export function logLine(l) {
+  return String(l).replace(CONTROL_RE, "?");
+}
+
+/**
+ * The step-summary block for these lines. The code fence is one backtick
+ * longer than the longest backtick run in the content (at least three), so no
+ * line can close it early (CommonMark's own rule for fences).
+ */
+export function summaryBlock(lines) {
+  const body = lines.map(logLine).join("\n");
+  const longest = Math.max(0, ...(body.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `### pnpm audit gate\n\n${fence}\n${body}\n${fence}\n`;
 }
 
 /** package.json text without a leading UTF-8 BOM, which pnpm strips before parsing and JSON.parse rejects. */
@@ -583,7 +609,7 @@ export function auditConfigDrift(base, head) {
   const headCfg = auditConfigOf(head["package.json"]);
   const b = JSON.stringify(baseCfg);
   const h = JSON.stringify(headCfg);
-  if (b !== h) failures.push(`package.json pnpm.auditConfig changed: ${b} -> ${h}`);
+  if (b !== h) failures.push(`package.json pnpm.auditConfig changed: ${printable(b, 2000)} -> ${printable(h, 2000)}`);
   if (headCfg && typeof headCfg === "object") {
     for (const k of ["ignoreGhsas", "ignoreCves"]) {
       if (Array.isArray(headCfg[k]) && headCfg[k].length) {
@@ -917,7 +943,10 @@ export function escapeAnnotation(line) {
 }
 
 function main(argv) {
-  const say = (l) => process.stdout.write(`${l}\n`);
+  // Every line goes out through logLine(): the boundary that keeps a value
+  // inside a line (a JSON parse error quoting the waivers file, a pnpm error)
+  // from forming a workflow-command line of its own.
+  const say = (l) => process.stdout.write(`${logLine(l)}\n`);
   let values;
   try {
     ({ values } = parseArgs({ args: argv, options: { base: { type: "string" }, head: { type: "string", default: "HEAD" } } }));
@@ -955,11 +984,11 @@ function main(argv) {
     say(escapeAnnotation(`::error title=pnpm audit gate::${e.message}`));
     return EXIT.usage;
   }
-  say(result.lines.join("\n"));
+  for (const l of result.lines) say(l);
   for (const a of result.annotations) say(escapeAnnotation(a));
   if (process.env.GITHUB_STEP_SUMMARY) {
     try {
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### pnpm audit gate\n\n\`\`\`\n${result.lines.join("\n")}\n\`\`\`\n`);
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryBlock(result.lines));
     } catch {
       // The summary is a convenience; the log above carries the verdict.
     }
