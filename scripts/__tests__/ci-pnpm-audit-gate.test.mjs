@@ -791,3 +791,31 @@ test("an advisory path built from lockfile names cannot inject a line", () => {
   assert.ok(r.lines.every((l) => !l.includes(NL) && !l.startsWith("::")));
 });
 
+test("a BOM-prefixed package.json carrying an auditConfig ignore on both sides is still refused as drift", () => {
+  const pkg = BOM + JSON.stringify({ name: "x", pnpm: { auditConfig: { ignoreGhsas: ["GHSA-aaaa-bbbb-cccc"] } } });
+  const h = harness({
+    base: { "package.json": pkg, "pnpm-lock.yaml": "lockA" },
+    head: { "package.json": pkg, "pnpm-lock.yaml": "lockA" },
+    audits: { lockA: report() },
+  });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.noVerdict);
+  assert.equal(r.verdict, "config-drift");
+});
+
+test("printable() marks a cut with a trailing ellipsis and leaves short text alone", () => {
+  assert.equal(printable("abc", 120), "abc");
+  assert.equal(printable("abcdef", 3), "abc\u2026");
+});
+
+test("an .npmrc key carrying a lone CR is printed through printable()", () => {
+  const pkg = JSON.stringify({ name: "x" });
+  const { warnings } = auditConfigDrift(
+    { "package.json": pkg, ".npmrc": null },
+    { "package.json": pkg, ".npmrc": "registry" + String.fromCharCode(13) + "::notice::forged" },
+  );
+  const w = warnings.find((x) => x.startsWith(".npmrc"));
+  assert.ok(w, "an .npmrc warning is raised");
+  assert.ok(!w.includes(String.fromCharCode(13)));
+});
+
