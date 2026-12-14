@@ -4200,7 +4200,7 @@ pub(crate) fn validate_position_param(
         Some(v) => Err((
             StatusCode::BAD_REQUEST,
             Json(api_error(format!(
-                "'position' must be an object with finite numeric 'x' and 'y', got {v}"
+                "'position' must be an object with finite numeric 'x' and 'y' (CSS px from the target's border-box top-left), got {v}"
             ))),
         )),
     }
@@ -4271,7 +4271,9 @@ pub async fn ui_bridge_click_by_text_handler(
 /// Click an element by its visible text content.
 /// POST /ui-bridge/control/page/click-by-text
 /// Body: { "text": "Submit", "tag": "button", "exact": true, "position": {"x": 4, "y": 4} }
-/// `position` (optional) is the click point the SDK's primary-click sequence aims at.
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at,
+/// in CSS px from the target's border-box top-left (not viewport or screenshot
+/// coordinates). Absent or `null` clicks the target's centre.
 async fn ui_bridge_click_by_text_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
@@ -4321,7 +4323,9 @@ pub async fn ui_bridge_click_by_selector_handler(
 /// Click an element by CSS selector.
 /// POST /ui-bridge/control/page/click-by-selector
 /// Body: { "selector": "button[type='submit']", "index": 0, "position": {"x": 4, "y": 4} }
-/// `position` (optional) is the click point the SDK's primary-click sequence aims at.
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at,
+/// in CSS px from the target's border-box top-left (not viewport or screenshot
+/// coordinates). Absent or `null` clicks the target's centre.
 async fn ui_bridge_click_by_selector_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
