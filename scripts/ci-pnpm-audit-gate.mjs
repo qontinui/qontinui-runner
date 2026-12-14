@@ -34,11 +34,16 @@
  *   {"ghsa": "GHSA-xxxx-xxxx-xxxx", "package": "<npm name>",
  *    "reason": "<why it does not apply / what unblocks it>",
  *    "expires": "YYYY-MM-DD"}
- * A waiver is valid through its `expires` date (UTC). An expired waiver, or
- * one whose expiry is more than WAIVER_MAX_DAYS (30) after today, fails the
- * absolute arm itself — a waiver is a short, dated deferral, never a
- * permanent ignore. A malformed entry fails the same way. A waiver that
- * covers nothing at HEAD is a warning (delete it).
+ * A waiver is valid through its `expires` date (UTC). One whose expiry is
+ * more than WAIVER_MAX_DAYS (30) after today fails the absolute arm itself — a
+ * waiver is a short, dated deferral, never a permanent ignore. A malformed
+ * entry fails the same way, and so does a `package` that is not an npm name
+ * or a `reason` that is not one line of text without backticks (both are
+ * printed into the log and the step summary). An EXPIRED waiver no longer
+ * covers anything, so the advisory it covered fails on its own; the expired
+ * entry itself is only a warning, so an unchanged tree never goes red for
+ * bookkeeping alone. A waiver that covers nothing at HEAD is a warning too
+ * (delete it).
  *
  * Refused as configuration drift (exit 1): any change to package.json
  * `pnpm.auditConfig` between BASE and HEAD, and any `ignoreGhsas` /
@@ -49,7 +54,11 @@
  * never values.
  *
  * Audits run in a temp dir (under $RUNNER_TEMP when set) holding ONLY
- * package.json + pnpm-lock.yaml, with
+ * package.json + pnpm-lock.yaml, with `pnpm.configDependencies` removed from
+ * that copy of package.json (pnpm would otherwise install those packages and
+ * run a pnpm-plugin's pnpmfile `updateConfig` hook inside the audit, which can
+ * lower the audit level or forge the report; a HEAD that declares them gets a
+ * warning), with
  * `pnpm audit --json --ignore-workspace --registry=https://registry.npmjs.org/`
  * (all scopes; no install needed). The child process gets no inherited
  * `npm_config_*` variable, and its user rc file, global rc file and XDG
@@ -104,7 +113,11 @@ import { parseArgs } from "node:util";
 export const GATED_FILES = ["package.json", "pnpm-lock.yaml"];
 export const WAIVERS_FILE = "scripts/pnpm-audit-waivers.json";
 export const AUDIT_REGISTRY = "https://registry.npmjs.org/";
-/** Severities that are judged. An unrecognised or missing severity is judged too (it needs a human). */
+/**
+ * Severities that are judged. An unrecognised or missing severity is judged too (it needs a human).
+ * Defensive only: pnpm 10's `--json` report already drops any advisory whose severity is not
+ * low, moderate, high or critical, so through pnpm only those four reach the gate.
+ */
 export const IGNORED_SEVERITIES = new Set(["moderate", "low", "info"]);
 export const GRACE_DAYS = 7;
 /** The grace window never runs past this many days after `created`, however often `updated` moves. */
@@ -119,6 +132,16 @@ const MAIN_REFSPEC = "+refs/heads/main:refs/remotes/origin/main";
 const MAIN_REF = "refs/remotes/origin/main";
 const GHSA_RE = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** An npm package name, optionally scoped. */
+const NPM_NAME_RE = /^(@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/i;
+/** A control character or a backtick: never printed raw (workflow commands, the summary's code fence). */
+const UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/g;
+const HAS_UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/;
+
+/** A waiver-file value as it may be printed: one line, no backticks, at most 120 characters. */
+export function printable(v) {
+  return String(v).replace(UNPRINTABLE_RE, "?").slice(0, 120);
+}
 
 export class AuditUnreadable extends Error {}
 /** A usage-class failure: bad rev, unresolvable BASE. Exit 2. */
@@ -245,12 +268,12 @@ function utcDay(s) {
 
 /**
  * Parse and judge the waivers file against `now`.
- * Returns { valid: [{ghsa, package, reason, expires}], problems: [string] }.
+ * Returns { valid: [{ghsa, package, reason, expires}], expired: [same], problems: [string] }.
  * Throws a plain Error when the file is not a JSON array at all (exit 1).
  * `text === null` (file absent) is an empty list.
  */
 export function parseWaivers(text, now) {
-  if (text === null || text === undefined) return { valid: [], problems: [] };
+  if (text === null || text === undefined) return { valid: [], expired: [], problems: [] };
   let list;
   try {
     list = JSON.parse(text);
@@ -260,6 +283,7 @@ export function parseWaivers(text, now) {
   if (!Array.isArray(list)) throw new Error(`${WAIVERS_FILE} must be a JSON array`);
   const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const valid = [];
+  const expired = [];
   const problems = [];
   list.forEach((w, i) => {
     const at = `${WAIVERS_FILE}[${i}]`;
@@ -267,17 +291,21 @@ export function parseWaivers(text, now) {
       problems.push(`${at} is not an object`);
       return;
     }
-    const label = `${at} (${w.ghsa ?? "?"} ${w.package ?? "?"})`;
+    const label = `${at} (${printable(w.ghsa ?? "?")} ${printable(w.package ?? "?")})`;
     if (typeof w.ghsa !== "string" || !GHSA_RE.test(w.ghsa)) {
       problems.push(`${label}: \`ghsa\` must be a GHSA id (GHSA-xxxx-xxxx-xxxx)`);
       return;
     }
-    if (typeof w.package !== "string" || !w.package.trim()) {
-      problems.push(`${label}: \`package\` must name the npm package the advisory is against`);
+    if (typeof w.package !== "string" || !NPM_NAME_RE.test(w.package)) {
+      problems.push(`${label}: \`package\` must be the npm package name the advisory is against`);
       return;
     }
     if (typeof w.reason !== "string" || !w.reason.trim()) {
       problems.push(`${label}: \`reason\` must say why the advisory does not apply or what unblocks the fix`);
+      return;
+    }
+    if (HAS_UNPRINTABLE_RE.test(w.reason)) {
+      problems.push(`${label}: \`reason\` must be one line of text with no backticks`);
       return;
     }
     const exp = utcDay(w.expires);
@@ -287,7 +315,7 @@ export function parseWaivers(text, now) {
     }
     const daysOut = Math.round((exp - today) / DAY_MS);
     if (daysOut < 0) {
-      problems.push(`${label}: EXPIRED on ${w.expires}. Fix the advisory, or re-justify it with a new expiry at most ${WAIVER_MAX_DAYS} days out`);
+      expired.push({ ghsa: w.ghsa, package: w.package, reason: w.reason, expires: w.expires });
       return;
     }
     if (daysOut > WAIVER_MAX_DAYS) {
@@ -296,7 +324,7 @@ export function parseWaivers(text, now) {
     }
     valid.push({ ghsa: w.ghsa, package: w.package, reason: w.reason, expires: w.expires });
   });
-  return { valid, problems };
+  return { valid, expired, problems };
 }
 
 // ---------------------------------------------------------------- the arms
@@ -351,7 +379,9 @@ export function graceEndsAt(a) {
  *   inGrace — judged, inside its grace window (graceEndsAt; warnings)
  *   waived  — judged, aged, covered by a valid waiver
  *   unusedWaivers — valid waivers that cover nothing at HEAD (warnings)
- * A bad waiver (waivers.problems) fires the arm on its own.
+ *   expiredWaivers — expired waivers (warnings: they cover nothing, so an
+ *                    advisory one used to cover is in `failing` on its own)
+ * A bad waiver (waivers.problems) fires the arm on its own; an expired one does not.
  */
 export function absoluteArm(head, waivers, now) {
   const failing = [];
@@ -373,7 +403,8 @@ export function absoluteArm(head, waivers, now) {
     failing.push(a);
   }
   const unusedWaivers = waivers.valid.filter((w) => !used.has(w));
-  return { failing, inGrace, waived, unusedWaivers, problems: waivers.problems, fired: failing.length > 0 || waivers.problems.length > 0 };
+  const expiredWaivers = waivers.expired ?? [];
+  return { failing, inGrace, waived, unusedWaivers, expiredWaivers, problems: waivers.problems, fired: failing.length > 0 || waivers.problems.length > 0 };
 }
 
 function ageNote(now) {
@@ -407,8 +438,9 @@ export function decide({ diff, absolute, head, now, diffSkippedWhy }) {
   lines.push("", `(b) ABSOLUTE arm — high/critical advisories past their ${GRACE_DAYS}-day grace window, unwaived:`);
   lines.push(`  failing: ${absolute.failing.length}`, ...table(absolute.failing, note));
   lines.push(`  waiver problems: ${absolute.problems.length}`, ...(absolute.problems.length ? absolute.problems.map((p) => `  ${p}`) : ["  (none)"]));
+  lines.push(`  expired waivers (warning only; they cover nothing): ${(absolute.expiredWaivers ?? []).length}`, ...(absolute.expiredWaivers ?? []).map((w) => `  ${w.ghsa} ${w.package} expired ${w.expires}`));
   lines.push(`  waived: ${absolute.waived.length}`);
-  lines.push(...(absolute.waived.length ? absolute.waived.map(({ advisory: a, waiver: w }) => `${describe(a)}  waived until ${w.expires}: ${w.reason}`) : ["  (none)"]));
+  lines.push(...(absolute.waived.length ? absolute.waived.map(({ advisory: a, waiver: w }) => `${describe(a)}  waived until ${w.expires}: ${printable(w.reason)}`) : ["  (none)"]));
   lines.push(`  in the ${GRACE_DAYS}-day grace window (warning only): ${absolute.inGrace.length}`, ...table(absolute.inGrace, note));
   for (const a of absolute.failing) {
     annotations.push(`::error title=pnpm audit gate (absolute arm)::${a.severity} ${a.advisoryId} in ${a.module} (${a.vulnerable}) is past its ${GRACE_DAYS}-day grace window and unwaived; via ${a.paths[0] ?? "?"}`);
@@ -420,6 +452,13 @@ export function decide({ diff, absolute, head, now, diffSkippedWhy }) {
   }
   for (const w of absolute.unusedWaivers) {
     annotations.push(`::warning title=pnpm audit gate::waiver ${w.ghsa} (${w.package}) covers no aged advisory at HEAD; delete it from ${WAIVERS_FILE}`);
+  }
+  for (const w of absolute.expiredWaivers ?? []) {
+    const still = absolute.failing.some((a) => a.advisoryId.toLowerCase() === w.ghsa.toLowerCase() && a.module === w.package);
+    annotations.push(
+      `::warning title=pnpm audit gate::waiver ${w.ghsa} (${w.package}) EXPIRED on ${w.expires} and covers nothing; ` +
+        (still ? "the advisory it covered fails this run. Fix it, or re-justify the waiver with a new expiry" : `delete it from ${WAIVERS_FILE}`),
+    );
   }
 
   const diffFired = diff !== null && diff.fired;
@@ -460,6 +499,33 @@ export function printableKey(key) {
   return /_auth|token|password/i.test(key) ? "<credential key>" : key;
 }
 
+/** HEAD's `pnpm.configDependencies` names, or [] (none, or package.json unparseable). */
+function configDependencyNames(pkgText) {
+  if (pkgText === null || pkgText === undefined) return [];
+  try {
+    const deps = JSON.parse(pkgText)?.pnpm?.configDependencies;
+    return deps && typeof deps === "object" ? Object.keys(deps) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Pure: package.json as the audit may see it. `pnpm.configDependencies` is
+ * removed, because for every command, `audit` included, pnpm installs those
+ * packages and applies each pnpm-plugin's pnpmfile `updateConfig` hook, which
+ * could lower the audit level, add ignores, or print a forged report.
+ * pnpm 10.33.2 refuses `--ignore-pnpmfile` on `audit` ("Unknown option"), so
+ * the copy is the only place to stop it. Text with nothing to remove (or that
+ * does not parse) is returned unchanged, byte for byte.
+ */
+export function auditableManifest(pkgText) {
+  if (!configDependencyNames(pkgText).length) return pkgText;
+  const pkg = JSON.parse(pkgText);
+  delete pkg.pnpm.configDependencies;
+  return `${JSON.stringify(pkg, null, 2)}\n`;
+}
+
 function auditConfigOf(pkgText) {
   if (pkgText === null) return null;
   try {
@@ -489,6 +555,13 @@ export function auditConfigDrift(base, head) {
         failures.push(`package.json pnpm.auditConfig.${k} is not empty (${headCfg[k].join(", ")}); use ${WAIVERS_FILE}, which expires`);
       }
     }
+  }
+  const configDeps = configDependencyNames(head["package.json"]);
+  if (configDeps.length) {
+    warnings.push(
+      `package.json pnpm.configDependencies (${configDeps.map(printable).join(", ")}) is removed from the audited copy: ` +
+        "pnpm would install those packages and run their pnpmfile hooks inside the audit. Review the change on its own merits.",
+    );
   }
   const rb = npmrcAuditKeys(base[".npmrc"]);
   const rh = npmrcAuditKeys(head[".npmrc"]);
@@ -590,7 +663,11 @@ export function runGate({ base, head, resolveRev, readFile, audit, now = new Dat
     return withWarnings(noVerdict("no-lockfile", `pnpm-lock.yaml is absent at ${head}; the npm tree cannot be audited.`));
   }
 
-  const only = (files) => Object.fromEntries(GATED_FILES.filter((n) => files[n] !== null).map((n) => [n, files[n]]));
+  // What the audit sees: the gated files that exist, package.json through auditableManifest.
+  const only = (files) =>
+    Object.fromEntries(
+      GATED_FILES.filter((n) => files[n] !== null).map((n) => [n, n === "package.json" ? auditableManifest(files[n]) : files[n]]),
+    );
   try {
     const headAdvisories = auditWithRetry(only(headFiles), audit, log, "head");
     let diff = null;

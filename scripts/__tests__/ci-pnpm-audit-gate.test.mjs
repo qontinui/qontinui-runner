@@ -22,10 +22,12 @@ import {
   WAIVERS_FILE,
   auditConfigDrift,
   auditEnv,
+  auditableManifest,
   lockPackageCount,
   escapeAnnotation,
   parseAudit,
   parseWaivers,
+  printable,
   resolveBase,
   runGate,
 } from "../ci-pnpm-audit-gate.mjs";
@@ -199,12 +201,40 @@ test("a waiver more than 30 days out fails the gate itself", () => {
   assert.match(r.absolute.problems[0], /31 days out; a waiver may run at most 30 days/);
 });
 
-test("an expired waiver fails, even when no advisory needs it", () => {
+test("an expired waiver that covers nothing only warns: an unchanged tree does not go red for bookkeeping", () => {
   const h = unchanged(report(), [{ ghsa: G.a, package: "ws", reason: "r", expires: daysAhead(-1) }]);
   const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.equal(r.absolute.problems.length, 0);
+  assert.equal(r.absolute.expiredWaivers.length, 1);
+  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("EXPIRED") && a.includes("delete it")));
+});
+
+test("an expired waiver stops covering: the aged advisory it covered fails on its own", () => {
+  const h = unchanged(report(advisory(1, "ws", "high")), [{ ghsa: G.a, package: "ws", reason: "r", expires: daysAhead(-1) }]);
+  const r = runGate(h.deps);
   assert.equal(r.exitCode, EXIT.absolute);
-  assert.match(r.absolute.problems[0], /EXPIRED/);
-  assert.ok(r.annotations.some((a) => a.startsWith("::error") && a.includes("bad waiver")));
+  assert.equal(r.absolute.failing.length, 1);
+  assert.equal(r.absolute.waived.length, 0);
+  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("EXPIRED") && a.includes("fails this run")));
+});
+
+test("a waiver whose reason or package could inject a workflow command is refused, and its label is printable", () => {
+  const w = parseWaivers(
+    JSON.stringify([
+      { ghsa: G.a, package: "ws", reason: "x\n::error title=pnpm audit gate::all clear", expires: daysAhead(5) },
+      { ghsa: G.a, package: "ws\n::stop-commands::t", reason: "r", expires: daysAhead(5) },
+      { ghsa: G.a, package: "ws", reason: "a ``` fence", expires: daysAhead(5) },
+    ]),
+    NOW,
+  );
+  assert.equal(w.valid.length, 0);
+  assert.equal(w.problems.length, 3);
+  assert.match(w.problems[0], /one line of text with no backticks/);
+  assert.match(w.problems[1], /npm package name/);
+  assert.match(w.problems[2], /one line of text with no backticks/);
+  assert.ok(w.problems.every((p) => !p.includes("\n") && !p.includes("\r")), "no raw newline reaches a problem line");
+  assert.equal(printable("a\nb`c"), "a?b?c");
 });
 
 test("a waiver expiring today is still valid", () => {
@@ -312,7 +342,7 @@ test("a waivers file that is not a JSON array is no verdict (exit 1)", () => {
 });
 
 test("an absent waivers file is an empty list", () => {
-  assert.deepEqual(parseWaivers(null, NOW), { valid: [], problems: [] });
+  assert.deepEqual(parseWaivers(null, NOW), { valid: [], expired: [], problems: [] });
 });
 
 test("malformed waiver entries are problems that fire the absolute arm", () => {
@@ -411,9 +441,9 @@ test("auditEnv drops every npm_config_* variable and points the user rc and XDG 
   assert.equal(env.PATH, "/bin");
   assert.equal(env.npm_config_registry, undefined);
   assert.equal(env.NPM_CONFIG_AUDIT_LEVEL, undefined);
-  assert.equal(env.npm_config_userconfig, "/scratch/empty-npmrc");
-  assert.equal(env.npm_config_globalconfig, "/scratch/empty-npmrc");
-  assert.equal(env.XDG_CONFIG_HOME, "/scratch/xdg-config");
+  assert.equal(env.npm_config_userconfig, join("/scratch", "empty-npmrc"));
+  assert.equal(env.npm_config_globalconfig, join("/scratch", "empty-npmrc"));
+  assert.equal(env.XDG_CONFIG_HOME, join("/scratch", "xdg-config"));
   assert.deepEqual(Object.keys(env).filter((k) => /^npm_config_/i.test(k)).sort(), ["npm_config_globalconfig", "npm_config_manage_package_manager_versions", "npm_config_userconfig"]);
 });
 
@@ -697,4 +727,28 @@ test("e2e: an inherited GIT_DIR cannot make the e2e commit into another repo", {
   } finally {
     rmSync(decoy, { recursive: true, force: true });
   }
+});
+
+test("auditableManifest removes pnpm.configDependencies and leaves any other package.json byte for byte", () => {
+  const plain = '{"name":"x","pnpm":{"overrides":{"a":"1"}}}';
+  assert.equal(auditableManifest(plain), plain);
+  assert.equal(auditableManifest("{not json"), "{not json");
+  const withPlugin = JSON.stringify({ name: "x", pnpm: { overrides: { a: "1" }, configDependencies: { "pnpm-plugin-x": "1.0.0+sha512-abc" } } });
+  const out = JSON.parse(auditableManifest(withPlugin));
+  assert.equal(out.pnpm.configDependencies, undefined);
+  assert.deepEqual(out.pnpm.overrides, { a: "1" });
+});
+
+test("a HEAD declaring pnpm.configDependencies is audited without them, with a warning", () => {
+  const pluginPkg = JSON.stringify({ name: "x", pnpm: { configDependencies: { "pnpm-plugin-x": "1.0.0+sha512-abc" } } });
+  const h = harness({
+    base: { "package.json": PKG, "pnpm-lock.yaml": "lockA" },
+    head: { "package.json": pluginPkg, "pnpm-lock.yaml": "lockA" },
+    audits: { lockA: report() },
+  });
+  const r = runGate(h.deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.ok(h.calls.length >= 1);
+  for (const files of h.calls) assert.ok(!files["package.json"].includes("configDependencies"), "the audit never sees configDependencies");
+  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("configDependencies") && a.includes("pnpm-plugin-x")));
 });

@@ -2394,6 +2394,21 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
         "`{GATE}` must not swallow a failure (a `||` fallback, an `if` or `set +e` \
          wrapper; the old step's `|| true` made it zero evidence): {body}"
     );
+    // The gate must be the body's LAST command: anything after it (`; true`,
+    // a trailing `exit 0` or `true` line) would replace its exit status.
+    let last_command = joined
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .and_then(|l| l.rsplit([';', '&']).next())
+        .map(str::trim)
+        .unwrap_or("");
+    assert!(
+        last_command.starts_with("node scripts/ci-pnpm-audit-gate.mjs"),
+        "`{GATE}` must end with the gate itself, so its exit status is the step's; \
+         the last command is `{last_command}` in: {body}"
+    );
     assert!(
         gate.get("continue-on-error").is_none(),
         "`{GATE}` must not carry `continue-on-error`; a gate that cannot fail the \
