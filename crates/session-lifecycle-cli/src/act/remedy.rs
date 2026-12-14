@@ -77,9 +77,10 @@ impl HostSessions<'_> {
     fn pane_session(&self, root_pid: u32) -> Result<Option<String>, String> {
         let p = match self.proc.pane_claude(root_pid) {
             Ok(p) => p,
-            Err(e) if e.contains("not_running") || e.contains(":0_claude_in_pane") => {
-                return Ok(None)
-            }
+            // A terminal the runner reports live whose pid this host cannot
+            // see is a contradiction, not proof of absence: `not_running`
+            // stays an error, so `liveness` reads it as Unknown.
+            Err(e) if e.contains(":0_claude_in_pane") => return Ok(None),
             Err(e) => return Err(e),
         };
         let start = self
@@ -179,8 +180,8 @@ fn base(session_id: &str) -> Revival {
 
 /// Revive one session. Before anything is journaled the running build must
 /// be on the I1 list and the session provably not live (absent from the open
-/// records and from every live terminal); then the per-id lock is taken (a
-/// revival has no pane, so its lock is named by the session id), the intent
+/// records and from every live terminal), both read under the per-id lock (a
+/// revival has no pane, so its lock is named by the session id); then the intent
 /// journaled, the lease taken, the finish undone, the session resumed, and
 /// the message handed to `deliver` (lane L-c, its own admission). The resume
 /// is attempted only after the undo is confirmed by the door, and counts only
@@ -200,6 +201,15 @@ pub fn revive<S: SessionDoors, D: PaneDoors, L: Lease>(
         r.failure = Some("refused: not a session id".into());
         return r;
     }
+    // The lock is taken BEFORE the build and liveness readings, so a
+    // revival never acts on a reading taken while another held the id.
+    let _lock = match PaneLock::acquire(journal.dir(), session_id) {
+        Ok(l) => l,
+        Err(e) => {
+            r.failure = Some(format!("refused: lock: {}", e.reason));
+            return r;
+        }
+    };
     let build = doors.build();
     if !build.is_listed() {
         r.failure = Some(format!(
@@ -218,13 +228,6 @@ pub fn revive<S: SessionDoors, D: PaneDoors, L: Lease>(
             return r;
         }
     }
-    let _lock = match PaneLock::acquire(journal.dir(), session_id) {
-        Ok(l) => l,
-        Err(e) => {
-            r.failure = Some(format!("refused: lock: {}", e.reason));
-            return r;
-        }
-    };
     let log = |kind: &str, detail: serde_json::Value| {
         journal.append(
             panes.now_unix(),
@@ -250,6 +253,15 @@ pub fn revive<S: SessionDoors, D: PaneDoors, L: Lease>(
             return r;
         }
     };
+    if let Err(e) = grant.covers(session_id, panes.now_unix()) {
+        let _ = log(
+            "revive.refused",
+            json!({"by": "lease", "reason": e.to_string()}),
+        );
+        r.failure = Some(format!("refused: lease: {e}"));
+        lease.release(grant);
+        return r;
+    }
     match doors.undo_finish(session_id) {
         Ok(()) => r.finish_undone = true,
         Err(e) => {
@@ -261,6 +273,15 @@ pub fn revive<S: SessionDoors, D: PaneDoors, L: Lease>(
             lease.release(grant);
             return r;
         }
+    }
+    if let Err(e) = grant.covers(session_id, panes.now_unix()) {
+        let _ = log(
+            "revive.failed",
+            json!({"step": "resume", "reason": e.to_string()}),
+        );
+        r.failure = Some(format!("resume: refused: lease: {e}"));
+        lease.release(grant);
+        return r;
     }
     let verdict = doors
         .resume(&[session_id.to_string()])
@@ -327,14 +348,9 @@ pub fn rescue_draft(
         ));
     }
     let dir = drafts_dir(lifecycle_dir);
-    let mut b = fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(&dir).map_err(|e| e.to_string())?;
+    // Same link/owner/mode judgement as the journal dir: a planted
+    // `drafts` link would otherwise carry the user's composer text away.
+    super::journal::create_private_dir(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("draft-{session_id}-{now_unix}.txt"));
     let mut o = fs::OpenOptions::new();
     // create_new: fails on an existing file or a planted link
@@ -595,6 +611,135 @@ mod tests {
         );
         assert!(d.calls.borrow().is_empty());
         drop(held);
+    }
+
+    #[test]
+    fn an_expired_or_foreign_grant_drives_neither_undo_finish_nor_resume() {
+        use crate::act::doors::fake::{Foreign, GrantingUntil};
+        let p = Pane::new(Composer::Clear); // now = 1_000
+        for (tag, expired) in [("rv11", true), ("rv12", false)] {
+            let d = Doors::default();
+            let jj = j(tag);
+            let r = if expired {
+                revive(&d, &p, &GrantingUntil(1_000), &jj, S, "op", || panic!("no"))
+            } else {
+                revive(&d, &p, &Foreign, &jj, S, "op", || panic!("no"))
+            };
+            assert!(
+                r.failure
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("refused: lease")),
+                "{r:?}"
+            );
+            assert!(!r.finish_undone);
+            assert!(d.calls.borrow().is_empty(), "no state-changing door");
+        }
+    }
+
+    /// The grant is judged again right before the resume: one that lapsed
+    /// while the finish was being undone drives no resume.
+    #[test]
+    fn a_grant_that_lapses_after_the_undo_drives_no_resume() {
+        use crate::act::doors::fake::GrantingUntil;
+        struct Ticks<'a> {
+            inner: Doors,
+            pane: &'a Pane,
+        }
+        impl SessionDoors for Ticks<'_> {
+            fn liveness(&self, id: &str) -> Liveness {
+                self.inner.liveness(id)
+            }
+            fn build(&self) -> BuildMatch {
+                self.inner.build()
+            }
+            fn undo_finish(&self, id: &str) -> Result<(), DoorError> {
+                *self.pane.now.borrow_mut() = 2_000;
+                self.inner.undo_finish(id)
+            }
+            fn resume(&self, ids: &[String]) -> Result<Vec<ResumeVerdict>, DoorError> {
+                self.inner.resume(ids)
+            }
+        }
+        let p = Pane::new(Composer::Clear); // now = 1_000
+        let d = Ticks {
+            inner: Doors::default(),
+            pane: &p,
+        };
+        let r = revive(&d, &p, &GrantingUntil(1_500), &j("rv14"), S, "op", || {
+            panic!("no")
+        });
+        assert!(r.finish_undone);
+        assert!(!r.resumed);
+        assert!(
+            r.failure
+                .as_deref()
+                .is_some_and(|f| f.starts_with("resume: refused: lease")),
+            "{r:?}"
+        );
+        assert_eq!(*d.inner.calls.borrow(), [format!("undo:{S}")]);
+    }
+
+    /// A terminal the runner calls live whose pid this host cannot see is
+    /// UNKNOWN, never "runs no claude".
+    #[test]
+    fn an_invisible_pane_pid_is_unknown_not_no_claude() {
+        let root = crate::adapters::proc::fake::tmp("invisible");
+        let runner = Runner::new(1);
+        let proc = Proc::at(root);
+        let hs = HostSessions {
+            runner: &runner,
+            proc: &proc,
+            home: None,
+        };
+        assert!(
+            hs.pane_session(4242).is_err(),
+            "{:?}",
+            hs.pane_session(4242)
+        );
+    }
+
+    /// Liveness is read under the lock: a holder that resumed the session
+    /// and let go leaves a revival that reads `Live`, never a stale `Absent`.
+    #[test]
+    fn liveness_is_read_only_after_the_lock_is_taken() {
+        struct Flips<'a> {
+            inner: Doors,
+            dir: &'a Path,
+        }
+        impl SessionDoors for Flips<'_> {
+            fn liveness(&self, id: &str) -> Liveness {
+                // A peer holding the lock now would make this acquire fail:
+                // the lock is ours while liveness is read.
+                assert!(PaneLock::acquire(self.dir, id).is_err(), "lock held");
+                self.inner.liveness(id)
+            }
+            fn build(&self) -> BuildMatch {
+                self.inner.build()
+            }
+            fn undo_finish(&self, id: &str) -> Result<(), DoorError> {
+                self.inner.undo_finish(id)
+            }
+            fn resume(&self, ids: &[String]) -> Result<Vec<ResumeVerdict>, DoorError> {
+                self.inner.resume(ids)
+            }
+        }
+        let p = Pane::new(Composer::Clear);
+        let jj = j("rv13");
+        let d = Flips {
+            inner: Doors {
+                liveness: Liveness::Live("resumed by the previous holder".into()),
+                ..Doors::default()
+            },
+            dir: jj.dir(),
+        };
+        let r = revive(&d, &p, &Granting, &jj, S, "op", || panic!("no"));
+        assert!(
+            r.failure
+                .as_deref()
+                .is_some_and(|f| f.starts_with("refused: live")),
+            "{r:?}"
+        );
+        assert!(d.inner.calls.borrow().is_empty());
     }
 
     #[test]
