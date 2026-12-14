@@ -2231,6 +2231,15 @@ fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
             .unwrap_or_else(|| panic!("job `{name}` has no string `{key}`"))
             .to_string()
     };
+    // Not vacuous: an absent or mapping-shaped `needs` reads as the empty set,
+    // which two jobs could otherwise share.
+    for name in ["clippy-windows", "test-windows"] {
+        assert!(
+            needs_set(name).contains("route-windows"),
+            "`{name}` must `needs: route-windows` (found {:?})",
+            needs_set(name)
+        );
+    }
     assert_eq!(
         needs_set("clippy-windows"),
         needs_set("test-windows"),
