@@ -924,16 +924,18 @@ mod tests {
         }
     }
 
-    /// The census half of the coord-mcp pin: the roster above is kept by hand,
-    /// so a NEW caller of the synchronous pass anywhere in the crate fails here
-    /// until it is routed through the wrapper. The two allowed callers are
-    /// `coord_mcp.rs` itself (the definition, the wrapper and their tests) and
-    /// `provision_session_cwd`, which is only ever run off the worker.
+    /// The census half of the coord-mcp pin. The rosters above are kept by
+    /// hand, so a NEW caller of either synchronous pass anywhere in the crate
+    /// fails here until it is routed through its off-worker door.
     ///
-    /// Mutation check: add a bare `provision_coord_mcp_for_session(` call to any
-    /// other source file, and this test names the file.
-    #[test]
-    fn only_the_off_worker_doors_call_the_synchronous_coord_mcp_pass() {
+    /// Each source file is read with comments, string literals and char
+    /// literals removed (an assert message naming a call is not a call), and a
+    /// `fn <name>(` definition is not counted as a call. Calls are then allowed
+    /// only inside the named fns: the off-worker door that wraps the pass, and
+    /// for the coord-mcp pass also `provision_session_cwd` — which is allowed
+    /// only because its own census below confines it to
+    /// `provision_session_cwd_off_worker`.
+    fn sync_pass_calls_outside_their_doors(pass: &str, allowed_in: &[(&str, &str)]) -> Vec<String> {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).expect("read src dir").flatten() {
                 let path = entry.path();
@@ -944,6 +946,22 @@ mod tests {
                 }
             }
         }
+        // Whole-line `//` comments are dropped; then char literals (so a `'"'`
+        // cannot open a string), then string literals, are blanked.
+        fn code_only(src: &str) -> String {
+            let no_comments = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let chars = regex::Regex::new(r#"'(?:\\.|[^'\\\n])'"#).expect("char literal re");
+            let strings = regex::Regex::new(r#"(?s)"(?:\\.|[^"\\])*""#).expect("string literal re");
+            let no_chars = chars.replace_all(&no_comments, "' '");
+            strings.replace_all(&no_chars, "\"\"").into_owned()
+        }
+        let definition = regex::Regex::new(&format!(r"\bfn\s+{}\s*\(", regex::escape(pass)))
+            .expect("definition re");
+
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         walk(&root, &mut files);
@@ -960,31 +978,66 @@ mod tests {
                 .expect("under src")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel == "coord_mcp.rs" {
-                continue;
-            }
             let src = std::fs::read_to_string(&path).expect("read source file");
-            let code: String = src
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let calls = count_calls(&code, "provision_coord_mcp_for_session");
-            let allowed = if rel == "agent_worktree/isolated_edit.rs" {
-                let body = fn_body(&src, "provision_session_cwd")
-                    .expect("isolated_edit.rs: no fn provision_session_cwd");
-                count_calls(&body, "provision_coord_mcp_for_session")
-            } else {
-                0
-            };
+            let code = code_only(&src);
+            let calls = count_calls(&code, pass) - definition.find_iter(&code).count();
+            let allowed: usize = allowed_in
+                .iter()
+                .filter(|(file, _)| *file == rel)
+                .map(|(file, func)| {
+                    let body =
+                        fn_body(&src, func).unwrap_or_else(|| panic!("{file}: no fn {func}"));
+                    count_calls(&code_only(&body), pass)
+                })
+                .sum();
             if calls > allowed {
                 offenders.push(format!("{rel} ({calls} call(s), {allowed} allowed)"));
             }
         }
+        offenders
+    }
+
+    /// No caller of the synchronous coord-mcp pass outside its doors.
+    ///
+    /// Mutation check: add a bare `provision_coord_mcp_for_session(` call to any
+    /// source file (an async fn in `coord_mcp.rs` included), and this test
+    /// names the file.
+    #[test]
+    fn only_the_off_worker_doors_call_the_synchronous_coord_mcp_pass() {
+        let offenders = sync_pass_calls_outside_their_doors(
+            "provision_coord_mcp_for_session",
+            &[
+                ("coord_mcp.rs", "provision_coord_mcp_for_session_off_worker"),
+                ("agent_worktree/isolated_edit.rs", "provision_session_cwd"),
+            ],
+        );
         assert!(
             offenders.is_empty(),
             "the synchronous `provision_coord_mcp_for_session` is called outside its \
              off-worker doors: {offenders:?}"
+        );
+    }
+
+    /// No caller of the synchronous `provision_session_cwd` outside
+    /// `provision_session_cwd_off_worker`. This is what makes the coord-mcp
+    /// census's `provision_session_cwd` allowance sound: the pass that one
+    /// allows is itself only reachable off the worker.
+    ///
+    /// Mutation check: call `provision_session_cwd(` from any async fn, and this
+    /// test names the file.
+    #[test]
+    fn only_its_off_worker_door_calls_the_synchronous_provision_session_cwd() {
+        let offenders = sync_pass_calls_outside_their_doors(
+            "provision_session_cwd",
+            &[(
+                "agent_worktree/isolated_edit.rs",
+                "provision_session_cwd_off_worker",
+            )],
+        );
+        assert!(
+            offenders.is_empty(),
+            "the synchronous `provision_session_cwd` is called outside \
+             `provision_session_cwd_off_worker`: {offenders:?}"
         );
     }
 

@@ -11807,6 +11807,7 @@ mod off_worker_tests {
     async fn a_completed_pass_answers_its_own_verdict() {
         for want in [
             CoordMcpDelivery::Provisioned,
+            CoordMcpDelivery::WorkdirDeclared,
             CoordMcpDelivery::Unprovisioned,
         ] {
             let got = coord_mcp_delivery_off_worker("/tmp/never-written", move || want).await;
