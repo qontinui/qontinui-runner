@@ -152,14 +152,21 @@ export function printable(v, max = 120) {
 const CONTROL_RE = /[\u0000-\u001f\u007f]/g;
 
 /**
- * One log line as it may reach the runner: any control character (a CR or LF
- * above all) becomes `?`, so no value inside the line, PR-controlled or not,
- * can start a physical line of its own and be read as a workflow command.
- * main() prints every line through this, which is the boundary guarantee;
- * printable() is the per-value one.
+ * One log line as it may reach the runner. actions/runner reads a workflow
+ * command in two forms: `::cmd::data`, which must begin its (trimmed) line,
+ * and the legacy `##[cmd]data`, which it finds ANYWHERE in a line. So:
+ *   - every control character (CR and LF above all) becomes `?`, and no value
+ *     inside the line can start a physical line of its own;
+ *   - every `##[` becomes `##?[`, and no value inside the line can carry a
+ *     legacy command. The gate itself never prints `##[`.
+ * main() prints every stdout line through this; printable() is the per-value
+ * guard. Neither covers what an EARLIER step writes to $GITHUB_ENV or
+ * $GITHUB_PATH, which is outside this script.
  */
 export function logLine(l) {
-  return String(l).replace(CONTROL_RE, "?");
+  let s = String(l).replace(CONTROL_RE, "?");
+  while (s.includes("##[")) s = s.replaceAll("##[", "##?[");
+  return s;
 }
 
 /**
@@ -169,7 +176,8 @@ export function logLine(l) {
  */
 export function summaryBlock(lines) {
   const body = lines.map(logLine).join("\n");
-  const longest = Math.max(0, ...(body.match(/`+/g) ?? []).map((run) => run.length));
+  // reduce, not Math.max(...runs): a spread of ~100k runs overflows the call stack.
+  const longest = (body.match(/`+/g) ?? []).reduce((m, run) => Math.max(m, run.length), 0);
   const fence = "`".repeat(Math.max(3, longest + 1));
   return `### pnpm audit gate\n\n${fence}\n${body}\n${fence}\n`;
 }
