@@ -652,9 +652,14 @@ jobs:
       # Windows registration runs as its OWN account (the step checks that
       # before it deletes anything), so no two jobs share a profile at the
       # same time, and what one job leaves in it the next one's prep removes;
-      # `Unpoison ambient state` runs whenever Poison ran. Its id gates the
-      # post-smoke process stop: nothing destructive runs on an account this
-      # step refused.
+      # `Unpoison ambient state` runs whenever Poison ran. The windows
+      # contract smoke and its post-smoke process stop (gated on this step's
+      # id in that job) moved to `clippy-windows` (plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+      # Phase 6), whose prep carries the same id and `require-webview2`. Both
+      # stay here unchanged: the id is the stable handle for this step, and
+      # the pool's hosts are shared by both jobs, so they keep one WebView2
+      # requirement.
       - name: "Self-hosted Windows: sibling cleanup, host preflight, compile caps and the persistent target"
         id: windows_prep
         if: runner.environment == 'self-hosted' && runner.os == 'Windows'
@@ -1226,21 +1231,6 @@ jobs:
       - name: Verify component-action effect fixture
         if: matrix.platform == 'windows-latest'
         run: pnpm run effect:fixture:check
-
-      # Probe 2b's verdict logic (per-action `effect` round-trip), mutation-
-      # tested with no runner. Same placement rationale as the step above: ~1s,
-      # and a broken verdict should fail before a full exe boot. The verdict
-      # library was fixed for Windows PowerShell 5.1 in #1460, which landed
-      # after this branch was first cut -- this rebuild picks that up.
-      - name: Contract-smoke effect-probe verdict (PS 5.1)
-        if: matrix.platform == 'windows-latest'
-        # `-NoProfile -ExecutionPolicy Bypass` (here and on the two smoke steps
-        # below). Bypass: a no-op on hosted and on Windows Server (RemoteSigned),
-        # but a Windows CLIENT host's default policy (Restricted) refuses `-File`.
-        # NoProfile: a self-hosted account persists between jobs, and a profile
-        # one job wrote must not run inside the next.
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-effect-probe.ps1
-        shell: bash
 
       # Frontend unit tests (vitest). Until 2026-06-03 nothing in CI ran the
       # vitest suite, so frontend-logic regressions (e.g. the
@@ -2491,8 +2481,19 @@ jobs:
         run: npm run bundle:profile-sidecar
         shell: bash
 
+      # UBUNTU LEG ONLY since plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+      # Phase 6. The windows Tauri build, the exe assert and the windows
+      # contract smoke that runs its exe moved to `clippy-windows`, which runs
+      # in parallel with `test (windows-latest)` and restores this job's
+      # `shared-key: "test"` cache, so the build's dependencies stay warm there
+      # (measured: run 49298867727, 28.3 min, the same as here). The ubuntu
+      # leg keeps its own build (D2). Both contexts are required, so a windows
+      # Tauri build failure now reds `Clippy (windows)` instead of
+      # `test (windows-latest)`; the evidence is the same.
       - name: Build Tauri app (development)
         id: tauri_build
+        if: matrix.platform == 'ubuntu-22.04'
         # @tauri-apps/cli 2.11 changes that affect this step:
         #   1. Args after `--` are forwarded straight to `cargo build`, which
         #      rejects `--debug` (cargo's default profile, not a flag). So
@@ -2543,16 +2544,18 @@ jobs:
           pnpm run tauri build --debug --no-bundle --config src-tauri/tauri.ci.conf.json
         shell: bash
 
-      # The Windows contract smoke below runs the exe this build wrote. Prove
-      # the build itself produced it: present, non-empty, and written after the
-      # build step started (not a stale exe from a cache or an earlier step).
-      # LATENT HAZARD: on a self-hosted leg `target/` persists between runs. If
+      # Prove the build itself produced the exe: present, non-empty, and
+      # written after the build step started (not a stale exe from a cache or
+      # an earlier step). Ubuntu only, like the build above; `clippy-windows`
+      # carries the windows twin, ahead of the contract smoke that runs that
+      # exe. LATENT HAZARD: on a self-hosted leg `target/` persists between runs. If
       # cargo ever judged the custom-protocol bin Fresh, it would re-uplift the
       # old exe (hard link, old mtime) and `-nt` would red a correct build.
       # Today that cannot happen: the upstream tauri-codegen OUT_DIR defect
       # described at `Run Rust tests` makes every later cargo run rebuild the
       # package. When that defect is fixed, revisit this check.
       - name: Assert the Tauri build wrote the runner exe
+        if: matrix.platform == 'ubuntu-22.04'
         run: |
           exe=target/debug/qontinui-runner
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
@@ -2567,77 +2570,6 @@ jobs:
           ls -l "$exe"
         shell: bash
 
-      # SDK↔runner behavior-contract gate. Boots the just-built debug exe
-      # supervisor-free (`-DirectExe`), walks every UI_BRIDGE_ROUTES entry from
-      # the sibling ui-bridge clone, and asserts the shape contracts the offline
-      # manifest tests can't see. Windows-only: the runner is Windows-primary
-      # and the WebView2 render `uiBridgeIpcObserved:true` needs is a Windows
-      # surface.
-      # Reuses `target/debug/qontinui-runner.exe` from the step above
-      # (built from src-tauri, so `.cargo/config.toml`'s /STACK:8388608 applies
-      # — no separate cargo build, no 0xc00000fd stack-overflow). `-Profile ci`
-      # skips the two model-loading routes (extract/describe) that need
-      # llama-swap, absent in CI. This step doubles as the Phase-0 WebView2
-      # probe: if it fails at WebView2 init, the fallback is a parallel hosted
-      # windows job (per the plan), not a blocker for the script mode.
-      #
-      # DB-LESS BOOT (QONTINUI_ALLOW_NO_DB=1): the runner used to HARD-PANIC at
-      # main.rs:419 when it couldn't reach PostgreSQL, so this job previously
-      # compiled pgvector from source and stood up a local PG cluster (~highest-
-      # variance step in the gate) just to let the runner boot for a route-shape
-      # smoke that needs no DB *rows*. The runner now supports a flag-gated
-      # degraded boot: with QONTINUI_ALLOW_NO_DB=1 it builds an unverified PG
-      # pool, skips connectivity + self-provision, and serves a clean 503 on the
-      # known DB-backed routes (crate::mcp::pg_guard) while the control/vision/
-      # contract surfaces stay fully functional. The contract smoke walks those
-      # surfaces, so no database is provisioned here at all. Prod is unaffected:
-      # without the flag the runner still fail-fasts on an unreachable PG.
-      # See plans/2026-06-07-runner-degraded-no-db-boot-and-dbless-ci.md.
-      # Guards the smoke's own REPORTING before we trust a word of it. The
-      # summary once printed "193 pass / 193 total, 8 skip" + "fail=" on a run
-      # with a genuinely failing probe (runner#1008, job 92967302466): PS 5.1's
-      # scalar `Count` adapter does not cover PSCustomObject, so a Where-Object
-      # matching exactly ONE row yielded $null. Only the exit code told the
-      # truth, and the summary is the half a human reads.
-      #
-      # `powershell -File`, NOT `pwsh`, and deliberately so: the bug is specific
-      # to Windows PowerShell 5.1, which is the interpreter the smoke step below
-      # actually runs under. On pwsh 7 these assertions would pass against code
-      # that still breaks the real gate.
-      #
-      # Ordered BEFORE the smoke: it takes ~1s and needs no runner, so a broken
-      # harness fails here instead of after a full exe boot + 198 route probes.
-      - name: Contract-smoke summary invariants (PS 5.1)
-        if: matrix.platform == 'windows-latest'
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-smoke-summary.ps1
-        shell: bash
-
-      - name: SDK↔runner contract smoke (direct-exe)
-        if: matrix.platform == 'windows-latest'
-        env:
-          QONTINUI_ALLOW_NO_DB: "1"
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/contract-smoke.ps1 -DirectExe target/debug/qontinui-runner.exe -Profile ci -SdkTypesPath ../ui-bridge/packages/ui-bridge/src/server/types.ts
-        shell: bash
-
-      # Self-hosted Windows only, and always(): the smoke tears down its own
-      # process tree (Stop-ProcessTree walks Win32_Process.ParentProcessId down
-      # from the runner pid), but a WebView2 host whose parent has already exited
-      # is no longer reachable from that walk, and on a PERSISTENT runner account
-      # it would hold the next job's target/debug/qontinui-runner.exe open. The
-      # same matcher the prep action runs (one script, parse-checked by
-      # powershell-parse.yml): only processes of this job's account, a
-      # qontinui-runner.exe under this workspace or the target behind its
-      # junction, and the msedgewebview2.exe hosts whose command line names it.
-      # Non-fatal here: a survivor is the HOST's problem, annotated as an ::error,
-      # and the next job's prep step stops it again or fails naming the runner.
-      - name: "Self-hosted Windows: stop the smoke's leftover runner and WebView2 processes"
-        if: always() && steps.windows_prep.outcome == 'success'
-        continue-on-error: true
-        shell: pwsh -NoProfile -NonInteractive -Command ". '{0}'"
-        run: |
-          & ./scripts/ci/stop-leftover-processes.ps1 -Workspace $env:GITHUB_WORKSPACE -TargetRoot "$env:QONTINUI_CI_TARGET" -Why 'this job'
-          exit $LASTEXITCODE
-
       # Plan 2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment,
       # Phase 2 (D5): the hermetic proof that a CI-node provisioning child —
       # entered through `ci_node::tools::provision`, the function a dispatch
@@ -2649,9 +2581,12 @@ jobs:
       #
       # POSITION: after every step that runs Python. `setup-python` changes
       # what `python3`/`python` resolve to, PATH and, on Linux,
-      # `LD_LIBRARY_PATH` for every LATER step, so these two sit below the
-      # windows contract smoke as well, whose runner boot could start a
-      # Python. `Report this job's resources` stays last.
+      # `LD_LIBRARY_PATH` for every LATER step, so these two sit below every
+      # step of this job that could start a Python. (The windows contract
+      # smoke, whose runner boot could, moved to `clippy-windows` in plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+      # Phase 6; that job runs no setup-python.) `Report this job's
+      # resources` stays last.
       #
       # POOLS: hosted runners only, until a self-hosted pool is MEASURED able
       # to run `setup-python` (or to supply its own Python 3 with venv); an
@@ -2743,8 +2678,10 @@ jobs:
       # ones the pre-build step above records/starts (absent on Windows,
       # which the script reads as "nothing measured"). `build_outcome` is the
       # outcome of the job's heavy compile+test work, so BOTH Rust halves AND
-      # the Tauri debug build (a third full compile+link on both legs) are
-      # passed and the script combines them (any failure wins).
+      # the Tauri debug build (a third full compile+link, on the ubuntu leg
+      # only since Phase 6; `skipped` on the windows leg, which the script
+      # ranks below any outcome that ran) are passed and the script combines
+      # them (any failure wins).
       #
       # It is the LAST step of the job, deliberately: the anon sampler keeps
       # running until this step stops it, so the peak covers every heavy step
@@ -2795,12 +2732,22 @@ jobs:
   # Windows clippy, split OUT of what was then the matrix `test` job (its
   # windows leg is now `test-windows`) so it no longer sits on
   # the windows `test` critical path (~12 min saved there — clippy was the 3rd
-  # full compile on that leg). It runs in PARALLEL with `test`, and since it
-  # only compiles-to-lint (no test run, no tauri build) it finishes well before
-  # the windows test leg, so it is off the critical path. It also carries the
-  # windows release-profile sidecar build (`Release-profile build of the
+  # full compile on that leg). It runs in PARALLEL with `test`. It also carries
+  # the windows release-profile sidecar build (`Release-profile build of the
   # sidecar bins`), moved here off the windows test leg for the same reason;
   # see the comment on the `test` job's `Build Tauri app (development)`.
+  #
+  # Since plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+  # Phase 6 it ALSO carries the windows Tauri debug build, its exe assert and
+  # the SDK↔runner contract smoke (moved off `test (windows-latest)`, see the
+  # comment at `Build Tauri app (development)` below). The rule that let it:
+  # this job must stay more than 10 min under its own `timeout-minutes`, and
+  # the longer of the two windows jobs must get shorter. Projected over the 14
+  # successful ci.yml runs of 2026-12-23..25 by moving each run's own Tauri
+  # build and smoke minutes: the longer job drops in every one of them (by
+  # 13.4 min at least), and `test (windows-latest)` stays the longer one in 13;
+  # in run 51755334210 (clippy step 47.7 min) this job would be ~84 min
+  # against ~76, down from a 98.2 min test leg.
   #
   # WHY a separate job rather than just dropping windows clippy: this repo has
   # substantial #[cfg(windows)] code (win32 session / terminal / junction
@@ -2823,6 +2770,19 @@ jobs:
     if: ${{ !cancelled() }}
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
+    # Sized 2026-12-14 for plan
+    # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 6,
+    # by the method below (a p90 job estimate x 1.5): the worst observed main
+    # `Clippy (windows)` job, 39.1 min (Phase 1 main sample, range 21.8-39.1,
+    # median 32.5), standing in for its p90 at one sample of the new shape,
+    # + 28.3 min `Build Tauri app (development)` + 1.0 min contract smoke
+    # (both run 49298867727) + ~3 min for the restore-only cache, the exe
+    # assert, the PS 5.1 checks and the report = ~71 min; x 1.5 = 106.5,
+    # rounded up to 107. That keeps 36 min of margin over the ~71 min worst
+    # case (the plan's stop rule needs > 10), and 44 min over the one measured
+    # 63.3 min run. ceil(63.28 x 1.5) = 95 was the rule's floor, not the size.
+    # The derivation it replaced, kept so the arithmetic stays checkable:
+    #
     # Default-target clippy, 23 successful runs 2026-10-22..10-25 on commits now
     # on main (push and pull_request events; GraphQL check-run timings): job p50
     # 14.9m, p90 17.2m, max 17.8m (Clippy check step p50 11.9m, max 14.0m).
@@ -2834,22 +2794,31 @@ jobs:
     # are free on this public repo, but the longer job holds a windows slot
     # against the org's shared hosted-job concurrency cap for ~13 min more.
     # Previously unbounded, i.e. GitHub's 360-minute default.
-    # Raised 60 -> 82 when this job took over the windows release-profile
-    # sidecar build (plan 2026-12-13-runner-ci-release-profile-evidence-
-    # without-the-sidecar-release-build): this job's own cache holds no release
-    # rlibs until main saves one, so the first runs compile that tree cold
-    # (~15 min, plan estimate). ceil((39.1m measured max, 2026-12-14 7-run
-    # baseline, + 15m) x 1.5) = 82. Re-sized from the measured cold run.
-    timeout-minutes: 82
+    # Re-sized 2026-12-25 when Phase 6 was replayed onto a main whose copy of
+    # this job already carries the release-profile sidecar build (plan
+    # 2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build,
+    # which had set 82): the longest of the 14 successful runs of
+    # 2026-12-23..25 with that build in the job, 62.0 min (run 51755334210;
+    # p90 46.5, median 39.7) + the 28.3 min Tauri build + 1.1 min contract
+    # smoke + ~3 min as above = ~94.4 min; x 1.5 = 141.6, rounded up to 142.
+    # The job itself has not run in this combined shape on main yet.
+    timeout-minutes: 142
     steps:
       - uses: actions/checkout@v5
 
       # Self-hosted Windows pool only: the shared host preparation (sibling
       # cleanup, preflight, compile caps, the persistent ./target junction);
-      # see the `test` job's step of the same name.
+      # see the `test` job's step of the same name. `id: windows_prep` gates
+      # the post-smoke process stop below (nothing destructive runs on an
+      # account this step refused), and `require-webview2` refuses a host
+      # without WebView2, which the contract smoke renders through, rather
+      # than let the smoke fail as if the PR broke it (both since Phase 6).
       - name: "Self-hosted Windows: sibling cleanup, host preflight, compile caps and the persistent target"
+        id: windows_prep
         if: runner.environment == 'self-hosted' && runner.os == 'Windows'
         uses: ./.github/actions/self-hosted-windows-prep
+        with:
+          require-webview2: "true"
 
       # Rust path-dep on ../../qontinui-schemas/rust + the SDK↔runner manifest
       # diff test read; same rationale as the `test` job's sibling checkout,
@@ -2916,6 +2885,30 @@ jobs:
           # runner PR #792 fixes for the `test` job's cache).
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # RESTORE-ONLY: the `test` job's dependency cache, for `Build Tauri app
+      # (development)` below (plan
+      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+      # Phase 6). The cache above holds clippy/check metadata, not debug
+      # codegen, so without this the Tauri build would codegen the whole
+      # dependency graph cold. Measured with it (run 49298867727): the build
+      # compiled only the workspace, vendored and `tauri*` crates (46
+      # `Compiling` lines) in 28.3 min, as it does inside `test`. The key is
+      # `shared-key: "test"` (rust-cache adds the OS, so this restores the
+      # windows leg's entry), and it NEVER saves: `test` already saves that
+      # entry from main. Hosted only, like the cache above: a self-hosted
+      # registration keeps a persistent target instead.
+      # The key is spelled UNQUOTED on purpose (the same YAML string):
+      # published-parity.yml's door greps for the QUOTED line to prove the
+      # `test` legs still SAVE under this key, and a restore-only copy must not
+      # be able to satisfy that grep after the saving line is gone.
+      - name: Restore the test job's Rust cache (restore-only, for the Tauri build)
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: test
+          save-if: false
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
@@ -2958,12 +2951,144 @@ jobs:
         run: npm run bundle:profile-sidecar
         shell: bash
 
+      # PLAN 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+      # PHASE 6. The windows Tauri build, its exe assert and the SDK↔runner
+      # contract smoke moved here from the `test-steps` anchor, so they no
+      # longer sit on `test (windows-latest)`, the longest required leg. The
+      # ubuntu leg keeps its own Tauri build. Measured before the move (run
+      # 49298867727, hosted windows-latest, a copy of this job with these
+      # steps): `Build Tauri app (development)` 28.3 min with its dependencies
+      # WARM from the restore-only `test` cache above, contract smoke 1.0 min
+      # (205/205), the two PS 5.1 checks 0.07 min. A windows Tauri build or
+      # smoke failure now reds `Clippy (windows)` instead of
+      # `test (windows-latest)`; both are required contexts.
+      #
+      # The build step is the `test` job's, unchanged: the reasons for
+      # `--debug --no-bundle` and for `--config src-tauri/tauri.ci.conf.json`
+      # (the hook emptied: the frontend comes from `Build frontend`, the
+      # release sidecar build is its own step above) are in that job's comment,
+      # and `the_release_sidecar_build_runs_once_per_os_on_every_candidate`
+      # pins both copies. `Build frontend` above produced the `dist/` it embeds.
+      - name: Build Tauri app (development)
+        id: tauri_build
+        run: |
+          touch "$RUNNER_TEMP/tauri-build-start"
+          pnpm run tauri build --debug --no-bundle --config src-tauri/tauri.ci.conf.json
+        shell: bash
+
+      # The contract smoke below runs the exe this build wrote. Prove the build
+      # itself produced it: present, non-empty, and written after the build
+      # step started (not a stale exe from a cache, or from the persistent
+      # target a self-hosted registration keeps). The `test` job's twin
+      # carries the latent-hazard note on that check.
+      - name: Assert the Tauri build wrote the runner exe
+        run: |
+          exe=target/debug/qontinui-runner
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          if [ ! -s "$exe" ]; then
+            echo "::error title=Tauri build wrote no exe::$exe is missing or empty after Build Tauri app (development)."
+            exit 1
+          fi
+          if [ ! "$exe" -nt "$RUNNER_TEMP/tauri-build-start" ]; then
+            echo "::error title=Tauri build exe is stale::$exe is older than the Build Tauri app (development) step's start."
+            exit 1
+          fi
+          ls -l "$exe"
+        shell: bash
+
+      # Probe 2b's verdict logic (per-action `effect` round-trip), mutation-
+      # tested with no runner. ~1s, and a broken verdict should fail before a
+      # full exe boot, so it runs ahead of the smoke. The verdict
+      # library was fixed for Windows PowerShell 5.1 in #1460, which landed
+      # after this branch was first cut -- this rebuild picks that up.
+      - name: Contract-smoke effect-probe verdict (PS 5.1)
+        # `-NoProfile -ExecutionPolicy Bypass` (here and on the two smoke steps
+        # below). Bypass: a no-op on hosted and on Windows Server (RemoteSigned),
+        # but a Windows CLIENT host's default policy (Restricted) refuses `-File`.
+        # NoProfile: a self-hosted account persists between jobs, and a profile
+        # one job wrote must not run inside the next.
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-effect-probe.ps1
+        shell: bash
+
+      # Guards the smoke's own REPORTING before we trust a word of it. The
+      # summary once printed "193 pass / 193 total, 8 skip" + "fail=" on a run
+      # with a genuinely failing probe (runner#1008, job 92967302466): PS 5.1's
+      # scalar `Count` adapter does not cover PSCustomObject, so a Where-Object
+      # matching exactly ONE row yielded $null. Only the exit code told the
+      # truth, and the summary is the half a human reads.
+      #
+      # `powershell -File`, NOT `pwsh`, and deliberately so: the bug is specific
+      # to Windows PowerShell 5.1, which is the interpreter the smoke step below
+      # actually runs under. On pwsh 7 these assertions would pass against code
+      # that still breaks the real gate.
+      #
+      # Ordered BEFORE the smoke: it takes ~1s and needs no runner, so a broken
+      # harness fails here instead of after a full exe boot + 198 route probes.
+      - name: Contract-smoke summary invariants (PS 5.1)
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-smoke-summary.ps1
+        shell: bash
+
+      # SDK↔runner behavior-contract gate. Boots the just-built debug exe
+      # supervisor-free (`-DirectExe`), walks every UI_BRIDGE_ROUTES entry from
+      # the sibling ui-bridge clone, and asserts the shape contracts the offline
+      # manifest tests can't see. Windows-only: the runner is Windows-primary
+      # and the WebView2 render `uiBridgeIpcObserved:true` needs is a Windows
+      # surface.
+      # Reuses `target/debug/qontinui-runner.exe` from `Build Tauri app
+      # (development)` above
+      # (built from src-tauri, so `.cargo/config.toml`'s /STACK:8388608 applies
+      # — no separate cargo build, no 0xc00000fd stack-overflow). `-Profile ci`
+      # skips the two model-loading routes (extract/describe) that need
+      # llama-swap, absent in CI. This step doubles as the Phase-0 WebView2
+      # probe: if it fails at WebView2 init, the fallback is a parallel hosted
+      # windows job (per the plan), not a blocker for the script mode.
+      #
+      # DB-LESS BOOT (QONTINUI_ALLOW_NO_DB=1): the runner used to HARD-PANIC at
+      # main.rs:419 when it couldn't reach PostgreSQL, so the `test` job previously
+      # compiled pgvector from source and stood up a local PG cluster (~highest-
+      # variance step in the gate) just to let the runner boot for a route-shape
+      # smoke that needs no DB *rows*. The runner now supports a flag-gated
+      # degraded boot: with QONTINUI_ALLOW_NO_DB=1 it builds an unverified PG
+      # pool, skips connectivity + self-provision, and serves a clean 503 on the
+      # known DB-backed routes (crate::mcp::pg_guard) while the control/vision/
+      # contract surfaces stay fully functional. The contract smoke walks those
+      # surfaces, so no database is provisioned here at all. Prod is unaffected:
+      # without the flag the runner still fail-fasts on an unreachable PG.
+      # See plans/2026-06-07-runner-degraded-no-db-boot-and-dbless-ci.md.
+      - name: SDK↔runner contract smoke (direct-exe)
+        env:
+          QONTINUI_ALLOW_NO_DB: "1"
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/contract-smoke.ps1 -DirectExe target/debug/qontinui-runner.exe -Profile ci -SdkTypesPath ../ui-bridge/packages/ui-bridge/src/server/types.ts
+        shell: bash
+
+      # Self-hosted Windows only, and always(): the smoke tears down its own
+      # process tree (Stop-ProcessTree walks Win32_Process.ParentProcessId down
+      # from the runner pid), but a WebView2 host whose parent has already exited
+      # is no longer reachable from that walk, and on a PERSISTENT runner account
+      # it would hold the next job's target/debug/qontinui-runner.exe open. The
+      # same matcher the prep action runs (one script, parse-checked by
+      # powershell-parse.yml): only processes of this job's account, a
+      # qontinui-runner.exe under this workspace or the target behind its
+      # junction, and the msedgewebview2.exe hosts whose command line names it.
+      # Non-fatal here: a survivor is the HOST's problem, annotated as an ::error,
+      # and the next job's prep step stops it again or fails naming the runner.
+      - name: "Self-hosted Windows: stop the smoke's leftover runner and WebView2 processes"
+        if: always() && steps.windows_prep.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh -NoProfile -NonInteractive -Command ". '{0}'"
+        run: |
+          & ./scripts/ci/stop-leftover-processes.ps1 -Workspace $env:GITHUB_WORKSPACE -TargetRoot "$env:QONTINUI_CI_TARGET" -Why 'this job'
+          exit $LASTEXITCODE
+
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 2:
       # the same per-job resource report as the `test` job's (see
       # `Report this job's resources` there). This job compiles the whole
       # runner crate on a hosted Windows runner — the other heavy Windows
-      # Rust compile — so its commit peak is a requirement sample too.
-      # `build_outcome` is the clippy step's: this job's heavy work.
+      # Rust compile — and since Phase 6 also builds and links the Tauri
+      # debug exe, so its commit peak is a requirement sample too.
+      # `build_outcome` combines this job's two heavy steps, the clippy check
+      # and the Tauri build (any failure wins). It stays the LAST step, below
+      # the Tauri build, so the peak and the disk floor cover it.
       - name: Report this job's resources
         if: always()
         continue-on-error: true
@@ -2971,6 +3096,7 @@ jobs:
         run: |
           bash scripts/ci/resource-report.sh \
             --build-outcome "${{ steps.clippy.outcome }}" \
+            --build-outcome "${{ steps.tauri_build.outcome }}" \
             --disk-path "$GITHUB_WORKSPACE"
 
   # ── Does this change reach the holder crates? ───────────────────────────

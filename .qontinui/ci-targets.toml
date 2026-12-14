@@ -143,8 +143,11 @@ observes = [
 # Clippy (windows): pnpm build (dist for generate_context!; vite.config.ts
 # imports scripts/frontend-provenance.mjs) + cargo clippy --all-targets + the
 # windows release-profile sidecar build (`npm run bundle:profile-sidecar`,
-# scripts/bundle-profile-sidecar.mjs; moved here off test-windows).
-# Whole tree: the vite build's Tailwind scan (header).
+# scripts/bundle-profile-sidecar.mjs; moved here off test-windows), and since
+# plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+# Phase 6 the windows `tauri build --debug` plus the SDK↔runner contract smoke
+# (which reads ../ui-bridge and scripts/**). Whole tree: the vite build's
+# Tailwind scan (header).
 name = "clippy-windows"
 observes = [
   "**",
