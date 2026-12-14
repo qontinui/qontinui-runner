@@ -101,12 +101,14 @@ def check(
         name = norm(pkg["name"])
         markers = pkg.get("markers")
         pkg_groups = set(pkg.get("groups", ["main"]))
+        in_groups = pkg_groups & groups
         all_versions.setdefault(name, set()).add(pkg["version"])
-        if _applies(markers, pkg_groups, env):
+        # Select by the requested groups; an entry in none of them is judged
+        # by its own groups (it may still be installed, e.g. by another sync).
+        if _applies(markers, in_groups or pkg_groups, env):
             selected_versions.setdefault(name, set()).add(pkg["version"])
         if pkg.get("source", {}).get("type") in ("directory", "file"):
             path_deps.add(name)
-        in_groups = pkg_groups & groups
         if in_groups and _applies(markers, in_groups, env):
             required.add(name)
     locked = {
