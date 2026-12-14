@@ -104,3 +104,22 @@ def test_poetry_empty_marker_never_applies():
     assert avml.check(lock, {}, {"ml"}, LINUX) == [
         "tabled: locked 1.0 but not installed"
     ]
+
+
+def test_duplicate_name_is_checked_against_this_platforms_entry():
+    # python-bridge/poetry.lock lists cuda-bindings twice: 12.9.7 for linux
+    # and 13.5.0 behind a marker linux never satisfies. Whichever comes last
+    # in the file must not decide the expected version.
+    lock = {"package": [
+        {"name": "cuda-bindings", "version": "12.9.7", "groups": ["main"],
+         "markers": 'sys_platform == "linux"'},
+        {"name": "cuda-bindings", "version": "13.5.0", "groups": ["main"],
+         "markers": {"main": 'sys_platform != "linux"'}},
+    ]}
+    assert avml.check(lock, {"cuda-bindings": "12.9.7"}, {"main"}, LINUX) == []
+    assert avml.check(lock, {"cuda-bindings": "13.5.0"}, {"main"}, LINUX) == [
+        "cuda-bindings: installed 13.5.0, lock 12.9.7"
+    ]
+    assert avml.check(lock, {}, {"main"}, LINUX) == [
+        "cuda-bindings: locked 12.9.7 but not installed"
+    ]
