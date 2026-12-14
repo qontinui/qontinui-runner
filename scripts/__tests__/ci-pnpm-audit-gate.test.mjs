@@ -25,11 +25,13 @@ import {
   auditableManifest,
   lockPackageCount,
   escapeAnnotation,
+  logLine,
   parseAudit,
   parseWaivers,
   printable,
   resolveBase,
   runGate,
+  summaryBlock,
 } from "../ci-pnpm-audit-gate.mjs";
 
 const NOW = new Date("2026-12-05T12:00:00Z");
@@ -817,5 +819,38 @@ test("an .npmrc key carrying a lone CR is printed through printable()", () => {
   const w = warnings.find((x) => x.startsWith(".npmrc"));
   assert.ok(w, "an .npmrc warning is raised");
   assert.ok(!w.includes(String.fromCharCode(13)));
+});
+
+const CR = String.fromCharCode(13);
+const BACKTICKS = "`".repeat(3);
+
+test("logLine() turns every control character into ?, so no value inside a line starts a line of its own", () => {
+  assert.equal(logLine("ok line"), "ok line");
+  assert.equal(logLine("a" + NL + "::add-mask::x" + CR), "a?::add-mask::x?");
+});
+
+test("a waivers file whose JSON error quotes a workflow command reaches the log as one line", () => {
+  const r = runGate(unchanged(report(), "[" + NL + "::add-mask::FAIL").deps);
+  assert.equal(r.exitCode, EXIT.noVerdict);
+  assert.equal(r.verdict, "waivers-unreadable");
+  const physical = r.lines.map(logLine).join(NL).split(NL);
+  assert.ok(physical.every((l) => !l.trimStart().startsWith("::")), physical.join(" | "));
+});
+
+test("summaryBlock() fences the lines with more backticks than any run inside them", () => {
+  const plain = summaryBlock(["a", "b"]);
+  assert.ok(plain.includes(NL + BACKTICKS + NL + "a" + NL + "b" + NL + BACKTICKS + NL));
+  const hostile = summaryBlock([BACKTICKS + " closes?", "x" + NL + "y"]);
+  const fence = "`".repeat(4);
+  assert.ok(hostile.includes(NL + fence + NL + BACKTICKS + " closes?" + NL + "x?y" + NL + fence + NL));
+});
+
+test("a long registry version range is printed whole, not cut at the default cap", () => {
+  const range = Array.from({ length: 30 }, (_, i) => ">=" + i + ".0.0 <" + i + ".9.9").join(" || ");
+  assert.ok(range.length > 300);
+  const a = advisory(1, "ws", "high", { vulnerable_versions: range, patched_versions: range });
+  const r = runGate(unchanged(report(a)).deps);
+  assert.equal(r.exitCode, EXIT.absolute);
+  assert.ok(r.lines.some((l) => l.includes("vulnerable " + range + "  patched " + range)));
 });
 
