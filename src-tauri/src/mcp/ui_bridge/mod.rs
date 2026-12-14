@@ -608,7 +608,13 @@ mod manifest_drift_tests {
             // Body starts at end of the matched prefix; scan forward up to
             // 400 bytes (largest known route body has 3 chained methods).
             let body_start = cap.get(0).unwrap().end();
-            let body_end = (body_start + 400).min(src.len());
+            let mut body_end = (body_start + 400).min(src.len());
+            // Byte arithmetic: back off to a char boundary so a multi-byte
+            // character (e.g. `↔` in a doc comment) straddling the cut does
+            // not panic the slice below.
+            while !src.is_char_boundary(body_end) {
+                body_end -= 1;
+            }
             let body = &src[body_start..body_end];
             // Stop at first balanced ")" — for our purposes, the next ".route("
             // delimiter is a safe upper bound, and we only care about methods
