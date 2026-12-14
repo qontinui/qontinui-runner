@@ -25,6 +25,7 @@ import {
   auditableManifest,
   lockPackageCount,
   escapeAnnotation,
+  exitForError,
   logLine,
   parseAudit,
   parseWaivers,
@@ -192,7 +193,7 @@ test("absolute arm: a waiver for the same GHSA on a different package does not c
   const h = unchanged(report(advisory(1, "ws", "high")), [{ ghsa: G.a, package: "not-ws", reason: "r", expires: daysAhead(5) }]);
   const r = runGate(h.deps);
   assert.equal(r.exitCode, EXIT.absolute);
-  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("covers no aged advisory")));
+  assert.ok(r.annotations.some((a) => a.startsWith("::warning") && a.includes("covers no advisory")));
 });
 
 test("a waiver more than 30 days out fails the gate itself", () => {
@@ -897,14 +898,32 @@ test("summaryBlock() survives a very large number of backtick runs", () => {
   assert.ok(block.startsWith("### pnpm audit gate"));
 });
 
+/** Does this Node's JSON.parse error quote `needle` from the source? (V8 quotes ~10 characters; older V8 none.) */
+function jsonErrorQuotes(text, needle) {
+  try {
+    JSON.parse(text);
+    return false;
+  } catch (e) {
+    return e.message.includes(needle);
+  }
+}
+
 test("e2e (any OS): a waivers file whose JSON error quotes a workflow command prints it as no command", () => {
-  const r = runCli([], { waivers: "[" + NL + "::add-mask::FAIL" + NL + "##[add-mask]FAIL", summary: true });
-  assert.equal(r.status, EXIT.noVerdict, r.stdout);
-  const physical = r.stdout.split(/\r?\n/);
-  assert.ok(physical.some((l) => l.includes("waivers") || l.includes("not JSON")), r.stdout);
-  assert.ok(physical.every((l) => !l.trimStart().startsWith("::add-mask") && !l.includes("##[")), r.stdout);
-  assert.ok(r.summary && r.summary.startsWith("### pnpm audit gate"), String(r.summary));
-  assert.ok(!r.summary.includes("##["), r.summary);
+  // Two files, because V8 quotes only the first ~10 characters of the source:
+  // one puts a `::` command on its own line, one starts with a legacy `##[` command.
+  for (const [waivers, needle, inert] of [
+    ["[" + NL + "::add-mask::FAIL", "::add-mask", "?::add-mask"],
+    ["##[add-mask]FAIL", "##[add-mas", "##?[add-mas"],
+  ]) {
+    const r = runCli([], { waivers, summary: true });
+    assert.equal(r.status, EXIT.noVerdict, r.stdout);
+    const physical = r.stdout.split(/\r?\n/);
+    assert.ok(physical.every((l) => !l.trimStart().startsWith("::add-mask") && !l.includes("##[")), r.stdout);
+    assert.ok(r.summary && r.summary.startsWith("### pnpm audit gate"), String(r.summary));
+    assert.ok(!r.summary.includes("##["), r.summary);
+    // Not vacuous: where this Node quotes the source, the quoted command is IN the output, made inert.
+    if (jsonErrorQuotes(waivers, needle)) assert.ok(r.stdout.includes(inert), `${inert} not in: ${r.stdout}`);
+  }
 });
 
 test("e2e: a waiver reason carrying a legacy ##[ command is printed inert", { skip: E2E_SKIP }, () => {
@@ -916,3 +935,25 @@ test("e2e: a waiver reason carrying a legacy ##[ command is printed inert", { sk
   assert.ok(!r.stdout.includes("##[") && !r.summary.includes("##["), r.stdout);
 });
 
+test("a waiver written ahead of an in-grace advisory's aging counts as used, and the warning says so", () => {
+  const expires = daysAhead(20);
+  const a = advisory(1, "ws", "high", { created: daysAgo(2) });
+  const r = runGate(unchanged(report(a), [{ ghsa: G.a, package: "ws", reason: "fix lands next week", expires }]).deps);
+  assert.equal(r.exitCode, EXIT.pass);
+  assert.ok(!r.annotations.some((x) => x.includes("covers no advisory")), r.annotations.join(" | "));
+  assert.ok(r.annotations.some((x) => x.includes(`waiver ${G.a} covers it until ${expires}`)), r.annotations.join(" | "));
+});
+
+test("a waiver's GHSA id is matched case-insensitively, as it is validated", () => {
+  const a = advisory(1, "ws", "high", { ghsa: G.c, created: daysAgo(30) });
+  const upper = G.c.toUpperCase();
+  assert.notEqual(upper, G.c);
+  const r = runGate(unchanged(report(a), [{ ghsa: upper, package: "ws", reason: "not reachable", expires: daysAhead(10) }]).deps);
+  assert.equal(r.exitCode, EXIT.pass, r.lines.join(" | "));
+});
+
+test("exitForError(): 2 only for a usage error, 1 (no verdict) for anything else", () => {
+  assert.equal(exitForError(new GateUsageError("x")), EXIT.usage);
+  assert.equal(exitForError(new TypeError("x")), EXIT.noVerdict);
+  assert.equal(exitForError(new Error("git show failed")), EXIT.noVerdict);
+});

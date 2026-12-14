@@ -131,7 +131,8 @@ const MAX_PATHS_SHOWN = 3;
 const TRUNK_BRANCHES = new Set(["main", "develop"]);
 const MAIN_REFSPEC = "+refs/heads/main:refs/remotes/origin/main";
 const MAIN_REF = "refs/remotes/origin/main";
-const GHSA_RE = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
+// Case-insensitive, as the matchers that compare a waiver with an advisory are.
+const GHSA_RE = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** An npm package name, optionally scoped. */
 const NPM_NAME_RE = /^(@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/i;
@@ -190,6 +191,16 @@ function withoutBom(text) {
 export class AuditUnreadable extends Error {}
 /** A usage-class failure: bad rev, unresolvable BASE. Exit 2. */
 export class GateUsageError extends Error {}
+
+/**
+ * The exit code for an exception that escaped the gate: 2 (usage / BASE
+ * unresolved) only for a GateUsageError, which is what 2 is documented to
+ * mean; anything else (a git read that failed, a report of an unexpected
+ * shape) is 1, no verdict. Either way the run fails closed.
+ */
+export function exitForError(e) {
+  return e instanceof GateUsageError ? EXIT.usage : EXIT.noVerdict;
+}
 
 /** Is this severity one the gate judges (high, critical, or unrecognised)? */
 export const isJudged = (severity) => !IGNORED_SEVERITIES.has(severity);
@@ -423,8 +434,11 @@ export function graceEndsAt(a) {
  * Pure: the ABSOLUTE arm over HEAD's advisories.
  *   failing — judged, past its grace window (or created unreadable), not waived
  *   inGrace — judged, inside its grace window (graceEndsAt; warnings)
+ *   graceWaivers — Map of an inGrace advisory to the valid waiver that will
+ *                  cover it once it ages (the waiver counts as used)
  *   waived  — judged, aged, covered by a valid waiver
- *   unusedWaivers — valid waivers that cover nothing at HEAD (warnings)
+ *   unusedWaivers — valid waivers that cover nothing at HEAD, aged or in
+ *                   grace (warnings)
  *   expiredWaivers — expired waivers (warnings: they cover nothing, so an
  *                    advisory one used to cover is in `failing` on its own)
  * A bad waiver (waivers.problems) fires the arm on its own; an expired one does not.
@@ -433,14 +447,20 @@ export function absoluteArm(head, waivers, now) {
   const failing = [];
   const inGrace = [];
   const waived = [];
+  const graceWaivers = new Map();
   const used = new Set();
   for (const a of [...head.values()].filter((x) => isJudged(x.severity)).sort(bySeverity)) {
+    const w = waivers.valid.find((x) => x.ghsa.toLowerCase() === a.advisoryId.toLowerCase() && x.package === a.module);
     const end = graceEndsAt(a);
     if (end !== null && now.getTime() <= end) {
       inGrace.push(a);
+      // A waiver written ahead of the grace window's end is needed, not unused.
+      if (w) {
+        used.add(w);
+        graceWaivers.set(a, w);
+      }
       continue;
     }
-    const w = waivers.valid.find((x) => x.ghsa.toLowerCase() === a.advisoryId.toLowerCase() && x.package === a.module);
     if (w) {
       used.add(w);
       waived.push({ advisory: a, waiver: w });
@@ -450,7 +470,16 @@ export function absoluteArm(head, waivers, now) {
   }
   const unusedWaivers = waivers.valid.filter((w) => !used.has(w));
   const expiredWaivers = waivers.expired ?? [];
-  return { failing, inGrace, waived, unusedWaivers, expiredWaivers, problems: waivers.problems, fired: failing.length > 0 || waivers.problems.length > 0 };
+  return {
+    failing,
+    inGrace,
+    graceWaivers,
+    waived,
+    unusedWaivers,
+    expiredWaivers,
+    problems: waivers.problems,
+    fired: failing.length > 0 || waivers.problems.length > 0,
+  };
 }
 
 function ageNote(now) {
@@ -494,10 +523,12 @@ export function decide({ diff, absolute, head, now, diffSkippedWhy }) {
   for (const p of absolute.problems) annotations.push(`::error title=pnpm audit gate (absolute arm)::bad waiver: ${p}`);
   for (const a of absolute.inGrace) {
     const left = Math.max(0, Math.ceil((graceEndsAt(a) - now.getTime()) / DAY_MS));
-    annotations.push(`::warning title=pnpm audit gate::${a.severity} ${a.advisoryId} in ${a.module} fails this gate in ${left} day(s) unless fixed or waived (advisory dated ${advisoryDate(a).slice(0, 10)})`);
+    const w = absolute.graceWaivers?.get(a);
+    const outcome = w ? `ages in ${left} day(s); waiver ${w.ghsa} covers it until ${w.expires}` : `fails this gate in ${left} day(s) unless fixed or waived`;
+    annotations.push(`::warning title=pnpm audit gate::${a.severity} ${a.advisoryId} in ${a.module} ${outcome} (advisory dated ${advisoryDate(a).slice(0, 10)})`);
   }
   for (const w of absolute.unusedWaivers) {
-    annotations.push(`::warning title=pnpm audit gate::waiver ${w.ghsa} (${w.package}) covers no aged advisory at HEAD; delete it from ${WAIVERS_FILE}`);
+    annotations.push(`::warning title=pnpm audit gate::waiver ${w.ghsa} (${w.package}) covers no advisory at HEAD; delete it from ${WAIVERS_FILE}`);
   }
   for (const w of absolute.expiredWaivers ?? []) {
     const still = absolute.failing.some((a) => a.advisoryId.toLowerCase() === w.ghsa.toLowerCase() && a.module === w.package);
@@ -862,8 +893,12 @@ export function resolveBase(ctx, git, log = () => {}) {
 
 // ---------------------------------------------------------------- real I/O
 
+/** Bounds on the gate's child processes: a hang fails the run (as UNKNOWN) instead of holding the job to its timeout. */
+const GIT_TIMEOUT_MS = 5 * 60 * 1000;
+const AUDIT_TIMEOUT_MS = 3 * 60 * 1000;
+
 function git(args, opts = {}) {
-  return spawnSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, ...opts });
+  return spawnSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL", ...opts });
 }
 
 function gitResolveRev(rev) {
@@ -873,7 +908,7 @@ function gitResolveRev(rev) {
 
 function gitReadFile(rev, path) {
   if (git(["cat-file", "-e", `${rev}:${path}`]).status !== 0) return null;
-  return execFileSync("git", ["show", `${rev}:${path}`], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  return execFileSync("git", ["show", `${rev}:${path}`], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
 }
 
 const realGit = {
@@ -932,6 +967,9 @@ function pnpmAudit(files) {
       maxBuffer: 256 * 1024 * 1024,
       shell: process.platform === "win32",
       env: auditEnv(process.env, root),
+      // A stalled registry connection surfaces as res.error, which the caller treats as unreadable and retries.
+      timeout: AUDIT_TIMEOUT_MS,
+      killSignal: "SIGKILL",
     });
     return { stdout: res.stdout, error: res.error };
   } finally {
@@ -990,7 +1028,7 @@ function main(argv) {
     result = runGate({ base, head: values.head, resolveRev: gitResolveRev, readFile: gitReadFile, audit: pnpmAudit, log: say });
   } catch (e) {
     say(escapeAnnotation(`::error title=pnpm audit gate::${e.message}`));
-    return EXIT.usage;
+    return exitForError(e);
   }
   for (const l of result.lines) say(l);
   for (const a of result.annotations) say(escapeAnnotation(a));
