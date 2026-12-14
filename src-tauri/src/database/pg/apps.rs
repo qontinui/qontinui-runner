@@ -830,9 +830,20 @@ mod tests {
         );
     }
 
+    // ---- insert_app's pre-database rejections (no server) ----
+    //
+    // `insert_app` validates the slug and the repo root BEFORE it takes a
+    // connection, so these run on `PgDb::new_noop_for_test` — a pool whose
+    // every checkout fails — rather than a fresh harness database. On that pool
+    // a rejection that moved after the checkout (or was dropped) surfaces as
+    // the pool-error `InvalidRepoRoot { repo_root: "(pg pool error) …" }`
+    // instead, so each test pins the variant AND its payload.
+
     #[tokio::test]
     async fn register_app_with_invalid_slug_returns_invalid_app_id() {
-        let pg = PgDb::new_for_test().await;
+        let pg = PgDb::new_noop_for_test();
+        // An EXISTING repo root, so a slug that slipped past validation would
+        // reach the (failing) pool rather than the repo-root rejection.
         let tmp = tempfile::tempdir().unwrap();
         let mut req = register_request("ignored", &tmp);
         req.app_id = "Has_Underscore_And_Caps".into();
@@ -840,33 +851,38 @@ mod tests {
             .insert_app(&req)
             .await
             .expect_err("invalid slug must reject");
-        assert!(
-            matches!(err, AppError::InvalidAppId { .. }),
-            "expected InvalidAppId; got {:?}",
-            err
-        );
+        match err {
+            AppError::InvalidAppId { app_id } => assert_eq!(app_id, "Has_Underscore_And_Caps"),
+            other => panic!("expected InvalidAppId; got {:?}", other),
+        }
     }
 
     #[tokio::test]
     async fn register_app_with_missing_repo_root_returns_invalid_repo_root() {
-        let pg = PgDb::new_for_test().await;
+        let pg = PgDb::new_noop_for_test();
         let app_id = unique_app_id("missing-root");
         let bogus_root = format!(
             "{}/does/not/exist/{}",
             std::env::temp_dir().display(),
             app_id
         );
-        let req =
-            RegisterAppRequest::new(app_id.clone(), bogus_root, "http://localhost:3001", "Test");
+        let req = RegisterAppRequest::new(
+            app_id.clone(),
+            bogus_root.clone(),
+            "http://localhost:3001",
+            "Test",
+        );
         let err = pg
             .insert_app(&req)
             .await
             .expect_err("missing repo_root must reject");
-        assert!(
-            matches!(err, AppError::InvalidRepoRoot { .. }),
-            "expected InvalidRepoRoot; got {:?}",
-            err
-        );
+        match err {
+            AppError::InvalidRepoRoot { repo_root } => assert_eq!(
+                repo_root, bogus_root,
+                "the rejection must name the missing root, not a database error"
+            ),
+            other => panic!("expected InvalidRepoRoot; got {:?}", other),
+        }
     }
 
     #[tokio::test]
