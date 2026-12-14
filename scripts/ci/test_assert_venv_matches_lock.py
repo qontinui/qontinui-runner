@@ -88,3 +88,19 @@ def test_group_missing_from_marker_table_applies_unconditionally():
     assert avml.check(lock, {}, {"main"}, LINUX) == [
         "dual: locked 1.0 but not installed"
     ]
+
+
+def test_poetry_empty_marker_never_applies():
+    # Poetry writes `markers = "<empty>"` for a package no platform selects
+    # (the nvidia-* CUDA wheels in python-bridge/poetry.lock); it is not
+    # PEP 508, so it must not reach packaging.Marker.
+    lock = {"package": [
+        {"name": "nvidia-nvtx", "version": "1.0", "groups": ["main"],
+         "markers": "<empty>"},
+        {"name": "tabled", "version": "1.0", "groups": ["main", "ml"],
+         "markers": {"main": "<empty>", "ml": 'sys_platform == "linux"'}},
+    ]}
+    assert avml.check(lock, {}, {"main"}, LINUX) == []
+    assert avml.check(lock, {}, {"ml"}, LINUX) == [
+        "tabled: locked 1.0 but not installed"
+    ]

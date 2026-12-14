@@ -58,15 +58,26 @@ def installed_distributions() -> dict[str, str]:
     return out
 
 
+# Poetry serialises its never-satisfiable EmptyMarker as this literal, which is
+# not PEP 508 and which `packaging` refuses to parse.
+POETRY_EMPTY_MARKER = "<empty>"
+
+
+def _evaluate(marker: str, env: dict[str, str] | None) -> bool:
+    if marker.strip() == POETRY_EMPTY_MARKER:
+        return False
+    return Marker(marker).evaluate(env)
+
+
 def _applies(markers, groups: set[str], env: dict[str, str] | None) -> bool:
     """Does a lock entry's `markers` select it for any of `groups`?"""
     if not markers:
         return True
     if isinstance(markers, str):
-        return Marker(markers).evaluate(env)
+        return _evaluate(markers, env)
     # Poetry writes only groups whose marker is not "any": a group listed in
     # `groups` but absent from the table applies unconditionally.
-    return any(g not in markers or Marker(markers[g]).evaluate(env) for g in groups)
+    return any(g not in markers or _evaluate(markers[g], env) for g in groups)
 
 
 def check(
