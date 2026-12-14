@@ -169,9 +169,9 @@ A session is **stopped** when one of these holds:
    `{"resource_keys": ["overlord-shadow:<uuid>"], "limit": 100}`, and find
    its finding id. A row you cannot read back is `row_lost`: journal it and
    file an `overlord-info-gaps` occurrence for it. Then run Phase 4's items
-   2 to 5 on the rows you read back. Item 5 also takes a finished or closed
-   session that step 5 skipped, and Phase 4 retries a lost `did_work` write
-   here.
+   2 to 5 on the rows you read back, and Phase 6's close request.
+   Item 5 also takes a finished or closed session that step 5 skipped, and
+   Phase 4 retries a lost `did_work` write here.
 8. **Record every input YOU could not read.** The subagent's `/next-move` run
    files its own unreadable inputs; never file them again. Each input you
    could not read yourself (the fleet read, the runner's tab list, a step-5
@@ -195,8 +195,8 @@ A session is **stopped** when one of these holds:
    `receipt_unread`, `question_withdrawn`, `question_unread`,
    `unresolved`, `dropped`, `absorbed`, `classify_refused`,
    `touch_unmapped`, `did_work`, `write_lost`) with the session and the key
-   or id it names. Then stop and
-   wait for the supervisor's next prompt.
+   or id it names, and each `close_judged` with its terminal id and result.
+   Then stop and wait for the supervisor's next prompt.
 
 ## Verbs, receipts and the absorbed touch (Phase 4)
 
@@ -207,7 +207,8 @@ doors and under its bounds: `nudge`, `handoff-prompt` and `redirect` through
 overlord escalations. The brief's verb table decides which verbs exist. You
 never send a message, ask a question or register a gate yourself, and you
 never re-send a verb the brief recorded as drafted (`executed: false`, with
-the bound that stopped it).
+the bound that stopped it). The one act on a session you take yourself is
+Phase 6's close request, which is not a verb and is never retried.
 
 These items run inside the cycle: item 1 in step 6, before each subagent
 starts, and items 2 to 5 in step 7, on the rows it read back. Item 5 also
@@ -342,15 +343,61 @@ otherwise write that successor again, with the `outcome_observed_at` and
 never classify the touch again. A failed read counts as a lost retry. After
 a third lost retry, journal `dropped` with `write_lost`.
 
+## The close request (Phase 6)
+
+A finished session is closed by the runner's one closer, after its full
+grace and through the close guard. You may ask that closer to judge one
+pane, and that request is the one act on a session you take yourself: it is
+not a verb, and you never retry it. It runs in step 7, after Phase 4's items.
+
+- Your candidates are the journal's executed `finish+close` entries that
+  have no `close_judged` yet. Ask about each one once, while its pane is
+  still open, in the first later cycle that starts at least 10 minutes (the
+  runner's default grace) after the time on the journal line of the cycle
+  that finished it. The grace counts from the finish, so an earlier request
+  answers `not_a_candidate` and hurries nothing.
+- Take the terminal id from
+  `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`:
+  the `terminalId` of the entry whose `alive` is true. With no such entry
+  the pane is gone or another runner hosts it: request nothing and journal
+  `close_judged` with `no_terminal`.
+- Request
+  `POST http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/terminals/<terminal_id>/graceful-exit`.
+  It closes only a pane the arm would close anyway (finished, idle past the
+  full grace, custody clean, obligations watched, and the guard's `Close`),
+  and it types `/exit` only at an empty prompt. One pass can hold the
+  request for minutes (the wait for the close pass, two obligations reads
+  and the exit itself). Give it 4 minutes:
+  `curl -sS --max-time 240 -X POST …` in a Bash call whose timeout is
+  above 240000 ms. A request that runs out of that time is `no answer`, not
+  `not_closed`: the pass runs on, and it may still close the pane.
+- Journal `close_judged` with the terminal id and the `result` (`closed`,
+  `not_closed`, `not_a_candidate`, `skipped` or `no_census`).
+  `not_a_candidate` means the census found no finished session idle past
+  its grace in that pane. `not_closed` and `not_a_candidate` are answers,
+  not failures. Journal any other answer with its status and error:
+  - a 404 whose error begins `No route for` (this runner predates the door);
+  - a 404 naming the terminal (the pane is gone);
+  - a 409 (another wind-down pass, the tick or a request, held the close pass);
+  - a 503, a 500 (the close pass task failed), or no answer.
+
+  Either way the arm still closes a qualifying pane after its grace.
+
+`spawn` stays draft-only: no door admits an overlord spawn until load-aware
+admission covers `/sessions/spawn` (plan
+`2026-11-04-no-machine-budget-spans-every-spawn-path-and-nothing-sheds-load-from-running-sessions`
+Phase 2).
+
 ## Bounds (never)
 
 - Never act on a U, on a session another device hosts, on yourself, or on a
   looping agent.
 - Never act under a pending or unreadable operator question, or under a pending
   overlord escalation: the brief's Part D2 bounds hold for every verb.
-- Never spawn a session and never close one. `spawn` and the close half of
-  `finish+close` stay draft-only until their production doors exist; the
-  runner's wind-down arm closes a finished session, never you.
+- Never spawn a session and never close one yourself. A finished session is
+  closed by the runner's one closer, after its full grace and through the
+  close guard; the close request (Phase 6) is the one thing you may ask of
+  it. `spawn` stays draft-only (Phase 6).
 - Never write an operator label: a label you write is `label_source: agent` and
   can never be the oracle that grades you.
 - Never merge a pull request, never stop, restart or rebuild a runner, never

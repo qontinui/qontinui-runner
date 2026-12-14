@@ -14293,6 +14293,10 @@ pub fn create_router(
         // touch keys this runner emitted, per terminal, for the overlord to
         // classify the touch a stop raised. Read-only.
         .merge(crate::mcp::operator_touches::routes())
+        // Phase 6 — `POST /terminals/{id}/graceful-exit`: the finished_close
+        // arm's own pass over one pane, now. It closes only what the tick
+        // would close; `/terminals/*` is a credential door.
+        .merge(crate::mcp::finished_close_door::routes())
         // Section 5b of UI Bridge redesign — `/trace/...` Trace API. Gated
         // on `settings.trace_api.enabled` (default false) because it
         // depends on the Alembic migration `section_5b_01_ui_bridge_causal_columns`
