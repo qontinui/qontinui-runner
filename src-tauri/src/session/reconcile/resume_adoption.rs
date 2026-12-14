@@ -199,8 +199,12 @@ pub fn adopt_running_ids(
             .by_session
             .get(session_id)
             .map(|(terminal, _)| terminal.as_str());
+        // "Live" is the snapshot's terminal set, read AFTER the store (see
+        // [`PreEvidenceSnapshot::with_live_terminals`]): a pane created between
+        // the tick's `live` list and the store read is in it, so a session
+        // just opened there is never moved. Unread = every terminal is live.
         if let Some(other) = target_open_terminal {
-            if other != terminal_id && live_pages.contains_key(other) {
+            if other != terminal_id && !snapshot.is_dead_terminal(other) {
                 tracing::debug!(
                     terminal_id = %terminal_id,
                     claude_session = %session_id,
@@ -356,7 +360,10 @@ mod tests {
         argv: &AnchorArgvIds,
         terminals: &[&str],
     ) -> Vec<RunningIdAdoption> {
-        let snapshot = PreEvidenceSnapshot::take(store);
+        // As the tick does: the live set the guard reads is attached AFTER
+        // the store read.
+        let snapshot = PreEvidenceSnapshot::take(store)
+            .with_live_terminals(terminals.iter().map(|t| t.to_string()));
         adopt_running_ids(store, &snapshot, rows, argv, &live(terminals))
     }
 
@@ -740,6 +747,28 @@ mod tests {
         let adopted = tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
         assert_eq!(adopted.len(), 1, "{adopted:?}");
         assert_eq!(store.get("live-x").unwrap().terminal_id, "term-1");
+    }
+
+    /// A snapshot whose live set was never read counts every terminal as live,
+    /// so a session open on another terminal is not moved, even where the
+    /// tick's own `live` list no longer names that terminal.
+    #[test]
+    fn an_unread_live_set_never_moves_a_session_open_elsewhere() {
+        let (_d, store) = store();
+        open_pane_row(&store, "unread-p", "term-1");
+        open_pane_row(&store, "unread-x", "term-2");
+        let rows = ProviderRows::from_pairs([valid("term-1", "unread-x", ROOT_B)]);
+
+        let snapshot = PreEvidenceSnapshot::take(&store);
+        let adopted = adopt_running_ids(
+            &store,
+            &snapshot,
+            &rows,
+            &AnchorArgvIds::none(),
+            &live(&["term-1"]),
+        );
+        assert!(adopted.is_empty(), "{adopted:?}");
+        assert_eq!(store.get("unread-x").unwrap().terminal_id, "term-2");
     }
 
     /// An id the restore path refuses (the id is interpolated into a shell

@@ -5238,27 +5238,41 @@ impl SessionLifecycleStore {
                 // real confirmed session, so we'd keep the phantom and close
                 // the real one). Same key, over the same contenders (unfinished
                 // open rows bound to a terminal), as the read-time dedupe in
-                // `restorable_records`, INCLUDING its transcript term: this
-                // repair closes the loser of the one-row-per-terminal rule, as
-                // it always has, and the term only changes which row loses
-                // among rows the SessionStart stamp does not separate (a
-                // probed-absent row never beats one that is not). A row held
-                // for an account choice is in neither: the hold detached its
-                // terminal, so it never joins a group here and is never closed
-                // as a reuse loser.
+                // `restorable_records`, so the row kept here is the row the
+                // read restores. A row held for an account choice is in
+                // neither: the hold detached its terminal, so it never joins a
+                // group here and is never closed as a reuse loser.
+                //
+                // The transcript term picks the winner but never closes a row
+                // on its own: `probe_transcript_exists` has known false
+                // negatives (a provider launched after a `cd`, a config dir the
+                // index did not read), and this repair is destructive. So a
+                // row is closed only when it ALSO loses to the winner on the
+                // key without the term; a row only the probe ranks lower stays
+                // open, and the read-time dedupe still restores the winner.
                 let mut ranked = ids;
-                let key_of = |id: &String| {
+                let key_of = |id: &String, transcript: Option<bool>| {
                     m.get(id.as_str())
-                        .map(|r| {
-                            open_authority_key(r, transcripts.get(id.as_str()).copied().flatten())
-                        })
+                        .map(|r| open_authority_key(r, transcript))
                         .unwrap_or((false, None, false, i64::MIN, i64::MIN))
+                };
+                let full_key = |id: &String| {
+                    key_of(id, transcripts.get(id.as_str()).copied().flatten())
                 };
                 // The id breaks a full tie the way the read-time dedupe
                 // does; `ids` came out of a `HashMap`, so its order must
                 // never decide which live session is closed.
-                ranked.sort_by(|a, b| key_of(b).cmp(&key_of(a)).then_with(|| b.cmp(a)));
-                for id in ranked.into_iter().skip(1) {
+                ranked.sort_by(|a, b| full_key(b).cmp(&full_key(a)).then_with(|| b.cmp(a)));
+                let winner_base = ranked.first().map(|w| (key_of(w, None), w.clone()));
+                let ranked: Vec<String> = ranked
+                    .into_iter()
+                    .filter(|id| {
+                        winner_base
+                            .as_ref()
+                            .is_some_and(|wb| (key_of(id, None), id.clone()) < *wb)
+                    })
+                    .collect();
+                for id in ranked {
                     if let Some(rec) = m.get_mut(id.as_str()) {
                         rec.state = "closed".to_string();
                         rec.closed_at = Some(now);
@@ -5808,8 +5822,11 @@ fn resolve_close_target(
                     )
                 }
                 _ => {
-                    // Greatest authority key wins — same comparator the boot
-                    // repair uses, so both agree on which colliding row is live.
+                    // Greatest authority key wins — the boot repair's
+                    // comparator with no transcript probe (`None` ties), so
+                    // the two agree whenever the SessionStart stamp or the
+                    // older terms separate the rows; on a stamp tie only the
+                    // repair and the restore read consult the probe.
                     let closed = candidates
                         .last()
                         .expect("len > 1")
@@ -5860,10 +5877,12 @@ fn resolve_close_target(
 /// row the liveness poll touched last, which let P win the restore and open a
 /// blank tab (plan
 /// `2026-11-27-in-tab-resume-leaves-the-tab-record-on-its-startup-id`,
-/// Phase 2). It must not lead the stamp: Claude writes a transcript only once
-/// the first prompt lands, so a freshly started session probes `Some(false)`
-/// and would otherwise lose to a stale prior run on its own pane - and the
-/// boot repair CLOSES the loser.
+/// Phase 2). It must not lead the stamp: a freshly started session may have
+/// no transcript on disk yet, and the probe has known false negatives, so a
+/// row probing `Some(false)` can be the live one; leading the stamp would let
+/// it lose to a stale prior run on its own pane. Even below the stamp the term
+/// only picks the winner: the boot repair never closes a row the term alone
+/// ranks lower.
 ///
 /// `transcript` is the row's PRECOMPUTED probe answer
 /// ([`SessionLifecycleStore::probe_contested_rows`]); this function is pure and
@@ -14758,11 +14777,14 @@ mod tests {
     /// P = the pane's startup row (confirmed, NEWER `last_seen_at` because the
     /// liveness poll touched it last, no transcript); X = the resumed row
     /// (confirmed, older, holds the transcript). Restore returns X only. The
-    /// boot repair then closes P by the one-row-per-terminal rule it always
-    /// applied, so the keep/close decision follows the transcript.
+    /// boot repair closes NOTHING: P loses only on the transcript probe, which
+    /// has known false negatives, so the destructive repair leaves it open and
+    /// the restore read keeps choosing X.
     ///
     /// Mutation: drop the `transcript != Some(false)` term from
-    /// `open_authority_key` -> P (newer) wins both reads and this reddens.
+    /// `open_authority_key` -> P (newer) wins the restore read and this
+    /// reddens; let the repair close on the full key -> it closes P and this
+    /// reddens.
     #[test]
     fn restore_returns_the_row_that_holds_the_transcript_over_a_newer_blank_sibling() {
         let (_d, store) = transcript_ranking_store(
@@ -14782,10 +14804,15 @@ mod tests {
             vec!["rank-p".to_string(), "rank-x".to_string()]
         );
 
-        assert_eq!(store.repair_terminal_id_collisions(), 1);
-        assert_eq!(open_ids(&store), vec!["rank-x".to_string()]);
-        let p = store.get("rank-p").unwrap();
-        assert_eq!(p.close_reason.as_deref(), Some("superseded-terminal-reuse"));
+        assert_eq!(store.repair_terminal_id_collisions(), 0);
+        assert_eq!(
+            open_ids(&store),
+            vec!["rank-p".to_string(), "rank-x".to_string()]
+        );
+        assert_eq!(
+            restorable_ids(&store, None, false),
+            vec!["rank-x".to_string()]
+        );
     }
 
     /// No later id was observed: P alone restores exactly as before.
