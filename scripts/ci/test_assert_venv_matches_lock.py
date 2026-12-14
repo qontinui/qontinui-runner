@@ -123,3 +123,14 @@ def test_duplicate_name_is_checked_against_this_platforms_entry():
     assert avml.check(lock, {}, {"main"}, LINUX) == [
         "cuda-bindings: locked 12.9.7 but not installed"
     ]
+
+
+def test_duplicate_selected_only_in_an_unrequested_group_is_not_accepted():
+    lock = {"package": [
+        {"name": "x", "version": "1", "groups": ["main", "ml"],
+         "markers": {"main": 'sys_platform != "linux"', "ml": 'sys_platform == "linux"'}},
+        {"name": "x", "version": "2", "groups": ["main"],
+         "markers": {"main": 'sys_platform == "linux"'}},
+    ]}
+    assert avml.check(lock, {"x": "1"}, {"main"}, LINUX) == ["x: installed 1, lock 2"]
+    assert avml.check(lock, {}, {"main"}, LINUX) == ["x: locked 2 but not installed"]
