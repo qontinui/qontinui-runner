@@ -41,6 +41,11 @@ unicode-normalization = "0.1"
 # so it adds no crate the lock does not already carry.
 ureq = { version = "2", default-features = false }
 
+# `O_NOFOLLOW | O_NONBLOCK` for the FIFO-safe open in src/adapters/files.rs
+# (already in the lock: crates/pty-holder and src-tauri link it).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # crates/session-lifecycle's tiered policy, verbatim (itself pty-holder's,
 # itself the src-tauri/Cargo.toml [lints] of plan
 # 2026-07-05-lint-tiers-and-diff-scoped-gates): correctness/suspicious DENY,

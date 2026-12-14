@@ -23,8 +23,9 @@
 //!   PR 2 added the registry-gated paste ([`act::paste`]) and PR 3 the
 //!   journal ([`act::journal`]), the typed exit ([`act::exit`]), the residue
 //!   clear ([`act::residue`]), the remedies ([`act::remedy`]) and their seams
-//!   ([`act::doors`], where the unbuilt lease, census and C3 doors fail
-//!   closed with `door_absent`);
+//!   ([`act::doors`], where the not-yet-wired lease and C3 doors fail
+//!   closed with `door_absent`; no census is posted, only read) and the
+//!   per-pane lock ([`act::pane_lock`]);
 //! - [`adapters`] (PR 2) — the read-only `/proc` and Claude-file adapters;
 //! - [`paste`] (PR 2) — lane L-c's five-conjunct admission predicate (E-PT1);
 //! - [`own_tasks`] (PR 2) — a session's live background tasks, classified by

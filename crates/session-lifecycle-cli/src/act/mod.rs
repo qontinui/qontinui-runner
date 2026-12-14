@@ -21,6 +21,7 @@ pub mod backstop;
 pub mod doors;
 pub mod exit;
 pub mod journal;
+pub mod pane_lock;
 pub mod paste;
 pub mod remedy;
 pub mod residue;

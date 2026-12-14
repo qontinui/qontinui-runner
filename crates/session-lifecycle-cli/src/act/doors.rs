@@ -5,12 +5,13 @@
 //! run against a scripted pane, and so that the production wiring is one small
 //! struct each ([`HostDoors`], [`AbsentDoors`]).
 //!
-//! **The unbuilt doors fail closed.** The lease (Phase 26), the census poster
-//! (Phase 50) and the C3 write (Phase 18) have no door on any running build.
+//! **The doors not wired yet fail closed.** The lease (Phase 26) and the C3
+//! write (Phase 18) are wired by the coord adapter (PR 4b); until then
 //! [`AbsentDoors`] answers each with `door_absent`, naming the phase that
 //! builds it; it never grants, never pretends and never falls back to acting
-//! without one. Until those phases land, every `--act` of this crate refuses
-//! at the lease, after its intent is journaled.
+//! without one, so every `--act` of this crate refuses at the lease, after its
+//! intent is journaled. There is no census poster: one census writer runs per
+//! device (Phase 50), and this crate only READS census state.
 
 use serde::Serialize;
 
@@ -39,8 +40,13 @@ pub enum Claude {
 /// The pane doors one typed exit or residue clear uses.
 pub trait PaneDoors {
     fn read_pane(&self, terminal_id: &str) -> PaneReading;
-    fn write(&self, terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError>;
-    fn delete(&self, terminal_id: &str) -> Result<(), DoorError>;
+    /// Write to the pane. Takes the [`Grant`] the lease issued for THIS pane:
+    /// an actuator cannot reach a pane write without holding one, and a
+    /// grant for another pane, or one past its `expires_at`, is refused
+    /// before any byte is sent ([`Grant::covers`]).
+    fn write(&self, grant: &Grant, terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError>;
+    /// Delete the pane; the same [`Grant`] rule as [`PaneDoors::write`].
+    fn delete(&self, grant: &Grant, terminal_id: &str) -> Result<(), DoorError>;
     /// Whether `GET /terminals` lists the pane as alive.
     fn listed(&self, terminal_id: &str) -> Result<bool, DoorError>;
     fn claude(&self, terminal_id: &str) -> Claude;
@@ -59,10 +65,71 @@ pub struct Refusal {
     pub built_by_phase: Option<u32>,
 }
 
-/// Proof a lease was granted for one operation on one pane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Proof a lease was granted for one operation on one pane, until
+/// `expires_at_unix`.
+///
+/// Only this crate's [`Lease`] implementations mint one ([`Grant::new`] is
+/// crate-private), it is not `Clone`, and [`Lease::release`] consumes it, so a
+/// pane write cannot be reached without a live grant for that pane.
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Grant {
-    pub token: String,
+    lease_id: String,
+    terminal_id: String,
+    /// Unix seconds, the clock [`PaneDoors::now_unix`] reads: the grant
+    /// covers nothing at or past it.
+    expires_at_unix: i64,
+}
+
+impl Grant {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "minted by the coord lease adapter (Phase 40 PR 4b); until it lands only the test doubles grant"
+        )
+    )]
+    pub(crate) fn new(
+        lease_id: impl Into<String>,
+        terminal_id: impl Into<String>,
+        expires_at_unix: i64,
+    ) -> Grant {
+        Grant {
+            lease_id: lease_id.into(),
+            terminal_id: terminal_id.into(),
+            expires_at_unix,
+        }
+    }
+
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    pub fn terminal_id(&self) -> &str {
+        &self.terminal_id
+    }
+
+    pub fn expires_at_unix(&self) -> i64 {
+        self.expires_at_unix
+    }
+
+    /// `Ok` when this grant covers `terminal_id` at `now_unix`, else the
+    /// refusal every pane door returns before sending anything: a grant for
+    /// another pane, or one at or past its `expires_at`, covers nothing.
+    pub fn covers(&self, terminal_id: &str, now_unix: i64) -> Result<(), DoorError> {
+        if self.terminal_id != terminal_id {
+            return Err(DoorError::Refused(format!(
+                "the lease grant {} is for pane {}, not {terminal_id}",
+                self.lease_id, self.terminal_id
+            )));
+        }
+        if now_unix >= self.expires_at_unix {
+            return Err(DoorError::Refused(format!(
+                "the lease grant {} expired at {} (now {now_unix})",
+                self.lease_id, self.expires_at_unix
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub trait Lease {
@@ -70,13 +137,12 @@ pub trait Lease {
     fn release(&self, grant: Grant);
 }
 
-/// Census poster and C3 write: the other two unbuilt doors.
+/// The C3 write (`POST /sessions/:id/lifecycle-events`).
 pub trait Posters {
-    fn post_census(&self, op_id: &str) -> Result<(), Refusal>;
     fn write_c3(&self, op_id: &str) -> Result<(), Refusal>;
 }
 
-/// The production lease, census and C3: none of them exists yet.
+/// The lease and the C3 write until the coord adapter wires them.
 pub struct AbsentDoors;
 
 fn absent(door: &str, phase: u32) -> Refusal {
@@ -95,9 +161,6 @@ impl Lease for AbsentDoors {
 }
 
 impl Posters for AbsentDoors {
-    fn post_census(&self, _op_id: &str) -> Result<(), Refusal> {
-        Err(absent("census", 50))
-    }
     fn write_c3(&self, _op_id: &str) -> Result<(), Refusal> {
         Err(absent("c3", 18))
     }
@@ -114,11 +177,13 @@ impl PaneDoors for HostDoors<'_> {
         read_pane(self.runner, terminal_id)
     }
 
-    fn write(&self, terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError> {
+    fn write(&self, grant: &Grant, terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError> {
+        grant.covers(terminal_id, self.now_unix())?;
         self.runner.write_terminal(terminal_id, bytes)
     }
 
-    fn delete(&self, terminal_id: &str) -> Result<(), DoorError> {
+    fn delete(&self, grant: &Grant, terminal_id: &str) -> Result<(), DoorError> {
+        grant.covers(terminal_id, self.now_unix())?;
         self.runner.delete_terminal(terminal_id)
     }
 
@@ -279,7 +344,8 @@ pub(crate) mod fake {
             }
         }
 
-        fn write(&self, _terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError> {
+        fn write(&self, grant: &Grant, terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError> {
+            grant.covers(terminal_id, self.now_unix())?;
             let n = self.writes.borrow().len() + 1;
             if *self.fail_write.borrow() == Some(n) {
                 *self.fail_write.borrow_mut() = None;
@@ -314,7 +380,8 @@ pub(crate) mod fake {
             Ok(())
         }
 
-        fn delete(&self, _terminal_id: &str) -> Result<(), DoorError> {
+        fn delete(&self, grant: &Grant, terminal_id: &str) -> Result<(), DoorError> {
+            grant.covers(terminal_id, self.now_unix())?;
             *self.deletes.borrow_mut() += 1;
             *self.shell_left.borrow_mut() = false;
             Ok(())
@@ -344,13 +411,33 @@ pub(crate) mod fake {
         }
     }
 
-    /// A lease that grants.
+    /// A lease that grants, with no expiry inside any test's clock.
     pub struct Granting;
     impl Lease for Granting {
+        fn acquire(&self, t: &str, op: &str) -> Result<Grant, Refusal> {
+            Ok(Grant::new(format!("lease-{op}"), t, i64::MAX))
+        }
+        fn release(&self, _g: Grant) {}
+    }
+
+    /// A lease that grants until `.0` (unix seconds).
+    pub struct GrantingUntil(pub i64);
+    impl Lease for GrantingUntil {
+        fn acquire(&self, t: &str, op: &str) -> Result<Grant, Refusal> {
+            Ok(Grant::new(format!("lease-{op}"), t, self.0))
+        }
+        fn release(&self, _g: Grant) {}
+    }
+
+    /// A broken lease that grants for a different pane than asked.
+    pub struct Foreign;
+    impl Lease for Foreign {
         fn acquire(&self, _t: &str, op: &str) -> Result<Grant, Refusal> {
-            Ok(Grant {
-                token: format!("lease-{op}"),
-            })
+            Ok(Grant::new(
+                format!("lease-{op}"),
+                "some-other-pane",
+                i64::MAX,
+            ))
         }
         fn release(&self, _g: Grant) {}
     }
@@ -366,5 +453,36 @@ pub(crate) mod fake {
             })
         }
         fn release(&self, _g: Grant) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{Composer, Pane};
+    use super::*;
+
+    const T: &str = "e5ca254f-4f70-41f2-be1a-e4c5184f749a";
+
+    #[test]
+    fn an_expired_grant_refuses_before_any_byte() {
+        let p = Pane::new(Composer::Clear);
+        *p.now.borrow_mut() = 1_000;
+        let g = Grant::new("lease-1", T, 1_000);
+        assert!(matches!(g.covers(T, 1_000), Err(DoorError::Refused(_))));
+        assert!(g.covers(T, 999).is_ok());
+        assert!(matches!(p.write(&g, T, b"x"), Err(DoorError::Refused(_))));
+        assert!(matches!(p.delete(&g, T), Err(DoorError::Refused(_))));
+        assert!(p.writes.borrow().is_empty(), "no byte was written");
+        assert_eq!(*p.deletes.borrow(), 0, "nothing was deleted");
+    }
+
+    #[test]
+    fn a_grant_for_another_pane_refuses_before_any_byte() {
+        let p = Pane::new(Composer::Clear);
+        let g = Grant::new("lease-1", "other-pane", i64::MAX);
+        let e = p.write(&g, T, b"x").expect_err("foreign grant");
+        assert!(e.to_string().contains("other-pane"), "{e}");
+        assert!(matches!(p.delete(&g, T), Err(DoorError::Refused(_))));
+        assert!(p.writes.borrow().is_empty() && *p.deletes.borrow() == 0);
     }
 }
