@@ -1396,6 +1396,11 @@ const EXPECTED_GATED_SITES: &[(&str, usize)] = &[
     ("agent_worktree/mod.rs", 1),
     ("fleet.rs", 1),
     ("fleet/status_report.rs", 1),
+    // The credential-health publish: gated since it declares `tenant_id` on its
+    // body. An unusable default resolves `Unresolved` and the publish still
+    // runs, unauthenticated and declaring nothing, so a dead slot is still
+    // reported (and so re-minted).
+    ("mcp/device_jwt_refresher.rs", 1),
     ("session/coord_sync.rs", 2),
     ("session/handoff.rs", 1),
     ("session/mod.rs", 1),
@@ -1485,13 +1490,6 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
         1,
         "the lease-holder LOOKUP: a GET whose tenant is the caller's own \
          parameter and selects only the bearer. Nothing is declared on a body.",
-    ),
-    (
-        "mcp/device_jwt_refresher.rs",
-        1,
-        "the credential-health publish. It exists to report a DEAD credential \
-         and so must still run without one — gating it would stop an expired \
-         slot from ever being reported, and so from ever being re-minted.",
     ),
     (
         "mcp/policy_tenant.rs",
@@ -1627,11 +1625,11 @@ fn every_ungated_tenant_scope_construction_is_a_reviewed_exception() {
 
     let total: usize = found.values().sum();
     assert_eq!(
-        total, 29,
-        "expected 29 ungated `TenantScope` spellings in production code — 5 in auth.rs \
-         (the type's own module) and 24 reviewed exceptions, every one of them a route whose \
-         body carries no tenant, a caller-named read, the credential-health publish, a \
-         gate's own internals, or a match pattern over an already-resolved scope. Found \
+        total, 28,
+        "expected 28 ungated `TenantScope` spellings in production code — 5 in auth.rs \
+         (the type's own module) and 23 reviewed exceptions, every one of them a route whose \
+         body carries no tenant, a caller-named read, a gate's own internals, or a match \
+         pattern over an already-resolved scope. Found \
          {total}. It goes DOWN when a site adopts a gated \
          constructor, and UP only when a new ungated resolution ships, which is the event \
          this number exists to make visible."
