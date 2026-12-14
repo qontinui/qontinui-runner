@@ -136,11 +136,7 @@ fn a_claim_error_spawn_is_deferred_by_a_closing_dispatch_role() {
     }
     for role in [None, Some(DispatchRole::Workhorse)] {
         assert_eq!(
-            apply_drain_to_claim_with_role(
-                decide_spawn(503, ""),
-                &CoordDrainState::Clear,
-                role
-            ),
+            apply_drain_to_claim_with_role(decide_spawn(503, ""), &CoordDrainState::Clear, role),
             apply_drain_to_claim(decide_spawn(503, ""), &CoordDrainState::Clear),
             "{role:?}"
         );
