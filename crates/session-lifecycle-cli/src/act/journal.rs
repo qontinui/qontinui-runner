@@ -11,9 +11,11 @@
 //! - one exclusive advisory lock (`File::lock`) spans the sequence read, the
 //!   write and the fsync, so two hosts never interleave or reuse a `seq`;
 //! - the file and its directory are created owner-only (0600 / 0700);
-//! - the file must be a regular file, and the handle that was opened must be
-//!   the file the path names (device and inode on unix), so a symlink planted
-//!   or swapped in between the check and the open is refused;
+//! - the file is opened through [`open_regular`]: `O_NOFOLLOW | O_NONBLOCK`
+//!   on unix with the HANDLE judged (`fstat`) and its device and inode
+//!   re-checked against the path, so a symlink or FIFO planted or swapped in
+//!   is refused and never blocks the open; elsewhere a symlink or reparse
+//!   point is refused by name;
 //! - `<device>` is an allow-list of `[A-Za-z0-9._-]` (no leading dot, no
 //!   separator, no shell or path metacharacter), never sanitised-and-used;
 //! - a torn final line (a crash mid-append) is cut off by the next append and
@@ -26,6 +28,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::adapters::files::{open_regular, OpenRefused};
 
 /// A journal line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,13 +218,6 @@ impl Journal {
                 create_private_dir(dir)?;
             }
         }
-        if let Ok(m) = fs::symlink_metadata(&self.path) {
-            if !m.file_type().is_file() {
-                return Err(JournalError::Unsafe(
-                    "the journal path is a symlink or not a regular file".into(),
-                ));
-            }
-        }
         let mut o = OpenOptions::new();
         // read+write, NOT append: on Windows an append-mode handle lacks
         // FILE_WRITE_DATA, so the torn-tail repair's `set_len` fails with
@@ -233,28 +230,20 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
-        let f = o.open(&self.path)?;
-        let handle = f.metadata()?;
-        if !handle.is_file() {
-            return Err(JournalError::Unsafe(
-                "opened handle is not a regular file".into(),
-            ));
-        }
-        // TOCTOU: the handle must be the file the path names NOW. A path
-        // swapped for a link after the check above names a different inode.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let named = fs::symlink_metadata(&self.path)?;
-            if !named.file_type().is_file()
-                || (named.dev(), named.ino()) != (handle.dev(), handle.ino())
-            {
-                return Err(JournalError::Unsafe(
-                    "the journal path no longer names the opened file".into(),
-                ));
-            }
-        }
-        Ok(f)
+        open_regular(&self.path, &mut o).map_err(open_error)
+    }
+
+    /// The lifecycle directory the journal lives in: the per-pane locks live
+    /// beside it ([`super::pane_lock`]).
+    pub fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new(""))
+    }
+}
+
+fn open_error(e: OpenRefused) -> JournalError {
+    match e {
+        OpenRefused::Io(e) => JournalError::Io(e.to_string()),
+        OpenRefused::Unsafe(why) => JournalError::Unsafe(why.to_string()),
     }
 }
 
@@ -280,7 +269,7 @@ fn lock_exclusive(f: &File) -> Result<(), JournalError> {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }

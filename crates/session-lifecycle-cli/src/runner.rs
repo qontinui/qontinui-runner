@@ -191,7 +191,9 @@ impl Runner {
 
     /// `POST /control/sessions/resume {ids}`: carries no prompt, effort or
     /// ultracode (O8-3), which is why the remedy reports both as not applied.
-    pub(crate) fn resume_sessions(&self, ids: &[String]) -> Result<(), DoorError> {
+    /// A success envelope is not a resume: each id's own verdict is returned
+    /// ([`parse_resume`]).
+    pub(crate) fn resume_sessions(&self, ids: &[String]) -> Result<Vec<ResumeVerdict>, DoorError> {
         for id in ids {
             check_terminal_id(id)?;
         }
@@ -199,8 +201,124 @@ impl Runner {
             "/control/sessions/resume",
             &serde_json::json!({ "ids": ids }),
         )?;
-        require_success(&body)
+        parse_resume(&body)
     }
+
+    /// `GET /control/sessions/info`: the runner's OPEN session records, as
+    /// `(claude session id, terminal id)` pairs. A listing whose `status` is
+    /// not `ok`, or any record served `available: false` (its identity is not
+    /// readable, so it cannot be proved to be some other session), is an
+    /// error: an unreadable listing is UNKNOWN, never "no open session".
+    pub fn open_sessions(&self) -> Result<Vec<OpenSession>, DoorError> {
+        parse_open_sessions(&self.get_json("/control/sessions/info")?)
+    }
+}
+
+/// One id's verdict from the resume door (`results[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResumeVerdict {
+    pub id: String,
+    pub outcome: ResumeOutcome,
+    /// The door's own one-string spelling (`resumed`, `failed(<why>)`,
+    /// `skipped(<why>)`), or the outcome when the door sent none.
+    pub verdict: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeOutcome {
+    Resumed,
+    Failed,
+    Skipped,
+}
+
+/// The per-id verdicts out of a resume door body: `{success: true, data:
+/// {results: [{id, outcome, verdict, ...}]}}`. An outcome outside
+/// `resumed | failed | skipped` is a shape error, never a guess.
+pub fn parse_resume(body: &Value) -> Result<Vec<ResumeVerdict>, DoorError> {
+    let rows = envelope_data(body)?
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| DoorError::Shape("data.results is not an array".into()))?;
+    rows.iter()
+        .map(|r| {
+            let id = r
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DoorError::Shape("results[].id is not a string".into()))?;
+            let outcome = match r.get("outcome").and_then(Value::as_str) {
+                Some("resumed") => ResumeOutcome::Resumed,
+                Some("failed") => ResumeOutcome::Failed,
+                Some("skipped") => ResumeOutcome::Skipped,
+                other => {
+                    return Err(DoorError::Shape(format!(
+                        "results[].outcome for {id} is {other:?}, not resumed|failed|skipped"
+                    )))
+                }
+            };
+            let verdict = r.get("verdict").and_then(Value::as_str).map_or_else(
+                || {
+                    r.get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                },
+                str::to_string,
+            );
+            Ok(ResumeVerdict {
+                id: id.to_string(),
+                outcome,
+                verdict,
+            })
+        })
+        .collect()
+}
+
+/// One OPEN record of `GET /control/sessions/info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenSession {
+    pub claude_session_id: String,
+    pub terminal_id: String,
+}
+
+/// `{success: true, data: {status: "ok", sessions: [{available: true,
+/// identity: {claudeSessionId, terminalId}}, ...]}}`.
+pub fn parse_open_sessions(body: &Value) -> Result<Vec<OpenSession>, DoorError> {
+    let data = envelope_data(body)?;
+    match data.get("status").and_then(Value::as_str) {
+        Some("ok") => {}
+        other => {
+            let reason = data.get("reason").and_then(Value::as_str).unwrap_or("");
+            return Err(DoorError::Shape(format!(
+                "sessions/info status is {other:?} ({reason})"
+            )));
+        }
+    }
+    let rows = data
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| DoorError::Shape("data.sessions is not an array".into()))?;
+    rows.iter()
+        .map(|r| {
+            if r.get("available").and_then(Value::as_bool) != Some(true) {
+                let reason = r.get("reason").and_then(Value::as_str).unwrap_or("");
+                return Err(DoorError::Shape(format!(
+                    "an open session record is unavailable ({reason})"
+                )));
+            }
+            let id = r.get("identity");
+            let field = |k: &str| {
+                id.and_then(|i| i.get(k))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| DoorError::Shape(format!("identity.{k} is not a string")))
+            };
+            Ok(OpenSession {
+                claude_session_id: field("claudeSessionId")?,
+                terminal_id: field("terminalId")?,
+            })
+        })
+        .collect()
 }
 
 /// A write door's answer must say `success: true`; a 2xx that does not is not
@@ -400,6 +518,55 @@ mod tests {
         assert!(check_terminal_id("e5ca254f-4f70-41f2-be1a-e4c5184f749a").is_ok());
         for bad in ["", "../health", "a/b", "a?b", "a b"] {
             assert!(check_terminal_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resume_reads_each_ids_own_outcome_inside_the_success_envelope() {
+        let body = json!({"success": true, "data": {"requested": 3, "results": [
+            {"id": "a", "outcome": "resumed", "verdict": "resumed"},
+            {"id": "b", "outcome": "skipped", "reason": "open", "verdict": "skipped(open)"},
+            {"id": "c", "outcome": "failed", "reason": "no pid", "verdict": "failed(no pid)"}]}});
+        let v = parse_resume(&body).expect("parses");
+        assert_eq!(
+            v.iter()
+                .map(|r| (r.id.as_str(), r.outcome))
+                .collect::<Vec<_>>(),
+            [
+                ("a", ResumeOutcome::Resumed),
+                ("b", ResumeOutcome::Skipped),
+                ("c", ResumeOutcome::Failed)
+            ]
+        );
+        assert_eq!(v[1].verdict, "skipped(open)");
+        for bad in [
+            json!({"success": true, "data": {}}),
+            json!({"success": true, "data": {"results": [{"id": "a", "outcome": "maybe"}]}}),
+            json!({"success": true, "data": {"results": [{"outcome": "resumed"}]}}),
+            json!({"success": false, "data": {"results": []}}),
+        ] {
+            assert!(parse_resume(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn open_sessions_are_read_and_an_unreadable_listing_is_an_error() {
+        let body = json!({"success": true, "data": {"status": "ok", "reason": null, "sessions": [
+            {"available": true, "identity": {"claudeSessionId": "s1", "terminalId": "t1"}}]}});
+        assert_eq!(
+            parse_open_sessions(&body).expect("parses"),
+            [OpenSession {
+                claude_session_id: "s1".into(),
+                terminal_id: "t1".into()
+            }]
+        );
+        for bad in [
+            json!({"success": true, "data": {"status": "unavailable", "reason": "store", "sessions": []}}),
+            json!({"success": true, "data": {"status": "ok", "sessions": [{"available": false, "reason": "x"}]}}),
+            json!({"success": true, "data": {"status": "ok", "sessions": [{"available": true, "identity": {}}]}}),
+            json!({"success": true, "data": {"status": "ok"}}),
+        ] {
+            assert!(parse_open_sessions(&bad).is_err(), "{bad}");
         }
     }
 

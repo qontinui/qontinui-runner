@@ -494,6 +494,12 @@ fn revive_command(
         print(&json!({"shadow": true, "would_revive": session_id}));
         return 0;
     }
+    // The liveness gate reads the panes' `claude` processes: the runner must
+    // be on this host.
+    if let Err(e) = same_host(runner) {
+        print(&json!({"refused": "host", "reason": e}));
+        return 4;
+    }
     let journal = match open_journal(runner, dir) {
         Ok(j) => j,
         Err(e) => {
@@ -506,10 +512,16 @@ fn revive_command(
         runner,
         proc: &proc,
     };
+    let home = home();
+    let sessions = remedy::HostSessions {
+        runner,
+        proc: &proc,
+        home: home.as_deref(),
+    };
     // The remedy's message rides lane L-c after the resume, behind its own
     // admission; this CLI has no message to deliver yet.
     let r = remedy::revive(
-        runner,
+        &sessions,
         &doors,
         &AbsentDoors,
         &journal,
