@@ -180,8 +180,8 @@ fn skip_to_item(mut s: &str) -> (usize, &str) {
                 None => (s, ""),
             }
         } else if s.starts_with("/*") {
-            match s.find("*/") {
-                Some(k) => s.split_at_checked(k + 2).unwrap_or((s, "")),
+            match block_comment_len(s) {
+                Some(k) => s.split_at_checked(k).unwrap_or((s, "")),
                 None => (s, ""),
             }
         } else if s.starts_with("#[") {
@@ -196,6 +196,32 @@ fn skip_to_item(mut s: &str) -> (usize, &str) {
         };
         newlines += consumed.matches('\n').count();
         s = rest;
+    }
+}
+
+/// The byte length of the block comment `s` opens with (`s` starts with
+/// `/*`), counting nested `/* … */` pairs as rustc does; `None` when it is
+/// never closed.
+fn block_comment_len(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut at = 0;
+    loop {
+        let rest = s.get(at..)?;
+        let open = rest.find("/*");
+        match (open, rest.find("*/")) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                at += o + 2;
+            }
+            (_, Some(c)) => {
+                depth = depth.checked_sub(1)?;
+                at += c + 2;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -280,6 +306,13 @@ mod tests {
         );
         assert!(inline_test_modules("#[cfg(test)]\nmod tests;\n").is_empty());
         assert!(inline_test_modules("#[cfg(test)]\nmodule_fn {\n").is_empty());
+        // A nested block comment between the attribute and the item is skipped
+        // whole: rustc does not close it at the first `*/`.
+        assert_eq!(
+            inline_test_modules("#[cfg(test)]\n/* a /* b */ c */\nmod nested {}\n"),
+            vec![(3, "nested".to_string())]
+        );
+        assert!(inline_test_modules("#[cfg(test)]\n/* a /* b */\nmod hidden {}\n*/\n").is_empty());
     }
 
     /// Attribute layouts rustfmt produces, and test gates other than a bare
