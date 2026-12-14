@@ -2068,51 +2068,45 @@ fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
     }
 }
 
-/// The CI Tauri dev build skips only the frontend rebuild in tauri.conf.json's
-/// `beforeBuildCommand` (plan
+/// The sidecar release build runs once per OS on every merge candidate, as its
+/// own step (plan
+/// `2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build`
+/// Phase 1, after plan
 /// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests` Phase 1).
-/// The hook is `npm run build && npm run bundle:profile-sidecar`. Its first half
-/// rebuilt the frontend `Build frontend` already built in the same job, so it
-/// goes. Its second half stays: `--no-bundle` never reads the three sidecars it
-/// builds, but its `cargo build --release` is ci.yml's only release-profile
-/// compile of the runner lib, two CLI bins and the pty holder, and the only one
-/// a merge candidate runs, so dropping it would narrow the gate. Four things
-/// must hold together:
 ///
-/// 1. the build step passes the CI config file (and still `--no-bundle`);
-/// 2. that file's hook is tauri.conf.json's hook minus `npm run build` and
-///    nothing else, so a change to either hook re-opens this decision here;
-/// 3. `Build frontend` precedes the build in the same job, so the embedded
-///    `dist/` is real (`refuse_unbuilt_embedded_frontend` refuses a stub anyway);
-/// 4. a step after it proves the build wrote a fresh, non-empty exe, since the
-///    Windows contract smoke runs that exe.
+/// tauri.conf.json's `beforeBuildCommand` is `npm run build && npm run
+/// bundle:profile-sidecar`. CI's Tauri dev build EMPTIES it: the frontend
+/// rebuild duplicated `Build frontend`, and the sidecar build's
+/// `cargo build --release` (ci.yml's only release-profile compile of the runner
+/// lib, two CLI bins and the pty holder) moved to an explicit step: on ubuntu in
+/// the shared `test` step list (Linux-gated), on windows in `Clippy (windows)`,
+/// off `test (windows-latest)`'s critical path.
+///
+/// That move is not a narrowing only because `clippy-windows` runs whenever
+/// `test-windows` does: same `needs` set, same `if`, same `runs-on`, and both
+/// are required contexts. Together with
+/// `every_windows_leg_waits_on_route_windows_and_is_never_skipped`, this is the
+/// union-equality certificate. Each of these reds the test: deleting the
+/// `clippy-windows` step, dropping the Linux `if` (windows would run it twice),
+/// restoring the old hook, or changing `clippy-windows`' `if`.
+///
+/// It keeps the previous test's other assertions: the build step passes the CI
+/// config and `--no-bundle`; `Build frontend` precedes it, so the embedded
+/// `dist/` is real; and a step directly after it proves the build wrote a
+/// fresh, non-empty exe, since the Windows contract smoke runs that exe.
 #[test]
-fn the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild() {
+fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
     const TAURI_BUILD: &str = "Build Tauri app (development)";
     const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
     const CI_CONFIG: &str = "src-tauri/tauri.ci.conf.json";
-    const FRONTEND_REBUILD: &str = "npm run build";
+    const SIDECAR_STEP: &str = "Release-profile build of the sidecar bins";
     const SIDECAR_BUILD: &str = "npm run bundle:profile-sidecar";
+    const CLIPPY: &str = "Clippy check";
 
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
 
-    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
-    let invocation = build
-        .lines()
-        .find(|l| l.contains("tauri build"))
-        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
-    assert!(
-        invocation.contains(&format!("--config {CI_CONFIG}")),
-        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
-         tauri.conf.json's whole `beforeBuildCommand`, including a second frontend \
-         build of the `dist/` this job already built. Got: {invocation}"
-    );
-    assert!(
-        invocation.contains("--no-bundle"),
-        "the frontend rebuild is skippable only because nothing bundles: `--no-bundle` must stay. Got: {invocation}"
-    );
-
+    // 1. The hooks: CI's is empty, the release bundle's still builds sidecars.
     let hook_of = |rel: &str| -> String {
         let path = repo_root().join(rel);
         let text = std::fs::read_to_string(&path)
@@ -2125,33 +2119,155 @@ fn the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild() {
             .unwrap_or_else(|| panic!("{rel} sets no string `build.beforeBuildCommand`"))
             .to_string()
     };
-    let full_hook = hook_of("src-tauri/tauri.conf.json");
-    let full_parts: Vec<&str> = full_hook.split("&&").map(str::trim).collect();
-    assert!(
-        full_parts.contains(&FRONTEND_REBUILD) && full_parts.contains(&SIDECAR_BUILD),
-        "tauri.conf.json's `beforeBuildCommand` changed ({full_hook:?}); decide again what \
-         {CI_CONFIG}'s hook must keep, then update this test"
-    );
-    let expected = full_parts
-        .iter()
-        .copied()
-        .filter(|part| *part != FRONTEND_REBUILD)
-        .collect::<Vec<_>>()
-        .join(" && ");
     assert_eq!(
         hook_of(CI_CONFIG),
-        expected,
-        "{CI_CONFIG} must keep every part of tauri.conf.json's hook except `{FRONTEND_REBUILD}`: \
-         `{SIDECAR_BUILD}` is ci.yml's only release-profile compile and a merge candidate's \
-         only one, so dropping it narrows the gate"
+        "",
+        "{CI_CONFIG}'s `beforeBuildCommand` must be empty: the sidecar release build runs as \
+         its own step (`{SIDECAR_STEP}`), and keeping it in the hook too would run it on the \
+         windows test leg's critical path again"
+    );
+    let full_hook = hook_of("src-tauri/tauri.conf.json");
+    assert!(
+        full_hook.contains(SIDECAR_BUILD),
+        "tauri.conf.json's `beforeBuildCommand` ({full_hook:?}) must still run \
+         `{SIDECAR_BUILD}`: release.yml's bundle reads the sidecars it writes"
     );
 
+    // 2. The Tauri build still uses the CI config and does not bundle.
+    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
+    let invocation = build
+        .lines()
+        .find(|l| l.contains("tauri build"))
+        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
+    assert!(
+        invocation.contains(&format!("--config {CI_CONFIG}")),
+        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
+         tauri.conf.json's whole `beforeBuildCommand` (a second frontend build and a third \
+         copy of the sidecar release build). Got: {invocation}"
+    );
+    assert!(
+        invocation.contains("--no-bundle"),
+        "nothing in CI bundles, so nothing reads the sidecars there: `--no-bundle` must stay. \
+         Got: {invocation}"
+    );
+
+    // 3. The ubuntu half: once, Linux-gated, before the Tauri build.
+    let named = |steps: &[serde_yaml::Value]| {
+        steps
+            .iter()
+            .filter(|s| step_name(s) == Some(SIDECAR_STEP))
+            .count()
+    };
+    assert_eq!(
+        named(&steps),
+        1,
+        "job `test` must carry `{SIDECAR_STEP}` exactly once"
+    );
+    let ubuntu = find_step(&steps, SIDECAR_STEP);
+    assert_eq!(
+        ubuntu.get("if").and_then(|v| v.as_str()),
+        Some("runner.os == 'Linux'"),
+        "`{SIDECAR_STEP}` in the shared `test` step list must be gated exactly \
+         `runner.os == 'Linux'`: test-windows reuses that list, and its windows copy runs \
+         in `Clippy (windows)`, so an ungated step would build it twice on windows and put \
+         it back on the windows leg's critical path"
+    );
+    assert!(
+        command_lines(ubuntu, SIDECAR_STEP).contains(SIDECAR_BUILD),
+        "`{SIDECAR_STEP}` in job `test` must run `{SIDECAR_BUILD}`"
+    );
+    assert!(
+        position(&steps, SIDECAR_STEP) < position(&steps, TAURI_BUILD),
+        "`{SIDECAR_STEP}` must come before `{TAURI_BUILD}`"
+    );
+
+    // 4. The windows half: once, ungated, after clippy.
+    let clippy_steps = job_steps(&doc, "clippy-windows");
+    assert_eq!(
+        named(&clippy_steps),
+        1,
+        "job `clippy-windows` must carry `{SIDECAR_STEP}` exactly once: it is the windows \
+         copy of ci.yml's only release-profile compile"
+    );
+    let windows = find_step(&clippy_steps, SIDECAR_STEP);
+    assert!(
+        windows.get("if").is_none(),
+        "`{SIDECAR_STEP}` in `clippy-windows` must carry no `if`: that job is windows-only, \
+         and any condition can skip the only windows release-profile compile"
+    );
+    assert!(
+        command_lines(windows, SIDECAR_STEP).contains(SIDECAR_BUILD),
+        "`{SIDECAR_STEP}` in `clippy-windows` must run `{SIDECAR_BUILD}`"
+    );
+    assert!(
+        position(&clippy_steps, CLIPPY) < position(&clippy_steps, SIDECAR_STEP),
+        "`{SIDECAR_STEP}` must come after `{CLIPPY}` in `clippy-windows`"
+    );
+
+    // 5. clippy-windows runs whenever test-windows does: same needs SET (one
+    //    spells it as a list, the other as a string, so normalize as
+    //    `every_windows_leg_waits_on_route_windows_and_is_never_skipped` does),
+    //    same `if`, byte-identical `runs-on`.
+    let job = |name: &str| -> serde_yaml::Value {
+        doc.get("jobs")
+            .and_then(|j| j.get(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("ci.yml has no job `{name}`"))
+    };
+    let needs_set = |name: &str| -> std::collections::BTreeSet<String> {
+        match job(name).get("needs") {
+            Some(serde_yaml::Value::String(one)) => [one.clone()].into_iter().collect(),
+            Some(serde_yaml::Value::Sequence(many)) => many
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Default::default(),
+        }
+    };
+    let field = |name: &str, key: &str| -> String {
+        job(name)
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("job `{name}` has no string `{key}`"))
+            .to_string()
+    };
+    assert_eq!(
+        needs_set("clippy-windows"),
+        needs_set("test-windows"),
+        "`clippy-windows` and `test-windows` must `needs` the same jobs, or one can run \
+         without the other and the windows release-profile compile drops off that run"
+    );
+    assert_eq!(
+        field("clippy-windows", "if"),
+        field("test-windows", "if"),
+        "`clippy-windows` and `test-windows` must carry the same `if`, or one can be skipped \
+         while the other runs"
+    );
+    assert_eq!(
+        field("clippy-windows", "runs-on"),
+        field("test-windows", "runs-on"),
+        "`clippy-windows` and `test-windows` must have byte-identical `runs-on`"
+    );
+
+    // 6. Both windows jobs, and the ubuntu leg, are required contexts.
+    let contributing = std::fs::read_to_string(repo_root().join("CONTRIBUTING.md"))
+        .expect("read CONTRIBUTING.md");
+    for context in ["test (ubuntu-22.04)", "test (windows-latest)", "Clippy (windows)"] {
+        assert!(
+            contributing
+                .lines()
+                .any(|l| l.trim() == format!("- `{context}`")),
+            "CONTRIBUTING.md's `main-merge-gates` ruleset list must name `{context}`: the \
+             release-profile compile is evidence only in a REQUIRED job"
+        );
+    }
+
+    // 7. Retained: frontend before the build, exe freshness check after it.
     assert!(
         position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
-        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook's frontend rebuild \
-         skipped it is the only thing that produces the `dist/` the exe embeds"
+        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook empty it is the only \
+         thing that produces the `dist/` the exe embeds"
     );
-
     let assert_at = position(&steps, ASSERT_EXE);
     assert_eq!(
         assert_at,

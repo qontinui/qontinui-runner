@@ -139,7 +139,9 @@ observes = [
 
 [[targets]]
 # Clippy (windows): pnpm build (dist for generate_context!; vite.config.ts
-# imports scripts/frontend-provenance.mjs) + cargo clippy --all-targets.
+# imports scripts/frontend-provenance.mjs) + cargo clippy --all-targets + the
+# windows release-profile sidecar build (`npm run bundle:profile-sidecar`,
+# scripts/bundle-profile-sidecar.mjs; moved here off test-windows).
 # Whole tree: the vite build's Tailwind scan (header).
 name = "clippy-windows"
 observes = [
