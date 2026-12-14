@@ -636,11 +636,18 @@ pub(crate) mod test_support {
 
     /// Commit what `dir`'s index holds, with the same scrubbed environment as
     /// [`git_init`] (and signing off, so no global config can stall it).
+    ///
+    /// Hooks are off too: a user- or system-level `core.hooksPath` (a fleet
+    /// guard-hook install sets one) would otherwise run that machine's
+    /// `pre-commit` / `commit-msg` hooks against a test fixture, making the
+    /// fixture's commit depend on whatever those hooks check.
     pub(crate) fn git_commit(dir: &Path, message: &str) {
         let ok = crate::process_helpers::no_window("git")
             .arg("-C")
             .arg(dir)
             .args([
+                "-c",
+                "core.hooksPath=/dev/null",
                 "-c",
                 "commit.gpgsign=false",
                 "commit",

@@ -2531,7 +2531,9 @@ async fn spawn_looping_agent_terminal(
     // actually given (plan
     // `2026-08-21-memory-clause-liveness-gate-is-coarser-than-the-session`).
     // Provisioning runs before the render here, so the honest value is available.
-    let coord_mcp = crate::coord_mcp::provision_coord_mcp_for_session(&workdir, bound_port, None);
+    let coord_mcp =
+        crate::coord_mcp::provision_coord_mcp_for_session_off_worker(&workdir, bound_port, None)
+            .await;
     // The fleet pair runs on the blocking pool: each pass joins a registry fetch
     // and polls a `git ls-files` child (plan
     // 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2).
