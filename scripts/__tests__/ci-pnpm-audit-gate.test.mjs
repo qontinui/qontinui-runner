@@ -9,9 +9,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -654,8 +654,12 @@ function git(cwd, env, ...args) {
   return r.stdout.trim();
 }
 
-/** Build the repo and the stub, run the CLI, return { status, stdout }. */
-function runCli(advisories, { parentEnv = process.env, root = mkdtempSync(join(tmpdir(), "pnpm-audit-gate-e2e-")) } = {}) {
+/**
+ * Build the repo and the stub, run the CLI, return { status, stdout, summary }.
+ * `waivers` (text) replaces the waivers file at HEAD; `summary: true` points
+ * GITHUB_STEP_SUMMARY at a file and returns what the CLI wrote there.
+ */
+function runCli(advisories, { parentEnv = process.env, root = mkdtempSync(join(tmpdir(), "pnpm-audit-gate-e2e-")), waivers, summary = false } = {}) {
   const env = e2eEnv(parentEnv);
   try {
     const repo = join(root, "repo");
@@ -671,6 +675,7 @@ function runCli(advisories, { parentEnv = process.env, root = mkdtempSync(join(t
     git(repo, env, "commit", "-q", "-m", "base");
     const base = git(repo, env, "rev-parse", "HEAD");
     writeFileSync(join(repo, "README.md"), "head\n");
+    if (waivers !== undefined) writeFileSync(join(repo, WAIVERS_FILE), waivers);
     git(repo, env, "add", "-A");
     git(repo, env, "commit", "-q", "-m", "head");
 
@@ -681,12 +686,18 @@ function runCli(advisories, { parentEnv = process.env, root = mkdtempSync(join(t
     writeFileSync(stub, STUB);
     chmodSync(stub, 0o755);
 
-    const childEnv = { ...env, PATH: `${bin}:${env.PATH}`, GATE_E2E_REPORT: reportPath };
+    const childEnv = { ...env, PATH: `${bin}${delimiter}${env.PATH}`, GATE_E2E_REPORT: reportPath };
     // A CI parent must not switch the child to Actions mode or have it write the job summary.
     delete childEnv.GITHUB_ACTIONS;
     delete childEnv.GITHUB_STEP_SUMMARY;
+    const summaryPath = join(root, "summary.md");
+    if (summary) childEnv.GITHUB_STEP_SUMMARY = summaryPath;
     const r = spawnSync(process.execPath, [SCRIPT, "--base", base], { cwd: repo, env: childEnv, encoding: "utf8" });
-    return { status: r.status, stdout: r.stdout + r.stderr };
+    return {
+      status: r.status,
+      stdout: r.stdout + r.stderr,
+      summary: summary && existsSync(summaryPath) ? readFileSync(summaryPath, "utf8") : null,
+    };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -845,12 +856,63 @@ test("summaryBlock() fences the lines with more backticks than any run inside th
   assert.ok(hostile.includes(NL + fence + NL + BACKTICKS + " closes?" + NL + "x?y" + NL + fence + NL));
 });
 
-test("a long registry version range is printed whole, not cut at the default cap", () => {
-  const range = Array.from({ length: 30 }, (_, i) => ">=" + i + ".0.0 <" + i + ".9.9").join(" || ");
-  assert.ok(range.length > 300);
+/** A version range of exactly `n` characters, shaped like the registry's merged ranges. */
+function rangeOf(n) {
+  let r = "";
+  for (let i = 0; r.length < n; i++) r += (r ? " || " : "") + ">=" + i + ".0.0 <" + i + ".9.9";
+  return r.slice(0, n);
+}
+
+test("a registry version range up to 2000 characters is printed whole", () => {
+  const range = rangeOf(1990);
   const a = advisory(1, "ws", "high", { vulnerable_versions: range, patched_versions: range });
   const r = runGate(unchanged(report(a)).deps);
   assert.equal(r.exitCode, EXIT.absolute);
   assert.ok(r.lines.some((l) => l.includes("vulnerable " + range + "  patched " + range)));
+});
+
+test("a registry version range past 2000 characters is cut at 2000 and marked", () => {
+  const range = rangeOf(2100);
+  const a = advisory(1, "ws", "high", { vulnerable_versions: range, patched_versions: range });
+  const r = runGate(unchanged(report(a)).deps);
+  const cut = range.slice(0, 2000) + "\u2026";
+  assert.ok(r.lines.some((l) => l.includes("vulnerable " + cut + "  patched " + cut)));
+});
+
+test("logLine() breaks every legacy ##[ command, wherever it sits in the line", () => {
+  for (const v of ["not reachable ##[add-mask]FAIL", "###[x]", "##[##[a]"]) assert.ok(!logLine(v).includes("##["), v);
+  assert.equal(logLine("a ##[add-mask]b"), "a ##?[add-mask]b");
+});
+
+test("the auditConfig-changed failure prints both sides through printable()", () => {
+  const head = JSON.stringify({ name: "x", pnpm: { auditConfig: { auditLevel: BACKTICKS } } });
+  const { failures } = auditConfigDrift({ "package.json": PKG, ".npmrc": null }, { "package.json": head, ".npmrc": null });
+  const changedLine = failures.find((f) => f.includes("auditConfig changed"));
+  assert.ok(changedLine, failures.join(" | "));
+  assert.ok(!changedLine.includes("`"), changedLine);
+});
+
+test("summaryBlock() survives a very large number of backtick runs", () => {
+  const block = summaryBlock(Array.from({ length: 100001 }, () => "`a`"));
+  assert.ok(block.startsWith("### pnpm audit gate"));
+});
+
+test("e2e (any OS): a waivers file whose JSON error quotes a workflow command prints it as no command", () => {
+  const r = runCli([], { waivers: "[" + NL + "::add-mask::FAIL" + NL + "##[add-mask]FAIL", summary: true });
+  assert.equal(r.status, EXIT.noVerdict, r.stdout);
+  const physical = r.stdout.split(/\r?\n/);
+  assert.ok(physical.some((l) => l.includes("waivers") || l.includes("not JSON")), r.stdout);
+  assert.ok(physical.every((l) => !l.trimStart().startsWith("::add-mask") && !l.includes("##[")), r.stdout);
+  assert.ok(r.summary && r.summary.startsWith("### pnpm audit gate"), String(r.summary));
+  assert.ok(!r.summary.includes("##["), r.summary);
+});
+
+test("e2e: a waiver reason carrying a legacy ##[ command is printed inert", { skip: E2E_SKIP }, () => {
+  const expires = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const waiver = { ghsa: G.d, package: "left-pad", reason: "not reachable ##[add-mask]FAIL", expires };
+  const r = runCli([advisory(1, "left-pad", "high", { ghsa: G.d, ...E2E_ADVISORY })], { waivers: JSON.stringify([waiver]), summary: true });
+  assert.equal(r.status, EXIT.pass, r.stdout);
+  assert.ok(r.stdout.includes("not reachable ##?[add-mask]FAIL"), r.stdout);
+  assert.ok(!r.stdout.includes("##[") && !r.summary.includes("##["), r.stdout);
 });
 

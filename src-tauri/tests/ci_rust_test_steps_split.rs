@@ -126,6 +126,22 @@ fn timeout_minutes(step: &serde_yaml::Value, name: &str) -> u64 {
         })
 }
 
+/// A mapping's keys, sorted, with a non-string key rendered rather than
+/// dropped (so it fails a comparison instead of vanishing from it). A value
+/// that is not a mapping has no keys.
+fn sorted_keys(v: &serde_yaml::Value) -> Vec<String> {
+    let mut keys: Vec<String> = v
+        .as_mapping()
+        .map(|m| {
+            m.keys()
+                .map(|k| k.as_str().map_or_else(|| format!("{k:?}"), str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
 fn run_body(step: &serde_yaml::Value, name: &str) -> String {
     step.get("run")
         .and_then(|r| r.as_str())
@@ -2524,40 +2540,44 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
          `trap` or wrapper)"
     );
     // The body is not the only thing that decides the step's status: a
-    // `shell:` (say `true {0}`), an `env:` such as NODE_OPTIONS, or a
-    // `defaults.run.shell` on the job or the workflow can too. So the step's
-    // keys and its env are pinned as well.
-    let keys: Vec<&str> = gate
-        .as_mapping()
-        .unwrap_or_else(|| panic!("`{GATE}` is not a mapping"))
-        .keys()
-        .filter_map(|k| k.as_str())
-        .collect();
+    // `shell:` (say `true {0}`), an env such as NODE_OPTIONS at the step, the
+    // job or the workflow, a job `if:` or `container:`, or a
+    // `defaults.run.shell` can too. So the step's keys, its env, the
+    // `security` job's keys and the workflow's env keys are pinned as well,
+    // order-independently. Out of reach of any shape pin: what an EARLIER step
+    // of the job writes to $GITHUB_ENV or $GITHUB_PATH.
     assert_eq!(
-        keys,
-        ["name", "env", "run"],
+        sorted_keys(gate),
+        ["env", "name", "run"],
         "`{GATE}` must carry only `name`, `env` and `run` (a `shell:`, \
          `continue-on-error` or `if:` changes what its status means)"
     );
-    let env: Vec<(&str, &str)> = gate["env"]
-        .as_mapping()
-        .unwrap_or_else(|| panic!("`{GATE}` env is not a mapping"))
-        .iter()
-        .filter_map(|(k, v)| Some((k.as_str()?, v.as_str()?)))
-        .collect();
+    let expected_env: serde_yaml::Value = serde_yaml::from_str(
+        "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n\
+         PUSH_BEFORE: ${{ github.event.before }}\n",
+    )
+    .expect("the expected env parses");
     assert_eq!(
-        env,
-        [
-            ("PR_BASE_SHA", "${{ github.event.pull_request.base.sha }}"),
-            ("PUSH_BEFORE", "${{ github.event.before }}"),
-        ],
+        gate["env"], expected_env,
         "`{GATE}` env must be exactly the two BASE inputs; anything else (NODE_OPTIONS, \
          a pnpm or npm setting) can change what the gate runs"
     );
+    assert_eq!(
+        sorted_keys(&doc["jobs"]["security"]),
+        ["runs-on", "steps", "timeout-minutes"],
+        "the `security` job must carry no `env`, `if`, `container`, `defaults` or \
+         `continue-on-error`: each changes what `{GATE}`'s status means"
+    );
+    assert_eq!(
+        sorted_keys(&doc["env"]),
+        ["CARGO_TERM_COLOR", "GITHUB_TOKEN"],
+        "a workflow-level env reaches `{GATE}` too (NODE_OPTIONS would run code inside \
+         it); review any new key against the gate, then add it here"
+    );
     assert!(
-        doc.get("defaults").is_none() && doc["jobs"]["security"].get("defaults").is_none(),
-        "neither the workflow nor the `security` job may set `defaults`: a \
-         `defaults.run.shell` changes how `{GATE}`'s body runs"
+        doc.get("defaults").is_none(),
+        "the workflow may not set `defaults`: a `defaults.run.shell` changes how \
+         `{GATE}`'s body runs"
     );
     assert!(
         gate.get("continue-on-error").is_none(),
