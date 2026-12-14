@@ -196,12 +196,13 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
             cfg_test_depth = depth;
             pending_cfg_test = false;
         } else if pending_cfg_test
-            && line
-                .split("//")
-                .next()
-                .unwrap_or("")
-                .trim_end()
-                .ends_with(';')
+            && (line.trim_end().ends_with(';')
+                || line
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .ends_with(';'))
         {
             // A braceless `#[cfg(test)]` item — `mod x;` (what the test-module
             // extraction leaves in the parent), a `use`, a `const` — ends here.
