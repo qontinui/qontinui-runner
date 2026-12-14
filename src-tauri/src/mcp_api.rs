@@ -2647,7 +2647,10 @@ async fn health(
         // 4xx other than 409, or another non-2xx answer), with
         // `heartbeatsDroppedOnFailureByKind` mapping each `lastFailure` kind
         // to its count (only non-zero kinds; the values sum to the scalar).
-        // A stalled drain used to be invisible from here.
+        // `usageTotalsDropped4xx` counts usage_totals rows that got a non-429
+        // 4xx since process start (ACKed in the usage arm, so never in
+        // `lastFailure`; a 404 is counted but re-sent). A stalled drain used
+        // to be invisible from here.
         "sessionOutbox": crate::session::coord_sync::session_outbox_health_json(),
         // The finish heal (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-
         // that-did-not-move-session-status, Phase 5): boot sweeps and finish
@@ -3813,8 +3816,9 @@ pub(crate) fn self_id_health_snapshot() -> serde_json::Value {
 ///    [`SelfIdOutcome::AmbiguousWorkdir`] rather than picking one.
 ///
 /// `client_asserted` is the request's OWN `X-Coord-Caller-Session`, already
-/// parsed strictly ([`client_asserted_session`]), and classified against the
-/// runner's open records as [`ClientAssertion`]. On legs 1 and 3 it settles
+/// parsed strictly ([`client_asserted_session`]), and classified as
+/// [`ClientAssertion`] against the runner's records that anchor it, open or
+/// closed (each leg's [`resolver_snapshot`]). On legs 1 and 3 it settles
 /// an ambiguity between the runner's own candidates ([`settle_ambiguity`]),
 /// and — since plan
 /// `2026-09-30-session-attribution-is-too-sparse-to-derive-a-terminal-state`
@@ -4050,9 +4054,11 @@ enum ClientAssertion {
 }
 
 impl ClientAssertion {
-    /// Classify `asserted` against `records` — EVERY record the store holds,
-    /// open and closed — where `on_this_key` says whether a record sits on
-    /// the key being resolved (the nonce's terminal, or its workdir). Pure; filters on the anchor FIRST so the key test —
+    /// Classify `asserted` against `records`, where `on_this_key` says whether
+    /// a record sits on the key being resolved (the nonce's terminal, or its
+    /// workdir). Only records whose anchor is the asserted id are read, open
+    /// or closed, so a leg passes its [`resolver_snapshot`] rather than the
+    /// whole store. Pure; filters on the anchor FIRST so the key test —
     /// which may `canonicalize` a record dir on leg 3 — runs only for records
     /// naming the asserted id.
     fn classify(
@@ -4445,7 +4451,7 @@ fn resolve_caller_via_terminal(
     client_asserted: Option<uuid::Uuid>,
 ) -> Option<(Option<uuid::Uuid>, SelfIdOutcome)> {
     // Taken BEFORE the store fetch so the no-terminal majority never
-    // snapshots `open_records()` for nothing — and so the workdir leg's own
+    // snapshots the store for nothing — and so the workdir leg's own
     // snapshot is never a second clone of the same set.
     let terminal_id = crate::coord_mcp::terminal_id_for_nonce(nonce)?;
     let Some(store) =
@@ -4453,10 +4459,20 @@ fn resolve_caller_via_terminal(
     else {
         return Some((None, SelfIdOutcome::ResolverStateMissing));
     };
-    // EVERY record (open and closed), so the assertion can be checked against
-    // the anchor history the store still holds; selection reads the open ones.
-    let records = store.all_records(); // snapshot under the store lock
-    Some(settle_terminal_leg(&records, &terminal_id, client_asserted))
+    Some(terminal_leg_in(&store, &terminal_id, client_asserted))
+}
+
+/// Leg 1 on a known terminal, given the store: one [`resolver_snapshot`],
+/// settled by [`settle_terminal_leg`]. Split from
+/// [`resolve_caller_via_terminal`] so a test can drive the leg's own snapshot
+/// against a real store without a Tauri app.
+fn terminal_leg_in(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    terminal_id: &str,
+    client_asserted: Option<uuid::Uuid>,
+) -> (Option<uuid::Uuid>, SelfIdOutcome) {
+    let records = resolver_snapshot(store, client_asserted);
+    settle_terminal_leg(&records, terminal_id, client_asserted)
 }
 
 /// Leg 1's FINAL verdict on a known terminal, from the open records and the
@@ -4467,8 +4483,10 @@ fn resolve_caller_via_terminal(
 /// - several → [`settle_ambiguity`];
 /// - a typed miss → [`admit_assertion_on_miss`].
 ///
-/// `records` is EVERY record the store holds; the leg selects from the open
-/// ones ([`open_only`]) and classifies the assertion against all of them. A
+/// `records` is the leg's snapshot ([`resolver_snapshot`]): every open
+/// record, plus every closed one anchoring the asserted id. The leg selects
+/// from the open ones ([`open_only`]) and classifies the assertion against
+/// all of them. A
 /// record anchoring the asserted id on any other terminal contradicts it,
 /// because a PTY hosts one live session — a session on this terminal naming a
 /// session the runner hosts on another is not believed. An OPEN record on
@@ -4592,9 +4610,9 @@ fn select_terminal_caller(
 /// the lifecycle store when the terminal leg and the SessionManager worktree
 /// chain both miss.
 ///
-/// Lock discipline mirrors the #841 pattern: `open_records()` clones the
-/// record set under the store's lock (a snapshot), and every path comparison
-/// runs lock-free afterwards. Cost per call: one `canonicalize` of the target
+/// Lock discipline mirrors the #841 pattern: [`resolver_snapshot`] clones the
+/// record set [`resolver_retains`] keeps under the store's lock, and every
+/// path comparison runs lock-free afterwards. Cost per call: one `canonicalize` of the target
 /// workdir and a string compare per open record (with a canonicalize fallback
 /// only for records whose string form differs) — bounded by the operator's
 /// open-terminal count, and only ever run after two legs already missed.
@@ -4608,8 +4626,9 @@ fn select_terminal_caller(
 /// `client_asserted` settles an [`LifecycleMiss::Ambiguous`] verdict and
 /// nothing else — [`settle_ambiguity`]. The composition is
 /// [`settle_lifecycle_selection`], pure so the rule is testable without a
-/// Tauri app; this function only supplies the store snapshot and records the
-/// sample when the result is still a miss.
+/// Tauri app; this function only looks the store up, and
+/// [`lifecycle_leg_in`] takes the snapshot and records the sample when the
+/// result is still a miss.
 fn resolve_caller_via_lifecycle(
     app: &tauri::AppHandle,
     workdir: &str,
@@ -4620,9 +4639,20 @@ fn resolve_caller_via_lifecycle(
     else {
         return (None, SelfIdOutcome::ResolverStateMissing);
     };
-    // EVERY record (open and closed) for the assertion's anchor history; the
-    // selector, the census and the miss sample read the open ones only.
-    let all = store.all_records(); // snapshot under the store lock
+    lifecycle_leg_in(&store, workdir, client_asserted)
+}
+
+/// Leg 3 on `workdir`, given the store: one [`resolver_snapshot`], the open
+/// projection the selector, the census and the miss sample read, and the
+/// assertion classified against the whole snapshot. Split from
+/// [`resolve_caller_via_lifecycle`] so a test can drive the leg's own
+/// snapshot against a real store without a Tauri app.
+fn lifecycle_leg_in(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    workdir: &str,
+    client_asserted: Option<uuid::Uuid>,
+) -> (Option<uuid::Uuid>, SelfIdOutcome) {
+    let all = resolver_snapshot(store, client_asserted);
     let records = open_only(&all);
     let target_canon = std::fs::canonicalize(workdir).ok();
     // The CENSUSED form: the selector already counts the funnel on its way to
@@ -4704,10 +4734,39 @@ fn anchor_as_caller_session(claude_session_id: &str) -> Option<uuid::Uuid> {
     uuid::Uuid::parse_str(claude_session_id.trim()).ok()
 }
 
-/// The OPEN records of a full store snapshot — the same set
-/// `SessionLifecycleStore::open_records` returns (`state == "open"`). The two
-/// resolver legs snapshot `all_records()` ONCE, so the caller's assertion can
-/// be checked against closed anchors as well, and select from this projection.
+/// A resolver leg's one store snapshot per request: the records
+/// [`resolver_retains`] keeps, cloned under the store lock. Both legs take it
+/// here ([`terminal_leg_in`], [`lifecycle_leg_in`]).
+fn resolver_snapshot(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    client_asserted: Option<uuid::Uuid>,
+) -> Vec<crate::session::session_lifecycle_store::TerminalSessionRecord> {
+    store.records_where(|rec| resolver_retains(rec, client_asserted))
+}
+
+/// Whether a resolver leg's snapshot keeps `rec` ([`resolver_snapshot`]). It
+/// keeps every OPEN record, which is what selection reads, and a CLOSED
+/// record only when it anchors the asserted id. [`ClientAssertion::classify`]
+/// reads nothing else: it skips every record whose anchor is not the asserted
+/// id, and with no assertion it reads none. So every verdict computed from
+/// this snapshot equals the one computed from the whole store. The difference
+/// is cost: the whole store holds every closed row from the last 24 h, and a
+/// leg used to clone all of them for each forwarded request.
+fn resolver_retains(
+    rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+    client_asserted: Option<uuid::Uuid>,
+) -> bool {
+    rec.state == "open"
+        || client_asserted.is_some_and(|asserted| {
+            anchor_as_caller_session(&rec.claude_session_id) == Some(asserted)
+        })
+}
+
+/// The OPEN records of a resolver leg's snapshot — the same set
+/// `SessionLifecycleStore::open_records` returns (`state == "open"`). Each leg
+/// snapshots the store ONCE ([`resolver_snapshot`]), so the caller's
+/// assertion can be checked against closed anchors as well, and selects from
+/// this projection.
 fn open_only(
     records: &[crate::session::session_lifecycle_store::TerminalSessionRecord],
 ) -> Vec<crate::session::session_lifecycle_store::TerminalSessionRecord> {
@@ -15321,6 +15380,7 @@ mod self_id_chain_tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -16632,6 +16692,199 @@ mod self_id_chain_tests {
         assert_eq!(
             ClientAssertion::classify(&closed_elsewhere, Some(uuid_of(ANCHOR_B)), on_root),
             elsewhere(ANCHOR_B)
+        );
+    }
+
+    /// A resolver leg's snapshot keeps a CLOSED record only when it anchors
+    /// the asserted id, so a forward that asserts nothing clones no closed row
+    /// at all. On every leg the verdict reached from that snapshot equals the
+    /// verdict reached from the whole store (runner#1914 review follow-up).
+    #[test]
+    fn the_resolver_snapshot_needs_closed_records_only_for_the_asserted_id() {
+        let root = "D:/qontinui-root";
+        let mut live = rec(ANCHOR_A, Some(root), 200);
+        live.terminal_id = "term-1".to_string();
+        let mut prev = closed(rec(ANCHOR_B, Some(root), 100));
+        prev.terminal_id = "term-1".to_string();
+        let mut elsewhere_closed = closed(rec(ANCHOR_C, Some("D:/other"), 50));
+        elsewhere_closed.terminal_id = "term-2".to_string();
+        // Anchors are matched as parsed ids, not as strings, and a record in
+        // a state the store never writes still counts as not-open: a keep
+        // predicate comparing raw strings, or keeping only `state ==
+        // "closed"`, would drop one of these two and change a verdict.
+        const ANCHOR_E: &str = "eeeeeeee-0000-4000-8000-000000000005";
+        const ANCHOR_F: &str = "ffffffff-0000-4000-8000-000000000006";
+        let padded_upper_e = format!(" {} ", ANCHOR_E.to_uppercase());
+        let mut upper = closed(rec(&padded_upper_e, Some(root), 40));
+        upper.terminal_id = "term-3".to_string();
+        let mut odd_state = rec(ANCHOR_F, Some(root), 30);
+        odd_state.state = "orphaned".to_string();
+        odd_state.terminal_id = "term-4".to_string();
+        let all = vec![live, prev, elsewhere_closed, upper, odd_state];
+
+        let project = |asserted: Option<uuid::Uuid>| -> Vec<TerminalSessionRecord> {
+            all.iter()
+                .filter(|r| super::resolver_retains(r, asserted))
+                .cloned()
+                .collect()
+        };
+        let ids = |v: &[TerminalSessionRecord]| -> Vec<String> {
+            v.iter().map(|r| r.claude_session_id.clone()).collect()
+        };
+
+        // No assertion: the snapshot is the open set alone.
+        assert_eq!(ids(&project(None)), vec![ANCHOR_A]);
+        // An assertion keeps only the closed rows naming that id.
+        assert_eq!(
+            ids(&project(Some(uuid_of(ANCHOR_B)))),
+            vec![ANCHOR_A, ANCHOR_B]
+        );
+        assert_eq!(
+            ids(&project(Some(uuid_of(ANCHOR_C)))),
+            vec![ANCHOR_A, ANCHOR_C]
+        );
+        assert_eq!(ids(&project(Some(uuid_of(ANCHOR_D)))), vec![ANCHOR_A]);
+        assert_eq!(
+            ids(&project(Some(uuid_of(ANCHOR_E)))),
+            vec![ANCHOR_A.to_string(), padded_upper_e.clone()]
+        );
+        assert_eq!(
+            ids(&project(Some(uuid_of(ANCHOR_F)))),
+            vec![ANCHOR_A, ANCHOR_F]
+        );
+
+        let on_root = |r: &TerminalSessionRecord| r.working_dir.as_deref() == Some(root);
+        // Both odd rows sit on this key and are not open, so the whole store
+        // classifies them as superseded: dropping either would read Unplaced.
+        for odd in [ANCHOR_E, ANCHOR_F] {
+            assert_eq!(
+                ClientAssertion::classify(&all, Some(uuid_of(odd)), on_root),
+                ClientAssertion::Superseded(uuid_of(odd))
+            );
+        }
+        for asserted in [
+            None,
+            Some(uuid_of(ANCHOR_A)),
+            Some(uuid_of(ANCHOR_B)),
+            Some(uuid_of(ANCHOR_C)),
+            Some(uuid_of(ANCHOR_D)),
+            Some(uuid_of(ANCHOR_E)),
+            Some(uuid_of(ANCHOR_F)),
+        ] {
+            let snap = project(asserted);
+            assert_eq!(
+                ClientAssertion::classify(&snap, asserted, on_root),
+                ClientAssertion::classify(&all, asserted, on_root),
+                "workdir classification diverged for {asserted:?}"
+            );
+            for terminal in ["term-1", "term-2", "term-3", "term-4", "term-absent"] {
+                assert_eq!(
+                    settle_terminal_leg(&snap, terminal, asserted),
+                    settle_terminal_leg(&all, terminal, asserted),
+                    "terminal leg diverged on {terminal} for {asserted:?}"
+                );
+            }
+            assert_eq!(ids(&super::open_only(&snap)), ids(&super::open_only(&all)));
+        }
+    }
+
+    /// Leg 3 through its OWN snapshot of a real store: a stale assertion
+    /// naming the workdir's previous session (closed) never displaces the
+    /// live one. A leg whose snapshot dropped that closed row would classify
+    /// the stale id as unplaced and forward it over the single candidate.
+    #[test]
+    fn the_workdir_leg_snapshot_keeps_the_closed_row_a_stale_assertion_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+            dir.path().join("terminal-sessions.json"),
+        )
+        .unwrap();
+        // A workdir of this test's own: `record_close` releases the workdir's
+        // coord-mcp proxy nonces in a process-wide registry, so a shared path
+        // could reach another test's state.
+        let workdir = dir.path().to_string_lossy().into_owned();
+        store.record_open(rec(ANCHOR_B, Some(&workdir), 100));
+        store.record_close(ANCHOR_B, "pty-exit");
+        store.record_open(rec(ANCHOR_A, Some(&workdir), 200));
+
+        // The snapshot helper both legs call is the small one: B's closed row
+        // is cloned only when B is the asserted id.
+        let snapshot_ids = |asserted: Option<uuid::Uuid>| -> Vec<String> {
+            let mut ids: Vec<String> = super::resolver_snapshot(&store, asserted)
+                .into_iter()
+                .map(|r| r.claude_session_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(snapshot_ids(None), vec![ANCHOR_A]);
+        assert_eq!(snapshot_ids(Some(uuid_of(ANCHOR_D))), vec![ANCHOR_A]);
+        assert_eq!(
+            snapshot_ids(Some(uuid_of(ANCHOR_B))),
+            vec![ANCHOR_A, ANCHOR_B]
+        );
+
+        assert_eq!(
+            super::lifecycle_leg_in(&store, &workdir, Some(uuid_of(ANCHOR_B))),
+            (Some(uuid_of(ANCHOR_A)), SelfIdOutcome::InjectedViaLifecycle)
+        );
+        // An id no record names does replace the single candidate on this
+        // store, so the arm the stale id is kept out of is live here.
+        assert_eq!(
+            super::lifecycle_leg_in(&store, &workdir, Some(uuid_of(ANCHOR_D))),
+            (
+                Some(uuid_of(ANCHOR_D)),
+                SelfIdOutcome::InjectedViaClientAssertionOverSingleCandidate
+            )
+        );
+    }
+
+    /// Leg 1 through its OWN snapshot of a real store: a terminal whose only
+    /// row is its previous session (closed) refuses the stale id that row
+    /// names, and resolves to the live session once one opens there. A leg
+    /// whose snapshot dropped the closed row would forward the stale id.
+    #[test]
+    fn the_terminal_leg_snapshot_keeps_the_closed_row_a_stale_assertion_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+            dir.path().join("terminal-sessions.json"),
+        )
+        .unwrap();
+        // A workdir of this test's own, for the reason the workdir-leg test
+        // gives: closing a workdir's last open row releases its proxy nonces.
+        let workdir = dir.path().to_string_lossy().into_owned();
+        // B opens and closes BEFORE A opens: `record_open` closes the other
+        // open rows on its terminal, so this order keeps B's own close.
+        let mut prev = rec(ANCHOR_B, Some(&workdir), 100);
+        prev.terminal_id = "term-1".to_string();
+        store.record_open(prev);
+        store.record_close(ANCHOR_B, "pty-exit");
+
+        assert_eq!(
+            super::terminal_leg_in(&store, "term-1", Some(uuid_of(ANCHOR_B))),
+            (None, SelfIdOutcome::TerminalRecordMissing)
+        );
+        assert_eq!(
+            super::terminal_leg_in(&store, "term-1", Some(uuid_of(ANCHOR_D))),
+            (
+                Some(uuid_of(ANCHOR_D)),
+                SelfIdOutcome::InjectedViaClientAssertionUnrecordedTerminal
+            )
+        );
+
+        let mut live = rec(ANCHOR_A, Some(&workdir), 200);
+        live.terminal_id = "term-1".to_string();
+        store.record_open(live);
+        assert_eq!(
+            super::terminal_leg_in(&store, "term-1", Some(uuid_of(ANCHOR_B))),
+            (Some(uuid_of(ANCHOR_A)), SelfIdOutcome::InjectedViaTerminal)
+        );
+        // From a terminal with no record, B's closed row places B on term-1,
+        // so the assertion is refused there too. A snapshot without that row
+        // would forward B as unrecorded.
+        assert_eq!(
+            super::terminal_leg_in(&store, "term-2", Some(uuid_of(ANCHOR_B))),
+            (None, SelfIdOutcome::TerminalRecordMissing)
         );
     }
 

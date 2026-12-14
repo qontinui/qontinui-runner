@@ -367,8 +367,8 @@ pub async fn run_attribution_cycle() -> Result<(), String> {
     // tenant this device holds no usable slot for would otherwise be declared
     // in the body while the bearer lookup found nothing, sending the row
     // unauthenticated under that tenant's id (`/coord/wip-attribution` is on
-    // coord's anonymous-mutating census). Unbacked → `Unresolved`, which
-    // declares nothing. The body tenant and the bearer come from this ONE
+    // coord's anonymous-mutating census). Unbacked → `TenantScope::Unbacked`,
+    // which declares nothing and presents nothing. The body tenant and the bearer come from this ONE
     // scope, so they cannot disagree.
     let scope = crate::auth::TenantScope::for_bound_device_default(
         crate::fleet::resolve_tenant_id(),

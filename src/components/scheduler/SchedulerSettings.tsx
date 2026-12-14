@@ -44,7 +44,10 @@ export function SchedulerSettings({
       enabled,
       maxConcurrent: maxConcurrent,
       defaultAutoFixOnFailure: defaultAutoFix,
-      timezone: timezone || undefined,
+      // `null` clears the zone back to local time; `undefined` would be dropped
+      // from the JSON body and read as "leave it alone", so clearing the field
+      // in this form never cleared the stored zone.
+      timezone: timezone || null,
     });
     // hasChanges resets automatically when parent updates the settings prop
   };

@@ -707,9 +707,12 @@ pub fn terminal_write(
 /// frontend's xterm.js `onTitleChange` handler (see
 /// `components/terminal/ZoneGrid.tsx`) invokes this whenever it
 /// observes a new OSC 0/2 title in a `terminal-output` paint. The
-/// runner mirrors the new title onto `TerminalSession.title` and emits
-/// a `terminal-title-changed` event so other webview windows / WS
-/// subscribers stay consistent.
+/// runner stores it as `TerminalSession::activity_title` and emits a
+/// `terminal-title-changed` event (`{id, activityTitle}`) so other webview
+/// windows / WS subscribers stay consistent. It writes ONLY the activity
+/// title: never `TerminalSession.title` and never the lifecycle record's
+/// `title`, which names the conversation (plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`, D3).
 ///
 #[tauri::command]
 pub fn terminal_set_title(
@@ -1798,6 +1801,7 @@ pub(crate) fn record_session_open(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
     store.record_open(record);
@@ -2196,19 +2200,60 @@ pub(crate) fn record_close_for(
 /// no-op nor a local-only mark can read as a coord write.
 ///
 /// [`FinishOutcome::response_json`]: crate::session::session_lifecycle_store::FinishOutcome::response_json
+///
+/// **Nets first.** A finish that writes the mark first retires the session's
+/// implement→ship safety nets
+/// ([`crate::session::finish_net_retire::retire_before_finish`]), and the body
+/// carries what that did under `nets`; an unmark never re-arms one
+/// (`nets.rearm`). Async, so the coord calls leave the main thread.
 #[tauri::command]
-pub fn terminal_session_set_finished(
+pub async fn terminal_session_set_finished(
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
     claude_session_id: String,
     finished: bool,
     reason: Option<String>,
 ) -> Result<CommandResponse, String> {
+    let store = store.inner().clone();
+    set_finished_command(
+        &store,
+        &crate::session::finish_net_retire::CoordNetRetirer,
+        &claude_session_id,
+        finished,
+        reason,
+    )
+    .await
+}
+
+/// [`terminal_session_set_finished`]'s body, over an injected retirer so the
+/// retire-before-mark order is testable without a Tauri app.
+pub(crate) async fn set_finished_command(
+    store: &SessionLifecycleStore,
+    retirer: &dyn crate::session::finish_net_retire::FinishNetRetirer,
+    claude_session_id: &str,
+    finished: bool,
+    reason: Option<String>,
+) -> Result<CommandResponse, String> {
     use crate::session::session_lifecycle_store::SetFinishedError;
-    match store.set_finished(&claude_session_id, finished, reason) {
+    let nets = crate::session::finish_net_retire::retire_before_finish(
+        store,
+        retirer,
+        claude_session_id,
+        finished,
+        reason.as_deref(),
+        false,
+        "the runner UI (terminal_session_set_finished)",
+        crate::session::finish_net_retire::DOOR_BUDGET,
+    )
+    .await;
+    match store.set_finished(claude_session_id, finished, reason) {
         Ok(outcome) => Ok(CommandResponse {
             success: true,
             message: None,
-            data: Some(outcome.response_json()),
+            data: Some({
+                let mut body = outcome.response_json();
+                nets.attach(&mut body);
+                body
+            }),
         }),
         Err(SetFinishedError::UnknownSession) => Ok(CommandResponse {
             success: false,
@@ -3703,7 +3748,8 @@ async fn poll_and_record_session<F>(
 ) where
     F: Fn() -> Option<String>,
 {
-    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms) = gate_record_fields(gate);
+    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms, gate_dispatched_at) =
+        gate_record_fields(gate);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(claude_session_id) = resolve() {
@@ -3754,6 +3800,7 @@ async fn poll_and_record_session<F>(
                 gate_id: gate_id.clone(),
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
+                gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
             info!(
@@ -3792,7 +3839,8 @@ pub(crate) fn record_pinned_session_open(
     provider: String,
     gate: Option<GateIdentity>,
 ) {
-    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms) = gate_record_fields(gate);
+    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms, gate_dispatched_at) =
+        gate_record_fields(gate);
     // D1 account stamp at spawn. The runner genuinely knows the ACCOUNT here —
     // it just placed `config_dir` into the PTY env — so derive the label +
     // wrapper from it rather than waiting on the live registry. It does NOT
@@ -3857,6 +3905,7 @@ pub(crate) fn record_pinned_session_open(
         gate_id,
         gate_consuming_device_id,
         gate_bound_boot_ms,
+        gate_dispatched_at,
     });
     info!(
         terminal_id = %terminal_id,
@@ -3871,19 +3920,24 @@ pub(crate) fn record_pinned_session_open(
     }
 }
 
-/// The three durable gate fields for a record written by THIS process (plan
+/// The durable gate fields for a record written by THIS process (plan
 /// `2026-10-03-a-runner-crash-leaves-its-continuations-spawned-forever-…` D1):
-/// the gate id, the CONSUMING device id, and this process's boot instant as
-/// the generation that bound them. All `None` for a non-gate spawn — which the
-/// sticky merge reads as "keep whatever is stored".
-fn gate_record_fields(gate: Option<GateIdentity>) -> (Option<String>, Option<String>, Option<i64>) {
+/// the gate id, the CONSUMING device id, this process's boot instant as the
+/// generation that bound them, and the dispatch episode the claim remembered
+/// (`continuation_outcome_outbox::peek_episode`, read without taking it from
+/// the PTY exit fallback). All `None` for a non-gate spawn — which the sticky
+/// merge reads as "keep whatever is stored".
+type GateRecordFields = (Option<String>, Option<String>, Option<i64>, Option<String>);
+
+fn gate_record_fields(gate: Option<GateIdentity>) -> GateRecordFields {
     match gate {
         Some(g) => (
             Some(g.gate_id.to_string()),
             Some(g.consuming_device_id.to_string()),
             Some(crate::session::tracking_health::primary_boot_unix_millis_or_init()),
+            crate::session::continuation_outcome_outbox::peek_episode(g.gate_id),
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     }
 }
 
@@ -3920,6 +3974,20 @@ pub(crate) fn adopt_restored_continuation_at(
 ) -> Option<(String, uuid::Uuid, Option<uuid::Uuid>)> {
     let (terminal_id, gate_id, consuming_device_id) =
         store.adopt_restored_gate(claude_session_id, current_boot_ms)?;
+    // Seed the in-memory episode book from the durable record, so this
+    // generation's PTY exit fallback (which takes the episode in
+    // `ExitedContinuation::left_live`) names the episode the crashed
+    // generation claimed under. Only an EMPTY book slot is filled: an entry
+    // already there is THIS process's own (newer) claim of the gate, which
+    // the older durable episode must not overwrite.
+    if crate::session::continuation_outcome_outbox::peek_episode(gate_id).is_none() {
+        if let Some(episode) = store
+            .get(claude_session_id)
+            .and_then(|rec| rec.gate_dispatched_at)
+        {
+            crate::session::continuation_outcome_outbox::remember_episode(gate_id, Some(&episode));
+        }
+    }
     crate::agent_runtime::register_restored_continuation(
         terminal_id.clone(),
         gate_id,
@@ -4333,6 +4401,27 @@ mod adoption_coord_tests {
 mod tests {
     use super::*;
     use crate::terminal::graceful_exit::PaneProcesses;
+
+    /// The Tauri finish door retires the session's nets BEFORE the mark, and
+    /// never on an unmark (plan
+    /// 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net).
+    #[tokio::test]
+    async fn the_tauri_finish_door_retires_nets_before_the_mark() {
+        crate::session::finish_net_retire::tests::door_contract(
+            |store, retirer, id, finished| {
+                Box::pin(async move {
+                    let resp = set_finished_command(&store, retirer.as_ref(), id, finished, None)
+                        .await
+                        .expect("a known id answers");
+                    assert!(resp.success);
+                    resp.data
+                })
+            },
+            true,
+            true,
+        )
+        .await;
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -4806,6 +4895,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -5203,6 +5293,11 @@ mod tests {
             gate_id: uuid::Uuid::now_v7(),
             consuming_device_id: uuid::Uuid::now_v7(),
         };
+        // The claim remembered its dispatch episode before the spawn.
+        crate::session::continuation_outcome_outbox::remember_episode(
+            gate.gate_id,
+            Some("2026-12-01T10:00:00.123456Z"),
+        );
         poll_and_record_session(
             store.clone(),
             || Some("resolved-gate-sess".to_string()),
@@ -5226,6 +5321,17 @@ mod tests {
         assert_eq!(
             rec.gate_bound_boot_ms,
             Some(crate::session::tracking_health::primary_boot_unix_millis_or_init())
+        );
+        // The episode is copied onto the durable record (so a restart can
+        // still name it) WITHOUT being taken from the exit fallback.
+        assert_eq!(
+            rec.gate_dispatched_at.as_deref(),
+            Some("2026-12-01T10:00:00.123456Z")
+        );
+        assert_eq!(
+            crate::session::continuation_outcome_outbox::take_episode(gate.gate_id).as_deref(),
+            Some("2026-12-01T10:00:00.123456Z"),
+            "the record write must peek, not take"
         );
     }
 

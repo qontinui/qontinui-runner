@@ -14,8 +14,8 @@ client = UIBridgeClient("http://localhost:8087")
 client = UIBridgeClient("http://localhost:8087")
 
 # Physical device by LAN IP: works directly only while the app runs an SDK older
-# than @qontinui/ui-bridge-native 0.11.0. On a newer app, go through the runner
-# (see "Device pairing" below).
+# than @qontinui/ui-bridge-native 0.11.0 (Play release versionCode 98 and
+# earlier). On a newer app, go through the runner (see "Device pairing" below).
 client = UIBridgeClient("http://192.168.1.100:8087")
 ```
 
@@ -29,6 +29,17 @@ except `GET /ui-bridge/health` and, with a code armed in the app,
 `adb forward` delivers, needs no pairing. It is admitted as on-device only when
 the app's server adapter passes the socket's `remoteAddress` (measured on an
 Android 11 emulator; physical phones unmeasured).
+
+**Which qontinui-mobile builds do this.** master carries the whole change: the
+SDK at `^0.14.0`, the adapter passing the socket peer and the signed bytes
+(070ff4d), the keystore-backed pairing store (01c3d7a) and the Settings section
+that arms the 6-digit code, shows the peer that consumed it, and revokes
+(837306d). Play release versionCode 98 most likely predates all of them: its
+AAB's recorded mtime in `release/android-builds.json` is 2026-11-14 (not yet
+checked against the bundle Play holds), and the SDK bump reached master on
+2026-12-05. The commit that set `versionCode` to 98 came later only to match
+Play. The gate reaches phones only with the next Play roll. Read `data.uiBridge.version` from health rather than assuming which
+build a phone runs.
 
 The Python client cannot sign. The runner does: it signs every request to a
 phone it has paired with, with a token the phone issued it that never crosses
@@ -45,8 +56,9 @@ the network again. To drive a phone over Wi-Fi, go through the runner:
    phone, pass the code on to it, and get the same token, so nothing tells you
    it happened. The runner never returns the token. A local emulator needs no pairing at all:
    it admits the runner as on the phone itself.
-3. `POST /ui-bridge/devices/{id}/connect`, then drive the phone with the
-   runner's `/ui-bridge/sdk/*` routes. `authPath` reads `device-signed`.
+3. `POST /ui-bridge/devices/{id}/connect`; its response's `authPath` reads
+   `device-signed`. Then drive the phone with the runner's `/ui-bridge/sdk/*`
+   routes.
 
 A connect to a phone that requires pairing the runner has not done fails with
 `code: PAIRING_REQUIRED` and `hint.authPath: pairing_required`, and moves on to

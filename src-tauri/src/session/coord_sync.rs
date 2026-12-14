@@ -71,6 +71,14 @@
 //!   continuation-consumed` with the OUTCOME-shape body
 //!   ([`super::continuation_outcome_outbox`]). NOT best-effort and exempt from
 //!   quarantine ([`is_quarantine_exempt_kind`]): retried until coord answers.
+//! - `event_kind = "usage_totals"` → `POST /coord/sessions/{claude_code_session_id}/usage`
+//!   with `{models:[…]}` ([`usage_totals_request`]) — CUMULATIVE token totals
+//!   per model (plan `2026-10-09-kpi-telemetry-and-dashboards` Phase 1). The
+//!   path key is the payload's Claude Code session id, not the outbox lane.
+//!   Its own posture ([`is_usage_totals_kind`]): superseded rows are ACKed
+//!   unsent, transient failures retry on a per-row backoff without blocking
+//!   the session's chain, and a 4xx is ACK-dropped because the next row
+//!   carries the same totals.
 //!
 //! ## Idempotency
 //!
@@ -273,6 +281,13 @@ struct CoordSyncInner {
     /// ([`super::coord_identity`]) reads it to restore a refused re-key. A
     /// shared read, never a callback from the drain into the registry.
     rekeys: Arc<super::coord_identity::RekeyLedger>,
+    /// Whether this device can present a credential for a given tenant — the
+    /// gate that decides whether a body may DECLARE its session's tenant.
+    ///
+    /// A field rather than a direct call so it is injectable: the production
+    /// value reads the real credential store, and a test can pin it without a
+    /// store on disk (plan `2026-09-03-runner-tests-read-ambient-machine-state`).
+    binding_check: fn(&Uuid) -> bool,
 }
 
 /// Boxed `finished`-ACK callback (see `CoordSyncInner::finished_ack_observer`).
@@ -336,19 +351,39 @@ impl CoordSync {
                 )),
                 held: Mutex::new(HashSet::new()),
                 rekeys: Arc::default(),
+                // Cached: this is asked once per outbox RECORD.
+                binding_check: crate::auth::device_holds_usable_binding_cached,
             }),
         }
     }
 
-    /// Test-only constructor. Pins the coord URL and runs heartbeats on
-    /// the millisecond cadence the tests need without polluting global
-    /// env vars.
+    /// Test-only constructor. Pins the coord URL, runs heartbeats on the
+    /// millisecond cadence the tests need without polluting global env vars,
+    /// and answers the binding gate with "this device can present every
+    /// tenant" — the right DEFAULT for a suite that asserts on tenant PLUMBING
+    /// (which id reaches which body/slot), not on the gate. A test box has no
+    /// credential store, so the real predicate would answer `false` for every
+    /// synthetic id. Use [`CoordSync::new_for_test_with_binding_check`] to
+    /// drive the gate.
     #[cfg(test)]
     pub fn new_for_test(
         outbox: Arc<OutboxWriter>,
         coord_url: String,
         heartbeat: Duration,
         stale: Duration,
+    ) -> Self {
+        Self::new_for_test_with_binding_check(outbox, coord_url, heartbeat, stale, |_| true)
+    }
+
+    /// [`CoordSync::new_for_test`] with the binding gate pinned explicitly —
+    /// for the tests that are ABOUT the gate.
+    #[cfg(test)]
+    pub fn new_for_test_with_binding_check(
+        outbox: Arc<OutboxWriter>,
+        coord_url: String,
+        heartbeat: Duration,
+        stale: Duration,
+        binding_check: fn(&Uuid) -> bool,
     ) -> Self {
         Self {
             inner: Arc::new(CoordSyncInner {
@@ -372,6 +407,7 @@ impl CoordSync {
                 outside_observer: None,
                 held: Mutex::new(HashSet::new()),
                 rekeys: Arc::default(),
+                binding_check,
             }),
         }
     }
@@ -855,6 +891,11 @@ pub(crate) struct SessionOutboxHealth {
     /// [`super::coord_sync_finish_ack::FINISHED_UNCONFIRMED_DROPPED`] as of
     /// this snapshot.
     pub finished_unconfirmed: u64,
+    /// `usage_totals` rows ACK-dropped on a 4xx since this process started
+    /// ([`USAGE_TOTALS_DROPPED_4XX`]). Such a drop is ACKed inside the usage
+    /// arm, so it never reaches `last_failure`; without this field it would be
+    /// visible only in the log.
+    pub usage_totals_dropped_4xx: u64,
 }
 
 /// Copy the heartbeat-drop totals and the sidecar rotation count into a health snapshot. Both snapshot
@@ -898,6 +939,10 @@ pub(crate) fn session_outbox_health_json() -> JsonValue {
         .lock()
         .map(|h| h.clone())
         .unwrap_or_default();
+    let snapshot = SessionOutboxHealth {
+        usage_totals_dropped_4xx: USAGE_TOTALS_DROPPED_4XX.load(Ordering::Relaxed),
+        ..snapshot
+    };
     let mut block = render_session_outbox_health(&snapshot);
     // The gate-continuation outcome rows' own count and ceiling, read live
     // from the store: they are exempt from the cap trim, so nothing else
@@ -949,6 +994,8 @@ pub(crate) fn render_session_outbox_health(h: &SessionOutboxHealth) -> JsonValue
         // `finished`, retried to the bound and then ACK-dropped UNSTAMPED
         // (process lifetime). The marks stay `finishSynced: false`.
         "finishedUnconfirmed": counted(h.finished_unconfirmed),
+        // A process counter, not a drain observation: 0 is a real zero.
+        "usageTotalsDropped4xx": h.usage_totals_dropped_4xx,
         "observedAt": h.observed_at,
     })
 }
@@ -1119,6 +1166,122 @@ fn append_quarantine(outbox: &OutboxWriter, rows: &[OutboxRecord]) -> std::io::R
 /// lifecycle events queued behind them, so a failing record is skipped (not
 /// batch-breaking) and Ack-dropped once its budget is spent.
 const BEST_EFFORT_MAX_ATTEMPTS: u32 = 3;
+
+/// First retry delay of a `usage_totals` row after a transient failure;
+/// doubles per failure up to [`USAGE_TOTALS_RETRY_CAP`].
+const USAGE_TOTALS_RETRY_BASE: Duration = Duration::from_secs(15);
+
+/// Ceiling of the `usage_totals` per-row backoff. A coord answering 503
+/// because its usage table is not migrated yet is asked about once per this
+/// interval per pending row — never tight-looped, never given up on.
+const USAGE_TOTALS_RETRY_CAP: Duration = Duration::from_secs(10 * 60);
+
+/// `usage_totals` rows ACK-dropped on a 4xx — counted so the per-session
+/// warn line carries the running total.
+pub(crate) static USAGE_TOTALS_DROPPED_4XX: AtomicU64 = AtomicU64::new(0);
+
+/// Claude Code session ids a `usage_totals` drop has already been warned for:
+/// one `warn!` per session, not one per row. Capped; past the cap a drop is
+/// warned only every 1000th time, still carrying the running total.
+static USAGE_TOTALS_WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+const USAGE_TOTALS_WARNED_CAP: usize = 4096;
+
+/// Whether this drop is the first for `csid` (or, past the cap, a sampled one).
+fn usage_drop_warn_due(csid: &str, dropped_total: u64) -> bool {
+    let mut g = USAGE_TOTALS_WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let set = g.get_or_insert_with(HashSet::new);
+    if set.contains(csid) {
+        return false;
+    }
+    if set.len() >= USAGE_TOTALS_WARNED_CAP {
+        return dropped_total.is_multiple_of(1000);
+    }
+    set.insert(csid.to_string());
+    true
+}
+
+/// Claude Code session ids whose `usage_totals` row coord answered 404 — it
+/// does not know that session (yet: its row may still be on its way). The
+/// transcript tailer drains this on its next flush and re-sends any session it
+/// still holds, on the ledger's own capped backoff
+/// ([`crate::session::usage_totals::UsageLedger::request_resend`]). Every other
+/// 4xx is coord refusing the content and is never re-sent. Drained every flush
+/// interval.
+static USAGE_TOTALS_RESEND: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Take (and clear) the sessions whose last `usage_totals` row was dropped.
+pub(crate) fn take_usage_resend_requests() -> Vec<String> {
+    std::mem::take(
+        &mut *USAGE_TOTALS_RESEND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// Record that `rec`'s session should be re-sent (its row was dropped).
+fn request_usage_resend(rec: &OutboxRecord) {
+    let Some(csid) = rec
+        .payload
+        .get("claude_code_session_id")
+        .and_then(|v| v.as_str())
+    else {
+        return;
+    };
+    let mut q = USAGE_TOTALS_RESEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !q.iter().any(|s| s == csid) {
+        q.push(csid.to_string());
+    }
+}
+
+/// The `usage_totals` kind (plan `2026-10-09-kpi-telemetry-and-dashboards`
+/// Phase 1), which has its OWN delivery posture rather than the lifecycle or
+/// best-effort one:
+///
+/// - **Superseded, not queued.** Its payload is the session's CUMULATIVE
+///   totals, so a newer pending row of the same session carries everything an
+///   older one does: [`drain_tick`] ACKs the older rows unsent.
+/// - **A transient failure never blocks the chain and never drops the row.**
+///   A 5xx (coord answers 503 until its usage table is migrated), a timeout or
+///   a 429 leaves the row pending on its own per-row backoff
+///   ([`usage_totals_backoff`]) while the session's other rows keep draining.
+///   Blocking the chain instead would hold transcript chunks and `closed`
+///   hostage to a table migration, and eventually quarantine the session.
+/// - **A 4xx is ACK-dropped** (404/405 quietly — a coord without the route);
+///   the next row re-sends the same totals, so nothing is lost by it.
+fn is_usage_totals_kind(kind: &str) -> bool {
+    kind == SessionEventKind::UsageTotals.as_str()
+}
+
+/// Backoff after a `usage_totals` row's `failures`-th transient failure:
+/// 15 s, 30 s, 60 s … capped at [`USAGE_TOTALS_RETRY_CAP`].
+fn usage_totals_backoff(failures: u32) -> Duration {
+    let factor = 1u32 << failures.saturating_sub(1).min(10);
+    std::cmp::min(USAGE_TOTALS_RETRY_BASE * factor, USAGE_TOTALS_RETRY_CAP)
+}
+
+/// The `usage_totals` row's request: `(claude_code_session_id, body)`, or the
+/// reason the row cannot be addressed. The path key must be a UUID (coord
+/// keys Claude Code session ids as UUIDs); the body is `{models}` only — the
+/// payload's `tenant_id` stamp selects the credential slot and never reaches
+/// coord.
+fn usage_totals_request(payload: &JsonValue) -> Result<(Uuid, JsonValue), String> {
+    let csid = payload
+        .get("claude_code_session_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "usage_totals row carries no claude_code_session_id".to_string())?;
+    let csid = Uuid::parse_str(csid)
+        .map_err(|_| format!("usage_totals claude_code_session_id {csid:?} is not a uuid"))?;
+    let models = payload
+        .get("models")
+        .filter(|m| m.is_array())
+        .cloned()
+        .ok_or_else(|| "usage_totals row carries no models array".to_string())?;
+    Ok((csid, json!({ "models": models })))
+}
 
 /// Map a non-2xx coord write response onto a [`PushOutcome`], through the ONE
 /// classifier both halves of plan
@@ -1383,11 +1546,11 @@ pub(crate) fn output_chunk_429_log_reason(body: &str) -> String {
 /// the BACKFILLED header and the bearer from disagreeing: a backfilled
 /// `Owned(pin)` presents pin's own slot, the one `device_is_bound_to` checked.
 ///
-/// Not covered here: a session's OWN `Owned(t)` passes through ungated, so a
-/// session stamped with a tenant whose slot is dead still names `t` on an
-/// unauthenticated send. That is the session arm of plan
-/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-usable-binding-gate`
-/// (an `Unbacked` outcome that presents nothing), left open by design here.
+/// A session's OWN `Owned(t)` arrives here already gated: the scope comes from
+/// [`record_session_tenant`], which builds it with
+/// [`crate::auth::TenantScope::for_bound_session`], so a session whose slot is
+/// dead is `Unbacked` (declares nothing, presents nothing) before it reaches
+/// this function.
 ///
 /// Every input injected so the rule is testable without touching
 /// `machine.json`, `paired_user.json` or the credential store; the pin and
@@ -1523,6 +1686,9 @@ struct ChainOutcome {
     /// A quarantined session's keep-alive heartbeat chain: it never touches the
     /// session's retry/quarantine state (set by the caller).
     keepalive: bool,
+    /// `usage_totals` rows that failed transiently: left pending, skipped
+    /// (never blocking the chain), and put on their own backoff by the tick.
+    usage_failed: Vec<((Uuid, i64), String)>,
 }
 
 /// Push one session's records in seq order.
@@ -1556,6 +1722,7 @@ async fn push_chain(
         heartbeat_failure_drops: Vec::new(),
         operator_input_fates: Vec::new(),
         keepalive: false,
+        usage_failed: Vec::new(),
     };
 
     for rec in records {
@@ -1624,6 +1791,15 @@ async fn push_chain(
             PushOutcome::Transport(e) => {
                 let (fail_kind, fail_status) = classify_push_failure(&e, false);
                 note_outbox_failure(fail_kind, fail_status);
+                // `usage_totals`: neither block the chain nor drop the row —
+                // its own backoff retries it (see `is_usage_totals_kind`). It
+                // does not trip the abort flag either: a usage-table 503 is
+                // coord declining THIS kind, not coord being down.
+                if is_usage_totals_kind(&rec.event_kind) {
+                    out.usage_failed.push(((rec.session_id, rec.seq), e));
+                    out.had_transport_error = true;
+                    continue;
+                }
                 // A best-effort kind (helper tasks + the two closeout kinds)
                 // must never break the batch (session lifecycle events queued
                 // behind it would stall indefinitely). Skip it WITHOUT acking
@@ -1828,6 +2004,16 @@ struct DrainState {
     last_ack: Option<Instant>,
     /// Ticks in which coord took at least one row. Strictly increasing.
     ack_ticks: u64,
+    /// Per-row backoff of `usage_totals` rows that failed transiently, keyed
+    /// by (session_id, seq). Pruned every tick to the rows still pending.
+    usage_retry: HashMap<(Uuid, i64), UsageRetry>,
+}
+
+/// One `usage_totals` row's retry state ([`usage_totals_backoff`]).
+#[derive(Debug, Clone, Copy)]
+struct UsageRetry {
+    failures: u32,
+    next_attempt_at: Instant,
 }
 
 /// What one drain tick did, for the loop's sleep decision.
@@ -2054,11 +2240,70 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         }
     }
 
+    // `usage_totals`: the newest pending row of each (lane, Claude Code
+    // session) supersedes the older ones, which are ACKed unsent; a row inside
+    // its own backoff sits this tick out.
+    let pending_keys: HashSet<(Uuid, i64)> =
+        pending.iter().map(|r| (r.session_id, r.seq)).collect();
+    state.usage_retry.retain(|k, _| pending_keys.contains(k));
+    let mut newest_usage: HashMap<(Uuid, String), i64> = HashMap::new();
+    for r in pending
+        .iter()
+        .filter(|r| is_usage_totals_kind(&r.event_kind))
+    {
+        let csid = r
+            .payload
+            .get("claude_code_session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let e = newest_usage.entry((r.session_id, csid)).or_insert(r.seq);
+        *e = (*e).max(r.seq);
+    }
+    // Kept apart from `superseded` (heartbeats), whose count feeds the
+    // heartbeat-supersession health counter.
+    let mut usage_superseded: Vec<(Uuid, i64)> = Vec::new();
+
     // Group into per-session chains. `pending()` returns records sorted by
     // (session_id, seq), so each chain is already in seq order.
     let mut chains: Vec<Vec<OutboxRecord>> = Vec::new();
     let mut to_quarantine: Vec<OutboxRecord> = Vec::new();
     for rec in pending {
+        if is_usage_totals_kind(&rec.event_kind) {
+            let csid = rec
+                .payload
+                .get("claude_code_session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let newest = newest_usage
+                .get(&(rec.session_id, csid))
+                .copied()
+                .unwrap_or(rec.seq);
+            if newest > rec.seq {
+                // The superseded row's backoff carries over to the row that
+                // replaces it, so a fresh flush row during a long 503 does
+                // not buy an immediate retry: the outage is the route's, not
+                // the row's.
+                if let Some(r) = state.usage_retry.remove(&(rec.session_id, rec.seq)) {
+                    let heir = state
+                        .usage_retry
+                        .entry((rec.session_id, newest))
+                        .or_insert(r);
+                    heir.failures = heir.failures.max(r.failures);
+                    heir.next_attempt_at = heir.next_attempt_at.max(r.next_attempt_at);
+                }
+                usage_superseded.push((rec.session_id, rec.seq));
+                continue;
+            }
+            if state
+                .usage_retry
+                .get(&(rec.session_id, rec.seq))
+                .is_some_and(|r| r.next_attempt_at > now)
+            {
+                continue;
+            }
+        }
         if held.contains(&rec.session_id) {
             continue;
         }
@@ -2100,6 +2345,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     // compaction, so a failure in either can still drop rows uncounted.)
     let superseded_count = superseded.len() as u64;
     succeeded.extend(superseded);
+    succeeded.extend(usage_superseded);
 
     // A session still inside its own backoff sits this tick out.
     chains.retain(|chain| {
@@ -2180,6 +2426,36 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         // (or spent its budget) forgets its retry count, as before.
         for key in outcome.cleared {
             state.best_effort_attempts.remove(&key);
+        }
+        for (key, err) in outcome.usage_failed {
+            let entry = state.usage_retry.entry(key).or_insert(UsageRetry {
+                failures: 0,
+                next_attempt_at: now,
+            });
+            entry.failures += 1;
+            let wait = usage_totals_backoff(entry.failures);
+            entry.next_attempt_at = now + wait;
+            // First failure loud, repeats quiet: a coord whose usage table is
+            // not migrated answers 503 for as long as that lasts.
+            if entry.failures == 1 {
+                tracing::warn!(
+                    session = %key.0,
+                    seq = key.1,
+                    error = %snippet(&err),
+                    retry_in_secs = wait.as_secs(),
+                    "coord_sync: usage_totals push failed transiently — kept pending on its \
+                     own backoff (does not block the session's other rows)"
+                );
+            } else {
+                tracing::debug!(
+                    session = %key.0,
+                    seq = key.1,
+                    failures = entry.failures,
+                    error = %snippet(&err),
+                    retry_in_secs = wait.as_secs(),
+                    "coord_sync: usage_totals push failed again — retrying on backoff"
+                );
+            }
         }
         if outcome.keepalive {
             // The keep-alive chain says nothing about the session's lifecycle
@@ -2320,6 +2596,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
             Ok(()) => {
                 for key in &succeeded {
                     state.in_sidecar.remove(key);
+                    state.usage_retry.remove(key);
                 }
                 heartbeats_superseded = superseded_count;
                 finished_unconfirmed_dropped_acked = finished_unconfirmed_dropped;
@@ -2635,9 +2912,25 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // POST /sessions with the full create body. The runner
             // already stamped the row's id + intent into the payload at
             // session start; we just forward it.
-            let body = rebuild_create_body(rec);
+            //
+            // The body's declared tenant is GATED by the same scope that
+            // selects the bearer (`gate_create_body_tenant`), so a body never
+            // names a tenant this request cannot authenticate as. It does NOT
+            // fail closed: deferring `started` sets the shared abort flag for
+            // every other session's chain and never clears on a runner holding
+            // no binding for the tenant, so an unpresentable tenant is sent as
+            // coord's nil resolve-server-side signal instead.
+            let mut body = rebuild_create_body(rec);
+            // ONE effective scope for both halves: the bearer is attached with
+            // the very scope the declaration was judged against.
+            let effective = gate_create_body_tenant(
+                &mut body,
+                scope,
+                &inner.binding_check,
+                crate::auth::device_binding_count(),
+            );
             let url = format!("{base}/sessions");
-            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), scope)
+            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), effective)
                 .send()
                 .await
         }
@@ -3021,6 +3314,35 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 .send()
                 .await
         }
+        "usage_totals" => {
+            // CUMULATIVE token totals per model (plan
+            // 2026-10-09-kpi-telemetry-and-dashboards, Phase 1). POST
+            // /coord/sessions/{claude_code_session_id}/usage {models:[…]} —
+            // an idempotent upsert per (session, model), so a replay is a
+            // no-op. The path key is the Claude Code session id the payload
+            // carries, NOT `rec.session_id` (the coord `sessions.id` lane).
+            //
+            // ⚠️ THIS ARM IS LOAD-BEARING: without it the kind falls to the
+            // catch-all below, which ACKs and drops silently, and the usage
+            // KPI would read a clean zero. See
+            // `every_session_outbox_kind_has_a_dispatch_arm`.
+            let (csid, body) = match usage_totals_request(&rec.payload) {
+                Ok(req) => req,
+                Err(reason) => {
+                    tracing::warn!(
+                        session = %rec.session_id,
+                        seq = rec.seq,
+                        %reason,
+                        "coord_sync: usage_totals row cannot be addressed — dropping"
+                    );
+                    return PushOutcome::Acked;
+                }
+            };
+            let url = format!("{base}/coord/sessions/{csid}/usage");
+            crate::auth::attach_device_auth_for(inner.http.post(&url).json(&body), scope)
+                .send()
+                .await
+        }
         other => {
             // HandoffRequest is Phase 7 — defined now for wire shape, not
             // pushed yet. Quietly ACK so the file doesn't grow.
@@ -3124,6 +3446,9 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                     }
                 }
                 return PushOutcome::Acked;
+            }
+            if is_usage_totals_kind(kind) {
+                return usage_totals_failure_outcome(rec, status, resp).await;
             }
             if is_lifecycle_kind(kind) && status == StatusCode::TOO_MANY_REQUESTS {
                 // A rate-limited lifecycle row is coord PACING this runner,
@@ -3357,6 +3682,47 @@ pub(crate) async fn drain_body(mut resp: reqwest::Response) {
     while let Ok(Some(_)) = resp.chunk().await {}
 }
 
+/// A non-2xx answer to a `usage_totals` push. 429 and 5xx (coord's 503
+/// while its usage table is not migrated) are TRANSIENT — the row stays
+/// pending on its own backoff. Every 4xx is ACK-dropped, warned ONCE per
+/// session (never an error per row): a 404 — coord does not know the session
+/// yet — asks the tailer to re-send it on a capped backoff; any other 4xx
+/// (400 `invalid_session_id`, 405 no route, 422) is coord refusing the content
+/// and is not re-sent. A later change to the totals still ships a new row.
+async fn usage_totals_failure_outcome(
+    rec: &OutboxRecord,
+    status: StatusCode,
+    resp: reqwest::Response,
+) -> PushOutcome {
+    let detail = resp.text().await.unwrap_or_default();
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return PushOutcome::Transport(format!("{status}: {detail}"));
+    }
+    let resend = status == StatusCode::NOT_FOUND;
+    if resend {
+        request_usage_resend(rec);
+    }
+    let n = USAGE_TOTALS_DROPPED_4XX.fetch_add(1, Ordering::Relaxed) + 1;
+    let csid = rec
+        .payload
+        .get("claude_code_session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if usage_drop_warn_due(csid, n) {
+        tracing::warn!(
+            dropped_total = n,
+            status = %status,
+            claude_code_session_id = %csid,
+            session = %rec.session_id,
+            body = %snippet(&detail),
+            resend,
+            "coord_sync: usage_totals row dropped by coord (4xx) — a 404 is re-sent on a \
+             capped backoff, any other refusal is not; warned once per session"
+        );
+    }
+    PushOutcome::Acked
+}
+
 /// A reqwest transport failure rendered with its FULL source chain
 /// ([`crate::util::error_chain::error_chain`]) and a leading `[<kind>]` tag —
 /// `timeout` | `connect` | `dns` | `tls` | `body` | `other` — so a log line and
@@ -3404,8 +3770,12 @@ fn record_session_tenant(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> Ten
         .or_else(|| rec.payload.get("tenant_id"))
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s.trim()).ok());
-    if let Some(t) = from_payload {
-        return TenantScope::Owned(t);
+    if from_payload.is_some() {
+        // GATED for the same reason the registry arm below is: this scope both
+        // selects the bearer and (on `started`) decides what the body may
+        // declare, so a tenant this device cannot present must not become a
+        // declared tenant on an unauthenticated request.
+        return TenantScope::for_bound_session(from_payload, &inner.binding_check);
     }
     session_tenant_by_id(inner, rec.session_id)
 }
@@ -3421,7 +3791,7 @@ fn record_session_tenant(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> Ten
 /// [`TenantScope::Device`]: a session row HAS an owning tenant, so failing to
 /// find it is a failure, and the D2 degrade is what should decide the outcome.
 fn session_tenant_by_id(inner: &Arc<CoordSyncInner>, session_id: Uuid) -> TenantScope {
-    TenantScope::for_session(
+    TenantScope::for_bound_session(
         inner
             .registry
             .lock()
@@ -3430,6 +3800,7 @@ fn session_tenant_by_id(inner: &Arc<CoordSyncInner>, session_id: Uuid) -> Tenant
             .and_then(Weak::upgrade)
             .and_then(|reg| reg.describe_by_id(session_id).ok())
             .and_then(|d| d.intent.tenant_id),
+        &inner.binding_check,
     )
 }
 
@@ -3995,6 +4366,69 @@ fn rebuild_create_body(rec: &OutboxRecord) -> JsonValue {
     body
 }
 
+/// Gate the tenant a `POST /sessions` body DECLARES against the scope whose
+/// bearer the request carries (plan
+/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-binding-gate`).
+///
+/// [`rebuild_create_body`] fills the body's `tenant_id` from the intent, the
+/// payload, or the machine pin. That value is kept only when the request can
+/// present it:
+///
+/// - the scope is `Owned(t)` for that same tenant (already gated by
+///   [`TenantScope::for_bound_session`] in [`record_session_tenant`]); or
+/// - the scope is `Unresolved` and [`TenantScope::or_device_default`] would
+///   present that tenant — a SINGLE-bound device whose default it is, backed by
+///   a usable credential (the machine-pin fill on a single-tenant box).
+///
+/// Anything else — an `Unbacked` owner, a multi-bound device with no
+/// resolved owner — becomes coord's nil resolve-server-side signal. An
+/// explicit JSON `null` (a session whose tenant was deliberately withheld)
+/// is left alone.
+///
+/// Returns the scope the caller must attach the bearer with: the scope the
+/// kept declaration was judged against (so "declares t" implies "presents
+/// t" by construction), else the original scope.
+fn gate_create_body_tenant(
+    body: &mut JsonValue,
+    scope: TenantScope,
+    binding_check: &dyn Fn(&Uuid) -> bool,
+    binding_count: usize,
+) -> TenantScope {
+    let Some(named) = body
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .filter(|t| !t.is_nil())
+    else {
+        return scope;
+    };
+    // `Ok` keeps the declaration (and presents that scope); `Err` drops it to
+    // nil and presents the carried scope instead.
+    let effective = match scope {
+        TenantScope::Owned(t) if t == named => Ok(scope),
+        TenantScope::Unresolved => {
+            match scope.or_device_default_with_count(Some(named), binding_count, binding_check) {
+                owned @ TenantScope::Owned(t) if t == named => Ok(owned),
+                // The pin is KNOWN and this device cannot present it: keep the
+                // `Unbacked` so the bearer presents nothing, exactly as
+                // `commit_report_scope` does for the same session. Falling
+                // back to `Unresolved` would let D2's single-bound arm present
+                // the default binding for a row whose tenant is someone else.
+                unbacked @ TenantScope::Unbacked(_) => Err(unbacked),
+                _ => Err(scope),
+            }
+        }
+        _ => Err(scope),
+    };
+    match effective {
+        Ok(effective) => effective,
+        Err(carried) => {
+            body["tenant_id"] = JsonValue::String(Uuid::nil().to_string());
+            carried
+        }
+    }
+}
+
 /// The `POST /sessions` body the drain would send for `rec` — the wire body a
 /// test asserts on, so a tenant the payload omits is seen as what the drain
 /// FILLS rather than as an absent key.
@@ -4435,9 +4869,11 @@ mod tests {
         let backfilled = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &bound);
         assert_eq!(backfilled, TenantScope::Owned(pin));
         assert_eq!(backfilled.declared_tenant(), Some(pin));
-        // Single-bound, pin NOT presentable: nothing named.
+        // Single-bound, pin NOT presentable: `Unbacked` — nothing named and
+        // nothing presented (not the D2 default slot `Unresolved` would send).
         let unbacked = commit_report_scope(TenantScope::Unresolved, || Some(pin), || 1, &unbound);
-        assert_eq!(unbacked, TenantScope::Unresolved);
+        assert_eq!(unbacked, TenantScope::Unbacked(pin));
+        assert_eq!(unbacked.declared_tenant(), None);
         // Multi-bound: stays `Unresolved` — no bearer is sent, nothing named.
         assert_eq!(
             commit_report_scope(TenantScope::Unresolved, || Some(pin), || 2, &bound),
@@ -4457,13 +4893,9 @@ mod tests {
     }
 
     // Phase 4 of plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-
-    // not-move-session-status: drain-level tests of the observed finish ACK,
-    // kept out of this file.
-    // `include!` resolves beside this file (a `#[path]` inside an inline
-    // module would resolve under `coord_sync/tests/`, which does not exist).
-    mod finish_ack_drain_tests {
-        include!("coord_sync_finish_ack_drain_tests.rs");
-    }
+    // not-move-session-status: drain-level tests of the observed finish ACK:
+    // `session/coord_sync/tests/finish_ack_drain_tests.rs`.
+    mod finish_ack_drain_tests;
 
     /// Every kind the coord session drain pushes — shared by the dispatch-arm
     /// guard and the credential-scope test so the two cannot cover different
@@ -4471,7 +4903,7 @@ mod tests {
     /// this drain never sees it), and `HandoffRequest` / `AttachRequest`
     /// (never pushed by the runner — they fall to `push_record`'s ACK-drop
     /// catch-all on purpose).
-    const DRAINED_KINDS: [SessionEventKind; 19] = [
+    const DRAINED_KINDS: [SessionEventKind; 20] = [
         SessionEventKind::Started,
         SessionEventKind::StateChange,
         SessionEventKind::Closed,
@@ -4491,6 +4923,7 @@ mod tests {
         SessionEventKind::OperatorInput,
         SessionEventKind::SpawnFailedReport,
         SessionEventKind::LaunchConsumedAck,
+        SessionEventKind::UsageTotals,
     ];
 
     /// SOURCE GUARD: every session-outbox event kind has a dispatch arm.
@@ -4750,6 +5183,14 @@ mod tests {
         /// `(status, raw JSON body)` instead of `200 {"recorded": true}`
         /// (still recording the body) — drives the delivery arms.
         operator_input_answer: Option<(u16, String)>,
+        /// `(claude_code_session_id, body)` per ACCEPTED
+        /// `POST /coord/sessions/:id/usage`.
+        usage_posts: Vec<(Uuid, JsonValue)>,
+        /// Every `POST /coord/sessions/:id/usage` attempt, accepted or not.
+        usage_attempts: usize,
+        /// When set, the usage route answers this status and records nothing
+        /// (503 = coord's usage table not migrated; 404 = no route).
+        usage_status: Option<u16>,
     }
 
     impl CoordRecorder {
@@ -5160,6 +5601,26 @@ mod tests {
                                 .into_response();
                         }
                         (AxumStatus::OK, Json(json!({ "recorded": true }))).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/coord/sessions/{id}/usage",
+                post(
+                    |AxumState(state): AxumState<Arc<TokMutex<CoordRecorder>>>,
+                     AxumPath(id): AxumPath<Uuid>,
+                     Json(body): Json<JsonValue>| async move {
+                        let mut g = state.lock().await;
+                        g.usage_attempts += 1;
+                        if let Some(code) = g.usage_status {
+                            return (
+                                AxumStatus::from_u16(code).unwrap(),
+                                Json(json!({"error": "fake-usage-status"})),
+                            )
+                                .into_response();
+                        }
+                        g.usage_posts.push((id, body));
+                        (AxumStatus::OK, Json(json!({"upserted": true}))).into_response()
                     },
                 ),
             )
@@ -6005,6 +6466,111 @@ mod tests {
             JsonValue::String(tenant.to_string()),
             "the stamped intent carries the session tenant too"
         );
+    }
+
+    /// The gate, on the drain path: a session whose stamped tenant this device
+    /// cannot present must NOT have that tenant declared in the create body.
+    ///
+    /// The sibling above pins the presentable case; this one pins the arm that
+    /// used to inject a row into a tenant the request could not authenticate
+    /// as. It also pins the DECISION not to fail closed here — the create is
+    /// still sent, with coord's nil resolve-server-side signal, because
+    /// deferring `started` sets the shared abort flag for every other session's
+    /// chain and never clears on a runner that holds no binding for the tenant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_declares_no_tenant_when_the_device_cannot_present_it() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = build_outbox(dir.path());
+        let (base, rec) = spawn_fake_coord().await;
+        let coord = CoordSync::new_for_test_with_binding_check(
+            outbox.clone(),
+            base,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+            // This device can present NOTHING.
+            |_| false,
+        );
+        let registry = build_registry(coord.clone());
+        let tenant = Uuid::from_bytes([0x77; 16]);
+        let mut intent = make_test_intent();
+        intent.tenant_id = Some(tenant);
+        let _handle = registry.start(intent).unwrap();
+        let _drain = coord.start_drain_task();
+
+        wait_until(Duration::from_secs(5), || {
+            let r = rec.try_lock();
+            r.map(|g| !g.posts.is_empty()).unwrap_or(false)
+        })
+        .await;
+
+        let g = rec.lock().await;
+        assert_eq!(
+            g.posts.len(),
+            1,
+            "exactly one create POST, and no retry storm"
+        );
+        assert_eq!(
+            g.posts[0]["tenant_id"],
+            JsonValue::String(Uuid::nil().to_string()),
+            "an unpresentable tenant must not be declared — coord resolves it server-side"
+        );
+        assert_eq!(
+            g.posts[0]["intent"]["tenant_id"],
+            JsonValue::String(tenant.to_string()),
+            "the intent blob is forwarded verbatim; it is the top-level declaration that is gated"
+        );
+    }
+
+    /// `gate_create_body_tenant`, table-driven: a declared tenant survives
+    /// only when the scope's bearer can present it.
+    #[test]
+    fn gate_create_body_tenant_keeps_only_a_presentable_tenant() {
+        let t = Uuid::from_bytes([0x31; 16]);
+        let other = Uuid::from_bytes([0x32; 16]);
+        let nil = Uuid::nil().to_string();
+        let run = |scope: TenantScope, check: &dyn Fn(&Uuid) -> bool, count: usize| {
+            let mut body = json!({ "tenant_id": t.to_string() });
+            let eff = gate_create_body_tenant(&mut body, scope, check, count);
+            (body["tenant_id"].as_str().unwrap().to_string(), eff)
+        };
+        assert_eq!(
+            run(TenantScope::Owned(t), &|_| true, 1),
+            (t.to_string(), TenantScope::Owned(t))
+        );
+        assert_eq!(
+            run(TenantScope::Owned(other), &|_| true, 1),
+            (nil.clone(), TenantScope::Owned(other))
+        );
+        assert_eq!(
+            run(TenantScope::Unbacked(t), &|_| true, 1),
+            (nil.clone(), TenantScope::Unbacked(t))
+        );
+        assert_eq!(
+            run(TenantScope::Device, &|_| true, 1),
+            (nil.clone(), TenantScope::Device)
+        );
+        // The machine-pin fill on a single-tenant box: kept, and the bearer is
+        // that tenant's own slot.
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| true, 1),
+            (t.to_string(), TenantScope::Owned(t))
+        );
+        // ...but not when the pin is unbacked, nor on a multi-bound device.
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| false, 1),
+            (nil.clone(), TenantScope::Unbacked(t)),
+            "an unbacked pin presents nothing, never the default binding"
+        );
+        assert_eq!(
+            run(TenantScope::Unresolved, &|_| true, 2),
+            (nil.clone(), TenantScope::Unresolved)
+        );
+        // An explicit null is a deliberate withholding and is left alone.
+        let mut withheld = json!({ "tenant_id": JsonValue::Null });
+        let eff = gate_create_body_tenant(&mut withheld, TenantScope::Unresolved, &|_| true, 1);
+        assert_eq!(withheld["tenant_id"], JsonValue::Null);
+        assert_eq!(eff, TenantScope::Unresolved);
     }
 
     /// Phase 8b slot-selector resolution: payload intent wins, then the
@@ -8542,7 +9108,7 @@ mod tests {
         // renders are compared against it EXACTLY: indexing an absent key
         // yields `Null`, so an `is_null()` check on a key the render no longer
         // emits passes forever. A renamed, added or deleted key must red here.
-        const KEYS: [&str; 12] = [
+        const KEYS: [&str; 13] = [
             "pending",
             "oldestUnackedAt",
             "lastAckAt",
@@ -8554,6 +9120,7 @@ mod tests {
             "heartbeatsDroppedOnFailureByKind",
             "quarantineRotations",
             "finishedUnconfirmed",
+            "usageTotalsDropped4xx",
             "observedAt",
         ];
         let expected_keys: std::collections::BTreeSet<String> =
@@ -8572,7 +9139,7 @@ mod tests {
             expected_keys,
             "the unobserved sessionOutbox key set"
         );
-        for key in KEYS {
+        for key in KEYS.into_iter().filter(|k| *k != "usageTotalsDropped4xx") {
             // The counters are gated on `observed_at` (UNKNOWN, not zero,
             // before the first tick); the timestamps and `lastFailure` are
             // `None` in a default snapshot. Either way the render is null.
@@ -8608,6 +9175,7 @@ mod tests {
             ]),
             quarantine_rotations: 7,
             finished_unconfirmed: 8,
+            usage_totals_dropped_4xx: 9,
         });
         assert_eq!(
             rendered_keys(&observed),
@@ -8661,6 +9229,11 @@ mod tests {
             assert!(quiet[key].is_null(), "an unset sessionOutbox.{key} is null");
         }
         assert_eq!(quiet["observedAt"], json!(observed_at));
+        // A process counter, not a drain observation: 0 is a real zero even
+        // before the first tick, and it renders from its own field.
+        assert_eq!(observed["usageTotalsDropped4xx"], 9);
+        assert_eq!(unobserved["usageTotalsDropped4xx"], 0);
+        assert_eq!(quiet["usageTotalsDropped4xx"], 0);
     }
 
     /// Item 1: a confirmed registration — coord 2xx → the id is returned, the
@@ -9967,7 +10540,7 @@ mod tests {
         );
         // The stamp is the current resolution, untouched by the row's tenant.
         assert_ne!(
-            registry.tenant_scope_of(persisted),
+            registry.tenant_scope_of_with(persisted, &|_| true),
             crate::auth::TenantScope::Owned(created_under)
         );
     }
@@ -10737,6 +11310,253 @@ mod tests {
 
         // Nothing was stored coord-side, and nothing is left to retry.
         assert!(rec.lock().await.findings.is_empty());
+    }
+
+    // ========================================================================
+    // `usage_totals` — plan 2026-10-09-kpi-telemetry-and-dashboards, Phase 1.
+    // ========================================================================
+
+    fn usage_payload(csid: Uuid, output_tokens: i64) -> JsonValue {
+        json!({
+            "claude_code_session_id": csid.to_string(),
+            "tenant_id": Uuid::new_v4(),
+            "models": [{
+                "model": "claude-opus-5-5",
+                "input_tokens": 1,
+                "output_tokens": output_tokens,
+                "cache_creation_input_tokens": 2,
+                "cache_read_input_tokens": 3,
+                "cost_usd": null,
+                "cost_source": null,
+                "first_turn_at": "2026-10-09T10:00:00Z",
+                "last_turn_at": "2026-10-09T10:05:00Z",
+                "turn_count": 2
+            }]
+        })
+    }
+
+    #[test]
+    fn usage_totals_request_addresses_the_claude_session_and_sends_only_models() {
+        let csid = Uuid::new_v4();
+        let (path_id, body) = usage_totals_request(&usage_payload(csid, 7)).unwrap();
+        assert_eq!(path_id, csid);
+        assert_eq!(
+            body.as_object().unwrap().len(),
+            1,
+            "tenant_id never reaches coord"
+        );
+        assert_eq!(body["models"][0]["output_tokens"], json!(7));
+        assert!(body["models"][0]["cost_usd"].is_null());
+
+        assert!(usage_totals_request(&json!({"models": []})).is_err());
+        assert!(
+            usage_totals_request(&json!({"claude_code_session_id": "agent-x", "models": []}))
+                .is_err()
+        );
+        assert!(
+            usage_totals_request(&json!({"claude_code_session_id": csid.to_string()})).is_err()
+        );
+    }
+
+    #[test]
+    fn usage_totals_backoff_doubles_and_caps() {
+        assert_eq!(usage_totals_backoff(1), Duration::from_secs(15));
+        assert_eq!(usage_totals_backoff(2), Duration::from_secs(30));
+        assert_eq!(usage_totals_backoff(5), Duration::from_secs(240));
+        assert_eq!(usage_totals_backoff(50), USAGE_TOTALS_RETRY_CAP);
+        assert!(!is_best_effort_kind(SessionEventKind::UsageTotals.as_str()));
+        assert!(!is_lifecycle_kind(SessionEventKind::UsageTotals.as_str()));
+    }
+
+    /// The wire mapping: the row reaches `POST /coord/sessions/{csid}/usage`
+    /// keyed on the CLAUDE CODE session id, not the outbox lane, and only the
+    /// newest pending row of a session is sent — older ones are superseded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_totals_posts_the_newest_row_to_the_claude_session_usage_route() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = build_outbox(dir.path());
+        let (base, rec) = spawn_fake_coord().await;
+        let coord = CoordSync::new_for_test(
+            outbox.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        let machine = Uuid::new_v4();
+        let lane = Uuid::new_v4();
+        let csid = Uuid::new_v4();
+        for out in [5, 9, 12] {
+            outbox
+                .record(
+                    machine,
+                    lane,
+                    SessionEventKind::UsageTotals,
+                    usage_payload(csid, out),
+                )
+                .unwrap();
+        }
+        let mut state = DrainState::default();
+        drain_tick(&coord.inner, &mut state).await;
+
+        let g = rec.lock().await;
+        assert_eq!(g.usage_attempts, 1, "superseded rows are never sent");
+        assert_eq!(g.usage_posts.len(), 1);
+        let (path_id, body) = &g.usage_posts[0];
+        assert_eq!(*path_id, csid, "the path key is the Claude Code session id");
+        assert_ne!(*path_id, lane);
+        assert_eq!(body["models"][0]["output_tokens"], json!(12));
+        assert!(body.get("tenant_id").is_none());
+        drop(g);
+        assert!(outbox.pending().unwrap().is_empty(), "all three rows ACKed");
+    }
+
+    /// A 503 (coord's usage table not migrated) keeps the row pending on its
+    /// own backoff — not dropped, not retried every tick — and never blocks
+    /// the same session's other rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_totals_503_is_retried_on_backoff_without_blocking_the_session() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = build_outbox(dir.path());
+        let (base, rec) = spawn_fake_coord().await;
+        rec.lock().await.usage_status = Some(503);
+        let coord = CoordSync::new_for_test(
+            outbox.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        let machine = Uuid::new_v4();
+        let lane = Uuid::new_v4();
+        let csid = Uuid::new_v4();
+        outbox
+            .record(
+                machine,
+                lane,
+                SessionEventKind::UsageTotals,
+                usage_payload(csid, 1),
+            )
+            .unwrap();
+        outbox
+            .record(machine, lane, SessionEventKind::Heartbeat, json!({}))
+            .unwrap();
+        let mut state = DrainState::default();
+        drain_tick(&coord.inner, &mut state).await;
+        {
+            let g = rec.lock().await;
+            assert_eq!(g.usage_attempts, 1);
+            assert_eq!(g.patches.len(), 1, "the heartbeat behind it still went out");
+        }
+        let pending = outbox.pending().unwrap();
+        assert_eq!(pending.len(), 1, "the usage row is kept, not dropped");
+        assert_eq!(pending[0].event_kind, "usage_totals");
+        assert!(
+            !state.retry.contains_key(&lane),
+            "the session is not blocked"
+        );
+        assert!(state.quarantined.is_empty());
+
+        // Inside its backoff: the next tick does not ask again — not even for
+        // a newer row that supersedes it (it inherits the backoff).
+        drain_tick(&coord.inner, &mut state).await;
+        outbox
+            .record(
+                machine,
+                lane,
+                SessionEventKind::UsageTotals,
+                usage_payload(csid, 2),
+            )
+            .unwrap();
+        drain_tick(&coord.inner, &mut state).await;
+        assert_eq!(rec.lock().await.usage_attempts, 1, "no tight loop");
+        assert_eq!(
+            outbox.pending().unwrap().len(),
+            1,
+            "the older row was superseded"
+        );
+
+        // Backoff elapsed and coord migrated: delivered.
+        rec.lock().await.usage_status = None;
+        for r in state.usage_retry.values_mut() {
+            r.next_attempt_at = Instant::now();
+        }
+        drain_tick(&coord.inner, &mut state).await;
+        {
+            let g = rec.lock().await;
+            assert_eq!(g.usage_posts.len(), 1);
+            assert_eq!(g.usage_posts[0].1["models"][0]["output_tokens"], json!(2));
+        }
+        assert!(outbox.pending().unwrap().is_empty());
+        assert!(state.usage_retry.is_empty());
+    }
+
+    /// A coord without the usage route (404) ACK-drops the row quietly — the
+    /// next row re-sends the cumulative totals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_totals_404_is_ack_dropped() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = build_outbox(dir.path());
+        let (base, rec) = spawn_fake_coord().await;
+        rec.lock().await.usage_status = Some(404);
+        let coord = CoordSync::new_for_test(
+            outbox.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        outbox
+            .record(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                SessionEventKind::UsageTotals,
+                usage_payload(Uuid::new_v4(), 1),
+            )
+            .unwrap();
+        let mut state = DrainState::default();
+        drain_tick(&coord.inner, &mut state).await;
+        assert_eq!(rec.lock().await.usage_attempts, 1);
+        assert!(outbox.pending().unwrap().is_empty());
+        assert!(state.usage_retry.is_empty());
+    }
+
+    /// N1: only a 404 (coord does not know the session yet) asks for a
+    /// re-send; a 400/405/422 refusal is dropped and never re-sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_totals_only_a_404_requests_a_resend() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = build_outbox(dir.path());
+        let (base, rec) = spawn_fake_coord().await;
+        let coord = CoordSync::new_for_test(
+            outbox.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        let mut state = DrainState::default();
+        let mut by_status = Vec::new();
+        for code in [404u16, 400, 405, 422] {
+            rec.lock().await.usage_status = Some(code);
+            let csid = Uuid::new_v4();
+            outbox
+                .record(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    SessionEventKind::UsageTotals,
+                    usage_payload(csid, 1),
+                )
+                .unwrap();
+            drain_tick(&coord.inner, &mut state).await;
+            assert!(outbox.pending().unwrap().is_empty(), "{code}: ACK-dropped");
+            by_status.push((code, csid.to_string()));
+        }
+        // Other tests share the process-wide queue: assert on these ids only.
+        let queued = take_usage_resend_requests();
+        for (code, csid) in by_status {
+            assert_eq!(queued.contains(&csid), code == 404, "status {code}");
+        }
     }
 
     /// The best-effort posture covers the two closeout kinds as well as helper
@@ -12040,7 +12860,7 @@ mod outbox_tenant_decision_tests {
         assert_ne!(rehomed, persisted, "a foreign-tenant row is not resumed");
         assert!(registry.describe_by_id(persisted).is_err());
         assert_eq!(
-            registry.tenant_scope_of(rehomed),
+            registry.tenant_scope_of_with(rehomed, &|_| true),
             crate::auth::TenantScope::Owned(decided)
         );
         assert_eq!(registry.row_tenant_of(rehomed), Some(RowTenant::Authored));
@@ -12108,7 +12928,7 @@ mod outbox_tenant_decision_tests {
         );
         assert!(registry.describe_by_id(persisted).is_err());
         assert_eq!(
-            registry.tenant_scope_of(fresh),
+            registry.tenant_scope_of_with(fresh, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "no tenant, never the pin"
         );
@@ -12158,7 +12978,7 @@ mod outbox_tenant_decision_tests {
             "the persisted row must not be probed"
         );
         assert_eq!(
-            registry.tenant_scope_of(persisted),
+            registry.tenant_scope_of_with(persisted, &|_| true),
             crate::auth::TenantScope::Unresolved,
             "no tenant, never the pin"
         );
@@ -12233,7 +13053,7 @@ mod outbox_tenant_decision_tests {
             .unwrap();
         assert_ne!(fresh, gone);
         assert_eq!(
-            registry.tenant_scope_of(fresh),
+            registry.tenant_scope_of_with(fresh, &|_| true),
             crate::auth::TenantScope::Owned(decided)
         );
         assert_eq!(
@@ -12245,7 +13065,7 @@ mod outbox_tenant_decision_tests {
             .await
             .unwrap();
         assert_eq!(
-            registry.tenant_scope_of(undecided),
+            registry.tenant_scope_of_with(undecided, &|_| true),
             crate::auth::TenantScope::Owned(pin)
         );
     }
