@@ -16,6 +16,8 @@
 //! scanned code line outside the list names the tokens; the printed counts and
 //! the floors below distinguish "scanned nothing" from "found nothing".
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -83,7 +85,7 @@ fn hit(line: &str) -> Option<&'static str> {
 
 #[test]
 fn only_allow_listed_modules_touch_the_oauth_slot() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = common::runner_src_tauri().join("src");
     let mut files = Vec::new();
     collect(&root, &mut files);
     assert!(files.len() > 100, "scanned only {} files", files.len());

@@ -8,13 +8,14 @@
 //! `clippy::string_slice` and replaced the single-lint `row_get_ratchet.rs`.
 //! The design is qontinui-coord's `crates/coord/src/expect_ratchet.rs`
 //! (qontinui-coord#2164), with this repo's walk (`src-tauri/src` +
-//! `src-tauri/tests` + `src-tauri/build.rs`, `clorinde` excluded) and its
+//! `crates/runner-repo-tests/tests` + `src-tauri/build.rs`, `clorinde`
+//! excluded) and its
 //! `clippy.toml` shadow check.
 //!
 //! The mechanism is the same for every entry of [`RATCHETS`]. A panic class
 //! (`Row::get` on a NULL / type / index mismatch; a `&str` byte slice on a
 //! non-char-boundary; an owned `tokio::runtime::Runtime` dropped from an async
-//! context) is DENIED in `src-tauri/Cargo.toml` `[lints.clippy]`
+//! context) is DENIED in the root `Cargo.toml` `[workspace.lints.clippy]`
 //! (and for `Row::get` / `Runtime` the repo-root `clippy.toml`
 //! `disallowed-methods` / `disallowed-types` entry names the path), so a NEW site cannot land. The sites that existed when
 //! each gate landed are grandfathered one item (a fn, or a static) at a time
@@ -67,7 +68,11 @@ mod tests {
         baseline: usize,
         /// `(file relative to the repo root, needle)` pairs that must each
         /// appear in that file's non-comment lines for the gate to count as
-        /// wired.
+        /// wired. The lint levels live in the root `Cargo.toml`'s
+        /// `[workspace.lints]` (plan
+        /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+        /// Phase 4); that `src-tauri` still OPTS IN to them is pinned
+        /// separately in `the_gate_is_still_wired`.
         gate_wiring: &'static [(&'static str, &'static str)],
     }
 
@@ -98,14 +103,8 @@ mod tests {
             gate_wiring: &[
                 ("clippy.toml", "disallowed-methods"),
                 ("clippy.toml", "tokio_postgres::Row::get"),
-                (
-                    "src-tauri/Cargo.toml",
-                    "disallowed_methods = { level = \"deny\"",
-                ),
-                (
-                    "src-tauri/Cargo.toml",
-                    "unfulfilled_lint_expectations = \"deny\"",
-                ),
+                ("Cargo.toml", "disallowed_methods = { level = \"deny\""),
+                ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
             ],
         },
         // Plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate: the
@@ -148,11 +147,8 @@ mod tests {
             // (`action_wire::snapshot_target_root`).
             baseline: 413,
             gate_wiring: &[
-                ("src-tauri/Cargo.toml", "string_slice = { level = \"deny\""),
-                (
-                    "src-tauri/Cargo.toml",
-                    "unfulfilled_lint_expectations = \"deny\"",
-                ),
+                ("Cargo.toml", "string_slice = { level = \"deny\""),
+                ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
             ],
         },
         // Plan 2026-09-12-residual-work-from-the-april-2026-plan-audit, Phase 1:
@@ -179,14 +175,8 @@ mod tests {
             gate_wiring: &[
                 ("clippy.toml", "disallowed-types"),
                 ("clippy.toml", "tokio::runtime::Runtime"),
-                (
-                    "src-tauri/Cargo.toml",
-                    "disallowed_types = { level = \"deny\"",
-                ),
-                (
-                    "src-tauri/Cargo.toml",
-                    "unfulfilled_lint_expectations = \"deny\"",
-                ),
+                ("Cargo.toml", "disallowed_types = { level = \"deny\""),
+                ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
             ],
         },
     ];
@@ -201,7 +191,10 @@ mod tests {
 
     /// The directories the sweep script counts over — kept in lockstep with
     /// `RATCHET_DIRS` in `scripts/row-get-expect-sweep.py`.
-    const DIRS: [&str; 2] = ["src-tauri/src", "src-tauri/tests"];
+    /// The integration tests moved to `crates/runner-repo-tests/tests` (plan
+    /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+    /// Phase 4); that package opts into the same `[workspace.lints]`.
+    const DIRS: [&str; 2] = ["src-tauri/src", "crates/runner-repo-tests/tests"];
     /// Directory names skipped anywhere in the walk — lockstep with
     /// `EXCLUDED_DIR_NAMES` in the sweep script.
     const EXCLUDED_DIR_NAMES: [&str; 1] = ["clorinde"];
@@ -215,7 +208,8 @@ mod tests {
     /// a renamed directory) must fail loudly rather than report a clean zero.
     const MIN_FILES_WALKED: usize = 1000;
 
-    /// `src-tauri` — where `Cargo.toml` with the `[lints]` tables lives.
+    /// `src-tauri` — the runner package's manifest dir (its `[lints]` opts
+    /// into the root `Cargo.toml`'s `[workspace.lints]`).
     fn manifest_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     }
@@ -355,6 +349,39 @@ mod tests {
 
     /// A file's non-comment lines, joined — so a needle quoted in a comment
     /// does not count as wiring.
+    /// Whether a manifest's non-comment text has a `[lints]` table whose
+    /// first key is `workspace = true` (the only spelling that inherits the
+    /// workspace table; any other key there would be refused by cargo).
+    fn lints_table_opts_into_workspace(manifest_code: &str) -> bool {
+        let mut in_lints = false;
+        for line in manifest_code.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_lints = line == "[lints]";
+                continue;
+            }
+            if in_lints && !line.is_empty() {
+                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact == "workspace=true" {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn lints_opt_in_detection() {
+        assert!(lints_table_opts_into_workspace(
+            "[package]\nname = \"x\"\n[lints]\nworkspace = true\n"
+        ));
+        assert!(!lints_table_opts_into_workspace(
+            "[lints]\n[dependencies]\nfoo = { workspace = true }\n"
+        ));
+        assert!(!lints_table_opts_into_workspace(
+            "[package]\nname = \"x\"\n"
+        ));
+    }
+
     fn code_lines(root: &Path, rel: &str) -> String {
         let text = std::fs::read_to_string(root.join(rel))
             .unwrap_or_else(|e| panic!("{rel} — a gate's wiring lives there: {e}"));
@@ -456,6 +483,16 @@ mod tests {
                 );
             }
         }
+        // The levels above live in the root `[workspace.lints]`; they reach
+        // the runner only while `src-tauri/Cargo.toml`'s `[lints]` table says
+        // `workspace = true`. Without that opt-in every needle still matches
+        // and the gate is silently off for the runner package.
+        assert!(
+            lints_table_opts_into_workspace(&code_lines(&root, "src-tauri/Cargo.toml")),
+            "`src-tauri/Cargo.toml` no longer opts into the root `[workspace.lints]` \
+             (`[lints]` with `workspace = true`) — every ratchet's deny level is unwired \
+             for the runner package"
+        );
         // clippy stops at the FIRST clippy.toml it finds walking up from
         // CARGO_MANIFEST_DIR, so a file beside src-tauri/Cargo.toml would
         // silently shadow the root one — including its disallowed-methods.

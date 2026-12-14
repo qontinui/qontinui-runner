@@ -7,23 +7,32 @@
 //! short-lived connection — there is no in-process test seam for it.
 //!
 //! Run locally:
+//!   cargo build -p qontinui-runner --bin qontinui_specs
 //!   DATABASE_URL=postgres://qontinui_user:PASSWORD@localhost:5433/qontinui_db \
-//!     cargo test --bin qontinui-runner --test qontinui_specs -- --ignored
+//!     cargo test -p runner-repo-tests --test qontinui_specs -- --ignored
 //!
 //! Test #6: `coverage_with_app_filter_returns_one_section` — `--app foo`
 //! produces a single-section output (text) / single-key map (json).
 //! Test #7: `coverage_without_app_filter_returns_grouped_output` — omitted
 //! `--app` produces one section per registered app.
 
+mod common;
+
 use std::process::Command;
 
-/// Locate the compiled `qontinui_specs` binary. cargo's `CARGO_BIN_EXE_<name>`
-/// env var is automatically populated when running integration tests against
-/// a `[[bin]]` target.
+/// The `qontinui_specs` runner bin, resolved by the package's one helper
+/// (`common::runner_bin`), which PANICS when it is missing or not a build of
+/// this tree's current source, naming the command that builds it
+/// (`cargo build -p qontinui-runner --bin qontinui_specs`). CI does NOT
+/// pre-build it: both tests here are
+/// `#[ignore]`d, so whoever runs them with `--ignored` builds it first. `CARGO_BIN_EXE_*`
+/// is set only for a test's own package, and this test left the
+/// `qontinui-runner` package (plan
+/// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).
 fn binary_path() -> String {
-    // The bin target name in Cargo.toml is `qontinui_specs` (underscored).
-    std::env::var("CARGO_BIN_EXE_qontinui_specs")
-        .expect("CARGO_BIN_EXE_qontinui_specs must be set when running integration tests")
+    common::runner_bin("qontinui_specs")
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[test]
