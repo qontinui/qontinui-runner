@@ -44,7 +44,13 @@ const SESSIONS_REL: &str = "mcp/sessions.rs";
 fn code_only(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let comments = comment_mask(&lines);
-    let spans = test_spans(&lines);
+    // A file opening `#![cfg(test)]` is test code in full (an extracted test
+    // module): its fixtures are not runner sites.
+    let spans = if crate::source_lex::is_test_only_file(source) {
+        vec![(0, lines.len())]
+    } else {
+        test_spans(&lines)
+    };
     lines
         .iter()
         .enumerate()
@@ -207,4 +213,17 @@ fn an_uncontracted_role_arm_is_reported() {
     let v = violations(&sources, &contract_keys());
     assert_eq!(v.len(), 1, "{v:?}");
     assert!(v[0].contains("new-role"), "{v:?}");
+}
+
+/// An extracted `#![cfg(test)]` file's `authorize_spawn` literal is a fixture,
+/// not a runner site; the same call in a production file still is (the control).
+#[test]
+fn an_extracted_test_only_file_is_not_a_spawn_site() {
+    let call = "fn f() {\n    authorize_spawn(Some(\"k\"), None);\n}\n";
+    let extracted = format!("#![cfg(test)]\n\nuse super::*;\n\n{call}");
+    assert!(
+        !code_only(&extracted).contains("authorize_spawn"),
+        "a `#![cfg(test)]` file's call was read as a runner site"
+    );
+    assert!(code_only(call).contains("authorize_spawn(Some(\"k\")"));
 }

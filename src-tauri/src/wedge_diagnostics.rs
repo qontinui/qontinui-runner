@@ -2206,8 +2206,32 @@ mod tests {
         if crate::source_lex::is_test_only_file(src) {
             return "";
         }
-        src.split_once("\n#[cfg(test)]\nmod ")
-            .map_or(src, |(before, _)| before)
+        // Cut at the first INLINE test module only. A braceless
+        // `#[cfg(test)]\nmod x;` declaration is not a test body, and the
+        // production items after it must still be scanned.
+        const MARK: &str = "\n#[cfg(test)]\nmod ";
+        let mut from = 0;
+        while let Some(off) = src[from..].find(MARK) {
+            let at = from + off;
+            let item = &src[at + MARK.len()..];
+            let line = item.split('\n').next().unwrap_or("");
+            if !line.trim_end().ends_with(';') {
+                return &src[..at];
+            }
+            from = at + MARK.len();
+        }
+        src
+    }
+
+    /// A braceless `#[cfg(test)] mod x;` declaration does not end the
+    /// production half: code after it is still scanned (the control is an
+    /// inline module, which does).
+    #[test]
+    fn a_braceless_test_mod_declaration_does_not_cut_the_production_part() {
+        let src = "fn a() {}\n#[cfg(test)]\nmod t;\nfn b() { let _ = BlockingSlot::enter(); }\n#[cfg(test)]\nmod tests {\n    fn c() { let _ = BlockingSlot::enter(); }\n}\n";
+        let prod = prod_part(src);
+        assert!(prod.contains("fn b()"), "code after `mod t;` was cut");
+        assert!(!prod.contains("fn c()"), "the inline test module was kept");
     }
 
     /// An extracted test module's discarded slot is test code, not an offender
