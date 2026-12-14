@@ -1743,7 +1743,7 @@ jobs:
       # would be cargo-cult.
       #
       # ⚠️ DOCTESTS ARE NOT RUN BY THIS STEP, and the cost is measured, not
-      # assumed. `cargo test --no-run` does not build them, so they have no
+      # assumed. The build half (`cargo build --tests`) does not build them, so they have no
       # `Executable` line to recover. On the last complete run the entire
       # doctest target was: `Doc-tests qontinui_runner_lib` → `running 1 test` →
       # `... ignored`. ONE doctest, and it does not execute — so today this

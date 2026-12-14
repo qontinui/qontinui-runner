@@ -1,8 +1,10 @@
 //! Regression gate: **the lib crate carries no doctest that CI would run —
 //! because CI no longer runs doctests at all.**
 //!
-//! `test` in `.github/workflows/ci.yml` builds with `cargo test --no-run` and
-//! then executes the binaries that build produced, never invoking cargo a
+//! `test` in `.github/workflows/ci.yml` builds its test binaries in one
+//! `cargo build --tests` invocation (until plan
+//! 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 4,
+//! `cargo test --no-run`) and then executes the binaries that build produced, never invoking cargo a
 //! second time (plan
 //! `2026-09-17-the-windows-test-gate-is-a-90-minute-build-wearing-a-test-shaped-bound`,
 //! Phase 1; the second invocation pays a full rebuild because the package is
@@ -774,7 +776,7 @@ fn the_lib_has_no_doctest_that_ci_would_silently_skip() {
     assert!(
         sweep.live_doctests.is_empty(),
         "these doc-comment code blocks are DOCTESTS of the lib crate, and CI does not run doctests: \
-         `test` builds with `cargo test --no-run` and executes the binaries it produced, which never \
+         `test` builds with `cargo build --tests` and executes the binaries it produced, which never \
          include doctests (a second cargo invocation pays a full rebuild — see the `Run Rust tests` \
          step in .github/workflows/ci.yml). So each of these would compile nowhere and run nowhere.\n  {}\n\
          Pick one per block: fence it ```ignore (or ```text if it is not meant to be Rust), move the \

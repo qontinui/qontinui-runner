@@ -65,13 +65,17 @@ pub fn test_bin_dir() -> (PathBuf, &'static str) {
     }
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
         let dir = PathBuf::from(dir);
-        // A relative CARGO_TARGET_DIR is relative to the workspace root, the
-        // directory cargo resolved it against — never this process's cwd.
-        let dir = if dir.is_absolute() {
-            dir
-        } else {
-            repo_root().join(dir)
-        };
+        // cargo resolves a relative CARGO_TARGET_DIR against the cwd of the
+        // cargo INVOCATION, which this test process cannot know (CI builds
+        // from src-tauri, a local run may build from anywhere). Guessing a
+        // base would look in the wrong place, so refuse rather than guess.
+        assert!(
+            dir.is_absolute(),
+            "CARGO_TARGET_DIR={} is relative, so the runner bins' directory \
+             depends on where cargo was invoked; set it to an absolute path, or \
+             set {TEST_BIN_DIR_ENV} to the directory holding the built bins",
+            dir.display()
+        );
         return (dir.join("debug"), "CARGO_TARGET_DIR/debug");
     }
     (
