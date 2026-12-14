@@ -536,7 +536,8 @@ fi
 # deny-tier lint in shared #[cfg(test)] code is caught there, not here; the
 # ubuntu leg stays default-target like this hook. Also NO `-D warnings` (that
 # would promote every warning to an error and neuter the Cargo.toml tiering).
-# Lint levels come solely from `[lints.clippy]` in src-tauri/Cargo.toml: a
+# Lint levels come solely from the root Cargo.toml's `[workspace.lints.clippy]`
+# (src-tauri opts in with `[lints] workspace = true`): a
 # `deny`-tier (correctness/suspicious) lint still exits non-zero and blocks,
 # while `warn`-tier (style/complexity/perf) lints are emitted but do not fail
 # the push. See plan 2026-07-05-lint-tiers-and-diff-scoped-gates.
