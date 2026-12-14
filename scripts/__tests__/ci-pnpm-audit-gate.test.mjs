@@ -29,10 +29,15 @@ import {
   lockPackageCount,
   escapeAnnotation,
   exitForError,
+  gitReadFile,
+  gitResolveRev,
+  gitRun,
   logLine,
   parseAudit,
   parseWaivers,
+  pnpmAudit,
   printable,
+  realDeps,
   resolveBase,
   runGate,
   summaryBlock,
@@ -1055,4 +1060,80 @@ test("e2e (any OS): run through a linked directory, the CLI still runs (no silen
     }
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** A spawnSync stand-in that records its calls and answers from `answer(args)`. */
+function spawnSpy(answer) {
+  const calls = [];
+  const spawn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    return answer(args, opts);
+  };
+  return { calls, spawn };
+}
+
+const bounded = (opts) => Number.isFinite(opts.timeout) && opts.timeout > 0 && opts.killSignal === "SIGKILL";
+
+test("gitRun() spawns git under the timeout, keeping the caller's own options", () => {
+  const spy = spawnSpy(() => ({ status: 0, stdout: "" }));
+  gitRun(["fetch", "origin"], { stdio: "inherit" }, spy.spawn);
+  assert.equal(spy.calls.length, 1);
+  assert.equal(spy.calls[0].cmd, "git");
+  assert.deepEqual(spy.calls[0].args, ["fetch", "origin"]);
+  assert.ok(bounded(spy.calls[0].opts), JSON.stringify(spy.calls[0].opts));
+  assert.equal(spy.calls[0].opts.stdio, "inherit");
+});
+
+test("gitReadFile(): absent only when ls-tree says so; any git failure throws; every call is bounded", () => {
+  const absent = spawnSpy(() => ({ status: 0, stdout: "" }));
+  assert.equal(gitReadFile("BASE", "pnpm-lock.yaml", absent.spawn), null);
+  assert.equal(absent.calls.length, 1, "no `git show` for an absent path");
+
+  const present = spawnSpy((args) => (args[0] === "ls-tree" ? { status: 0, stdout: "100644 blob abc\tpnpm-lock.yaml\0" } : { status: 0, stdout: "lockfileVersion: '9.0'\n" }));
+  assert.equal(gitReadFile("HEAD", "pnpm-lock.yaml", present.spawn), "lockfileVersion: '9.0'\n");
+  assert.deepEqual(present.calls.map((c) => c.args[0]), ["ls-tree", "show"]);
+  assert.ok(present.calls.every((c) => c.cmd === "git" && bounded(c.opts)));
+
+  const broken = spawnSpy(() => ({ status: 128, stdout: "", stderr: "fatal: bad object BASE" }));
+  assert.throws(() => gitReadFile("BASE", "pnpm-lock.yaml", broken.spawn), /ls-tree BASE -- pnpm-lock\.yaml failed: exit 128: fatal: bad object BASE/);
+  const hung = spawnSpy(() => ({ status: null, error: Object.assign(new Error("spawnSync git ETIMEDOUT"), { code: "ETIMEDOUT" }) }));
+  assert.throws(() => gitReadFile("BASE", "pnpm-lock.yaml", hung.spawn), /ETIMEDOUT/);
+  const showFails = spawnSpy((args) => (args[0] === "ls-tree" ? { status: 0, stdout: "x" } : { status: 1, stdout: "", stderr: "boom" }));
+  assert.throws(() => gitReadFile("BASE", "pnpm-lock.yaml", showFails.spawn), /git show BASE:pnpm-lock\.yaml failed/);
+});
+
+test("pnpmAudit() spawns pnpm audit under the timeout and hands back stdout and stderr", () => {
+  const spy = spawnSpy(() => ({ status: 1, stdout: '{"advisories":{}}', stderr: "WARN something" }));
+  const res = pnpmAudit({ "package.json": "{}", "pnpm-lock.yaml": "lockfileVersion: '9.0'\n" }, spy.spawn);
+  assert.deepEqual(res, { stdout: '{"advisories":{}}', stderr: "WARN something", error: undefined });
+  assert.equal(spy.calls.length, 1);
+  assert.equal(spy.calls[0].cmd, "pnpm");
+  assert.deepEqual(spy.calls[0].args.slice(0, 3), ["audit", "--json", "--ignore-workspace"]);
+  assert.ok(bounded(spy.calls[0].opts), JSON.stringify({ timeout: spy.calls[0].opts.timeout, killSignal: spy.calls[0].opts.killSignal }));
+});
+
+test("realDeps(): the real run pauses AUDIT_RETRY_DELAY_MS before a retry, and audits and reads through the bounded doors", () => {
+  const slept = [];
+  const deps = realDeps(() => {}, (ms) => slept.push(ms));
+  deps.pause();
+  assert.deepEqual(slept, [AUDIT_RETRY_DELAY_MS]);
+  assert.equal(deps.audit, pnpmAudit);
+  assert.equal(deps.readFile, gitReadFile);
+});
+
+test("an audit with no JSON says what pnpm wrote to stderr", () => {
+  const h = unchanged(undefined);
+  h.deps.audit = () => ({ stdout: "", stderr: " ERROR  Unknown option: 'fetch-retries'\n" });
+  const r = runGate(h.deps);
+  assert.equal(r.verdict, "unknown");
+  assert.match(r.lines.join("\n"), /audit output is not JSON .*; pnpm stderr: .*Unknown option: 'fetch-retries'/);
+});
+
+test("gitResolveRev(): no such revision is null; a git that did not run throws", () => {
+  const sha = "a".repeat(40);
+  assert.equal(gitResolveRev("HEAD", spawnSpy(() => ({ status: 0, stdout: `${sha}\n` })).spawn), sha);
+  assert.equal(gitResolveRev("nope", spawnSpy(() => ({ status: 1, stdout: "" })).spawn), null);
+  const hung = spawnSpy(() => ({ status: null, error: Object.assign(new Error("spawnSync git ETIMEDOUT"), { code: "ETIMEDOUT" }) }));
+  assert.throws(() => gitResolveRev("HEAD", hung.spawn), /git rev-parse HEAD failed: spawnSync git ETIMEDOUT/);
+  assert.ok(bounded(hung.calls[0].opts));
 });

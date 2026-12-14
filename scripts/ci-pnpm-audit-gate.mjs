@@ -103,7 +103,7 @@
  * Imports Node built-ins only, so CI runs it with no install step.
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -696,7 +696,15 @@ export function auditWithRetry(files, audit, log, label, pause = () => {}) {
     try {
       const res = audit(files);
       if (res.error) throw new AuditUnreadable(`could not run pnpm: ${res.error.message ?? res.error}`);
-      const parsed = parseAudit(res.stdout ?? "");
+      let parsed;
+      try {
+        parsed = parseAudit(res.stdout ?? "");
+      } catch (e) {
+        // pnpm writes a usage-class refusal (an unknown option, say) to stderr, with no JSON on stdout.
+        const stderr = String(res.stderr ?? "").trim();
+        if (e instanceof AuditUnreadable && stderr) throw new AuditUnreadable(`${e.message}; pnpm stderr: ${printable(stderr, 400)}`);
+        throw e;
+      }
       // pnpm counts every lockfile package (plus the root importer). Fewer
       // means it audited some other tree: measured, an ancestor
       // pnpm-workspace.yaml made it audit that workspace's lock and report
@@ -907,12 +915,16 @@ export function resolveBase(ctx, git, log = () => {}) {
 // ---------------------------------------------------------------- real I/O
 
 /**
- * Bounds on the gate's child processes, so a hang ends the run (exit 1 or 2,
- * never a pass) instead of holding the job to its timeout. A timed-out audit
- * is unreadable and retried once, after AUDIT_RETRY_DELAY_MS.
+ * Bounds on the gate's child processes, so a hang ends the gate's own run
+ * (exit 1 or 2, never a pass): each git call at most GIT_TIMEOUT_MS, each
+ * audit attempt at most AUDIT_TIMEOUT_MS (a real audit of this repo took
+ * about 4 s locally, pnpm's start-up included, and pnpm 10.33.2's own
+ * fetch-timeout defaults to 60 s). A timed-out audit is unreadable
+ * and retried once, after AUDIT_RETRY_DELAY_MS. The job's timeout-minutes
+ * stays the outer bound (see ci.yml); a kill there is red as well.
  */
-const GIT_TIMEOUT_MS = 5 * 60 * 1000;
-const AUDIT_TIMEOUT_MS = 3 * 60 * 1000;
+const GIT_TIMEOUT_MS = 3 * 60 * 1000;
+const AUDIT_TIMEOUT_MS = 90 * 1000;
 export const AUDIT_RETRY_DELAY_MS = 15 * 1000;
 
 export const GIT_SPAWN_OPTIONS = Object.freeze({ encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
@@ -936,29 +948,46 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function git(args, opts = {}) {
-  return spawnSync("git", args, { ...GIT_SPAWN_OPTIONS, ...opts });
+/** Run git under GIT_SPAWN_OPTIONS. `spawn` is injectable for tests. */
+export function gitRun(args, opts = {}, spawn = spawnSync) {
+  return spawn("git", args, { ...GIT_SPAWN_OPTIONS, ...opts });
 }
 
-function gitResolveRev(rev) {
-  const r = git(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]);
+function gitFailure(r) {
+  return r.error ? String(r.error.message ?? r.error) : `exit ${r.status}: ${printable(String(r.stderr ?? "").trim(), 400)}`;
+}
+
+/** The commit `rev` names, or null when it names none. `spawn` is injectable for tests. */
+export function gitResolveRev(rev, spawn = spawnSync) {
+  const r = gitRun(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], {}, spawn);
+  // A git that did not run (a timeout, say) is not "no such revision".
+  if (r.error) throw new Error(`git rev-parse ${rev} failed: ${gitFailure(r)}`);
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
-function gitReadFile(rev, path) {
-  if (git(["cat-file", "-e", `${rev}:${path}`]).status !== 0) return null;
-  return execFileSync("git", ["show", `${rev}:${path}`], { ...GIT_SPAWN_OPTIONS });
+/**
+ * `path` at `rev`, or null when `rev` has no such path. Absence is read from
+ * `git ls-tree` (exit 0 with no output), so any other git failure throws:
+ * an error is UNKNOWN, never "no pnpm-lock.yaml at BASE".
+ */
+export function gitReadFile(rev, path, spawn = spawnSync) {
+  const ls = gitRun(["ls-tree", "--full-tree", "-z", rev, "--", path], {}, spawn);
+  if (ls.error || ls.status !== 0) throw new Error(`git ls-tree ${rev} -- ${path} failed: ${gitFailure(ls)}`);
+  if (!ls.stdout) return null;
+  const show = gitRun(["show", `${rev}:${path}`], {}, spawn);
+  if (show.error || show.status !== 0) throw new Error(`git show ${rev}:${path} failed: ${gitFailure(show)}`);
+  return show.stdout;
 }
 
 const realGit = {
   revParse: gitResolveRev,
-  isShallow: () => git(["rev-parse", "--is-shallow-repository"]).stdout.trim() === "true",
+  isShallow: () => gitRun(["rev-parse", "--is-shallow-repository"]).stdout.trim() === "true",
   fetch(refspecs, { depth, refetch = false }) {
     // A --depth fetch of a commit that is already present RE-TRUNCATES its
     // history (measured: fetching main == HEAD at depth 1 dropped HEAD^), so a
     // sha we already hold is never re-fetched with a depth.
     if (depth !== "unshallow" && !refetch) {
-      refspecs = refspecs.filter((r) => !/^[0-9a-f]{40}$/.test(r) || git(["cat-file", "-e", `${r}^{commit}`]).status !== 0);
+      refspecs = refspecs.filter((r) => !/^[0-9a-f]{40}$/.test(r) || gitRun(["cat-file", "-e", `${r}^{commit}`]).status !== 0);
       if (!refspecs.length) return true;
     }
     const args = ["fetch", "--no-tags", "--quiet"];
@@ -966,13 +995,13 @@ const realGit = {
     // would MAKE it shallow.
     if (realGit.isShallow()) args.push(depth === "unshallow" ? "--unshallow" : `--depth=${depth}`);
     else if (depth === "unshallow") return true;
-    return git([...args, "origin", ...refspecs], { stdio: ["ignore", "inherit", "inherit"] }).status === 0;
+    return gitRun([...args, "origin", ...refspecs], { stdio: ["ignore", "inherit", "inherit"] }).status === 0;
   },
   mergeBase(a, b) {
-    const r = git(["merge-base", a, b]);
+    const r = gitRun(["merge-base", a, b]);
     return r.status === 0 ? r.stdout.trim() : null;
   },
-  isAncestor: (a, b) => git(["merge-base", "--is-ancestor", a, b]).status === 0,
+  isAncestor: (a, b) => gitRun(["merge-base", "--is-ancestor", a, b]).status === 0,
 };
 
 /**
@@ -990,7 +1019,8 @@ export function auditEnv(parentEnv, scratch) {
   return env;
 }
 
-function pnpmAudit(files) {
+/** Audit `files` (name -> content) with pnpm in a fresh temp dir. `spawn` is injectable for tests. */
+export function pnpmAudit(files, spawn = spawnSync) {
   // $RUNNER_TEMP in CI: a fresh directory no unrelated pnpm-workspace.yaml sits above.
   const root = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), "pnpm-audit-gate-"));
   try {
@@ -1000,8 +1030,8 @@ function pnpmAudit(files) {
     writeFileSync(join(root, "empty-npmrc"), "");
     for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
     // No --prod: every scope is gated (plan PR B, re-decided 2026-12-05).
-    const res = spawnSync("pnpm", ["audit", "--json", "--ignore-workspace", `--registry=${AUDIT_REGISTRY}`], auditSpawnOptions(dir, auditEnv(process.env, root)));
-    return { stdout: res.stdout, error: res.error };
+    const res = spawn("pnpm", ["audit", "--json", "--ignore-workspace", `--registry=${AUDIT_REGISTRY}`], auditSpawnOptions(dir, auditEnv(process.env, root)));
+    return { stdout: res.stdout, stderr: res.stderr, error: res.error };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1055,15 +1085,7 @@ function main(argv) {
       }
       say(`pnpm-audit-gate: BASE=${base} (local merge-base of ${values.head} with origin/main, not fetched)`);
     }
-    result = runGate({
-      base,
-      head: values.head,
-      resolveRev: gitResolveRev,
-      readFile: gitReadFile,
-      audit: pnpmAudit,
-      log: say,
-      pause: () => sleepMs(AUDIT_RETRY_DELAY_MS),
-    });
+    result = runGate({ base, head: values.head, ...realDeps(say) });
   } catch (e) {
     const code = exitForError(e);
     say(escapeAnnotation(`::error title=pnpm audit gate::${e.message}`));
@@ -1074,6 +1096,11 @@ function main(argv) {
   for (const a of result.annotations) say(escapeAnnotation(a));
   writeSummary(result.lines);
   return result.exitCode;
+}
+
+/** runGate's real dependencies (everything but base and head). `sleep` is injectable for tests. */
+export function realDeps(log, sleep = sleepMs) {
+  return { resolveRev: gitResolveRev, readFile: gitReadFile, audit: pnpmAudit, log, pause: () => sleep(AUDIT_RETRY_DELAY_MS) };
 }
 
 function writeSummary(lines) {
