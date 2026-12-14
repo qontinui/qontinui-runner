@@ -58,15 +58,23 @@ def installed_distributions() -> dict[str, str]:
     return out
 
 
+def _marker_holds(marker: str, env: dict[str, str] | None) -> bool:
+    # Poetry writes the empty marker (matches nothing, e.g. CUDA-only wheels on
+    # a non-CUDA platform) as the literal "<empty>", which is not valid PEP 508.
+    if marker == "<empty>":
+        return False
+    return Marker(marker).evaluate(env)
+
+
 def _applies(markers, groups: set[str], env: dict[str, str] | None) -> bool:
     """Does a lock entry's `markers` select it for any of `groups`?"""
     if not markers:
         return True
     if isinstance(markers, str):
-        return Marker(markers).evaluate(env)
+        return _marker_holds(markers, env)
     # Poetry writes only groups whose marker is not "any": a group listed in
     # `groups` but absent from the table applies unconditionally.
-    return any(g not in markers or Marker(markers[g]).evaluate(env) for g in groups)
+    return any(g not in markers or _marker_holds(markers[g], env) for g in groups)
 
 
 def check(

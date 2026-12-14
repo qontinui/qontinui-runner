@@ -88,3 +88,12 @@ def test_group_missing_from_marker_table_applies_unconditionally():
     assert avml.check(lock, {}, {"main"}, LINUX) == [
         "dual: locked 1.0 but not installed"
     ]
+
+
+def test_poetry_empty_marker_selects_nothing_and_does_not_crash():
+    lock = {"package": [
+        {"name": "cuda-only", "version": "1.0", "groups": ["main"], "markers": "<empty>"},
+        {"name": "cuda-grp", "version": "1.0", "groups": ["main"],
+         "markers": {"main": "<empty>"}},
+    ]}
+    assert avml.check(lock, {}, {"main"}, LINUX) == []
