@@ -88,6 +88,7 @@ pub async fn finished_close_graceful_exit_handler(
 
 /// What a pass needs before it runs: the pane manager (`503` without one) and
 /// the pane, in it (`404` for a pane this runner does not hold).
+#[allow(clippy::result_large_err)] // the crate's shared handler-error tuple, as in mcp/terminals.rs
 fn pane_held(manager: Option<&TerminalManager>, terminal_id: &str) -> Result<(), HandlerError> {
     let manager = manager.ok_or_else(|| {
         (
@@ -108,6 +109,7 @@ fn pane_held(manager: Option<&TerminalManager>, terminal_id: &str) -> Result<(),
 
 /// PURE: the pass's HTTP answer. `busy` is a `409`, since nothing was judged;
 /// every other result is a `200` whose body says what the pass did.
+#[allow(clippy::result_large_err)] // same tuple, same reason as `pane_held`
 fn answer(reply: CloseNowReply) -> Result<Json<ApiResponse<CloseNowReply>>, HandlerError> {
     if reply.result == CloseNowResult::Busy {
         return Err((
