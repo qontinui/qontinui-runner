@@ -710,6 +710,63 @@ decide_files
 check "a push that touches no codegen input never reaches the per-file rule" "whole-push" "$FILE_ATTRIBUTION_STATE"
 check "  (the whole-push attribution already cleared it)" "pre-existing" "$ATTRIBUTION_STATE"
 
+# Finding 68ba35eb: qontinui-schemas keeps a hand-written LICENSE in
+# ts/src/generated/. generate_types.sh clears only `*.d.ts` and `index.ts`, so a
+# real regeneration keeps the file and no runner input writes or removes it. A
+# push that changes only Cargo.lock was held on it ("not a per-type binding"),
+# while the same drift on main read PRE-EXISTING.
+fixture
+mk_tree "$BTREE" $REGISTERED Pending
+printf 'MIT License\n' > "$BTREE/LICENSE"
+mk_tree "$RTREE" $REGISTERED
+commit_change "Cargo.lock" "# a lockfile edge only"
+decide_files
+check "a baseline-only LICENSE + a Cargo.lock-only push is PRE-EXISTING" "pre-existing" "$FILE_ATTRIBUTION_STATE"
+check "  LICENSE is not the push's" no "$(listed "$FILE_ATTRIBUTION_MINE" LICENSE)"
+check "  LICENSE is listed as pre-existing" yes "$(listed "$FILE_ATTRIBUTION_PRE" LICENSE)"
+
+fixture
+mk_tree "$BTREE" $REGISTERED
+printf 'MIT License\n' > "$BTREE/LICENSE"
+mk_tree "$RTREE" $REGISTERED
+commit_change "src-tauri/src/other.rs" "// a runner change"
+decide_files
+check "a baseline-only LICENSE + a runner source change is PRE-EXISTING" "pre-existing" "$FILE_ATTRIBUTION_STATE"
+
+fixture
+mk_tree "$BTREE" $REGISTERED
+printf 'MIT License\n' > "$BTREE/LICENSE"
+mk_tree "$RTREE" $REGISTERED
+commit_change "src-tauri/scripts/generate_types.sh" "# the generator itself"
+decide_files
+check "a baseline-only LICENSE + a generator change is MINE" "mine" "$FILE_ATTRIBUTION_STATE"
+check "  LICENSE is the push's" yes "$(listed "$FILE_ATTRIBUTION_MINE" LICENSE)"
+
+fixture
+mk_tree "$BTREE" $REGISTERED
+printf 'MIT License\n' > "$BTREE/LICENSE"
+mk_tree "$RTREE" $REGISTERED
+printf 'Other License\n' > "$RTREE/LICENSE"
+commit_change "Cargo.lock" "# a lockfile edge only"
+decide_files
+check "a non-binding file the regeneration WROTE differently stays held" "mine" "$FILE_ATTRIBUTION_STATE"
+
+# The seed itself: it copies what the generator keeps, never what it clears,
+# and leaves the copy writable when the baseline is read-only (the sibling store).
+fixture
+mk_tree "$BTREE" $REGISTERED Pending
+printf 'MIT License\n' > "$BTREE/LICENSE"
+chmod 0444 "$BTREE/LICENSE"
+SEED="$(dirname "$WORK")/seed"
+mkdir -p "$SEED"
+gen_events_seed_kept_files "$BTREE" "$SEED"; rc=$?
+check "seed: succeeds on a read-only baseline file" 0 "$rc"
+check "  copies LICENSE" yes "$([ -f "$SEED/LICENSE" ] && echo yes || echo no)"
+check "  leaves the copy writable" yes "$([ -w "$SEED/LICENSE" ] && echo yes || echo no)"
+check "  copies no binding" 0 "$(find "$SEED" -name '*.d.ts' | wc -l | tr -d ' ')"
+check "  copies no barrel" no "$([ -e "$SEED/index.ts" ] && echo yes || echo no)"
+chmod u+w "$BTREE/LICENSE"
+
 echo "  -- the hook's errexit context survives a large registry --"
 
 # The hook runs under `set -euo pipefail`. A pipe whose reader exits early
@@ -976,6 +1033,34 @@ commit_registry '    #[cfg(feature = "x")]
 run_real_hook
 check "hook: a premise failure fails the whole push" 1 "$HOOK_RC"
 check "  and says which premise" yes "$(says "$HOOK_ERR" "Per-file attribution could not run: the registry in this tree cannot be read: a cfg inside")"
+
+# Finding 68ba35eb, through the real hook: the only difference is a LICENSE
+# the schemas tree keeps beside the bindings. A real regeneration keeps it, so
+# it is not drift at all, and a Cargo.lock-only push passes even under STRICT.
+fixture
+mk_tree "$BTREE" $REGISTERED
+printf 'MIT License\n' > "$BTREE/LICENSE"
+mk_tree "$RTREE" $REGISTERED
+hook_fixture
+commit_change "Cargo.lock" "# a lockfile edge only"
+run_real_hook
+check "hook: a kept LICENSE + a Cargo.lock-only push passes" 0 "$HOOK_RC"
+check "  and does not hold LICENSE against it" no "$(says "$HOOK_ERR" "LICENSE  (")"
+run_real_hook 1
+check "hook: STRICT passes it too (a kept file is not drift)" 0 "$HOOK_RC"
+
+# The same LICENSE beside real pre-existing drift: still a pass, and LICENSE
+# never appears in the per-file lists.
+fixture
+mk_tree "$BTREE" $REGISTERED Pending
+printf 'MIT License\n' > "$BTREE/LICENSE"
+mk_tree "$RTREE" $REGISTERED
+hook_fixture
+commit_change "Cargo.lock" "# a lockfile edge only"
+run_real_hook
+check "hook: a kept LICENSE + pre-existing drift + Cargo.lock passes" 0 "$HOOK_RC"
+check "  the verdict is pre-existing" yes "$(says "$HOOK_OUT" "PRE-EXISTING DRIFT")"
+check "  and LICENSE is not listed" no "$(says "$HOOK_OUT$HOOK_ERR" "LICENSE  (")"
 
 echo "  -- the real registry --"
 
