@@ -36,7 +36,8 @@
 //! 3. looks like a reqwest builder chain (a `.send()` / `.json()` /
 //!    `.bearer_auth()` / … nearby),
 //!
-//! there must be **either** an `attach_device_auth` somewhere in the SAME
+//! there must be **either** an `attach_device_auth` (or the claim-door
+//! `attach_claim_auth`, see [`ROUTED_HELPERS`]) somewhere in the SAME
 //! STATEMENT ([`statement_start`]), **or** a
 //! `coord-auth-exempt(<kind>): <reason>` annotation in the comment block
 //! immediately above that statement ([`annotation_block`]).
@@ -117,6 +118,15 @@ const BUILDER_TOKENS: &[&str] = &[
     ".query(",
     ".timeout(",
 ];
+
+/// The helpers that count as ROUTED: both resolve through `auth`'s counted
+/// core (`count_and_resolve_bearer`), so a write through either is inside the
+/// `DATA_PLANE_TOTAL` / `DATA_PLANE_AUTHED` readout. `attach_claim_auth`
+/// (`src/claim_auth.rs`) is the claim-door form: it presents device proof on
+/// every scope (plan `2026-10-15-main-merge-claims-are-takeable-by-any-caller`
+/// Phase 4a), and [`every_claim_write_presents_device_proof`] pins that every
+/// claim writer uses it.
+const ROUTED_HELPERS: &[&str] = &["attach_device_auth", "attach_claim_auth"];
 
 /// The marker an exemption annotation must carry.
 const EXEMPT_MARKER: &str = "coord-auth-exempt(";
@@ -597,7 +607,8 @@ fn every_coord_write_is_authenticated_or_annotated() {
             // counts as routed rather than exempt, `EXPECTED_EXEMPTIONS` never
             // changes and the equality below, the main anti-drift device, never
             // fires. That is precisely "a new writer joins the gap silently".
-            if code_only(&lines, stmt_start, i).contains("attach_device_auth") {
+            let stmt = code_only(&lines, stmt_start, i);
+            if ROUTED_HELPERS.iter().any(|h| stmt.contains(h)) {
                 routed += 1;
                 continue;
             }
@@ -1893,3 +1904,126 @@ fn a_body_that_declares_a_tenant_never_asserts_device_scope() {
 /// contradiction that is not one — a false positive here would be worse than a
 /// miss, because it would train readers to suppress the check.
 const BODY_LOOKBACK: usize = 12;
+
+// ---------------------------------------------------------------------------
+// Claim writes present device proof
+// ---------------------------------------------------------------------------
+//
+// Plan `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a. The
+// general seam's D2 degrade sends an `Unresolved` write UNAUTHENTICATED on a
+// multi-bound device; at coord's claim doors that is the wrong answer, because
+// coord is moving to refuse claim writes that do not prove the device they
+// name. So every runner write to `/claims/{acquire,heartbeat,release,transfer}`
+// goes through `claim_auth::attach_claim_auth`, which presents device proof on
+// every scope. The one reviewed exception presents the default binding's slot
+// through `attach_device_auth` (`TenantScope::Device`), which is device proof
+// by construction.
+
+/// The claim WRITE paths. Reads (`/coord/claims/by-resource`, `/list`) and the
+/// steal door are not claim writes in this sense.
+const CLAIM_WRITE_PATHS: &[&str] = &[
+    "/claims/acquire",
+    "/claims/heartbeat",
+    "/claims/release",
+    "/claims/transfer",
+];
+
+/// Files that write a claim door through `attach_device_auth` (the default
+/// slot) rather than `attach_claim_auth`, with why that is already device
+/// proof. A file joining this list is a review prompt.
+const CLAIM_WRITERS_ON_THE_DEFAULT_SLOT: &[(&str, &str)] = &[(
+    "looping_agent_coord.rs",
+    "the per-machine looping-agent slot lease (slot logic in looping_agent/lease.rs and \
+     holder.rs) writes through attach_device_auth, i.e. TenantScope::Device: the default \
+     binding's slot on every device shape",
+)];
+
+#[test]
+fn every_claim_write_presents_device_proof() {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    files.sort();
+
+    let mut writers: Vec<String> = Vec::new();
+    let mut unrouted: Vec<String> = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("path under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "claim_auth.rs" {
+            continue;
+        }
+        let body = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lines: Vec<&str> = body.lines().collect();
+        let test_ranges = cfg_test_ranges(&lines);
+        let in_test = |i: usize| test_ranges.iter().any(|(a, b)| i >= *a && i <= *b);
+        // A claim write URL is built in production code: a `format!` whose
+        // template puts a claim write path right after a base placeholder
+        // (`"{base}/claims/acquire"`, `"{}/claims/heartbeat"`). Log and error
+        // strings mention the paths too (`"read /claims/acquire body: {e}"`),
+        // which is why the match is on `}/claims/...` and not the bare path.
+        let claim_urls = (0..lines.len())
+            .filter(|&i| {
+                let code = code_only(&lines, i, i);
+                !in_test(i)
+                    && code.contains("format!(")
+                    && CLAIM_WRITE_PATHS
+                        .iter()
+                        .any(|p| code.contains(&format!("}}{p}")))
+            })
+            .count();
+        if claim_urls == 0 {
+            continue;
+        }
+        writers.push(rel.clone());
+        let prod_code: String = (0..lines.len())
+            .filter(|&i| !in_test(i))
+            .map(|i| code_only(&lines, i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let on_default_slot = CLAIM_WRITERS_ON_THE_DEFAULT_SLOT
+            .iter()
+            .any(|(f, _)| *f == rel);
+        // One presenting call per claim URL the file builds: a file that adds a
+        // claim write without the helper falls one short. (Other writes in the
+        // same file -- allocate, session sync -- keep `attach_device_auth_for`.)
+        let helper = if on_default_slot {
+            "attach_device_auth("
+        } else {
+            "attach_claim_auth("
+        };
+        let calls = prod_code.matches(helper).count();
+        if calls < claim_urls {
+            unrouted.push(format!(
+                "{rel}: builds {claim_urls} claim write URL(s), {calls} `{helper}` call(s)"
+            ));
+        }
+    }
+
+    // Vacuity guard: the writers this plan converted must still be found.
+    for must in [
+        "agent_worktree/mod.rs",
+        "agent_runtime.rs",
+        "commands/claims.rs",
+        "session/handoff.rs",
+        "looping_agent_coord.rs",
+    ] {
+        assert!(
+            writers.iter().any(|w| w == must),
+            "claim writer {must} was not found by the scan (found {writers:?}) -- the scan \
+             is broken or the writer moved; this test cannot honestly pass"
+        );
+    }
+    assert!(
+        unrouted.is_empty(),
+        "claim writer file(s) not presenting device proof through \
+         `claim_auth::attach_claim_auth` (or listed in CLAIM_WRITERS_ON_THE_DEFAULT_SLOT and \
+         using `attach_device_auth`):\n  {}\n\nA claim write through \
+         `attach_device_auth_for` goes out UNAUTHENTICATED for an `Unresolved` scope on a \
+         multi-bound device.",
+        unrouted.join("\n  ")
+    );
+}
