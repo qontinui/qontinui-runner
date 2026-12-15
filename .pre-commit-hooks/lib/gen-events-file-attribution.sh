@@ -242,7 +242,10 @@ gen_events_seed_kept_files() {
     local baseline="$1" scratch="$2" f name
     for f in "$baseline"/* "$baseline"/.[!.]*; do
         name="${f##*/}"
+        # Skip only what the generator's `rm -f *.d.ts index.ts` clears: its
+        # glob skips a leading dot, so a hidden `.x.d.ts` is kept and seeded.
         case "$name" in
+            .*) ;;
             *.d.ts|index.ts) continue ;;
         esac
         if [ -L "$f" ]; then
@@ -499,10 +502,12 @@ gen_events_file_attribution() {
             # with it (gen_events_seed_kept_files), and this arm covers a
             # caller that did not. A file the regeneration WROTE (A or M) is
             # the generator's output, and stays held as before.
-            # A `*.d.ts` that is not an identifier is one the generator's
-            # `rm` clears, so the arm does not describe it: it stays held.
+            # A visible `*.d.ts` that is not an identifier is one the
+            # generator's `rm` clears, so the arm does not describe it: it
+            # stays held. A hidden one (`.x.d.ts`) escapes that glob and is
+            # kept like any other file.
             local generated_name=0
-            case "$f" in *.d.ts) generated_name=1 ;; esac
+            case "$f" in .*|*/.*) ;; *.d.ts) generated_name=1 ;; esac
             if [ "$status" = "D" ] && [ "$generated_name" = "0" ] && [ -z "$first_adjacent" ]; then
                 pre_lines+="$f"$'\t'"not a per-type binding, and the regeneration neither writes nor clears it; no generator or exporter input changed here"$'\n'
             elif [ "$status" = "D" ] && [ "$generated_name" = "0" ]; then
