@@ -43,7 +43,10 @@
 #             EXCEPT a source file of the runner crate itself (under
 #             `src-tauri/src/`). If T is defined in this repo, any codegen
 #             input can move it, and that is the whole-push rule.
-#   other     any other file in the tree counts against the push.
+#   other     any other file the regeneration wrote counts against the push.
+#             A file only the BASELINE holds (a hand-kept LICENSE) is one the
+#             generator neither writes nor clears, so it counts only when a
+#             registry-adjacent input (the generator, the exporter) changed.
 #
 # The trade is the same asymmetric one `lib/gen-events-attribution.sh` makes.
 # A file is cleared only on positive evidence that the push cannot reach it.
@@ -219,6 +222,37 @@ _gen_events_is_source_only_input() {
         src-tauri/src/*) return 0 ;;
     esac
     return 1
+}
+
+# Seed the scratch generation dir $2 with every top-level plain file of the
+# baseline tree $1 that `generate_types.sh` neither writes nor clears: anything
+# but `*.d.ts` and `index.ts`, which it removes before emitting
+# (`rm -f "$TS_OUT_DIR"/*.d.ts "$TS_OUT_DIR/index.ts"`). A real regeneration
+# into the schemas tree keeps such a file. qontinui-schemas keeps a hand-written
+# MIT `LICENSE` there (schemas b5403722). An empty scratch dir reported it as
+# drift the runner can never clear, and the whole-push verdict then held it
+# against any push that changed a codegen input (finding 68ba35eb).
+#
+# Copying only reads the baseline. The generator runs after this, so a file it
+# does start writing overwrites the copy, and the comparison stays honest.
+# Directories are not copied: the per-file rule refuses them anyway, and the
+# whole-push verdict still sees them. Returns 1 when a copy fails.
+gen_events_seed_kept_files() {
+    local baseline="$1" scratch="$2" f name
+    for f in "$baseline"/* "$baseline"/.[!.]*; do
+        if [ ! -f "$f" ] || [ -L "$f" ]; then
+            continue
+        fi
+        name="${f##*/}"
+        case "$name" in
+            *.d.ts|index.ts) continue ;;
+        esac
+        # Writable: the baseline may be the read-only sibling store, and a
+        # generator that starts writing this name must be able to replace it.
+        cp "$f" "$scratch/$name" || return 1
+        chmod u+w "$scratch/$name" || return 1
+    done
+    return 0
 }
 
 # The plain-file listing of a generated tree: one name per line, sorted.
@@ -452,7 +486,25 @@ gen_events_file_attribution() {
 
         name="$(printf '%s\n' "$f" | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)\.d\.ts$/\1/p')"
         if [ -z "$name" ]; then
-            mine_lines+="$f"$'\t'"not a per-type binding, so no per-file rule applies"$'\n'
+            # A file only the baseline holds, beside the bindings. Which files
+            # the regeneration emits, and which it clears, is decided by the
+            # generator and the exporter (the registry-adjacent inputs), and
+            # `generate_types.sh` clears only `*.d.ts` and `index.ts`. So no
+            # other input can add or remove it: the hook seeds the scratch dir
+            # with it (gen_events_seed_kept_files), and this arm covers a
+            # caller that did not. A file the regeneration WROTE (A or M) is
+            # the generator's output, and stays held as before.
+            # A `*.d.ts` that is not an identifier is one the generator's
+            # `rm` clears, so the arm does not describe it: it stays held.
+            local generated_name=0
+            case "$f" in *.d.ts) generated_name=1 ;; esac
+            if [ "$status" = "D" ] && [ "$generated_name" = "0" ] && [ -z "$first_adjacent" ]; then
+                pre_lines+="$f"$'\t'"not a per-type binding, and the regeneration neither writes nor clears it; no generator or exporter input changed here"$'\n'
+            elif [ "$status" = "D" ] && [ "$generated_name" = "0" ]; then
+                mine_lines+="$f"$'\t'"not a per-type binding, and a registry-adjacent input changed: $adjacent_label"$'\n'
+            else
+                mine_lines+="$f"$'\t'"not a per-type binding, so no per-file rule applies"$'\n'
+            fi
             continue
         fi
 
