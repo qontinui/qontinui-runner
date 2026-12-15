@@ -766,6 +766,12 @@ check "  leaves the copy writable" yes "$([ -w "$SEED/LICENSE" ] && echo yes || 
 check "  copies no binding" 0 "$(find "$SEED" -name '*.d.ts' | wc -l | tr -d ' ')"
 check "  copies no barrel" no "$([ -e "$SEED/index.ts" ] && echo yes || echo no)"
 chmod u+w "$BTREE/LICENSE"
+ln -s LICENSE "$BTREE/COPYING"
+SEED2="$(dirname "$WORK")/seed2"
+mkdir -p "$SEED2"
+gen_events_seed_kept_files "$BTREE" "$SEED2"
+check "seed: a kept symlink is copied as a symlink" "LICENSE" "$(readlink "$SEED2/COPYING" 2>/dev/null)"
+check "  so the two trees agree on it" 0 "$(git diff --no-index --quiet -- "$BTREE/COPYING" "$SEED2/COPYING" >/dev/null 2>&1; echo $?)"
 
 echo "  -- the hook's errexit context survives a large registry --"
 
