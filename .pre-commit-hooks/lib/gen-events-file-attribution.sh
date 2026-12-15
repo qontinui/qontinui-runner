@@ -235,18 +235,23 @@ _gen_events_is_source_only_input() {
 #
 # Copying only reads the baseline. The generator runs after this, so a file it
 # does start writing overwrites the copy, and the comparison stays honest.
-# Directories are not copied: the per-file rule refuses them anyway, and the
-# whole-push verdict still sees them. Returns 1 when a copy fails.
+# A symlink is copied as a symlink. Directories are not copied: the per-file
+# rule refuses them anyway, and the whole-push verdict still sees them.
+# Returns 1 when a copy fails.
 gen_events_seed_kept_files() {
     local baseline="$1" scratch="$2" f name
     for f in "$baseline"/* "$baseline"/.[!.]*; do
-        if [ ! -f "$f" ] || [ -L "$f" ]; then
-            continue
-        fi
         name="${f##*/}"
         case "$name" in
             *.d.ts|index.ts) continue ;;
         esac
+        if [ -L "$f" ]; then
+            # A kept symlink is copied AS a symlink: the comparison diffs link
+            # targets, so a copy of what it points at would read as drift.
+            cp -P "$f" "$scratch/$name" || return 1
+            continue
+        fi
+        [ -f "$f" ] || continue
         # Writable: the baseline may be the read-only sibling store, and a
         # generator that starts writing this name must be able to replace it.
         cp "$f" "$scratch/$name" || return 1
