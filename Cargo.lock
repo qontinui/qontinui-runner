@@ -8380,6 +8380,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "libc",
+ "native-tls",
  "serde",
  "serde_json",
  "session-lifecycle",

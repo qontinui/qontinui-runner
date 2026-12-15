@@ -10,8 +10,9 @@
 //!
 //! PR 1 of 4 carried, PR 2 added the `adapters`, `paste` and `own_tasks`
 //! modules below, and PR 3 adds the journal, the typed exit, the T43 residue
-//! clear and the remedies under [`act`] (PR 4: the coord adapter and the run
-//! loop). PR 1:
+//! clear and the remedies under [`act`]. PR 4b adds the coord adapter
+//! ([`coord`]: credentials, the id joins, the lease and the C3 writer) and the
+//! `lease` subcommand (PR 4c: `verdict --at-stop`; 4d: the run loop). PR 1:
 //!
 //! - [`build_id`] — I1: the running build's `/health` `provenance` matched
 //!   against the compiled-in `allowlist.toml`, the R3 self-retirement verdict,
@@ -23,9 +24,8 @@
 //!   PR 2 added the registry-gated paste ([`act::paste`]) and PR 3 the
 //!   journal ([`act::journal`]), the typed exit ([`act::exit`]), the residue
 //!   clear ([`act::residue`]), the remedies ([`act::remedy`]) and their seams
-//!   ([`act::doors`], where the not-yet-wired lease and C3 doors fail
-//!   closed with `door_absent`; no census is posted, only read) and the
-//!   per-pane lock ([`act::pane_lock`]);
+//!   ([`act::doors`]; no census is posted, only read) and the per-pane lock
+//!   ([`act::pane_lock`]);
 //! - [`adapters`] (PR 2) — the read-only `/proc` and Claude-file adapters;
 //! - [`paste`] (PR 2) — lane L-c's five-conjunct admission predicate (E-PT1);
 //! - [`own_tasks`] (PR 2) — a session's live background tasks, classified by
@@ -34,6 +34,7 @@
 pub mod act;
 pub mod adapters;
 pub mod build_id;
+pub mod coord;
 pub mod own_tasks;
 pub mod paste;
 pub mod runner;
