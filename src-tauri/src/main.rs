@@ -76,6 +76,7 @@ mod capability_manifest;
 mod check_executor;
 mod check_generation;
 mod ci_node;
+mod claim_auth; // Which credential a coord claim write presents (plan 2026-10-15-main-merge-claims-are-takeable-by-any-caller Phase 4a)
 mod claude_accounts;
 mod claude_cli_spawn;
 mod claude_cli_update;

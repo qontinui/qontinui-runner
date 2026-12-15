@@ -16971,9 +16971,12 @@ async fn heartbeat_once(payload: &LaunchPayload) -> anyhow::Result<()> {
     // apply, so the owning session supplies the declared `tenant_id` AND the
     // bearer slot. `payload.agent_session_id` is coord's id for the agent's
     // session and is only a registry id when this runner started it, so the
-    // common answer here is `Unresolved` — which keeps today's default slot on
-    // a single-bound device and degrades on a multi-bound one rather than
-    // renewing another tenant's claim under its credential.
+    // common answer here is `Unresolved`. The body then declares no tenant,
+    // and the request still presents the default slot as DEVICE proof through
+    // `claim_auth` on every device shape (plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a, D4:
+    // at the claim doors a paired-device bearer proves the device, not the
+    // tenant).
     let scope = crate::session::session_tenant_scope(payload.agent_session_id);
     let body = ClaimHeartbeat {
         kind: "phase".to_string(),
@@ -16984,12 +16987,14 @@ async fn heartbeat_once(payload: &LaunchPayload) -> anyhow::Result<()> {
     };
     let client = crate::coord_http::coord_client()
         .ok_or_else(|| anyhow::anyhow!("no shared coord client"))?;
-    let resp =
-        crate::auth::attach_device_auth_for(client.post(format!("{base}/claims/heartbeat")), scope)
-            .timeout(Duration::from_secs(5))
-            .json(&body)
-            .send()
-            .await?;
+    let resp = crate::claim_auth::attach_claim_auth(
+        client.post(format!("{base}/claims/heartbeat")),
+        scope,
+    )
+    .timeout(Duration::from_secs(5))
+    .json(&body)
+    .send()
+    .await?;
     if !resp.status().is_success() {
         return Err(anyhow::anyhow!(
             "claims heartbeat returned {}",

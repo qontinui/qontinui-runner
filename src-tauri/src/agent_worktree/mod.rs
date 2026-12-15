@@ -318,9 +318,16 @@ async fn pre_allocate_claim(
     // D1's rule apply: declare the tenant in the body AND present that tenant's
     // slot. `agent_session_id` is a loose id space here (some callers pass an
     // orchestration `task_run_id`, the operator's own terminal passes `None`),
-    // so `Unresolved` is the common and honest answer — default slot on a
-    // single-bound device, unauthenticated on a multi-bound one.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // so `Unresolved` is the common answer; a `worktree` key then takes its
+    // repo's owning tenant when the resolver can name a bound one. Whatever
+    // the scope, the claim presents device proof (`claim_auth`, plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a).
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        ctx.kind,
+        &ctx.resource_key,
+    )
+    .await;
     let body = claim_request_body(
         ctx.kind,
         &ctx.resource_key,
@@ -333,7 +340,7 @@ async fn pre_allocate_claim(
     let client = crate::coord_http::coord_client()
         .ok_or_else(|| ClaimCallError::Final("no shared coord client".to_string()))?;
     let resp =
-        crate::auth::attach_device_auth_for(client.post(&url).timeout(timeout).json(&body), scope)
+        crate::claim_auth::attach_claim_auth(client.post(&url).timeout(timeout).json(&body), scope)
             .send()
             .await
             .map_err(|e| {
@@ -734,7 +741,14 @@ async fn heartbeat_once(
     // Phase 5 — same rule as the acquire this renews: declare the tenant and
     // present its slot. Resolved per tick rather than captured at spawn so a
     // session that registers after the heartbeat loop starts is picked up.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // Presented through `claim_auth`, so an unresolved scope still proves the
+    // device.
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        kind,
+        resource_key,
+    )
+    .await;
     let body = claim_request_body(
         kind,
         resource_key,
@@ -745,7 +759,7 @@ async fn heartbeat_once(
     );
     let client =
         crate::coord_http::coord_client().ok_or_else(|| "no shared coord client".to_string())?;
-    let resp = crate::auth::attach_device_auth_for(
+    let resp = crate::claim_auth::attach_claim_auth(
         client
             .post(&url)
             .timeout(Duration::from_secs(5))
@@ -798,8 +812,14 @@ pub async fn release_claim_best_effort(
     let url = format!("{}/claims/release", coord_http_base.trim_end_matches('/'));
     // Phase 5 — the release verb matches the acquire's owner token, and coord
     // stamps `metadata.tenant_id` on the release audit row too, so it states
-    // the same scope rather than defaulting.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // the same scope rather than defaulting, and presents device proof through
+    // `claim_auth` like the acquire.
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        kind,
+        resource_key,
+    )
+    .await;
     let body = claim_request_body(
         kind,
         resource_key,
@@ -812,7 +832,7 @@ pub async fn release_claim_best_effort(
         warn!("release_claim_best_effort: no shared coord client");
         return;
     };
-    match crate::auth::attach_device_auth_for(
+    match crate::claim_auth::attach_claim_auth(
         client
             .post(&url)
             .timeout(Duration::from_secs(5))
