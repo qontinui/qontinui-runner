@@ -75,10 +75,17 @@ pub fn is_own_hold(reason: &str, prepare_id: &str) -> bool {
     reason == own || reason.starts_with(&format!("{own}:"))
 }
 
-/// Exactly one tenant, read from the device's bindings (not named by
-/// `--tenant`), staged, and none left unstaged.
+/// Exactly one tenant: read from the device's bindings (not named by
+/// `--tenant`), the library's own count (which counts the non-uuid entries
+/// the list dropped) exactly 1 and its multiplicity read as not-multi, and
+/// that one tenant staged with none left unstaged. An empty or unparseable
+/// count or multi is not proven.
 pub fn proven_single_tenant(staged: &Staged) -> bool {
-    staged.tenants_from == "bindings" && staged.bearers.len() == 1 && staged.unstaged.is_empty()
+    staged.tenants_from == "bindings"
+        && staged.bindings_count == Some(1)
+        && staged.bindings_multi == Some(false)
+        && staged.bearers.len() == 1
+        && staged.unstaged.is_empty()
 }
 
 /// Classify one 2xx body. `single_tenant` is [`proven_single_tenant`].
