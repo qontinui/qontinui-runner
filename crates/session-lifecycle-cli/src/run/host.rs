@@ -3,34 +3,140 @@
 //! [`HostReads`], coord's drain, the owner resolve and C2), the wall clock with
 //! its stop request, and the journal as the record sink.
 //!
-//! The coord bearers are staged ONCE per run by the caller and held here; no
-//! bearer is ever written to the journal or printed.
+//! **Nothing is frozen for the run.** [`RunReads::begin_tick`] drops
+//! [`HostReads`]' cached I1 build match and runner OS every tick, and
+//! re-stages the coord bearers (one per bound tenant, through the same
+//! staging door as every other subcommand) when they are older than
+//! [`CREDENTIAL_REFRESH_MS`], when the last staging failed, or when any coord
+//! read since the last staging answered 401 ([`AuthWatch`]). No bearer is
+//! ever written to the journal or printed: the tick report names only how
+//! many tenants were staged.
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::c2::{read_obligations, C2Read};
-use super::{Clock, RecordSink, RunReads, Tenancy};
+use super::{Clock, RecordSink, RunReads, Tenancy, CREDENTIAL_REFRESH_MS};
 use crate::act::journal::Journal;
-use crate::coord::credential::Staged;
-use crate::coord::http::CoordHttp;
+use crate::coord::credential::{Bearer, Staged};
+use crate::coord::http::{Answer, CoordHttp, Method};
 use crate::coord::joins::resolve_owner;
-use crate::runner::{OpenSession, Runner, SessionRow};
+use crate::runner::{DoorError, OpenSession, Runner, SessionRow};
 use crate::verdict::drain::read_drain_for;
 use crate::verdict::host::HostReads;
 use crate::verdict::{AtStopReads, DrainRead, SessionReads};
 
+/// A coord client that remembers whether any answer was a 401, so the next
+/// tick re-stages instead of reading on an expired bearer for days.
+pub struct AuthWatch<'a> {
+    inner: &'a dyn CoordHttp,
+    saw_401: Cell<bool>,
+}
+
+impl<'a> AuthWatch<'a> {
+    pub fn new(inner: &'a dyn CoordHttp) -> Self {
+        AuthWatch {
+            inner,
+            saw_401: Cell::new(false),
+        }
+    }
+}
+
+impl CoordHttp for AuthWatch<'_> {
+    fn call(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: &Bearer,
+        body: Option<&Value>,
+    ) -> Result<Answer, DoorError> {
+        let a = self.inner.call(method, path, bearer, body);
+        if matches!(&a, Ok(a) if a.status == 401) {
+            self.saw_401.set(true);
+        }
+        a
+    }
+}
+
+/// Stages one bearer per bound tenant (`CoordArgs::stage` in production).
+pub type Stager<'a> = &'a dyn Fn() -> Result<Staged, String>;
+
 /// The real reads.
 pub struct HostRunReads<'a> {
-    pub runner: &'a Runner,
-    pub host: &'a HostReads<'a>,
-    pub http: &'a dyn CoordHttp,
-    pub staged: &'a Result<Staged, String>,
+    runner: &'a Runner,
+    host: &'a HostReads<'a>,
+    http: AuthWatch<'a>,
+    stage: Stager<'a>,
+    staged: RefCell<Result<Staged, String>>,
+    /// When the bearers were last staged (`None`: never yet).
+    staged_at: Cell<Option<i64>>,
+}
+
+impl<'a> HostRunReads<'a> {
+    /// Nothing is staged until the first tick's [`RunReads::begin_tick`].
+    pub fn new(
+        runner: &'a Runner,
+        host: &'a HostReads<'a>,
+        http: &'a dyn CoordHttp,
+        stage: Stager<'a>,
+    ) -> Self {
+        HostRunReads {
+            runner,
+            host,
+            http: AuthWatch::new(http),
+            stage,
+            staged: RefCell::new(Err("no tick has staged the coord credentials yet".into())),
+            staged_at: Cell::new(None),
+        }
+    }
+
+    /// Why the bearers are due a re-stage at `now_ms`, if they are.
+    fn restage_due(&self, now_ms: i64) -> Option<&'static str> {
+        let at = match self.staged_at.get() {
+            None => return Some("first tick"),
+            Some(at) => at,
+        };
+        if self.http.saw_401.get() {
+            Some("a coord read answered 401")
+        } else if self.staged.borrow().is_err() {
+            Some("the last staging failed")
+        } else if now_ms.saturating_sub(at) >= CREDENTIAL_REFRESH_MS {
+            Some("refresh interval elapsed")
+        } else {
+            None
+        }
+    }
+
+    /// The bearers staged now, or why there are none.
+    fn with_bearers<T>(&self, f: impl FnOnce(&[Bearer]) -> T, none: impl FnOnce(String) -> T) -> T {
+        match &*self.staged.borrow() {
+            Ok(s) => f(&s.bearers),
+            Err(e) => none(format!("no coord credential: {e}")),
+        }
+    }
 }
 
 impl RunReads for HostRunReads<'_> {
+    fn begin_tick(&self, now_ms: i64) -> Option<String> {
+        self.host.forget_caps();
+        let why = self.restage_due(now_ms)?;
+        let fresh = (self.stage)();
+        let note = match &fresh {
+            Ok(s) => format!(
+                "coord credentials staged ({why}): {} tenant(s)",
+                s.bearers.len()
+            ),
+            Err(e) => format!("coord credential staging failed ({why}): {e}"),
+        };
+        *self.staged.borrow_mut() = fresh;
+        self.staged_at.set(Some(now_ms));
+        self.http.saw_401.set(false);
+        Some(note)
+    }
+
     fn live_panes(&self) -> Result<Vec<String>, String> {
         self.runner
             .terminals()
@@ -56,31 +162,25 @@ impl RunReads for HostRunReads<'_> {
     }
 
     fn drain(&self) -> DrainRead {
-        match self.staged {
-            // No restart hold is this loop's: any drain is foreign.
-            Ok(s) => read_drain_for(self.http, &s.bearers, None, false),
-            Err(e) => DrainRead::Unknown {
-                reason: format!("no coord credential: {e}"),
-            },
-        }
+        // No restart hold is this loop's: any drain is foreign.
+        self.with_bearers(
+            |b| read_drain_for(&self.http, b, None, false),
+            |reason| DrainRead::Unknown { reason },
+        )
     }
 
     fn owner(&self, claude_session_id: &str) -> Tenancy {
-        match self.staged {
-            Ok(s) => resolve_owner(self.http, &s.bearers, claude_session_id),
-            Err(e) => Tenancy::Unknown {
-                reason: format!("no coord credential: {e}"),
-            },
-        }
+        self.with_bearers(
+            |b| resolve_owner(&self.http, b, claude_session_id),
+            |reason| Tenancy::Unknown { reason },
+        )
     }
 
     fn obligations(&self, claude_session_id: &str, tenant: &str) -> C2Read {
-        match self.staged {
-            Ok(s) => read_obligations(self.http, &s.bearers, claude_session_id, tenant),
-            Err(e) => C2Read::Unknown {
-                reason: format!("no coord credential: {e}"),
-            },
-        }
+        self.with_bearers(
+            |b| read_obligations(&self.http, b, claude_session_id, tenant),
+            |reason| C2Read::Unknown { reason },
+        )
     }
 }
 

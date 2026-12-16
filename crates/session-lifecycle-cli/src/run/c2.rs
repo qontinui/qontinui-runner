@@ -18,11 +18,17 @@
 //! - a source that is not `coverage: read`, or is truncated, and a body whose
 //!   `all_tracked_sources_read` is not `true`, is an `Unknown` item: an
 //!   incomplete list is never evidence that nothing is owed;
-//! - an unread C2 (no join, no proven tenant, a door failure) is one
-//!   `Unknown` item.
+//! - any other top-level source that carries a `coverage` (today
+//!   `spawned_followup`, always `not_tracked`) is an `Unknown` item: this
+//!   fold does not read it, so its emptiness proves nothing;
+//! - an unread C2 (no join, no proven tenant, a door failure, a gates walk
+//!   past [`GATES_PAGE_BOUND`] pages) is one `Unknown` item.
 //!
-//! An empty list therefore means exactly "coord read every tracked source and
-//! attributed nothing to this session".
+//! An empty list therefore means exactly "coord read every source this fold
+//! knows, served no other, and attributed nothing to this session". Today's
+//! coord always serves `spawned_followup: not_tracked`, so every real read
+//! carries at least that `Unknown` item (and no close) until coord tracks
+//! follow-ups.
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -45,7 +51,66 @@ pub enum C2Read {
     Unknown { reason: String },
 }
 
-/// Read C2 for `claude_session_id` under `tenant`'s staged bearer. GET only.
+/// The most C2 pages one read takes: the first page plus the `gates`
+/// continuation pages. Past it the whole read is UNKNOWN.
+pub const GATES_PAGE_BOUND: usize = 10;
+
+/// The sources [`fold`] knows how to read; any other top-level block that
+/// carries a `coverage` is an UNKNOWN item.
+pub const KNOWN_SOURCES: [&str; 5] = ["prs", "gates", "work_units", "findings", "worktrees"];
+
+/// Percent-encode a query value (RFC 3986 unreserved bytes kept).
+fn encode_query(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// One GET of a C2 page: the JSON object, or why not.
+fn get_page(http: &dyn CoordHttp, b: &Bearer, path: &str) -> Result<Value, String> {
+    match http.call(Method::Get, path, b, None) {
+        Err(e) => Err(format!("GET {path}: {e}")),
+        Ok(a) if a.ok() => match a.body {
+            Some(body) if body.is_object() => Ok(body),
+            _ => Err(format!(
+                "GET {path} answered {} with no JSON object",
+                a.status
+            )),
+        },
+        Ok(a) if matches!(a.status, 404 | 405) && a.body.is_none() => {
+            Err(format!("door_absent: GET {path} answered {}", a.status))
+        }
+        Ok(a) => Err(format!(
+            "GET {path} answered HTTP {}{}",
+            a.status,
+            a.code().map(|c| format!(" ({c})")).unwrap_or_default()
+        )),
+    }
+}
+
+fn next_cursor(body: &Value) -> Option<String> {
+    body.get("gates")
+        .and_then(|g| g.get("next_cursor"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Read C2 for `claude_session_id` under `tenant`'s staged bearer, following
+/// the `gates` source's `next_cursor` for at most [`GATES_PAGE_BOUND`] pages.
+/// GET only.
+///
+/// A completed walk is merged into the first page: every gate row in
+/// `gates.items`, `truncated: false`, `coverage` `read` only when every page
+/// read it, and `all_tracked_sources_read` recomputed as "every page's gates
+/// read AND the first page's `other_sources_read`" (the first page reports
+/// `false` there only because it was truncated). Hitting the bound, or any
+/// page failing, makes the whole read UNKNOWN.
 pub fn read_obligations(
     http: &dyn CoordHttp,
     bearers: &[Bearer],
@@ -62,24 +127,62 @@ pub fn read_obligations(
         return unknown(format!("no staged bearer for the owning tenant {tenant}"));
     };
     let path = format!("{C2_PATH}{claude_session_id}");
-    match http.call(Method::Get, &path, b, None) {
-        Err(e) => unknown(format!("GET {path}: {e}")),
-        Ok(a) if a.ok() => match a.body {
-            Some(body) if body.is_object() => C2Read::Read { body },
-            _ => unknown(format!(
-                "GET {path} answered {} with no JSON object",
-                a.status
-            )),
-        },
-        Ok(a) if matches!(a.status, 404 | 405) && a.body.is_none() => {
-            unknown(format!("door_absent: GET {path} answered {}", a.status))
+    let mut body = match get_page(http, b, &path) {
+        Ok(v) => v,
+        Err(e) => return unknown(e),
+    };
+    let Some(mut cursor) = next_cursor(&body) else {
+        return C2Read::Read { body };
+    };
+    let other_read = body.get("other_sources_read").and_then(Value::as_bool) == Some(true);
+    let mut gates_read = body
+        .get("gates")
+        .and_then(|g| g.get("coverage"))
+        .and_then(Value::as_str)
+        == Some("read");
+    let mut rows: Vec<Value> = body
+        .get("gates")
+        .and_then(|g| g.get("items"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut pages = 1usize;
+    loop {
+        if pages >= GATES_PAGE_BOUND {
+            return unknown(format!(
+                "C2 gates walk hit its bound of {GATES_PAGE_BOUND} pages with more to read"
+            ));
         }
-        Ok(a) => unknown(format!(
-            "GET {path} answered HTTP {}{}",
-            a.status,
-            a.code().map(|c| format!(" ({c})")).unwrap_or_default()
-        )),
+        let page_path = format!(
+            "{path}?sources=gates&gates_cursor={}",
+            encode_query(&cursor)
+        );
+        let page = match get_page(http, b, &page_path) {
+            Ok(v) => v,
+            Err(e) => return unknown(format!("C2 gates page {}: {e}", pages + 1)),
+        };
+        pages += 1;
+        let g = page.get("gates").unwrap_or(&Value::Null);
+        gates_read &= g.get("coverage").and_then(Value::as_str) == Some("read");
+        rows.extend(items_of(g).iter().cloned());
+        match next_cursor(&page) {
+            Some(c) => cursor = c,
+            None => break,
+        }
     }
+    if let Some(g) = body.get_mut("gates").and_then(Value::as_object_mut) {
+        g.insert("count".into(), json!(rows.len()));
+        g.insert("items".into(), Value::Array(rows));
+        g.insert("truncated".into(), json!(false));
+        g.insert("next_cursor".into(), Value::Null);
+        g.insert(
+            "coverage".into(),
+            json!(if gates_read { "read" } else { "degraded" }),
+        );
+    }
+    body["all_tracked_sources_read"] = json!(gates_read && other_read);
+    body["gates_pages"] = json!(pages);
+    C2Read::Read { body }
 }
 
 /// The folded C2: the items `decide` reads, the UNKNOWN reasons, and a
@@ -213,6 +316,30 @@ pub fn fold(read: &C2Read) -> Folded {
                 "C2 serves {n} {source} item(s) with no owed state (Phase {ITEM_TYPE_PHASE})"
             );
             items.push(unknown_item(format!("c2:{source}"), kind, why.clone()));
+            unknowns.push(why);
+        }
+    }
+    // Any other source coord serves (today `spawned_followup`, which is
+    // `not_tracked`) is not folded, so it cannot be evidence of absence.
+    if let Some(obj) = body.as_object() {
+        for (name, block) in obj {
+            let Some(cov) = block.get("coverage") else {
+                continue;
+            };
+            if KNOWN_SOURCES.contains(&name.as_str()) {
+                continue;
+            }
+            let cov = cov.as_str().unwrap_or("<not a string>");
+            let why = if cov == "not_tracked" {
+                format!("C2 source {name} is not_tracked: coord holds no such store, so its emptiness is not evidence of absence")
+            } else {
+                format!("C2 source {name} (coverage {cov}) is not one this host folds")
+            };
+            items.push(unknown_item(
+                format!("c2:{name}"),
+                ItemKind::WorkUnitScope,
+                why.clone(),
+            ));
             unknowns.push(why);
         }
     }

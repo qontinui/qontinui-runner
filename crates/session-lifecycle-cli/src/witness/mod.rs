@@ -59,7 +59,9 @@ pub fn read_pane(runner: &Runner, terminal_id: &str) -> PaneReading {
 /// [`read_pane`], plus — for a reading that is not Clear — the text its
 /// composer rows still render as ([`classify::renderable_input`] for an
 /// Unknown, the reading's own `input_text` for a Draft). The at-stop verdict
-/// snapshots it; nothing else reads it.
+/// snapshots it; the shadow run loop reaches it through the same
+/// `verdict::host::HostReads` read but journals only the reading's state and
+/// reason, never this text.
 pub fn read_pane_with_input(runner: &Runner, terminal_id: &str) -> (PaneReading, Option<String>) {
     let rows = match runner.terminals() {
         Ok(r) => r,

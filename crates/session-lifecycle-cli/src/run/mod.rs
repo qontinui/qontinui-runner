@@ -15,9 +15,19 @@
 //! writer is an event record rather than an actuator, and the journal sink is
 //! local. Whatever `--act` says, a decision that would act is journaled as
 //! SUPPRESSED until Phase [`ACTUATORS_ARM_PHASE`] arms the actuators; no code
-//! path here reaches a pane, a lease or a finish/resume door. Two tests hold
-//! this: a source scan over this module, and an act-worthy decision under
-//! `--act` against a fake that counts actuator calls.
+//! path here reaches a pane, a lease or a finish/resume door. What holds this
+//! is the TYPE SEAM (the loop is handed only the read trait, the C3 writer,
+//! the sink and the clock, so it has nothing to actuate with) plus SOURCE
+//! SCANS: over this module for every actuator and write-door name, over the
+//! modules [`host::HostRunReads`] delegates to for every write door they could
+//! reach, and over the runner client's read methods for a non-GET request
+//! (see `tests.rs`). A test also checks the read trait's method names
+//! exactly against an allow-list.
+//!
+//! **Fresh every tick.** [`RunReads::begin_tick`] runs first in each tick: the
+//! real reads drop their cached I1 build match and runner OS there (so a
+//! runner rebuilt onto an unlisted build reads unlisted at the next tick), and
+//! re-stage the coord bearers after [`CREDENTIAL_REFRESH_MS`] or after any 401.
 //!
 //! **Exit.** After [`RUN_WINDOW_MS`] (six days) the loop returns exit 0 at a
 //! safe point: between ticks, never inside one, so never mid-journal-write. A
@@ -35,6 +45,10 @@ pub mod pane;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_guard;
+#[cfg(test)]
+mod tests_host;
 
 use serde_json::{json, Value};
 
@@ -54,6 +68,10 @@ pub const RUN_WINDOW_MS: i64 = 6 * 24 * 60 * 60 * 1000;
 /// honoured within about a second.
 pub const SLEEP_SLICE_MS: i64 = 1000;
 
+/// How old the staged coord bearers may get before a tick re-stages them
+/// (a device JWT lives about 4 h). A 401 re-stages at the next tick anyway.
+pub const CREDENTIAL_REFRESH_MS: i64 = 30 * 60 * 1000;
+
 /// The plan phase that arms the actuators. Until it lands, nothing acts.
 pub const ACTUATORS_ARM_PHASE: u32 = 49;
 
@@ -61,12 +79,20 @@ pub const ACTUATORS_ARM_PHASE: u32 = 49;
 pub const ACT_SUPPRESSED: &str =
     "--act is set, but the actuators are unarmed until Phase 49: suppressed, nothing was done";
 
+/// Why C3 was not attempted for a pane whose decision record failed to append.
+pub const C3_SKIPPED_UNJOURNALED: &str = "decision not journaled";
+
 /// What a journaled would-act decision says in shadow mode.
 pub const SHADOW_ONLY: &str = "shadow (no --act): journaled only, nothing was done";
 
 /// Every read one tick takes. There is NO write method here: the run loop
 /// receives this, a C3 writer and a local journal sink, and nothing else.
 pub trait RunReads {
+    /// Called once at the start of every tick, before any other read: drop
+    /// per-run caches (the I1 build match, the runner's OS) and re-stage the
+    /// coord bearers when they are due. Returns what was refreshed, for the
+    /// tick report (never a bearer).
+    fn begin_tick(&self, now_ms: i64) -> Option<String>;
     /// The runner's live panes (terminal ids `GET /terminals` lists alive).
     fn live_panes(&self) -> Result<Vec<String>, String>;
     /// The runner's open session records (the terminal -> Claude join).
@@ -120,6 +146,10 @@ pub struct RunConfig {
 pub struct TickReport {
     pub tick: u64,
     pub at_ms: i64,
+    /// What [`RunReads::begin_tick`] refreshed (credentials re-staged, or
+    /// why a re-stage failed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refreshed: Option<String>,
     /// `None`: the pane list was unreadable (journaled as such).
     pub panes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,6 +201,7 @@ pub fn tick(
         ..TickReport::default()
     };
     let now_unix = now_ms / 1000;
+    report.refreshed = reads.begin_tick(now_ms);
     let panes = match reads.live_panes() {
         Ok(p) => p,
         Err(e) => {
@@ -204,8 +235,9 @@ pub fn tick(
         if !out.unknowns.is_empty() {
             report.with_unknowns += 1;
         }
-        // Journal, then C3 (journal-then-post).
-        match sink.append(
+        // Journal, then C3 (journal-then-post): a decision that is not on
+        // disk is not posted.
+        let journaled = match sink.append(
             now_unix,
             "run.decision",
             &op,
@@ -213,12 +245,22 @@ pub fn tick(
             out.claude_session_id.as_deref(),
             out.detail.clone(),
         ) {
-            Ok(()) => report.journaled += 1,
-            Err(e) => report
-                .journal_failures
-                .push(format!("{terminal_id} decision: {e}")),
-        }
-        let c3_out = pane::post_c3(&out, &op, c3);
+            Ok(()) => {
+                report.journaled += 1;
+                true
+            }
+            Err(e) => {
+                report
+                    .journal_failures
+                    .push(format!("{terminal_id} decision: {e}"));
+                false
+            }
+        };
+        let c3_out = if journaled {
+            pane::post_c3(&out, &op, c3)
+        } else {
+            json!({"posted": false, "c3_skipped": C3_SKIPPED_UNJOURNALED})
+        };
         match sink.append(
             now_unix,
             "run.c3",

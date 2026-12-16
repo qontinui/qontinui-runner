@@ -14,23 +14,22 @@ use session_lifecycle::{
 
 use super::c2::{fold, read_obligations, C2Read, C2_PATH};
 use super::*;
-use crate::act::doors::{Claude, Grant, Lease, PaneDoors, Posters, Refusal};
+use crate::act::doors::{Posters, Refusal};
 use crate::coord::credential::Bearer;
 use crate::coord::http::fake;
 use crate::coord::CoordPosters;
-use crate::runner::DoorError;
 use crate::verdict::{
     ComposerRead, CustodyRead, ExtraAxes, LastRecord, Narrowings, ProcStamp, TranscriptStamp,
 };
-use crate::witness::{PaneReading, State};
+use crate::witness::State;
 
-const NOW_MS: i64 = 1_800_000_000_000;
-const MIN: u64 = 60_000;
-const T1: &str = "11111111-1111-1111-1111-111111111111";
-const SESS: &str = "0b5e6c3a-1111-4222-8333-944455556666";
-const SESS2: &str = "0b5e6c3a-1111-4222-8333-944455556667";
-const TERM: &str = "4ee3883d-161f-4124-ac80-6486b7b9edfd";
-const TERM2: &str = "d1072be4-9c2c-4fd3-a06e-c135583d7dfd";
+pub(super) const NOW_MS: i64 = 1_800_000_000_000;
+pub(super) const MIN: u64 = 60_000;
+pub(super) const T1: &str = "11111111-1111-1111-1111-111111111111";
+pub(super) const SESS: &str = "0b5e6c3a-1111-4222-8333-944455556666";
+pub(super) const SESS2: &str = "0b5e6c3a-1111-4222-8333-944455556667";
+pub(super) const TERM: &str = "4ee3883d-161f-4124-ac80-6486b7b9edfd";
+pub(super) const TERM2: &str = "d1072be4-9c2c-4fd3-a06e-c135583d7dfd";
 
 fn now() -> Timestamp {
     Timestamp(u64::try_from(NOW_MS).unwrap())
@@ -107,7 +106,7 @@ fn closable_reads() -> SessionReads {
 }
 
 /// A C2 answer that read every source and attributes nothing.
-fn clean_c2() -> Value {
+pub(super) fn clean_c2() -> Value {
     let empty = json!({"coverage": "read", "items": [], "truncated": false});
     json!({
         "claude_code_session_id": SESS,
@@ -126,10 +125,8 @@ fn row(coord: Option<&str>) -> SessionRow {
     }
 }
 
-/// The reads fake. It ALSO implements every actuator seam, counting calls:
-/// the loop only ever sees it as `&dyn RunReads`, and every test asserts
-/// those counters stay zero.
-struct Fake {
+/// The reads fake.
+pub(super) struct Fake {
     panes: Result<Vec<String>, String>,
     open: Result<Vec<OpenSession>, String>,
     rows: HashMap<String, Result<SessionRow, String>>,
@@ -137,8 +134,8 @@ struct Fake {
     owners: HashMap<String, Tenancy>,
     c2: HashMap<String, C2Read>,
     drain: DrainRead,
-    /// Actuator calls (pane write/delete, lease acquire/release, paste).
-    actuated: Cell<usize>,
+    /// `begin_tick` calls.
+    began: Cell<usize>,
 }
 
 impl Fake {
@@ -160,15 +157,16 @@ impl Fake {
             )]),
             c2: HashMap::from([(SESS.to_string(), C2Read::Read { body: clean_c2() })]),
             drain: DrainRead::Clear,
-            actuated: Cell::new(0),
+            began: Cell::new(0),
         }
-    }
-    fn bump(&self) {
-        self.actuated.set(self.actuated.get() + 1);
     }
 }
 
 impl RunReads for Fake {
+    fn begin_tick(&self, _now_ms: i64) -> Option<String> {
+        self.began.set(self.began.get() + 1);
+        None
+    }
     fn live_panes(&self) -> Result<Vec<String>, String> {
         self.panes.clone()
     }
@@ -202,40 +200,6 @@ impl RunReads for Fake {
     }
 }
 
-impl PaneDoors for Fake {
-    fn read_pane(&self, terminal_id: &str) -> PaneReading {
-        crate::witness::read_pane(&crate::runner::Runner::new(1), terminal_id)
-    }
-    fn write(&self, _g: &Grant, _t: &str, _b: &[u8]) -> Result<(), DoorError> {
-        self.bump();
-        Ok(())
-    }
-    fn delete(&self, _g: &Grant, _t: &str) -> Result<(), DoorError> {
-        self.bump();
-        Ok(())
-    }
-    fn listed(&self, _t: &str) -> Result<bool, DoorError> {
-        Ok(true)
-    }
-    fn claude(&self, _t: &str) -> Claude {
-        Claude::Gone
-    }
-    fn sleep_ms(&self, _ms: u64) {}
-    fn now_unix(&self) -> i64 {
-        NOW_MS / 1000
-    }
-}
-
-impl Lease for Fake {
-    fn acquire(&self, t: &str, _op: &str) -> Result<Grant, Refusal> {
-        self.bump();
-        Ok(Grant::new("l", t, i64::MAX))
-    }
-    fn release(&self, _g: Grant) {
-        self.bump();
-    }
-}
-
 /// One journal record.
 #[derive(Debug, Clone)]
 struct Rec {
@@ -249,6 +213,8 @@ struct Sink {
     recs: RefCell<Vec<Rec>>,
     /// Refuse every append for this terminal.
     fail_for: Option<String>,
+    /// Refuse every append of this kind.
+    fail_kind: Option<&'static str>,
     /// Request a stop on the first append (a Ctrl-C mid-tick).
     stop_on_append: Option<Rc<Cell<bool>>>,
 }
@@ -266,7 +232,9 @@ impl RecordSink for Sink {
         if let Some(s) = &self.stop_on_append {
             s.set(true);
         }
-        if terminal.is_some() && terminal == self.fail_for.as_deref() {
+        if (terminal.is_some() && terminal == self.fail_for.as_deref())
+            || self.fail_kind == Some(kind)
+        {
             return Err("disk full".into());
         }
         self.recs.borrow_mut().push(Rec {
@@ -314,9 +282,11 @@ fn strs(v: &Value) -> Vec<String> {
 }
 
 // --- the gate cell: the run loop invokes no actuator ------------------------
+// (What makes "no actuator" hold is the type seam plus the source scans in
+// `tests_guard.rs`; this cell shows what an act-worthy decision journals.)
 
 #[test]
-fn an_act_worthy_decision_under_act_is_suppressed_and_nothing_actuates() {
+fn an_act_worthy_decision_under_act_is_journaled_as_suppressed() {
     let fake = Fake::closable();
     let sink = Sink::default();
     let r = one_tick(act(), &fake, &sink);
@@ -332,106 +302,14 @@ fn an_act_worthy_decision_under_act_is_suppressed_and_nothing_actuates() {
     assert_eq!(d["suppressed"], json!(ACT_SUPPRESSED));
     assert_eq!(d["act_requested"], json!(true));
     assert_eq!(r.would_act, 1);
-    assert_eq!(fake.actuated.get(), 0, "an actuator was called");
 
-    // Shadow mode says shadow, and still nothing actuates.
+    // Shadow mode says shadow.
     let sink = Sink::default();
     one_tick(shadow(), &fake, &sink);
     assert_eq!(
         sink.of("run.decision", TERM)["suppressed"],
         json!(SHADOW_ONLY)
     );
-    assert_eq!(fake.actuated.get(), 0);
-}
-
-/// The module's own (non-test) sources.
-const SOURCES: [(&str, &str); 4] = [
-    ("mod.rs", include_str!("mod.rs")),
-    ("pane.rs", include_str!("pane.rs")),
-    ("c2.rs", include_str!("c2.rs")),
-    ("host.rs", include_str!("host.rs")),
-];
-
-/// A source with its comment lines dropped: a comment calls nothing.
-fn code(src: &str) -> String {
-    src.lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-#[test]
-fn the_run_loop_names_no_actuator_and_no_write_door() {
-    for door in [
-        // The pane doors and the grant they need.
-        "PaneDoors",
-        "HostDoors",
-        "Grant",
-        ".write(",
-        ".delete(",
-        "write_terminal",
-        "delete_terminal",
-        // The lease (take, renew, release) and the per-pane lock.
-        "Lease",
-        "acquire",
-        "release_session_lease",
-        "restart_lease",
-        "PaneLock",
-        // The typed exit, the residue clear, paste, the remedies.
-        "act::exit",
-        "admit_exit",
-        "typed_exit",
-        "ExitRun",
-        "act::residue",
-        "ResidueRun",
-        "recover(",
-        "act::paste",
-        "submit(",
-        "act::remedy",
-        "revive",
-        "rescue_draft",
-        // The finish and resume doors, and raw runner/coord writes.
-        "set_finished",
-        "resume_sessions",
-        "post_json",
-        "Method::Post",
-        "Method::Delete",
-        "Method::Put",
-        "Method::Patch",
-        // No census is ever posted.
-        "census",
-    ] {
-        for (name, src) in SOURCES {
-            assert!(!code(src).contains(door), "{name} names {door}");
-        }
-    }
-}
-
-#[test]
-fn the_read_seam_has_no_write_method() {
-    let src = code(include_str!("mod.rs"));
-    let body = src
-        .split("pub trait RunReads")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}").next())
-        .unwrap();
-    for m in body.lines().filter(|l| l.trim_start().starts_with("fn ")) {
-        let name = m.trim_start().trim_start_matches("fn ");
-        assert!(
-            [
-                "live_panes",
-                "open_sessions",
-                "session_row",
-                "session(",
-                "drain",
-                "owner",
-                "obligations"
-            ]
-            .iter()
-            .any(|ok| name.starts_with(ok)),
-            "RunReads grew a method: {m}"
-        );
-    }
 }
 
 // --- C3 ---------------------------------------------------------------------
@@ -517,7 +395,6 @@ fn a_session_no_credential_proves_is_named_and_skipped_for_c2_and_c3() {
     assert_eq!(d["reads"]["owner"]["state"], json!("unproven"));
     // The unread C2 is an Unknown item, so nothing closes.
     assert_eq!(d["would_act"], json!(false), "{d:#}");
-    assert_eq!(fake.actuated.get(), 0);
 }
 
 // --- fail closed, per pane --------------------------------------------------
@@ -557,9 +434,41 @@ fn a_journal_failure_on_one_pane_is_reported_and_the_others_still_journal() {
         ..Sink::default()
     };
     let r = one_tick(shadow(), &fake, &sink);
+    // TERM2's decision failed, so its C3 was skipped (and that record failed
+    // too); TERM journaled both.
     assert_eq!(r.journal_failures.len(), 2, "{r:?}");
     assert_eq!(r.journaled, 2);
     sink.of("run.decision", TERM);
+    assert_eq!(sink.of("run.c3", TERM)["posted"], json!(false));
+}
+
+#[test]
+fn a_decision_that_was_not_journaled_is_not_posted_to_c3() {
+    let fake = Fake::closable();
+    let sink = Sink {
+        fail_kind: Some("run.decision"),
+        ..Sink::default()
+    };
+    let c3 = CountingC3(Cell::new(0));
+    let r = tick(shadow(), "r", 1, NOW_MS, &fake, &c3, &sink);
+    assert_eq!(c3.0.get(), 0, "C3 was posted for an unjournaled decision");
+    assert_eq!(r.journal_failures.len(), 1, "{r:?}");
+    let rec = sink.of("run.c3", TERM);
+    assert_eq!(rec["posted"], json!(false));
+    assert_eq!(rec["c3_skipped"], json!(C3_SKIPPED_UNJOURNALED));
+    // A journaled decision IS posted.
+    let sink = Sink::default();
+    tick(shadow(), "r", 1, NOW_MS, &fake, &c3, &sink);
+    assert_eq!(c3.0.get(), 1);
+}
+
+#[test]
+fn every_tick_begins_with_begin_tick() {
+    let fake = Fake::closable();
+    let sink = Sink::default();
+    one_tick(shadow(), &fake, &sink);
+    one_tick(shadow(), &fake, &sink);
+    assert_eq!(fake.began.get(), 2);
 }
 
 #[test]
@@ -590,7 +499,6 @@ fn an_unreadable_session_list_journals_every_pane_as_unjoined() {
             .iter()
             .any(|u| u.contains("open session records unreadable")));
     }
-    assert_eq!(fake.actuated.get(), 0);
 }
 
 #[test]
@@ -812,7 +720,6 @@ fn the_loop_exits_zero_after_six_days_between_ticks() {
     assert!(seen.windows(2).all(|w| w[1] - w[0] == TICK_INTERVAL_MS));
     assert!(*seen.last().unwrap() < NOW_MS + RUN_WINDOW_MS);
     assert_eq!(exit.stopped_ms, NOW_MS + RUN_WINDOW_MS);
-    assert_eq!(fake.actuated.get(), 0);
 }
 
 #[test]
@@ -880,7 +787,6 @@ fn the_journal_is_the_sink_and_holds_the_suppression() {
     assert_eq!(kinds, ["run.decision", "run.c3"]);
     assert_eq!(h.entries[0].detail["suppressed"], json!(ACT_SUPPRESSED));
     assert_eq!(h.entries[0].session_id.as_deref(), Some(SESS));
-    assert_eq!(fake.actuated.get(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

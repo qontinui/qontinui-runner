@@ -70,7 +70,8 @@ use session_lifecycle_cli::own_tasks::own_tasks;
 use session_lifecycle_cli::paste::check as paste_check;
 use session_lifecycle_cli::run::host::{install_stop_handler, HostRunReads, WallClock};
 use session_lifecycle_cli::run::{
-    run_loop, RecordSink, RunConfig, ACTUATORS_ARM_PHASE, RUN_WINDOW_MS, TICK_INTERVAL_MS,
+    run_loop, RecordSink, RunConfig, ACTUATORS_ARM_PHASE, CREDENTIAL_REFRESH_MS, RUN_WINDOW_MS,
+    TICK_INTERVAL_MS,
 };
 use session_lifecycle_cli::runner::{Runner, DEFAULT_PORT};
 use session_lifecycle_cli::verdict::host::HostReads;
@@ -555,23 +556,24 @@ fn run_command(
     };
     let proc = Proc::linux();
     let http = coord_http(coord);
-    // Staged once per run; the bearers are never printed or journaled.
-    let staged = coord.stage();
+    // The run reads coord through HostRunReads, which stages the bearers at
+    // the first tick and re-stages them every 30 min or after a 401. This
+    // handle's own coord reads (the at-stop drain) are never called by the
+    // run loop, so it is given no credential at all.
+    let no_staged: Result<session_lifecycle_cli::coord::credential::Staged, String> = Err(
+        "the run loop reads coord through its own re-staged credentials, not this handle".into(),
+    );
     let host = HostReads::new(
         runner,
         &proc,
         http.as_ref(),
-        &staged,
+        &no_staged,
         same_host(runner).map(|_| ()),
         home(),
     )
     .with_required(&[Admit::Close, Admit::Witness, Admit::Paste]);
-    let reads = HostRunReads {
-        runner,
-        host: &host,
-        http: http.as_ref(),
-        staged: &staged,
-    };
+    let stage = || coord.stage();
+    let reads = HostRunReads::new(runner, &host, http.as_ref(), &stage);
     let stop_handler = install_stop_handler();
     let cfg = RunConfig { act_requested: act };
     let run_id = format!("{}-{}", paste_now_secs(), std::process::id());
@@ -582,7 +584,7 @@ fn run_command(
         "acts_suppressed_until_phase": ACTUATORS_ARM_PHASE,
         "tick_interval_ms": TICK_INTERVAL_MS,
         "run_window_ms": RUN_WINDOW_MS,
-        "staged_tenants": staged.as_ref().map(|s| s.bearers.iter().map(|b| b.tenant().to_string()).collect::<Vec<_>>()).map_err(Clone::clone),
+        "credential_refresh_ms": CREDENTIAL_REFRESH_MS,
         "stop_handler": stop_handler.as_ref().map(|()| "installed").map_err(Clone::clone),
     });
     if act {
@@ -616,7 +618,12 @@ fn run_command(
         &WallClock,
         &mut on_tick,
     );
-    let _ = RecordSink::append(
+    // A failed stop record is reported, not escalated: the loop already
+    // stopped at a safe point with every decision journaled, and the stop
+    // record is a bookkeeping marker (a reader of the journal sees the last
+    // tick's records either way). Exit stays 0 so a supervisor does not read a
+    // completed six-day run as a crash.
+    let stop_record = match RecordSink::append(
         &journal,
         paste_now_secs(),
         "run.stop",
@@ -624,8 +631,13 @@ fn run_command(
         None,
         None,
         json!(exit),
-    );
-    print(&json!(exit));
+    ) {
+        Ok(()) => json!("journaled"),
+        Err(e) => json!({"state": "not_journaled", "error": e}),
+    };
+    let mut out = json!(exit);
+    out["stop_record"] = stop_record;
+    print(&out);
     exit.exit_code
 }
 
