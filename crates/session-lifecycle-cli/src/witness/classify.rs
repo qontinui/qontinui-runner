@@ -277,6 +277,48 @@ pub fn classify_bytes(
     classify_screen(&sc, &lines, cols, rows, anchored, rules)
 }
 
+/// What an UNKNOWN reading's composer rows still render as, for the at-stop
+/// verdict's draft snapshot (lifecycle plan Phase 40 item 7a): the text after
+/// the glyph column of every composer candidate the reading located (an
+/// `ambiguous_composer`, say), re-rendered exactly as [`classify_bytes`]
+/// rendered it (same anchor, same `keep_dim`). `None` when the reading found
+/// no candidate, the render fails, or every candidate row is blank: nothing
+/// renderable is never an empty string.
+pub fn renderable_input(
+    data: &[u8],
+    cols: usize,
+    rows: usize,
+    reading: &Reading,
+    rules: Rules,
+) -> Option<String> {
+    if reading.detail.candidates.is_empty()
+        || cols == 0
+        || rows == 0
+        || cols > MAX_COLS
+        || rows > MAX_ROWS
+        || cols * rows > MAX_CELLS
+    {
+        return None;
+    }
+    let replay = match reading.detail.anchored_at {
+        Some(i) => data.get(i..)?,
+        None => data,
+    };
+    let mut sc = Screen::new(cols, rows, rules.keep_dim);
+    sc.feed(replay).ok()?;
+    let lines = sc.display().ok()?;
+    let mut out: Vec<&str> = Vec::new();
+    for &[y0, y1] in &reading.detail.candidates {
+        for y in y0..y1 {
+            let l = lines.get(y).map_or("", |l| after_glyph_column(l));
+            out.push(l.trim_end_matches(py_isspace));
+        }
+    }
+    let text = out.join("\n");
+    let text = text.trim_matches('\n');
+    (!text.trim_matches(py_isspace).is_empty()).then(|| text.to_string())
+}
+
 fn classify_screen(
     sc: &Screen,
     lines: &[String],

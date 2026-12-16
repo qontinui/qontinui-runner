@@ -14,6 +14,9 @@
 //! - `drafts sweep` — delete rescued drafts past the 14-day retention.
 //! - `lease take|renew|release --prepare-id <id>` — the restart executor's
 //!   session-scope leases on every live session, each under its owning tenant.
+//! - `verdict --at-stop <prepare_id>` — the close guard over every finished
+//!   session at a restart's stop, stamped with what each verdict read; drafts
+//!   are snapshotted owner-only. Read-only toward the runner and coord.
 //!
 //! Every `--act` is journal-then-lease: its intent is journaled, then coord's
 //! session-scope lease is taken under the tenant that owns the session
@@ -36,7 +39,9 @@
 //! leased (or released), 3 some session's tenant is unproven (listed, not
 //! leased), 5 a door failure or a lease the verb expected was not held (a
 //! `renew` that had to make a new row, a `release` that found none; the
-//! session's `not_held` outcome names which).
+//! session's `not_held` outcome names which). `verdict --at-stop`: 0 every
+//! finished session cleared (or none is finished), 3 at least one
+//! `not_cleared`, 5 the session list could not be read, 2 a bad prepare id.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -54,10 +59,12 @@ use session_lifecycle_cli::build_id::{
 };
 use session_lifecycle_cli::coord::credential::{stage_all, CtcShim, Staged};
 use session_lifecycle_cli::coord::http::{coord_base, CoordHttp, UreqCoord};
-use session_lifecycle_cli::coord::lease::{restart_lease, CoordLease, LeaseOp};
+use session_lifecycle_cli::coord::lease::{restart_label, restart_lease, CoordLease, LeaseOp};
 use session_lifecycle_cli::own_tasks::own_tasks;
 use session_lifecycle_cli::paste::check as paste_check;
 use session_lifecycle_cli::runner::{Runner, DEFAULT_PORT};
+use session_lifecycle_cli::verdict::host::HostReads;
+use session_lifecycle_cli::verdict::{run_at_stop, CoordPendingCount, DraftRescuer};
 use session_lifecycle_cli::witness::{echo_confirmed, read_pane};
 
 #[derive(Parser)]
@@ -146,6 +153,16 @@ enum Command {
         /// `restart-<prepare_id>`).
         #[arg(long)]
         prepare_id: String,
+    },
+    /// The at-stop verdict over every finished session on the device.
+    Verdict {
+        /// The restart's opaque prepare stamp (validated as the lease label
+        /// `restart-<prepare_id>` is, before any read).
+        #[arg(long = "at-stop")]
+        prepare_id: String,
+        /// Where rescued drafts go (default `~/.qontinui/lifecycle`).
+        #[arg(long)]
+        lifecycle_dir: Option<std::path::PathBuf>,
     },
     /// This session's live background tasks, classified by the kernel.
     OwnTasks {
@@ -461,6 +478,43 @@ fn lease_command(runner: &Runner, args: &CoordArgs, verb: LeaseVerb, prepare_id:
     );
     print(&json!(r));
     r.exit_code
+}
+
+fn verdict_command(
+    runner: &Runner,
+    coord: &CoordArgs,
+    prepare_id: &str,
+    dir: &Option<std::path::PathBuf>,
+) -> i32 {
+    // Refused before any read, credential staging included.
+    if let Err(e) = restart_label(prepare_id) {
+        print(&json!({"prepare_id": prepare_id, "error": e, "exit_code": 2}));
+        return 2;
+    }
+    let proc = Proc::linux();
+    let http = coord_http(coord);
+    let staged = coord.stage();
+    let reads = HostReads::new(
+        runner,
+        &proc,
+        http.as_ref(),
+        &staged,
+        same_host(runner).map(|_| ()),
+        home(),
+    );
+    let rescuer = DraftRescuer {
+        lifecycle_dir: lifecycle_dir(dir),
+        now_unix: paste_now_secs(),
+    };
+    let m = run_at_stop(
+        prepare_id,
+        &reads,
+        &CoordPendingCount,
+        &rescuer,
+        session_lifecycle_cli::paste::now_ms(),
+    );
+    print(&json!(m));
+    m.exit_code
 }
 
 fn op_id(prefix: &str) -> String {
@@ -866,6 +920,10 @@ fn main() {
         Command::Lease { op, prepare_id } => {
             std::process::exit(lease_command(&runner, &coord, *op, prepare_id))
         }
+        Command::Verdict {
+            prepare_id,
+            lifecycle_dir,
+        } => std::process::exit(verdict_command(&runner, &coord, prepare_id, lifecycle_dir)),
         Command::Drafts {
             command: DraftsCommand::Sweep { lifecycle_dir, act },
         } => std::process::exit(drafts_sweep(lifecycle_dir, *act)),

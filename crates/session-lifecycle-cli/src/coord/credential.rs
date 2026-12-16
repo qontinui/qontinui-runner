@@ -141,6 +141,8 @@ impl PrivateDir {
             "qontinui-lifecycle-ctc-{}-{nanos}",
             std::process::id()
         ));
+        // `mut` is used only by the unix-only mode below.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

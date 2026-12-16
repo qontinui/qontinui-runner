@@ -53,12 +53,20 @@ fn unknown(terminal_id: &str, reason: String) -> PaneReading {
 /// `GET /terminals/{id}/buffer`. Every transport, status, shape or decode
 /// failure, and a pane the runner does not list, reads Unknown.
 pub fn read_pane(runner: &Runner, terminal_id: &str) -> PaneReading {
+    read_pane_with_input(runner, terminal_id).0
+}
+
+/// [`read_pane`], plus — for a reading that is not Clear — the text its
+/// composer rows still render as ([`classify::renderable_input`] for an
+/// Unknown, the reading's own `input_text` for a Draft). The at-stop verdict
+/// snapshots it; nothing else reads it.
+pub fn read_pane_with_input(runner: &Runner, terminal_id: &str) -> (PaneReading, Option<String>) {
     let rows = match runner.terminals() {
         Ok(r) => r,
-        Err(e) => return unknown(terminal_id, format!("terminals:{e}")),
+        Err(e) => return (unknown(terminal_id, format!("terminals:{e}")), None),
     };
     let Some(row) = rows.iter().find(|r| r.id == terminal_id) else {
-        return unknown(terminal_id, "terminal_not_listed".into());
+        return (unknown(terminal_id, "terminal_not_listed".into()), None);
     };
     // LIMIT (A5, inherited from witness.py, follow-up): the geometry comes
     // from `GET /terminals` and the bytes from a SEPARATE
@@ -67,21 +75,30 @@ pub fn read_pane(runner: &Runner, terminal_id: &str) -> PaneReading {
     // drawn for. The buffer route carries no geometry to cross-check.
     let buf = match runner.buffer(terminal_id) {
         Ok(b) => b,
-        Err(e) => return unknown(terminal_id, format!("buffer:{e}")),
+        Err(e) => return (unknown(terminal_id, format!("buffer:{e}")), None),
     };
-    let mut reading = classify_bytes(
-        &buf.data,
-        usize::from(row.cols),
-        usize::from(row.rows),
-        buf.start_offset,
-        Rules::SHIPPED,
-    );
+    let (cols, rows) = (usize::from(row.cols), usize::from(row.rows));
+    let mut reading = classify_bytes(&buf.data, cols, rows, buf.start_offset, Rules::SHIPPED);
     reading.detail.start_offset = Some(buf.start_offset);
-    PaneReading {
-        terminal_id: terminal_id.to_string(),
-        cols: Some(row.cols),
-        rows: Some(row.rows),
-        bytes: Some(buf.data.len()),
-        reading,
-    }
+    let input = match reading.state {
+        State::Clear => None,
+        State::Draft => Some(if reading.input_text.is_empty() {
+            reading.text.clone()
+        } else {
+            reading.input_text.clone()
+        }),
+        State::Unknown => {
+            classify::renderable_input(&buf.data, cols, rows, &reading, Rules::SHIPPED)
+        }
+    };
+    (
+        PaneReading {
+            terminal_id: terminal_id.to_string(),
+            cols: Some(row.cols),
+            rows: Some(row.rows),
+            bytes: Some(buf.data.len()),
+            reading,
+        },
+        input,
+    )
 }
