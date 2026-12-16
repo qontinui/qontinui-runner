@@ -380,12 +380,23 @@ pub(crate) fn get_terminal_manager(state: &ApiState) -> Arc<TerminalManager> {
 /// The field NAME is a contract: `qontinui-claude-config`'s
 /// `/triage-sessions` reads it to decide whether a non-bypass session can be
 /// typed into without answering a dialog.
+///
+/// `workspaceSettings` (plan
+/// `2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree`
+/// Phase 1) says what the terminal's `--settings` carrier did with the
+/// workspace root's `.claude/settings{,.local}.json`: `"merged <sha8>"` |
+/// `"none-present"` | `"UNKNOWN(<reason>)"` — never a default; a terminal
+/// this runner did not spawn reads `UNKNOWN(not_runner_spawned)`. Its NAME is
+/// a contract too: `capability-doctor.sh`'s `session_settings` mechanism reads
+/// it beside the schema's `workingDir` (the spawn cwd) to flag a worktree
+/// session that lacks the workspace hooks.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalListEntry {
     #[serde(flatten)]
     pub info: crate::terminal::types::TerminalInfo,
     pub permission_request_hook: &'static str,
+    pub workspace_settings: String,
 }
 
 /// Build the listing rows. PURE.
@@ -393,12 +404,14 @@ pub(crate) fn terminal_list_entries(
     rows: Vec<(
         crate::terminal::types::TerminalInfo,
         crate::session::claude_hook::PermissionRequestHook,
+        crate::session::claude_hook::WorkspaceSettings,
     )>,
 ) -> Vec<TerminalListEntry> {
     rows.into_iter()
-        .map(|(info, hook)| TerminalListEntry {
+        .map(|(info, hook, ws)| TerminalListEntry {
             info,
             permission_request_hook: hook.as_str(),
+            workspace_settings: ws.wire(),
         })
         .collect()
 }
@@ -1620,7 +1633,7 @@ mod tests {
     /// `qontinui-claude-config` reads.
     #[test]
     fn terminal_list_rows_carry_permission_request_hook_beside_the_schema_keys() {
-        use crate::session::claude_hook::PermissionRequestHook;
+        use crate::session::claude_hook::{PermissionRequestHook, WorkspaceSettings};
         let info = |id: &str, created_at: u64| crate::terminal::types::TerminalInfo {
             id: id.to_string(),
             title: "Terminal 1".to_string(),
@@ -1635,12 +1648,27 @@ mod tests {
             page_id: "default".to_string(),
         };
         let rows = terminal_list_entries(vec![
-            (info("t-reg", 1), PermissionRequestHook::Registered),
-            (info("t-abs", 2), PermissionRequestHook::Absent),
+            (
+                info("t-reg", 1),
+                PermissionRequestHook::Registered,
+                WorkspaceSettings::Merged {
+                    digest: "0123456789abcdef".repeat(4),
+                },
+            ),
+            (
+                info("t-abs", 2),
+                PermissionRequestHook::Absent,
+                WorkspaceSettings::not_runner_spawned(),
+            ),
         ]);
         let v = serde_json::to_value(&rows).unwrap();
         assert_eq!(v[0]["permissionRequestHook"], "registered");
         assert_eq!(v[1]["permissionRequestHook"], "absent");
+        assert_eq!(v[0]["workspaceSettings"], "merged 01234567");
+        assert_eq!(v[1]["workspaceSettings"], "UNKNOWN(not_runner_spawned)");
+        // The spawn cwd is the schema's own `workingDir` — what the doctor
+        // filters on.
+        assert_eq!(v[0]["workingDir"], "/w");
         // The shared schema's own keys are flattened in, unchanged.
         let plain = serde_json::to_value(info("t-reg", 1)).unwrap();
         for (key, value) in plain.as_object().unwrap() {
@@ -1648,8 +1676,8 @@ mod tests {
         }
         assert_eq!(
             v[0].as_object().unwrap().len(),
-            plain.as_object().unwrap().len() + 1,
-            "exactly one key added"
+            plain.as_object().unwrap().len() + 2,
+            "exactly two keys added"
         );
     }
 
@@ -1894,13 +1922,25 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        use crate::session::claude_hook::PermissionRequestHook;
+        use crate::session::claude_hook::{PermissionRequestHook, WorkspaceSettings};
         // The handler's own row builder, over the handler's own entry type.
         let rows = list_entries_with_activity(
             terminal_list_entries(vec![
-                (info("t-1", "p", "maxim"), PermissionRequestHook::Registered),
-                (info("t-blank", "p", "x"), PermissionRequestHook::Absent),
-                (info("t-2", "p", "y"), PermissionRequestHook::Absent),
+                (
+                    info("t-1", "p", "maxim"),
+                    PermissionRequestHook::Registered,
+                    WorkspaceSettings::not_runner_spawned(),
+                ),
+                (
+                    info("t-blank", "p", "x"),
+                    PermissionRequestHook::Absent,
+                    WorkspaceSettings::not_runner_spawned(),
+                ),
+                (
+                    info("t-2", "p", "y"),
+                    PermissionRequestHook::Absent,
+                    WorkspaceSettings::not_runner_spawned(),
+                ),
             ]),
             &activity,
         );

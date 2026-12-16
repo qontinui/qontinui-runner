@@ -8,7 +8,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 
 | class | rows | hits | unreviewed | fallback_correct | dev_only_surface | defect |
 |---|---:|---:|---:|---:|---:|---:|
-| `repo_layout` | 75 | 88 | 51 | 22 | 2 | 0 |
+| `repo_layout` | 78 | 91 | 51 | 25 | 2 | 0 |
 | `dev_ports` | 28 | 28 | 26 | 0 | 2 | 0 |
 | `supervisor_dependency` | 57 | 57 | 0 | 47 | 4 | 6 |
 | `tenant_literal` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -18,7 +18,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
 | `os_bound_tooling` | 122 | 123 | 96 | 25 | 1 | 0 |
 
-## `repo_layout` (75 rows)
+## `repo_layout` (78 rows)
 
 | file | symbol | excerpt | n | disposition | capability |
 |---|---|---|---:|---|---|
@@ -81,6 +81,9 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/provenance.rs` | `const CANONICAL_REPO` | `const CANONICAL_REPO: &str = "qontinui-claude-config";` | 1 | fallback_correct — The repository NAME the qontinui-provenance key's canonical= field is relative to — a label in a written grammar, never a path the runner resolves on disk. | — (no CAPABILITY_SPECS row) |
 | `src/reflection/workflow.rs` | `build_ui_bridge_completion_steps` | `- Write the full plan to 'qontinui-dev-notes/ui-bridge-implementation-plan.md'` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/routing/q_router.rs` | `Domain::from_domain_tags` | `if lower.contains("frontend") \|\| lower.contains("ui-bridge") {` | 1 | unreviewed | — (no CAPABILITY_SPECS row) |
+| `src/session/claude_hook.rs` | `const QONTINUI_ROOT_ENV` | `pub const QONTINUI_ROOT_ENV: &str = "QONTINUI_ROOT";` | 1 | fallback_correct — Names the variable the runner exports to a spawned session so the workspace hook dispatcher can find the workspace root when ${CLAUDE_PROJECT_DIR} is a session worktree (plan 2026-11-20-project-scoped-guard-hooks-never-load-in-sessions-rooted-in-a-runner-session-worktree). The value is the runner's resolved workspace root (workspace_paths::workspace_root: an inherited $QONTINUI_ROOT outranks the Workspace root setting), never this literal. | — (no CAPABILITY_SPECS row) |
+| `src/session/claude_hook/workspace.rs` | `qontinui_root_env_edit` | `None => ChildEnvEdit::Remove(QONTINUI_ROOT_ENV),` | 1 | fallback_correct — Sets QONTINUI_ROOT to the spawn's RESOLVED workspace root; when no root resolves it REMOVES the variable rather than letting an inherited value name a root whose settings the carrier did not merge. No path is guessed. Same plan as const QONTINUI_ROOT_ENV. | — (no CAPABILITY_SPECS row) |
+| `src/session/claude_hook/workspace.rs` | `qontinui_root_env_edit` | `Some(root) => ChildEnvEdit::Set(QONTINUI_ROOT_ENV, root.to_string_lossy().into_owned()),` | 1 | fallback_correct — Sets QONTINUI_ROOT to the spawn's RESOLVED workspace root; when no root resolves it REMOVES the variable rather than letting an inherited value name a root whose settings the carrier did not merge. No path is guessed. Same plan as const QONTINUI_ROOT_ENV. | — (no CAPABILITY_SPECS row) |
 | `src/session/served_residue.rs` | `Classifier::classify` | `"it equals a version qontinui-claude-config origin/main held and replaced, but this \` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
 | `src/session/served_residue.rs` | `Classifier::classify` | `"it equals neither qontinui-claude-config origin/main nor its checkout's copy"` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
 | `src/session/served_residue.rs` | `Classifier::classify` | `"neither qontinui-claude-config origin/main nor its checkout holds it".to_string()` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
