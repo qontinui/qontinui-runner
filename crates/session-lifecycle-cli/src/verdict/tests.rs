@@ -12,8 +12,11 @@ use session_lifecycle::{
 };
 
 use super::assemble::*;
-use super::drain::{classify_drain, is_own_hold, read_drain, DRAIN_PATH};
-use super::host::transcript_stamp;
+use super::drain::{
+    classify_drain, is_own_hold, proven_single_tenant, read_drain, DRAIN_PATH,
+    OWN_HOLD_MULTI_TENANT,
+};
+use super::host::{custody_read, session_proof, transcript_stamp};
 use super::*;
 use crate::coord::credential::Bearer;
 use crate::coord::http::fake;
@@ -66,6 +69,16 @@ fn all_axes() -> ExtraAxes {
     }
 }
 
+/// I3, I4, I5 and I7 read True (the real host evaluates none of them).
+fn all_narrowings() -> Narrowings {
+    Narrowings {
+        i3: Some(Tri::True),
+        i4: Some(Tri::True),
+        i5: Some(Tri::True),
+        i7: Some(Tri::True),
+    }
+}
+
 /// A session whose every read succeeded and whose guard is True.
 fn good_reads() -> SessionReads {
     SessionReads {
@@ -82,6 +95,7 @@ fn good_reads() -> SessionReads {
             state: State::Clear,
             reason: "blank_input_cursor_at_start".into(),
             input: None,
+            input_absent: None,
         },
         proc: Ok(ProcStamp {
             pid: 11,
@@ -102,6 +116,7 @@ fn good_reads() -> SessionReads {
         }),
         host_caps: Ok(HostCaps::INTERIM),
         extra: all_axes(),
+        narrowings: all_narrowings(),
     }
 }
 
@@ -265,6 +280,7 @@ fn each_unreadable_stamp_refuses_and_is_named() {
                 state: State::Unknown,
                 reason: "no_composer".into(),
                 input: None,
+                input_absent: None,
             }
         }),
         ("(pid, procStart) UNKNOWN", |r| {
@@ -290,7 +306,15 @@ fn each_unreadable_stamp_refuses_and_is_named() {
 
 #[test]
 fn the_real_host_reads_custody_as_unknown_and_says_why() {
-    assert!(super::host::NO_CUSTODY_ADAPTER.contains("no porcelain/custody adapter"));
+    // The function HostReads::session builds its custody stamp from.
+    match custody_read() {
+        Err(e) => assert!(e.contains("no porcelain/custody adapter"), "{e}"),
+        Ok(c) => panic!("custody is read on this host now: {c:?}; update the verdict"),
+    }
+    let mut r = good_reads();
+    r.custody = custody_read();
+    let v = run(&Fake::one(r), &FutureDoor(0));
+    assert!(has_reason(only(&v), "custody UNKNOWN"));
 }
 
 #[test]
@@ -365,13 +389,27 @@ fn a_foreign_drain_refuses_and_the_own_hold_passes_i8() {
     assert_eq!(i8(v), "false");
     assert!(has_reason(v, "runner rebuild"));
 
+    // Own hold on a device proven single-tenant: I8 passes.
     fake.drain = DrainRead::OwnHold {
         reason: "restart-hold:p1: prepare".into(),
+        single_tenant: true,
     };
     let m = run(&fake, &FutureDoor(0));
     let v = only(&m);
     assert_eq!(i8(v), "true");
     assert_eq!(v.verdict, Verdict::Cleared, "{:?}", v.reasons);
+
+    // Own hold anywhere else: the merged wire may hide a shorter foreign
+    // drain, so I8 is UNKNOWN.
+    fake.drain = DrainRead::OwnHold {
+        reason: "restart-hold:p1: prepare".into(),
+        single_tenant: false,
+    };
+    let m = run(&fake, &FutureDoor(0));
+    let v = only(&m);
+    assert_eq!(v.verdict, Verdict::NotCleared);
+    assert!(i8(v).starts_with("unknown"), "{}", i8(v));
+    assert!(has_reason(v, OWN_HOLD_MULTI_TENANT), "{:?}", v.reasons);
 
     fake.drain = DrainRead::Unknown {
         reason: "no coord credential".into(),
@@ -385,7 +423,18 @@ fn a_foreign_drain_refuses_and_the_own_hold_passes_i8() {
 
 #[test]
 fn the_drain_wire_is_classified_against_this_prepare_id() {
-    let c = |b| classify_drain(&b, PREP);
+    let c = |b| classify_drain(&b, PREP, false);
+    assert_eq!(
+        classify_drain(
+            &json!({"state": "drained", "reason": "restart-hold:p1: x"}),
+            PREP,
+            true
+        ),
+        DrainRead::OwnHold {
+            reason: "restart-hold:p1: x".into(),
+            single_tenant: true
+        }
+    );
     assert_eq!(
         c(json!({"state": "clear", "device_id": "d"})),
         DrainRead::Clear
@@ -424,19 +473,19 @@ fn the_drain_read_is_one_get_and_an_absent_route_is_unknown() {
     let coord = fake::Coord::default();
     coord.on(&format!("{key}@t1"), 401, None);
     coord.on(&format!("{key}@t2"), 200, Some(json!({"state": "clear"})));
-    assert_eq!(read_drain(&coord, &bearers, PREP), DrainRead::Clear);
+    assert_eq!(read_drain(&coord, &bearers, PREP, false), DrainRead::Clear);
     assert_eq!(coord.called("GET "), 2);
     assert_eq!(coord.calls.borrow().len(), 2, "only GETs");
 
     let coord = fake::Coord::default();
     coord.on(&key, 404, None);
-    match read_drain(&coord, &bearers, PREP) {
+    match read_drain(&coord, &bearers, PREP, false) {
         DrainRead::Unknown { reason } => assert!(reason.contains("door_absent"), "{reason}"),
         other => panic!("{other:?}"),
     }
 
     assert!(matches!(
-        read_drain(&fake::Coord::default(), &[], PREP),
+        read_drain(&fake::Coord::default(), &[], PREP, false),
         DrainRead::Unknown { .. }
     ));
 }
@@ -456,6 +505,7 @@ fn a_draft_is_rescued_owner_only_an_unknown_with_text_is_rescued_clear_is_not() 
             state,
             reason: "r".into(),
             input: input.map(str::to_string),
+            input_absent: None,
         };
         r
     };
@@ -503,10 +553,14 @@ fn a_draft_is_rescued_owner_only_an_unknown_with_text_is_rescued_clear_is_not() 
         &rescuer,
         NOW_MS,
     );
-    assert_eq!(
-        only(&m).stamps.composer.snapshot.as_deref(),
-        Some("none (unreadable, nothing renderable)")
-    );
+    assert_eq!(only(&m).stamps.composer.snapshot, None);
+    assert!(only(&m)
+        .stamps
+        .composer
+        .snapshot_absent_reason
+        .as_deref()
+        .unwrap()
+        .contains("nothing renderable"));
 
     // Clear: nothing kept.
     let m = run_at_stop(
@@ -517,6 +571,13 @@ fn a_draft_is_rescued_owner_only_an_unknown_with_text_is_rescued_clear_is_not() 
         NOW_MS,
     );
     assert_eq!(only(&m).stamps.composer.snapshot, None);
+    assert!(only(&m)
+        .stamps
+        .composer
+        .snapshot_absent_reason
+        .as_deref()
+        .unwrap()
+        .contains("Clear"));
     assert_eq!(only(&m).verdict, Verdict::Cleared);
     let left: Vec<_> = std::fs::read_dir(dir.join("drafts"))
         .map(|d| d.flatten().collect())
@@ -536,6 +597,7 @@ fn a_failed_rescue_is_recorded_and_refuses() {
         state: State::Unknown,
         reason: "ambiguous_composer".into(),
         input: Some("x".into()),
+        input_absent: None,
     };
     let m = run_at_stop(PREP, &Fake::one(r), &FutureDoor(0), &rescuer, NOW_MS);
     let v = only(&m);
@@ -556,6 +618,7 @@ fn an_unknown_snapshot_is_bounded_on_a_char_boundary() {
         state: State::Unknown,
         reason: "ambiguous_composer".into(),
         input: Some(big),
+        input_absent: None,
     };
     let m = run_at_stop(PREP, &Fake::one(r), &FutureDoor(0), &rec, NOW_MS);
     assert_eq!(only(&m).stamps.composer.snapshot_truncated, Some(true));
@@ -783,4 +846,110 @@ fn an_ambiguous_composer_renders_its_input_rows_and_no_candidate_renders_nothing
         renderable_input(b"hello\r\n", 40, 10, &blank, Rules::SHIPPED),
         None
     );
+}
+
+// --- review follow-ups ------------------------------------------------------
+
+#[test]
+fn unevaluated_narrowings_refuse_even_when_everything_else_clears() {
+    // Every stamp read, guard True, pending count 0: still not_cleared,
+    // because I3/I4/I5/I7 are not evaluated on the interim host.
+    let mut r = good_reads();
+    r.narrowings = Narrowings::default();
+    let m = run(&Fake::one(r), &FutureDoor(0));
+    let v = only(&m);
+    assert!(v
+        .guards
+        .iter()
+        .filter(|g| g.id.starts_with('G'))
+        .all(|g| g.value == "true"));
+    assert!(v.stamps.all_read());
+    assert_eq!(v.verdict, Verdict::NotCleared);
+    for id in ["I3", "I4", "I5", "I7"] {
+        assert!(
+            v.reasons.iter().any(|r| r.starts_with(&format!(
+                "{id} UNKNOWN (not evaluated on the interim host; Phases 52/54)"
+            ))),
+            "{id}: {:?}",
+            v.reasons
+        );
+        assert!(v
+            .guards
+            .iter()
+            .any(|g| g.id == id && g.value.starts_with("unknown")));
+    }
+    assert_eq!(v.reasons.len(), 4, "{:?}", v.reasons);
+
+    // One narrowing read False refuses too.
+    let mut r = good_reads();
+    r.narrowings.i5 = Some(Tri::False);
+    let v = run(&Fake::one(r), &FutureDoor(0));
+    assert_eq!(only(&v).verdict, Verdict::NotCleared);
+    assert!(has_reason(only(&v), "I5 false"));
+}
+
+#[test]
+fn the_pid_stamp_needs_the_registry_to_name_this_session() {
+    assert!(session_proof(Some(Some(SESS)), 11, SESS).is_ok());
+    for reg in [None, Some(None)] {
+        let e = session_proof(reg, 11, SESS).unwrap_err();
+        assert!(e.starts_with("registry record unreadable"), "{e}");
+        assert!(e.contains(SESS));
+    }
+    let e = session_proof(Some(Some("other")), 11, SESS).unwrap_err();
+    assert!(e.contains("runs session other"), "{e}");
+}
+
+#[test]
+fn single_tenant_is_proven_only_from_one_bound_staged_tenant() {
+    let staged = |from: &str, n: usize, unstaged: usize| crate::coord::credential::Staged {
+        bearers: (0..n).map(|i| Bearer::new(format!("t{i}"), "x")).collect(),
+        unstaged: (0..unstaged)
+            .map(|i| (format!("u{i}"), "why".to_string()))
+            .collect(),
+        tenants_from: from.into(),
+    };
+    assert!(proven_single_tenant(&staged("bindings", 1, 0)));
+    assert!(!proven_single_tenant(&staged("bindings", 2, 0)));
+    assert!(!proven_single_tenant(&staged("bindings", 1, 1)));
+    assert!(!proven_single_tenant(&staged("--tenant", 1, 0)));
+    assert!(!proven_single_tenant(&staged("bindings", 0, 0)));
+}
+
+#[test]
+fn a_composer_never_read_says_so_in_the_absent_reason() {
+    let mut r = good_reads();
+    r.composer = ComposerRead {
+        state: State::Unknown,
+        reason: "terminals:transport: refused".into(),
+        input: None,
+        input_absent: Some(
+            "pane bytes never read (terminals:transport: refused): nothing to render".into(),
+        ),
+    };
+    let rec = Recorder::default();
+    let m = run_at_stop(PREP, &Fake::one(r), &FutureDoor(0), &rec, NOW_MS);
+    let c = &only(&m).stamps.composer;
+    assert_eq!(c.snapshot, None);
+    assert!(c
+        .snapshot_absent_reason
+        .as_deref()
+        .unwrap()
+        .contains("never read"));
+    assert!(rec.0.borrow().is_empty());
+}
+
+#[test]
+fn the_finish_row_refuses_an_empty_finished_at_and_a_failed_envelope() {
+    assert!(parse_session_row(&json!({
+        "session": {"finishedAt": ""},
+        "coord": {"observed": null},
+    }))
+    .is_err());
+    assert!(parse_session_row(&json!({
+        "success": false,
+        "session": {"finishedAt": null},
+        "coord": {"observed": null},
+    }))
+    .is_err());
 }

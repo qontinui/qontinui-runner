@@ -71,6 +71,9 @@ pub struct ComposerRead {
     pub state: State,
     pub reason: String,
     pub input: Option<String>,
+    /// Why `input` is `None` when the reason is not "nothing renderable" (a
+    /// pane whose bytes were never read, say).
+    pub input_absent: Option<String>,
 }
 
 impl ComposerRead {
@@ -111,6 +114,32 @@ pub struct ExtraAxes {
     pub latch: Option<Latch>,
 }
 
+/// The interim narrowings the kernel does not carry (I2 is the composer
+/// stamp). `None` is "not evaluated", which refuses; the real host evaluates
+/// none of them yet (Phases 52/54).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Narrowings {
+    /// Continuation-permit pacing.
+    pub i3: Option<Tri>,
+    /// Root-cwd move.
+    pub i4: Option<Tri>,
+    /// Close rate limit.
+    pub i5: Option<Tri>,
+    /// Tenant proof.
+    pub i7: Option<Tri>,
+}
+
+impl Narrowings {
+    pub fn each(&self) -> [(&'static str, Option<&Tri>); 4] {
+        [
+            ("I3", self.i3.as_ref()),
+            ("I4", self.i4.as_ref()),
+            ("I5", self.i5.as_ref()),
+            ("I7", self.i7.as_ref()),
+        ]
+    }
+}
+
 /// Every per-session read the verdict takes (the pending count is read through
 /// its own seam, [`super::PendingCount`]).
 #[derive(Debug, Clone)]
@@ -122,6 +151,7 @@ pub struct SessionReads {
     /// I1, from the running build and the pane's cell.
     pub host_caps: Result<HostCaps, String>,
     pub extra: ExtraAxes,
+    pub narrowings: Narrowings,
 }
 
 /// What the guard is evaluated on.

@@ -49,8 +49,8 @@ use crate::coord::lease::restart_label;
 use crate::runner::{OpenSession, SessionRow};
 use crate::witness::State;
 pub use assemble::{
-    assemble, Assembled, ComposerRead, CustodyRead, ExtraAxes, LastRecord, ProcStamp, SessionReads,
-    TranscriptStamp,
+    assemble, Assembled, ComposerRead, CustodyRead, ExtraAxes, LastRecord, Narrowings, ProcStamp,
+    SessionReads, TranscriptStamp,
 };
 pub use drain::DrainRead;
 
@@ -164,9 +164,10 @@ pub struct CustodyEvidence {
 pub struct ComposerStamp {
     pub state: State,
     pub reason: String,
-    /// The snapshot's path; `none (…)` when nothing was renderable; `null`
-    /// for a Clear composer (nothing to keep) or a failed rescue.
+    /// The snapshot's path, or `null` when none was written.
     pub snapshot: Option<String>,
+    /// Why no snapshot was written (`null` when one was).
+    pub snapshot_absent_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -339,8 +340,17 @@ fn evaluate_one(
     let pend = pending.pending_count(&s.claude_session_id, coord_session_id.as_deref());
     let a = assemble(&s.claude_session_id, now, row.as_ref().ok(), &r, drain);
     let mut report = evaluate_guard(&a.state, &[], &a.dials, a.host, now);
-    // An unreadable drain is UNKNOWN, not False (both refuse).
-    if let DrainRead::Unknown { reason } = drain {
+    // An unreadable drain, and an own hold on a device not proven
+    // single-tenant, are UNKNOWN, not False (both refuse).
+    let i8_unknown = match drain {
+        DrainRead::Unknown { reason } => Some(reason.clone()),
+        DrainRead::OwnHold {
+            single_tenant: false,
+            ..
+        } => Some(drain::OWN_HOLD_MULTI_TENANT.to_string()),
+        _ => None,
+    };
+    if let Some(reason) = i8_unknown {
         for g in report.guards.iter_mut().filter(|g| g.id == GuardId::I8) {
             g.value = Tri::unknown("drain", reason.clone());
         }
@@ -358,7 +368,15 @@ fn evaluate_one(
         reasons.push(format!("{:?} {}: {}", g.id, tri_str(&g.value), g.note));
     }
     match drain {
-        DrainRead::Clear | DrainRead::OwnHold { .. } => {}
+        DrainRead::Clear
+        | DrainRead::OwnHold {
+            single_tenant: true,
+            ..
+        } => {}
+        DrainRead::OwnHold {
+            single_tenant: false,
+            ..
+        } => reasons.push(format!("drain UNKNOWN: {}", drain::OWN_HOLD_MULTI_TENANT)),
         DrainRead::Foreign { reason, .. } => {
             reasons.push(format!(
                 "drained by other than this run's own hold: {reason}"
@@ -396,6 +414,26 @@ fn evaluate_one(
     }
     if let Err(e) = &r.host_caps {
         reasons.push(format!("I1 unreadable: {e}"));
+    }
+    // The interim narrowings the kernel does not carry (I2 is the composer
+    // stamp): each refuses unless a read says True.
+    let mut narrowing_out = Vec::new();
+    for (id, v) in r.narrowings.each() {
+        let value = v.cloned().unwrap_or_else(|| {
+            Tri::unknown(id, "not evaluated on the interim host (Phases 52/54)")
+        });
+        if !value.is_true() {
+            reasons.push(match v {
+                None => format!("{id} UNKNOWN (not evaluated on the interim host; Phases 52/54)"),
+                Some(_) => format!("{id} {}", tri_str(&value)),
+            });
+            other += 1;
+        }
+        narrowing_out.push(GuardOut {
+            id: id.to_string(),
+            value: tri_str(&value),
+            note: narrowing_note(id).to_string(),
+        });
     }
 
     let composer = composer_stamp(&s.claude_session_id, &r.composer, rescuer);
@@ -439,8 +477,20 @@ fn evaluate_one(
                 value: tri_str(&g.value),
                 note: g.note.clone(),
             })
+            .chain(narrowing_out)
             .collect(),
         stamps,
+    }
+}
+
+/// What each interim narrowing outside the kernel stands for.
+fn narrowing_note(id: &str) -> &'static str {
+    match id {
+        "I3" => "continuation-permit pacing",
+        "I4" => "root-cwd move",
+        "I5" => "close rate limit",
+        "I7" => "tenant proof",
+        _ => "",
     }
 }
 
@@ -451,15 +501,21 @@ fn composer_stamp(session: &str, c: &ComposerRead, rescuer: &dyn Rescuer) -> Com
         state: c.state,
         reason: c.reason.clone(),
         snapshot: None,
+        snapshot_absent_reason: None,
         snapshot_truncated: None,
         rescue_error: None,
     };
     let text = match c.state {
-        State::Clear => return out,
+        State::Clear => {
+            out.snapshot_absent_reason = Some("composer reads Clear: nothing to keep".into());
+            return out;
+        }
         State::Draft => match &c.input {
             Some(t) => t.clone(),
             None => {
-                out.rescue_error = Some("a Draft reading with no text to snapshot".into());
+                let why = "a Draft reading with no text to snapshot".to_string();
+                out.snapshot_absent_reason = Some(why.clone());
+                out.rescue_error = Some(why);
                 return out;
             }
         },
@@ -470,14 +526,19 @@ fn composer_stamp(session: &str, c: &ComposerRead, rescuer: &dyn Rescuer) -> Com
                 b.to_string()
             }
             None => {
-                out.snapshot = Some("none (unreadable, nothing renderable)".into());
+                out.snapshot_absent_reason = Some(c.input_absent.clone().unwrap_or_else(|| {
+                    "unreadable, nothing renderable on the located input rows".into()
+                }));
                 return out;
             }
         },
     };
     match rescuer.rescue(session, &text) {
         Ok(p) => out.snapshot = Some(p),
-        Err(e) => out.rescue_error = Some(e),
+        Err(e) => {
+            out.snapshot_absent_reason = Some(format!("rescue failed: {e}"));
+            out.rescue_error = Some(e);
+        }
     }
     out
 }

@@ -14,16 +14,22 @@
 //! `restart-hold:p10: …`.
 //!
 //! LIMIT, inherited from the wire: the read-back serves ONE drain (the
-//! longest), so a foreign drain shorter than this run's own hold is not
-//! visible here.
+//! longest, every tenant merged), so a foreign-tenant drain shorter than this
+//! run's own hold is not visible here. An own hold therefore passes I8 only
+//! on a device PROVEN single-tenant ([`proven_single_tenant`]); anywhere else
+//! it reads UNKNOWN ([`OWN_HOLD_MULTI_TENANT`]).
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::coord::credential::Bearer;
+use crate::coord::credential::{Bearer, Staged};
 use crate::coord::http::{CoordHttp, Method};
 
 pub const DRAIN_PATH: &str = "/coord/devices/me/drain";
+
+/// Why an own hold is UNKNOWN on a device not proven single-tenant.
+pub const OWN_HOLD_MULTI_TENANT: &str = "own hold served; a shorter foreign-tenant drain is \
+     not observable on this wire (the device is not proven single-tenant)";
 
 /// The device's drain, as I8 reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -31,8 +37,11 @@ pub const DRAIN_PATH: &str = "/coord/devices/me/drain";
 pub enum DrainRead {
     Clear,
     /// Drained by this run's own `restart-hold:<prepare_id>`.
+    /// `single_tenant`: the device is proven bound to exactly one tenant, so
+    /// the merged read-back cannot be hiding another tenant's drain.
     OwnHold {
         reason: String,
+        single_tenant: bool,
     },
     /// Any other drain.
     Foreign {
@@ -46,9 +55,17 @@ pub enum DrainRead {
 }
 
 impl DrainRead {
-    /// I8 holds: clear, or held only by this run.
+    /// I8 holds: clear, or held only by this run on a device proven
+    /// single-tenant.
     pub fn permits(&self) -> bool {
-        matches!(self, DrainRead::Clear | DrainRead::OwnHold { .. })
+        matches!(
+            self,
+            DrainRead::Clear
+                | DrainRead::OwnHold {
+                    single_tenant: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -58,8 +75,14 @@ pub fn is_own_hold(reason: &str, prepare_id: &str) -> bool {
     reason == own || reason.starts_with(&format!("{own}:"))
 }
 
-/// Classify one 2xx body.
-pub fn classify_drain(body: &Value, prepare_id: &str) -> DrainRead {
+/// Exactly one tenant, read from the device's bindings (not named by
+/// `--tenant`), staged, and none left unstaged.
+pub fn proven_single_tenant(staged: &Staged) -> bool {
+    staged.tenants_from == "bindings" && staged.bearers.len() == 1 && staged.unstaged.is_empty()
+}
+
+/// Classify one 2xx body. `single_tenant` is [`proven_single_tenant`].
+pub fn classify_drain(body: &Value, prepare_id: &str, single_tenant: bool) -> DrainRead {
     let unknown = |r: String| DrainRead::Unknown { reason: r };
     match body.get("state").and_then(Value::as_str) {
         Some("clear") => DrainRead::Clear,
@@ -67,6 +90,7 @@ pub fn classify_drain(body: &Value, prepare_id: &str) -> DrainRead {
         Some("drained") => match body.get("reason").and_then(Value::as_str) {
             Some(r) if is_own_hold(r, prepare_id) => DrainRead::OwnHold {
                 reason: r.to_string(),
+                single_tenant,
             },
             Some(r) => DrainRead::Foreign {
                 reason: r.to_string(),
@@ -87,7 +111,12 @@ pub fn classify_drain(body: &Value, prepare_id: &str) -> DrainRead {
 
 /// Read the device's drain under the first staged bearer coord answers. The
 /// answer is per device (every tenant merged), so one 200 settles it.
-pub fn read_drain(http: &dyn CoordHttp, bearers: &[Bearer], prepare_id: &str) -> DrainRead {
+pub fn read_drain(
+    http: &dyn CoordHttp,
+    bearers: &[Bearer],
+    prepare_id: &str,
+    single_tenant: bool,
+) -> DrainRead {
     if bearers.is_empty() {
         return DrainRead::Unknown {
             reason: "no coord credential is staged".into(),
@@ -99,7 +128,7 @@ pub fn read_drain(http: &dyn CoordHttp, bearers: &[Bearer], prepare_id: &str) ->
             Err(e) => failures.push(format!("under {}: {e}", b.tenant())),
             Ok(a) if a.ok() => {
                 return match &a.body {
-                    Some(body) => classify_drain(body, prepare_id),
+                    Some(body) => classify_drain(body, prepare_id, single_tenant),
                     None => DrainRead::Unknown {
                         reason: format!("a {} with no JSON body", a.status),
                     },

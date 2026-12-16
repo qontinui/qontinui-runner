@@ -247,8 +247,13 @@ pub struct SessionRow {
 
 /// `{success, session: {finishedAt, ...}, coord: {observed: {...} | null,
 /// observedReason?}}`, with or without a `data` envelope. A `session` object
-/// with no `finishedAt` key is a shape error: absent is not "unfinished".
+/// with no `finishedAt` key, or an empty one, is a shape error (absent is not
+/// "unfinished"), and so is an envelope saying `success: false`.
 pub fn parse_session_row(body: &Value) -> Result<SessionRow, DoorError> {
+    // The envelope, when it speaks, must not say failure.
+    if body.get("success").and_then(Value::as_bool) == Some(false) {
+        return Err(DoorError::Shape("envelope success is false".into()));
+    }
     let root = body
         .get("data")
         .filter(|d| d.get("session").is_some())
@@ -259,7 +264,11 @@ pub fn parse_session_row(body: &Value) -> Result<SessionRow, DoorError> {
     let finished = match session.get("finishedAt") {
         None => return Err(DoorError::Shape("session.finishedAt is absent".into())),
         Some(Value::Null) => false,
-        Some(Value::String(s)) if s.is_empty() => false,
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(DoorError::Shape(
+                "session.finishedAt is an empty string, neither a time nor null".into(),
+            ))
+        }
         Some(Value::String(_) | Value::Number(_)) => true,
         Some(_) => {
             return Err(DoorError::Shape(
