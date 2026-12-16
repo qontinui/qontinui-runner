@@ -440,7 +440,7 @@ trigger is NOT a gate; skip those and just report the blocker.
   `release_in_sync`, `branch_reapable`,
   `ref_exists`, `metric_threshold`, `time_elapsed`, `unit_ready`,
   `migration_at_head`, `infra_drift_clear`, `file_exists`, `content_matches`, `sql_count`,
-  `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`,
+  `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`, `allocation_available`,
   `schema_object_exists`, `alert_open`, `repo_intake`; plus — **exception cases only,
   see the Continuation bullet below** — an optional typed `continuation` or legacy
   `continuation_prompt` e.g. `run /implement-phase <stem> "<phase>"`). **HTTP
@@ -554,7 +554,13 @@ trigger is NOT a gate; skip those and just report the blocker.
   **post-land main SHA** (NEVER a pre-land branch-head SHA — rebase-land rewrites
   SHAs so the gate rots open, gate `c14d103c` 2026-07-11; or anchor `unit_status`
   instead — **NOT `file_exists`, which is broken, see below**); wait-on-deploy →
-  `deploy_healthy`; wait-on-CI → `ci_green`; burn-in → `time_elapsed`; metric →
+  `deploy_healthy`; wait-on-CI → `ci_green`; burn-in → `time_elapsed`;
+  an isolation `wait` on allocate or `coord_explain_isolation_decision` →
+  `allocation_available` `{device_id, repo, build_required?, build_target?,
+  footprint?, footprint_confidence?, placement_dir?, settle_secs?, backstop_at?}`
+  replaying the refused request, continuation `target_device_id` = that device with `pin: "strict"` —
+  NEVER a bare `time_elapsed` re-check (procedure: `/implement-plan`'s
+  `isolation.mode` … `wait` arm); metric →
   `metric_threshold` (explicit `labels` — e.g. `coord_ci_runner_count` MUST filter
   `{status:"idle"}`); a vetted plan that is ready, dispatchable work → `unit_ready`
   `{work_unit_id, ready_status}` — transition the unit FIRST (one `→ vetted`
