@@ -1922,13 +1922,25 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        use crate::session::claude_hook::PermissionRequestHook;
+        use crate::session::claude_hook::{PermissionRequestHook, WorkspaceSettings};
         // The handler's own row builder, over the handler's own entry type.
         let rows = list_entries_with_activity(
             terminal_list_entries(vec![
-                (info("t-1", "p", "maxim"), PermissionRequestHook::Registered),
-                (info("t-blank", "p", "x"), PermissionRequestHook::Absent),
-                (info("t-2", "p", "y"), PermissionRequestHook::Absent),
+                (
+                    info("t-1", "p", "maxim"),
+                    PermissionRequestHook::Registered,
+                    WorkspaceSettings::not_runner_spawned(),
+                ),
+                (
+                    info("t-blank", "p", "x"),
+                    PermissionRequestHook::Absent,
+                    WorkspaceSettings::not_runner_spawned(),
+                ),
+                (
+                    info("t-2", "p", "y"),
+                    PermissionRequestHook::Absent,
+                    WorkspaceSettings::not_runner_spawned(),
+                ),
             ]),
             &activity,
         );
