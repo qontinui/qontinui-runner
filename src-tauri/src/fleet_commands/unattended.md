@@ -1000,6 +1000,40 @@ field reference vanishes. `/unattended` takes an argument, so this is live.
 Check #18's harness-placeholder guard refuses it, and it refused exactly these
 helpers twice during authoring.
 
+#### Run it — one command, these fences verbatim
+
+Where the fleet config checkout is present, do not retype the two
+fences below into a tool call. Run them through its reap script, which pulls
+them out of this file at run time and executes them unchanged. It keeps no
+copy of its own, and it finds both fences with check #101's own locator, so
+the Enumerate fence it runs is the one #101 lints and runs against a fixture.
+No lint executes the Kill fence; it runs verbatim. It reads this file from
+its own checkout's working tree, so on every run that gets that far (not `--print-fence`) its first line
+names the file and the git blob id it ran. A retyped scan is not this step: a recipe protects only
+the run that pastes it in whole.
+
+```bash
+bash <workspace-root>/qontinui-claude-config/scripts/unattended-process-reap.sh [--kill <pid>:<starttime>]...
+```
+
+A run with no `--kill` enumerates and retains every candidate, which is the
+default. For each candidate that one of the four staleness proofs above
+covers, read its
+artifact first, then run the script again with
+`--kill <pid>:<starttime>` (one per pid). The script never decides that
+anything is stale. If any pair it is given is not a `candidate` row of its own
+fresh enumeration, it signals none of them. It also refuses (UNKNOWN) on
+output that a process's command line could have forged. Its last line is
+`HEADLINE <h>`, where `<h>` is spelled as "Reporting it" below spells it.
+Paste `<h>` verbatim as the Step 4 item. Exit codes: 0 `REAPED` or `NO CANDIDATES`, 1
+`STALE PROCESSES LEFT`, 3 `PROCESS REAP UNKNOWN` (including a fence it could
+not find in this file), and 2 for a usage error. A `--kill` run enumerates
+again, so its counts describe that run.
+
+Where the script is absent (a runner-bundled copy of this command on a device
+with no fleet config checkout), run the two fences below yourself,
+each one whole and unaltered.
+
 #### Enumerate
 
 ```bash
