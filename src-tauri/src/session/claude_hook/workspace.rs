@@ -526,11 +526,13 @@ const REFUSED_ENV_PREFIXES: [&str; 17] = [
 /// closed: it refuses the keys known to reach the runner's hooks, the shells
 /// and interpreters they run under, the dynamic loader, or where they
 /// connect. It was chosen over a positive allowlist because the fleet's
-/// workspace settings carry NO `env` today (read 2026-12-08: neither
-/// `<root>/.claude/settings.json` nor `settings.local.json` has an `env`
-/// key), so there is no real entry to derive an allowlist from. What bounds
-/// the remainder is visibility: every key that IS carried is logged by name
-/// (never value) at `info`, and every refused one at `warn`.
+/// workspace `env` entries are few and machine-local, so there is no stable
+/// set to derive an allowlist from. Those that exist can be refused: on
+/// 2026-12-16 one box's `<root>/.claude/settings.local.json` carried
+/// `QONTINUI_PLANS_DIR` and `CARGO_GUARD_LOCK_MAX_WAIT`, both refused by
+/// their prefixes. A refusal does NOT change the carrier's `merged` status,
+/// so it is visible only in the log: every key that IS carried is logged by
+/// name (never value) at `info`, and every refused one at `warn`.
 pub fn is_refused_workspace_env_key(key: &str) -> bool {
     let plain = !key.is_empty()
         && !key.starts_with(|c: char| c.is_ascii_digit())
