@@ -9,8 +9,10 @@ use std::path::Path;
 use session_lifecycle::{HostCaps, PaneShape};
 use sha2::{Digest, Sha256};
 
-use super::assemble::{ComposerRead, LastRecord, ProcStamp, SessionReads, TranscriptStamp};
-use super::drain::{read_drain, DrainRead};
+use super::assemble::{
+    ComposerRead, CustodyRead, LastRecord, Narrowings, ProcStamp, SessionReads, TranscriptStamp,
+};
+use super::drain::{proven_single_tenant, read_drain, DrainRead};
 use super::{AtStopReads, ExtraAxes};
 use crate::adapters::files::{config_dir, open_regular, read_registry, transcript_of};
 use crate::adapters::proc::Proc;
@@ -129,15 +131,14 @@ impl HostReads<'_> {
         let registry = config
             .as_ref()
             .and_then(|c| read_registry(c, pane.claude_pid, Some(stat.start_ticks)));
-        if let Some(other) = registry
-            .as_ref()
-            .and_then(|r| r.session_id.as_deref())
-            .filter(|id| *id != s.claude_session_id)
-        {
-            return none(format!(
-                "the pane's claude (pid {}) runs session {other}, not {}",
-                pane.claude_pid, s.claude_session_id
-            ));
+        if let Err(e) = session_proof(
+            registry.as_ref().map(|r| r.session_id.as_deref()),
+            pane.claude_pid,
+            &s.claude_session_id,
+        ) {
+            // The config dir is still the pane process's own: keep it for the
+            // transcript lookup.
+            return PaneProbe { config, ..none(e) };
         }
         let pane_shape = match (pane.hosting, pane.launch) {
             (_, Some(Launch::Bash)) => Some(PaneShape::BashHosted),
@@ -216,7 +217,7 @@ impl AtStopReads for HostReads<'_> {
 
     fn drain(&self, prepare_id: &str) -> DrainRead {
         match self.staged {
-            Ok(s) => read_drain(self.http, &s.bearers, prepare_id),
+            Ok(s) => read_drain(self.http, &s.bearers, prepare_id, proven_single_tenant(s)),
             Err(e) => DrainRead::Unknown {
                 reason: format!("no coord credential: {e}"),
             },
@@ -225,6 +226,15 @@ impl AtStopReads for HostReads<'_> {
 
     fn session(&self, s: &OpenSession) -> SessionReads {
         let (pane, input) = read_pane_with_input(self.runner, &s.terminal_id);
+        // No bytes means the pane was never read (a transport, status or
+        // listing failure): say so rather than "nothing renderable".
+        let input_absent = match (&input, pane.bytes) {
+            (None, None) => Some(format!(
+                "pane bytes never read ({}): nothing to render",
+                pane.reading.reason
+            )),
+            _ => None,
+        };
         let probe = self.probe(s);
         SessionReads {
             transcript: self.transcript(&probe, &s.claude_session_id),
@@ -232,12 +242,38 @@ impl AtStopReads for HostReads<'_> {
                 state: pane.reading.state,
                 reason: pane.reading.reason,
                 input,
+                input_absent,
             },
             host_caps: self.host_caps_for(&probe),
             proc: probe.stamp,
-            custody: Err(NO_CUSTODY_ADAPTER.into()),
+            custody: custody_read(),
             extra: ExtraAxes::default(),
+            narrowings: Narrowings::default(),
         }
+    }
+}
+
+/// The custody read this host can take: none yet, so UNKNOWN.
+pub fn custody_read() -> Result<CustodyRead, String> {
+    Err(NO_CUSTODY_ADAPTER.into())
+}
+
+/// The pane's `claude` runs `session`, by its registry record (joined to the
+/// process by `procStart`). `registry` is `None` when no record was read, and
+/// `Some(None)` when the record names no session (a stale one names none).
+pub fn session_proof(
+    registry: Option<Option<&str>>,
+    claude_pid: u32,
+    session: &str,
+) -> Result<(), String> {
+    match registry.flatten() {
+        Some(id) if id == session => Ok(()),
+        Some(other) => Err(format!(
+            "the pane's claude (pid {claude_pid}) runs session {other}, not {session}"
+        )),
+        None => Err(format!(
+            "registry record unreadable: the pane's claude (pid {claude_pid}) is not proven to run {session}"
+        )),
     }
 }
 
