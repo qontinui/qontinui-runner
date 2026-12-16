@@ -62,7 +62,10 @@
 //! * `gpu_mem_bytes` is `null` unless the caller hands in a per-process VRAM
 //!   measurement ([`VramByPid`]); no measurement is UNKNOWN, not zero VRAM.
 //!   A measurement that does not cover every process leaves `null` on each
-//!   class with a member it does not list, never a `0`.
+//!   class with a member it does not list, never a `0`. On the host lane the
+//!   measurement is `nvidia-smi --query-compute-apps`, so `gpu_mem_bytes` is
+//!   the class's COMPUTE VRAM: graphics-only VRAM (a browser, a webview) is
+//!   not attributed, and shows only in the sample's per-GPU `gpu` total.
 //! * A CPU share over an interval longer than [`MAX_INTERVAL_PERIODS`] of the
 //!   sampler's longest ticks ([`max_cpu_interval`]) — ticks skipped for want
 //!   of a credential, a failed probe, an unreadable table — is UNKNOWN: such a
@@ -603,9 +606,20 @@ fn busy_runner_units(records: &[ProcRecord]) -> HashSet<String> {
 /// attribute only some allocations, or read only some devices), an absent pid
 /// is UNKNOWN: a class with such a member publishes `gpu_mem_bytes: null`,
 /// never a `0` that reads as "measured, and none".
-// Built only by tests until the GPU sampler is wired into the seam; the host
-// lane passes `None` today.
-#[cfg_attr(not(test), allow(dead_code))]
+///
+/// **`gpu_mem_bytes` is COMPUTE VRAM.** The host lane builds this from
+/// `gpu_sample::per_process::measure_vram_by_pid` (`nvidia-smi
+/// --query-compute-apps`), which lists every process holding a COMPUTE
+/// context and no process holding VRAM only through a graphics context (a
+/// browser, a webview, a VM's display). So that reading is `complete` for
+/// compute VRAM, and a class's figure is its members' compute VRAM: a
+/// `0` means "no compute context", not "no VRAM at all". The per-GPU total,
+/// graphics included, is the sample's `gpu[].mem_used_bytes`.
+///
+/// A driver that does not attribute `used_memory` (measured on a Windows
+/// WDDM host: `[N/A]` on every row) yields no reading at all, so such a host
+/// publishes `gpu_mem_bytes: null` on every class whenever a compute process
+/// runs — a standing UNKNOWN, never a wrong `0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VramByPid {
     /// pid -> VRAM bytes the process holds.
@@ -1970,14 +1984,62 @@ impl HostCensus {
 /// Holds the long-lived state; a census switched off drops it, so switching
 /// back on starts with a `null`-CPU tick rather than a CPU figure averaged
 /// over the dark period.
+///
+/// Each enabled tick also takes the per-process COMPUTE VRAM reading
+/// ([`VramByPid`]) that fills `gpu_mem_bytes`; a switched-off census takes
+/// none (Decision 6: the GPU axes ride the census's off-switches). BLOCKING
+/// — both the process table and `nvidia-smi` — so it is called only from
+/// `resource_sample::collect_host_lane`, on the blocking pool.
 pub(crate) fn host_workloads() -> Option<Vec<WorkloadEntry>> {
     static STATE: std::sync::Mutex<Option<HostCensus>> = std::sync::Mutex::new(None);
+    let enabled = census_enabled();
+    // Taken before the lock: `nvidia-smi` can block up to its timeout.
+    let by_pid = vram_if_enabled(
+        enabled,
+        crate::fleet::gpu_sample::per_process::measure_vram_by_pid,
+    );
     let mut slot = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if !census_enabled() {
+    host_workloads_in(&mut slot, enabled, by_pid)
+}
+
+/// The per-process VRAM reading for one tick: `measure` runs only when the
+/// census is `enabled` (Decision 6: the GPU axes ride its off-switches).
+fn vram_if_enabled(
+    enabled: bool,
+    measure: impl FnOnce() -> Option<HashMap<u32, u64>>,
+) -> Option<HashMap<u32, u64>> {
+    if enabled {
+        measure()
+    } else {
+        None
+    }
+}
+
+/// [`host_workloads`] with its state, switch and VRAM reading explicit.
+/// `by_pid` of `None` (no `nvidia-smi`, a failed or unattributed reading, a
+/// WSL guest, the kill switch) publishes `gpu_mem_bytes: null` on every
+/// class, never `0`. A map is complete for COMPUTE VRAM — see [`VramByPid`].
+fn host_workloads_in(
+    slot: &mut Option<HostCensus>,
+    enabled: bool,
+    by_pid: Option<HashMap<u32, u64>>,
+) -> Option<Vec<WorkloadEntry>> {
+    if !enabled {
         *slot = None;
         return None;
     }
-    slot.get_or_insert_with(HostCensus::new).take(None)
+    let vram = vram_reading(by_pid);
+    slot.get_or_insert_with(HostCensus::new).take(vram.as_ref())
+}
+
+/// The census's view of a `--query-compute-apps` reading: complete, since
+/// that query lists every compute process (a pid it omits holds no COMPUTE
+/// VRAM). `None` stays `None` — UNKNOWN, never an empty, all-zero reading.
+fn vram_reading(by_pid: Option<HashMap<u32, u64>>) -> Option<VramByPid> {
+    by_pid.map(|by_pid| VramByPid {
+        by_pid,
+        complete: true,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3292,6 +3354,117 @@ mod tests {
         };
         assert_eq!(by("gpu_inference"), Some(8_000_000_000));
         assert_eq!(by("claude_session"), None, "not covered: UNKNOWN, never 0");
+    }
+
+    /// A switched-off census takes no VRAM reading at all (the GPU axes ride
+    /// the census's off-switches) and drops its state.
+    #[test]
+    fn a_switched_off_census_takes_no_vram_reading() {
+        let reading = vram_if_enabled(false, || {
+            panic!("the VRAM reading must not be taken while the census is off")
+        });
+        assert_eq!(reading, None);
+        assert_eq!(
+            vram_if_enabled(true, || Some(HashMap::from([(7, 1)]))),
+            Some(HashMap::from([(7, 1)]))
+        );
+        let mut slot = Some(HostCensus::new());
+        assert!(host_workloads_in(&mut slot, false, None).is_none());
+        assert!(slot.is_none(), "switching off drops the census state");
+    }
+
+    /// The host lane's wiring: a measured `--query-compute-apps` map reaches
+    /// `gpu_mem_bytes` as a COMPLETE reading — the class holding the measured
+    /// pid publishes its bytes, every other measured class a `0` — while no
+    /// reading publishes `null` on every class, never `0`.
+    ///
+    /// On Windows and macOS a host with no native `claude` root carries an
+    /// all-`null` `claude_session` placeholder (`proc_count: null`, see
+    /// `claude_sessions_unknown_without_native_root`); it is no measured class,
+    /// so the measured arm skips it.
+    #[test]
+    fn the_host_census_publishes_a_measured_vram_map_and_nulls_an_unmeasured_one() {
+        const BYTES: u64 = 3 * 1024 * 1024 * 1024;
+        let me = std::process::id();
+        let supported = cfg!(any(target_os = "linux", target_os = "macos", windows));
+
+        let mut slot = None;
+        let measured = host_workloads_in(&mut slot, true, Some(HashMap::from([(me, BYTES)])));
+        if !supported {
+            assert!(measured.is_none(), "the stub takes no census");
+            return;
+        }
+        let measured = measured.expect("first tick");
+        let filled: Vec<Option<u64>> = measured
+            .iter()
+            .filter(|e| e.proc_count.is_some())
+            .map(|e| e.gpu_mem_bytes)
+            .collect();
+        assert!(!filled.is_empty());
+        assert!(
+            filled.iter().all(Option::is_some),
+            "a complete reading leaves no measured class UNKNOWN: {filled:?}"
+        );
+        assert_eq!(
+            filled.iter().filter(|b| **b == Some(BYTES)).count(),
+            1,
+            "exactly the class holding this process carries its VRAM: {filled:?}"
+        );
+        assert_eq!(
+            filled.iter().flatten().sum::<u64>(),
+            BYTES,
+            "every other measured class is a measured 0"
+        );
+
+        let unmeasured = host_workloads_in(&mut slot, true, None).expect("second tick");
+        assert!(
+            unmeasured.iter().all(|e| e.gpu_mem_bytes.is_none()),
+            "no reading is UNKNOWN on every class, never 0"
+        );
+        let v = serde_json::to_value(&unmeasured).expect("serializes");
+        assert!(v[0]["gpu_mem_bytes"].is_null(), "null on the wire");
+    }
+
+    /// `host_workloads` takes the VRAM reading only through the gate: the
+    /// reading has exactly one production call site, inside
+    /// `vram_if_enabled(enabled, ...)`, where `enabled` is `census_enabled()`.
+    /// Mutation: call `measure_vram_by_pid()` directly in `host_workloads`.
+    #[test]
+    fn host_workloads_takes_the_vram_reading_only_through_the_census_gate() {
+        const SRC: &str = include_str!("workload_census.rs");
+        let prod = SRC
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .map_or(SRC, |(a, _)| a);
+        let (_, body) = prod
+            .split_once("pub(crate) fn host_workloads()")
+            .expect("host_workloads is defined");
+        let (body, _) = body.split_once("\n}\n").expect("host_workloads ends");
+        assert!(body.contains("let enabled = census_enabled();"));
+        let gated = body
+            .split_once("vram_if_enabled(")
+            .expect("the reading goes through vram_if_enabled")
+            .1;
+        assert!(gated.trim_start().starts_with("enabled,"));
+        assert_eq!(
+            prod.matches("measure_vram_by_pid,").count(),
+            1,
+            "the VRAM reading is handed to the gate at exactly one site"
+        );
+        assert!(
+            !prod.contains("measure_vram_by_pid()"),
+            "nothing in this module takes the reading outside the gate"
+        );
+    }
+
+    #[test]
+    fn a_compute_apps_reading_is_complete_and_no_reading_stays_unknown() {
+        assert_eq!(vram_reading(None), None);
+        let r = vram_reading(Some(HashMap::from([(7, 1)]))).expect("a reading");
+        assert!(
+            r.complete,
+            "--query-compute-apps lists every compute process"
+        );
+        assert_eq!(r.by_pid, HashMap::from([(7, 1)]));
     }
 
     /// Only a process's exit drops it from a tick. Any other failed `stat`

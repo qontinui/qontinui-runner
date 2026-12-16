@@ -81,12 +81,12 @@
 //! ## Kill switch
 //!
 //! Decision 6 puts the GPU axes under the workload census's off-switches:
-//! `QONTINUI_WORKLOAD_CENSUS=0` (exactly `0`, trimmed) stops them here. The
-//! tenant control `workload_census_enabled` is read by the fleet-policy
-//! poller of qontinui-runner#2362 (`workload_census::census_enabled`), which
-//! is not on this branch; when it lands, [`host_gpu`] and
-//! `per_process::measure_vram_by_pid` should be gated on that predicate (it
-//! folds both switches) rather than on the variable alone.
+//! `QONTINUI_WORKLOAD_CENSUS=0` (exactly `0`, trimmed) and the tenant control
+//! `workload_census_enabled`, both folded by `workload_census::census_enabled`.
+//! [`host_gpu`] and `per_process::measure_vram_by_pid` (through its one
+//! caller, `workload_census::host_workloads`) take no reading while it is
+//! false. The variable is also checked here ([`sampling_owned`]), so a reading
+//! taken outside that gate still honours the local switch.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -322,6 +322,9 @@ fn host_gpu_with(
 /// BLOCKING: forks `nvidia-smi` (bounded by [`gpu::NVIDIA_SMI_TIMEOUT`] plus
 /// the reap grace) — call it from the blocking pool only.
 pub(crate) fn host_gpu() -> Option<GpuWire> {
+    if !super::workload_census::census_enabled() {
+        return None;
+    }
     host_gpu_with(
         std::env::var(KILL_SWITCH_ENV).ok().as_deref(),
         super::computer::identity::host_kind(),
@@ -331,17 +334,12 @@ pub(crate) fn host_gpu() -> Option<GpuWire> {
 }
 
 /// Per-process VRAM (`--query-compute-apps`) for the workload census's
-/// `workloads[].gpu_mem_bytes`.
+/// `workloads[].gpu_mem_bytes`, which therefore carries COMPUTE VRAM only.
 ///
-/// Its only consumer, the census of qontinui-runner#2362
-/// (`fleet/workload_census.rs`, `take(tick, vram_by_pid: Option<&HashMap<u32,
-/// u64>>)`), is not on main, so nothing here runs on the 30 s tick yet:
-/// forking a query nothing reads would cost every NVIDIA host a second
-/// `nvidia-smi` per tick for nothing. The dead-code EXPECTATION below is for
-/// exactly that seam, and it cannot outlive it: once #2362 calls
-/// [`per_process::measure_vram_by_pid`] the expectation goes unfulfilled, which this crate
-/// denies (`unfulfilled_lint_expectations`), so the build says to delete it.
-#[cfg_attr(not(test), expect(dead_code))]
+/// Its one consumer is `workload_census::host_workloads`, which takes this
+/// reading once per host-lane tick while `workload_census::census_enabled()`
+/// holds, and hands it to the census as a complete reading (a pid absent from
+/// the map holds no compute VRAM).
 pub(crate) mod per_process {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
@@ -439,10 +437,10 @@ pub(crate) mod per_process {
         single_flight(flag, || vram_by_pid_from(run(&COMPUTE_APPS_ARGS))).flatten()
     }
 
-    /// This host's VRAM per pid, in bytes (`None` = UNKNOWN) — the
-    /// `vram_by_pid` the census's `take(tick, vram_by_pid)` takes. BLOCKING,
-    /// like [`super::host_gpu`]: call it from the blocking pool, on the same
-    /// tick as the census, under the same kill switch.
+    /// This host's COMPUTE VRAM per pid, in bytes (`None` = UNKNOWN) — the
+    /// map `workload_census::host_workloads` wraps in a complete `VramByPid`.
+    /// BLOCKING, like [`super::host_gpu`]: called from the blocking pool, on
+    /// the census's own tick, only while `workload_census::census_enabled()`.
     pub(crate) fn measure_vram_by_pid() -> Option<HashMap<u32, u64>> {
         vram_by_pid_with(
             std::env::var(KILL_SWITCH_ENV).ok().as_deref(),

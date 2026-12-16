@@ -4629,6 +4629,11 @@ MemAvailable:   15335424 kB
     ///
     /// Mutation: drop the GPU write from `collect_host_lane`. On a host with no
     /// NVIDIA tooling the `"not_supported"` arm then fails.
+    ///
+    /// `owned` reads only the local switch and the WSL check: the tenant
+    /// control `workload_census_enabled`, which `host_gpu` also honours
+    /// (through `workload_census::census_enabled`), is written only by the
+    /// fleet-policy poll loop, which no test runs, so it is always on here.
     #[test]
     fn the_published_host_lane_sample_carries_coords_gpu_key() {
         let owned = std::env::var("QONTINUI_WORKLOAD_CENSUS")
