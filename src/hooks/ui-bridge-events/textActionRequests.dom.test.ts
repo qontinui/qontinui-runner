@@ -120,6 +120,62 @@ describe("click_by_text index", () => {
   });
 });
 
+describe("click position", () => {
+  function box(el: HTMLElement): void {
+    el.getBoundingClientRect = () =>
+      ({ left: 100, top: 50, width: 40, height: 20, right: 140, bottom: 70, x: 100, y: 50 }) as DOMRect;
+  }
+
+  it("click_by_text scrolls, then sends the pointer sequence at position", () => {
+    mount(`<button id="a">Go now</button>`);
+    const el = document.getElementById("a")!;
+    box(el);
+    const seen: string[] = [];
+    el.scrollIntoView = vi.fn(() => {
+      seen.push("scroll");
+    });
+    let at: [number, number] | null = null;
+    for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+      el.addEventListener(t, (e) => {
+        seen.push(t);
+        if (t === "click") at = [(e as MouseEvent).clientX, (e as MouseEvent).clientY];
+      });
+    }
+    const r = runClickByTextRequest({ text: "go now", tag: "button", position: { x: 3, y: 7 } });
+    expect(r.success).toBe(true);
+    expect(el.scrollIntoView).toHaveBeenCalledWith({ block: "center" });
+    expect(seen).toEqual(["scroll", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]);
+    expect(at).toEqual([103, 57]);
+  });
+
+  it("click_by_selector without position aims at the centre", () => {
+    mount(`<button id="s">x</button>`);
+    const el = document.getElementById("s")!;
+    box(el);
+    let at: [number, number] | null = null;
+    el.addEventListener("click", (e) => {
+      at = [(e as MouseEvent).clientX, (e as MouseEvent).clientY];
+    });
+    expect(runClickBySelectorRequest({ selector: "#s", position: null }).success).toBe(true);
+    expect(at).toEqual([120, 60]);
+  });
+
+  it("refuses a malformed position on both doors, clicking nothing", () => {
+    mount(`<button id="a">Go now</button>`);
+    const onClick = vi.fn();
+    document.getElementById("a")!.addEventListener("click", onClick);
+    for (const bad of [{ x: 1 }, { x: "1", y: 2 }, { x: NaN, y: 0 }, { x: 0, y: Infinity }, [1, 2], 5, "c"]) {
+      const a = runClickByTextRequest({ text: "go now", position: bad });
+      const b = runClickBySelectorRequest({ selector: "#a", position: bad });
+      for (const r of [a, b]) {
+        expect(r).toMatchObject({ success: false, code: "INVALID_PARAMS" });
+        if (!r.success) expect(r.error).toContain("position");
+      }
+    }
+    expect(onClick).not.toHaveBeenCalled();
+  });
+});
+
 describe("scrub helpers", () => {
   it("a container's text keeps its redacted subtrees out", () => {
     mount(`<main id="m">hello <section data-bridge-redact="true">token-7</section> world</main>`);

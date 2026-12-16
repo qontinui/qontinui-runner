@@ -401,6 +401,8 @@ mod tests {
     const STEWARD: &str = include_str!("mcp/steward.rs");
     const TAURI_PROXY: &str = include_str!("mcp/tauri_proxy.rs");
     const BACKEND_RELAY: &str = include_str!("mcp/backend_relay.rs");
+    const ACP_CONTINUATION: &str = include_str!("agent_runtime/acp_continuation.rs");
+    const AI_SESSION: &str = include_str!("commands/ai_session.rs");
 
     /// Every async fn that creates an unattended terminal session:
     /// `(file, source, fn, seam, create call)`. Each create call must sit
@@ -575,6 +577,39 @@ mod tests {
             "provision_session_cwd_off_worker",
             &["provision_session_cwd"],
         ),
+    ];
+
+    /// Async fns that provision coord-mcp for the session they spawn. Each must
+    /// reach the synchronous `provision_coord_mcp_for_session` only through
+    /// `provision_coord_mcp_for_session_off_worker`: the pass reads the secure
+    /// store and can fall back to an OS-keychain call before it writes the
+    /// session's coord-mcp config. The terminal chokepoint
+    /// (`provision_session_cwd`) is not here: it is itself run off the worker,
+    /// and is pinned above.
+    const COORD_MCP_CALLERS: &[(&str, &str, &str)] = &[
+        (
+            "agent_runtime.rs",
+            AGENT_RUNTIME,
+            "run_continuation_terminal",
+        ),
+        (
+            "agent_runtime.rs",
+            AGENT_RUNTIME,
+            "run_continuation_headless",
+        ),
+        (
+            "agent_runtime/acp_continuation.rs",
+            ACP_CONTINUATION,
+            "run_continuation_acp",
+        ),
+        (
+            "looping_agent_supervisor.rs",
+            LOOPING,
+            "spawn_looping_agent_terminal",
+        ),
+        ("scheduler_remote_agent.rs", SCHEDULER_REMOTE, "launch"),
+        ("commands/ai_session.rs", AI_SESSION, "resume_ai_sessions"),
+        ("mcp/backend_relay.rs", BACKEND_RELAY, "handle_chat_create"),
     ];
 
     /// Async fns that once called the synchronous `provision_session_cwd`. They
@@ -849,6 +884,161 @@ mod tests {
                 "{file}::{func} no longer provisions its cwd"
             );
         }
+    }
+
+    /// The coord-mcp pin: every async spawn path that provisions coord-mcp
+    /// awaits the off-worker wrapper, and never calls the synchronous pass.
+    ///
+    /// Mutation check: replace a site's
+    /// `provision_coord_mcp_for_session_off_worker(..).await` with the bare
+    /// `provision_coord_mcp_for_session(..)`, or drop its `.await`, and this
+    /// test names that site.
+    #[test]
+    fn coord_mcp_provisioning_sites_all_run_off_the_async_workers() {
+        for (file, src, func) in COORD_MCP_CALLERS {
+            let body = fn_body(src, func).unwrap_or_else(|| panic!("{file}: no fn {func}"));
+            assert_eq!(
+                count_calls(&body, "provision_coord_mcp_for_session"),
+                0,
+                "{file}::{func} calls the synchronous `provision_coord_mcp_for_session` on \
+                 the async worker — await `provision_coord_mcp_for_session_off_worker`"
+            );
+            let wrapper_calls = count_calls(&body, "provision_coord_mcp_for_session_off_worker");
+            assert!(
+                wrapper_calls >= 1,
+                "{file}::{func} no longer provisions coord-mcp"
+            );
+            // An un-awaited wrapper call compiles (with only an unused-future
+            // warning) and provisions nothing, so each call must be awaited.
+            let awaited = regex::Regex::new(
+                r"\bprovision_coord_mcp_for_session_off_worker\s*\([^;]*?\)\s*\.await\b",
+            )
+            .expect("awaited-call regex")
+            .find_iter(&body)
+            .count();
+            assert_eq!(
+                awaited, wrapper_calls,
+                "{file}::{func} calls `provision_coord_mcp_for_session_off_worker` without \
+                 awaiting it, so the pass never runs"
+            );
+        }
+    }
+
+    /// The census half of the coord-mcp pin. The rosters above are kept by
+    /// hand, so a NEW caller of either synchronous pass anywhere in the crate
+    /// fails here until it is routed through its off-worker door.
+    ///
+    /// Each source file is read with comments, string literals and char
+    /// literals removed (an assert message naming a call is not a call), and a
+    /// `fn <name>(` definition is not counted as a call. Calls are then allowed
+    /// only inside the named fns: the off-worker door that wraps the pass, and
+    /// for the coord-mcp pass also `provision_session_cwd` — which is allowed
+    /// only because its own census below confines it to
+    /// `provision_session_cwd_off_worker`.
+    fn sync_pass_calls_outside_their_doors(pass: &str, allowed_in: &[(&str, &str)]) -> Vec<String> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        // Whole-line `//` comments are dropped; then char literals (so a `'"'`
+        // cannot open a string), then string literals, are blanked.
+        fn code_only(src: &str) -> String {
+            let no_comments = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let chars = regex::Regex::new(r#"'(?:\\.|[^'\\\n])'"#).expect("char literal re");
+            let strings = regex::Regex::new(r#"(?s)"(?:\\.|[^"\\])*""#).expect("string literal re");
+            let no_chars = chars.replace_all(&no_comments, "' '");
+            strings.replace_all(&no_chars, "\"\"").into_owned()
+        }
+        let definition = regex::Regex::new(&format!(r"\bfn\s+{}\s*\(", regex::escape(pass)))
+            .expect("definition re");
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        assert!(
+            files.len() > 100,
+            "the census read only {} source files under {} — it is not looking at the crate",
+            files.len(),
+            root.display()
+        );
+        let mut offenders = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(&root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = std::fs::read_to_string(&path).expect("read source file");
+            let code = code_only(&src);
+            let calls = count_calls(&code, pass) - definition.find_iter(&code).count();
+            let allowed: usize = allowed_in
+                .iter()
+                .filter(|(file, _)| *file == rel)
+                .map(|(file, func)| {
+                    let body =
+                        fn_body(&src, func).unwrap_or_else(|| panic!("{file}: no fn {func}"));
+                    count_calls(&code_only(&body), pass)
+                })
+                .sum();
+            if calls > allowed {
+                offenders.push(format!("{rel} ({calls} call(s), {allowed} allowed)"));
+            }
+        }
+        offenders
+    }
+
+    /// No caller of the synchronous coord-mcp pass outside its doors.
+    ///
+    /// Mutation check: add a bare `provision_coord_mcp_for_session(` call to any
+    /// source file (an async fn in `coord_mcp.rs` included), and this test
+    /// names the file.
+    #[test]
+    fn only_the_off_worker_doors_call_the_synchronous_coord_mcp_pass() {
+        let offenders = sync_pass_calls_outside_their_doors(
+            "provision_coord_mcp_for_session",
+            &[
+                ("coord_mcp.rs", "provision_coord_mcp_for_session_off_worker"),
+                ("agent_worktree/isolated_edit.rs", "provision_session_cwd"),
+            ],
+        );
+        assert!(
+            offenders.is_empty(),
+            "the synchronous `provision_coord_mcp_for_session` is called outside its \
+             off-worker doors: {offenders:?}"
+        );
+    }
+
+    /// No caller of the synchronous `provision_session_cwd` outside
+    /// `provision_session_cwd_off_worker`. This is what makes the coord-mcp
+    /// census's `provision_session_cwd` allowance sound: the pass that one
+    /// allows is itself only reachable off the worker.
+    ///
+    /// Mutation check: call `provision_session_cwd(` from any async fn, and this
+    /// test names the file.
+    #[test]
+    fn only_its_off_worker_door_calls_the_synchronous_provision_session_cwd() {
+        let offenders = sync_pass_calls_outside_their_doors(
+            "provision_session_cwd",
+            &[(
+                "agent_worktree/isolated_edit.rs",
+                "provision_session_cwd_off_worker",
+            )],
+        );
+        assert!(
+            offenders.is_empty(),
+            "the synchronous `provision_session_cwd` is called outside \
+             `provision_session_cwd_off_worker`: {offenders:?}"
+        );
     }
 
     /// The pin's mutation twin: a bare call is counted outside the seam, a call

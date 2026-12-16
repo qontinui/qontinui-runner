@@ -11745,6 +11745,77 @@ pub(crate) fn provision_coord_mcp_for_session(
     provision_coord_mcp_with_jwt(workdir, &jwt, bound_port, session_tenant)
 }
 
+/// [`provision_coord_mcp_for_session`] run on the blocking pool: the door for
+/// every ASYNC spawn path.
+///
+/// The pass is synchronous and can block well past a poll: before it writes
+/// `.mcp.json`, `AuthManager::get_access_token` reads and decrypts the secure
+/// store and can fall back to a bounded OS-keychain call (a D-Bus round trip on
+/// Linux). Run inline, that holds the async worker it runs on, which is the
+/// burst failure [`crate::spawn_off_worker`] exists to prevent. Its pin test
+/// (`coord_mcp_provisioning_sites_all_run_off_the_async_workers`) names every
+/// async caller.
+///
+/// Fail-soft like the pass itself: a pass that does not complete (it panicked)
+/// is logged by [`crate::spawn_off_worker::run_provisioning_off_worker`] and
+/// answers [`CoordMcpDelivery::Unprovisioned`], because the runner cannot say
+/// that it wrote anything. The spawn goes on. Dropping the returned future does
+/// not cancel the blocking pass, which runs to its end.
+pub(crate) async fn provision_coord_mcp_for_session_off_worker(
+    workdir: &str,
+    bound_port: Option<u16>,
+    session_tenant: Option<Uuid>,
+) -> CoordMcpDelivery {
+    let owned = workdir.to_string();
+    coord_mcp_delivery_off_worker(workdir, move || {
+        provision_coord_mcp_for_session(&owned, bound_port, session_tenant)
+    })
+    .await
+}
+
+/// The mapping half of [`provision_coord_mcp_for_session_off_worker`], with the
+/// pass injected so a test can drive it without the live credential store: a
+/// pass that completes answers its own verdict, and one that does not complete
+/// answers [`CoordMcpDelivery::Unprovisioned`] — never a verdict claiming a
+/// config the runner cannot say it wrote.
+async fn coord_mcp_delivery_off_worker<F>(workdir: &str, pass: F) -> CoordMcpDelivery
+where
+    F: FnOnce() -> CoordMcpDelivery + Send + 'static,
+{
+    crate::spawn_off_worker::run_provisioning_off_worker(workdir, pass)
+        .await
+        .unwrap_or(CoordMcpDelivery::Unprovisioned)
+}
+
+#[cfg(test)]
+mod off_worker_tests {
+    use super::{coord_mcp_delivery_off_worker, CoordMcpDelivery};
+
+    /// Mutation check: change the fallback to any other variant, and this fails.
+    #[tokio::test]
+    async fn a_pass_that_does_not_complete_answers_unprovisioned() {
+        let verdict = coord_mcp_delivery_off_worker("/tmp/never-written", || {
+            panic!("provisioning pass panicked")
+        })
+        .await;
+        assert_eq!(verdict, CoordMcpDelivery::Unprovisioned);
+    }
+
+    /// Mutation check: answer a constant instead of the pass's verdict, and
+    /// this fails.
+    #[tokio::test]
+    async fn a_completed_pass_answers_its_own_verdict() {
+        for want in [
+            CoordMcpDelivery::Provisioned,
+            CoordMcpDelivery::WorkdirDeclared,
+            CoordMcpDelivery::Unprovisioned,
+        ] {
+            let got = coord_mcp_delivery_off_worker("/tmp/never-written", move || want).await;
+            assert_eq!(got, want);
+        }
+    }
+}
+
 /// Apply an already-resolved bearer to `workdir`'s `.mcp.json`, enforcing the two
 /// guards: the bearer must decode `sub_type ∈ {device, agent}` (never write a
 /// non-coord-verifying token), and the non-clobber / no-downgrade guard

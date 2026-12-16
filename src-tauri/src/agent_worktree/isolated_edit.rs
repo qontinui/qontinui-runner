@@ -91,6 +91,11 @@ pub struct IsolatedEditContext {
     // allocates under the same tenant the first allocate did.
     spawn_tenant: Option<uuid::Uuid>,
 
+    // The gate continuation this allocation was made for, when it was one —
+    // re-sent on a grow call ([`IsolatedEditContext::acquire_additional`]) so
+    // coord's intake hold passes it as it passed the first allocate.
+    continuation_gate_id: Option<uuid::Uuid>,
+
     // How each worktree was placed, keyed by `worktree_resource_key(path)` —
     // recorded from the materialize outcome (plan
     // `2026-11-08-a-spawn-refused-after-its-worktree-allocation-leaves-the-tree-on-disk`
@@ -563,6 +568,7 @@ impl IsolatedEditContext {
             // A grow call is a separate allocation whose primary is never
             // redirected: it declares no edit siblings.
             &[],
+            self.continuation_gate_id,
             // A grow call has no transport-retry budget (plan 2026-10-31 D2).
             RetryDeadline::none(),
         )
@@ -724,6 +730,12 @@ pub struct AcquireRequest<'a> {
     /// unattended continuation path sets
     /// [`super::acquire_retry::CONTINUATION_TRANSPORT_RETRY`].
     pub transport_retry: std::time::Duration,
+    /// The gate this allocation is a gate continuation's worktree for, sent as
+    /// `continuation_gate_id` on `/agents/allocate` so coord's intake hold
+    /// passes the continuation it dispatched to this device (plan
+    /// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+    /// D3). `None` (every other caller) omits the key.
+    pub continuation_gate_id: Option<uuid::Uuid>,
 }
 
 /// Allocate isolated worktrees for the given repos.
@@ -771,6 +783,7 @@ pub async fn acquire(
         req.spawn_tenant,
         req.shared_branch,
         req.edit_siblings,
+        req.continuation_gate_id,
         deadline,
     )
     .await?;
@@ -825,6 +838,7 @@ pub async fn acquire(
         cred_cleanup_wait: crate::credential_helper::CLEANUP_INSTALL_WAIT,
         extra_cred_agent_ids: Vec::new(),
         spawn_tenant: req.spawn_tenant,
+        continuation_gate_id: req.continuation_gate_id,
     }))
 }
 
@@ -869,6 +883,7 @@ async fn materialize_repos(
     spawn_tenant: Option<uuid::Uuid>,
     shared_branch: SharedBranchPolicy,
     edit_siblings: &[String],
+    continuation_gate_id: Option<uuid::Uuid>,
     deadline: RetryDeadline,
 ) -> Result<(super::AllocateResult, Vec<TreeProvenance>), AllocateError> {
     let mut canonical_paths: HashMap<String, PathBuf> = HashMap::with_capacity(repos.len());
@@ -921,6 +936,7 @@ async fn materialize_repos(
         spawn_tenant,
         shared_branch,
         edit_siblings,
+        continuation_gate_id,
         deadline,
     )
     .await
@@ -966,6 +982,7 @@ async fn materialize_repos(
                 spawn_tenant,
                 shared_branch,
                 edit_siblings,
+                continuation_gate_id,
                 // The same deadline: the repo_not_registered retry does not
                 // get a second budget.
                 deadline,
@@ -1323,6 +1340,7 @@ pub async fn acquire_for_terminal(
                 edit_siblings,
                 // An interactive spawn has a user waiting: no retry budget.
                 transport_retry: std::time::Duration::ZERO,
+                continuation_gate_id: None,
             })
             .await;
             terminal_cwd_after_acquire(repo, acquired, working_dir, |ctx: &IsolatedEditContext| {
@@ -1428,6 +1446,7 @@ pub async fn acquire_for_worker(
         // `POST /agent-worktrees/edit-sibling` door.
         edit_siblings: &[],
         transport_retry: std::time::Duration::ZERO,
+        continuation_gate_id: None,
     })
     .await
     {
@@ -1921,6 +1940,7 @@ impl IsolatedEditContext {
             edit_loop_declared_paths: Vec::new(),
             extra_cred_agent_ids: Vec::new(),
             spawn_tenant: None,
+            continuation_gate_id: None,
             provenance: HashMap::new(),
             removed_worktrees: Vec::new(),
             cred_cleanup_wait: crate::credential_helper::CLEANUP_INSTALL_WAIT,
@@ -2710,6 +2730,7 @@ mod tests {
                 shared_branch: SharedBranchPolicy::Honor,
                 edit_siblings: &[],
                 transport_retry: std::time::Duration::ZERO,
+                continuation_gate_id: None,
             })
             .await
             .expect("flag-off should return Ok(None), not Err");
