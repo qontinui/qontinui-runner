@@ -7,9 +7,24 @@
 //! 1. the run module itself names no actuator and no write door;
 //! 2. `RunReads`' methods are EXACTLY an allow-listed set of reads;
 //! 3. every module the production reads delegate to (`HostRunReads` ->
-//!    `verdict::{host,drain,assemble}`, `coord::joins`, the witness, the
-//!    `/proc` and file adapters, `build_id`, the run's own C2 client) names no
-//!    runner or coord write door and no non-GET coord method;
+//!    `verdict::{host,drain,assemble}`, `coord::{joins,credential}`, the
+//!    witness, the `/proc` and file adapters, `build_id`, the run's own C2
+//!    client) names no runner or coord write door and no non-GET coord
+//!    method. Three of them are scanned with a stated carve-out, because they
+//!    legitimately hold something the full list forbids:
+//!    - `coord/http.rs` is the transport: its `Method` enum maps `Post` and
+//!      `Delete` to verbs. It is scanned for every OTHER door, and its enum is
+//!      pinned to exactly `Get | Post | Delete`, so a new verb fails here
+//!      instead of slipping past the call-site scan (which forbids
+//!      `Method::Post` / `Method::Delete` in every caller above);
+//!    - `verdict/mod.rs` holds the at-stop `DraftRescuer`, a LOCAL owner-only
+//!      file write through `act::remedy::rescue_draft`. It is scanned for every
+//!      other door, its `act::` uses are pinned to that rescuer and
+//!      `MAX_DRAFT_BYTES`, and the run module is forbidden `Rescuer` and
+//!      `run_at_stop`, so the loop cannot reach the rescuer;
+//!    - `coord/credential.rs` is scanned in full (it is clean); note that the
+//!      staging itself runs qontinui-claude-config's credential library as a
+//!      `bash` subprocess, whose own network calls are outside any Rust scan;
 //! 4. each runner-client method those reads use issues a GET and nothing else.
 //!
 //! Why scans over a read-only handle type: the delegated modules (`HostReads`,
@@ -79,6 +94,9 @@ fn the_run_loop_names_no_actuator_and_no_write_door() {
         "Method::Patch",
         // No census is ever posted.
         "census",
+        // The at-stop draft rescuer (a local write) is not the loop's.
+        "Rescuer",
+        "run_at_stop",
     ] {
         for (name, src) in RUN_SOURCES {
             assert!(!code(src).contains(door), "{name} names {door}");
@@ -115,7 +133,11 @@ fn the_read_seam_is_exactly_the_allow_listed_reads() {
 }
 
 /// Every module `HostRunReads` delegates to.
-const DELEGATED: [(&str, &str); 12] = [
+const DELEGATED: [(&str, &str); 13] = [
+    (
+        "coord/credential.rs",
+        include_str!("../coord/credential.rs"),
+    ),
     ("verdict/host.rs", include_str!("../verdict/host.rs")),
     ("verdict/drain.rs", include_str!("../verdict/drain.rs")),
     (
@@ -163,6 +185,52 @@ fn the_modules_the_reads_delegate_to_reach_no_write_door() {
         for door in WRITE_DOORS {
             assert!(!c.contains(door), "{name} names write door {door}");
         }
+    }
+}
+
+#[test]
+fn the_carved_out_modules_reach_no_other_write_door() {
+    // coord/http.rs: the transport's own verb map is its job; nothing else.
+    let http = code(include_str!("../coord/http.rs"));
+    for door in WRITE_DOORS
+        .iter()
+        .filter(|d| !matches!(**d, "Method::Post" | "Method::Delete"))
+    {
+        assert!(
+            !http.contains(door),
+            "coord/http.rs names write door {door}"
+        );
+    }
+    let variants: Vec<&str> = http
+        .split("pub enum Method {")
+        .nth(1)
+        .and_then(|r| r.split('}').next())
+        .unwrap()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    assert_eq!(variants, ["Get", "Post", "Delete"], "a new coord verb");
+
+    // verdict/mod.rs: only the at-stop draft rescuer, a local file write.
+    let verdict = code(include_str!("../verdict/mod.rs"));
+    for door in WRITE_DOORS
+        .iter()
+        .filter(|d| !matches!(**d, "rescue_draft" | "act::"))
+    {
+        assert!(
+            !verdict.contains(door),
+            "verdict/mod.rs names write door {door}"
+        );
+    }
+    for (i, _) in verdict.match_indices("act::") {
+        let at = verdict.get(i..).unwrap_or_default();
+        assert!(
+            at.starts_with("act::remedy::rescue_draft(")
+                || at.starts_with("act::remedy::MAX_DRAFT_BYTES"),
+            "verdict/mod.rs reaches act:: beyond the draft rescuer: {}",
+            at.lines().next().unwrap_or_default()
+        );
     }
 }
 

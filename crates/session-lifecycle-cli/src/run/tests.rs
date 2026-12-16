@@ -111,6 +111,7 @@ pub(super) fn clean_c2() -> Value {
     json!({
         "claude_code_session_id": SESS,
         "all_tracked_sources_read": true,
+        "sources_scope": "all",
         "prs": empty, "gates": empty, "worktrees": empty,
         "work_units": empty, "findings": empty,
     })
@@ -801,4 +802,71 @@ fn with_no_restart_hold_of_its_own_every_drain_is_foreign() {
     assert!(matches!(d, DrainRead::Foreign { .. }), "{d:?}");
     assert!(!d.permits());
     assert!(classify_drain_for(&json!({"state": "clear"}), None, false).permits());
+}
+
+/// Coord's real `session-obligations` answer for a session with nothing
+/// attributed (the shape `session_obligations_core` serves on qontinui-coord
+/// origin/main, `overlord_proof.rs`): every tracked source read and empty,
+/// plus `spawned_followup: not_tracked`.
+fn real_coord_shape() -> Value {
+    let read = |extra: Value| {
+        let mut b = json!({"coverage": "read", "items": [], "count": 0, "truncated": false});
+        if let (Some(o), Some(x)) = (b.as_object_mut(), extra.as_object()) {
+            o.extend(x.clone());
+        }
+        b
+    };
+    json!({
+        "claude_code_session_id": SESS,
+        "all_tracked_sources_read": true,
+        "sources_scope": "all",
+        "requested_sources_read": true,
+        "other_sources_read": true,
+        "pending_pages": {"gates": false},
+        "session_windows": [{"device_id": "d", "started_at": "t", "closed_at": null}],
+        "session_proven_in_tenant": true,
+        "prs": read(json!({"parts": {"agent_worktrees": {"coverage": "read"}, "commit_lineage": {"coverage": "read"}}})),
+        "gates": read(json!({
+            "parts": {"agent_session_id": {"coverage": "read"}},
+            "next_cursor": null,
+            "totals": {"proven": 0, "uncertain": 0},
+            "page": {"as_of": "t", "limit": 20, "bytes": 0, "byte_budget": 40000, "continuation": false},
+        })),
+        "worktrees": read(json!({})),
+        "work_units": read(json!({})),
+        "findings": read(json!({})),
+        "spawned_followup": {
+            "coverage": "not_tracked",
+            "note": "coord records no spawned-follow-up edge; this source cannot be read here",
+            "items": [],
+        },
+        "note": "Each source's `coverage` is `read` only when every query behind it ran.",
+    })
+}
+
+#[test]
+fn every_real_coord_read_holds_the_close_today() {
+    // Everything else about the pane is closable; only C2 is coord's real
+    // answer, whose `spawned_followup: not_tracked` is not evidence of absence.
+    let mut fake = Fake::closable();
+    fake.c2.insert(
+        SESS.into(),
+        C2Read::Read {
+            body: real_coord_shape(),
+        },
+    );
+    let sink = Sink::default();
+    one_tick(act(), &fake, &sink);
+    let d = sink.of("run.decision", TERM);
+    assert_eq!(d["would_act"], json!(false), "{d:#}");
+    let u = strs(&d["unknowns"]);
+    // The one C2 UNKNOWN is spawned_followup, and the close guard reads it.
+    let c2: Vec<&String> = u.iter().filter(|x| x.starts_with("C2 ")).collect();
+    assert_eq!(c2.len(), 1, "{u:?}");
+    assert!(c2[0].contains("spawned_followup"), "{u:?}");
+    assert!(
+        u.iter()
+            .any(|x| x.starts_with("G8 unknown") && x.contains("spawned_followup")),
+        "{u:?}"
+    );
 }

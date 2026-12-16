@@ -30,6 +30,8 @@
 //! carries at least that `Unknown` item (and no close) until coord tracks
 //! follow-ups.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 use serde_json::{json, Value};
 use session_lifecycle::{ItemKind, ItemState, Unk, WorkItemView};
@@ -105,12 +107,12 @@ fn next_cursor(body: &Value) -> Option<String> {
 /// the `gates` source's `next_cursor` for at most [`GATES_PAGE_BOUND`] pages.
 /// GET only.
 ///
-/// A completed walk is merged into the first page: every gate row in
-/// `gates.items`, `truncated: false`, `coverage` `read` only when every page
-/// read it, and `all_tracked_sources_read` recomputed as "every page's gates
-/// read AND the first page's `other_sources_read`" (the first page reports
-/// `false` there only because it was truncated). Hitting the bound, or any
-/// page failing, makes the whole read UNKNOWN.
+/// A completed walk ([`walk_gates`]) is merged into the first page: every
+/// distinct gate row in `gates.items`, `truncated: false`, `coverage` `read`
+/// only when every page read it, and `all_tracked_sources_read` recomputed as
+/// "every page's gates read AND the first page's `other_sources_read`" (the
+/// first page reports `false` there only because it was truncated). A walk
+/// that cannot finish or does not count out is UNKNOWN.
 pub fn read_obligations(
     http: &dyn CoordHttp,
     bearers: &[Bearer],
@@ -131,44 +133,108 @@ pub fn read_obligations(
         Ok(v) => v,
         Err(e) => return unknown(e),
     };
-    let Some(mut cursor) = next_cursor(&body) else {
+    let Some(cursor) = next_cursor(&body) else {
         return C2Read::Read { body };
     };
-    let other_read = body.get("other_sources_read").and_then(Value::as_bool) == Some(true);
-    let mut gates_read = body
-        .get("gates")
-        .and_then(|g| g.get("coverage"))
+    match walk_gates(http, b, &path, &mut body, cursor) {
+        Ok(()) => C2Read::Read { body },
+        Err(e) => unknown(format!("C2 gates walk incomplete: {e}")),
+    }
+}
+
+/// The gate's id, the dedup key across pages.
+fn gate_id(row: &Value) -> Option<&str> {
+    row.get("item")
+        .and_then(|i| i.get("gate_id"))
         .and_then(Value::as_str)
-        == Some("read");
-    let mut rows: Vec<Value> = body
-        .get("gates")
-        .and_then(|g| g.get("items"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+}
+
+/// The walk's count check, as coord's own `gates_walk_count_mismatch`
+/// (`overlord_proof.rs`): the distinct gates delivered must equal the first
+/// page's `gates.totals` `proven + uncertain`. Unlike coord, totals that are
+/// absent or unreadable are an error here (coord degrades them elsewhere).
+fn count_mismatch(delivered: usize, totals: Option<&Value>) -> Option<String> {
+    let Some(proven) = totals.and_then(|t| t.get("proven")).and_then(Value::as_i64) else {
+        return Some("the first page serves no readable gates.totals.proven".into());
+    };
+    let uncertain = totals
+        .and_then(|t| t.get("uncertain"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let expected = proven + uncertain;
+    (i64::try_from(delivered).ok() != Some(expected)).then(|| {
+        format!("the walk delivered {delivered} distinct gates but gates.totals counts {expected}")
+    })
+}
+
+/// Follow the gates cursor from the first page `body`, in line with coord's
+/// in-process walker (`session_obligations_complete`): rows deduped by
+/// `gate_id`, stopped at [`GATES_PAGE_BOUND`] pages, on a repeated cursor, or
+/// on a page that adds no new gate while a cursor remains; a finished walk's
+/// distinct count must equal `gates.totals`, and the first page must be
+/// `sources_scope: "all"`. Any of those failing, or a page failing, is `Err`
+/// (the whole read is UNKNOWN). A page whose gates coverage is not `read`
+/// leaves the merged gates `degraded`.
+fn walk_gates(
+    http: &dyn CoordHttp,
+    b: &Bearer,
+    path: &str,
+    body: &mut Value,
+    first_cursor: String,
+) -> Result<(), String> {
+    if body.get("sources_scope").and_then(Value::as_str) != Some("all") {
+        return Err("the first page is not sources_scope: all".into());
+    }
+    let other_read = body.get("other_sources_read").and_then(Value::as_bool) == Some(true);
+    let first_gates = body.get("gates").cloned().unwrap_or(Value::Null);
+    let mut gates_read = first_gates.get("coverage").and_then(Value::as_str) == Some("read");
+    let mut rows: Vec<Value> = items_of(&first_gates).to_vec();
+    let mut seen: BTreeSet<String> = rows
+        .iter()
+        .filter_map(gate_id)
+        .map(str::to_string)
+        .collect();
+    let mut cursors: BTreeSet<String> = BTreeSet::new();
+    let mut cursor = first_cursor;
     let mut pages = 1usize;
     loop {
         if pages >= GATES_PAGE_BOUND {
-            return unknown(format!(
-                "C2 gates walk hit its bound of {GATES_PAGE_BOUND} pages with more to read"
+            return Err(format!(
+                "hit its bound of {GATES_PAGE_BOUND} pages with more to read"
             ));
+        }
+        if !cursors.insert(cursor.clone()) {
+            return Err("a cursor repeated".into());
         }
         let page_path = format!(
             "{path}?sources=gates&gates_cursor={}",
             encode_query(&cursor)
         );
-        let page = match get_page(http, b, &page_path) {
-            Ok(v) => v,
-            Err(e) => return unknown(format!("C2 gates page {}: {e}", pages + 1)),
-        };
+        let page = get_page(http, b, &page_path).map_err(|e| format!("page {}: {e}", pages + 1))?;
         pages += 1;
         let g = page.get("gates").unwrap_or(&Value::Null);
         gates_read &= g.get("coverage").and_then(Value::as_str) == Some("read");
-        rows.extend(items_of(g).iter().cloned());
+        let before = rows.len();
+        for row in items_of(g) {
+            let Some(id) = gate_id(row) else {
+                return Err(format!("page {pages} serves a gate row with no gate_id"));
+            };
+            if seen.insert(id.to_string()) {
+                rows.push(row.clone());
+            }
+        }
         match next_cursor(&page) {
+            Some(_) if rows.len() == before => {
+                return Err(format!(
+                    "page {pages} added no new gate while a cursor remained"
+                ));
+            }
             Some(c) => cursor = c,
             None => break,
         }
+    }
+    if let Some(e) = count_mismatch(seen.len(), first_gates.get("totals")) {
+        return Err(e);
     }
     if let Some(g) = body.get_mut("gates").and_then(Value::as_object_mut) {
         g.insert("count".into(), json!(rows.len()));
@@ -182,7 +248,7 @@ pub fn read_obligations(
     }
     body["all_tracked_sources_read"] = json!(gates_read && other_read);
     body["gates_pages"] = json!(pages);
-    C2Read::Read { body }
+    Ok(())
 }
 
 /// The folded C2: the items `decide` reads, the UNKNOWN reasons, and a

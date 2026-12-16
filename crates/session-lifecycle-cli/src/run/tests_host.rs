@@ -231,48 +231,70 @@ fn gates_page(items: Value, cursor: Option<&str>) -> Value {
     }})
 }
 
-fn first_page(cursor: &str) -> Value {
+/// A first page carrying gate `g1`, `cursor`, and `gates.totals` counting
+/// `total` gates (all proven).
+fn first_page(cursor: &str, total: i64) -> Value {
     let mut b = clean_c2();
     b["all_tracked_sources_read"] = json!(false);
+    b["sources_scope"] = json!("all");
     b["other_sources_read"] = json!(true);
     b["gates"] = gates_page(
         json!([{"item": {"gate_id": "g1"}, "verdict": "landed"}]),
         Some(cursor),
     )["gates"]
         .clone();
+    b["gates"]["totals"] = json!({"proven": total, "uncertain": 0});
     b
 }
 
-#[test]
-fn the_gates_cursor_is_followed_and_merged() {
+fn gate(id: &str) -> Value {
+    json!({"item": {"gate_id": id}, "verdict": "landed"})
+}
+
+fn page_key(base: &str, cursor: &str) -> String {
+    format!("{base}?sources=gates&gates_cursor={cursor}")
+}
+
+fn walk(first: Value, pages: &[(&str, Value)]) -> (C2Read, usize) {
     let bearers = vec![Bearer::new(T1, "tok")];
     let base = format!("GET {C2_PATH}{SESS}");
     let coord = fake::Coord::default();
-    coord.on(&base, 200, Some(first_page("c/1+")));
-    coord.on(
-        &format!("{base}?sources=gates&gates_cursor=c%2F1%2B"),
-        200,
-        Some(gates_page(
-            json!([{"item": {"gate_id": "g2"}, "verdict": "landed"}]),
-            Some("c2"),
-        )),
+    coord.on(&base, 200, Some(first));
+    for (cursor, page) in pages {
+        coord.on(&page_key(&base, cursor), 200, Some(page.clone()));
+    }
+    let r = read_obligations(&coord, &bearers, SESS, T1);
+    let calls = coord.called("GET ");
+    (r, calls)
+}
+
+fn unknown_with(r: &C2Read, needle: &str) {
+    match r {
+        C2Read::Unknown { reason } => assert!(reason.contains(needle), "{reason}"),
+        o => panic!("expected UNKNOWN ({needle}), got {o:?}"),
+    }
+}
+
+#[test]
+fn the_gates_cursor_is_followed_deduped_and_merged() {
+    let (read, calls) = walk(
+        first_page("c/1+", 3),
+        &[
+            // Page 2 repeats g1 (deduped) and adds g2.
+            (
+                "c%2F1%2B",
+                gates_page(json!([gate("g1"), gate("g2")]), Some("c2")),
+            ),
+            ("c2", gates_page(json!([gate("g3")]), None)),
+        ],
     );
-    coord.on(
-        &format!("{base}?sources=gates&gates_cursor=c2"),
-        200,
-        Some(gates_page(
-            json!([{"item": {"gate_id": "g3"}, "verdict": "landed"}]),
-            None,
-        )),
-    );
-    let read = read_obligations(&coord, &bearers, SESS, T1);
     let C2Read::Read { body } = &read else {
         panic!("{read:?}")
     };
     assert_eq!(body["gates_pages"], json!(3));
     assert_eq!(body["gates"]["truncated"], json!(false));
     assert_eq!(body["all_tracked_sources_read"], json!(true));
-    assert_eq!(coord.called("GET "), 3);
+    assert_eq!(calls, 3);
     let f = fold(&read);
     let ids: Vec<&str> = f.items.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(ids, ["gate:g1", "gate:g2", "gate:g3"]);
@@ -280,19 +302,55 @@ fn the_gates_cursor_is_followed_and_merged() {
 }
 
 #[test]
-fn a_degraded_later_gates_page_makes_the_gates_source_unknown() {
-    let bearers = vec![Bearer::new(T1, "tok")];
-    let base = format!("GET {C2_PATH}{SESS}");
-    let coord = fake::Coord::default();
-    coord.on(&base, 200, Some(first_page("c1")));
-    let mut p2 = gates_page(json!([]), None);
-    p2["gates"]["coverage"] = json!("degraded");
-    coord.on(
-        &format!("{base}?sources=gates&gates_cursor=c1"),
-        200,
-        Some(p2),
+fn a_page_that_omits_a_gate_totals_counts_is_unknown() {
+    // totals counts 3 gates; the walk delivers g1 and g2 only.
+    let (read, _) = walk(
+        first_page("c1", 3),
+        &[("c1", gates_page(json!([gate("g2")]), None))],
     );
-    let read = read_obligations(&coord, &bearers, SESS, T1);
+    unknown_with(&read, "gates.totals counts 3");
+    // ...so the pane's C2 is an Unknown item.
+    assert!(matches!(fold(&read).items[0].state, ItemState::Unknown(_)));
+}
+
+#[test]
+fn missing_totals_or_a_partial_scope_is_unknown() {
+    let mut first = first_page("c1", 2);
+    first["gates"].as_object_mut().unwrap().remove("totals");
+    let (read, _) = walk(first, &[("c1", gates_page(json!([gate("g2")]), None))]);
+    unknown_with(&read, "totals");
+
+    let mut first = first_page("c1", 2);
+    first["sources_scope"] = json!("partial");
+    let (read, calls) = walk(first, &[("c1", gates_page(json!([gate("g2")]), None))]);
+    unknown_with(&read, "sources_scope");
+    assert_eq!(calls, 1, "a partial first page is not walked");
+}
+
+#[test]
+fn a_page_adding_no_new_gate_or_a_repeated_cursor_stops_the_walk_unknown() {
+    let (read, calls) = walk(
+        first_page("c1", 9),
+        &[("c1", gates_page(json!([gate("g1")]), Some("c2")))],
+    );
+    unknown_with(&read, "added no new gate");
+    assert_eq!(calls, 2);
+
+    let (read, _) = walk(
+        first_page("c1", 9),
+        &[
+            ("c1", gates_page(json!([gate("g2")]), Some("c2"))),
+            ("c2", gates_page(json!([gate("g3")]), Some("c1"))),
+        ],
+    );
+    unknown_with(&read, "cursor repeated");
+}
+
+#[test]
+fn a_degraded_later_gates_page_makes_the_gates_source_unknown() {
+    let mut p2 = gates_page(json!([gate("g2")]), None);
+    p2["gates"]["coverage"] = json!("degraded");
+    let (read, _) = walk(first_page("c1", 2), &[("c1", p2)]);
     let f = fold(&read);
     assert!(f.items.iter().any(|i| i.id == "c2:gates"), "{:?}", f.items);
     assert!(
@@ -303,21 +361,23 @@ fn a_degraded_later_gates_page_makes_the_gates_source_unknown() {
 
 #[test]
 fn a_gates_walk_past_the_bound_is_unknown() {
-    let bearers = vec![Bearer::new(T1, "tok")];
-    let base = format!("GET {C2_PATH}{SESS}");
-    let coord = fake::Coord::default();
-    coord.on(&base, 200, Some(first_page("again")));
-    // The cursor never ends.
-    coord.on(
-        &format!("{base}?sources=gates&gates_cursor=again"),
-        200,
-        Some(gates_page(json!([]), Some("again"))),
-    );
-    match read_obligations(&coord, &bearers, SESS, T1) {
-        C2Read::Unknown { reason } => assert!(reason.contains("bound"), "{reason}"),
-        o => panic!("{o:?}"),
-    }
-    assert_eq!(coord.called("GET "), GATES_PAGE_BOUND);
+    // Every page adds a new gate and a new cursor: only the bound stops it.
+    let cursors: Vec<String> = (1..=GATES_PAGE_BOUND + 2)
+        .map(|i| format!("c{i}"))
+        .collect();
+    let pages: Vec<(&str, Value)> = cursors
+        .iter()
+        .zip(cursors.iter().skip(1))
+        .map(|(c, next)| {
+            (
+                c.as_str(),
+                gates_page(json!([gate(&format!("g-{c}"))]), Some(next)),
+            )
+        })
+        .collect();
+    let (read, calls) = walk(first_page("c1", 999), &pages);
+    unknown_with(&read, "bound");
+    assert_eq!(calls, GATES_PAGE_BOUND);
 }
 
 #[test]
@@ -325,7 +385,7 @@ fn a_failed_gates_page_makes_the_whole_read_unknown() {
     let bearers = vec![Bearer::new(T1, "tok")];
     let base = format!("GET {C2_PATH}{SESS}");
     let coord = fake::Coord::default();
-    coord.on(&base, 200, Some(first_page("c1")));
+    coord.on(&base, 200, Some(first_page("c1", 2)));
     coord.on(&format!("{base}?sources=gates&gates_cursor=c1"), 400, None);
     assert!(matches!(
         read_obligations(&coord, &bearers, SESS, T1),
