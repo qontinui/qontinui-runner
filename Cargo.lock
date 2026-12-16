@@ -8384,6 +8384,7 @@ dependencies = [
  "serde",
  "serde_json",
  "session-lifecycle",
+ "sha2 0.10.9",
  "toml 1.1.8+spec-1.1.0",
  "unicode-normalization",
  "unicode-width",

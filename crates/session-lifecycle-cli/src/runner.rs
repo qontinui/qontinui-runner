@@ -221,6 +221,77 @@ impl Runner {
         check_terminal_id(claude_session_id)?;
         parse_coord_session_id(&self.get_json(&format!("/sessions/{claude_session_id}"))?)
     }
+
+    /// `GET /sessions/{claude session id}`, read for the at-stop verdict: the
+    /// runner's own finish mark and coord's row as the runner observed it.
+    pub fn session_row(&self, claude_session_id: &str) -> Result<SessionRow, DoorError> {
+        check_terminal_id(claude_session_id)?;
+        parse_session_row(&self.get_json(&format!("/sessions/{claude_session_id}"))?)
+    }
+}
+
+/// One session's finish read (`GET /sessions/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionRow {
+    /// `session.finishedAt` is set: the runner's finish mark.
+    pub finished: bool,
+    /// `coord.observed.coordSessionId`; `None` is UNKNOWN.
+    pub coord_session_id: Option<String>,
+    /// `coord.observed.sessionStatus`; `None` when coord was not observed
+    /// (UNKNOWN), never "not finished".
+    pub coord_status: Option<String>,
+    /// `coord.observedReason` when coord was not observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coord_unobserved_reason: Option<String>,
+}
+
+/// `{success, session: {finishedAt, ...}, coord: {observed: {...} | null,
+/// observedReason?}}`, with or without a `data` envelope. A `session` object
+/// with no `finishedAt` key is a shape error: absent is not "unfinished".
+pub fn parse_session_row(body: &Value) -> Result<SessionRow, DoorError> {
+    let root = body
+        .get("data")
+        .filter(|d| d.get("session").is_some())
+        .unwrap_or(body);
+    let session = root
+        .get("session")
+        .ok_or_else(|| DoorError::Shape("the session body has no session object".into()))?;
+    let finished = match session.get("finishedAt") {
+        None => return Err(DoorError::Shape("session.finishedAt is absent".into())),
+        Some(Value::Null) => false,
+        Some(Value::String(s)) if s.is_empty() => false,
+        Some(Value::String(_) | Value::Number(_)) => true,
+        Some(_) => {
+            return Err(DoorError::Shape(
+                "session.finishedAt is neither null, a string nor a number".into(),
+            ))
+        }
+    };
+    let coord_session_id = parse_coord_session_id(root)?;
+    let coord = root.get("coord");
+    let observed = coord
+        .and_then(|c| c.get("observed"))
+        .filter(|o| !o.is_null());
+    let coord_status = observed
+        .and_then(|o| o.get("sessionStatus"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let coord_unobserved_reason = match observed {
+        Some(_) => None,
+        None => Some(
+            coord
+                .and_then(|c| c.get("observedReason"))
+                .and_then(Value::as_str)
+                .unwrap_or("coord.observed is null")
+                .to_string(),
+        ),
+    };
+    Ok(SessionRow {
+        finished,
+        coord_session_id,
+        coord_status,
+        coord_unobserved_reason,
+    })
 }
 
 /// One id's verdict from the resume door (`results[]`).
