@@ -1826,6 +1826,23 @@ fn allocate_request_body(
     body
 }
 
+/// Declare the gate continuation an allocate is made for: `continuation_gate_id`
+/// on the body when there is one, the key ABSENT otherwise. coord's intake hold
+/// passes a held repo's allocate that names a continuation its own gate row
+/// shows dispatched to the requesting device (plan
+/// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns` D3,
+/// Phase 1); an older coord ignores the unknown key (`AllocateRequest` has no
+/// `deny_unknown_fields`).
+fn with_continuation_gate_id(
+    mut body: serde_json::Value,
+    continuation_gate_id: Option<uuid::Uuid>,
+) -> serde_json::Value {
+    if let Some(gate_id) = continuation_gate_id {
+        body["continuation_gate_id"] = serde_json::json!(gate_id);
+    }
+    body
+}
+
 /// The tenant an allocate is made under: the owning session's registry tenant,
 /// else the tenant the spawn chose.
 ///
@@ -1977,6 +1994,7 @@ pub async fn allocate_and_materialize_with_claim(
     spawn_tenant: Option<uuid::Uuid>,
     shared_branch: SharedBranchPolicy,
     edit_siblings: &[String],
+    continuation_gate_id: Option<uuid::Uuid>,
     deadline: acquire_retry::RetryDeadline,
 ) -> Result<MaterializeOutcome, AllocateError> {
     if !worktree_mode_enabled() {
@@ -2024,14 +2042,17 @@ pub async fn allocate_and_materialize_with_claim(
         crate::session::session_tenant_scope(agent_session_id),
         spawn_tenant,
     );
-    let body = allocate_request_body(
-        machine_id,
-        agent_session_id,
-        repos,
-        intent,
-        declared_overlap_paths,
-        scope,
-        edit_siblings,
+    let body = with_continuation_gate_id(
+        allocate_request_body(
+            machine_id,
+            agent_session_id,
+            repos,
+            intent,
+            declared_overlap_paths,
+            scope,
+            edit_siblings,
+        ),
+        continuation_gate_id,
     );
 
     let url = format!("{}/agents/allocate", coord_http_base.trim_end_matches('/'));
@@ -4047,6 +4068,38 @@ mod tests {
         assert!(body2["agent_session_id"].is_null());
     }
 
+    /// Plan 2026-12-12-merge-train-sessions-take-precedence-over-other-spawns
+    /// Phase 4 (D3): a gate continuation's allocate names its gate as
+    /// `continuation_gate_id`; any other allocate omits the key entirely.
+    #[test]
+    fn a_gate_continuations_allocate_names_its_gate_and_no_other_does() {
+        let machine = uuid::Uuid::now_v7();
+        let repos = vec![RepoRequest {
+            repo: "qontinui-runner".to_string(),
+            parent_sha: None,
+        }];
+        let body = || {
+            allocate_request_body(
+                &machine,
+                None,
+                &repos,
+                None,
+                None,
+                crate::auth::TenantScope::Unresolved,
+                &[],
+            )
+        };
+        let gate = uuid::Uuid::now_v7();
+        let named = with_continuation_gate_id(body(), Some(gate));
+        assert_eq!(named["continuation_gate_id"], serde_json::json!(gate));
+        let omitted = with_continuation_gate_id(body(), None);
+        assert!(
+            omitted.get("continuation_gate_id").is_none(),
+            "absent, not null, when there is no gate: {omitted}"
+        );
+        assert_eq!(omitted, body(), "nothing else changes");
+    }
+
     /// Plan 2026-10-10 Phase 2: `edit_siblings` is always on the wire — an
     /// empty array when the session declares none, the names verbatim when it
     /// does.
@@ -5197,6 +5250,7 @@ mod tests {
                 None,
                 SharedBranchPolicy::Honor,
                 &[],
+                None,
                 acquire_retry::RetryDeadline::none(),
             ),
         )

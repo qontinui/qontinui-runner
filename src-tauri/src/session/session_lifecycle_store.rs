@@ -499,11 +499,32 @@ pub const NAME_SOURCE_OPERATOR: &str = "operator";
 /// [`TerminalSessionRecord::name_source`] value meaning "Claude Code invented
 /// this name itself" (its `<dir>-<2hex>` auto-derivation).
 pub const NAME_SOURCE_DERIVED: &str = "derived";
+/// Claude Code's registry `nameSource` for an AI-generated session title
+/// (measured on the live registry 2026-12-13, plan
+/// `2026-12-05-session-info-oracle-answers-gates-after-confirm-and-reads-a-laid-out-page`
+/// Phase 2b). Claude chose the name, exactly as with [`NAME_SOURCE_DERIVED`].
+pub const CLAUDE_NAME_SOURCE_AUTO: &str = "auto";
+/// Claude Code's registry `nameSource` for an operator `/rename`.
+pub const CLAUDE_NAME_SOURCE_USER: &str = "user";
+
+/// THE one rule for "did Claude Code choose this name itself?" — its cwd
+/// derivation (`derived`) or its AI title (`auto`). Every consumer that prefers
+/// an operator-chosen name over Claude's own asks this, so the two spellings
+/// cannot drift apart between the wire, the identity stamp, the registry merge
+/// and the ledger's display name. Absent or any other value is NOT Claude's
+/// choice (absent is the old CLI's spelling of a `/rename`).
+pub fn is_claude_chosen_name_source(source: Option<&str>) -> bool {
+    matches!(
+        source.map(str::trim),
+        Some(NAME_SOURCE_DERIVED | CLAUDE_NAME_SOURCE_AUTO)
+    )
+}
 
 /// Map Claude Code's live-registry `nameSource` into the durable vocabulary.
 ///
-/// The registry writes the key ONLY for its own auto-derivation; an operator
-/// `/rename` is spelled by the key's ABSENCE. Storing that absence as `None`
+/// The registry spells Claude's own naming `derived` (cwd) or `auto` (AI
+/// title) and an operator `/rename` `user`; older CLIs spelled the rename by
+/// the key's ABSENCE. Storing that absence as `None`
 /// would be a genuine ambiguity here, because `None` on the durable record
 /// already means "never observed" — and under the stickiness rule a `None`
 /// never overwrites, so a session that was auto-named and then `/rename`d
@@ -513,10 +534,10 @@ pub const NAME_SOURCE_DERIVED: &str = "derived";
 /// observation removes both problems: the rename overwrites `"derived"`, and a
 /// stored `None` keeps its one honest meaning, "not observed".
 ///
-/// A present-but-unrecognized value is passed through VERBATIM rather than
-/// collapsed — a future CLI variant is not this function's to interpret, and
-/// consumers already apply the registry's own rule (anything but `"derived"` is
-/// operator-chosen).
+/// A present value is passed through VERBATIM rather than collapsed — a future
+/// CLI variant is not this function's to interpret. Consumers classify it with
+/// [`is_claude_chosen_name_source`]; the session-info wire maps an unrecognized
+/// value to `unknown`.
 pub fn durable_name_source(registry_value: Option<&str>) -> String {
     match registry_value.map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) => v.to_string(),
@@ -1099,6 +1120,19 @@ pub struct TerminalSessionRecord {
     /// which `record_open` preserves across a restore. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_bound_boot_ms: Option<i64>,
+    /// The dispatch EPISODE [`Self::gate_id`] was claimed under — the
+    /// `dispatched_at` coord served in `pending-continuations`, verbatim
+    /// (`continuation_outcome_outbox::remember_episode`). The in-memory
+    /// episode book dies with the process, so without this the two
+    /// after-a-restart producers (the close observer's runner-restart report
+    /// and a boot-restored continuation's exit fallback) post with no episode,
+    /// and coord's stale-episode guard cannot stop a late report from landing
+    /// on a NEWER dispatch of the same gate. Travels WITH [`Self::gate_id`]:
+    /// rebinding the gate replaces it (including with `None`), and a gate-less
+    /// re-record keeps it. `None` = unknown, which posts coord's pre-guard
+    /// shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_dispatched_at: Option<String>,
 }
 
 /// Close reasons after which a record is FINAL — never resumed by a boot
@@ -1123,6 +1157,10 @@ pub struct RunnerRestartUnreported {
     pub gate_id: uuid::Uuid,
     pub consuming_device_id: uuid::Uuid,
     pub detail: String,
+    /// The episode the gate was claimed under ([`TerminalSessionRecord::gate_dispatched_at`]),
+    /// so coord's episode guard refuses this report if the gate has since been
+    /// re-dispatched. `None` when the record never learned it.
+    pub dispatched_at: Option<String>,
 }
 
 /// Pure decision for the close observer (plan D2): should this just-closed
@@ -1166,6 +1204,7 @@ pub fn runner_restart_unreported_report(
         gate_id,
         consuming_device_id,
         detail,
+        dispatched_at: rec.gate_dispatched_at.clone(),
     })
 }
 
@@ -2034,6 +2073,7 @@ impl SessionLifecycleStore {
             restore_tier: non_empty(rec.restore_tier),
             gate_id: non_empty(rec.gate_id),
             gate_consuming_device_id: non_empty(rec.gate_consuming_device_id),
+            gate_dispatched_at: non_empty(rec.gate_dispatched_at),
             ..rec
         };
         let now = Utc::now().timestamp_millis();
@@ -2174,6 +2214,10 @@ impl SessionLifecycleStore {
             // continuation unreportable after a runner crash.
             if rec.gate_id.is_some() {
                 entry.gate_id = rec.gate_id;
+                // The episode belongs to the binding: a (re)bind replaces it,
+                // even with `None`, so a new gate never inherits the episode
+                // an earlier gate on this record was claimed under.
+                entry.gate_dispatched_at = rec.gate_dispatched_at;
             }
             if rec.gate_consuming_device_id.is_some() {
                 entry.gate_consuming_device_id = rec.gate_consuming_device_id;
@@ -3155,10 +3199,15 @@ impl SessionLifecycleStore {
     /// Update the persisted `title` of the OPEN record hosted by
     /// `terminal_id` (plan
     /// `2026-07-03-runner-session-tracking-drift-and-guardrails` Phase 3
-    /// item 4). Title renames (`terminal_set_title` → OSC 0 echo, the `/name`
-    /// skill, an operator rename) previously mutated only the in-memory
+    /// item 4). Title renames previously mutated only the in-memory
     /// `TerminalSession` title, so the durable registry stayed frozen at the
     /// spawn-time title and a restart restored the pane under a stale name.
+    /// Its one writer is the provider-name refresh (`reconcile::refresh_titles`).
+    /// The OSC 0/2 relay (`terminal_set_title`) is NOT
+    /// one since plan
+    /// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+    /// D3: that title is the CLI's current activity, and mirroring it here
+    /// erased the conversation's name.
     /// Keyed by terminal id because the rename call sites hold only that —
     /// the same row [`Self::find_open_by_terminal`] resolves (the session
     /// running there). No-op (no write) if no open record references the
@@ -3504,6 +3553,7 @@ impl SessionLifecycleStore {
                 rec.gate_id = None;
                 rec.gate_consuming_device_id = None;
                 rec.gate_bound_boot_ms = None;
+                rec.gate_dispatched_at = None;
                 rec.clone()
             }
             _ => return false,
@@ -4687,7 +4737,40 @@ impl SessionLifecycleStore {
         &self,
         terminal_id: &str,
     ) -> Option<TerminalSessionRecord> {
-        self.ranked_open_on_terminal(terminal_id, |r| r.confirmed_at.is_some())
+        self.ranked_open_on_terminal(terminal_id, is_confirmed)
+    }
+
+    /// [`Self::find_confirmed_open_by_terminal`] for many terminals at once:
+    /// `terminal id -> the row that lookup returns`, with a terminal that has
+    /// no confirmed open row absent from the map. Same admission (confirmed
+    /// only) and the same ranking ([`Self::latest_open_on_terminal`]'s
+    /// order), so a terminal carrying several open rows maps to the ranked
+    /// one, never to whichever the `HashMap` yields last — and a plain
+    /// shell's provisional seam row maps to nothing.
+    ///
+    /// Takes the `map` lock ONCE for the whole batch rather than once per
+    /// terminal, so a page-wide read (`GET /terminal-pages`) does not queue
+    /// behind every lifecycle write once per pane.
+    pub fn confirmed_open_by_terminals<'a>(
+        &self,
+        terminal_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, TerminalSessionRecord> {
+        let m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on confirmed_open_by_terminals");
+                return HashMap::new();
+            }
+        };
+        terminal_ids
+            .into_iter()
+            .filter_map(|terminal_id| {
+                let id = self.ranked_open_id(&m, terminal_id, is_confirmed)?;
+                m.get(&id)
+                    .cloned()
+                    .map(|rec| (terminal_id.to_string(), rec))
+            })
+            .collect()
     }
 
     /// Record that a provider's SessionStart hook just reported
@@ -4873,25 +4956,69 @@ impl SessionLifecycleStore {
 
     /// Clone of every record whose `state == "open"`.
     pub fn open_records(&self) -> Vec<TerminalSessionRecord> {
-        match self.map.lock() {
-            Ok(m) => m.values().filter(|r| r.state == "open").cloned().collect(),
-            Err(e) => {
-                warn!(error = %e, "session_lifecycle_store: lock poisoned on open_records");
-                Vec::new()
-            }
-        }
+        self.cloned_where("open_records", |r| r.state == "open")
     }
 
-    /// Clone of EVERY record — OPEN and CLOSED alike (closed rows are retained
-    /// until the 24 h prune). Unlike [`open_records`](Self::open_records) this
-    /// applies no state filter. Used by the DISPLAY-only "previous sessions"
-    /// listing ([`crate::session::past_sessions`]), which merges these with the
-    /// snapshot-history reader; it is NOT a restore surface.
+    /// Clone of every record, open and closed, taken under the store lock
+    /// with no admission filter. A closed row is kept for at least
+    /// [`CLOSED_RETENTION_MS`] (24 h): the prune also keeps a live terminal's
+    /// newest closed row, and a closed row with no `closed_at`. The restore
+    /// set is
+    /// [`restorable_records`](Self::restorable_records). A per-request path
+    /// that needs only some records uses
+    /// [`records_where_checked`](Self::records_where_checked), which clones
+    /// only the records its predicate accepts.
     pub fn all_records(&self) -> Vec<TerminalSessionRecord> {
         match self.map.lock() {
             Ok(m) => m.values().cloned().collect(),
             Err(e) => {
                 warn!(error = %e, "session_lifecycle_store: lock poisoned on all_records");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Clone of every record `keep` accepts, OPEN or CLOSED. The predicate
+    /// runs under the store lock and only accepted records are cloned, so a
+    /// caller that reads a small subset pays for that subset, not for every
+    /// closed row the 24 h retention holds ([`all_records`](Self::all_records)).
+    /// `keep` must be cheap and must not call back into this store, because
+    /// the lock is not re-entrant.
+    ///
+    /// CHECKED, like [`all_records_checked`](Self::all_records_checked): a
+    /// poisoned lock is `Err(RegistryUnavailable)`, never an empty `Vec`. Its
+    /// reader (the coord-mcp caller-session resolver) treats "no record
+    /// contradicts the client's asserted id" as licence to forward that id,
+    /// and an unreadable registry cannot support that answer. The unchecked
+    /// `records_where` this replaced answered empty and so forwarded the
+    /// assertion unchecked (plan
+    /// `2026-12-13-a-poisoned-session-store-lock-lets-the-caller-session-resolver-forward-an-unchecked-assertion`).
+    pub fn records_where_checked(
+        &self,
+        keep: impl Fn(&TerminalSessionRecord) -> bool,
+    ) -> Result<Vec<TerminalSessionRecord>, RegistryUnavailable> {
+        match self.map.lock() {
+            Ok(m) => Ok(m.values().filter(|r| keep(r)).cloned().collect()),
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on records_where_checked");
+                Err(RegistryUnavailable)
+            }
+        }
+    }
+
+    /// Clone of every record `keep` accepts, naming `reader` in the
+    /// poisoned-lock warning so the log says which reader met it. A poisoned
+    /// lock yields an empty `Vec`; a reader that must tell "unreadable" from
+    /// "no record" uses [`records_where_checked`](Self::records_where_checked).
+    fn cloned_where(
+        &self,
+        reader: &'static str,
+        keep: impl Fn(&TerminalSessionRecord) -> bool,
+    ) -> Vec<TerminalSessionRecord> {
+        match self.map.lock() {
+            Ok(m) => m.values().filter(|r| keep(r)).cloned().collect(),
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on {}", reader);
                 Vec::new()
             }
         }
@@ -4952,17 +5079,9 @@ impl SessionLifecycleStore {
     /// write is still owed. Filtered under the lock so a late-delivery pass
     /// clones only those, not the whole registry.
     pub fn unsynced_finished_records(&self) -> Vec<TerminalSessionRecord> {
-        match self.map.lock() {
-            Ok(m) => m
-                .values()
-                .filter(|r| r.finished_at.is_some() && !r.finish_synced)
-                .cloned()
-                .collect(),
-            Err(e) => {
-                warn!(error = %e, "session_lifecycle_store: lock poisoned on unsynced_finished_records");
-                Vec::new()
-            }
-        }
+        self.cloned_where("unsynced_finished_records", |r| {
+            r.finished_at.is_some() && !r.finish_synced
+        })
     }
 
     /// Clone of every record that should be RESTORED on boot. This is the
@@ -6201,6 +6320,14 @@ fn detach_held_rows(map: &mut HashMap<String, TerminalSessionRecord>, now_ms: i6
 /// it never resolves to an unbound row (a held one, or any uncorrelated row).
 fn open_on_terminal(r: &TerminalSessionRecord, terminal_id: &str) -> bool {
     r.state == "open" && !terminal_id.trim().is_empty() && r.terminal_id == terminal_id
+}
+
+/// The confirmed gate of the terminal lookups that light up session-scoped
+/// UI ([`SessionLifecycleStore::find_confirmed_open_by_terminal`] and
+/// [`SessionLifecycleStore::confirmed_open_by_terminals`]): a provider hook or
+/// a start-anchored bind proved a real session here.
+fn is_confirmed(r: &TerminalSessionRecord) -> bool {
+    r.confirmed_at.is_some()
 }
 
 /// Is `r` held open for an account choice at `now_ms`? An `open`, unfinished
@@ -7649,6 +7776,7 @@ pub(crate) fn test_open_record(id: &str) -> TerminalSessionRecord {
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     }
 }
 
@@ -7884,6 +8012,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -7912,6 +8041,59 @@ mod tests {
         let mut m: HashMap<String, TerminalSessionRecord> = serde_json::from_slice(&raw).unwrap();
         edit(&mut m);
         std::fs::write(path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+    }
+
+    /// `records_where_checked` clones exactly the records its predicate
+    /// accepts, open or closed. A rejected record never appears, an accepted
+    /// CLOSED one does, and a keep-all predicate agrees with `all_records`. On
+    /// a poisoned lock it answers `Err(RegistryUnavailable)` — never the empty
+    /// `Vec` that reads as "no record" — whatever the predicate.
+    #[test]
+    fn records_where_checked_returns_exactly_the_accepted_records() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        store.record_open(rec("live"));
+        store.record_open(rec("gone"));
+        store.record_open(rec("kept-closed"));
+        store.record_close("gone", "pty-exit");
+        store.record_close("kept-closed", "pty-exit");
+
+        let mut ids: Vec<String> = store
+            .records_where_checked(|r| r.state == "open" || r.claude_session_id == "kept-closed")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["kept-closed".to_string(), "live".to_string()]);
+
+        let mut every: Vec<String> = store
+            .records_where_checked(|_| true)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        every.sort();
+        let mut all: Vec<String> = store
+            .all_records()
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        all.sort();
+        assert_eq!(every, all);
+        assert_eq!(every.len(), 3);
+        assert!(store.records_where_checked(|_| false).unwrap().is_empty());
+
+        store.poison_for_test();
+        assert!(matches!(
+            store.records_where_checked(|_| true),
+            Err(RegistryUnavailable)
+        ));
+        assert!(matches!(
+            store.records_where_checked(|_| false),
+            Err(RegistryUnavailable)
+        ));
     }
 
     /// `get_checked` keeps apart what `get` collapses: a record, no record,
@@ -12644,6 +12826,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -15848,6 +16031,7 @@ mod gate_continuation_tests {
             gate_id: Some(GATE.to_string()),
             gate_consuming_device_id: Some(DEVICE.to_string()),
             gate_bound_boot_ms: Some(boot),
+            gate_dispatched_at: None,
             ..old_row()
         }
     }
@@ -15901,6 +16085,60 @@ mod gate_continuation_tests {
         assert_eq!(got.gate_id.as_deref(), Some(GATE));
         assert_eq!(got.gate_consuming_device_id.as_deref(), Some(DEVICE));
         assert_eq!(got.gate_bound_boot_ms, Some(5_000));
+    }
+
+    /// The dispatch episode travels with the gate binding: it survives a
+    /// gate-less re-record and a restart, a REBIND of the gate replaces it
+    /// (even with `None`), and the runner-restart report carries it so coord's
+    /// stale-episode guard can refuse a late report (post-merge follow-up to
+    /// qontinui-runner#3548).
+    #[test]
+    fn gate_episode_is_sticky_with_the_binding_and_rides_the_restart_report() {
+        const EPISODE: &str = "2026-12-01T10:00:00.123456Z";
+        let (dir, s) = store();
+        let csid = old_row().claude_session_id;
+        s.record_open(TerminalSessionRecord {
+            gate_dispatched_at: Some(EPISODE.to_string()),
+            ..gate_row(5_000)
+        });
+        // Gate-less re-record (session-open hook / restore): kept.
+        s.record_open(old_row());
+        assert_eq!(
+            s.get(&csid).unwrap().gate_dispatched_at.as_deref(),
+            Some(EPISODE)
+        );
+        // Durable across a restart.
+        drop(s);
+        let s = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let got = s.get(&csid).unwrap();
+        assert_eq!(got.gate_dispatched_at.as_deref(), Some(EPISODE));
+
+        // The runner-restart report names it.
+        let report = runner_restart_unreported_report(&closed(got, "no-terminal"), 10_000)
+            .expect("must report");
+        assert_eq!(report.dispatched_at.as_deref(), Some(EPISODE));
+
+        // A rebind of the gate that knows no episode must NOT inherit the old
+        // binding's: a stale episode would get a real report refused.
+        s.record_open(gate_row(6_000));
+        assert_eq!(s.get(&csid).unwrap().gate_dispatched_at, None);
+    }
+
+    /// A released gate identity takes its episode with it.
+    #[test]
+    fn release_gate_identity_drops_the_episode() {
+        let (_dir, s) = store();
+        let csid = old_row().claude_session_id;
+        let boot = 10_000;
+        s.record_open(TerminalSessionRecord {
+            gate_dispatched_at: Some("e1".to_string()),
+            ..gate_row(boot)
+        });
+        s.record_close(&csid, "no-terminal");
+        assert!(s.release_gate_identity(&csid, boot));
+        let got = s.get(&csid).unwrap();
+        assert_eq!(got.gate_id, None);
+        assert_eq!(got.gate_dispatched_at, None);
     }
 
     // (c)
@@ -16172,3 +16410,26 @@ mod gate_continuation_tests {
 #[cfg(test)]
 #[path = "session_lifecycle_store_sync_zone_tests.rs"]
 mod sync_zone_tests;
+
+#[cfg(test)]
+mod claude_chosen_name_source_tests {
+    use super::is_claude_chosen_name_source;
+
+    /// Claude's own naming is `derived` (cwd) or `auto` (AI title); a `/rename`
+    /// (`user`, or the old CLI's absent key) and anything unrecognized is not.
+    #[test]
+    fn derived_and_auto_are_claude_chosen_and_nothing_else_is() {
+        for (raw, claude) in [
+            (Some("derived"), true),
+            (Some("auto"), true),
+            (Some(" auto "), true),
+            (Some("user"), false),
+            (Some("operator"), false),
+            (Some("something-new"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(is_claude_chosen_name_source(raw), claude, "{raw:?}");
+        }
+    }
+}

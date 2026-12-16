@@ -139,7 +139,9 @@ observes = [
 
 [[targets]]
 # Clippy (windows): pnpm build (dist for generate_context!; vite.config.ts
-# imports scripts/frontend-provenance.mjs) + cargo clippy --all-targets.
+# imports scripts/frontend-provenance.mjs) + cargo clippy --all-targets + the
+# windows release-profile sidecar build (`npm run bundle:profile-sidecar`,
+# scripts/bundle-profile-sidecar.mjs; moved here off test-windows).
 # Whole tree: the vite build's Tailwind scan (header).
 name = "clippy-windows"
 observes = [
@@ -192,9 +194,18 @@ observes = [
 ]
 
 [[targets]]
-# security: cargo audit over Cargo.lock — global.
+# security: cargo audit over Cargo.lock, and the pnpm audit gate over
+# package.json + pnpm-lock.yaml (all global), plus the gate's script, its
+# unit tests and its waivers file.
 name = "security"
-observes = ["Cargo.lock"]
+observes = [
+  "Cargo.lock",
+  "package.json",
+  "pnpm-lock.yaml",
+  "scripts/ci-pnpm-audit-gate.mjs",
+  "scripts/__tests__/ci-pnpm-audit-gate.test.mjs",
+  "scripts/pnpm-audit-waivers.json",
+]
 
 [[targets]]
 # route: runner-pool routing for the test job.
@@ -223,18 +234,53 @@ observes = [
 name = "holder-changes"
 observes = [".qontinui/ci-targets.toml"]
 
+[[targets]]
+# windows-scope (R19 shadow): decides whether `test (windows-latest)` could be
+# deferred on a merge candidate. Its RESULT is always success (the script
+# exits 0); what it observes is its own script and rules file. The changed
+# paths it classifies are inputs to its output, not to its pass/fail.
+name = "windows-scope"
+observes = ["scripts/ci/windows_scope.py", "scripts/ci/windows-relevance.toml"]
+
+[[targets]]
+# windows-deferral-selftest: the hermetic tests of the deferral selector and
+# the main backstop check.
+name = "windows-deferral-selftest"
+observes = [
+  "scripts/ci/windows_scope.py",
+  "scripts/ci/windows-relevance.toml",
+  "scripts/ci/windows_backstop_check.py",
+  "scripts/tests/test_windows_scope.py",
+  "scripts/tests/test_windows_backstop_check.py",
+]
+
+[[targets]]
+# windows-backstop-check: main-push only. Reds main when the deferred Windows
+# test leg failed while its paired lanes passed and a deferred land is in the
+# window (an escape candidate). It reads the legs' results, not code, so what
+# it observes is its own script and the selector module it loads.
+name = "windows-backstop-check"
+observes = [
+  "scripts/ci/windows_backstop_check.py",
+  "scripts/ci/windows_scope.py",
+  "scripts/ci/windows-relevance.toml",
+]
+
 # ---------------------------------------------------------------------------
 # Unfiltered companion workflows
 # ---------------------------------------------------------------------------
 
 [[targets]]
 # ci-integrity (pull_request_target, paths .github/workflows/**,
-# .github/actions/**, scripts/check_untimed_subprocess.py).
+# .github/actions/**, scripts/check_untimed_subprocess.py,
+# scripts/ci-pnpm-audit-gate.mjs and its unit tests).
 name = "ci-integrity:guard-gating-workflows"
 observes = [
   ".github/workflows/**",
   ".github/actions/**",
   "scripts/check_untimed_subprocess.py",
+  "scripts/ci-pnpm-audit-gate.mjs",
+  "scripts/__tests__/ci-pnpm-audit-gate.test.mjs",
 ]
 
 [[targets]]
@@ -276,7 +322,8 @@ observes = [
 ]
 
 [[targets]]
-# bot-owned-paths-selftest (unfiltered): the script's own test suite.
+# bot-owned-paths-selftest: the script's own test suite; its `paths:` filter
+# (pull_request only; push is unfiltered) is exactly this list.
 name = "bot-owned-paths-selftest"
 observes = [
   "scripts/ci/bot-owned-paths.sh",
@@ -357,7 +404,11 @@ observes = [
   "python-bridge/**",
   "src-tauri/src/**",
   # pytest runs from python-bridge/ (working-directory), so its tests are
-  # python-bridge/tests/*, already under python-bridge/**.
+  # python-bridge/tests/*, already under python-bridge/**. The bridge-suite
+  # job also installs the qontinui, multistate and qontinui-schemas siblings
+  # (other repos, outside this map).
+  "scripts/ci/assert-venv-matches-lock.py",
+  "scripts/ci/test_assert_venv_matches_lock.py",
   ".github/workflows/python-executor-command-table.yml",
 ]
 

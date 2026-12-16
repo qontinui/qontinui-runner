@@ -13,7 +13,7 @@ use crate::session::pane_store::{PaneKey, PaneSessionStore, TerminalCoordBinding
 use crate::session::session_lifecycle_store::{
     CloseOutcome, SessionLifecycleStore, TerminalSessionRecord,
 };
-use crate::session::{Intent, SessionKind, SessionRegistry};
+use crate::session::{Intent, ResumePin, SessionKind, SessionRegistry};
 use crate::terminal::visibility::VisibilityTier;
 use crate::terminal::{strip_ansi, TerminalManager};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -150,6 +150,15 @@ fn wait_until(bound: std::time::Duration, ready: impl Fn() -> bool) -> bool {
     }
 }
 
+/// The [`ResumePin`] an adopted pane's resumed row is keyed by: the id its
+/// terminal's CONFIRMED lifecycle record names, else its spawn pin, unconfirmed.
+fn adopted_resume_pin(confirmed: Option<String>, spawn_pin: &str) -> ResumePin {
+    match confirmed {
+        Some(id) => ResumePin::Confirmed(id),
+        None => ResumePin::Unconfirmed(spawn_pin.to_string()),
+    }
+}
+
 /// [`rebind_adopted_coord_session`] wired to this app: the registry and pane
 /// store from managed state, `resume_external` blocked on from the boot
 /// sweep's plain OS thread. The sweep can adopt before `setup()` has managed
@@ -199,11 +208,21 @@ pub(crate) fn rebind_adopted_terminal(
     let resume_claim: std::cell::RefCell<Option<crate::session::pane_store::ResumeClaim>> =
         std::cell::RefCell::new(None);
     let resume_registry = registry.clone();
-    // Re-key the resumed row to the harness session id this pane's process was
-    // pinned to at spawn, exactly as `terminal_create`'s resume arm does (plan
+    // Re-key the resumed row to the harness session id this pane's process
+    // runs (plan
     // 2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row,
-    // Phase 2): the adopted pane runs the very same process.
-    let pinned_session_id = Some(session.pinned_session_id().to_string());
+    // Phase 2): the adopted pane runs the very same process, so a CONFIRMED
+    // lifecycle record on this terminal (a SessionStart hook fired, or a
+    // start-anchored bind proved it) names that id. With none, the spawn pin is
+    // UNCONFIRMED — a `claude --resume <id>` typed into the pane runs `<id>`,
+    // and the pin is a phantom — so the resumed row is not re-keyed to it.
+    let pinned_session_id = Some(adopted_resume_pin(
+        app_handle
+            .try_state::<Arc<SessionLifecycleStore>>()
+            .and_then(|store| store.find_confirmed_open_by_terminal(terminal_id))
+            .map(|rec| rec.claude_session_id),
+        session.pinned_session_id(),
+    ));
     // The boot sweep runs on its own OS thread, and the wiring needs a tokio
     // runtime: the exit hook captures its handle, and the output pipe is a
     // tokio task.
@@ -707,9 +726,12 @@ pub fn terminal_write(
 /// frontend's xterm.js `onTitleChange` handler (see
 /// `components/terminal/ZoneGrid.tsx`) invokes this whenever it
 /// observes a new OSC 0/2 title in a `terminal-output` paint. The
-/// runner mirrors the new title onto `TerminalSession.title` and emits
-/// a `terminal-title-changed` event so other webview windows / WS
-/// subscribers stay consistent.
+/// runner stores it as `TerminalSession::activity_title` and emits a
+/// `terminal-title-changed` event (`{id, activityTitle}`) so other webview
+/// windows / WS subscribers stay consistent. It writes ONLY the activity
+/// title: never `TerminalSession.title` and never the lifecycle record's
+/// `title`, which names the conversation (plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`, D3).
 ///
 #[tauri::command]
 pub fn terminal_set_title(
@@ -1798,6 +1820,7 @@ pub(crate) fn record_session_open(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
     store.record_open(record);
@@ -3803,7 +3826,8 @@ async fn poll_and_record_session<F>(
 ) where
     F: Fn() -> Option<String>,
 {
-    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms) = gate_record_fields(gate);
+    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms, gate_dispatched_at) =
+        gate_record_fields(gate);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(claude_session_id) = resolve() {
@@ -3854,6 +3878,7 @@ async fn poll_and_record_session<F>(
                 gate_id: gate_id.clone(),
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
+                gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
             info!(
@@ -3892,7 +3917,8 @@ pub(crate) fn record_pinned_session_open(
     provider: String,
     gate: Option<GateIdentity>,
 ) {
-    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms) = gate_record_fields(gate);
+    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms, gate_dispatched_at) =
+        gate_record_fields(gate);
     // D1 account stamp at spawn. The runner genuinely knows the ACCOUNT here —
     // it just placed `config_dir` into the PTY env — so derive the label +
     // wrapper from it rather than waiting on the live registry. It does NOT
@@ -3957,6 +3983,7 @@ pub(crate) fn record_pinned_session_open(
         gate_id,
         gate_consuming_device_id,
         gate_bound_boot_ms,
+        gate_dispatched_at,
     });
     info!(
         terminal_id = %terminal_id,
@@ -3971,19 +3998,24 @@ pub(crate) fn record_pinned_session_open(
     }
 }
 
-/// The three durable gate fields for a record written by THIS process (plan
+/// The durable gate fields for a record written by THIS process (plan
 /// `2026-10-03-a-runner-crash-leaves-its-continuations-spawned-forever-…` D1):
-/// the gate id, the CONSUMING device id, and this process's boot instant as
-/// the generation that bound them. All `None` for a non-gate spawn — which the
-/// sticky merge reads as "keep whatever is stored".
-fn gate_record_fields(gate: Option<GateIdentity>) -> (Option<String>, Option<String>, Option<i64>) {
+/// the gate id, the CONSUMING device id, this process's boot instant as the
+/// generation that bound them, and the dispatch episode the claim remembered
+/// (`continuation_outcome_outbox::peek_episode`, read without taking it from
+/// the PTY exit fallback). All `None` for a non-gate spawn — which the sticky
+/// merge reads as "keep whatever is stored".
+type GateRecordFields = (Option<String>, Option<String>, Option<i64>, Option<String>);
+
+fn gate_record_fields(gate: Option<GateIdentity>) -> GateRecordFields {
     match gate {
         Some(g) => (
             Some(g.gate_id.to_string()),
             Some(g.consuming_device_id.to_string()),
             Some(crate::session::tracking_health::primary_boot_unix_millis_or_init()),
+            crate::session::continuation_outcome_outbox::peek_episode(g.gate_id),
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     }
 }
 
@@ -4020,6 +4052,20 @@ pub(crate) fn adopt_restored_continuation_at(
 ) -> Option<(String, uuid::Uuid, Option<uuid::Uuid>)> {
     let (terminal_id, gate_id, consuming_device_id) =
         store.adopt_restored_gate(claude_session_id, current_boot_ms)?;
+    // Seed the in-memory episode book from the durable record, so this
+    // generation's PTY exit fallback (which takes the episode in
+    // `ExitedContinuation::left_live`) names the episode the crashed
+    // generation claimed under. Only an EMPTY book slot is filled: an entry
+    // already there is THIS process's own (newer) claim of the gate, which
+    // the older durable episode must not overwrite.
+    if crate::session::continuation_outcome_outbox::peek_episode(gate_id).is_none() {
+        if let Some(episode) = store
+            .get(claude_session_id)
+            .and_then(|rec| rec.gate_dispatched_at)
+        {
+            crate::session::continuation_outcome_outbox::remember_episode(gate_id, Some(&episode));
+        }
+    }
     crate::agent_runtime::register_restored_continuation(
         terminal_id.clone(),
         gate_id,
@@ -4433,6 +4479,22 @@ mod adoption_coord_tests {
 mod tests {
     use super::*;
     use crate::terminal::graceful_exit::PaneProcesses;
+
+    /// An adopted pane's resumed row is re-keyed only to an id a CONFIRMED
+    /// lifecycle record names; with none the spawn pin is unconfirmed (a typed
+    /// `claude --resume <id>` keeps `<id>`, so the pin is a phantom).
+    #[test]
+    fn an_adopted_pane_resumes_with_a_confirmed_pin_only_when_its_record_is_confirmed() {
+        let pin = "cc0dd21b-82e7-4b31-bb8c-7ae6642fdf09";
+        let real = "b354c2e7-b90a-4afd-8933-85f7716fc5d0";
+        assert_eq!(
+            adopted_resume_pin(Some(real.to_string()), pin),
+            ResumePin::Confirmed(real.to_string())
+        );
+        let unconfirmed = adopted_resume_pin(None, pin);
+        assert_eq!(unconfirmed, ResumePin::Unconfirmed(pin.to_string()));
+        assert_eq!(unconfirmed.confirmed(), None);
+    }
 
     /// The Tauri finish door retires the session's nets BEFORE the mark, and
     /// never on an unmark (plan
@@ -4930,6 +4992,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -5327,6 +5390,11 @@ mod tests {
             gate_id: uuid::Uuid::now_v7(),
             consuming_device_id: uuid::Uuid::now_v7(),
         };
+        // The claim remembered its dispatch episode before the spawn.
+        crate::session::continuation_outcome_outbox::remember_episode(
+            gate.gate_id,
+            Some("2026-12-01T10:00:00.123456Z"),
+        );
         poll_and_record_session(
             store.clone(),
             || Some("resolved-gate-sess".to_string()),
@@ -5350,6 +5418,17 @@ mod tests {
         assert_eq!(
             rec.gate_bound_boot_ms,
             Some(crate::session::tracking_health::primary_boot_unix_millis_or_init())
+        );
+        // The episode is copied onto the durable record (so a restart can
+        // still name it) WITHOUT being taken from the exit fallback.
+        assert_eq!(
+            rec.gate_dispatched_at.as_deref(),
+            Some("2026-12-01T10:00:00.123456Z")
+        );
+        assert_eq!(
+            crate::session::continuation_outcome_outbox::take_episode(gate.gate_id).as_deref(),
+            Some("2026-12-01T10:00:00.123456Z"),
+            "the record write must peek, not take"
         );
     }
 

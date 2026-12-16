@@ -79,13 +79,14 @@ struct RegistryFile {
     /// the liveness oracle would let the restore path respawn (fork) it.
     name: Option<String>,
     /// How Claude Code arrived at `name`. `"derived"` means *it* invented the
-    /// name from the cwd (`qontinui-root-ec`, `qontinui-coord-88`); an **absent**
-    /// key means an operator `/rename` (or a launch-time name) supplied it.
+    /// name from the cwd (`qontinui-root-ec`, `qontinui-coord-88`) and `"auto"`
+    /// that it generated a title; `"user"`, or an **absent** key on older CLIs,
+    /// means an operator `/rename` (or a launch-time name) supplied it.
     ///
     /// Kept `Option` + `serde(default)` because most rows omit it entirely (12
     /// of the 17 named rows on the operator's box on 2026-07-28), and because a
-    /// future CLI may add further variants. Consumers must treat any value
-    /// other than `"derived"` — including absent — as operator-chosen.
+    /// future CLI may add further variants. Consumers classify it with
+    /// `session_lifecycle_store::is_claude_chosen_name_source`.
     #[serde(default)]
     name_source: Option<String>,
     cwd: Option<String>,
@@ -507,7 +508,7 @@ pub fn read_live_sessions(
 /// to every caller, which is an identity stamp and never a liveness decision.
 ///
 /// When several files name the same id (22 of 80 did on the operator's box),
-/// an OPERATOR-named row wins over a `nameSource: "derived"` one — a `/rename`
+/// an OPERATOR-named row wins over one Claude named itself (`derived`/`auto`) — a `/rename`
 /// is the string the operator actually sees, and letting an auto-name preempt
 /// it is the precedence bug this module's doc comment warns about.
 pub fn find_live_session_by_id(
@@ -541,12 +542,14 @@ pub fn index_live_sessions_by_id(
 
 /// Whether `candidate` replaces `held` for the same id: the first row wins,
 /// and only an operator-named row displaces an already-held one — and only
-/// when what it displaces is a derived auto-name.
+/// when what it displaces is Claude's own name (`derived`/`auto`).
 fn displaces(held: Option<&LiveClaudeSession>, candidate: &LiveClaudeSession) -> bool {
-    let operator_named = candidate.name_source.as_deref() != Some("derived");
+    let claude_chosen = |s: &LiveClaudeSession| {
+        super::session_lifecycle_store::is_claude_chosen_name_source(s.name_source.as_deref())
+    };
     match held {
         None => true,
-        Some(prev) => operator_named && prev.name_source.as_deref() == Some("derived"),
+        Some(prev) => !claude_chosen(candidate) && claude_chosen(prev),
     }
 }
 

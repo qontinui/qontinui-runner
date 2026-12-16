@@ -30,6 +30,19 @@
 //!   door, at create/update (the loud `4xx`, `mcp/scheduler.rs`) and again
 //!   immediately before every spawn (the enforcing check, [`launch`]): a
 //!   policy tightened after a task was registered still stops it.
+//! - **Where it runs.** A `Command` runs on the HOST, as the runner's own
+//!   user, and inherits the runner's environment: neither
+//!   `scheduler_script::spawn_tree` nor [`launch_detached`] clears or sets it.
+//!   The one adjustment is `base_command`'s, through
+//!   `process_helpers::tokio_no_window`: a `git` program gets the
+//!   prompt-proof git env and has repo-local git variables scrubbed.
+//!   Its only guard is the `evaluate_command` check above (`evaluate_policy`).
+//!   It never takes the shell-command door's container path, which that door
+//!   uses when a container executor is available — `try_execute_with_policy`
+//!   with `build_container_security_env` (`commands/shell_commands.rs`); when
+//!   none is, the shell door too falls back to the host shell (`sh -c`, or
+//!   `cmd /C` on Windows). So a `Command` gets no container isolation and no
+//!   container security env.
 //! - **`detach`** (D10): the child is launched outside the runner's
 //!   process-lifetime grouping and recorded as launched, never awaited; its
 //!   `output` and `timeout_seconds` are ignored (nothing is read, nothing is
@@ -70,6 +83,8 @@ pub(crate) struct CommandSpec {
 
 impl CommandSpec {
     /// The spec a stored `Command` task runs with; `None` for any other type.
+    /// Test-only: production builds the spec through [`Self::from_fields`].
+    #[cfg(test)]
     pub(crate) fn from_task(task_name: &str, task: &ScheduledTaskType) -> Option<Self> {
         match task {
             ScheduledTaskType::Command {
@@ -197,8 +212,8 @@ pub(crate) enum CommandTaskRefusal {
     PolicyDenied(String),
 }
 
-/// The policy-free half of [`validate_command_task`]: a blank `program` or an
-/// out-of-range `Tail`. `None` for a well-formed `Command` or any other type.
+/// The policy-free half of [`validate_command_task`]: a blank or padded
+/// `program`, or an out-of-range `Tail`. `None` for a well-formed `Command` or any other type.
 pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTaskRefusal> {
     let ScheduledTaskType::Command {
         program, output, ..
@@ -210,6 +225,13 @@ pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTas
         return Some(CommandTaskRefusal::Invalid(
             "a Command task needs a non-empty program".to_string(),
         ));
+    }
+    // The form trims the program; an API caller may not. A padded name is
+    // exec'd verbatim and fails at every fire, so refuse it at write time.
+    if program.trim() != program {
+        return Some(CommandTaskRefusal::Invalid(format!(
+            "a Command task's program must not have leading or trailing whitespace (got {program:?})"
+        )));
     }
     if let CommandOutput::Tail { bytes } = output {
         if *bytes == 0 || *bytes > CommandOutput::MAX_TAIL_BYTES {
@@ -223,8 +245,8 @@ pub(crate) fn command_shape_error(task: &ScheduledTaskType) -> Option<CommandTas
     None
 }
 
-/// Create/update validation of a `Command` task: a non-blank `program`, a
-/// `Tail` of 1..=4096 bytes, and a command line the current policy allows.
+/// Create/update validation of a `Command` task: a non-blank, unpadded
+/// `program`, a `Tail` of 1..=4096 bytes, and a command line the current policy allows.
 /// Any other task type passes untouched.
 ///
 /// A `detach: true` task is NOT refused for carrying `output` or
@@ -445,12 +467,27 @@ pub(crate) fn classify_command_end(
 
 /// The execution record's message for a detached run: `success` means the
 /// spawn succeeded, and this says the exit was never observed, so a detached
-/// run is never mistaken for an awaited exit 0 in history.
+/// run is never mistaken for an awaited exit 0 in history. The record carries
+/// it as a PREFIX, followed by `; pid=<n>` when the OS reported one, so the
+/// operator can find the process from history.
+///
+/// **Overlap:** nothing awaits a detached child, so the task leaves
+/// `running_tasks` at once and a schedule that fires faster than the child
+/// lives starts a new instance every fire. The pid in each row is how such
+/// instances are found.
 pub(crate) const DETACHED_LAUNCH_MESSAGE: &str = "launched (detached; exit not observed)";
+
+/// [`DETACHED_LAUNCH_MESSAGE`] with the child's pid appended when known.
+pub(crate) fn detached_launch_message(pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!("{DETACHED_LAUNCH_MESSAGE}; pid={pid}"),
+        None => DETACHED_LAUNCH_MESSAGE.to_string(),
+    }
+}
 
 /// Spawn the child outside the runner's process-lifetime grouping and record
 /// the run as LAUNCHED: the completion resolves at once with `success` and the
-/// message [`DETACHED_LAUNCH_MESSAGE`] (so history never shows it as an
+/// message [`detached_launch_message`] (so history never shows it as an
 /// observed exit 0), and the task leaves `running_tasks` as soon as its row is
 /// written. Nothing awaits the child and nothing reads its output (all three
 /// streams are null), so the task's `output` and `timeout_seconds` are ignored.
@@ -496,10 +533,10 @@ fn launch_detached(
         session_id: String::new(),
         workdir: workdir.to_string_lossy().to_string(),
         log_path: None,
-        completion: Box::pin(async {
+        completion: Box::pin(async move {
             RemoteAgentOutcome {
                 success: true,
-                error: Some(DETACHED_LAUNCH_MESSAGE.to_string()),
+                error: Some(detached_launch_message(pid)),
                 exit_code: None,
                 timed_out: false,
                 rate_limited: None,
@@ -565,9 +602,18 @@ pub(crate) fn spawn_detached(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::security::policy::ActionPolicy;
+
+    #[test]
+    fn detached_launch_message_appends_the_pid_only_when_known() {
+        assert_eq!(detached_launch_message(None), DETACHED_LAUNCH_MESSAGE);
+        assert_eq!(
+            detached_launch_message(Some(7)),
+            format!("{DETACHED_LAUNCH_MESSAGE}; pid=7")
+        );
+    }
 
     fn permissive() -> SecurityPolicy {
         SecurityPolicy::permissive()
@@ -657,7 +703,7 @@ mod tests {
         assert!(
             validate_command_task(&task("rm", CommandOutput::default()), &p, "permissive").is_ok()
         );
-        for blank in ["", "   "] {
+        for blank in ["", "   ", " rm", "rm\n"] {
             assert!(matches!(
                 validate_command_task(&task(blank, CommandOutput::default()), &p, "permissive"),
                 Err(CommandTaskRefusal::Invalid(_))
@@ -830,6 +876,7 @@ mod tests {
     async fn timeout_kills_a_grandchild() {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("grandchild.pid");
+        let _reaper = PidFileReaper::new(&pidfile);
         let script = format!("sleep 120 & echo $! > '{}'; wait", pidfile.display());
         let mut s = spec("sh", &["-c", &script]);
         s.timeout = Duration::from_secs(2);
@@ -977,14 +1024,15 @@ mod tests {
         s.output = CommandOutput::Tail { bytes: 4096 };
         let started = std::time::Instant::now();
         let launched = launch(s, &permissive()).await.expect("launch");
+        let mut reaper = PidFileReaper::new(&pidfile);
         assert!(launched.log_path.is_none());
         let out = launched.completion.await;
         assert!(out.success, "{out:?}");
         assert_eq!(out.exit_code, None, "a detach observes no exit");
-        assert_eq!(
-            out.error.as_deref(),
-            Some(DETACHED_LAUNCH_MESSAGE),
-            "a detached run must not read as an awaited exit 0"
+        let msg = out.error.as_deref().unwrap_or_default();
+        assert!(
+            msg.starts_with(DETACHED_LAUNCH_MESSAGE) && msg.contains("; pid="),
+            "a detached run must not read as an awaited exit 0, and names its pid: {msg:?}"
         );
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -999,11 +1047,16 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        reaper.pid = Some(pid);
+        assert!(
+            msg.ends_with(&format!("; pid={pid}")),
+            "the history message names the detached child's own pid: {msg:?} vs {pid}"
+        );
         let alive_now = alive(pid);
         // SAFETY: getsid/getpgid only read the target's ids.
         let (sid, pgid, our_pgid) =
             unsafe { (libc::getsid(pid), libc::getpgid(pid), libc::getpgid(0)) };
-        kill_pid(pid);
+        drop(reaper);
         assert!(alive_now, "the detached child is running");
         assert_eq!(sid, pid, "setsid: the child leads its own session");
         assert_ne!(pgid, our_pgid, "the child left the runner's process group");
@@ -1055,7 +1108,7 @@ mod tests {
         !alive(pid)
     }
 
-    fn kill_pid(pid: i32) {
+    pub(crate) fn kill_pid(pid: i32) {
         #[cfg(unix)]
         // SAFETY: best-effort cleanup of a process this test started.
         unsafe {
@@ -1074,6 +1127,170 @@ mod tests {
                 CloseHandle(h);
             }
         }
+    }
+
+    /// Kills a test's long-lived child when the guard drops, pass or panic, so
+    /// a failing assert before the test's own kill leaves no sleeper behind.
+    /// The pid comes from `pid` once the test has read it, else from
+    /// `pidfile`, which the test's own child writes (each in a per-test
+    /// `TempDir`, so a stale or foreign pid is never read). A detached child
+    /// writes its pidfile only AFTER `launch` returns, so on unwind with no
+    /// pid and no pidfile yet the guard polls for it for up to 10 s; a passing
+    /// test pays nothing. The shape of [`Cleanup`].
+    #[cfg(unix)]
+    pub(crate) struct PidFileReaper {
+        pub(crate) pidfile: std::path::PathBuf,
+        pub(crate) pid: Option<i32>,
+    }
+
+    #[cfg(unix)]
+    impl PidFileReaper {
+        pub(crate) fn new(pidfile: impl Into<std::path::PathBuf>) -> Self {
+            Self {
+                pidfile: pidfile.into(),
+                pid: None,
+            }
+        }
+
+        fn read_pid(&self) -> Option<i32> {
+            std::fs::read_to_string(&self.pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PidFileReaper {
+        fn drop(&mut self) {
+            let mut pid = self.pid.or_else(|| self.read_pid());
+            if pid.is_none() && std::thread::panicking() {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while pid.is_none() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                    pid = self.read_pid();
+                }
+            }
+            if let Some(pid) = pid.filter(|p| *p > 0 && alive(*p) && runs_sleep(*p)) {
+                kill_pid(pid);
+            }
+        }
+    }
+
+    /// Whether `pid` is still one of the processes a reaper is armed against:
+    /// a `sleep` (its `argv[0]` basename), or the `sh -c` wrapper that will
+    /// `exec sleep`, before the exec. A pid recycled after the test's child
+    /// died belongs to some other process, which this check leaves alone.
+    /// The command line comes from `/proc` on Linux, else from `ps`.
+    #[cfg(unix)]
+    fn runs_sleep(pid: i32) -> bool {
+        let argv: Vec<String> = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(raw) => raw
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect(),
+            Err(_) => match std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "args="])
+                .output()
+            {
+                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
+                _ => return false,
+            },
+        };
+        let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
+        match argv.first().map(|a| base(a)).as_deref() {
+            Some("sleep") => true,
+            Some("sh") => argv.join(" ").contains("exec sleep"),
+            _ => false,
+        }
+    }
+
+    /// The guard kills: a sleeper whose pid is only in the pidfile is gone
+    /// once the guard drops.
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_kills_the_pidfile_sleeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "echo $$ > '{p}.tmp' && mv '{p}.tmp' '{p}'; exec sleep 120",
+                p = pidfile.display()
+            ))
+            .spawn()
+            .unwrap();
+        // `exec sleep` keeps the sh's pid, so this backstop kills the sleeper
+        // if any step below panics.
+        let _backstop = PidFileReaper {
+            pidfile: dir.path().join("unused"),
+            pid: Some(child.id() as i32),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !pidfile.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(alive(pid), "the sleeper is running before the drop");
+        drop(PidFileReaper::new(&pidfile));
+        assert!(
+            wait_gone(pid, Duration::from_secs(10)),
+            "the guard left {pid} running"
+        );
+        let _ = child.wait();
+    }
+
+    /// A guard dropped while panicking, BEFORE the child has written its
+    /// pidfile, waits for the pidfile and still kills the child.
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_on_panic_waits_for_a_late_pidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "sleep 1; echo $$ > '{p}.tmp' && mv '{p}.tmp' '{p}'; exec sleep 120",
+                p = pidfile.display()
+            ))
+            .spawn()
+            .unwrap();
+        let _backstop = PidFileReaper {
+            pidfile: dir.path().join("unused"),
+            pid: Some(child.id() as i32),
+        };
+        assert!(!pidfile.exists(), "the pidfile must not exist yet");
+        let guard_pidfile = pidfile.clone();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = PidFileReaper::new(guard_pidfile);
+            panic!("an assert failed before the test's own kill");
+        }));
+        assert!(unwound.is_err());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("the guard returned only after the pidfile appeared")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_gone(pid, Duration::from_secs(10)),
+            "the guard left {pid} running"
+        );
+        let _ = child.wait();
+    }
+
+    /// A guard over a pidfile that never appears drops without panicking.
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_over_an_absent_pidfile_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(PidFileReaper::new(dir.path().join("never")));
     }
 
     /// A long-lived, quiet program to spawn in the detach probe.

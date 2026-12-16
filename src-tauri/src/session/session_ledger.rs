@@ -311,6 +311,10 @@ pub fn display_name(
     }
     let name = nonblank(session_name);
     let title = nonblank(title);
+    // Only the cwd-DERIVED name (`repo-3f`) falls behind the tab title. This is
+    // deliberately NOT `is_claude_chosen_name_source`: an `auto` name is an AI
+    // title ("Free space on disk"), more telling than a tab title that is
+    // usually just "claude", so it keeps its place ahead of the title.
     let preferred = if name_source == Some(NAME_SOURCE_DERIVED) {
         title.or(name)
     } else {
@@ -2428,6 +2432,11 @@ mod tests {
             display_name(Some("repo-3f"), Some("derived"), None, id),
             "repo-3f"
         );
+        // An AI title (`auto`) keeps its place ahead of the tab title.
+        assert_eq!(
+            display_name(Some("Free space on disk"), Some("auto"), Some("tab"), id),
+            "Free space on disk"
+        );
         assert_eq!(display_name(Some("  "), None, Some("tab"), id), "tab");
         assert_eq!(display_name(None, None, Some(" "), id), "claude 01234567");
     }
@@ -2679,6 +2688,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 

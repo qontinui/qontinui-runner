@@ -126,6 +126,22 @@ fn timeout_minutes(step: &serde_yaml::Value, name: &str) -> u64 {
         })
 }
 
+/// A mapping's keys, sorted, with a non-string key rendered rather than
+/// dropped (so it fails a comparison instead of vanishing from it). A value
+/// that is not a mapping has no keys.
+fn sorted_keys(v: &serde_yaml::Value) -> Vec<String> {
+    let mut keys: Vec<String> = v
+        .as_mapping()
+        .map(|m| {
+            m.keys()
+                .map(|k| k.as_str().map_or_else(|| format!("{k:?}"), str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
 fn run_body(step: &serde_yaml::Value, name: &str) -> String {
     step.get("run")
         .and_then(|r| r.as_str())
@@ -246,14 +262,18 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     // workspace member: a bare `cargo test --no-run` from `src-tauri` builds
     // only `qontinui-runner`'s tests, so the kernel's would never run in the
     // required job nor reach the ingest. So is the interim host CLI built on
-    // it (same plan, Phase 40). All three packages are named, each as a whole
-    // token: `-p session-lifecycle` is a prefix of `-p session-lifecycle-cli`,
-    // so a substring test would let the kernel's name go missing unnoticed.
+    // it (same plan, Phase 40), and so is the spec-check crate (plan
+    // 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass,
+    // Phase 1c), whose verdict tests ran in no CI job before it was named.
+    // Every package is named, each as a whole token: `-p session-lifecycle`
+    // is a prefix of `-p session-lifecycle-cli`, so a substring test would
+    // let the kernel's name go missing unnoticed.
     let build_tokens: Vec<&str> = build_run.split_whitespace().collect();
     for package in [
         "-p qontinui-runner",
         "-p session-lifecycle",
         "-p session-lifecycle-cli",
+        "-p qontinui-spec-check",
     ] {
         let name = package.trim_start_matches("-p ");
         assert!(
@@ -2064,51 +2084,45 @@ fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
     }
 }
 
-/// The CI Tauri dev build skips only the frontend rebuild in tauri.conf.json's
-/// `beforeBuildCommand` (plan
+/// The sidecar release build runs once per OS on every merge candidate, as its
+/// own step (plan
+/// `2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build`
+/// Phase 1, after plan
 /// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests` Phase 1).
-/// The hook is `npm run build && npm run bundle:profile-sidecar`. Its first half
-/// rebuilt the frontend `Build frontend` already built in the same job, so it
-/// goes. Its second half stays: `--no-bundle` never reads the three sidecars it
-/// builds, but its `cargo build --release` is ci.yml's only release-profile
-/// compile of the runner lib, two CLI bins and the pty holder, and the only one
-/// a merge candidate runs, so dropping it would narrow the gate. Four things
-/// must hold together:
 ///
-/// 1. the build step passes the CI config file (and still `--no-bundle`);
-/// 2. that file's hook is tauri.conf.json's hook minus `npm run build` and
-///    nothing else, so a change to either hook re-opens this decision here;
-/// 3. `Build frontend` precedes the build in the same job, so the embedded
-///    `dist/` is real (`refuse_unbuilt_embedded_frontend` refuses a stub anyway);
-/// 4. a step after it proves the build wrote a fresh, non-empty exe, since the
-///    Windows contract smoke runs that exe.
+/// tauri.conf.json's `beforeBuildCommand` is `npm run build && npm run
+/// bundle:profile-sidecar`. CI's Tauri dev build EMPTIES it: the frontend
+/// rebuild duplicated `Build frontend`, and the sidecar build's
+/// `cargo build --release` (ci.yml's only release-profile compile of the runner
+/// lib, two CLI bins and the pty holder) moved to an explicit step: on ubuntu in
+/// the shared `test` step list (Linux-gated), on windows in `Clippy (windows)`,
+/// off `test (windows-latest)`'s critical path.
+///
+/// That move is not a narrowing only because `clippy-windows` runs whenever
+/// `test-windows` does: same `needs` set, same `if`, same `runs-on`, and both
+/// are required contexts. Together with
+/// `every_windows_leg_waits_on_route_windows_and_is_never_skipped`, this is the
+/// union-equality certificate. Each of these reds the test: deleting the
+/// `clippy-windows` step, dropping the Linux `if` (windows would run it twice),
+/// restoring the old hook, or changing `clippy-windows`' `if`.
+///
+/// It keeps the previous test's other assertions: the build step passes the CI
+/// config and `--no-bundle`; `Build frontend` precedes it, so the embedded
+/// `dist/` is real; and a step directly after it proves the build wrote a
+/// fresh, non-empty exe, since the Windows contract smoke runs that exe.
 #[test]
-fn the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild() {
+fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
     const TAURI_BUILD: &str = "Build Tauri app (development)";
     const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
     const CI_CONFIG: &str = "src-tauri/tauri.ci.conf.json";
-    const FRONTEND_REBUILD: &str = "npm run build";
+    const SIDECAR_STEP: &str = "Release-profile build of the sidecar bins";
     const SIDECAR_BUILD: &str = "npm run bundle:profile-sidecar";
+    const CLIPPY: &str = "Clippy check";
 
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
 
-    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
-    let invocation = build
-        .lines()
-        .find(|l| l.contains("tauri build"))
-        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
-    assert!(
-        invocation.contains(&format!("--config {CI_CONFIG}")),
-        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
-         tauri.conf.json's whole `beforeBuildCommand`, including a second frontend \
-         build of the `dist/` this job already built. Got: {invocation}"
-    );
-    assert!(
-        invocation.contains("--no-bundle"),
-        "the frontend rebuild is skippable only because nothing bundles: `--no-bundle` must stay. Got: {invocation}"
-    );
-
+    // 1. The hooks: CI's is empty, the release bundle's still builds sidecars.
     let hook_of = |rel: &str| -> String {
         let path = repo_root().join(rel);
         let text = std::fs::read_to_string(&path)
@@ -2121,33 +2135,168 @@ fn the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild() {
             .unwrap_or_else(|| panic!("{rel} sets no string `build.beforeBuildCommand`"))
             .to_string()
     };
-    let full_hook = hook_of("src-tauri/tauri.conf.json");
-    let full_parts: Vec<&str> = full_hook.split("&&").map(str::trim).collect();
-    assert!(
-        full_parts.contains(&FRONTEND_REBUILD) && full_parts.contains(&SIDECAR_BUILD),
-        "tauri.conf.json's `beforeBuildCommand` changed ({full_hook:?}); decide again what \
-         {CI_CONFIG}'s hook must keep, then update this test"
-    );
-    let expected = full_parts
-        .iter()
-        .copied()
-        .filter(|part| *part != FRONTEND_REBUILD)
-        .collect::<Vec<_>>()
-        .join(" && ");
     assert_eq!(
         hook_of(CI_CONFIG),
-        expected,
-        "{CI_CONFIG} must keep every part of tauri.conf.json's hook except `{FRONTEND_REBUILD}`: \
-         `{SIDECAR_BUILD}` is ci.yml's only release-profile compile and a merge candidate's \
-         only one, so dropping it narrows the gate"
+        "",
+        "{CI_CONFIG}'s `beforeBuildCommand` must be empty: the sidecar release build runs as \
+         its own step (`{SIDECAR_STEP}`), and keeping it in the hook too would run it on the \
+         windows test leg's critical path again"
+    );
+    let full_hook = hook_of("src-tauri/tauri.conf.json");
+    assert!(
+        full_hook.contains(SIDECAR_BUILD),
+        "tauri.conf.json's `beforeBuildCommand` ({full_hook:?}) must still run \
+         `{SIDECAR_BUILD}`: release.yml's bundle reads the sidecars it writes"
     );
 
+    // 2. The Tauri build still uses the CI config and does not bundle.
+    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
+    let invocation = build
+        .lines()
+        .find(|l| l.contains("tauri build"))
+        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
+    assert!(
+        invocation.contains(&format!("--config {CI_CONFIG}")),
+        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
+         tauri.conf.json's whole `beforeBuildCommand` (a second frontend build and a third \
+         copy of the sidecar release build). Got: {invocation}"
+    );
+    assert!(
+        invocation.contains("--no-bundle"),
+        "nothing in CI bundles, so nothing reads the sidecars there: `--no-bundle` must stay. \
+         Got: {invocation}"
+    );
+
+    // 3. The ubuntu half: once, Linux-gated, before the Tauri build.
+    let named = |steps: &[serde_yaml::Value]| {
+        steps
+            .iter()
+            .filter(|s| step_name(s) == Some(SIDECAR_STEP))
+            .count()
+    };
+    assert_eq!(
+        named(&steps),
+        1,
+        "job `test` must carry `{SIDECAR_STEP}` exactly once"
+    );
+    let ubuntu = find_step(&steps, SIDECAR_STEP);
+    assert_eq!(
+        ubuntu.get("if").and_then(|v| v.as_str()),
+        Some("runner.os == 'Linux'"),
+        "`{SIDECAR_STEP}` in the shared `test` step list must be gated exactly \
+         `runner.os == 'Linux'`: test-windows reuses that list, and its windows copy runs \
+         in `Clippy (windows)`, so an ungated step would build it twice on windows and put \
+         it back on the windows leg's critical path"
+    );
+    assert!(
+        command_lines(ubuntu, SIDECAR_STEP).contains(SIDECAR_BUILD),
+        "`{SIDECAR_STEP}` in job `test` must run `{SIDECAR_BUILD}`"
+    );
+    assert!(
+        position(&steps, SIDECAR_STEP) < position(&steps, TAURI_BUILD),
+        "`{SIDECAR_STEP}` must come before `{TAURI_BUILD}`"
+    );
+
+    // 4. The windows half: once, ungated, after clippy.
+    let clippy_steps = job_steps(&doc, "clippy-windows");
+    assert_eq!(
+        named(&clippy_steps),
+        1,
+        "job `clippy-windows` must carry `{SIDECAR_STEP}` exactly once: it is the windows \
+         copy of ci.yml's only release-profile compile"
+    );
+    let windows = find_step(&clippy_steps, SIDECAR_STEP);
+    assert!(
+        windows.get("if").is_none(),
+        "`{SIDECAR_STEP}` in `clippy-windows` must carry no `if`: that job is windows-only, \
+         and any condition can skip the only windows release-profile compile"
+    );
+    assert!(
+        command_lines(windows, SIDECAR_STEP).contains(SIDECAR_BUILD),
+        "`{SIDECAR_STEP}` in `clippy-windows` must run `{SIDECAR_BUILD}`"
+    );
+    assert!(
+        position(&clippy_steps, CLIPPY) < position(&clippy_steps, SIDECAR_STEP),
+        "`{SIDECAR_STEP}` must come after `{CLIPPY}` in `clippy-windows`"
+    );
+
+    // 5. clippy-windows runs whenever test-windows does: same needs SET (one
+    //    spells it as a list, the other as a string, so normalize as
+    //    `every_windows_leg_waits_on_route_windows_and_is_never_skipped` does),
+    //    same `if`, byte-identical `runs-on`.
+    let job = |name: &str| -> serde_yaml::Value {
+        doc.get("jobs")
+            .and_then(|j| j.get(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("ci.yml has no job `{name}`"))
+    };
+    let needs_set = |name: &str| -> std::collections::BTreeSet<String> {
+        match job(name).get("needs") {
+            Some(serde_yaml::Value::String(one)) => [one.clone()].into_iter().collect(),
+            Some(serde_yaml::Value::Sequence(many)) => many
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Default::default(),
+        }
+    };
+    let field = |name: &str, key: &str| -> String {
+        job(name)
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("job `{name}` has no string `{key}`"))
+            .to_string()
+    };
+    // Not vacuous: an absent or mapping-shaped `needs` reads as the empty set,
+    // which two jobs could otherwise share.
+    for name in ["clippy-windows", "test-windows"] {
+        assert!(
+            needs_set(name).contains("route-windows"),
+            "`{name}` must `needs: route-windows` (found {:?})",
+            needs_set(name)
+        );
+    }
+    assert_eq!(
+        needs_set("clippy-windows"),
+        needs_set("test-windows"),
+        "`clippy-windows` and `test-windows` must `needs` the same jobs, or one can run \
+         without the other and the windows release-profile compile drops off that run"
+    );
+    assert_eq!(
+        field("clippy-windows", "if"),
+        field("test-windows", "if"),
+        "`clippy-windows` and `test-windows` must carry the same `if`, or one can be skipped \
+         while the other runs"
+    );
+    assert_eq!(
+        field("clippy-windows", "runs-on"),
+        field("test-windows", "runs-on"),
+        "`clippy-windows` and `test-windows` must have byte-identical `runs-on`"
+    );
+
+    // 6. Both windows jobs, and the ubuntu leg, are required contexts.
+    let contributing =
+        std::fs::read_to_string(repo_root().join("CONTRIBUTING.md")).expect("read CONTRIBUTING.md");
+    for context in [
+        "test (ubuntu-22.04)",
+        "test (windows-latest)",
+        "Clippy (windows)",
+    ] {
+        assert!(
+            contributing
+                .lines()
+                .any(|l| l.trim() == format!("- `{context}`")),
+            "CONTRIBUTING.md's `main-merge-gates` ruleset list must name `{context}`: the \
+             release-profile compile is evidence only in a REQUIRED job"
+        );
+    }
+
+    // 7. Retained: frontend before the build, exe freshness check after it.
     assert!(
         position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
-        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook's frontend rebuild \
-         skipped it is the only thing that produces the `dist/` the exe embeds"
+        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook empty it is the only \
+         thing that produces the `dist/` the exe embeds"
     );
-
     let assert_at = position(&steps, ASSERT_EXE);
     assert_eq!(
         assert_at,
@@ -2300,7 +2449,7 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         );
         let at = position(&fe_steps, name);
         assert!(
-            last.map_or(true, |l| at > l),
+            last.is_none_or(|l| at > l),
             "`frontend-tests` must run lint, effect fixture, build, vitest in that order"
         );
         last = Some(at);
@@ -2350,10 +2499,11 @@ fn frontend_checks_are_owned_by_frontend_tests() {
 ///    exited 0 before running anything (main run 47376960996 logs "secret not
 ///    set — skipping", and run 48949460451 spent 0 s in it); it was
 ///    `continue-on-error` besides.
-/// 3. `security` runs no `pnpm audit` that cannot fail: one with any `||`
-///    fallback on its line, inside an `if` or after `set +e`, or in a
-///    `continue-on-error` step, is zero evidence. A gating audit may come back
-///    (qontinui-runner#3498 adds one) once main's lockfile passes it.
+/// 3. `security` runs exactly one `pnpm audit`, the `pnpm audit gate` step, and
+///    it gates: it runs the gate script's unit tests and then the gate, with
+///    no `|| true` and no `continue-on-error`. The old step ran
+///    `pnpm audit --audit-level=moderate || true` and so could never fail
+///    (plan `2026-11-02-only-cargo-lock-is-gated-by-a-dependency-audit`, PR B).
 #[test]
 fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     const FMT: &str = "Format Rust code check";
@@ -2370,37 +2520,278 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
             .all(|s| step_name(s) != Some("Live AI extractor smoke")),
         "`Live AI extractor smoke` exited before running anything (its secret is unset); it must not come back"
     );
-    // An audit that cannot fail: any `||` fallback on the line that runs it,
-    // an `if` around it, `set +e` in its step, or a `continue-on-error` step.
-    let non_failing_audits: Vec<String> = job_steps(&doc, "security")
+    const GATE: &str = "pnpm audit gate";
+    let security = job_steps(&doc, "security");
+    let gate = find_step(&security, GATE);
+    // The RAW body (comment lines included: the runner expands `${{ }}` inside
+    // a shell comment too) is matched EXACTLY, as the shared heavy-leg steps
+    // are above. Every other spelling can hand the step a status that is not
+    // the gate's: a `||` fallback or `set +e` (the old step's `|| true` made it
+    // zero evidence), a trailing `; true`, a pipe (the step runs under
+    // `bash -e` with no pipefail, so `| tee` reports tee's status), a
+    // backgrounded `&`, an `exit`, a `trap` or a function shadowing `node`. A
+    // list of forbidden tokens cannot name them all; an exact match closes
+    // every spelling of the body at once.
+    assert_eq!(
+        run_body(gate, GATE).trim(),
+        "node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs && node scripts/ci-pnpm-audit-gate.mjs",
+        "`{GATE}` must run exactly the gate's own tests and then the gate, so the \
+         gate's exit status is the step's (no fallback, pipe, background, `exit`, \
+         `trap` or wrapper)"
+    );
+    // The body is not the only thing that decides the step's status: a
+    // `shell:` (say `true {0}`), an env such as NODE_OPTIONS at the step, the
+    // job or the workflow, a job `if:` or `container:`, or a
+    // `defaults.run.shell` can too. So the step's keys, its env, the
+    // `security` job's keys and the workflow's env keys are pinned as well,
+    // order-independently. Out of reach of any shape pin: what an EARLIER step
+    // of the job writes to $GITHUB_ENV or $GITHUB_PATH.
+    assert_eq!(
+        sorted_keys(gate),
+        ["env", "if", "name", "run"],
+        "`{GATE}` must carry only `name`, `if`, `env` and `run` (a `shell:` or \
+         `continue-on-error` changes what its status means)"
+    );
+    // The npm half of the job runs even when `cargo audit` above it is red,
+    // so a Rust advisory can never skip the npm verdict; `!cancelled()` and
+    // nothing looser, so the steps still stop on a cancel; and only after
+    // this job's own checkout succeeded, so the gate never judges a tree the
+    // job did not check out (a persistent self-hosted runner keeps the
+    // previous job's).
+    const NPM_HALF_IF: &str = "${{ !cancelled() && steps.checkout.outcome == 'success' }}";
+    for name in ["Setup Node.js", "Setup pnpm", GATE] {
+        assert_eq!(
+            find_step(&security, name)
+                .get("if")
+                .and_then(|v| v.as_str()),
+            Some(NPM_HALF_IF),
+            "`{name}` must carry exactly `if: {NPM_HALF_IF}`, so a red `cargo audit` \
+             does not skip the npm verdict and a failed checkout does"
+        );
+    }
+    let checkout_ids: Vec<&str> = security
         .iter()
-        .filter(|s| s.get("run").is_some())
+        .filter(|s| {
+            s.get("uses")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.starts_with("actions/checkout@"))
+        })
+        .map(|s| s.get("id").and_then(|v| v.as_str()).unwrap_or("<no id>"))
+        .collect();
+    assert_eq!(
+        checkout_ids,
+        ["checkout"],
+        "`security` must check out once, as step id `checkout`, which the npm half's \
+         `if:` reads (an unknown step id expands to the empty string, so the npm half \
+         would never run)"
+    );
+    let expected_env: serde_yaml::Value = serde_yaml::from_str(
+        "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n\
+         PUSH_BEFORE: ${{ github.event.before }}\n",
+    )
+    .expect("the expected env parses");
+    assert_eq!(
+        gate["env"], expected_env,
+        "`{GATE}` env must be exactly the two BASE inputs; anything else (NODE_OPTIONS, \
+         a pnpm or npm setting) can change what the gate runs"
+    );
+    assert_eq!(
+        sorted_keys(&doc["jobs"]["security"]),
+        ["runs-on", "steps", "timeout-minutes"],
+        "the `security` job must carry no `env`, `if`, `container`, `defaults` or \
+         `continue-on-error`: each changes what `{GATE}`'s status means"
+    );
+    assert_eq!(
+        sorted_keys(&doc["env"]),
+        ["CARGO_TERM_COLOR", "GITHUB_TOKEN"],
+        "a workflow-level env reaches `{GATE}` too (NODE_OPTIONS would run code inside \
+         it); review any new key against the gate, then add it here"
+    );
+    assert!(
+        doc.get("defaults").is_none(),
+        "the workflow may not set `defaults`: a `defaults.run.shell` changes how \
+         `{GATE}`'s body runs"
+    );
+    assert!(
+        gate.get("continue-on-error").is_none(),
+        "`{GATE}` must not carry `continue-on-error`; a gate that cannot fail the \
+         job is zero evidence"
+    );
+    assert!(
+        doc["jobs"]["security"].get("continue-on-error").is_none(),
+        "the `security` job must not carry `continue-on-error`; it would make `{GATE}` advisory"
+    );
+    // Any other step that audits npm is the non-gating shape coming back.
+    let other_audits: Vec<String> = security
+        .iter()
+        .filter(|s| s.get("run").is_some() && step_name(s) != Some(GATE))
         .filter_map(|s| {
             let label = step_name(s).unwrap_or("<unnamed>").to_string();
-            let command = command_lines(s, &label);
-            // Join `\`-continued lines, so a fallback on a continuation line
-            // is read with the `pnpm audit` it belongs to.
-            let joined = command.replace("\\\n", " ");
-            let audit_lines: Vec<&str> = joined
-                .lines()
-                .filter(|l| l.contains("pnpm audit"))
-                .collect();
-            if audit_lines.is_empty() {
-                return None;
-            }
-            let swallowed = audit_lines
-                .iter()
-                .any(|l| l.contains("||") || l.trim_start().starts_with("if "))
-                || command.contains("set +e")
-                || s.get("continue-on-error")
-                    .is_some_and(|v| v.as_bool() != Some(false));
-            swallowed.then_some(label)
+            let cmds = command_lines(s, &label);
+            (cmds.contains("pnpm audit") || cmds.contains("ci-pnpm-audit")).then_some(label)
         })
         .collect();
     assert!(
-        non_failing_audits.is_empty(),
-        "`security` must run no `pnpm audit` that cannot fail (a `||` fallback, an `if` \
-         or `set +e` wrapper, or `continue-on-error`): it is zero evidence. Gate it with a \
-         bare `pnpm audit` line, or delete it: {non_failing_audits:?}"
+        other_audits.is_empty(),
+        "`security` audits npm only through `{GATE}`: {other_audits:?}"
     );
+}
+
+/// Plan `2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer`
+/// D2(a): `CI-integrity guard policy` needs only bash, git, python3 and
+/// PyYAML, so it runs directly after `extract_repos Python port agrees on the
+/// shared cases`, the step whose comment sets that convention. Per the plan, a
+/// red candidate holds the lane until its first red is reported, so a step
+/// that compiles nothing must not wait behind the Rust and Tauri builds to
+/// report. The step keeps its ubuntu-only `if:` and its two commands.
+#[test]
+fn the_ci_integrity_guard_runs_right_after_checkout() {
+    const GUARD: &str = "CI-integrity guard policy";
+    const EXTRACT: &str = "extract_repos Python port agrees on the shared cases";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    assert_eq!(
+        position(&steps, GUARD),
+        position(&steps, EXTRACT) + 1,
+        "`{GUARD}` must directly follow `{EXTRACT}`"
+    );
+    assert!(
+        position(&steps, GUARD) < position(&steps, "Setup Rust"),
+        "`{GUARD}` must run before `Setup Rust` and everything that compiles"
+    );
+    let guard = find_step(&steps, GUARD);
+    assert_eq!(
+        guard.get("if").and_then(|v| v.as_str()),
+        Some("matrix.platform == 'ubuntu-22.04'"),
+        "`{GUARD}` stays ubuntu-only (the shared step list also runs on Windows)"
+    );
+    let body = run_body(guard, GUARD);
+    for line in [
+        "bash scripts/tests/ci-integrity/run-scenarios.sh",
+        "python3 scripts/tests/ci-integrity/test-surface.py",
+    ] {
+        assert!(body.contains(line), "`{GUARD}` must still run `{line}`");
+    }
+    // Running ahead of the self-hosted package check, the guard names a host
+    // without PyYAML itself, before its scenarios fail on the import.
+    const PROBE: &str = "python3 -c 'import yaml'";
+    let probe_at = body.find(PROBE);
+    let scenarios_at = body.find("bash scripts/tests/ci-integrity/run-scenarios.sh");
+    assert!(
+        matches!((probe_at, scenarios_at), (Some(p), Some(s)) if p < s),
+        "`{GUARD}` must probe `{PROBE}` before it runs its scenarios"
+    );
+}
+
+/// R19 Phases 1-2 (plan
+/// `2026-12-12-runner-merge-candidates-defer-the-windows-legs-that-already-ran-on-the-pull-request`;
+/// served `testing` `a-platform-leg-deferral-is-certified-by-its-paired-lanes`).
+/// The deferral selector is SHADOW until the arming PR: it runs only on
+/// merge-candidate pushes, nothing `needs` it, and it carries no cargo. The
+/// main backstop check runs only on a push to `main`, after both test legs,
+/// under `always()` so a red leg still reaches it. Version 1 defers only
+/// `test (windows-latest)`: `clippy-windows` and `holder-crates` never wait on
+/// the selector.
+#[test]
+fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
+    let doc = ci_workflow();
+    let scope_if = doc
+        .get("jobs")
+        .and_then(|j| j.get("windows-scope"))
+        .and_then(|j| j.get("if"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        scope_if,
+        "${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/merge-candidate/') \
+         || startsWith(github.ref, 'refs/heads/merge-candidate-batch/') \
+         || startsWith(github.ref, 'refs/heads/merge-candidate-spec/')) }}",
+        "`windows-scope` must run on merge-candidate pushes only"
+    );
+    assert!(
+        job_needs(&doc, "windows-scope").is_empty(),
+        "`windows-scope` waits on nothing"
+    );
+    assert_eq!(job_runs_on(&doc, "windows-scope"), LIGHT_LANE_RUNS_ON);
+    assert_eq!(
+        job_runs_on(&doc, "windows-backstop-check"),
+        LIGHT_LANE_RUNS_ON
+    );
+    assert_eq!(
+        job_runs_on(&doc, "windows-deferral-selftest"),
+        LIGHT_LANE_RUNS_ON
+    );
+
+    // SHADOW: no job reads the selector's decision before the arming PR.
+    let jobs = doc
+        .get("jobs")
+        .and_then(|j| j.as_mapping())
+        .expect("ci.yml has a jobs mapping");
+    for (id, _) in jobs {
+        let id = id.as_str().unwrap_or_default();
+        assert!(
+            !job_needs(&doc, id).iter().any(|n| n == "windows-scope"),
+            "`{id}` needs `windows-scope`: arming is a separate gated PR (plan Phase 3)"
+        );
+    }
+
+    let mut needs = job_needs(&doc, "windows-backstop-check");
+    needs.sort();
+    assert_eq!(needs, ["test", "test-windows"]);
+    let backstop_if = doc
+        .get("jobs")
+        .and_then(|j| j.get("windows-backstop-check"))
+        .and_then(|j| j.get("if"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        backstop_if,
+        "${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+        "`windows-backstop-check` must run on every main push, red legs included"
+    );
+
+    for job in [
+        "windows-scope",
+        "windows-backstop-check",
+        "windows-deferral-selftest",
+    ] {
+        for step in job_steps(&doc, job) {
+            if let Some(run) = step.get("run").and_then(|r| r.as_str()) {
+                assert!(
+                    !run.contains("cargo ") && !run.contains("sudo ") && !run.contains("apt-get"),
+                    "`{job}` must stay free of cargo, sudo and apt (light lane): {run}"
+                );
+            }
+        }
+    }
+    let scope_run: String = job_steps(&doc, "windows-scope")
+        .iter()
+        .filter_map(|s| s.get("run").and_then(|r| r.as_str()).map(str::to_string))
+        .collect();
+    for needle in [
+        "git show refs/remotes/origin/main:scripts/ci/windows_scope.py",
+        "git show refs/remotes/origin/main:scripts/ci/windows-relevance.toml",
+        "DEFERRAL_MODE=shadow python3 -I scripts/ci/windows_scope.py",
+    ] {
+        assert!(
+            scope_run.contains(needle),
+            "`windows-scope` must judge a candidate with MAIN's selector (or its own in shadow \
+             only): missing `{needle}`"
+        );
+    }
+    let selftest: Vec<String> = job_steps(&doc, "windows-deferral-selftest")
+        .iter()
+        .filter_map(|s| s.get("run").and_then(|r| r.as_str()).map(str::to_string))
+        .collect();
+    for script in [
+        "python3 -I scripts/tests/test_windows_scope.py",
+        "python3 -I scripts/tests/test_windows_backstop_check.py",
+    ] {
+        assert!(
+            selftest.iter().any(|r| r.trim() == script),
+            "`windows-deferral-selftest` must run `{script}`"
+        );
+    }
 }

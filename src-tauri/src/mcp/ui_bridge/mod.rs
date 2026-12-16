@@ -772,6 +772,11 @@ mod manifest_drift_tests {
             ("GET", "/ui-bridge/control/element/{}/tree"),
             ("POST", "/ui-bridge/control/element/{}/assert"),
             ("POST", "/ui-bridge/control/batch-actions"),
+            // The SDK deleted its `executeBatchAction` route of this path
+            // (ui-bridge 84b7cde5; its batch contract is `controlBatch` at
+            // `/control/batch-execute`), so the runner's own route of the
+            // same path is now runner-only.
+            ("POST", "/ui-bridge/control/actions/batch"),
             ("POST", "/ui-bridge/circuit-breaker/reset"),
             // Terminal sessions — runner-only (terminal tabs are a Tauri-host
             // construct; SDK/web/supervisor consumers don't host PTY tabs).

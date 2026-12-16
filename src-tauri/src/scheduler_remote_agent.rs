@@ -406,7 +406,9 @@ pub(crate) async fn launch(
     // — an operator's checkout gets no untracked agent files. Elsewhere all
     // three are provisioned as before, each skipping a destination the
     // enclosing repo tracks.
-    let coord_mcp = crate::coord_mcp::provision_coord_mcp_for_session(&workdir_s, bound_port, None);
+    let coord_mcp =
+        crate::coord_mcp::provision_coord_mcp_for_session_off_worker(&workdir_s, bound_port, None)
+            .await;
     // The fleet provisioning on the blocking pool: each pass joins a registry
     // fetch and polls a `git ls-files` child (plan
     // 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2).
@@ -445,6 +447,7 @@ pub(crate) async fn launch(
         coord_mcp,
         &args,
         true,
+        None,
     )
     .await
     .map_err(|e| format!("spawn scheduled session: {e:#}"))?;

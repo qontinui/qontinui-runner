@@ -6544,6 +6544,8 @@ mod command_task_tests {
         assert!(svc.try_mark_running(&task.id).await);
         let spec =
             crate::scheduler_command::CommandSpec::from_task(&task.name, &task.task).unwrap();
+        // Kills the detached sleeper even if an assert below fails first.
+        let mut reaper = crate::scheduler_command::tests::PidFileReaper::new(&pidfile);
         let settled = svc
             .clone()
             .launch_and_await_command(task.id.clone(), task.name.clone(), false, None, spec)
@@ -6553,10 +6555,13 @@ mod command_task_tests {
             .await
             .unwrap();
         assert!(settled.rows[0].success, "{:?}", settled.rows[0]);
-        assert_eq!(
-            settled.rows[0].error_message.as_deref(),
-            Some(crate::scheduler_command::DETACHED_LAUNCH_MESSAGE),
-            "history must tell a detached launch from an observed exit 0"
+        assert!(
+            settled.rows[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with(crate::scheduler_command::DETACHED_LAUNCH_MESSAGE)),
+            "history must tell a detached launch from an observed exit 0: {:?}",
+            settled.rows[0].error_message
         );
         assert!(!svc.is_task_running(&task.id).await);
         assert!(wait_until(|| pidfile.exists(), Duration::from_secs(10)).await);
@@ -6565,9 +6570,10 @@ mod command_task_tests {
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: signal 0 checks existence; SIGKILL cleans up this test's child.
+        reaper.pid = Some(pid);
+        // SAFETY: signal 0 only checks existence.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        drop(reaper);
         assert!(
             alive,
             "the detached child is still running after settlement"
