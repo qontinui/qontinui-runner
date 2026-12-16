@@ -16,7 +16,9 @@ use super::drain::{
     classify_drain, is_own_hold, proven_single_tenant, read_drain, DRAIN_PATH,
     OWN_HOLD_MULTI_TENANT,
 };
-use super::host::{custody_read, session_proof, transcript_stamp};
+use super::host::{
+    custody_read, host_extra_axes, host_narrowings, session_proof, transcript_stamp,
+};
 use super::*;
 use crate::coord::credential::Bearer;
 use crate::coord::http::fake;
@@ -902,18 +904,65 @@ fn the_pid_stamp_needs_the_registry_to_name_this_session() {
 
 #[test]
 fn single_tenant_is_proven_only_from_one_bound_staged_tenant() {
-    let staged = |from: &str, n: usize, unstaged: usize| crate::coord::credential::Staged {
-        bearers: (0..n).map(|i| Bearer::new(format!("t{i}"), "x")).collect(),
-        unstaged: (0..unstaged)
-            .map(|i| (format!("u{i}"), "why".to_string()))
-            .collect(),
-        tenants_from: from.into(),
-    };
-    assert!(proven_single_tenant(&staged("bindings", 1, 0)));
-    assert!(!proven_single_tenant(&staged("bindings", 2, 0)));
-    assert!(!proven_single_tenant(&staged("bindings", 1, 1)));
-    assert!(!proven_single_tenant(&staged("--tenant", 1, 0)));
-    assert!(!proven_single_tenant(&staged("bindings", 0, 0)));
+    let staged =
+        |from: &str, n: usize, unstaged: usize, count: Option<u64>, multi: Option<bool>| {
+            crate::coord::credential::Staged {
+                bearers: (0..n).map(|i| Bearer::new(format!("t{i}"), "x")).collect(),
+                unstaged: (0..unstaged)
+                    .map(|i| (format!("u{i}"), "why".to_string()))
+                    .collect(),
+                tenants_from: from.into(),
+                bindings_count: count,
+                bindings_multi: multi,
+            }
+        };
+    let one = (Some(1), Some(false));
+    assert!(proven_single_tenant(&staged(
+        "bindings", 1, 0, one.0, one.1
+    )));
+    assert!(!proven_single_tenant(&staged(
+        "bindings", 2, 0, one.0, one.1
+    )));
+    assert!(!proven_single_tenant(&staged(
+        "bindings", 1, 1, one.0, one.1
+    )));
+    assert!(!proven_single_tenant(&staged(
+        "--tenant", 1, 0, one.0, one.1
+    )));
+    assert!(!proven_single_tenant(&staged(
+        "bindings", 0, 0, one.0, one.1
+    )));
+    // One uuid beside one dropped entry: the library counts 2, multi.
+    assert!(!proven_single_tenant(&staged(
+        "bindings",
+        1,
+        0,
+        Some(2),
+        Some(true)
+    )));
+    // Count 1 but multi proven by the tenant-less mint, or unread.
+    assert!(!proven_single_tenant(&staged(
+        "bindings",
+        1,
+        0,
+        Some(1),
+        Some(true)
+    )));
+    assert!(!proven_single_tenant(&staged(
+        "bindings",
+        1,
+        0,
+        Some(1),
+        None
+    )));
+    // An empty or unparseable count.
+    assert!(!proven_single_tenant(&staged(
+        "bindings",
+        1,
+        0,
+        None,
+        Some(false)
+    )));
 }
 
 #[test]
@@ -952,4 +1001,20 @@ fn the_finish_row_refuses_an_empty_finished_at_and_a_failed_envelope() {
         "coord": {"observed": null},
     }))
     .is_err());
+}
+
+#[test]
+fn the_real_host_evaluates_no_extra_axis_and_no_narrowing() {
+    // What HostReads::session hands the kernel for the axes and narrowings it
+    // has no adapter for: every one unread. A future edit setting one fails
+    // here until an adapter backs it.
+    assert_eq!(host_extra_axes(), ExtraAxes::default());
+    let x = host_extra_axes();
+    assert!(x.activity.is_none() && x.selfcont.is_none() && x.parked.is_none());
+    assert!(x.work.is_none() && x.owned.is_none() && x.revived.is_none());
+    assert!(x.mode.is_none() && x.pane_kind.is_none());
+    assert!(x.close_dial.is_none() && x.latch.is_none());
+    let n = host_narrowings();
+    assert!(n.each().iter().all(|(_, v)| v.is_none()), "{n:?}");
+    assert!(custody_read().is_err());
 }

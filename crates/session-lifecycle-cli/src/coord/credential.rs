@@ -54,6 +54,8 @@ case "$mode" in
     ctc_bindings_over "$CTC_TMP/static.hdr"
     rm -f "$CTC_TMP/static.hdr"
     printf 'bindings=%s\n' "${CTC_BINDINGS:-}"
+    printf 'count=%s\n' "${CTC_BINDINGS_COUNT:-}"
+    printf 'multi=%s\n' "${CTC_BINDINGS_MULTI:-}"
     printf 'note=%s\n' "$(ctc_sanitize "${CTC_BINDINGS_NOTE:-}")"
     ;;
   stage)
@@ -124,6 +126,51 @@ pub struct Staged {
     pub unstaged: Vec<(String, String)>,
     /// Where the tenant list came from: `--tenant`, or the bindings read.
     pub tenants_from: String,
+    /// The library's `CTC_BINDINGS_COUNT` (dropped, non-uuid entries
+    /// included) when the list came from the bindings read; `None` is UNKNOWN.
+    pub bindings_count: Option<u64>,
+    /// The library's `CTC_BINDINGS_MULTI`; `None` is UNKNOWN.
+    pub bindings_multi: Option<bool>,
+}
+
+/// One bindings read: the uuid list, and the library's own count and
+/// multiplicity (which count entries the list dropped).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bindings {
+    pub list: Vec<String>,
+    pub count: Option<u64>,
+    pub multi: Option<bool>,
+}
+
+/// The shim's `bindings` output. An empty list is an error (UNKNOWN); an
+/// empty or unparseable count or multi is `None`.
+pub fn parse_bindings(out: &str) -> Result<Bindings, String> {
+    let list: Vec<String> = field(out, "bindings")
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|t| is_uuid(t))
+        .map(str::to_string)
+        .collect();
+    if list.is_empty() {
+        let note = field(out, "note").unwrap_or("").trim();
+        return Err(format!(
+            "the device's tenant bindings are UNKNOWN{}",
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({note})")
+            }
+        ));
+    }
+    Ok(Bindings {
+        list,
+        count: field(out, "count").and_then(|c| c.trim().parse().ok()),
+        multi: match field(out, "multi").map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        },
+    })
 }
 
 /// A 0700 directory under the system temp dir, removed on drop.
@@ -245,26 +292,9 @@ impl CtcShim {
     }
 
     /// The tenants this device is bound to, read over its static token.
-    pub fn bindings(&self, dir: &PrivateDir) -> Result<Vec<String>, String> {
+    pub fn bindings(&self, dir: &PrivateDir) -> Result<Bindings, String> {
         let out = self.run(dir, &["bindings", &self.lib.to_string_lossy()])?;
-        let list: Vec<String> = field(&out, "bindings")
-            .unwrap_or("")
-            .split_whitespace()
-            .filter(|t| is_uuid(t))
-            .map(str::to_string)
-            .collect();
-        if list.is_empty() {
-            let note = field(&out, "note").unwrap_or("").trim();
-            return Err(format!(
-                "the device's tenant bindings are UNKNOWN{}",
-                if note.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({note})")
-                }
-            ));
-        }
-        Ok(list)
+        parse_bindings(&out)
     }
 
     /// Stage `tenant`'s bearer and read it once. A `mint*` or `rejected(..)`
@@ -309,16 +339,19 @@ fn read_bearer_file(path: &Path) -> Result<String, String> {
 /// Stage a bearer for each tenant: `explicit` when given, else every binding.
 pub fn stage_all(shim: &CtcShim, explicit: &[String]) -> Result<Staged, String> {
     let dir = PrivateDir::new()?;
-    let (tenants, from) = if explicit.is_empty() {
-        (shim.bindings(&dir)?, "bindings".to_string())
+    let (tenants, from, count, multi) = if explicit.is_empty() {
+        let b = shim.bindings(&dir)?;
+        (b.list, "bindings".to_string(), b.count, b.multi)
     } else {
         if let Some(bad) = explicit.iter().find(|t| !is_uuid(t)) {
             return Err(format!("--tenant {bad:?} is not a uuid"));
         }
-        (explicit.to_vec(), "--tenant".to_string())
+        (explicit.to_vec(), "--tenant".to_string(), None, None)
     };
     let mut staged = Staged {
         tenants_from: from,
+        bindings_count: count,
+        bindings_multi: multi,
         ..Staged::default()
     };
     for t in tenants {
@@ -373,12 +406,25 @@ mod tests {
     /// A stub of the ccfg library: the shim's real bash runs against it.
     #[cfg(unix)]
     fn stub_lib(dir: &Path, source: &str, bindings: &str) -> PathBuf {
+        stub_lib_counted(dir, source, bindings, "", "0")
+    }
+
+    /// [`stub_lib`], whose bindings read also sets the library's
+    /// `CTC_BINDINGS_COUNT` and `CTC_BINDINGS_MULTI`.
+    #[cfg(unix)]
+    fn stub_lib_counted(
+        dir: &Path,
+        source: &str,
+        bindings: &str,
+        count: &str,
+        multi: &str,
+    ) -> PathBuf {
         let lib = dir.join("stub-ctc.sh");
         std::fs::write(
             &lib,
             format!(
                 r#"ctc_sanitize() {{ printf '%s' "$*"; }}
-ctc_bindings_over() {{ [ -s "$1" ] && CTC_BINDINGS='{bindings}'; CTC_BINDINGS_NOTE='stub note'; }}
+ctc_bindings_over() {{ [ -s "$1" ] && {{ CTC_BINDINGS='{bindings}'; CTC_BINDINGS_COUNT='{count}'; CTC_BINDINGS_MULTI='{multi}'; }}; CTC_BINDINGS_NOTE='stub note'; }}
 ctc_stage_for_tenant() {{
   [ "${{CTC_NO_ANON_MINT:-}}" = 1 ] || {{ printf 'rejected(anon flag missing)'; return 0; }}
   ( umask 077; printf 'Authorization: Bearer tok-%s\n' "$1" > "$CTC_TMP/bearer.hdr" )
@@ -468,6 +514,55 @@ ctc_stage_for_tenant() {{
         let text = String::from_utf8_lossy(&out.stdout);
         assert_eq!(field(&text, "bindings"), Some(T1));
         assert!(!dir.path().join("static.hdr").exists());
+    }
+
+    /// The library's own count and multiplicity ride the shim: one uuid beside
+    /// one dropped (non-uuid) entry is COUNT=2, MULTI=1, never "single".
+    #[cfg(unix)]
+    #[test]
+    fn the_shim_carries_the_librarys_count_and_multi() {
+        let d = PrivateDir::new().unwrap();
+        let read = |count: &str, multi: &str| {
+            let lib = stub_lib_counted(d.path(), "binding", T1, count, multi);
+            let dir = PrivateDir::new().unwrap();
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(SHIM)
+                .arg("x")
+                .arg("bindings")
+                .arg(&lib)
+                .env("CTC_TMP", dir.path())
+                .env("COORD_DEVICE_JWT", "static.tok")
+                .output()
+                .unwrap();
+            parse_bindings(&String::from_utf8_lossy(&out.stdout)).unwrap()
+        };
+        let b = read("2", "1");
+        assert_eq!(b.list, vec![T1.to_string()]);
+        assert_eq!(b.count, Some(2));
+        assert_eq!(b.multi, Some(true));
+        let staged = Staged {
+            bearers: vec![Bearer::new(T1, "x")],
+            tenants_from: "bindings".into(),
+            bindings_count: b.count,
+            bindings_multi: b.multi,
+            ..Staged::default()
+        };
+        assert!(!crate::verdict::drain::proven_single_tenant(&staged));
+        let b = read("1", "0");
+        assert_eq!((b.count, b.multi), (Some(1), Some(false)));
+    }
+
+    #[test]
+    fn bindings_parse_the_count_and_multi_and_unknown_stays_none() {
+        let b = parse_bindings(&format!("bindings={T1} junk\ncount=2\nmulti=1\n")).unwrap();
+        assert_eq!(b.list, vec![T1.to_string()]);
+        assert_eq!((b.count, b.multi), (Some(2), Some(true)));
+        let b = parse_bindings(&format!("bindings={T1}\ncount=\nmulti=x\n")).unwrap();
+        assert_eq!((b.count, b.multi), (None, None));
+        let b = parse_bindings(&format!("bindings={T1}\n")).unwrap();
+        assert_eq!((b.count, b.multi), (None, None));
+        assert!(parse_bindings("bindings=\nnote=none\n").is_err());
     }
 
     #[cfg(unix)]

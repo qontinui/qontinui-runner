@@ -247,10 +247,22 @@ impl AtStopReads for HostReads<'_> {
             host_caps: self.host_caps_for(&probe),
             proc: probe.stamp,
             custody: custody_read(),
-            extra: ExtraAxes::default(),
-            narrowings: Narrowings::default(),
+            extra: host_extra_axes(),
+            narrowings: host_narrowings(),
         }
     }
+}
+
+/// The kernel axes this host reads: none of A, S, P, W, O, R, the mode, the
+/// pane kind, the close dial or the latch yet, so every one is `Unknown`.
+pub fn host_extra_axes() -> ExtraAxes {
+    ExtraAxes::default()
+}
+
+/// The interim narrowings outside the kernel this host evaluates: none of
+/// I3, I4, I5, I7 yet (Phases 52/54), so every one refuses.
+pub fn host_narrowings() -> Narrowings {
+    Narrowings::default()
 }
 
 /// The custody read this host can take: none yet, so UNKNOWN.
