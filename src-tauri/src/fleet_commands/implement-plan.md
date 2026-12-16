@@ -1459,7 +1459,9 @@ runtime bound: the `--max-runtime` cap with the owner's liveness UNKNOWN, or the
 `--max-runtime-hard` ceiling; not a coord verdict; re-`add` then `start`),
 `OWNER_GONE` (11 — the loop saw its owning session exit, go idle, or be closed or
 finished by coord, and RELEASED every row; Step 0.5's implement→ship net fires on
-exactly this).
+exactly this), `TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13 — `/resume-foreign`
+handed, or may have handed, the claims to a successor session: stop, never
+re-acquire).
 Anything but `LIVE` means the claim is **UNKNOWN, not held**.
 
 #### Refresh the agent token — (b) before every phase launch, (c) before every closeout write
@@ -3100,6 +3102,13 @@ launching the NEXT phase, run:
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
 
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) are an exception to what follows,
+and they outrank every verdict below: `/resume-foreign` handed (or, on 13, may
+have handed) this ledger's claims to a
+successor session, so this run's work now belongs to that session. **Stop** —
+do not re-acquire, re-`add` or `start` (that would set this run against its
+successor), and report the successor the verdict line names.
+
 `LIVE` (exit 0) is the only verdict that means the claims are held. `STALE`
 (3), `DEAD` (4), `STOLEN` (5), `LAPSED` (7), `EMPTY` (8), `MAX_RUNTIME` (9
 — the loop ended on its own runtime bound, not a coord verdict) and
@@ -3835,6 +3844,13 @@ pre-flight — i.e. at every phase boundary, not once per run — read the ledge
 ```bash
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
+
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) are an exception to what follows,
+and they outrank every verdict below: `/resume-foreign` handed (or, on 13, may
+have handed) this ledger's claims to a
+successor session, so this run's work now belongs to that session. **Stop** —
+do not re-acquire, re-`add` or `start` (that would set this run against its
+successor), and report the successor the verdict line names.
 
 `LIVE` (exit 0) is the only verdict under which the claims this run already
 holds — the Step 0.48 plan reserve included — are actually held. `STALE` (3),
