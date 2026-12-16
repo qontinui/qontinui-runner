@@ -3,8 +3,8 @@
 //! [`assemble`] starts from [`SessionState::unread`] (every axis `Unknown`)
 //! and overlays only the axes a read produced; the dials start fail-closed
 //! (the close dial `Unknown`, the latch unreadable). It is pure over its
-//! inputs, so PR 4d's shadow run loop can call it every two minutes on fresh
-//! reads, and a test can hand it a fake's.
+//! inputs, so the shadow run loop ([`crate::run`], PR 4d) calls it every two
+//! minutes on fresh reads, and a test can hand it a fake's.
 
 use serde::Serialize;
 use session_lifecycle::{
@@ -257,8 +257,8 @@ pub fn assemble(
         latch: x.latch.unwrap_or(Latch::Unreadable { since: now }),
         latch_poll_interval: Dur::mins(1),
         grace_override: None,
-        budgets: Budgets::Unknown(Unk::new("budgets", "not read at stop")),
-        resume_account_has_budget: Tri::unknown("budgets", "not read at stop"),
+        budgets: Budgets::Unknown(Unk::new("budgets", "not read by this host")),
+        resume_account_has_budget: Tri::unknown("budgets", "not read by this host"),
         wake: WakeBudget {
             headroom: None,
             used_this_tick: 0,

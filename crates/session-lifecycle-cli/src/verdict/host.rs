@@ -43,6 +43,9 @@ pub struct HostReads<'a> {
     /// then not this `/proc`'s, and no pid is read.
     pub same_host: Result<(), String>,
     pub home: Option<String>,
+    /// Every action the decision at hand may take, for I1's cell bit
+    /// ([`host_caps`]): the at-stop verdict's close and witness by default.
+    required: &'static [Admit],
     caps_base: OnceCell<Result<(crate::build_id::BuildMatch, crate::build_id::HostOs), String>>,
 }
 
@@ -62,8 +65,17 @@ impl<'a> HostReads<'a> {
             staged,
             same_host,
             home,
+            required: &[Admit::Close, Admit::Witness],
             caps_base: OnceCell::new(),
         }
+    }
+
+    /// Ask I1 for every action in `required` (the shadow run loop's decision
+    /// may continue as well as close).
+    #[must_use]
+    pub fn with_required(mut self, required: &'static [Admit]) -> Self {
+        self.required = required;
+        self
     }
 
     /// The running build's I1 match and the runner's OS, read once per run.
@@ -169,11 +181,12 @@ impl HostReads<'_> {
             launch: probe.launch,
             hosting: probe.hosting,
         };
-        // The close guard decides, and the composer witness is what G6 reads.
+        // The close guard decides, and the composer witness is what G6 reads
+        // (plus whatever `with_required` added).
         Ok(host_caps(
             &build,
             &key,
-            &[Admit::Close, Admit::Witness],
+            self.required,
             &Allowlist::compiled(),
         ))
     }

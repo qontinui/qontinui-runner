@@ -90,12 +90,22 @@ pub fn proven_single_tenant(staged: &Staged) -> bool {
 
 /// Classify one 2xx body. `single_tenant` is [`proven_single_tenant`].
 pub fn classify_drain(body: &Value, prepare_id: &str, single_tenant: bool) -> DrainRead {
+    classify_drain_for(body, Some(prepare_id), single_tenant)
+}
+
+/// [`classify_drain`] for a caller that may hold no restart hold at all
+/// (`prepare_id` `None`, the shadow run loop): every drain is then foreign.
+pub fn classify_drain_for(
+    body: &Value,
+    prepare_id: Option<&str>,
+    single_tenant: bool,
+) -> DrainRead {
     let unknown = |r: String| DrainRead::Unknown { reason: r };
     match body.get("state").and_then(Value::as_str) {
         Some("clear") => DrainRead::Clear,
         Some("unreadable") => unknown("coord answered state: unreadable".into()),
         Some("drained") => match body.get("reason").and_then(Value::as_str) {
-            Some(r) if is_own_hold(r, prepare_id) => DrainRead::OwnHold {
+            Some(r) if prepare_id.is_some_and(|p| is_own_hold(r, p)) => DrainRead::OwnHold {
                 reason: r.to_string(),
                 single_tenant,
             },
@@ -124,6 +134,17 @@ pub fn read_drain(
     prepare_id: &str,
     single_tenant: bool,
 ) -> DrainRead {
+    read_drain_for(http, bearers, Some(prepare_id), single_tenant)
+}
+
+/// [`read_drain`] for a caller that may hold no restart hold (`None`): any
+/// drain on the device is then foreign, and I8 holds the close.
+pub fn read_drain_for(
+    http: &dyn CoordHttp,
+    bearers: &[Bearer],
+    prepare_id: Option<&str>,
+    single_tenant: bool,
+) -> DrainRead {
     if bearers.is_empty() {
         return DrainRead::Unknown {
             reason: "no coord credential is staged".into(),
@@ -135,7 +156,7 @@ pub fn read_drain(
             Err(e) => failures.push(format!("under {}: {e}", b.tenant())),
             Ok(a) if a.ok() => {
                 return match &a.body {
-                    Some(body) => classify_drain(body, prepare_id, single_tenant),
+                    Some(body) => classify_drain_for(body, prepare_id, single_tenant),
                     None => DrainRead::Unknown {
                         reason: format!("a {} with no JSON body", a.status),
                     },

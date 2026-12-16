@@ -10,7 +10,8 @@ license = "AGPL-3.0-or-later"
 # composer witness. The remaining PRs add the file/proc adapters and the
 # registry-gated paste (2), the journal and the typed exit (3), and the coord
 # adapter and run loop (4; split 4a-4d, 4b adding the coord adapter and the
-# `lease` subcommand; 4c the `verdict --at-stop` subcommand).
+# `lease` subcommand; 4c the `verdict --at-stop` subcommand; 4d the shadow
+# `run` loop).
 #
 # A separate binary that talks to a running runner over its loopback HTTP
 # doors only: no Tauri, no tokio, no dependency on the src-tauri crate (the
