@@ -1,6 +1,7 @@
 name: audit ignore review
 
-# Says when a `cargo audit --ignore` in ci.yml's `security` job needs another
+# Says when an `--ignore` on ci.yml's cargo audit gate line (`node
+# scripts/ci-cargo-audit-gate.mjs --ignore …`, job `security`) needs another
 # look: its `REVIEW BY` date passed, or the advisory stopped firing on
 # Cargo.lock. scripts/ci-audit-ignore-review.mjs upserts one issue for it.
 #
