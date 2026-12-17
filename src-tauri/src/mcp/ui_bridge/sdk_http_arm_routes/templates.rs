@@ -18,8 +18,8 @@ enum Piece {
     /// Literal text, `{{` / `}}` escapes unescaped.
     Text(String),
     /// A placeholder: what names its argument (`""`, `"0"`, `"name"`), and
-    /// whether it carries a format spec after a `:`.
-    Placeholder { arg: String, spec: bool },
+    /// the format spec after its `:` (empty when there is none).
+    Placeholder { arg: String, spec: String },
 }
 
 /// Where a placeholder's value comes from.
@@ -88,6 +88,17 @@ impl Reader<'_> {
             );
         };
         let pieces = template_pieces(&template);
+        // `{:.*}` takes TWO arguments (precision, then value), so the n-th
+        // `{}` is no longer the n-th argument.
+        if pieces
+            .iter()
+            .any(|p| matches!(p, Piece::Placeholder { spec, .. } if spec.contains(".*")))
+        {
+            return Comp::Unreadable(format!(
+                "format! template `{template}` has a `.*` precision, which takes two \
+                 arguments, so which argument each placeholder takes is not read"
+            ));
+        }
         if template.starts_with('/') {
             return self.eval_path_template(&template, &pieces, &args);
         }
@@ -102,7 +113,7 @@ impl Reader<'_> {
                 [Piece::Text(t), ..] => t.starts_with('?'),
                 [Piece::Placeholder { .. }, ..] => false,
             };
-            if query && *spec {
+            if query && !spec.is_empty() {
                 return Comp::Unreadable(format!(
                     "format! template `{template}` formats its path with a spec, so the text \
                      sent is not the argument"
@@ -127,9 +138,11 @@ impl Reader<'_> {
     /// fill that one segment. The one other shape read is a placeholder glued
     /// to the END of the path whose argument starts a query
     /// (`"/control/snapshot{}"`, `qs`): the path is then the text before it.
-    /// Anything else (`/x/{}{}`, `/x/a{}`, `/x/{}.json`) is unreadable, since
-    /// a value glued into a segment can carry `/` and change which route
-    /// matches.
+    /// Any other placeholder glued to text (`/x/{}{}`, `/x/a{}`,
+    /// `/x/{}.json`) is unreadable, since a value glued into a segment can
+    /// carry `/` and change which route matches; so is a whole-segment one
+    /// whose argument does not fill exactly one segment
+    /// ([`Reader::segment_fill_problem`]).
     fn eval_path_template(
         &mut self,
         template: &str,
@@ -138,6 +151,9 @@ impl Reader<'_> {
     ) -> Comp {
         let whole = shape(pieces);
         let Some(seg) = mixed_segment(&whole) else {
+            if let Some(why) = self.segment_fill_problem(pieces, args) {
+                return Comp::Unreadable(format!("format! template `{template}`: {why}"));
+            }
             return literal_path(&whole, "format! template");
         };
         // The trailing-query shape: a placeholder ending the template, glued to
@@ -150,8 +166,11 @@ impl Reader<'_> {
                     .filter(|p| matches!(p, Piece::Placeholder { arg, .. } if arg.is_empty()))
                     .count()
                     .saturating_sub(1);
+                if let Some(why) = self.segment_fill_problem(head, args) {
+                    return Comp::Unreadable(format!("format! template `{template}`: {why}"));
+                }
                 // A spec (`{:?}` quotes a string) changes the text appended.
-                let query = !spec
+                let query = spec.is_empty()
                     && match format_arg(last, implicit, args) {
                         FormatArg::Expr(e) => self.reads_as_query(e),
                         FormatArg::Captured(name) => self.local_is_query(&name),
@@ -171,6 +190,53 @@ impl Reader<'_> {
             "format! template `{template}`: segment `{seg}` mixes a placeholder with text or \
              another placeholder, so the path's segments are not known"
         ))
+    }
+
+    /// Why a whole-segment placeholder before the first `?` of `pieces` does
+    /// not fill exactly one segment, if one does not: its argument reads as
+    /// a query (`""`, `String::new()`, `?…`), which leaves the segment EMPTY
+    /// (`findRoute`'s `:param` is `([^/]+)`, so no route takes it), or its
+    /// known text holds a `/`, which fills more than one.
+    fn segment_fill_problem(
+        &mut self,
+        pieces: &[Piece],
+        args: &Punctuated<Expr, Token![,]>,
+    ) -> Option<String> {
+        let mut implicit = 0;
+        for piece in pieces {
+            let arg = match piece {
+                Piece::Text(t) if t.contains('?') => return None,
+                Piece::Text(_) => continue,
+                Piece::Placeholder { arg, .. } => arg,
+            };
+            let index = implicit;
+            if arg.is_empty() {
+                implicit += 1;
+            }
+            let (empty, slash) = match format_arg(arg, index, args) {
+                FormatArg::Expr(e) => (
+                    self.reads_as_query(e),
+                    leading_text(peel(e)).is_some_and(|t| t.contains('/')),
+                ),
+                FormatArg::Captured(name) => (self.local_is_query(&name), false),
+                FormatArg::Missing(_) => (false, false),
+            };
+            if empty {
+                return Some(
+                    "a whole-segment placeholder's argument is empty or starts a query, so \
+                     the segment it fills is empty"
+                        .to_string(),
+                );
+            }
+            if slash {
+                return Some(
+                    "a whole-segment placeholder's argument holds a `/`, so it fills more \
+                     than one segment"
+                        .to_string(),
+                );
+            }
+        }
+        None
     }
 
     /// Whether `e` STARTS a query, so it may be appended to a path with no `?`
@@ -326,13 +392,10 @@ fn template_pieces(template: &str) -> Vec<Piece> {
                 if !text.is_empty() {
                     pieces.push(Piece::Text(std::mem::take(&mut text)));
                 }
-                let (arg, spec) = match inner.split_once(':') {
-                    Some((arg, spec)) => (arg, !spec.is_empty()),
-                    None => (inner.as_str(), false),
-                };
+                let (arg, spec) = inner.split_once(':').unwrap_or((inner.as_str(), ""));
                 pieces.push(Piece::Placeholder {
                     arg: arg.trim().to_string(),
-                    spec,
+                    spec: spec.to_string(),
                 });
             }
             other => text.push(other),

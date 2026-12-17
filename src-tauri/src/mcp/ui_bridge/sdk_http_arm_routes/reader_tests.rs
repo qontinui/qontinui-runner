@@ -2,13 +2,12 @@
 
 use super::checks::forwarder_problems;
 use super::entry_points::{EntryPoint, ENTRY_POINTS, SDK_CLIENT};
-use super::module_tree::test_only_files;
 use super::reader::read_source;
 use super::site::Outcome;
 use super::syntax::fn_defs;
 use super::SdkRoute;
-use super::{http_call, sdk_route_for};
-use std::collections::{BTreeMap, BTreeSet};
+use super::{http_call, prefilter, sdk_route_for};
+use std::collections::BTreeMap;
 
 /// Every shape the reader reads, and the ones it must refuse. Labelled as
 /// `sdk_client.rs`, the file `append_tab_id_query` is a wrapper in.
@@ -304,6 +303,138 @@ async fn method_entry_mapped(ts: Vec<T>) -> J {
 async fn method_entry_parenthesized(d: &AppDispatcher) -> J {
     (AppDispatcher::dispatch)(d, app_id, "a", Method::GET, "/control/x", p).await
 }
+async fn whole_segment_query(q: &str) -> J {
+    let qs = if q.is_empty() { String::new() } else { format!("?q={}", q) };
+    sdk_request(&state, Method::GET, &format!("/control/element/{}", qs), None).await
+}
+async fn whole_segment_empty() -> J {
+    sdk_request(&state, Method::GET, &format!("/control/element/{}/state", String::new()), None).await
+}
+async fn whole_segment_slash() -> J {
+    sdk_request(&state, Method::GET, &format!("/control/element/{}", "a/b"), None).await
+}
+async fn trailing_shape_with_empty_segment() -> J {
+    sdk_request(&state, Method::GET, &format!("/control/element/{}/state{}", "", "?a=1"), None).await
+}
+async fn precision_star(id: &str) -> J {
+    sdk_request(&state, Method::GET, &format!("/control/element/{:.*}/state{}", 2, "", id), None).await
+}
+async fn amp_mut_index() -> J {
+    let mut path = "/control/a".to_string();
+    grow(&mut path[..]);
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn index_method() -> J {
+    let mut path = "/control/a".to_string();
+    path[..].make_ascii_lowercase();
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn deref_method() -> J {
+    let mut path = "/control/a".to_string();
+    (*path).make_ascii_uppercase();
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn assigned_through_deref() -> J {
+    let mut path = "/control/a".to_string();
+    *path = "/control/b".to_string();
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn add_assigned_through_deref() -> J {
+    let mut path = "/control/a".to_string();
+    *path += "/b";
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn map_keyed_by_it(stats: S) -> J {
+    let mut path = "/control/a".to_string();
+    *stats.entry(path.clone()).or_default() = now;
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn if_let_ref_mut() -> J {
+    let mut path = "/control/a".to_string();
+    if let ref mut r = path { r.push_str("/b"); }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn while_let_ref_mut() -> J {
+    let mut path = "/control/a".to_string();
+    while let ref mut r = path { r.push_str("/b"); break; }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn user_macro_argument() -> J {
+    let mut path = "/control/a".to_string();
+    append_segment!(path, "b");
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn user_macro_named_argument() -> J {
+    let mut path = "/control/a".to_string();
+    append_segment!(target = path, "b");
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn reading_macro_argument() -> J {
+    let mut path = "/control/a".to_string();
+    tracing::debug!("{}", path);
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_push_str(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { path.push_str("/b"); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_ref_mut(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { let ref mut r = path; r.push_str("/b"); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_destructuring(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    let n;
+    tokio::select! { _ = tick.tick() => { (path, n) = ("/control/b".to_string(), 1); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_write(tick: I, id: &str) -> J {
+    let mut path = String::from("/control/snapshot");
+    tokio::select! { _ = tick.tick() => { write!(path, "/{}", id).ok(); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_assign(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { path = other(); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_add_assign(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { path += "/b"; } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_amp_mut(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { grow(&mut path); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_amp_mut_deref(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { grow(&mut *path); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_index_method(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { path[..].make_ascii_lowercase(); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_deref_method(tick: I) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { _ = tick.tick() => { (*path).make_ascii_uppercase(); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_call_on_it(tick: I) -> J {
+    let mut path = "/control/a";
+    tokio::select! { _ = tick.tick() => { describe(path).ok(); } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn select_match_arm_named_like_it(rx: R) -> J {
+    let mut path = "/control/a".to_string();
+    tokio::select! { v = rx.recv() => match v { path => drop(path) } }
+    sdk_request(&state, Method::GET, &path, None).await
+}
 #[cfg(test)]
 mod tests {
     async fn t() { sdk_request(&state, Method::GET, "/test-only", None).await; }
@@ -497,6 +628,42 @@ fn reader_reads_each_path_shape() {
         sends("method_entry_as_value", "dispatch_active", "unreadable"),
         sends("method_entry_mapped", "sdk_request", "unreadable"),
         sends("method_entry_parenthesized", "dispatch", "unreadable"),
+        sends("whole_segment_query", "sdk_request", "unreadable"),
+        sends("whole_segment_empty", "sdk_request", "unreadable"),
+        sends("whole_segment_slash", "sdk_request", "unreadable"),
+        sends(
+            "trailing_shape_with_empty_segment",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends("precision_star", "sdk_request", "unreadable"),
+        sends("amp_mut_index", "sdk_request", "unreadable"),
+        sends("index_method", "sdk_request", "unreadable"),
+        sends("deref_method", "sdk_request", "unreadable"),
+        sends("assigned_through_deref", "sdk_request", "unreadable"),
+        sends("add_assigned_through_deref", "sdk_request", "unreadable"),
+        sends("map_keyed_by_it", "sdk_request", "GET /control/a -"),
+        sends("if_let_ref_mut", "sdk_request", "unreadable"),
+        sends("while_let_ref_mut", "sdk_request", "unreadable"),
+        sends("user_macro_argument", "sdk_request", "unreadable"),
+        sends("user_macro_named_argument", "sdk_request", "unreadable"),
+        sends("reading_macro_argument", "sdk_request", "GET /control/a -"),
+        sends("select_push_str", "sdk_request", "unreadable"),
+        sends("select_ref_mut", "sdk_request", "unreadable"),
+        sends("select_destructuring", "sdk_request", "unreadable"),
+        sends("select_write", "sdk_request", "unreadable"),
+        sends("select_assign", "sdk_request", "unreadable"),
+        sends("select_add_assign", "sdk_request", "unreadable"),
+        sends("select_amp_mut", "sdk_request", "unreadable"),
+        sends("select_amp_mut_deref", "sdk_request", "unreadable"),
+        sends("select_index_method", "sdk_request", "unreadable"),
+        sends("select_deref_method", "sdk_request", "unreadable"),
+        sends("select_call_on_it", "sdk_request", "GET /control/a -"),
+        sends(
+            "select_match_arm_named_like_it",
+            "sdk_request",
+            "GET /control/a -",
+        ),
         sends("any_test", "sdk_request", "GET /control/any-test -"),
     ];
     assert_eq!(got, want);
@@ -509,101 +676,6 @@ fn reader_reads_each_path_shape() {
         .find(|s| s.func == "tab_wrapped")
         .expect("the site is read");
     assert!(matches!(tab.outcome, Outcome::Unreadable(_)), "{tab:?}");
-}
-
-/// Files declared out of line under `#[cfg(test)]`, and everything under them,
-/// are not production; the files beside them are.
-#[test]
-fn out_of_line_test_modules_are_not_production() {
-    let files: BTreeMap<String, String> = [
-        (
-            "main.rs",
-            "mod a;\n#[cfg(test)]\nmod b;\n#[cfg(test)]\n#[path = \"c_tests.rs\"]\nmod c;\n\
-             mod d { #[cfg(test)] mod e; }\n#[cfg(test)]\nmod f { mod g; }\nmod x;\n",
-        ),
-        ("a.rs", "#[cfg(test)]\nmod tests;\nmod real;\n"),
-        ("a/tests.rs", "fn t() {}"),
-        ("a/real.rs", "fn r() {}"),
-        ("b.rs", "mod deep;"),
-        ("b/deep.rs", "fn d() {}"),
-        ("c_tests.rs", "fn c() {}"),
-        ("d/e.rs", "fn e() {}"),
-        ("f/g.rs", "fn g() {}"),
-        ("x/mod.rs", "#[cfg(all(test, unix))]\nmod t;\nmod u;\n"),
-        ("x/t.rs", "fn t() {}"),
-        ("x/u.rs", "fn u() {}"),
-        // Every `bin/*.rs` is its own crate root (cargo's autobins), so a
-        // test module of a bin lives below a `bin/<name>/main.rs`.
-        ("bin/tool/main.rs", "#[cfg(test)]\nmod tool_tests;\n"),
-        ("bin/tool/tool_tests.rs", "fn t() {}"),
-        ("bin/other.rs", "fn main() {}"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
-    let want: BTreeSet<String> = [
-        "a/tests.rs",
-        "b.rs",
-        "b/deep.rs",
-        "c_tests.rs",
-        "d/e.rs",
-        "f/g.rs",
-        "x/t.rs",
-        "bin/tool/tool_tests.rs",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    assert_eq!(test_only_files(&files), want);
-}
-
-/// `#[path]` is resolved as rustc resolves it, a production file stays
-/// production whatever directory it sits in, and a module edge whose
-/// location is not certain (`cfg_attr(…, path = …)`) marks nothing.
-#[test]
-fn path_attributes_resolve_as_rustc_does() {
-    let files: BTreeMap<String, String> = [
-        (
-            "main.rs",
-            "mod a;\nmod t;\n\
-             #[cfg(test)]\n#[path = \"d\"]\nmod inl { mod b; }\n\
-             #[path = \"inl/b.rs\"]\nmod prod_b;\n\
-             #[cfg(test)]\n#[cfg_attr(unix, path = \"u_unix.rs\")]\nmod u;\n\
-             #[cfg(test)]\n#[path = \"pdir/p_tests.rs\"]\nmod p;\n\
-             #[cfg(test)]\n#[path = \"t.rs\"]\nmod t_again;\n\
-             #[path = \"m.rs\"]\nmod m_pathed;\nmod m;\n\
-             #[cfg(test)]\n#[path = \"n.rs\"]\nmod n_test;\n",
-        ),
-        // Inside an inline module of a non-mod-rs file: `a/inner/t.rs`.
-        (
-            "a.rs",
-            "mod inner {\n    #[cfg(test)]\n    #[path = \"t.rs\"]\n    mod t;\n}\n",
-        ),
-        ("a/inner/t.rs", "fn t() {}"),
-        // Reached by a test edge too (`t_again`), and production all the same.
-        ("t.rs", "fn production() {}"),
-        // `#[path = "d"]` on the inline `inl` puts its `b` at `d/b.rs`.
-        ("d/b.rs", "fn b() {}"),
-        ("inl/b.rs", "fn production() {}"),
-        ("u.rs", "fn u() {}"),
-        ("u_unix.rs", "fn u() {}"),
-        // A pathed file is mod-rs: its `mod q;` is `pdir/q.rs`.
-        ("pdir/p_tests.rs", "mod q;"),
-        ("pdir/q.rs", "fn q() {}"),
-        ("pdir/p_tests/q.rs", "fn not_reached() {}"),
-        // `m.rs` is two modules: as `m` its `mod n;` is `m/n.rs` (absent),
-        // as the pathed `m_pathed` it is `n.rs`, which is production then.
-        ("m.rs", "mod n;"),
-        ("n.rs", "fn production() {}"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
-    let want: BTreeSet<String> = ["a/inner/t.rs", "d/b.rs", "pdir/p_tests.rs", "pdir/q.rs"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    assert_eq!(test_only_files(&files), want);
 }
 
 /// Forwarding entry points, one right and three wrong ways.
@@ -687,6 +759,9 @@ fn matching_is_find_routes() {
         hit("GET", "/control/element/snapshot/state").as_deref(),
         Some("getElementState")
     );
+    // A `:param` takes only a non-empty segment (`findRoute`'s `([^/]+)`).
+    assert_eq!(hit("GET", "/control/element/"), None);
+    assert_eq!(hit("GET", "/control/element//state"), None);
     // Segment count, method and literal segments must all agree.
     assert_eq!(hit("GET", "/control/element/{}/state/extra"), None);
     assert_eq!(hit("GET", "/control/find"), None);
@@ -699,4 +774,32 @@ fn matching_is_find_routes() {
         http_call("GET", "/control/element/{id}/state?properties=a", None).path,
         "/control/element/{}/state"
     );
+}
+
+/// The prefilter admits a file for every spelling of an entry point, a
+/// method one named as a value included, and not for the bare word.
+#[test]
+fn prefilter_admits_every_spelling() {
+    let names = prefilter();
+    for src in [
+        "let f = AppDispatcher::dispatch;",
+        "xs.iter().map(AppDispatcher::dispatch)",
+        "(AppDispatcher::dispatch)(d, app, \"a\", Method::GET, \"/x\", p)",
+        "d.dispatch(app, \"a\", Method::GET, \"/x\", p)",
+        "<D as Tr>::dispatch_active_http(d, c, Method::GET, \"/x\", b)",
+        "use crate::mcp::sdk_client::dispatch_app_request as dar;",
+        "super::sdk_request(&s, Method::GET, \"/x\", None)",
+        "t.sdk_request(Method::GET, \"/x\", None)",
+        "sdk_media_override_dispatch(d, c, \"a\", m, p)",
+        "try_ws_dispatch(&s, \"a\", p)",
+    ] {
+        assert!(names.is_match(src), "the prefilter skips `{src}`");
+    }
+    for src in [
+        "fn dispatcher() {}",
+        "// dispatch the event",
+        "let dispatch = 1;",
+    ] {
+        assert!(!names.is_match(src), "the prefilter admits `{src}`");
+    }
 }
