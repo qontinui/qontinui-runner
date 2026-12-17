@@ -3952,7 +3952,7 @@ async fn handle_wait_for_element_by_condition(
         "waitForElementByCondition",
         body.clone(),
         Method::POST,
-        "/control/wait-for-element-by-condition",
+        "/ai/wait-for-element-condition",
         Some(body),
     )
     .await
@@ -3973,7 +3973,7 @@ async fn handle_wait_for_element_registered(
         "waitForElementRegistered",
         body.clone(),
         Method::POST,
-        "/control/wait-for-element-registered",
+        "/ai/wait-for-element",
         Some(body),
     )
     .await
@@ -3994,7 +3994,7 @@ async fn handle_wait_for_route_change(
         "waitForRouteChange",
         body.clone(),
         Method::POST,
-        "/control/wait-for-route-change",
+        "/ai/wait-for-route-change",
         Some(body),
     )
     .await
@@ -5131,7 +5131,7 @@ async fn handle_set_viewport_constraints(
         "setViewportConstraints",
         body.clone(),
         Method::POST,
-        "/control/viewport",
+        "/control/viewport-constraints",
         Some(body),
     )
     .await
@@ -6474,7 +6474,7 @@ async fn handle_element_state_generic(
     Path(id): Path<String>,
 ) -> Json<serde_json::Value> {
     let id = id.trim().to_string();
-    let path = format!("/control/element/{}/state-generic", id);
+    let path = format!("/control/element/{}/state", id);
     match dispatch_app_request(
         &state,
         "getElementState",
@@ -9856,7 +9856,7 @@ mod tests {
     /// `handle_element_state` forwards the projection on the projection-aware
     /// action and keeps the legacy action for an absent projection, as two
     /// literal call sites (so `validate-ws-actions.mjs` still matches both);
-    /// `state-generic` is left alone.
+    /// `state-generic` takes no projection.
     #[test]
     fn element_state_branches_on_projection_with_literal_actions() {
         let src = include_str!("sdk_client.rs");
@@ -10309,6 +10309,53 @@ mod element_action_result_tests {
             !call.contains("\"/control/batch\""),
             "/control/batch is not an SDK route"
         );
+    }
+
+    /// Five HTTP arms that named a path no SDK serves now name the
+    /// `UI_BRIDGE_ROUTES` entry whose handler IS their WS action, with the body
+    /// forwarded unchanged on both arms as before. Pinned as literal
+    /// `(action, body, method, path)` runs in dispatch order;
+    /// `ui_bridge::sdk_http_arm_routes` checks every site against the SDK
+    /// table itself.
+    #[test]
+    fn retargeted_http_arms_pair_their_sdk_routes() {
+        let compact = |s: &str| s.split_whitespace().collect::<String>();
+        for (handler, pair, retired) in [
+            (
+                "handle_wait_for_element_by_condition",
+                "\"waitForElementByCondition\",body.clone(),Method::POST,\"/ai/wait-for-element-condition\",",
+                "\"/control/wait-for-element-by-condition\"",
+            ),
+            (
+                "handle_wait_for_element_registered",
+                "\"waitForElementRegistered\",body.clone(),Method::POST,\"/ai/wait-for-element\",",
+                "\"/control/wait-for-element-registered\"",
+            ),
+            (
+                "handle_wait_for_route_change",
+                "\"waitForRouteChange\",body.clone(),Method::POST,\"/ai/wait-for-route-change\",",
+                "\"/control/wait-for-route-change\"",
+            ),
+            (
+                "handle_set_viewport_constraints",
+                "\"setViewportConstraints\",body.clone(),Method::POST,\"/control/viewport-constraints\",",
+                "\"/control/viewport\",",
+            ),
+        ] {
+            let body = compact(fn_body(production_source(), handler));
+            assert!(body.contains(pair), "{handler} must dispatch {pair}");
+            assert!(
+                !body.contains(retired),
+                "{handler}: {retired} is not an SDK route"
+            );
+        }
+        // The generic read asks for the element's state on the route
+        // handle_element_state's no-projection arm uses.
+        let generic = compact(fn_body(production_source(), "handle_element_state_generic"));
+        assert!(generic.contains("letpath=format!(\"/control/element/{}/state\",id);"));
+        assert!(generic
+            .contains("\"getElementState\",serde_json::json!({\"id\":id}),Method::GET,&path,"));
+        assert!(!generic.contains("state-generic"));
     }
 
     /// `control_batch_action_steps` reads `actions` and its alias `steps`, as
