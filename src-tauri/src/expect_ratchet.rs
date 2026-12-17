@@ -148,7 +148,7 @@ mod tests {
             // (`action_wire::snapshot_target_root`).
             // 413 -> 409: `sdk_manifest_routes_are_exposed_by_runner` lost its
             // only slice when the `UI_BRIDGE_ROUTES` parse moved to
-            // `ui_bridge::sdk_route_table` (`str::get`/`strip_prefix` there);
+            // `ui_bridge::sdk_route_table` (`str::get` there);
             // the other 3 were slack. 409 measured by this test.
             baseline: 409,
             gate_wiring: &[

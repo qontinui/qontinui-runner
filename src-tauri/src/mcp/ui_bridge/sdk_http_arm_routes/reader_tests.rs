@@ -4,14 +4,15 @@ use super::checks::forwarder_problems;
 use super::entry_points::{EntryPoint, ENTRY_POINTS, SDK_CLIENT};
 use super::reader::read_source;
 use super::site::Outcome;
-use super::syntax::fn_defs;
+use super::syntax::{fn_defs, test_only_files};
 use super::SdkRoute;
 use super::{http_call, sdk_route_for};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every shape the reader reads, and the ones it must refuse. Labelled as
 /// `sdk_client.rs`, the file `append_tab_id_query` is a wrapper in.
 const SHAPES: &str = r#"
+use crate::mcp::sdk_client::{dispatch_app_request as dar, sdk_request};
 pub async fn sdk_request(state: &Arc<ApiState>, method: Method, path: &str, body: Option<Value>) -> R {
     state.app_dispatcher.dispatch_active_http(&state.sdk_connection, method, path, body).await
 }
@@ -151,6 +152,86 @@ async fn param_shadowed_by_if_let(path: &str) -> J {
 async fn closure_param(path: &str) -> J {
     run(|path| sdk_request(&state, Method::GET, path, None))
 }
+async fn ufcs(d: &AppDispatcher) -> J {
+    AppDispatcher::dispatch(d, app_id, "getControlSnapshot", Method::GET, "/control/snapshot", payload).await
+}
+async fn other_types_associated_fn(n: Node) -> J {
+    Self::dispatch(n, pattern, params, adapter).await
+}
+async fn qself(d: &AppDispatcher) -> J {
+    <AppDispatcher as Dispatch>::dispatch_active(d, conn, "a", Method::GET, "/control/x", p).await
+}
+async fn reassigned_under_if_let_shadow(over: Option<String>) -> J {
+    let base = "/control/a";
+    let mut path = base.to_string();
+    if let Some(base) = over {
+        path = base.to_string();
+    }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn reassigned_under_block_local_shadow(q: bool) -> J {
+    let base = "/control/a";
+    let mut path = base.to_string();
+    if q {
+        let base = other();
+        path = base;
+    }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn reassigned_from_unshadowed_local(q: bool) -> J {
+    let base = "/control/a";
+    let mut path = "/control/b".to_string();
+    if q {
+        path = base.to_string();
+    }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn write_str_on_it() -> J {
+    let mut path = "/control/a".to_string();
+    path.write_str("/b").unwrap();
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn only_read_by_methods(q: bool) -> J {
+    let mut path = "/control/a".to_string();
+    if path.ends_with("/a") && !path.is_empty() && q {
+        path = "/control/b".to_string();
+    }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn named_argument() -> J {
+    let p = "/control/local";
+    sdk_request(&state, Method::GET, &format!("{p}?x=1", p = "/control/named"), None).await
+}
+async fn captured_argument() -> J {
+    let p = "/control/local";
+    sdk_request(&state, Method::GET, &format!("{p}?x=1"), None).await
+}
+async fn indexed_argument() -> J {
+    sdk_request(&state, Method::GET, &format!("{1}?q={0}", "x", "/control/indexed"), None).await
+}
+async fn spec_on_leading_path(p: &str) -> J {
+    sdk_request(&state, Method::GET, &format!("{:?}?x=1", p), None).await
+}
+async fn spec_on_trailing_query() -> J {
+    sdk_request(&state, Method::GET, &format!("/control/snapshot{:?}", "?a=1"), None).await
+}
+async fn adjacent_placeholders(a: &str, b: &str) -> J {
+    sdk_request(&state, Method::GET, &format!("/control/{}{}", a, b), None).await
+}
+async fn placeholder_glued_to_text(a: &str) -> J {
+    sdk_request(&state, Method::GET, &format!("/control/{}.json", a), None).await
+}
+async fn trailing_query(q: &str) -> J {
+    let qs = if q.is_empty() { String::new() } else { format!("?q={}", q) };
+    sdk_request(&state, Method::GET, &format!("/control/snapshot{}", qs), None).await
+}
+async fn trailing_query_literal() -> J {
+    sdk_request(&state, Method::GET, &format!("/control/snap{}", "?a=1"), None).await
+}
+async fn trailing_not_a_query() -> J {
+    let tail = other();
+    sdk_request(&state, Method::GET, &format!("/control/snapshot{}", tail), None).await
+}
 #[cfg(test)]
 mod tests {
     async fn t() { sdk_request(&state, Method::GET, "/test-only", None).await; }
@@ -195,6 +276,8 @@ fn reader_reads_each_path_shape() {
     let sends =
         |func: &'static str, callee: &'static str, what: &str| (func, callee, what.to_string());
     let want: Vec<(&str, &str, String)> = vec![
+        // `dispatch_app_request as dar`: calls through `dar` are not read.
+        sends("", "dispatch_app_request", "unreadable"),
         sends("sdk_request", "dispatch_active_http", "forwarder"),
         sends(
             "literal",
@@ -262,6 +345,43 @@ fn reader_reads_each_path_shape() {
         sends("segment_pushed", "sdk_request", "unreadable"),
         sends("param_shadowed_by_if_let", "sdk_request", "unreadable"),
         sends("closure_param", "sdk_request", "unreadable"),
+        sends("ufcs", "dispatch", "unreadable"),
+        sends("qself", "dispatch_active", "unreadable"),
+        sends(
+            "reassigned_under_if_let_shadow",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends(
+            "reassigned_under_block_local_shadow",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends(
+            "reassigned_from_unshadowed_local",
+            "sdk_request",
+            "GET /control/a - | GET /control/b -",
+        ),
+        sends("write_str_on_it", "sdk_request", "unreadable"),
+        sends(
+            "only_read_by_methods",
+            "sdk_request",
+            "GET /control/a - | GET /control/b -",
+        ),
+        sends("named_argument", "sdk_request", "GET /control/named -"),
+        sends("captured_argument", "sdk_request", "GET /control/local -"),
+        sends("indexed_argument", "sdk_request", "GET /control/indexed -"),
+        sends("spec_on_leading_path", "sdk_request", "unreadable"),
+        sends("spec_on_trailing_query", "sdk_request", "unreadable"),
+        sends("adjacent_placeholders", "sdk_request", "unreadable"),
+        sends("placeholder_glued_to_text", "sdk_request", "unreadable"),
+        sends("trailing_query", "sdk_request", "GET /control/snapshot -"),
+        sends(
+            "trailing_query_literal",
+            "sdk_request",
+            "GET /control/snap -",
+        ),
+        sends("trailing_not_a_query", "sdk_request", "unreadable"),
         sends("any_test", "sdk_request", "GET /control/any-test -"),
     ];
     assert_eq!(got, want);
@@ -274,6 +394,49 @@ fn reader_reads_each_path_shape() {
         .find(|s| s.func == "tab_wrapped")
         .expect("the site is read");
     assert!(matches!(tab.outcome, Outcome::Unreadable(_)), "{tab:?}");
+}
+
+/// Files declared out of line under `#[cfg(test)]`, and everything under them,
+/// are not production; the files beside them are.
+#[test]
+fn out_of_line_test_modules_are_not_production() {
+    let files: BTreeMap<String, String> = [
+        (
+            "main.rs",
+            "mod a;\n#[cfg(test)]\nmod b;\n#[cfg(test)]\n#[path = \"c_tests.rs\"]\nmod c;\n\
+             mod d { #[cfg(test)] mod e; }\n#[cfg(test)]\nmod f { mod g; }\nmod x;\n",
+        ),
+        ("a.rs", "#[cfg(test)]\nmod tests;\nmod real;\n"),
+        ("a/tests.rs", "fn t() {}"),
+        ("a/real.rs", "fn r() {}"),
+        ("b.rs", "mod deep;"),
+        ("b/deep.rs", "fn d() {}"),
+        ("c_tests.rs", "fn c() {}"),
+        ("d/e.rs", "fn e() {}"),
+        ("f/g.rs", "fn g() {}"),
+        ("x/mod.rs", "#[cfg(all(test, unix))]\nmod t;\nmod u;\n"),
+        ("x/t.rs", "fn t() {}"),
+        ("x/u.rs", "fn u() {}"),
+        ("bin/tool.rs", "#[cfg(test)]\nmod tool_tests;\n"),
+        ("bin/tool_tests.rs", "fn t() {}"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let want: BTreeSet<String> = [
+        "a/tests.rs",
+        "b.rs",
+        "b/deep.rs",
+        "c_tests.rs",
+        "d/e.rs",
+        "f/g.rs",
+        "x/t.rs",
+        "bin/tool_tests.rs",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(test_only_files(&files), want);
 }
 
 /// Forwarding entry points, one right and three wrong ways.

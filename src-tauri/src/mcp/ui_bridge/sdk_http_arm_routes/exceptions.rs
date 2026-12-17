@@ -67,7 +67,8 @@ pub(super) const NOT_SDK_ROUTES: &[NotSdkRoute] = &[
         method: "GET",
         path: "/tabs",
         why: "served beside the table by the Next.js adapter only (nextjs.ts \
-              `path === '/tabs'`); an Express or standalone app answers 404",
+              `path === '/tabs'`); an Express or standalone app answers 404. Owned by \
+              plan-library follow-up 538d9b75-7f42-4053-902b-1e7ff49970b9",
     },
     NotSdkRoute {
         file: SDK_CLIENT,
@@ -85,7 +86,8 @@ pub(super) const NOT_SDK_ROUTES: &[NotSdkRoute] = &[
         why: "no SDK route serves it; the screenshot-era /control/diagnose-stuck-screen was \
               superseded by /vision/{capture,annotate,diff,raw,cache,health}, and no \
               /vision/* route is a drop-in for it, so this sender needs a delete-or-retarget \
-              decision",
+              decision. Owned by plan-library follow-up \
+              78dc4ad2-e98b-4ef7-9cd1-b2b3d8fd15f8",
     },
     NotSdkRoute {
         file: "mcp/app_discovery.rs",
