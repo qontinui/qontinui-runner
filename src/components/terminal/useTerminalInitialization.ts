@@ -759,8 +759,15 @@ export async function runVerifiedResume(params: {
     // reconnect-matches on it). Deliberately after verification, never
     // before: see `recordOpen` docs. No `origin` is sent, so the
     // backend preserves the existing origin (unasserted re-record).
+    let reasserted: Promise<unknown> = Promise.resolve();
     if (recordOpen) {
-      invoke("terminal_session_record_open", { ...recordOpen }).catch((err) => {
+      // `terminalId` is the tab whose handshake just VERIFIED, so the
+      // verified-resume re-assert names exactly that tab (review r15 A6).
+      reasserted = invoke("terminal_session_record_open", {
+        ...recordOpen,
+        terminalId: tabId,
+        verifiedResume: true,
+      }).catch((err) => {
         console.warn(`[TerminalPage] re-record open failed for ${claudeSessionId}:`, err);
       });
       // This payload was frozen at restore time, so its `zoneIndex` is the one
@@ -780,7 +787,11 @@ export async function runVerifiedResume(params: {
       );
     }
     // Release the liveness-poll restore guard so normal classification
-    // resumes for this session.
+    // resumes for this session — only once the re-assert has settled, so the
+    // clear never lands before it (review r13 A4): until the re-assert (or the
+    // hook) moves the record onto this tab, it still names the pre-restore
+    // terminal, and the marker is what keeps the poll from closing it.
+    await reasserted;
     invoke("terminal_session_clear_restore_pending", { claudeSessionId }).catch((err) => {
       // Best-effort: the poll self-heals a stale marker on the next
       // confident-alive tick.
@@ -1095,6 +1106,31 @@ export function decideDrainSkipDisposition(
     rebindToRestoredTab: true,
     clearRestorePending: true,
   };
+}
+
+/**
+ * Note the tab the boot restore just CREATED for a record as that session's
+ * pane (`terminal_session_note_created_pane`), so the resumed session becomes
+ * this tab's donor when its open lands here, and no other tab's (review r13
+ * A1). Only the `auto-resume` track runs the session in the tab; a
+ * `terminal-only` tab hosts a shell whose own spawn pin is its donor, and the
+ * other actions create no tab that runs it. Never throws: a failed note costs
+ * only the donor mark. `invokeFn` is injectable for tests.
+ */
+export async function noteRestoreCreatedPane(params: {
+  restoreAction: RestoreAction;
+  claudeSessionId: string;
+  tabId: string;
+  invokeFn?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+}): Promise<void> {
+  const { restoreAction, claudeSessionId, tabId } = params;
+  if (restoreAction !== "auto-resume") return;
+  const call = params.invokeFn ?? ((cmd, args) => invoke(cmd, args));
+  try {
+    await call("terminal_session_note_created_pane", { claudeSessionId, terminalId: tabId });
+  } catch (err) {
+    console.warn(`[TerminalPage] note created pane failed for ${claudeSessionId}:`, err);
+  }
 }
 
 /**
@@ -2274,6 +2310,14 @@ export function useTerminalInitialization({
               );
             });
           }
+
+          // This tab was CREATED to run the session (review r13 A1): noted,
+          // and awaited, before the drain can type the resume (r14 A4).
+          await noteRestoreCreatedPane({
+            restoreAction,
+            claudeSessionId: rec.claudeSessionId,
+            tabId,
+          });
 
           // Restore-pending marker only protects rows whose resume the drain
           // will actually attempt (auto-resume). A `terminal-only` phantom has

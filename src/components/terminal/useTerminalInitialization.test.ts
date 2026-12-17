@@ -8,6 +8,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { readFileSync } from "fs";
+import { join } from "path";
 
 const mockInvoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -48,6 +50,8 @@ import {
   reconnectedTabFor,
   decideDrainSkipDisposition,
   applyDrainSkip,
+  noteRestoreCreatedPane,
+  type RestoreAction,
   holdNeedsAccountIfNotLive,
   applyNeedsAccountNote,
   type NeedsAccountRecord,
@@ -515,6 +519,74 @@ describe("runVerifiedResume", () => {
     });
   });
 
+  it("verified handshake → the marker is cleared only once the re-assert has settled (review r13 A4)", async () => {
+    const order: string[] = [];
+    let settleReassert: () => void = () => {};
+    const base = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "terminal_session_record_open") {
+        order.push("re-assert sent");
+        await new Promise<void>((resolve) => {
+          settleReassert = resolve;
+        });
+        order.push("re-assert settled");
+        return { success: true };
+      }
+      if (cmd === "terminal_session_clear_restore_pending") order.push("clear");
+      return base?.(cmd, args);
+    });
+    const writes: string[] = [];
+    const run = runVerifiedResume({
+      terminalRefs: refsWithHandle(writes),
+      tabId: "tab-1",
+      claudeSessionId: "sess-1",
+      updateTab: vi.fn(),
+      recordOpen: RECORD_OPEN,
+      verifyOptions: {
+        settleMs: 1,
+        timeoutMs: 50,
+        intervalMs: 1,
+        readTail: async () => CLAUDE_UI,
+      },
+    });
+    await vi.waitFor(() => expect(order).toContain("re-assert sent"));
+    expect(order).not.toContain("clear");
+    settleReassert();
+    await expect(run).resolves.toBe("verified");
+    expect(order).toEqual(["re-assert sent", "re-assert settled", "clear"]);
+  });
+
+  it("a rejected re-assert still resolves verified and still clears the marker; the re-assert is sent as a verified resume (review r13 A7, r14 A1)", async () => {
+    const base = mockInvoke.getMockImplementation();
+    const sent: Array<[string, Record<string, unknown> | undefined]> = [];
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      sent.push([cmd, args]);
+      if (cmd === "terminal_session_record_open") throw new Error("ipc down");
+      return base?.(cmd, args);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const writes: string[] = [];
+    await expect(
+      runVerifiedResume({
+        terminalRefs: refsWithHandle(writes),
+        tabId: "tab-1",
+        claudeSessionId: "sess-1",
+        updateTab: vi.fn(),
+        recordOpen: RECORD_OPEN,
+        verifyOptions: {
+          settleMs: 1,
+          timeoutMs: 50,
+          intervalMs: 1,
+          readTail: async () => CLAUDE_UI,
+        },
+      }),
+    ).resolves.toBe("verified");
+    const reassert = sent.find(([cmd]) => cmd === "terminal_session_record_open");
+    expect(reassert?.[1]).toEqual({ ...RECORD_OPEN, verifiedResume: true });
+    expect(sent.map(([cmd]) => cmd)).toContain("terminal_session_clear_restore_pending");
+    warn.mockRestore();
+  });
+
   it("persistent failure → parks the tab resumeFailed and does NOT clear the marker", async () => {
     const writes: string[] = [];
     const updateTab = vi.fn();
@@ -574,7 +646,35 @@ describe("runVerifiedResume", () => {
       },
     });
     expect(out).toBe("verified");
-    expect(mockInvoke).toHaveBeenCalledWith("terminal_session_record_open", RECORD_OPEN);
+    // Sent as a VERIFIED resume, the one re-open that may make the session the
+    // donor of the tab created for it (review r14 A1).
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_session_record_open", {
+      ...RECORD_OPEN,
+      verifiedResume: true,
+    });
+  });
+
+  it("the re-assert names the tab that verified, not the payload's frozen terminalId (review r15 A6, r16 A2)", async () => {
+    const writes: string[] = [];
+    const out = await runVerifiedResume({
+      terminalRefs: refsWithHandle(writes),
+      tabId: "tab-1",
+      claudeSessionId: "sess-1",
+      updateTab: vi.fn(),
+      recordOpen: { ...RECORD_OPEN, terminalId: "tab-stale" },
+      verifyOptions: {
+        settleMs: 1,
+        timeoutMs: 50,
+        intervalMs: 1,
+        readTail: async () => CLAUDE_UI,
+      },
+    });
+    expect(out).toBe("verified");
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_session_record_open", {
+      ...RECORD_OPEN,
+      terminalId: "tab-1",
+      verifiedResume: true,
+    });
   });
 
   it("failed verification → NEVER re-asserts (ghost row keeps its original lastSeenAt)", async () => {
@@ -1144,6 +1244,58 @@ describe("decideDrainSkipDisposition (item 1 — never strand the marker)", () =
       // Whatever else it does, it must never leave the pane spinning.
       expect(d.tabUpdates.isReconnecting).toBe(false);
     }
+  });
+});
+
+describe("noteRestoreCreatedPane (review r13 A1)", () => {
+  it("notes the tab the boot restore created as the session's pane on the auto-resume track only", async () => {
+    const noted = async (restoreAction: RestoreAction) => {
+      const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+      await noteRestoreCreatedPane({
+        restoreAction,
+        claudeSessionId: "sess-1",
+        tabId: "tab-new",
+        invokeFn: async (cmd, args) => {
+          calls.push([cmd, args]);
+          return { success: true };
+        },
+      });
+      return calls;
+    };
+    expect(await noted("auto-resume")).toEqual([
+      ["terminal_session_note_created_pane", { claudeSessionId: "sess-1", terminalId: "tab-new" }],
+    ]);
+    for (const other of ["terminal-only", "skip-invalid", "needs-account"] as const) {
+      expect(await noted(other)).toEqual([]);
+    }
+  });
+
+  it("the boot restore awaits the note right after creating the tab, before the restore-pending marker (review r14 A4)", () => {
+    const source = readFileSync(join(__dirname, "useTerminalInitialization.ts"), "utf8");
+    const created = source.indexOf("const tabId = await createTerminal(tabName, rec.workingDir");
+    expect(created).toBeGreaterThan(0);
+    const loop = source.slice(created);
+    const noted = loop.indexOf(
+      "await noteRestoreCreatedPane({\n            restoreAction,\n            claudeSessionId: rec.claudeSessionId,\n            tabId,\n          });",
+    );
+    const marked = loop.indexOf('invoke("terminal_session_mark_restore_pending"');
+    expect(noted).toBeGreaterThan(0);
+    expect(marked).toBeGreaterThan(noted);
+  });
+
+  it("a failing note never throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(
+      noteRestoreCreatedPane({
+        restoreAction: "auto-resume",
+        claudeSessionId: "sess-1",
+        tabId: "tab-new",
+        invokeFn: async () => {
+          throw new Error("ipc down");
+        },
+      }),
+    ).resolves.toBeUndefined();
+    warn.mockRestore();
   });
 });
 

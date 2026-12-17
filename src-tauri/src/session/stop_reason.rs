@@ -532,6 +532,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }
@@ -1542,12 +1543,12 @@ mod tests {
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
+                "SessionLifecycleStore::open_locked",
                 "CLOSE_REASON_SUPERSEDED",
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
+                "SessionLifecycleStore::open_locked",
                 "CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE",
             ),
             (
