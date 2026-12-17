@@ -6532,7 +6532,7 @@ mod tests {
             .0;
         // The key is read off the body before anything is tracked or appended,
         // so a body no reader could name is refused with nothing written.
-        let key = emit
+        let key_at = emit
             .find("body_idempotency_key(&payload)?")
             .expect("the key is read off the body");
         let begin = emit.find("close::begin_tracking(").expect("begin_tracking");
@@ -6541,7 +6541,7 @@ mod tests {
         let confirm = emit
             .find("close::confirm_tracking(")
             .expect("confirm_tracking");
-        assert!(key < begin && begin < append && append < abort && abort < confirm);
+        assert!(key_at < begin && begin < append && append < abort && abort < confirm);
     }
 
     /// The orphan step against a fake terminal snapshot — a dead pane and a

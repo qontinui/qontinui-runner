@@ -352,10 +352,21 @@ mod tests {
         assert!(pb.contains("a policy-first relay sets both"));
         assert!(pb.contains("`evidence.pending_question_ids`, or a non-null"));
         assert!(pb.contains("journal `dropped` with `operator_involved`"));
-        // Typing into the pane closes the stop's touch (the runner's input
-        // close); what cannot be read is that close, not a missing row.
-        assert!(pb.contains("closes the stop's touch `answered`,"));
-        assert!(pb.contains("but coord's touch read names neither a touch's key nor its session"));
+        // Typing into the pane closes the stop's touch `answered` only before
+        // the chain's message arrives: the delivery, an automated input,
+        // closes it `self_resolved`, so typing after it closes nothing.
+        // Neither close is one coord's touch read lets the overlord find.
+        assert!(pb.contains("of involvement do not show in what you can read."));
+        assert!(pb.contains("types into the pane before the chain's message reaches it closes the"));
+        assert!(
+            pb.contains("stop's touch `answered`, but coord's touch read names neither a touch's")
+        );
+        assert!(pb.contains("key nor its session, so you cannot find that close."));
+        assert!(
+            pb.contains("types after that closes nothing: the message's delivery already closed")
+        );
+        assert!(pb.contains("the touch `self_resolved`."));
+        assert!(!pb.contains("after item 1 read the key closes"));
         assert!(!pb.contains("leaves no row"));
         assert!(pb.contains("so it reads as a policy-first relay."));
         assert!(pb.contains("So an absorbed touch does not prove"));
