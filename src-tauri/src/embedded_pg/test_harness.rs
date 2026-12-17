@@ -4007,12 +4007,18 @@ mod tests {
     /// How long a postmaster may take to disappear after its process ended (on
     /// Windows the job's kill lands asynchronously).
     const DEATH_WAIT: Duration = Duration::from_secs(30);
+    const _: () = assert!(
+        DEATH_WAIT.as_secs() > REMOVE_RETRY_WINDOW.as_secs(),
+        "a root's wait must outlast a concurrent remover's retry window"
+    );
 
-    /// Whether `root` is gone. A sweep that finds a root another process is
-    /// still removing skips it (its `owner` file is already gone, so it reads
-    /// as a young ownerless root) and leaves the removal to that process.
-    fn root_swept_within(root: &Path, _limit: Duration) -> bool {
-        !root.exists()
+    /// Whether `root` is gone within `limit`. A sweep that finds a root another
+    /// process is still removing skips it (its `owner` file is already gone, so
+    /// it reads as a young ownerless root) and leaves the removal to that
+    /// process, so the end state is eventual, not instant. Pass [`DEATH_WAIT`],
+    /// which outlasts a concurrent remover's [`REMOVE_RETRY_WINDOW`].
+    fn root_swept_within(root: &Path, limit: Duration) -> bool {
+        wait_for(|| !root.exists(), limit)
     }
 
     /// A sweep running while another sweeper is part-way through removing a
