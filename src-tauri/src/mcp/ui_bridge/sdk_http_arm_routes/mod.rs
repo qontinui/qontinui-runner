@@ -41,12 +41,15 @@
 //! # How a site is read
 //!
 //! Every `.rs` file under `src/` that names an entry point is parsed with
-//! `syn` ([`reader`], with [`mutations`] for a `let mut` local's later changes
-//! and [`syntax`] for the shared tree helpers; what a site is lives in
-//! [`site`]). `#[cfg(test)]` items, test fns, `#![cfg(test)]` files and files
-//! declared out of line under `#[cfg(test)]` (`#[cfg(test)] mod tests;`, and
-//! everything under such a module; [`syntax::test_only_files`]) are skipped;
-//! everything else is read, whichever file it is in.
+//! `syn` ([`reader`], with [`templates`] for `format!` paths and queries,
+//! [`mutations`] for a `let mut` local's later changes and [`syntax`] for the
+//! shared tree helpers; what a site is lives in [`site`]). `#[cfg(test)]`
+//! items (a `use` included), test fns, `#![cfg(test)]` files and files only a
+//! test build compiles (reached from the crate roots through a
+//! `#[cfg(test)] mod x;` and through no other edge, `#[path]` resolved as
+//! rustc does; [`module_tree`]) are skipped; everything else is read,
+//! whichever file it is in, a file whose module edge cannot be placed with
+//! certainty included.
 //!
 //! The files are read from disk when the test runs, not with `include_str!`
 //! as `sdk_contract_pins` does: the reader walks every file under `src/`,
@@ -60,9 +63,12 @@
 //! read and fails loudly rather than passing, until
 //! [`exceptions::OTHER_TYPES_DISPATCH`] names
 //! it by its receiver (`RelayRegistry::dispatch` shares `AppDispatcher::
-//! dispatch`'s five arguments). A method entry point called by path
-//! (`AppDispatcher::dispatch(&d, …)`, `<T as Tr>::dispatch_active(…)`: its
-//! arity plus the receiver) and a free one imported under another name
+//! dispatch`'s five arguments). A free entry point is read by its name or
+//! through a module path (`super::sdk_request(…)`). A method entry point
+//! called by path (`AppDispatcher::dispatch(&d, …)`,
+//! `<T as Tr>::dispatch_active(…)`: its arity plus the receiver), one named
+//! by a qualified path without being called (`.map(Self::sdk_request)`), a
+//! free one used as a value, and a free one imported under another name
 //! (`use … as`) are unreadable sites, never skipped. Its method must be a
 //! `Method::<VERB>` and its action a string literal. Its path must be one of:
 //!
@@ -71,12 +77,14 @@
 //! - a `format!` whose template starts with `/` and, before any `?`, has only
 //!   literal segments and whole-segment placeholders (`/x/{}/y`; each `{…}`
 //!   fills one segment). A placeholder glued to the END of the path is read
-//!   only when its argument reads as a query (`""`, `String::new()`, a
-//!   `?…` / `&…` literal or `format!`, or an `if`/`match`/local that is one of
-//!   these), and the path is then the text before it; `/x/{}{}`, `/x/a{}`,
-//!   `/x/{}.json` and any other mixed segment are unreadable;
-//! - a `format!` whose template is a placeholder followed by a `?…` / `&…`
-//!   query, whose argument is then read as a path: a named argument
+//!   only when its argument STARTS a query (`""`, `String::new()`, a `?…`
+//!   literal or `format!`, or an `if`/`match`/local that is one of these; an
+//!   `&…` value only continues a query, so glued to a path with no `?` it
+//!   changes the last segment), and the path is then the text before it;
+//!   `/x/{}{}`, `/x/a{}`, `/x/{}.json` and any other mixed segment are
+//!   unreadable ([`templates`]);
+//! - a `format!` whose template is a placeholder followed by nothing or a
+//!   `?…` query, whose argument is then read as a path: a named argument
 //!   (`p = …`) first, then a positional one (`{0}`, `{}`), else the local the
 //!   template captures;
 //! - a call of an [`exceptions::QUERY_ONLY_WRAPPERS`] fn, whose first argument
@@ -88,9 +96,11 @@
 //!   unreadable). A `let mut` local's later mutations are read too: a
 //!   reassignment must itself be readable where it stands, so a name it uses
 //!   that was rebound after the `let` (a later `let`, an `if let` binding, …)
-//!   makes it unreadable; a `+=` or `push_str` may only append a `?…` / `&…`
-//!   query; and anything else that can change it (`&mut x`, `write!(x, …)`,
-//!   any method call on it outside an allowlist of reading methods, so
+//!   makes it unreadable; a `+=` or `push_str` may only append a `?…` query,
+//!   or an `&…` one to a local never reassigned whose initializer holds a
+//!   `?`; and anything else that can change it (`&mut x`, `write!(x, …)`, a
+//!   destructuring assignment naming it, a `ref mut` binding of it, any
+//!   method call on it outside an allowlist of reading methods, so
 //!   `write_str` / `clone_from` / `as_mut_str` included) makes it unreadable.
 //!
 //! A value that is a parameter of the enclosing fn makes the site a FORWARDER.
@@ -131,11 +141,13 @@
 mod checks;
 mod entry_points;
 mod exceptions;
+mod module_tree;
 mod mutations;
 mod reader;
 mod reader_tests;
 mod site;
 mod syntax;
+mod templates;
 
 use super::sdk_route_table::{canonicalise_path, SdkRoute};
 use regex::Regex;
@@ -230,7 +242,7 @@ fn read_production() -> Production {
             .join("/");
         files.insert(rel, src);
     }
-    let test_only = syntax::test_only_files(&files);
+    let test_only = module_tree::test_only_files(&files);
     let mut sites = Vec::new();
     let mut ws_only = Vec::new();
     let mut defs = BTreeMap::new();

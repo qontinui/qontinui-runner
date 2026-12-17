@@ -10,6 +10,7 @@ use super::syntax::{
     is_test_item, item_attrs, let_patterns, macro_name, mentions_entry, pattern_idents, peel,
     simple_binding, source_of,
 };
+use super::templates::has_query_mark;
 use std::collections::BTreeSet;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -52,7 +53,7 @@ struct FnCtx {
     params: Vec<String>,
 }
 
-struct Reader<'f> {
+pub(super) struct Reader<'f> {
     file: &'f str,
     fns: Vec<FnCtx>,
     /// Innermost last. A fn starts from none: a nested fn sees no outer local.
@@ -61,7 +62,7 @@ struct Reader<'f> {
 }
 
 /// Methods that turn a path into the same path.
-const CONVERSIONS: &[&str] = &["to_string", "to_owned", "into", "as_str", "clone"];
+pub(super) const CONVERSIONS: &[&str] = &["to_string", "to_owned", "into", "as_str", "clone"];
 
 impl Reader<'_> {
     fn in_fn(&mut self, sig: &syn::Signature, body: &syn::Block) {
@@ -85,7 +86,7 @@ impl Reader<'_> {
         self.fns.pop();
     }
 
-    fn push_patterns<'p>(&mut self, pats: impl IntoIterator<Item = &'p Pat>) {
+    pub(super) fn push_patterns<'p>(&mut self, pats: impl IntoIterator<Item = &'p Pat>) {
         let frame = pats
             .into_iter()
             .flat_map(pattern_idents)
@@ -94,7 +95,11 @@ impl Reader<'_> {
         self.scopes.push(frame);
     }
 
-    fn lookup(&self, name: &str) -> Comp {
+    pub(super) fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    pub(super) fn lookup(&self, name: &str) -> Comp {
         for frame in self.scopes.iter().rev() {
             if let Some((_, binding)) = frame.iter().rev().find(|(n, _)| n == name) {
                 return match binding {
@@ -118,7 +123,7 @@ impl Reader<'_> {
     }
 
     /// Whether `name` is a `let` local that reads as a query.
-    fn local_is_query(&self, name: &str) -> bool {
+    pub(super) fn local_is_query(&self, name: &str) -> bool {
         for frame in self.scopes.iter().rev() {
             if let Some((_, binding)) = frame.iter().rev().find(|(n, _)| n == name) {
                 return matches!(binding, Binding::Local(_, true));
@@ -199,6 +204,53 @@ impl Reader<'_> {
         }
     }
 
+    /// Records the site a call by path makes, if it names an entry point.
+    fn read_path_call(&mut self, p: &syn::ExprPath, name: &str, line: usize, args: &[&Expr]) {
+        let free: Vec<&'static EntryPoint> = ENTRY_POINTS
+            .iter()
+            .filter(|e| !e.method_call && e.callee == name)
+            .collect();
+        // A free entry point called by name or through a module path
+        // (`super::sdk_request(…)`) is that free fn. It is matched before the
+        // by-path method reading below, because a method entry point of the
+        // same name takes one argument fewer (its receiver), so a free call
+        // and a method called by path can have the same argument count.
+        if names_free_fn(p) {
+            if let Some(ep) = free.iter().find(|e| e.arity == args.len()) {
+                self.record(ep, line, String::new(), args);
+                return;
+            }
+        }
+        // `Type::method(recv, …)` / `<T as Trait>::method(recv, …)`: a method
+        // entry point (matched as a method call is, by name and arity) whose
+        // receiver became argument 0, so ENTRY_POINTS' positions do not hold.
+        let by_path = ENTRY_POINTS.iter().find(|e| {
+            e.method_call && e.callee == name && e.arity + 1 == args.len() && qualified(p)
+        });
+        if let Some(ep) = by_path {
+            let why = format!(
+                "`{}(…)` calls a method entry point by path, so its receiver is an argument \
+                 and ENTRY_POINTS' positions do not apply; call it as `receiver.{name}(…)`",
+                source_of(p)
+            );
+            self.record_unreadable(ep.callee, line, why);
+        } else if let Some(first) = free.first() {
+            let why = if free.iter().any(|e| e.arity == args.len()) {
+                format!(
+                    "`{}(…)` names a free entry point through a type, so it is not that fn",
+                    source_of(p)
+                )
+            } else {
+                format!(
+                    "called with {} arguments; ENTRY_POINTS says {}",
+                    args.len(),
+                    first.arity
+                )
+            };
+            self.record_unreadable(first.callee, line, why);
+        }
+    }
+
     // -- values -------------------------------------------------------------
 
     fn eval_method(&mut self, e: &Expr) -> Comp {
@@ -240,7 +292,7 @@ impl Reader<'_> {
         }
     }
 
-    fn eval_path(&mut self, e: &Expr) -> Comp {
+    pub(super) fn eval_path(&mut self, e: &Expr) -> Comp {
         match e {
             Expr::Lit(ExprLit {
                 lit: Lit::Str(s), ..
@@ -313,193 +365,6 @@ impl Reader<'_> {
         ))
     }
 
-    fn eval_format(&mut self, mac: &syn::Macro) -> Comp {
-        let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) else {
-            return Comp::Unreadable("a format! whose arguments do not parse".to_string());
-        };
-        let Some(Expr::Lit(ExprLit {
-            lit: Lit::Str(template),
-            ..
-        })) = args.first()
-        else {
-            return Comp::Unreadable("a format! whose template is not a literal".to_string());
-        };
-        let template = template.value();
-        let pieces = template_pieces(&template);
-        if template.starts_with('/') {
-            return self.eval_path_template(&template, &pieces, &args);
-        }
-        // A placeholder followed by a query: the query is appended to a path
-        // that is that placeholder's argument. A format spec (`{:?}`, `{:>9}`)
-        // changes the text, so the argument is no longer the path.
-        if let [Piece::Placeholder { arg, spec }, rest @ ..] = pieces.as_slice() {
-            let query = match rest {
-                [] => true,
-                [Piece::Text(t), ..] => t.starts_with('?') || t.starts_with('&'),
-                [Piece::Placeholder { .. }, ..] => false,
-            };
-            if query && *spec {
-                return Comp::Unreadable(format!(
-                    "format! template `{template}` formats its path with a spec, so the text \
-                     sent is not the argument"
-                ));
-            }
-            if query {
-                return match format_arg(arg, 0, &args) {
-                    FormatArg::Expr(e) => self.eval_path(e),
-                    FormatArg::Captured(name) => self.lookup(&name),
-                    FormatArg::Missing(why) => Comp::Unreadable(why),
-                };
-            }
-        }
-        Comp::Unreadable(format!(
-            "format! template `{template}` does not start with `/`"
-        ))
-    }
-
-    /// A `format!` path template (it starts with `/`). Before any `?`, each
-    /// segment must be literal text or one whole placeholder, which is taken to
-    /// fill that one segment. The one other shape read is a placeholder glued
-    /// to the END of the path whose argument reads as a query
-    /// (`"/control/snapshot{}"`, `qs`): the path is then the text before it.
-    /// Anything else (`/x/{}{}`, `/x/a{}`, `/x/{}.json`) is unreadable, since
-    /// a value glued into a segment can carry `/` and change which route
-    /// matches.
-    fn eval_path_template(
-        &mut self,
-        template: &str,
-        pieces: &[Piece],
-        args: &Punctuated<Expr, Token![,]>,
-    ) -> Comp {
-        let shape = |pieces: &[Piece]| -> String {
-            pieces
-                .iter()
-                .map(|p| match p {
-                    Piece::Text(t) => t.as_str(),
-                    Piece::Placeholder { .. } => "{}",
-                })
-                .collect()
-        };
-        let mixed = |path: &str| -> Option<String> {
-            let before_query = path.split('?').next().unwrap_or_default();
-            before_query
-                .split('/')
-                .find(|seg| seg.contains('{') && *seg != "{}")
-                .map(str::to_string)
-        };
-        let whole = shape(pieces);
-        let Some(seg) = mixed(&whole) else {
-            return literal_path(&whole, "format! template");
-        };
-        // The trailing-query shape: a placeholder ending the template, glued to
-        // text, with no `?` before it.
-        if let [head @ .., Piece::Placeholder { arg: last, spec }] = pieces {
-            let path = shape(head);
-            if !path.contains('?') && !path.ends_with('/') && mixed(&path).is_none() {
-                let implicit = pieces
-                    .iter()
-                    .filter(|p| matches!(p, Piece::Placeholder { arg, .. } if arg.is_empty()))
-                    .count()
-                    .saturating_sub(1);
-                // A spec (`{:?}` quotes a string) changes the text appended.
-                let query = !spec
-                    && match format_arg(last, implicit, args) {
-                        FormatArg::Expr(e) => self.reads_as_query(e),
-                        FormatArg::Captured(name) => self.local_is_query(&name),
-                        FormatArg::Missing(_) => false,
-                    };
-                if query {
-                    return literal_path(&path, "format! template");
-                }
-                return Comp::Unreadable(format!(
-                    "format! template `{template}` glues a placeholder to the end of the path, \
-                     and its argument does not read as a query (`\"\"`, `?…`, `&…`)"
-                ));
-            }
-        }
-        Comp::Unreadable(format!(
-            "format! template `{template}`: segment `{seg}` mixes a placeholder with text or \
-             another placeholder, so the path's segments are not known"
-        ))
-    }
-
-    /// Whether `e` is a query string to append to a path: `""`, `?…` or
-    /// `&…` as a literal or `format!` template, `String::new()`, an
-    /// `if`/`else` or `match` all of whose branches are, or a `let` local that
-    /// is.
-    fn reads_as_query(&mut self, e: &Expr) -> bool {
-        let starts_query = |s: &str| s.is_empty() || s.starts_with('?') || s.starts_with('&');
-        match e {
-            Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) => starts_query(&s.value()),
-            Expr::Reference(r) if r.mutability.is_none() => self.reads_as_query(&r.expr),
-            Expr::Paren(p) => self.reads_as_query(&p.expr),
-            Expr::Group(g) => self.reads_as_query(&g.expr),
-            Expr::MethodCall(m)
-                if m.args.is_empty() && CONVERSIONS.contains(&m.method.to_string().as_str()) =>
-            {
-                self.reads_as_query(&m.receiver)
-            }
-            Expr::Call(c) => {
-                let Expr::Path(p) = &*c.func else {
-                    return false;
-                };
-                let segs: Vec<String> = p
-                    .path
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.to_string())
-                    .collect();
-                match (segs.as_slice(), c.args.first()) {
-                    ([ty, f], None) if ty == "String" && f == "new" => c.args.is_empty(),
-                    ([ty, f], Some(a)) if ty == "String" && f == "from" => self.reads_as_query(a),
-                    _ => false,
-                }
-            }
-            Expr::Macro(m) if macro_name(&m.mac) == "format" => m
-                .mac
-                .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
-                .ok()
-                .is_some_and(|args| match args.first() {
-                    Some(Expr::Lit(ExprLit {
-                        lit: Lit::Str(t), ..
-                    })) => starts_query(&t.value()),
-                    _ => false,
-                }),
-            Expr::If(i) => match &i.else_branch {
-                Some((_, other)) => {
-                    let then = match i.then_branch.stmts.as_slice() {
-                        [Stmt::Expr(tail, None)] => {
-                            self.push_patterns(let_patterns(&i.cond));
-                            let q = self.reads_as_query(tail);
-                            self.scopes.pop();
-                            q
-                        }
-                        _ => false,
-                    };
-                    then && self.reads_as_query(other)
-                }
-                None => false,
-            },
-            Expr::Block(b) => match b.block.stmts.as_slice() {
-                [Stmt::Expr(tail, None)] => self.reads_as_query(tail),
-                _ => false,
-            },
-            Expr::Match(m) => m.arms.iter().all(|arm| {
-                self.push_patterns([&arm.pat]);
-                let q = self.reads_as_query(&arm.body);
-                self.scopes.pop();
-                q
-            }),
-            Expr::Path(p) => p
-                .path
-                .get_ident()
-                .is_some_and(|id| self.local_is_query(&id.to_string())),
-            _ => false,
-        }
-    }
-
     fn eval_if(&mut self, i: &syn::ExprIf) -> Comp {
         let Some((_, other)) = &i.else_branch else {
             return Comp::Unreadable("an `if` with no `else`".to_string());
@@ -542,7 +407,7 @@ impl Reader<'_> {
             (Some((name, mutable)), Some(init)) => {
                 let mut value = (self.eval_path(init), self.reads_as_query(init));
                 if mutable {
-                    value = self.after_mutations(&name, value, rest);
+                    value = self.after_mutations(&name, init, value, rest);
                 }
                 vec![(name, Binding::Local(value.0, value.1))]
             }
@@ -557,12 +422,31 @@ impl Reader<'_> {
         }
     }
 
-    /// A `let mut` local's value: `init` and every reassignment's, read where
-    /// each reassignment is; `None` when something else changes it. The bool
-    /// is whether every value reads as a query.
-    fn after_mutations(&mut self, name: &str, init: (Comp, bool), rest: &[Stmt]) -> (Comp, bool) {
+    /// A `let mut` local's value, read from `init_expr` (already read as
+    /// `init`) and every reassignment, each read where it stands; the bool is
+    /// whether every value starts a query. When anything else changes the
+    /// local it is `(Comp::Unreadable(..), false)`, and so it is when an
+    /// `&…` is appended to a local not known to hold a `?` already: only an
+    /// unreassigned local whose initializer has one (see [`has_query_mark`]).
+    fn after_mutations(
+        &mut self,
+        name: &str,
+        init_expr: &Expr,
+        init: (Comp, bool),
+        rest: &[Stmt],
+    ) -> (Comp, bool) {
         let mut scan = MutationScan::new(name);
         scan.stmts(rest);
+        // An `&…` append leaves the path alone only after a `?` that is
+        // certainly there: in an initializer no reassignment replaces.
+        let continues_a_query =
+            scan.continues.is_empty() || (scan.assigned.is_empty() && has_query_mark(init_expr));
+        if !continues_a_query {
+            scan.problems.push(format!(
+                "{}, which continues a query, while `{name}` is not known to hold a `?` before it",
+                scan.continues.join(", ")
+            ));
+        }
         if !scan.problems.is_empty() {
             return (
                 Comp::Unreadable(format!(
@@ -684,69 +568,27 @@ impl<'ast> Visit<'ast> for Reader<'_> {
     }
 
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
-        if let Expr::Path(p) = &*c.func {
-            if let Some(last) = p.path.segments.last() {
-                let name = last.ident.to_string();
-                let line = last.ident.span().start().line;
-                // `Type::method(recv, …)` / `<T as Trait>::method(recv, …)`: a
-                // method entry point (matched as a method call is, by name and
-                // arity) whose receiver became argument 0, so ENTRY_POINTS'
-                // positions do not hold. Any qualifying path counts, a module
-                // one included: an unreadable site costs a look, a skipped one
-                // a silent miss.
-                if let Some(ep) = ENTRY_POINTS.iter().find(|e| {
-                    e.method_call
-                        && e.callee == name
-                        && e.arity + 1 == c.args.len()
-                        && (p.qself.is_some() || p.path.segments.len() >= 2)
-                }) {
-                    self.record_unreadable(
-                        ep.callee,
-                        line,
-                        format!(
-                            "`{}(…)` calls a method entry point by path, so its receiver is an \
-                             argument and ENTRY_POINTS' positions do not apply; call it as \
-                             `receiver.{name}(…)`",
-                            source_of(&*c.func)
-                        ),
-                    );
-                    for a in &c.args {
-                        self.visit_expr(a);
-                    }
-                    return;
-                }
-                if name == WS_ONLY {
-                    let func = self.fns.last().map_or("", |f| f.name.as_str());
-                    self.out
-                        .ws_only
-                        .push(format!("{}:{line} {func}", self.file));
-                }
-                let named: Vec<&'static EntryPoint> = ENTRY_POINTS
-                    .iter()
-                    .filter(|e| !e.method_call && e.callee == name)
-                    .collect();
-                if let Some(first) = named.first() {
-                    let args: Vec<&Expr> = c.args.iter().collect();
-                    match named.iter().find(|e| e.arity == args.len()) {
-                        Some(ep) => self.record(ep, line, String::new(), &args),
-                        None => self.record_unreadable(
-                            first.callee,
-                            line,
-                            format!(
-                                "called with {} arguments; ENTRY_POINTS says {}",
-                                args.len(),
-                                first.arity
-                            ),
-                        ),
-                    }
-                    for a in &c.args {
-                        self.visit_expr(a);
-                    }
-                    return;
-                }
+        let Expr::Path(p) = &*c.func else {
+            visit::visit_expr_call(self, c);
+            return;
+        };
+        if let Some(last) = p.path.segments.last() {
+            let name = last.ident.to_string();
+            let line = last.ident.span().start().line;
+            if name == WS_ONLY {
+                let func = self.fns.last().map_or("", |f| f.name.as_str());
+                self.out
+                    .ws_only
+                    .push(format!("{}:{line} {func}", self.file));
             }
+            let args: Vec<&Expr> = c.args.iter().collect();
+            self.read_path_call(p, &name, line, &args);
         }
-        visit::visit_expr_call(self, c);
+        // The callee path is consumed here, so `visit_expr_path` sees only a
+        // path that is NOT called; the arguments are still looked into.
+        for a in &c.args {
+            self.visit_expr(a);
+        }
     }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
@@ -784,18 +626,23 @@ impl<'ast> Visit<'ast> for Reader<'_> {
     }
 
     fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
-        // Reached only where an entry point is NOT called: a call's callee is
-        // consumed by `visit_expr_call`.
+        // Reached only where a path is NOT called: a call's callee is consumed
+        // by `visit_expr_call`. A free entry point by any path, or a method one
+        // by a qualified path (`Self::sdk_request`, `AppDispatcher::dispatch`),
+        // used as a value is a call made elsewhere with arguments never seen.
         if let Some(last) = p.path.segments.last() {
             let name = last.ident.to_string();
             if let Some(ep) = ENTRY_POINTS
                 .iter()
-                .find(|e| !e.method_call && e.callee == name)
+                .find(|e| e.callee == name && (!e.method_call || qualified(p)))
             {
                 self.record_unreadable(
                     ep.callee,
                     last.ident.span().start().line,
-                    "an entry point used as a value, so its arguments are never seen".to_string(),
+                    format!(
+                        "`{}` names an entry point as a value, so its arguments are never seen",
+                        source_of(p)
+                    ),
                 );
             }
         }
@@ -836,6 +683,29 @@ impl<'ast> Visit<'ast> for Reader<'_> {
 // Path helpers
 // ---------------------------------------------------------------------------
 
+/// A path with a qualifier: `a::f`, `Type::f`, `<T as Tr>::f`.
+fn qualified(p: &syn::ExprPath) -> bool {
+    p.qself.is_some() || p.path.segments.len() >= 2
+}
+
+/// A path that names a free fn: one segment, or a module path (`crate::f`,
+/// `super::f`, `self::f`, `module::f`); not `Type::f`, `Self::f` or
+/// `<T as Tr>::f`. A type is told from a module by case, as Rust's naming
+/// lints spell them.
+fn names_free_fn(p: &syn::ExprPath) -> bool {
+    if p.qself.is_some() {
+        return false;
+    }
+    match p.path.segments.iter().rev().nth(1) {
+        None => true,
+        // `crate`, `super`, `self` and every module name are lowercase.
+        Some(q) => q
+            .ident
+            .to_string()
+            .starts_with(|c: char| c.is_ascii_lowercase() || c == '_'),
+    }
+}
+
 /// Every `name as alias` in a `use` tree.
 fn use_renames(tree: &syn::UseTree, out: &mut Vec<(String, syn::Ident)>) {
     match tree {
@@ -858,107 +728,11 @@ fn is_verb(s: &str) -> bool {
 }
 
 /// A path read from a literal or a `format!` template: it must start with `/`.
-fn literal_path(text: &str, what: &str) -> Comp {
+pub(super) fn literal_path(text: &str, what: &str) -> Comp {
     if text.starts_with('/') {
         Comp::Values(vec![compared_path(text)])
     } else {
         Comp::Unreadable(format!("{what} `{text}` does not start with `/`"))
-    }
-}
-
-/// A piece of a `format!` template.
-#[derive(Debug, PartialEq, Eq)]
-enum Piece {
-    /// Literal text, `{{` / `}}` escapes unescaped.
-    Text(String),
-    /// A placeholder: what names its argument (`""`, `"0"`, `"name"`), and
-    /// whether it carries a format spec after a `:`.
-    Placeholder { arg: String, spec: bool },
-}
-
-/// `template` split into text and placeholders, adjacent text merged.
-fn template_pieces(template: &str) -> Vec<Piece> {
-    let mut pieces = Vec::new();
-    let mut text = String::new();
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '{' if chars.peek() == Some(&'{') => {
-                chars.next();
-                text.push('{');
-            }
-            '}' if chars.peek() == Some(&'}') => {
-                chars.next();
-                text.push('}');
-            }
-            '{' => {
-                let mut inner = String::new();
-                for ch in chars.by_ref() {
-                    if ch == '}' {
-                        break;
-                    }
-                    inner.push(ch);
-                }
-                if !text.is_empty() {
-                    pieces.push(Piece::Text(std::mem::take(&mut text)));
-                }
-                let (arg, spec) = match inner.split_once(':') {
-                    Some((arg, spec)) => (arg, !spec.is_empty()),
-                    None => (inner.as_str(), false),
-                };
-                pieces.push(Piece::Placeholder {
-                    arg: arg.trim().to_string(),
-                    spec,
-                });
-            }
-            other => text.push(other),
-        }
-    }
-    if !text.is_empty() {
-        pieces.push(Piece::Text(text));
-    }
-    pieces
-}
-
-/// Where a placeholder's value comes from.
-enum FormatArg<'a> {
-    Expr(&'a Expr),
-    /// An inline-captured local (`{path}` with no `path = …` argument).
-    Captured(String),
-    Missing(String),
-}
-
-/// The argument a placeholder named `head` takes: a named argument
-/// (`head = …`) first, then a position (`{0}`, or the `implicit`-th `{}`),
-/// else the local `head` the template captures.
-fn format_arg<'a>(
-    head: &str,
-    implicit: usize,
-    args: &'a Punctuated<Expr, Token![,]>,
-) -> FormatArg<'a> {
-    let rest = || args.iter().skip(1);
-    if !head.is_empty() {
-        let named = rest().find_map(|a| match a {
-            Expr::Assign(a) if matches!(&*a.left, Expr::Path(p) if p.path.is_ident(head)) => {
-                Some(&*a.right)
-            }
-            _ => None,
-        });
-        if let Some(e) = named {
-            return FormatArg::Expr(e);
-        }
-    }
-    let index = if head.is_empty() {
-        Some(implicit)
-    } else {
-        head.parse::<usize>().ok()
-    };
-    match index {
-        Some(i) => match rest().filter(|a| !matches!(a, Expr::Assign(_))).nth(i) {
-            Some(e) => FormatArg::Expr(e),
-            None => FormatArg::Missing(format!("a format! with no positional argument {i}")),
-        },
-        None => FormatArg::Captured(head.to_string()),
     }
 }
 
