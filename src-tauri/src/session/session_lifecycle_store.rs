@@ -562,6 +562,13 @@ pub(crate) fn inherit_session_fields(
     prefer(&mut rec.name_source, &occupant.name_source);
     prefer(&mut rec.handle, &occupant.handle);
     prefer(&mut rec.tenant_id, &occupant.tenant_id);
+    // The dispatch episode travels WITH the gate (it is the episode THAT
+    // gate was claimed under): carried exactly when the gate is, `None`
+    // included, so an evicted continuation never loses its episode and never
+    // pairs with the pin's.
+    if occupant.gate_id.is_some() {
+        rec.gate_dispatched_at = occupant.gate_dispatched_at.clone();
+    }
     prefer(&mut rec.gate_id, &occupant.gate_id);
     prefer(
         &mut rec.gate_consuming_device_id,
@@ -5081,6 +5088,7 @@ impl SessionLifecycleStore {
                 rec.spawn_device_default = occupant.spawn_device_default.clone();
                 rec.handle = occupant.handle.clone();
                 rec.gate_id = occupant.gate_id.clone();
+                rec.gate_dispatched_at = occupant.gate_dispatched_at.clone();
                 rec.gate_consuming_device_id = occupant.gate_consuming_device_id.clone();
                 rec.gate_bound_boot_ms = occupant.gate_bound_boot_ms;
                 rec.session_name = occupant.session_name.clone();

@@ -1003,6 +1003,7 @@ mod tests {
         bare_pin.gate_id = Some("gate-of-the-seam".to_string());
         bare_pin.gate_consuming_device_id = Some("device-of-the-seam".to_string());
         bare_pin.gate_bound_boot_ms = Some(7);
+        bare_pin.gate_dispatched_at = Some("episode-of-the-seam".to_string());
         bare_pin.session_name = Some("name-of-the-seam".to_string());
         bare_pin.name_source = Some("seam".to_string());
         bare_pin.adopted_from = Some("adopted-by-the-seam".to_string());
@@ -1039,9 +1040,10 @@ mod tests {
                 (
                     s.gate_id.as_deref(),
                     s.gate_consuming_device_id.as_deref(),
-                    s.gate_bound_boot_ms
+                    s.gate_bound_boot_ms,
+                    s.gate_dispatched_at.as_deref()
                 ),
-                (None, None, None),
+                (None, None, None, None),
                 "{arm}: no pane gate"
             );
             assert_eq!(
@@ -1188,6 +1190,46 @@ mod tests {
             ),
             (Some(boot_ms), Some(RESTORE_TIER_FAILED), Some(boot_ms)),
             "this boot's restore is the run now bound"
+        );
+    }
+
+    /// The gate's dispatch episode (`gate_dispatched_at`, main #3592) travels
+    /// WITH the gate through the eviction carry: an occupant's gate brings its
+    /// own episode, `None` included, and never pairs with the record's.
+    ///
+    /// Mutation check: dropping the episode line from `inherit_session_fields`
+    /// leaves the first arm with no episode and the second with the record's.
+    #[test]
+    fn the_eviction_carry_moves_the_gate_episode_with_the_gate() {
+        let boot_ms = 1_000_000;
+        let occupant = |episode: Option<&str>| {
+            let mut o = rec("gate-sess", "term-gone", Some(DIR_A));
+            o.gate_id = Some("gate-g".to_string());
+            o.gate_dispatched_at = episode.map(str::to_string);
+            o
+        };
+
+        let mut carried = rec("gate-sess", "term-live", Some(DIR_B));
+        inherit_session_fields(&mut carried, &occupant(Some("episode-e")), boot_ms);
+        assert_eq!(
+            (
+                carried.gate_id.as_deref(),
+                carried.gate_dispatched_at.as_deref()
+            ),
+            (Some("gate-g"), Some("episode-e")),
+            "the occupant's gate keeps its episode"
+        );
+
+        let mut pinned = rec("gate-sess", "term-live", Some(DIR_B));
+        pinned.gate_dispatched_at = Some("episode-of-the-pin".to_string());
+        inherit_session_fields(&mut pinned, &occupant(None), boot_ms);
+        assert_eq!(
+            (
+                pinned.gate_id.as_deref(),
+                pinned.gate_dispatched_at.as_deref()
+            ),
+            (Some("gate-g"), None),
+            "an occupant gate with no episode never pairs with the record's"
         );
     }
 
