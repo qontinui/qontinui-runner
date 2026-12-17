@@ -1934,24 +1934,39 @@ mod tests {
 
     /// Two live idle opens on one terminal should not happen (the second
     /// would have been suppressed), but if they do the key is not a coin
-    /// toss: the one opened last is named.
+    /// toss: the one opened last is named. The store iterates in key order,
+    /// and the first pair puts the later open first (`…:120` sorts before
+    /// `…:60`) while the second puts it last (`…:180` sorts after `…:120`),
+    /// so a pick by key position, first or last, names the earlier open in
+    /// one of the two pairs. Only the order by when each was opened passes
+    /// both.
     #[test]
     fn of_two_live_idle_opens_the_later_one_is_named() {
-        let store = OpenTouchStore::in_memory();
-        let earlier = open("t1", KIND_IDLE_AT_PROMPT, 60, t0());
-        let later = open(
-            "t1",
-            KIND_IDLE_AT_PROMPT,
-            120,
-            t0() + chrono::Duration::minutes(1),
-        );
-        let later_key = later.idempotency_key.clone();
-        // By key alone the EARLIER open would win (`…:60` sorts after
-        // `…:120`), so this pins the order by when each was opened.
-        assert!(earlier.idempotency_key > later_key);
-        store.remember(earlier).unwrap();
-        store.remember(later).unwrap();
-        assert_eq!(store.live_idle_open_key("t1"), Some(later_key));
+        for (earlier_bucket, later_bucket, later_sorts_first) in
+            [(60, 120, true), (120, 180, false)]
+        {
+            let store = OpenTouchStore::in_memory();
+            let earlier = open("t1", KIND_IDLE_AT_PROMPT, earlier_bucket, t0());
+            let later = open(
+                "t1",
+                KIND_IDLE_AT_PROMPT,
+                later_bucket,
+                t0() + chrono::Duration::minutes(1),
+            );
+            let later_key = later.idempotency_key.clone();
+            assert_eq!(
+                later_key < earlier.idempotency_key,
+                later_sorts_first,
+                "the key order of buckets {earlier_bucket} and {later_bucket}"
+            );
+            store.remember(earlier).unwrap();
+            store.remember(later).unwrap();
+            assert_eq!(
+                store.live_idle_open_key("t1"),
+                Some(later_key),
+                "buckets {earlier_bucket} then {later_bucket}"
+            );
+        }
     }
 
     /// A failed INPUT close keeps its words: the open is put back carrying

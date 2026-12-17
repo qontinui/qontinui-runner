@@ -296,10 +296,12 @@ it returned), and never on a chain whose newest row already records an
      `evidence.pending_question_source`). A moot question the overlord
      withdrew itself counts too, which errs toward absorbing less. Then
      journal `dropped` with `operator_involved` and absorb nothing. Two kinds
-     of involvement leave nothing you can read. What the operator types into
-     the pane after item 1 read the key closes the stop's touch `answered`,
-     but coord's touch read names neither a touch's key nor its session, so
-     you cannot find that close. And a run that relays an operator's answer
+     of involvement do not show in what you can read. What the operator
+     types into the pane before the chain's message reaches it closes the
+     stop's touch `answered`, but coord's touch read names neither a touch's
+     key nor its session, so you cannot find that close. What the operator
+     types after that closes nothing: the message's delivery already closed
+     the touch `self_resolved`. And a run that relays an operator's answer
      while the brief's gate runs on another pending question sets both
      fields, so it reads as a policy-first relay.
      So an absorbed touch does not prove the operator took no part.
