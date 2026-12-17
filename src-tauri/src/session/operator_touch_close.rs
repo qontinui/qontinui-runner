@@ -634,16 +634,37 @@ impl OpenTouchStore {
         g.publish();
     }
 
-    /// Does `terminal_id` hold an `idle_at_prompt` open whose wait is still
+    /// The key of `terminal_id`'s `idle_at_prompt` open whose wait is still
     /// live — closable and with no failed close (a put-back open's wait has
-    /// already ended, however it ended)? While it does, the idle watcher emits
-    /// no new idle touch for that terminal: one wait is one touch.
+    /// already ended, however it ended). It is the touch of the wait the pane
+    /// is in: a repaint restarts the idle tracker's `since_ms` but leaves this
+    /// open in place, so this keeps naming it, and
+    /// `GET /operator-touches/idle-at-prompt` serves it as
+    /// `currentEpisodeTouchKey`. `None` once a path took the open (an input,
+    /// the episode end, the terminal's death) or put it back after a failed
+    /// close. Were two ever held, the one opened last is named.
+    pub fn live_idle_open_key(&self, terminal_id: &str) -> Option<String> {
+        self.lock()
+            .open
+            .values()
+            .filter(|t| {
+                t.terminal_id == terminal_id
+                    && t.kind == KIND_IDLE_AT_PROMPT
+                    && t.failed_close.is_none()
+            })
+            .max_by(|a, b| {
+                a.open_recorded_at
+                    .cmp(&b.open_recorded_at)
+                    .then_with(|| a.idempotency_key.cmp(&b.idempotency_key))
+            })
+            .map(|t| t.idempotency_key.clone())
+    }
+
+    /// Does `terminal_id` hold an `idle_at_prompt` open whose wait is still
+    /// live ([`Self::live_idle_open_key`])? While it does, the idle watcher
+    /// emits no new idle touch for that terminal: one wait is one touch.
     pub fn holds_live_idle_open(&self, terminal_id: &str) -> bool {
-        self.lock().open.values().any(|t| {
-            t.terminal_id == terminal_id
-                && t.kind == KIND_IDLE_AT_PROMPT
-                && t.failed_close.is_none()
-        })
+        self.live_idle_open_key(terminal_id).is_some()
     }
 
     /// Does `terminal_id` hold an `idle_at_prompt` open that a LATER process
@@ -1875,6 +1896,62 @@ mod tests {
             !body.contains("persist") && !body.contains(".settle("),
             "any other persisting exit on the keystroke path"
         );
+    }
+
+    /// The key the read route serves for a pane's current wait: the live idle
+    /// open on that terminal and nothing else. It is named until an input
+    /// takes it, and not after a failed close puts it back. Another terminal's
+    /// open, and a `permission_prompt` open on the same terminal, are never
+    /// named. The store keeps no `since_ms`, so a repaint cannot unname it.
+    #[test]
+    fn the_live_idle_open_key_names_the_wait_the_pane_is_in_and_nothing_else() {
+        let store = OpenTouchStore::in_memory();
+        assert_eq!(store.live_idle_open_key("t1"), None);
+        let idle = open("t1", KIND_IDLE_AT_PROMPT, 60, t0());
+        let idle_key = idle.idempotency_key.clone();
+        let other = open("t2", KIND_IDLE_AT_PROMPT, 60, t0());
+        let other_key = other.idempotency_key.clone();
+        store.remember(idle).unwrap();
+        store
+            .remember(open("t1", KIND_PERMISSION_PROMPT, 120, t0()))
+            .unwrap();
+        store.remember(other).unwrap();
+        assert_eq!(store.live_idle_open_key("t1"), Some(idle_key));
+        assert!(store.holds_live_idle_open("t1"));
+
+        let taken = closes_for_input(&store, "t1", &PtyWriteCaller::TauriTerminalWrite);
+        assert_eq!(taken.len(), 2, "an input takes every open on its terminal");
+        assert_eq!(store.live_idle_open_key("t1"), None, "taken by the input");
+        store.put_back(taken);
+        assert_eq!(
+            store.live_idle_open_key("t1"),
+            None,
+            "a put-back open's wait is over"
+        );
+        assert!(!store.holds_live_idle_open("t1"));
+        assert_eq!(store.live_idle_open_key("t2"), Some(other_key));
+    }
+
+    /// Two live idle opens on one terminal should not happen (the second
+    /// would have been suppressed), but if they do the key is not a coin
+    /// toss: the one opened last is named.
+    #[test]
+    fn of_two_live_idle_opens_the_later_one_is_named() {
+        let store = OpenTouchStore::in_memory();
+        let earlier = open("t1", KIND_IDLE_AT_PROMPT, 60, t0());
+        let later = open(
+            "t1",
+            KIND_IDLE_AT_PROMPT,
+            120,
+            t0() + chrono::Duration::minutes(1),
+        );
+        let later_key = later.idempotency_key.clone();
+        // By key alone the EARLIER open would win (`…:60` sorts after
+        // `…:120`), so this pins the order by when each was opened.
+        assert!(earlier.idempotency_key > later_key);
+        store.remember(earlier).unwrap();
+        store.remember(later).unwrap();
+        assert_eq!(store.live_idle_open_key("t1"), Some(later_key));
     }
 
     /// A failed INPUT close keeps its words: the open is put back carrying

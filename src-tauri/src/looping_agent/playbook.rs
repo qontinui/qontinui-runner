@@ -309,12 +309,18 @@ mod tests {
         // Items 2 and 3 act only on this cycle's rows.
         assert!(pb.contains("act only on the row each step-6 run recorded this cycle"));
         assert!(pb.contains("never on a chain whose newest row already records an"));
-        // Item 1: the live pane's key, read before the classifier.
+        // Item 1: the live pane's key, read before the classifier. One wait
+        // is one touch, so a repaint does not change it, and the runner names
+        // only a touch it still holds open.
         assert!(pb.contains("/operator-touches/idle-at-prompt"));
         assert!(pb.contains("`currentEpisodeTouchKey`"));
         assert!(pb.contains("the entry whose `alive` is true"));
         assert!(pb.contains("Read it before that session's subagent starts"));
-        assert!(pb.contains("its current episode's"));
+        assert!(pb.contains("One wait is one touch: a repaint during the stop restarts"));
+        assert!(pb.contains("its current wait's"));
+        assert!(pb.contains("the runner names only a touch it still"));
+        assert!(!pb.contains("its current episode's"));
+        assert!(!pb.contains("a restart forgets them"));
         // Items 2 and 3: receipts by read; ids at the top level or in evidence.
         assert!(pb.contains("`coord_sent_messages`"));
         assert!(pb.contains("else `evidence.message_id`"));
@@ -346,9 +352,12 @@ mod tests {
         assert!(pb.contains("a policy-first relay sets both"));
         assert!(pb.contains("`evidence.pending_question_ids`, or a non-null"));
         assert!(pb.contains("journal `dropped` with `operator_involved`"));
-        assert!(
-            pb.contains("the pane leaves no row, and a run that relays an operator's answer while")
-        );
+        // Typing into the pane closes the stop's touch (the runner's input
+        // close); what cannot be read is that close, not a missing row.
+        assert!(pb.contains("closes the stop's touch `answered`,"));
+        assert!(pb.contains("but coord's touch read names neither a touch's key nor its session"));
+        assert!(!pb.contains("leaves no row"));
+        assert!(pb.contains("so it reads as a policy-first relay."));
         assert!(pb.contains("So an absorbed touch does not prove"));
         assert!(!pb.contains("upper bound"));
         assert!(pb.contains("`evidence.pending_question_ids`"));
