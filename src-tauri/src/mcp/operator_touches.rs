@@ -29,16 +29,23 @@
 //! One entry per terminal: its ids, whether its process is alive, the grid
 //! verdict of a fresh observation (`idle` with `idleSinceMs`, `busy`,
 //! `unknown`, or `exited`), the touches emitted for it (newest first, at most
-//! [`IDLE_TOUCH_HISTORY`]), and `currentEpisodeTouchKey`: the key of the touch
-//! emitted for the idle episode the terminal is in NOW, matched exactly on the
-//! episode's start. It is null when the terminal is not idle, when its episode
-//! has not lasted the 60 seconds that emit a touch, or when this runner did not
-//! record one.
+//! [`IDLE_TOUCH_HISTORY`]), and `currentEpisodeTouchKey`: the key of the
+//! `idle_at_prompt` touch still open for the wait the terminal is in NOW, read
+//! from the runner's open-touch store
+//! ([`OpenTouchStore::live_idle_open_key`]). It is not matched against
+//! `idleSinceMs`: one wait is one touch, and a repaint restarts the grid's idle
+//! window while the pane still waits without emitting a second touch, so the
+//! open the wait began with stays its touch. It is null when the terminal is
+//! not idle, when its wait has not lasted the 60 seconds that emit a touch,
+//! once the touch was closed (an input, the end of the wait, the terminal's
+//! death, a failed close), or when the store could not be read.
 //!
-//! **An empty list is UNKNOWN, never "no touch was raised".** The keys are kept
-//! in memory only, so a runner restart forgets every one, and a disarmed
-//! emitter (`QONTINUI_OPERATOR_TOUCH_HOOK=0`, reported as `armed: false`)
-//! records none.
+//! **An empty list is UNKNOWN, never "no touch was raised".** The `touches`
+//! history is kept in memory only, so a runner restart forgets it, and a
+//! disarmed emitter (`QONTINUI_OPERATOR_TOUCH_HOOK=0`, reported as
+//! `armed: false`) records none. The store behind `currentEpisodeTouchKey` is
+//! persisted, so a pane the runner adopted across a restart still names its
+//! open.
 //!
 //! # Posture
 //!
@@ -58,8 +65,9 @@ use serde_json::{json, Value};
 use tauri::Manager;
 
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
+use crate::session::operator_touch_close::OpenTouchStore;
 use crate::terminal::operator_touch_watch::{
-    emitted_idle_touches, touch_for_episode, EmittedIdleTouch, IDLE_TOUCH_HISTORY,
+    emitted_idle_touches, EmittedIdleTouch, IDLE_TOUCH_HISTORY,
 };
 use crate::terminal::TerminalManager;
 use qontinui_runner_lib::wind_down::GridIdle;
@@ -92,27 +100,44 @@ pub async fn idle_at_prompt_touches_handler(
         .claude_session_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // The open-touch store names each pane's current touch. With no session
+    // registry (a runner still starting) every key reads null: UNKNOWN to a
+    // reader, never "no touch".
+    let open_touches = state
+        .app_handle
+        .try_state::<Arc<crate::session::SessionRegistry>>()
+        .map(|registry| registry.coord_sync().open_touches());
     // The grid observations take each pane's grid lock: keep them off the
     // async workers, as the touch watcher's own tick does.
-    let view = tokio::task::spawn_blocking(move || idle_touch_view(&manager, filter.as_deref()))
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("idle-touch read did not complete: {e}"))),
-            )
-        })?;
+    let view = tokio::task::spawn_blocking(move || {
+        idle_touch_view(&manager, open_touches.as_deref(), filter.as_deref())
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(api_error(format!("idle-touch read did not complete: {e}"))),
+        )
+    })?;
     Ok(Json(ApiResponse::success(view)))
 }
 
-/// The handler's body against a bare [`TerminalManager`].
+/// The handler's body against a bare [`TerminalManager`] and the session
+/// registry's open-touch store (`None` when there is no registry).
 ///
 /// With a `claude_session_id`, every terminal pinned to that harness session is
 /// listed, touches or not, so a reader can tell "this runner hosts it and
 /// recorded nothing" from "this runner does not host it" (an empty
-/// `terminals`). Without one, only terminals that have emitted a touch are
-/// listed.
-pub(crate) fn idle_touch_view(manager: &TerminalManager, claude_session_id: Option<&str>) -> Value {
+/// `terminals`). Without one, only terminals that have emitted a touch or hold
+/// a live idle open are listed (after a restart a pane can hold an open the
+/// in-memory history never saw).
+pub(crate) fn idle_touch_view(
+    manager: &TerminalManager,
+    open_touches: Option<&OpenTouchStore>,
+    claude_session_id: Option<&str>,
+) -> Value {
+    let live_open_key =
+        |terminal_id: &str| open_touches.and_then(|store| store.live_idle_open_key(terminal_id));
     let mut terminals = Vec::new();
     for (terminal_id, session) in manager.sessions_snapshot() {
         let pinned = session.pinned_session_id();
@@ -121,7 +146,10 @@ pub(crate) fn idle_touch_view(manager: &TerminalManager, claude_session_id: Opti
                 continue;
             }
         }
-        if claude_session_id.is_none() && emitted_idle_touches(&terminal_id).is_empty() {
+        if claude_session_id.is_none()
+            && emitted_idle_touches(&terminal_id).is_empty()
+            && live_open_key(&terminal_id).is_none()
+        {
             continue;
         }
         let alive = session.is_alive();
@@ -130,16 +158,18 @@ pub(crate) fn idle_touch_view(manager: &TerminalManager, claude_session_id: Opti
         } else {
             None
         };
-        // Read the touches AFTER observing the grid: a touch the watcher
-        // records between the two reads is then listed for the episode just
-        // observed, instead of leaving `currentEpisodeTouchKey` null for an
-        // episode that has one.
+        // Read the open and the touches AFTER observing the grid: a touch the
+        // watcher opens between the two reads is then named for the wait just
+        // observed, instead of leaving `currentEpisodeTouchKey` null for a wait
+        // that has one.
+        let current = live_open_key(&terminal_id);
         let touches = emitted_idle_touches(&terminal_id);
         terminals.push(terminal_entry(
             &terminal_id,
             pinned,
             session.coord_session_id(),
             grid,
+            current,
             touches,
         ));
     }
@@ -153,12 +183,16 @@ pub(crate) fn idle_touch_view(manager: &TerminalManager, claude_session_id: Opti
 
 /// PURE: one terminal's entry. `grid` is `None` for a pane whose process has
 /// exited: its frozen last frame is not a prompt anyone is waiting at, so it
-/// has no current episode.
+/// has no current episode. `live_open_key` is the terminal's live idle open
+/// ([`OpenTouchStore::live_idle_open_key`]): named only while the pane reads
+/// idle, and never looked up in `touches`, whose `idleSinceMs` a repaint
+/// outdates.
 pub(crate) fn terminal_entry(
     terminal_id: &str,
     claude_session_id: &str,
     coord_session_id: Option<uuid::Uuid>,
     grid: Option<GridIdle>,
+    live_open_key: Option<String>,
     touches: Vec<EmittedIdleTouch>,
 ) -> Value {
     let (grid_word, idle_since_ms) = match grid {
@@ -167,9 +201,7 @@ pub(crate) fn terminal_entry(
         Some(GridIdle::Busy) => ("busy", None),
         Some(GridIdle::Unknown) => ("unknown", None),
     };
-    let current = idle_since_ms
-        .and_then(|since| touch_for_episode(&touches, since))
-        .map(|t| t.key.clone());
+    let current = idle_since_ms.and(live_open_key);
     json!({
         "terminalId": terminal_id,
         "claudeSessionId": (!claude_session_id.is_empty()).then_some(claude_session_id),
@@ -202,10 +234,9 @@ mod tests {
     }
 
     /// The overlord's question: which touch did THIS stop raise? An idle pane
-    /// answers the touch emitted for the episode it is in now, matched on the
-    /// episode's start, not the newest touch.
+    /// answers its live idle open, not the newest touch it emitted.
     #[test]
-    fn an_idle_pane_names_the_touch_of_its_current_episode() {
+    fn an_idle_pane_names_its_live_open_not_its_newest_touch() {
         let touches = vec![
             touch("c:idle_at_prompt:300", 200_000, 300_000),
             touch("c:idle_at_prompt:120", 50_000, 120_000),
@@ -215,6 +246,7 @@ mod tests {
             "claude-1",
             None,
             Some(GridIdle::Idle { since_ms: 50_000 }),
+            Some("c:idle_at_prompt:120".to_string()),
             touches,
         );
         assert_eq!(entry["grid"], "idle");
@@ -226,16 +258,36 @@ mod tests {
         assert_eq!(entry["touches"][0]["emittedAtMs"], 300_000);
     }
 
-    /// An episode with no touch recorded for it (younger than 60 s, or
-    /// emitted before a runner restart) names none, even when older touches
-    /// exist: a key from another episode is not this stop's.
+    /// One wait is one touch. The touch was emitted for the episode that
+    /// began at T0; a repaint restarted the grid's idle window at T1 while the
+    /// pane still waits, and the watcher emitted nothing for T1 because the
+    /// T0 open is held. The key is still the T0 touch's: no recorded touch
+    /// starts at T1, so matching on the window's start would name none.
     #[test]
-    fn an_episode_with_no_recorded_touch_names_none() {
+    fn a_repainted_wait_still_names_the_touch_it_opened() {
         let entry = terminal_entry(
             "t1",
             "claude-1",
             None,
-            Some(GridIdle::Idle { since_ms: 999 }),
+            Some(GridIdle::Idle { since_ms: 999_000 }),
+            Some("c:idle_at_prompt:120".to_string()),
+            vec![touch("c:idle_at_prompt:120", 50_000, 120_000)],
+        );
+        assert_eq!(entry["idleSinceMs"], 999_000);
+        assert_eq!(entry["currentEpisodeTouchKey"], "c:idle_at_prompt:120");
+    }
+
+    /// A touch no open is held for any more (an input closed it, or its wait
+    /// ended) is not named, even when its episode start matches the grid's
+    /// window exactly: a closed touch is not this stop's.
+    #[test]
+    fn an_idle_pane_with_no_live_open_names_none() {
+        let entry = terminal_entry(
+            "t1",
+            "claude-1",
+            None,
+            Some(GridIdle::Idle { since_ms: 50_000 }),
+            None,
             vec![touch("c:idle_at_prompt:120", 50_000, 120_000)],
         );
         assert_eq!(entry["currentEpisodeTouchKey"], Value::Null);
@@ -243,7 +295,7 @@ mod tests {
     }
 
     /// Busy, unknown and exited panes have no current episode, whatever they
-    /// emitted before.
+    /// emitted before and whatever open is still held.
     #[test]
     fn a_pane_that_is_not_idle_has_no_current_episode() {
         for (grid, word, alive) in [
@@ -256,6 +308,7 @@ mod tests {
                 "claude-1",
                 None,
                 grid,
+                Some("c:idle_at_prompt:120".to_string()),
                 vec![touch("c:idle_at_prompt:120", 50_000, 120_000)],
             );
             assert_eq!(entry["grid"], word);
@@ -270,11 +323,18 @@ mod tests {
     #[test]
     fn ids_are_reported_or_null() {
         let coord = uuid::Uuid::new_v4();
-        let entry = terminal_entry("t9", "claude-9", Some(coord), Some(GridIdle::Busy), vec![]);
+        let entry = terminal_entry(
+            "t9",
+            "claude-9",
+            Some(coord),
+            Some(GridIdle::Busy),
+            None,
+            vec![],
+        );
         assert_eq!(entry["terminalId"], "t9");
         assert_eq!(entry["claudeSessionId"], "claude-9");
         assert_eq!(entry["coordSessionId"], coord.to_string());
-        let unpinned = terminal_entry("t9", "", None, Some(GridIdle::Busy), vec![]);
+        let unpinned = terminal_entry("t9", "", None, Some(GridIdle::Busy), None, vec![]);
         assert_eq!(unpinned["claudeSessionId"], Value::Null);
         assert_eq!(unpinned["coordSessionId"], Value::Null);
     }
@@ -284,11 +344,42 @@ mod tests {
     #[test]
     fn a_filter_naming_no_hosted_session_answers_an_empty_list() {
         let tm = TerminalManager::new();
-        let view = idle_touch_view(&tm, Some("no-such-session"));
-        assert_eq!(view["terminals"], json!([]));
-        assert_eq!(view["claudeSessionId"], "no-such-session");
-        assert!(view["armed"].is_boolean());
-        assert_eq!(view["historyPerTerminal"], IDLE_TOUCH_HISTORY);
+        let store = OpenTouchStore::in_memory();
+        for open_touches in [None, Some(&store)] {
+            let view = idle_touch_view(&tm, open_touches, Some("no-such-session"));
+            assert_eq!(view["terminals"], json!([]));
+            assert_eq!(view["claudeSessionId"], "no-such-session");
+            assert!(view["armed"].is_boolean());
+            assert_eq!(view["historyPerTerminal"], IDLE_TOUCH_HISTORY);
+        }
+    }
+
+    /// SOURCE GUARD: the view reads each pane's key from the store's live idle
+    /// open, AFTER the grid observation. A pane needs a real PTY to reach that
+    /// line, so no unit test drives it, and a key computed some other way (a
+    /// match on `idleSinceMs`, which a repaint outdates) would pass every test
+    /// above.
+    #[test]
+    fn the_view_names_each_panes_live_open_after_observing_its_grid() {
+        let src =
+            crate::terminal::operator_touch_watch::code_only(include_str!("operator_touches.rs"));
+        let view = src
+            .split_once("pub(crate) fn idle_touch_view(")
+            .expect("the view exists")
+            .1
+            .split_once("\npub(crate) fn terminal_entry(")
+            .expect("the view ends before the entry")
+            .0;
+        assert!(view.contains("store.live_idle_open_key(terminal_id)"));
+        let observe = view
+            .find("session.observe_grid_idle()")
+            .expect("the grid observation");
+        let current = view
+            .find("let current = live_open_key(&terminal_id);")
+            .expect("the key read");
+        assert!(observe < current, "the key is read after the grid");
+        let entry = view.find("terminal_entry(").expect("the entry is built");
+        assert!(current < entry, "the entry carries the key just read");
     }
 
     /// The overlord's playbook reads this route by the path `routes()`

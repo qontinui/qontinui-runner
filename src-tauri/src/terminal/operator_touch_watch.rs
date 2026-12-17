@@ -30,14 +30,24 @@
 //! ([`qontinui_runner_lib::wind_down::GridIdle::Idle`], via
 //! `TerminalSession::observe_grid_idle`, the SAME tracked-idle-window
 //! primitive `wind_down` already carries per pane — reused rather than
-//! re-implementing a second copy of the idle debounce). A tick only fires
-//! when the CURRENT episode's `since_ms` differs from the one already
-//! recorded for that terminal, which naturally re-arms across a busy→idle
-//! transition without needing to observe "busy" directly. Even if two ticks
-//! raced past that check, coord's `ON CONFLICT (idempotency_key) DO NOTHING`
-//! on the same 60s bucket absorbs the duplicate — this latch only saves the
-//! wasted HTTP round trip (plan §2a's resolution: "a latch at the source is
-//! cheaper... but the idempotency key's epoch bucket bounds it").
+//! re-implementing a second copy of the idle debounce).
+//!
+//! A changed `since_ms` alone is not a new wait: the tracker restarts it on
+//! any redraw at the prompt (a resize, a status-line refresh, hook output).
+//! ONE wait is ONE touch (plan `2026-10-05-operator-touch-close-path` Phase 3):
+//! a tick fires only for an episode its latch has not fired for AND while the
+//! terminal holds no live idle open
+//! ([`crate::session::operator_touch_close::OpenTouchStore::holds_live_idle_open`]).
+//! That open stops counting once a path takes it — the first input, the
+//! episode's end (two consecutive `Busy` ticks, which also release the latch)
+//! or the terminal's death, even when that close then fails to be recorded —
+//! and only then can the pane's next wait fire.
+//!
+//! Even if two ticks raced past those checks, coord's `ON CONFLICT
+//! (idempotency_key) DO NOTHING` on the same 60s bucket absorbs the duplicate
+//! — the latch only saves the wasted round trip (plan §2a's resolution: "a
+//! latch at the source is cheaper... but the idempotency key's epoch bucket
+//! bounds it").
 //!
 //! ## Only a pane that hosts `claude` counts
 //!
@@ -100,8 +110,9 @@ const UNREADABLE_PROBE_BACKOFF_MS: i64 = 60_000;
 static PROBE_NOT_BEFORE_MS: Mutex<i64> = Mutex::new(0);
 
 /// How many emitted `idle_at_prompt` touches [`EMITTED_IDLE_TOUCHES`] keeps
-/// per terminal. A reader wants the touch of ONE stop; a few episodes of
-/// history let it name that stop's touch after the session has idled again.
+/// per terminal: the history `GET /operator-touches/idle-at-prompt` lists
+/// beside the key of the touch still open for the pane's current wait (which
+/// it reads from the open-touch store, not from this history).
 pub const IDLE_TOUCH_HISTORY: usize = 8;
 
 /// One `idle_at_prompt` touch this runner emitted (plan
@@ -151,16 +162,6 @@ pub fn emitted_idle_touches(terminal_id: &str) -> Vec<EmittedIdleTouch> {
         .and_then(|m| m.get(terminal_id))
         .cloned()
         .unwrap_or_default()
-}
-
-/// PURE: the touch emitted for the idle episode that began at
-/// `episode_since_ms`, if this runner emitted one. Exact match: an episode is
-/// identified by its start, which is what the watcher keys its emission on.
-pub fn touch_for_episode(
-    touches: &[EmittedIdleTouch],
-    episode_since_ms: i64,
-) -> Option<&EmittedIdleTouch> {
-    touches.iter().find(|t| t.idle_since_ms == episode_since_ms)
 }
 
 /// PURE: keep the touch ledger of live terminals only, so a closed
@@ -494,8 +495,9 @@ pub fn scan_idle_touches_once() {
             Some(&tid),
         ) {
             Ok(key) => {
-                // The key is what a reader classifies this stop's touch by
-                // (`GET /operator-touches/idle-at-prompt`).
+                // The history `GET /operator-touches/idle-at-prompt` lists.
+                // The key of the wait's touch itself is read from the
+                // open-touch store, which `emit` already wrote.
                 record_enqueued_idle_touch(
                     &tid,
                     since_ms,
@@ -825,20 +827,6 @@ mod tests {
         assert_eq!(touches[IDLE_TOUCH_HISTORY - 1].key, "k3");
         assert_eq!(emitted_idle_touches(&other), vec![emitted("other", 1)]);
         assert!(emitted_idle_touches("t-never-emitted").is_empty());
-    }
-
-    /// An episode is named by its start: the touch for the episode that
-    /// began at `since` is found exactly, and no other touch stands in for
-    /// an episode this runner did not record one for.
-    #[test]
-    fn a_touch_is_found_by_the_exact_start_of_its_episode() {
-        let touches = vec![emitted("new", 200_000), emitted("old", 50_000)];
-        assert_eq!(
-            touch_for_episode(&touches, 50_000).map(|t| t.key.as_str()),
-            Some("old")
-        );
-        assert_eq!(touch_for_episode(&touches, 50_001), None);
-        assert_eq!(touch_for_episode(&[], 50_000), None);
     }
 
     /// `IDLE_THRESHOLD_MS` must stay derived from the shared bucket constant,
@@ -1174,8 +1162,9 @@ mod tests {
     }
 
     /// SOURCE GUARD: the tick is the only production caller of the orphan
-    /// close, the episode-end close and its backstop, and it needs a Tauri
-    /// app to run — so deleting a call would otherwise pass every test.
+    /// close, the episode-end close and its backstop, and of the record and
+    /// the prune of the touch history the read route lists. It needs a Tauri
+    /// app to run, so deleting a call would otherwise pass every test.
     #[test]
     fn the_tick_wires_every_close_signal_it_owns() {
         let src = code_only(include_str!("operator_touch_watch.rs"));
@@ -1190,6 +1179,14 @@ mod tests {
         assert!(tick.contains("operator_touch_close::close_orphaned("));
         assert!(tick.contains("idle_episode_step(&mut latch, &state)"));
         assert!(tick.contains("should_fire_idle_touch(latch, since_ms, holds_live_open)"));
+        assert!(
+            tick.contains("retain_live_touches(map, &live)"),
+            "a closed terminal's touch history is pruned"
+        );
+        assert!(
+            tick.contains("record_enqueued_idle_touch("),
+            "an emitted touch is recorded in the history"
+        );
         // A holder-adopted pane keeps its terminal id across a restart: its
         // pending adoption is live to the orphan close, and its reloaded open
         // gets the latch that lets its wait end.

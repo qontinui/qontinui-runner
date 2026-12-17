@@ -124,8 +124,9 @@ pub fn armed() -> bool {
 
 /// Enqueue one operator touch into the durable session outbox. Best-effort by
 /// construction: an `Err` here means the LOCAL append failed (disk full,
-/// poisoned lock) — the caller logs it and carries on, exactly like every
-/// other best-effort producer in this crate. A record that DOES get appended
+/// poisoned lock), or the body carried no idempotency key (unreachable through
+/// [`touch_payload`], which always writes one) — the caller logs it and
+/// carries on, exactly like every other best-effort producer in this crate. A record that DOES get appended
 /// is retried by `coord_sync` under the same best-effort posture as
 /// `HelperTaskCreated` (bounded attempts, then Ack-dropped) and coord's own
 /// route is separately fail-open on every DB error — a failed emit must never

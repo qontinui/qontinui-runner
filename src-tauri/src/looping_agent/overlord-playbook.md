@@ -222,16 +222,16 @@ it returned), and never on a chain whose newest row already records an
    THIS runner hosts, read
    `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`
    and keep the `currentEpisodeTouchKey` of the entry whose `alive` is true:
-   the `idle_at_prompt` touch this runner emitted for the idle episode the
-   session is stopped in. Read it before that session's subagent starts,
-   because a delivered message ends that episode. When the pane repainted
-   during the stop, the touches of its earlier episodes (listed in
-   `touches`) are not named: a stop absorbs
-   one touch, its current episode's. A null key, no live entry, `armed: false`
-   or a failed read is UNKNOWN, never "no touch": the runner keeps these keys
-   in memory only, so a restart forgets them, and a session that another
-   runner on this device hosts is not listed here. Journal
-   `touch_key_unknown` and carry no key.
+   the `idle_at_prompt` touch still open for the wait the session is stopped
+   in. Read it before that session's subagent starts, because a message
+   delivered into the pane closes that touch, and a closed touch is not
+   named. One wait is one touch: a repaint during the stop restarts
+   `idleSinceMs` and leaves the key as it was, and the touches of earlier
+   waits (listed in `touches`) are not named. A stop absorbs one touch,
+   its current wait's. A null key, no live entry, `armed: false` or a failed
+   read is UNKNOWN, never "no touch": the runner names only a touch it still
+   holds open, and a session that another runner on this device hosts is
+   not listed here. Journal `touch_key_unknown` and carry no key.
 2. **Verify a message by its receipt, not by its send.** For a row step 7
    read back with `executed: true`, a verb other than `escalate`, and a
    message id (the row's `message_id`, else `evidence.message_id`, where the
@@ -296,11 +296,13 @@ it returned), and never on a chain whose newest row already records an
      `evidence.pending_question_source`). A moot question the overlord
      withdrew itself counts too, which errs toward absorbing less. Then
      journal `dropped` with `operator_involved` and absorb nothing. Two kinds
-     of involvement leave nothing you can read: what the operator types into
-     the pane leaves no row, and a run that relays an operator's answer while
-     the brief's gate runs on another pending question sets both fields, so
-     it reads as a policy-first relay. So an absorbed touch does not prove
-     the operator took no part.
+     of involvement leave nothing you can read. What the operator types into
+     the pane after item 1 read the key closes the stop's touch `answered`,
+     but coord's touch read names neither a touch's key nor its session, so
+     you cannot find that close. And a run that relays an operator's answer
+     while the brief's gate runs on another pending question sets both
+     fields, so it reads as a policy-first relay.
+     So an absorbed touch does not prove the operator took no part.
 
    When the row is E and nothing above dropped the chain:
    - classify the stop's touch with the reason this playbook maps its
