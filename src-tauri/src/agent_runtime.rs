@@ -19607,6 +19607,57 @@ mod tests {
         assert!(reports[0].contains("(drain_unreadable)"), "{reports:?}");
     }
 
+    /// Source pin for the production wiring behind the test above. That test
+    /// drives `authorize_condition_check` with injected closures, so it would
+    /// stay green if `run_condition_check_terminal` stopped waiting for the
+    /// drain's boot read (for example, an empty `await_boot` closure) or
+    /// authorized before calling the helper. This pins the real call site: the
+    /// first closure waits on `coord_drain_state::await_boot_read`, the second
+    /// calls `authorize_spawn`, and nothing in the function authorizes before
+    /// that call (runner-spawn-bursts Phase 2 "known limits", #2467 / #3514).
+    #[test]
+    fn the_condition_check_waits_for_the_drain_boot_read_before_it_authorizes() {
+        let prod = replay_prod_source();
+        let body = replay_prod_fn_body(prod, "async fn run_condition_check_terminal(");
+
+        let (before_call, from_call) = body
+            .split_once("let authz = authorize_condition_check(")
+            .expect("run_condition_check_terminal authorizes through authorize_condition_check");
+        let call = from_call
+            .split_once(".await;")
+            .expect("the authorize_condition_check call is awaited")
+            .0;
+
+        let boot = call
+            .find("crate::coord_drain_state::await_boot_read(")
+            .unwrap_or_else(|| panic!("the first closure waits for the drain boot read: {call}"));
+        let authorize = call
+            .find("crate::agent_authorization::authorize_spawn(")
+            .unwrap_or_else(|| panic!("the second closure authorizes the spawn: {call}"));
+        assert!(
+            boot < authorize,
+            "the boot-read closure is the first argument, the authorization the second: {call}"
+        );
+
+        for early in ["authorize_spawn(", "decide_drain(", "await_boot_read("] {
+            assert!(
+                !before_call.contains(early),
+                "nothing before the authorize_condition_check call may run `{early}`: \
+                 the authorization must be judged after the boot read"
+            );
+        }
+        assert_eq!(
+            body.matches("authorize_spawn(").count(),
+            1,
+            "the only authorization in run_condition_check_terminal is the one the \
+             boot read precedes"
+        );
+        assert!(
+            from_call.contains("if !authz.allows_spawn()"),
+            "the spawn is gated on that authorization's verdict"
+        );
+    }
+
     /// The rung that exists today: coord ships the token only inside the
     /// prompt, so the runner recovers it from there.
     #[test]
