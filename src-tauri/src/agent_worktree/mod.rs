@@ -124,6 +124,12 @@ pub struct ClaimSpawnContext {
     pub intent: Option<String>,
     pub plan_id: Option<String>,
     pub phase: Option<String>,
+    /// The checkout path a `worktree` claim names, as the caller held it —
+    /// NOT rebuilt from `resource_key`, which is lowercased for the guard and
+    /// so names no directory on a case-sensitive filesystem. Lets
+    /// [`crate::claim_auth::claim_scope_for_resource`] resolve the repo's
+    /// owning tenant. `None` for every other kind.
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 /// Normalize a canonical checkout path into the exact `resource_key` form
@@ -162,6 +168,7 @@ impl ClaimSpawnContext {
             intent: intent.map(|s| s.to_string()),
             plan_id: None,
             phase: None,
+            repo_path: Some(canonical.to_path_buf()),
         }
     }
 
@@ -182,6 +189,7 @@ impl ClaimSpawnContext {
             intent: intent.map(|s| s.to_string()),
             plan_id: None,
             phase: None,
+            repo_path: None,
         }
     }
 
@@ -209,6 +217,7 @@ impl ClaimSpawnContext {
                     intent: intent_s,
                     plan_id: Some(p.to_string()),
                     phase: Some(n.to_string()),
+                    repo_path: None,
                 });
             }
         }
@@ -225,6 +234,7 @@ impl ClaimSpawnContext {
                     intent: intent_s,
                     plan_id: None,
                     phase: None,
+                    repo_path: None,
                 });
             }
         }
@@ -325,7 +335,7 @@ async fn pre_allocate_claim(
     let scope = crate::claim_auth::claim_scope_for_resource(
         crate::session::session_tenant_scope(agent_session_id),
         ctx.kind,
-        &ctx.resource_key,
+        ctx.repo_path.as_deref(),
     )
     .await;
     let body = claim_request_body(
@@ -451,6 +461,7 @@ async fn acquire_one_claim(
                 resource_key: ctx.resource_key.clone(),
                 ttl_seconds,
                 agent_session_id,
+                repo_path: ctx.repo_path.clone(),
             })
         }
         Ok(AcquireOutcome::Held(conflict)) => {
@@ -480,6 +491,7 @@ async fn release_all_claims_best_effort(
             c.agent_session_id,
             &c.kind,
             &c.resource_key,
+            c.repo_path.as_deref(),
         )
         .await;
     }
@@ -559,6 +571,9 @@ pub struct ClaimHeartbeatHandle {
     pub coord_http_base: String,
     /// Same value carried so the release POST matches the acquire's owner token.
     pub agent_session_id: Option<uuid::Uuid>,
+    /// The claim's checkout path, for the release's repo-tenant resolution
+    /// (see [`ClaimSpawnContext::repo_path`]).
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 impl Drop for ClaimHeartbeatHandle {
@@ -600,6 +615,7 @@ pub fn spawn_heartbeat_task<F>(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: String,
+    repo_path: Option<std::path::PathBuf>,
     ttl_seconds: i64,
     on_stolen: F,
 ) -> ClaimHeartbeatHandle
@@ -620,6 +636,7 @@ where
         agent_session_id,
         kind_owned,
         resource_clone,
+        repo_path.clone(),
         interval_secs,
         cancel_clone,
         on_stolen,
@@ -633,6 +650,7 @@ where
         machine_id,
         coord_http_base,
         agent_session_id,
+        repo_path,
     }
 }
 
@@ -647,6 +665,7 @@ async fn heartbeat_loop<F>(
     agent_session_id: Option<uuid::Uuid>,
     kind_owned: String,
     resource_clone: String,
+    repo_path: Option<std::path::PathBuf>,
     interval_secs: u64,
     cancel_clone: CancellationToken,
     on_stolen: F,
@@ -687,6 +706,7 @@ async fn heartbeat_loop<F>(
                     agent_session_id,
                     &kind_owned,
                     &resource_clone,
+                    repo_path.as_deref(),
                 ) => res,
             };
             match outcome {
@@ -736,6 +756,7 @@ async fn heartbeat_once(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: &str,
+    repo_path: Option<&std::path::Path>,
 ) -> Result<HeartbeatTickOutcome, String> {
     let url = format!("{}/claims/heartbeat", coord_http_base.trim_end_matches('/'));
     // Phase 5 — same rule as the acquire this renews: declare the tenant and
@@ -746,7 +767,7 @@ async fn heartbeat_once(
     let scope = crate::claim_auth::claim_scope_for_resource(
         crate::session::session_tenant_scope(agent_session_id),
         kind,
-        resource_key,
+        repo_path,
     )
     .await;
     let body = claim_request_body(
@@ -808,6 +829,7 @@ pub async fn release_claim_best_effort(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: &str,
+    repo_path: Option<&std::path::Path>,
 ) {
     let url = format!("{}/claims/release", coord_http_base.trim_end_matches('/'));
     // Phase 5 — the release verb matches the acquire's owner token, and coord
@@ -817,7 +839,7 @@ pub async fn release_claim_best_effort(
     let scope = crate::claim_auth::claim_scope_for_resource(
         crate::session::session_tenant_scope(agent_session_id),
         kind,
-        resource_key,
+        repo_path,
     )
     .await;
     let body = claim_request_body(
@@ -1097,6 +1119,11 @@ pub struct ActiveClaim {
     /// identically on acquire/heartbeat/release. Plan
     /// 2026-06-03-coord-session-scoped-claim-owner follow-up.
     pub agent_session_id: Option<uuid::Uuid>,
+    /// [`ClaimSpawnContext::repo_path`], carried so the heartbeat and the
+    /// release resolve the same repo tenant the acquire did. Runner-local:
+    /// never serialized to the webview.
+    #[serde(skip)]
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 // =============================================================================
@@ -3656,6 +3683,7 @@ mod tests {
             None,
             "phase".to_string(),
             "plan:test:phase:1".to_string(),
+            None,
             3600,
             cancel.clone(),
             |_, _| {},
@@ -5154,6 +5182,7 @@ mod tests {
                     resource_key: ctx.resource_key,
                     ttl_seconds: default_ttl_seconds_for(ctx.kind),
                     agent_session_id: Some(session),
+                    repo_path: None,
                 })
             })
             .collect();
@@ -5187,6 +5216,7 @@ mod tests {
             resource_key: first_ctx.resource_key,
             ttl_seconds: default_ttl_seconds_for(first_ctx.kind),
             agent_session_id: Some(session),
+            repo_path: None,
         };
         let conflict = ClaimConflict {
             kind: "canonical_checkout".to_string(),

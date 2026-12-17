@@ -287,6 +287,7 @@ impl Drop for IsolatedEditContext {
                             claim.agent_session_id,
                             &claim.kind,
                             &claim.resource_key,
+                            claim.repo_path.as_deref(),
                         )
                         .await;
                     }
@@ -660,6 +661,7 @@ impl IsolatedEditContext {
                 claim.agent_session_id,
                 &claim.kind,
                 &claim.resource_key,
+                claim.repo_path.as_deref(),
             )
             .await;
         }
@@ -1072,6 +1074,7 @@ fn spawn_claim_heartbeat(
         claim.agent_session_id,
         &claim.kind,
         claim.resource_key.clone(),
+        claim.repo_path.clone(),
         claim.ttl_seconds,
         |displaced_by, lapsed| {
             if lapsed {
@@ -2407,6 +2410,7 @@ mod tests {
             resource_key: key,
             ttl_seconds: 300,
             agent_session_id: Some(uuid::Uuid::nil()),
+            repo_path: None,
         };
         (wt, claim)
     }
@@ -2549,6 +2553,7 @@ mod tests {
             resource_key: "plan:p:phase:1".to_string(),
             ttl_seconds: 7200,
             agent_session_id: Some(uuid::Uuid::nil()),
+            repo_path: None,
         };
         let mut ctx = IsolatedEditContext::for_test(vec![wa], vec![ca, phase_claim]);
         assert_eq!(ctx.active_claims.len(), 2);
