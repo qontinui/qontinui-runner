@@ -442,7 +442,7 @@ export function gatingQualification(gatingOutcome, { repo, headSha, rows, anyFai
   // reference went unreported on every red suite — the exact
   // silent-empty-is-unknown failure the paragraph below says this flag ends,
   // and the exact failure the step-`id` pin in
-  // src-tauri/tests/ci_rust_test_steps_split.rs exists to catch upstream.
+  // crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs exists to catch upstream.
   if (recognised && anyFailed === true) return { qualified: true, message: null };
 
   const named = recognised

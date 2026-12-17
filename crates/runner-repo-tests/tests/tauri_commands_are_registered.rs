@@ -69,6 +69,8 @@
 //!   routing names with `stringify!` on the fn ident, which equals the name
 //!   Tauri registers only when there is no `rename`.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,7 +108,7 @@ const SCAN_FILES: &[&str] = &[
 ];
 
 fn crate_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    common::runner_src_tauri()
 }
 
 fn walk(dir: &Path, files: &mut Vec<PathBuf>) {

@@ -21,16 +21,28 @@
 //! - `coverage_reports_a_ratio_when_both_sides_answer_and_says_why_when_none_observed`
 //!   — with per-page observation rows, `coverage_pct` is the real ratio, and
 //!   with none in the window it is null with `coverage_pct_reason`.
+//!
+//! Run locally (the tests start their own embedded Postgres):
+//!   cargo build -p qontinui-runner --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs
+//!   cargo test -p runner-repo-tests --test qontinui_specs
+
+mod common;
 
 use std::process::Command;
 
-/// Locate the compiled `qontinui_specs` binary. `CARGO_BIN_EXE_<name>` is
-/// read with `env!`, at compile time, because a runtime `std::env::var`
-/// lookup is not guaranteed to find it. In #3496's CI the test binary ran
-/// without it in its environment, and every test panicked with `NotPresent`.
+/// The `qontinui_specs` runner bin, resolved by the package's one helper
+/// (`common::runner_bin`), which PANICS when it is missing or not a build of
+/// this tree's current source, naming the command that builds it. These tests
+/// run on every PR (each takes an embedded test database), so CI pre-builds
+/// this bin with the test binaries, like `mock_claude_cli` and `qontinui-pr`.
+/// `CARGO_BIN_EXE_*`
+/// is set only for a test's own package, and this test left the
+/// `qontinui-runner` package (plan
+/// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).
 fn binary_path() -> String {
-    // The bin target name in Cargo.toml is `qontinui_specs` (underscored).
-    env!("CARGO_BIN_EXE_qontinui_specs").to_string()
+    common::runner_bin("qontinui_specs")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Run the CLI against `db` with a hermetic profile/DSN environment.

@@ -6,7 +6,7 @@
 # #[cfg(test)] code passes this hook and fails that job (see the T1 note below).
 # Tiered per plan 2026-07-05-lint-tiers-and-diff-scoped-gates: formatting
 # auto-applies (never blocks), and clippy runs plain (no `-D warnings`) so only
-# deny-tier (correctness/suspicious) lints from Cargo.toml [lints.clippy] block.
+# deny-tier (correctness/suspicious) lints from Cargo.toml [workspace.lints.clippy] block.
 #
 # The two halves are DECOUPLED, and the skip switch governs only the expensive
 # one. `cargo fmt` takes seconds and can only help you; `cargo clippy` builds
@@ -433,8 +433,13 @@ echo "[pre-push] cargo fmt (auto-apply)"
 # that was already dirty before fmt and then got reformatted too would not show
 # up as a change in the name set. Falls back to a constant when the fingerprint
 # can't be taken, so a diagnostic can never be the thing that blocks a push.
+# The trees fmt formats: the runner package (cwd) and the runner's relocated
+# integration tests, `crates/runner-repo-tests` (plan
+# 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4),
+# which a bare `cargo fmt` from src-tauri does not reach.
+FMT_PATHS=(src-tauri crates/runner-repo-tests)
 fmt_fingerprint() {
-  git -C "$ROOT" diff HEAD -- src-tauri | git hash-object --stdin || echo "unavailable"
+  git -C "$ROOT" diff HEAD -- "${FMT_PATHS[@]}" | git hash-object --stdin || echo "unavailable"
 }
 fmt_before="$(fmt_fingerprint)"
 
@@ -451,7 +456,7 @@ fmt_before="$(fmt_fingerprint)"
 dirty_before=()
 while IFS= read -r -d '' _path; do
   dirty_before+=("$_path")
-done < <(git -C "$ROOT" diff --name-only -z -- src-tauri 2>/dev/null)
+done < <(git -C "$ROOT" diff --name-only -z -- "${FMT_PATHS[@]}" 2>/dev/null)
 dirty_hashes() {
   [[ "${#dirty_before[@]}" -gt 0 ]] || return 0
   printf '%s\n' "${dirty_before[@]}" | git -C "$ROOT" hash-object --stdin-paths 2>/dev/null || true
@@ -459,7 +464,9 @@ dirty_hashes() {
 dirty_hashes_before="$(dirty_hashes)"
 
 fmt_rc=0
-cargo fmt || fmt_rc=$?
+# One invocation, both packages: a bare `cargo fmt` from src-tauri reaches only
+# qontinui-runner, not the relocated integration tests (FMT_PATHS above).
+cargo fmt -p qontinui-runner -p runner-repo-tests || fmt_rc=$?
 if [[ "$fmt_rc" -ne 0 ]]; then
   # Formatting never blocks (T2 above). A parse error fmt trips on is either in
   # the pushed code — clippy below reports it as a compile error — or in an
@@ -479,7 +486,7 @@ done
 to_stage=()
 while IFS= read -r -d '' _path; do
   [[ -n "${_was_dirty[$_path]+x}" ]] || to_stage+=("$_path")
-done < <(git -C "$ROOT" diff --name-only -z -- src-tauri 2>/dev/null)
+done < <(git -C "$ROOT" diff --name-only -z -- "${FMT_PATHS[@]}" 2>/dev/null)
 # The caller's dirty files fmt rewrote: same order on both sides, so compare
 # line by line. An unreadable hash on either side names the file (over-report).
 left_dirty=()
@@ -529,11 +536,12 @@ fi
 # deny-tier lint in shared #[cfg(test)] code is caught there, not here; the
 # ubuntu leg stays default-target like this hook. Also NO `-D warnings` (that
 # would promote every warning to an error and neuter the Cargo.toml tiering).
-# Lint levels come solely from `[lints.clippy]` in src-tauri/Cargo.toml: a
+# Lint levels come solely from the root Cargo.toml's `[workspace.lints.clippy]`
+# (src-tauri opts in with `[lints] workspace = true`): a
 # `deny`-tier (correctness/suspicious) lint still exits non-zero and blocks,
 # while `warn`-tier (style/complexity/perf) lints are emitted but do not fail
 # the push. See plan 2026-07-05-lint-tiers-and-diff-scoped-gates.
-echo "[pre-push] cargo clippy (levels from Cargo.toml [lints.clippy]; deny-tier blocks)"
+echo "[pre-push] cargo clippy (levels from Cargo.toml [workspace.lints.clippy]; deny-tier blocks)"
 
 # Capture clippy's output as well as showing it, so the failure message below can
 # name the ACTUAL cause instead of asserting one.

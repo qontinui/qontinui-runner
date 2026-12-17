@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn docker_entry_probes_a_port_the_web_compose_publishes() {
         let compose: serde_yaml::Value = serde_yaml::from_str(include_str!(
-            "../tests/fixtures/qontinui-web-docker-compose.yml"
+            "dev_services/fixtures/qontinui-web-docker-compose.yml"
         ))
         .expect("the web compose fixture parses as YAML");
         let published = compose_published_host_ports(&compose);

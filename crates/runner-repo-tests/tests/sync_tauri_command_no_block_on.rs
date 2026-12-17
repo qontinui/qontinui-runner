@@ -47,6 +47,8 @@
 //! a call to an `_async` helper, if one exists). See `commands/meta_optimizer.rs`
 //! and `meta_optimizer/recommendations.rs` for the canonical pattern.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -82,8 +84,7 @@ const SCAN_FILES: &[&str] = &[
 ];
 
 fn crate_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR points at `src-tauri/` when running inside the crate.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    common::runner_src_tauri()
 }
 
 fn collect_rs_files() -> Vec<PathBuf> {

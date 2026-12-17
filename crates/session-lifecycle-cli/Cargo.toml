@@ -56,7 +56,7 @@ sha2 = "0.10"
 libc = "0.2"
 
 # crates/session-lifecycle's tiered policy, verbatim (itself pty-holder's,
-# itself the src-tauri/Cargo.toml [lints] of plan
+# itself the runner's lint tiers, now the root [workspace.lints], of plan
 # 2026-07-05-lint-tiers-and-diff-scoped-gates): correctness/suspicious DENY,
 # `string_slice` DENY, style/perf warn. CI lints this crate with `-D warnings`
 # in the REQUIRED `test` job's ubuntu `Clippy check` step, so the warn tiers

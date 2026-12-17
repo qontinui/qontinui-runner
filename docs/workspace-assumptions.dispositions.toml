@@ -12,7 +12,7 @@
 #   a reviewed excerpt, that matches no hit fails the freshness test.
 #
 # After editing, regenerate the roster:
-#   UPDATE_WORKSPACE_ASSUMPTIONS=1 cargo-guard.sh test --test workspace_assumptions_are_enumerated
+#   UPDATE_WORKSPACE_ASSUMPTIONS=1 cargo-guard.sh test -p runner-repo-tests --test workspace_assumptions_are_enumerated
 #
 # THE RATCHET (plan 2026-09-20-the-published-product-works-without-knowing-a-development-environment-exists,
 # Phase A6): the roster's `unreviewed` ROW count must EQUAL this. A new
