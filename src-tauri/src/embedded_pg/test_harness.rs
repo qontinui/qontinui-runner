@@ -4008,7 +4008,7 @@ mod tests {
     /// Windows the job's kill lands asynchronously).
     const DEATH_WAIT: Duration = Duration::from_secs(30);
     const _: () = assert!(
-        DEATH_WAIT.as_secs() > REMOVE_RETRY_WINDOW.as_secs(),
+        DEATH_WAIT.as_millis() > REMOVE_RETRY_WINDOW.as_millis(),
         "a root's wait must outlast a concurrent remover's retry window"
     );
 
@@ -4021,17 +4021,21 @@ mod tests {
         wait_for(|| !root.exists(), limit)
     }
 
-    /// A sweep running while another sweeper is part-way through removing a
-    /// dead root — its `owner` file already deleted, the rest still there —
-    /// takes nothing and finds the root still present; the root is gone once
-    /// that other removal finishes, which is the end state the self-tests
-    /// assert.
+    /// Pins the two halves of the race the sweep self-tests meet, with planted
+    /// state rather than a hook in the product sweep: a sweep that finds a
+    /// dead root part-way through another sweeper's removal (its `owner` file
+    /// already deleted, the rest still there) takes nothing and leaves the
+    /// root present (production `sweep_dead_roots`), and [`root_swept_within`]
+    /// waits for that removal to finish instead of reading once. The other
+    /// sweeper's finish is played by a thread here.
     #[test]
     fn a_root_another_sweeper_is_removing_is_swept_within_the_wait() {
         let scratch = tempfile::tempdir().expect("scratch directory");
         let dir = scratch.path();
         let root = dir.join(format!("{RUN_PREFIX}being-removed"));
         std::fs::create_dir(&root).expect("plant a root");
+        // This process's pid in a scratch directory marks a dead predecessor's
+        // root (see `a_root_owned_from_another_pid_namespace_is_presumed_live`).
         write_owner(&root, &Owner::this_process("being-removed", None))
             .expect("record its dead owner");
         let data = root.join("pg-data").join("base");
@@ -4058,7 +4062,10 @@ mod tests {
         };
         let gone = root_swept_within(&root, DEATH_WAIT);
         remover.join().expect("remover");
-        assert!(gone, "the root {shown} was still there after the other sweeper finished");
+        assert!(
+            gone,
+            "the root {shown} was still there after the other sweeper finished"
+        );
     }
 
     /// The libtest name of [`child_helper`] in this binary.
