@@ -10,7 +10,8 @@ license = "AGPL-3.0-or-later"
 # composer witness. The remaining PRs add the file/proc adapters and the
 # registry-gated paste (2), the journal and the typed exit (3), and the coord
 # adapter and run loop (4; split 4a-4d, 4b adding the coord adapter and the
-# `lease` subcommand).
+# `lease` subcommand; 4c the `verdict --at-stop` subcommand; 4d the shadow
+# `run` loop).
 #
 # A separate binary that talks to a running runner over its loopback HTTP
 # doors only: no Tauri, no tokio, no dependency on the src-tauri crate (the
@@ -45,6 +46,9 @@ unicode-normalization = "0.1"
 # carries, and native-tls 0.2 is already in the lock, so neither adds a crate.
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
+# The at-stop verdict's transcript stamp identifies a last record that carries
+# no `uuid` by its sha256 (sha2 0.10 is already in the lock via src-tauri).
+sha2 = "0.10"
 
 # `O_NOFOLLOW | O_NONBLOCK` for the FIFO-safe open in src/adapters/files.rs
 # (already in the lock: crates/pty-holder and src-tauri link it).

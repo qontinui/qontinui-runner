@@ -12,7 +12,14 @@
 //! modules below, and PR 3 adds the journal, the typed exit, the T43 residue
 //! clear and the remedies under [`act`]. PR 4b adds the coord adapter
 //! ([`coord`]: credentials, the id joins, the lease and the C3 writer) and the
-//! `lease` subcommand (PR 4c: `verdict --at-stop`; 4d: the run loop). PR 1:
+//! `lease` subcommand. PR 4c adds [`verdict`]: `verdict --at-stop
+//! <prepare_id>`, the close guard over every finished session at a restart's
+//! stop, each verdict stamped with what it read and `not_cleared` unless every
+//! stamp was read (the pending-message count including leased messages is
+//! UNKNOWN on today's coord, so every verdict is `not_cleared` until coord
+//! serves it), and the caller of [`act::remedy::rescue_draft`]. PR 4d adds
+//! [`run`]: the SHADOW run loop (item 10), which decides every live pane every
+//! two minutes, journals the decision and invokes no actuator. PR 1:
 //!
 //! - [`build_id`] — I1: the running build's `/health` `provenance` matched
 //!   against the compiled-in `allowlist.toml`, the R3 self-retirement verdict,
@@ -37,5 +44,7 @@ pub mod build_id;
 pub mod coord;
 pub mod own_tasks;
 pub mod paste;
+pub mod run;
 pub mod runner;
+pub mod verdict;
 pub mod witness;

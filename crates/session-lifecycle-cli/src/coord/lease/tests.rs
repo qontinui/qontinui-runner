@@ -37,6 +37,7 @@ fn staged() -> Staged {
         bearers: vec![Bearer::new(T1, "a"), Bearer::new(T2, "b")],
         unstaged: Vec::new(),
         tenants_from: "--tenant".into(),
+        ..Staged::default()
     }
 }
 
