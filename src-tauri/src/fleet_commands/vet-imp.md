@@ -57,6 +57,11 @@ instead (Step 1.5's subagent arm).
   (`/vet-plan` §0.21) line up with the SAME phase claim `/implement-plan`
   Step 0.6 already takes for that number.
 
+  **`--lane <owner/repo>/<name>`** is an implement flag like any other: forward
+  it verbatim to `/implement-plan` at Step 4 only, never to `/vet-plan`
+  (`/implement-plan` "Lane mode (`--lane`)"; plan
+  `2026-12-12-plans-land-in-lanes-so-one-pr-carries-several-plans`).
+
 ## Plan directories
 
 This command does not resolve plan directories itself — `/vet-plan` and
