@@ -2,8 +2,9 @@
 //! statements that follow it.
 
 use super::syntax::{
-    appends_query, binds, is_compound_assign, let_patterns, macro_name, pattern_idents, peel_parens,
+    binds, is_compound_assign, let_patterns, macro_name, pattern_idents, peel_parens,
 };
+use super::templates::{append_kind, Append};
 use proc_macro2::{Spacing, TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -13,7 +14,9 @@ use syn::{BinOp, Expr, Stmt, Token};
 /// it was. An ALLOWLIST, so it fails closed: any other method called on the
 /// binding is taken to change it (`write_str`, `clone_from`, `as_mut_str`, …),
 /// and a reading method missing here costs a loud "unreadable", never a
-/// silent misread. `push_str` of a `?…` / `&…` query is allowed separately.
+/// silent misread. `push_str` of a `?…` / `&…` query is allowed separately
+/// (an `&…` only where the local already holds a `?`; see
+/// [`MutationScan::continues`]).
 const NON_MUTATING: &[&str] = &[
     "as_bytes",
     "as_ref",
@@ -66,6 +69,10 @@ pub(super) struct MutationScan<'n, 'ast> {
     pub(super) name: &'n str,
     pub(super) assigned: Vec<Assignment<'ast>>,
     pub(super) problems: Vec<String>,
+    /// Each `push_str` / `+=` of an `&…` value: it continues a query, so it
+    /// leaves the path alone only if the local holds a `?` already, which
+    /// the caller decides from the initializer.
+    pub(super) continues: Vec<String>,
     /// The names bound on the way to the node being scanned; see
     /// [`Assignment::shadowed`].
     pub(super) bound: Vec<String>,
@@ -77,6 +84,7 @@ impl<'n, 'ast> MutationScan<'n, 'ast> {
             name,
             assigned: Vec::new(),
             problems: Vec::new(),
+            continues: Vec::new(),
             bound: Vec::new(),
         }
     }
@@ -96,6 +104,7 @@ impl<'n, 'ast> MutationScan<'n, 'ast> {
         for stmt in stmts {
             if let Stmt::Local(l) = stmt {
                 if let Some(init) = &l.init {
+                    self.ref_mut_of_name(&l.pat, &init.expr);
                     self.visit_expr(&init.expr);
                     if let Some((_, diverge)) = &init.diverge {
                         self.visit_expr(diverge);
@@ -129,6 +138,54 @@ impl<'n, 'ast> MutationScan<'n, 'ast> {
     fn is_name(&self, e: &Expr) -> bool {
         matches!(peel_parens(e), Expr::Path(p) if p.path.is_ident(self.name))
     }
+
+    /// `pat` binding the local itself by `ref mut` (`let ref mut r = name;`,
+    /// `match name { ref mut r => … }`): a write through `r` is unseen.
+    fn ref_mut_of_name(&mut self, pat: &syn::Pat, scrutinee: &Expr) {
+        if self.is_name(scrutinee) && binds_ref_mut(pat) {
+            self.problems
+                .push(format!("a `ref mut` binding of `{}`", self.name));
+        }
+    }
+
+    /// An append (`push_str` / `+=`) of `value`: a `?…` query leaves the
+    /// path alone; an `&…` one only where a `?` is there already; anything
+    /// else is a change.
+    fn append(&mut self, value: Option<&Expr>, what: &str) {
+        match value.and_then(append_kind) {
+            Some(Append::StartsQuery) => {}
+            Some(Append::ContinuesQuery) => self.continues.push(what.to_string()),
+            None => self.problems.push(what.to_string()),
+        }
+    }
+}
+
+/// Whether `pat` has a `ref mut` binding anywhere in it.
+fn binds_ref_mut(pat: &syn::Pat) -> bool {
+    struct RefMut(bool);
+    impl<'ast> Visit<'ast> for RefMut {
+        fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
+            self.0 |= p.by_ref.is_some() && p.mutability.is_some();
+            visit::visit_pat_ident(self, p);
+        }
+    }
+    let mut v = RefMut(false);
+    v.visit_pat(pat);
+    v.0
+}
+
+/// Whether `e` mentions the bare name `name` anywhere.
+fn mentions_name(e: &Expr, name: &str) -> bool {
+    struct Mention<'a>(&'a str, bool);
+    impl<'ast> Visit<'ast> for Mention<'_> {
+        fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+            self.1 |= p.path.is_ident(self.0);
+            visit::visit_expr_path(self, p);
+        }
+    }
+    let mut v = Mention(name, false);
+    v.visit_expr(e);
+    v.1
 }
 
 /// The value-namespace name a block item declares, if any.
@@ -197,17 +254,34 @@ impl<'ast> Visit<'ast> for MutationScan<'_, 'ast> {
                 rhs: &a.right,
                 shadowed: self.bound.clone(),
             });
+        } else if mentions_name(&a.left, self.name) {
+            // `(name, n) = …`, `[name] = …`, `S { f: name } = …`: a
+            // destructuring assignment whose value for `name` is not read.
+            self.problems.push(format!(
+                "`{}` on the left of `=` other than alone",
+                self.name
+            ));
         }
         visit::visit_expr_assign(self, a);
     }
 
+    fn visit_expr_match(&mut self, m: &'ast syn::ExprMatch) {
+        for arm in &m.arms {
+            self.ref_mut_of_name(&arm.pat, &m.expr);
+        }
+        visit::visit_expr_match(self, m);
+    }
+
+    fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
+        self.ref_mut_of_name(&l.pat, &l.expr);
+        visit::visit_expr_let(self, l);
+    }
+
     fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
         if self.is_name(&b.left) && is_compound_assign(&b.op) {
-            let query = matches!(b.op, BinOp::AddAssign(_)) && appends_query(&b.right);
-            if !query {
-                self.problems
-                    .push(format!("a compound assignment to `{}`", self.name));
-            }
+            let what = format!("a compound assignment to `{}`", self.name);
+            let value = matches!(b.op, BinOp::AddAssign(_)).then_some(&*b.right);
+            self.append(value, &what);
         }
         visit::visit_expr_binary(self, b);
     }
@@ -215,13 +289,17 @@ impl<'ast> Visit<'ast> for MutationScan<'_, 'ast> {
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         let method = m.method.to_string();
         if self.is_name(&m.receiver) && !NON_MUTATING.contains(&method.as_str()) {
-            let query = method == "push_str" && m.args.first().is_some_and(appends_query);
-            if !query {
-                self.problems.push(format!(
-                    "`{}.{method}(…)`, which is not a method known to leave it as it was",
-                    self.name
-                ));
-            }
+            let what = format!(
+                "`{}.{method}(…)`, which is not a method known to leave it as it was, or an \
+                 append of a `?…` / `&…` query",
+                self.name
+            );
+            let value = if method == "push_str" {
+                m.args.first()
+            } else {
+                None
+            };
+            self.append(value, &what);
         }
         visit::visit_expr_method_call(self, m);
     }
@@ -265,6 +343,7 @@ impl<'ast> Visit<'ast> for MutationScan<'_, 'ast> {
                         .push(format!("`{}` reassigned inside `{name}!`", self.name));
                 }
                 self.problems.extend(inner.problems);
+                self.continues.extend(inner.continues);
             }
             Err(_) => {
                 if let Some(shape) = token_mutation(mac.tokens.clone(), self.name) {
@@ -280,17 +359,34 @@ impl<'ast> Visit<'ast> for MutationScan<'_, 'ast> {
 /// read here), or `name =` / `name +=`.
 fn token_mutation(tokens: TokenStream, name: &str) -> Option<String> {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let is_punct =
+        |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let is_ident =
+        |t: Option<&TokenTree>, s: &str| matches!(t, Some(TokenTree::Ident(id)) if id == s);
+    let names = |ts: &[TokenTree]| ts.iter().any(|t| is_ident(Some(t), name));
     for (i, tree) in trees.iter().enumerate() {
+        let at = |k: usize| trees.get(i + k);
+        // `= ` alone, not `==` / `=>`.
+        let assign_at = |k: usize| match at(k) {
+            Some(TokenTree::Punct(p)) if p.as_char() == '=' => {
+                p.spacing() == Spacing::Alone
+                    || !(is_punct(at(k + 1), '=') || is_punct(at(k + 1), '>'))
+            }
+            _ => false,
+        };
         if let TokenTree::Group(g) = tree {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            if assign_at(1) && names(&inner) {
+                return Some(format!("`{name}` in a destructuring assignment"));
+            }
             if let Some(found) = token_mutation(g.stream(), name) {
                 return Some(found);
             }
             continue;
         }
-        let at = |k: usize| trees.get(i + k);
-        let is_punct = |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
-        let is_ident =
-            |t: Option<&TokenTree>, s: &str| matches!(t, Some(TokenTree::Ident(id)) if id == s);
+        if is_ident(at(0), "ref") && is_ident(at(1), "mut") && names(&trees) {
+            return Some(format!("a `ref mut` binding beside `{name}`"));
+        }
         if is_punct(at(0), '&') && is_ident(at(1), "mut") && is_ident(at(2), name) {
             return Some(format!("`&mut {name}`"));
         }

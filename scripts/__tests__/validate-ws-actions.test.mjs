@@ -293,14 +293,20 @@ test("doc header names the workspace-relative regenerate path", () => {
 });
 
 // ---------------------------------------------------------------------------
-// CLI: the script resolves its inputs against <script>/../.., so copy it into a
-// throwaway workspace with the fixtures at the sibling-checkout paths.
+// CLI: the script reads sdk_client.rs from its own checkout (<script>/..) and
+// relay-handlers.ts from the ui-bridge sibling beside that checkout
+// (<script>/../../ui-bridge), so copy it into a throwaway workspace with the
+// fixtures at those paths. The checkout is deliberately NOT named
+// `qontinui-runner`: CI checks the runner out under that name, and a script
+// that assumed it would pass here too.
 // ---------------------------------------------------------------------------
+
+const CHECKOUT = "runner-checkout";
 
 function makeWorkspace(relaySrc) {
   const root = mkdtempSync(join(tmpdir(), "validate-ws-actions-"));
-  const scriptDir = join(root, "qontinui-runner", "scripts");
-  const sdkDir = join(root, "qontinui-runner", "src-tauri", "src", "mcp");
+  const scriptDir = join(root, CHECKOUT, "scripts");
+  const sdkDir = join(root, CHECKOUT, "src-tauri", "src", "mcp");
   const relayDir = join(root, "ui-bridge", "packages", "ui-bridge", "src", "server");
   const docDir = join(root, "ui-bridge", "docs-site", "docs", "wrappers");
   for (const d of [scriptDir, sdkDir, relayDir, docDir]) mkdirSync(d, { recursive: true });
@@ -314,7 +320,7 @@ function makeWorkspace(relaySrc) {
 function runCli(root, ...args) {
   return spawnSync(
     process.execPath,
-    [join(root, "qontinui-runner", "scripts", "validate-ws-actions.mjs"), ...args],
+    [join(root, CHECKOUT, "scripts", "validate-ws-actions.mjs"), ...args],
     { encoding: "utf8" },
   );
 }

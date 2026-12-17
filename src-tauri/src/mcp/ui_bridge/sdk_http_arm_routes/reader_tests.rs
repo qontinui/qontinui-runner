@@ -2,9 +2,10 @@
 
 use super::checks::forwarder_problems;
 use super::entry_points::{EntryPoint, ENTRY_POINTS, SDK_CLIENT};
+use super::module_tree::test_only_files;
 use super::reader::read_source;
 use super::site::Outcome;
-use super::syntax::{fn_defs, test_only_files};
+use super::syntax::fn_defs;
 use super::SdkRoute;
 use super::{http_call, sdk_route_for};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `sdk_client.rs`, the file `append_tab_id_query` is a wrapper in.
 const SHAPES: &str = r#"
 use crate::mcp::sdk_client::{dispatch_app_request as dar, sdk_request};
+#[cfg(test)]
+use crate::mcp::sdk_client::dispatch_app_request as test_only_alias;
 pub async fn sdk_request(state: &Arc<ApiState>, method: Method, path: &str, body: Option<Value>) -> R {
     state.app_dispatcher.dispatch_active_http(&state.sdk_connection, method, path, body).await
 }
@@ -37,8 +40,8 @@ async fn let_bound(Path(id): Path<String>) -> J {
     if !qs.is_empty() {
         path = format!("{}?{}", path, qs.join("&"));
     }
-    path.push_str("&limit=1");
-    path += "&x=1";
+    path.push_str("?limit=1");
+    path += "?x=1";
     dispatch_app_request(&state, "letAction", json!({}), Method::GET, &path, None).await
 }
 async fn branched() -> J {
@@ -232,6 +235,75 @@ async fn trailing_not_a_query() -> J {
     let tail = other();
     sdk_request(&state, Method::GET, &format!("/control/snapshot{}", tail), None).await
 }
+async fn module_qualified_free(state: S) -> J {
+    super::sdk_request(&state, Method::GET, "/control/x", None).await
+}
+async fn crate_qualified_free(state: S) -> J {
+    crate::mcp::sdk_client::sdk_request(&state, Method::GET, "/control/y", None).await
+}
+async fn trailing_ampersand_is_not_a_query() -> J {
+    sdk_request(&state, Method::GET, &format!("/control/snapshot{}", "&a=1"), None).await
+}
+async fn leading_placeholder_then_ampersand() -> J {
+    sdk_request(&state, Method::GET, &format!("{}&a=1", "/control/a"), None).await
+}
+async fn appended_ampersand_without_question() -> J {
+    let mut path = "/control/a".to_string();
+    path.push_str("&b=2");
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn add_assigned_ampersand_without_question() -> J {
+    let mut path = String::from("/control/a");
+    path += "&b=2";
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn reassigned_then_continued_query(qs: Vec<String>) -> J {
+    let mut path = "/control/a?v=1".to_string();
+    if !qs.is_empty() {
+        path = format!("/control/a?{}", qs.join("&"));
+    }
+    path.push_str("&limit=1");
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn appended_ampersand_after_question() -> J {
+    let mut path = "/control/a?x=1".to_string();
+    path.push_str("&b=2");
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn query_local_continued_without_question() -> J {
+    let mut qs = String::new();
+    qs.push_str("&a=1");
+    sdk_request(&state, Method::GET, &format!("/control/snapshot{}", qs), None).await
+}
+async fn destructured_tuple() -> J {
+    let mut path = "/control/a".to_string();
+    let n;
+    (path, n) = ("/control/b".to_string(), 1);
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn let_ref_mut() -> J {
+    let mut path = "/control/a".to_string();
+    let ref mut r = path;
+    r.push_str("/b");
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn match_ref_mut() -> J {
+    let mut path = "/control/a".to_string();
+    match path {
+        ref mut r => r.push_str("/b"),
+    }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn method_entry_as_value(d: &AppDispatcher) -> J {
+    let f = AppDispatcher::dispatch_active;
+    f(d, conn, "a", Method::GET, "/control/x", p).await
+}
+async fn method_entry_mapped(ts: Vec<T>) -> J {
+    ts.iter().map(Self::sdk_request).collect()
+}
+async fn method_entry_parenthesized(d: &AppDispatcher) -> J {
+    (AppDispatcher::dispatch)(d, app_id, "a", Method::GET, "/control/x", p).await
+}
 #[cfg(test)]
 mod tests {
     async fn t() { sdk_request(&state, Method::GET, "/test-only", None).await; }
@@ -382,6 +454,49 @@ fn reader_reads_each_path_shape() {
             "GET /control/snap -",
         ),
         sends("trailing_not_a_query", "sdk_request", "unreadable"),
+        sends("module_qualified_free", "sdk_request", "GET /control/x -"),
+        sends("crate_qualified_free", "sdk_request", "GET /control/y -"),
+        sends(
+            "trailing_ampersand_is_not_a_query",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends(
+            "leading_placeholder_then_ampersand",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends(
+            "appended_ampersand_without_question",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends(
+            "add_assigned_ampersand_without_question",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends(
+            "reassigned_then_continued_query",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends(
+            "appended_ampersand_after_question",
+            "sdk_request",
+            "GET /control/a -",
+        ),
+        sends(
+            "query_local_continued_without_question",
+            "sdk_request",
+            "unreadable",
+        ),
+        sends("destructured_tuple", "sdk_request", "unreadable"),
+        sends("let_ref_mut", "sdk_request", "unreadable"),
+        sends("match_ref_mut", "sdk_request", "unreadable"),
+        sends("method_entry_as_value", "dispatch_active", "unreadable"),
+        sends("method_entry_mapped", "sdk_request", "unreadable"),
+        sends("method_entry_parenthesized", "dispatch", "unreadable"),
         sends("any_test", "sdk_request", "GET /control/any-test -"),
     ];
     assert_eq!(got, want);
@@ -417,8 +532,11 @@ fn out_of_line_test_modules_are_not_production() {
         ("x/mod.rs", "#[cfg(all(test, unix))]\nmod t;\nmod u;\n"),
         ("x/t.rs", "fn t() {}"),
         ("x/u.rs", "fn u() {}"),
-        ("bin/tool.rs", "#[cfg(test)]\nmod tool_tests;\n"),
-        ("bin/tool_tests.rs", "fn t() {}"),
+        // Every `bin/*.rs` is its own crate root (cargo's autobins), so a
+        // test module of a bin lives below a `bin/<name>/main.rs`.
+        ("bin/tool/main.rs", "#[cfg(test)]\nmod tool_tests;\n"),
+        ("bin/tool/tool_tests.rs", "fn t() {}"),
+        ("bin/other.rs", "fn main() {}"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -431,11 +549,60 @@ fn out_of_line_test_modules_are_not_production() {
         "d/e.rs",
         "f/g.rs",
         "x/t.rs",
-        "bin/tool_tests.rs",
+        "bin/tool/tool_tests.rs",
     ]
     .into_iter()
     .map(str::to_string)
     .collect();
+    assert_eq!(test_only_files(&files), want);
+}
+
+/// `#[path]` is resolved as rustc resolves it, a production file stays
+/// production whatever directory it sits in, and a module edge whose
+/// location is not certain (`cfg_attr(…, path = …)`) marks nothing.
+#[test]
+fn path_attributes_resolve_as_rustc_does() {
+    let files: BTreeMap<String, String> = [
+        (
+            "main.rs",
+            "mod a;\nmod t;\n\
+             #[cfg(test)]\n#[path = \"d\"]\nmod inl { mod b; }\n\
+             #[path = \"inl/b.rs\"]\nmod prod_b;\n\
+             #[cfg(test)]\n#[cfg_attr(unix, path = \"u_unix.rs\")]\nmod u;\n\
+             #[cfg(test)]\n#[path = \"pdir/p_tests.rs\"]\nmod p;\n\
+             #[cfg(test)]\n#[path = \"t.rs\"]\nmod t_again;\n\
+             #[path = \"m.rs\"]\nmod m_pathed;\nmod m;\n\
+             #[cfg(test)]\n#[path = \"n.rs\"]\nmod n_test;\n",
+        ),
+        // Inside an inline module of a non-mod-rs file: `a/inner/t.rs`.
+        (
+            "a.rs",
+            "mod inner {\n    #[cfg(test)]\n    #[path = \"t.rs\"]\n    mod t;\n}\n",
+        ),
+        ("a/inner/t.rs", "fn t() {}"),
+        // Reached by a test edge too (`t_again`), and production all the same.
+        ("t.rs", "fn production() {}"),
+        // `#[path = "d"]` on the inline `inl` puts its `b` at `d/b.rs`.
+        ("d/b.rs", "fn b() {}"),
+        ("inl/b.rs", "fn production() {}"),
+        ("u.rs", "fn u() {}"),
+        ("u_unix.rs", "fn u() {}"),
+        // A pathed file is mod-rs: its `mod q;` is `pdir/q.rs`.
+        ("pdir/p_tests.rs", "mod q;"),
+        ("pdir/q.rs", "fn q() {}"),
+        ("pdir/p_tests/q.rs", "fn not_reached() {}"),
+        // `m.rs` is two modules: as `m` its `mod n;` is `m/n.rs` (absent),
+        // as the pathed `m_pathed` it is `n.rs`, which is production then.
+        ("m.rs", "mod n;"),
+        ("n.rs", "fn production() {}"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let want: BTreeSet<String> = ["a/inner/t.rs", "d/b.rs", "pdir/p_tests.rs", "pdir/q.rs"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     assert_eq!(test_only_files(&files), want);
 }
 
