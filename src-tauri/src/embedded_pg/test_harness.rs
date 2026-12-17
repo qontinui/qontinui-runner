@@ -145,7 +145,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     apply_canonical_schema, apply_schema_sql, canonical_schema_sql, free_loopback_port,
-    VectorColumns, POSTMASTER_PID,
+    is_port_collision, log_len, log_tail, VectorColumns, POSTMASTER_PID, START_ATTEMPTS, START_LOG,
 };
 
 /// Relocates the whole harness — template cache and per-process roots — away
@@ -226,8 +226,6 @@ const TEMPLATE_PREFIX: &str = "tpl-";
 const DATA_DIR: &str = "pg-data";
 const INSTALL_DIR: &str = "pg-install";
 const PASSWORD_FILE: &str = "pg-pass";
-/// The server log `postgresql_embedded`'s `start()` points `pg_ctl -l` at.
-const START_LOG: &str = "start.log";
 /// The per-command timeout handed to `postgresql_embedded` for `initdb` and
 /// `pg_ctl`, which today bounds NOTHING: the crate reads `Settings::timeout`
 /// only in the `execute_command` its `tokio` feature compiles in, this crate
@@ -245,10 +243,6 @@ const START_LOG: &str = "start.log";
 /// Generous for that day: a cold `initdb` on a saturated box takes tens of
 /// seconds, and a timeout here fails every database test in the binary.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-/// `pg_ctl start` attempts, each on a fresh port, before a bind collision is a
-/// boot failure. The port comes from binding port 0 and releasing it, so another
-/// process can take it in between.
-const START_ATTEMPTS: usize = 3;
 /// How long a `pg_ctl stop -m immediate` ([`stop_immediately`]) waits for the
 /// server, where a postmaster is ended that way ([`end_postmaster`]).
 #[cfg(unix)]
@@ -279,8 +273,6 @@ const TEMPLATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const TEMPLATE_STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// How often the peak-connection sampler counts client backends.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
-/// How much of a server log a boot error quotes.
-const LOG_TAIL_BYTES: usize = 2048;
 /// How long a removal keeps retrying a root whose files are still held open (on
 /// Windows, by postgres processes that are exiting).
 const REMOVE_RETRY_WINDOW: Duration = Duration::from_secs(10);
@@ -1671,11 +1663,6 @@ where
         }
     }
     Err(last_failure)
-}
-
-/// Whether a start attempt's server log says the port was already taken.
-fn is_port_collision(log: &str) -> bool {
-    log.contains("could not bind") || log.contains("could not create any TCP")
 }
 
 async fn boot_external(raw: String) -> Result<Server, String> {
@@ -3510,31 +3497,6 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|message| (*message).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "a panic with no message".to_string())
-}
-
-/// How long a server log is now, in bytes: where whatever is written to it next
-/// begins. A log that does not exist yet is empty.
-fn log_len(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
-}
-
-/// The end of what a server log gained after its first `from` bytes
-/// ([`log_len`]), on one line, for a boot error. A log shorter than `from` was
-/// replaced rather than appended to, so it is read whole.
-fn log_tail(path: &Path, from: u64) -> String {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let written = usize::try_from(from)
-                .ok()
-                .and_then(|from| bytes.get(from..))
-                .unwrap_or(&bytes);
-            let start = written.len().saturating_sub(LOG_TAIL_BYTES);
-            String::from_utf8_lossy(&written[start..])
-                .trim()
-                .replace(['\r', '\n'], " | ")
-        }
-        Err(e) => format!("<{} unreadable: {e}>", path.display()),
-    }
 }
 
 /// One line straight to the stderr HANDLE. libtest captures `eprintln!` from a

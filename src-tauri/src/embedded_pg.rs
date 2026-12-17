@@ -429,6 +429,46 @@ fn free_loopback_port() -> Option<u16> {
         .map(|a| a.port())
 }
 
+/// The server log `postgresql_embedded`'s `start()` points `pg_ctl -l` at,
+/// inside the data dir.
+const START_LOG: &str = "start.log";
+/// `pg_ctl start` attempts, each on a fresh port, before a bind collision is a
+/// boot failure. The port comes from binding port 0 and releasing it
+/// ([`free_loopback_port`]), so another process can take it in between.
+const START_ATTEMPTS: usize = 3;
+/// How much of a server log a boot error quotes.
+const LOG_TAIL_BYTES: usize = 2048;
+
+/// Whether a start attempt's server log says the port was already taken.
+fn is_port_collision(log: &str) -> bool {
+    log.contains("could not bind") || log.contains("could not create any TCP")
+}
+
+/// How long a server log is now, in bytes: where whatever is written to it next
+/// begins. A log that does not exist yet is empty.
+fn log_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
+/// The end of what a server log gained after its first `from` bytes
+/// ([`log_len`]), on one line, for a boot error. A log shorter than `from` was
+/// replaced rather than appended to, so it is read whole.
+fn log_tail(path: &Path, from: u64) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let written = usize::try_from(from)
+                .ok()
+                .and_then(|from| bytes.get(from..))
+                .unwrap_or(&bytes);
+            let start = written.len().saturating_sub(LOG_TAIL_BYTES);
+            String::from_utf8_lossy(&written[start..])
+                .trim()
+                .replace(['\r', '\n'], " | ")
+        }
+        Err(e) => format!("<{} unreadable: {e}>", path.display()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Attach: reading PostgreSQL's own `postmaster.pid`
 // ---------------------------------------------------------------------------
@@ -843,6 +883,18 @@ fn select_cluster_compatible_install(
 ///   against a locked data dir (see the module docs). The returned handle is
 ///   then [`PgHandle::Attached`] and this process will not stop the server.
 pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, String> {
+    bootstrap_on_port(data_root, db_name, free_loopback_port()).await
+}
+
+/// [`bootstrap`] with the first start attempt's port chosen by the caller
+/// (`None` leaves the crate's default). Retries after a bind collision still
+/// pick fresh ports with [`free_loopback_port`]. A seam so a test can hand it
+/// a port another socket holds.
+async fn bootstrap_on_port(
+    data_root: PathBuf,
+    db_name: &str,
+    first_port: Option<u16>,
+) -> Result<ManagedPg, String> {
     // Struct-update form (not `default()` + field reassignment) to satisfy
     // clippy::field_reassign_with_default.
     let mut settings = Settings {
@@ -862,7 +914,7 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
         ..Settings::default()
     };
     // Prefer an explicit free loopback port; fall back to whatever Default chose.
-    if let Some(port) = free_loopback_port() {
+    if let Some(port) = first_port {
         settings.port = port;
     }
 
@@ -1001,13 +1053,6 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
         settings.version = req;
     }
 
-    // Build the URL before `settings` is moved into `PostgreSQL::new`. The port
-    // and password are fixed on `settings` at this point, so the URL is stable
-    // for the lifetime of the started server.
-    let url = settings.url(db_name);
-    let port = settings.port;
-    let settings_for_attach = settings.clone();
-
     // From here to a successful `start()`, this process owns no running
     // postmaster — so `handle` must never be *dropped*, only released. See
     // [`release_without_stopping`]: `Drop` stops whatever `postmaster.pid`
@@ -1021,16 +1066,37 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
     // and never stop it at exit, orphaning a `postgres` process. That is
     // strictly better than killing a peer's database, and it self-heals — the
     // next boot attaches to that same cluster instead of fighting it.
-    let mut handle = PostgreSQL::new(settings);
-    if let Err(e) = handle.setup().await {
-        release_without_stopping(handle);
-        return Err(format!("embedded Postgres setup (initdb) failed: {e}"));
-    }
-    if let Err(e) = handle.start().await {
+    //
+    // The port came from binding port 0 and releasing it, so another process
+    // can take it before the postmaster binds it; the postmaster then exits at
+    // once and `pg_ctl` reports `could not start server`. Such a start is
+    // retried on a fresh port, up to [`START_ATTEMPTS`] in all, and ONLY when
+    // the attempt's own server-log lines say the bind failed — any other
+    // failure (a locked data dir, a bad config) is reported on the first try.
+    let start_log = data_dir.join(START_LOG);
+    let mut attempt = 1;
+    let (mut handle, url, port) = loop {
+        // Build the URL before `settings` is moved into `PostgreSQL::new`. The
+        // port and password are fixed on `settings` for this attempt, so the
+        // URL is stable for the lifetime of a server this attempt starts.
+        let url = settings.url(db_name);
+        let port = settings.port;
+        let settings_for_attach = settings.clone();
+
+        let mut handle = PostgreSQL::new(settings.clone());
+        if let Err(e) = handle.setup().await {
+            release_without_stopping(handle);
+            return Err(format!("embedded Postgres setup (initdb) failed: {e}"));
+        }
+        let written_before = log_len(&start_log);
+        let Err(e) = handle.start().await else {
+            break (handle, url, port);
+        };
+        let tail = log_tail(&start_log, written_before);
         // We may simply have lost the boot race: a peer that was `starting`
         // when we probed can be `ready` by now. One final attach attempt —
-        // still bounded, still no loop. Probe first, release unconditionally,
-        // and only then branch.
+        // still bounded. Probe first, release unconditionally, and only then
+        // branch.
         let winner = probe_running_cluster(&data_dir).await;
         release_without_stopping(handle);
         if let Some(port) = winner {
@@ -1040,8 +1106,24 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
             );
             return attach_to_running(settings_for_attach, db_name, port).await;
         }
-        return Err(format!("embedded Postgres start failed: {e}"));
-    }
+        if attempt < START_ATTEMPTS && is_port_collision(&tail) {
+            if let Some(fresh) = free_loopback_port() {
+                tracing::warn!(
+                    port,
+                    fresh,
+                    attempt,
+                    "embedded Postgres could not bind its port (another process took it) — \
+                     retrying on a fresh port"
+                );
+                settings.port = fresh;
+                attempt += 1;
+                continue;
+            }
+        }
+        return Err(format!(
+            "embedded Postgres start failed: {e}; server log: {tail}"
+        ));
+    };
 
     // Past this point the server IS running and a peer may already have
     // attached to it (the attach window opens the moment the postmaster reports
@@ -2368,6 +2450,54 @@ mod tests {
         // Restore the status line so the ordinary stop path sees a normal file.
         let _ = std::fs::write(&pid_path, original);
         stop(peer.handle).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A first start whose port another socket already holds — the window
+    /// between [`free_loopback_port`] releasing a port and the postmaster
+    /// binding it, which a busy test process hits — must retry on a fresh
+    /// port rather than fail the boot.
+    ///
+    /// Unix only: there a postmaster's `bind` on a port another socket is
+    /// LISTENING on fails (`could not bind`), even with `SO_REUSEADDR`, which is
+    /// the collision the retry reads. On Windows the same squat measured no bind
+    /// failure at all — the postmaster started and connections reached the
+    /// squatter — so the test could not express the collision there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_whose_port_is_taken_retries_on_a_fresh_port() {
+        let _guard = PG_TEST_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "qr-embedded-pg-test-portretry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root); // clean any prior run
+
+        let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a squatter port");
+        let taken = squatter.local_addr().expect("squatter addr").port();
+
+        let managed = bootstrap_on_port(root.clone(), "qontinui_test5", Some(taken))
+            .await
+            .expect("a boot whose first port is taken must retry on a fresh one");
+        assert_ne!(
+            managed.handle.port(),
+            taken,
+            "the retry must have moved off the taken port"
+        );
+
+        let (client, conn) = connect_test_client(&managed.url).await;
+        let one: i32 = client
+            .query_one("SELECT 1", &[])
+            .await
+            .expect("trivial query on the retried boot")
+            .try_get(0)
+            .expect("SELECT 1");
+        assert_eq!(one, 1);
+        drop(client);
+        let _ = conn.await;
+
+        drop(squatter);
+        stop(managed.handle).await;
         let _ = std::fs::remove_dir_all(&root);
     }
 
