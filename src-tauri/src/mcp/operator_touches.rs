@@ -214,16 +214,17 @@ pub(crate) fn idle_touch_view(
 
 /// PURE: one terminal's entry. `grid` is `None` for a pane whose process has
 /// exited: its frozen last frame is not a prompt anyone is waiting at, so it
-/// has no current episode. `live_open_key` is the terminal's live idle open
-/// ([`OpenTouchStore::live_idle_open_key`]): named only while the pane reads
-/// idle, and never looked up in `touches`, whose `idleSinceMs` a repaint
-/// outdates.
+/// has no current episode. `open_key` is the open the route names for the
+/// terminal ([`served_open_key`]: its live idle open, and `None` while the
+/// emitter is disarmed or there is no store). It is named only while the pane
+/// reads idle, and never looked up in `touches`, whose `idleSinceMs` a
+/// repaint outdates.
 pub(crate) fn terminal_entry(
     terminal_id: &str,
     claude_session_id: &str,
     coord_session_id: Option<uuid::Uuid>,
     grid: Option<GridIdle>,
-    live_open_key: Option<String>,
+    open_key: Option<String>,
     touches: Vec<EmittedIdleTouch>,
 ) -> Value {
     let (grid_word, idle_since_ms) = match grid {
@@ -232,7 +233,7 @@ pub(crate) fn terminal_entry(
         Some(GridIdle::Busy) => ("busy", None),
         Some(GridIdle::Unknown) => ("unknown", None),
     };
-    let current = idle_since_ms.and(live_open_key);
+    let current = idle_since_ms.and(open_key);
     json!({
         "terminalId": terminal_id,
         "claudeSessionId": (!claude_session_id.is_empty()).then_some(claude_session_id),
@@ -255,12 +256,37 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::operator_touch::{self, KIND_IDLE_AT_PROMPT};
+    use crate::session::operator_touch_close::OpenTouch;
 
     fn touch(key: &str, since: i64, at: i64) -> EmittedIdleTouch {
         EmittedIdleTouch {
             key: key.to_string(),
             idle_since_ms: since,
             emitted_at_ms: at,
+        }
+    }
+
+    /// A confirmed `idle_at_prompt` open on `terminal_id`, as the touch
+    /// watcher records one; `reloaded` as a later process loads it from disk.
+    fn idle_open(terminal_id: &str, reloaded: bool) -> OpenTouch {
+        let sid = uuid::Uuid::from_u128(0x5eed);
+        OpenTouch {
+            terminal_id: terminal_id.to_string(),
+            kind: KIND_IDLE_AT_PROMPT.to_string(),
+            coord_session_id: sid,
+            idempotency_key: operator_touch::idempotency_key(sid, KIND_IDLE_AT_PROMPT, 120),
+            open_payload: operator_touch::touch_payload(
+                KIND_IDLE_AT_PROMPT,
+                sid,
+                Some("claude-1"),
+                120,
+            ),
+            open_recorded_at: chrono::Utc::now(),
+            open_confirmed: true,
+            failed_close: None,
+            tenant_id: None,
+            reloaded,
         }
     }
 
@@ -376,31 +402,10 @@ mod tests {
     /// on the pane. Without a store (no session registry yet) nothing is named.
     #[test]
     fn a_disarmed_runner_names_no_open_not_even_one_it_reloaded() {
-        use crate::session::operator_touch::{self, KIND_IDLE_AT_PROMPT};
-        use crate::session::operator_touch_close::OpenTouch;
-
         let store = OpenTouchStore::in_memory();
-        let sid = uuid::Uuid::from_u128(0x5eed);
-        let key = operator_touch::idempotency_key(sid, KIND_IDLE_AT_PROMPT, 120);
-        store
-            .remember(OpenTouch {
-                terminal_id: "t1".to_string(),
-                kind: KIND_IDLE_AT_PROMPT.to_string(),
-                coord_session_id: sid,
-                idempotency_key: key.clone(),
-                open_payload: operator_touch::touch_payload(
-                    KIND_IDLE_AT_PROMPT,
-                    sid,
-                    Some("claude-1"),
-                    120,
-                ),
-                open_recorded_at: chrono::Utc::now(),
-                open_confirmed: true,
-                failed_close: None,
-                tenant_id: None,
-                reloaded: true,
-            })
-            .unwrap();
+        let open = idle_open("t1", true);
+        let key = open.idempotency_key.clone();
+        store.remember(open).unwrap();
         assert_eq!(served_open_key(Some(&store), true, "t1"), Some(key));
         assert_eq!(served_open_key(Some(&store), false, "t1"), None, "disarmed");
         assert_eq!(served_open_key(None, true, "t1"), None, "no store");
@@ -426,13 +431,87 @@ mod tests {
         }
     }
 
-    /// SOURCE GUARD: the handler hands the view the session registry's store,
-    /// and the view reads each pane's key through [`served_open_key`] under
-    /// the `armed` it reports, AFTER the grid observation, and builds the
-    /// pane's entry from that key. A pane needs a real PTY to reach these
-    /// lines, so no unit test drives them, and the crate allows unused
-    /// variables: a store never passed, or a `None` in the key's argument slot,
-    /// would pass every test above while every key read null.
+    /// The view end to end, on two live panes idle at a prompt: the scripted
+    /// panes the graceful-exit tests drive, which need no PTY. Neither has
+    /// emitted a touch, and only one holds an open.
+    ///
+    /// - Unfiltered, only the holding pane is listed, and the wait it is in
+    ///   names that open's key.
+    /// - Without a store there is nothing to name, so nothing is listed.
+    /// - Filtered to the panes' harness session, both are listed, and only the
+    ///   holding pane names a key.
+    #[test]
+    fn the_view_lists_and_names_a_live_idle_panes_open() {
+        assert!(
+            operator_touch::armed(),
+            "QONTINUI_OPERATOR_TOUCH_HOOK=0 is set in the test env — this test would be vacuous"
+        );
+        let holding = crate::terminal::session::tests::live_claude_pane();
+        let bare = crate::terminal::session::tests::live_claude_pane();
+        let (holding_id, bare_id) = (
+            "operator-touches-view-holding",
+            "operator-touches-view-bare",
+        );
+        let tm = TerminalManager::new();
+        tm.insert_for_test(holding_id, holding.session.clone());
+        tm.insert_for_test(bare_id, bare.session.clone());
+        for id in [holding_id, bare_id] {
+            assert!(
+                emitted_idle_touches(id).is_empty(),
+                "{id} has emitted no touch"
+            );
+        }
+        let store = OpenTouchStore::in_memory();
+        let open = idle_open(holding_id, false);
+        let key = open.idempotency_key.clone();
+        store.remember(open).unwrap();
+
+        let view = idle_touch_view(&tm, Some(&store), None);
+        assert_eq!(view["armed"], true);
+        let listed = view["terminals"].as_array().expect("a list");
+        assert_eq!(listed.len(), 1, "only the pane holding an open: {view}");
+        assert_eq!(listed[0]["terminalId"], holding_id);
+        assert_eq!(listed[0]["alive"], true);
+        assert_eq!(listed[0]["grid"], "idle");
+        assert_eq!(listed[0]["currentEpisodeTouchKey"], key);
+
+        assert_eq!(
+            idle_touch_view(&tm, None, None)["terminals"],
+            json!([]),
+            "no store: nothing to name, so nothing is listed"
+        );
+
+        let pinned = holding.session.pinned_session_id();
+        assert_eq!(pinned, bare.session.pinned_session_id());
+        let filtered = idle_touch_view(&tm, Some(&store), Some(pinned));
+        let listed = filtered["terminals"].as_array().expect("a list");
+        assert_eq!(listed.len(), 2, "both panes of the session: {filtered}");
+        let key_of = |id: &str| {
+            listed
+                .iter()
+                .find(|t| t["terminalId"] == id)
+                .map(|t| t["currentEpisodeTouchKey"].clone())
+                .expect("listed")
+        };
+        assert_eq!(key_of(holding_id), json!(key));
+        assert_eq!(key_of(bare_id), Value::Null);
+    }
+
+    /// SOURCE GUARD for what no test here can drive.
+    ///
+    /// - The handler needs an `ApiState`, so the store it hands the view is
+    ///   pinned by its text.
+    /// - The test process is always armed, so a disarmed read is reached only
+    ///   by [`served_open_key`]'s own test. The view must read `armed` once,
+    ///   reach an open only through [`served_open_key`] under that `armed`,
+    ///   and build the pane's entry from the key it read. A call that ignored
+    ///   `armed` would pass every test here while a disarmed runner named an
+    ///   open again, and the crate allows unused variables, so an entry built
+    ///   from another expression compiles too.
+    /// - The key is read after the grid observation. Only a race between the
+    ///   two reads could show the order.
+    ///
+    /// `the_view_lists_and_names_a_live_idle_panes_open` drives the rest.
     #[test]
     fn the_view_names_each_panes_live_open_after_observing_its_grid() {
         let src =
@@ -444,7 +523,9 @@ mod tests {
             .split_once("\n}\n")
             .expect("the handler body")
             .0;
-        assert!(handler.contains("registry.coord_sync().open_touches()"));
+        // The whole statement: a wrapped store (an appended `.filter(..)`)
+        // fails it.
+        assert!(handler.contains(".map(|registry| registry.coord_sync().open_touches());"));
         assert!(handler
             .contains("idle_touch_view(&manager, open_touches.as_deref(), filter.as_deref())"));
 
@@ -455,7 +536,10 @@ mod tests {
             .split_once("\n}\n")
             .expect("the key function's body")
             .0;
-        assert!(key_fn.contains("store.live_idle_open_key(terminal_id)"));
+        assert!(
+            !key_fn.contains("armed()"),
+            "the key obeys the `armed` it is handed and reads no other"
+        );
 
         let view = src
             .split_once("pub(crate) fn idle_touch_view(")
@@ -464,10 +548,21 @@ mod tests {
             .split_once("\npub(crate) fn terminal_entry(")
             .expect("the view ends before the entry")
             .0;
+        assert_eq!(view.matches("armed()").count(), 1, "armed is read once");
         let armed = view
             .find("let armed = crate::session::operator_touch::armed();")
-            .expect("armed is read once");
+            .expect("the one read");
         assert!(view.contains("\"armed\": armed,"), "the armed it reports");
+        assert!(
+            !view.contains("live_idle_open_key"),
+            "every open is reached through served_open_key"
+        );
+        assert_eq!(
+            view.matches("served_open_key(").count(),
+            view.matches("served_open_key(open_touches, armed, &terminal_id)")
+                .count(),
+            "every served_open_key call passes the one armed read"
+        );
         // The unfiltered listing keeps a pane that holds an open it would
         // name, which after a restart can be a pane with no touch history.
         assert!(view.contains("&& served_open_key(open_touches, armed, &terminal_id).is_none()"));
