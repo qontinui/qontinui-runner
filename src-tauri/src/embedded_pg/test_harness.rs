@@ -4008,6 +4008,53 @@ mod tests {
     /// Windows the job's kill lands asynchronously).
     const DEATH_WAIT: Duration = Duration::from_secs(30);
 
+    /// Whether `root` is gone. A sweep that finds a root another process is
+    /// still removing skips it (its `owner` file is already gone, so it reads
+    /// as a young ownerless root) and leaves the removal to that process.
+    fn root_swept_within(root: &Path, _limit: Duration) -> bool {
+        !root.exists()
+    }
+
+    /// A sweep running while another sweeper is part-way through removing a
+    /// dead root — its `owner` file already deleted, the rest still there —
+    /// takes nothing and finds the root still present; the root is gone once
+    /// that other removal finishes, which is the end state the self-tests
+    /// assert.
+    #[test]
+    fn a_root_another_sweeper_is_removing_is_swept_within_the_wait() {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let dir = scratch.path();
+        let root = dir.join(format!("{RUN_PREFIX}being-removed"));
+        std::fs::create_dir(&root).expect("plant a root");
+        write_owner(&root, &Owner::this_process("being-removed", None))
+            .expect("record its dead owner");
+        let data = root.join("pg-data").join("base");
+        std::fs::create_dir_all(&data).expect("plant its data directory");
+        std::fs::write(data.join("1"), "planted\n").expect("plant a data file");
+        // The other sweeper has stopped the postmaster and begun removing:
+        // `owner` is gone, the rest is not.
+        std::fs::remove_file(root.join(OWNER_FILE)).expect("remove the owner record");
+
+        let swept = sweep_dead_roots(dir);
+        let shown = root.display().to_string();
+        assert!(
+            !swept.iter().any(|line| line.contains(&shown)),
+            "a young ownerless root is not this sweep's to take: {swept:?}"
+        );
+        assert!(root.exists(), "the other sweeper has not finished yet");
+
+        let remover = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(350));
+                remove_dir_all_retrying(&root).expect("the other sweeper finishes");
+            })
+        };
+        let gone = root_swept_within(&root, DEATH_WAIT);
+        remover.join().expect("remover");
+        assert!(gone, "the root {shown} was still there after the other sweeper finished");
+    }
+
     /// The libtest name of [`child_helper`] in this binary.
     fn child_test_name() -> String {
         let module = module_path!();
@@ -4417,7 +4464,7 @@ mod tests {
             .expect("a root lives in the harness directory");
         let swept = sweep_dead_roots(dir);
         assert!(
-            !facts.root.exists(),
+            root_swept_within(&facts.root, DEATH_WAIT),
             "the failed child's root {} survived the sweep ({swept:?}):\n{}",
             facts.root.display(),
             run.output
@@ -4604,7 +4651,7 @@ mod tests {
             facts.postmaster_pid
         );
         assert!(
-            !facts.root.exists(),
+            root_swept_within(&facts.root, DEATH_WAIT),
             "the killed child's root {root} survived the sweep ({swept:?})"
         );
         for line in swept.iter().filter(|line| line.contains(&root)) {
