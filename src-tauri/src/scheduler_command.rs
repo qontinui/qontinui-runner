@@ -1195,8 +1195,8 @@ pub(crate) mod tests {
 
     /// How long a reaper re-reads a command line that reads empty or
     /// unreadable: `/proc/<pid>/cmdline` is empty for a moment while `sh`
-    /// execs `sleep` (measured p50 0.18 ms, max 1.04 ms), so this is about
-    /// 100x that window.
+    /// execs `sleep` (coord finding e6be9321: p50 0.18 ms, max 1.04 ms over
+    /// 300 trials), so this is about 100x that window.
     #[cfg(unix)]
     const ARGV_SETTLE: Duration = Duration::from_millis(100);
 
@@ -1211,7 +1211,8 @@ pub(crate) mod tests {
             if let Some(argv) = argv(pid) {
                 return argv_runs_sleep(&argv);
             }
-            if std::time::Instant::now() >= deadline {
+            // A pid that is gone is not mid-exec: stop re-reading it.
+            if std::time::Instant::now() >= deadline || !alive(pid) {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -1278,9 +1279,9 @@ pub(crate) mod tests {
         let counted = reads.clone();
         let mut reaper = PidFileReaper::for_pid(pid);
         reaper.argv = Box::new(move |_| {
-                if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    None
-                } else {
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                None
+            } else {
                 Some(vec!["sleep".into(), "120".into()])
             }
         });
@@ -1298,7 +1299,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn pid_file_reaper_leaves_a_process_whose_argv_never_settles() {
-        let (mut child, pid, _backstop) = spawn_sleeper();
+        let (mut child, pid, backstop) = spawn_sleeper();
         let mut reaper = PidFileReaper::for_pid(pid);
         reaper.argv = Box::new(|_| None);
         let started = std::time::Instant::now();
@@ -1309,8 +1310,11 @@ pub(crate) mod tests {
         );
         std::thread::sleep(Duration::from_millis(200));
         assert!(alive(pid), "a process never shown to run sleep was killed");
-        drop(_backstop);
-        assert!(wait_gone(pid, Duration::from_secs(10)), "the backstop left {pid} running");
+        drop(backstop);
+        assert!(
+            wait_gone(pid, Duration::from_secs(10)),
+            "the backstop left {pid} running"
+        );
         let _ = child.wait();
     }
 
