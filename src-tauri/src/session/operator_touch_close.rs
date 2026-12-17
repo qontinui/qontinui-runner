@@ -640,9 +640,11 @@ impl OpenTouchStore {
     /// is in: a repaint restarts the idle tracker's `since_ms` but leaves this
     /// open in place, so this keeps naming it, and
     /// `GET /operator-touches/idle-at-prompt` serves it as
-    /// `currentEpisodeTouchKey`. `None` once a path took the open (an input,
-    /// the episode end, the terminal's death) or put it back after a failed
-    /// close. Were two ever held, the one opened last is named.
+    /// `currentEpisodeTouchKey` while the emitter is armed. A disarmed runner
+    /// still reloads opens it can never close, so the route then names none
+    /// (`mcp::operator_touches::served_open_key`). `None` once a path took the
+    /// open (an input, the episode end, the terminal's death) or put it back
+    /// after a failed close. Were two ever held, the one opened last is named.
     pub fn live_idle_open_key(&self, terminal_id: &str) -> Option<String> {
         self.lock()
             .open
@@ -1934,16 +1936,19 @@ mod tests {
 
     /// Two live idle opens on one terminal should not happen (the second
     /// would have been suppressed), but if they do the key is not a coin
-    /// toss: the one opened last is named. The store iterates in key order,
-    /// and the first pair puts the later open first (`…:120` sorts before
-    /// `…:60`) while the second puts it last (`…:180` sorts after `…:120`),
-    /// so a pick by key position, first or last, names the earlier open in
-    /// one of the two pairs. Only the order by when each was opened passes
-    /// both.
+    /// toss: the one opened last is named. The store iterates in key order.
+    /// The first pair puts the later open first (`…:120` sorts before
+    /// `…:60`) and the second puts it last (`…:180` sorts after `…:120`), so
+    /// a pick by key position, first or last, names the earlier open in one
+    /// of them. The third opens the later wait under the SMALLER bucket, as a
+    /// backward clock step could, and the first opens it under the larger
+    /// one, so a pick by bucket value, largest or smallest, names the earlier
+    /// open in one of those. Only the order by when each was opened passes
+    /// all three.
     #[test]
     fn of_two_live_idle_opens_the_later_one_is_named() {
         for (earlier_bucket, later_bucket, later_sorts_first) in
-            [(60, 120, true), (120, 180, false)]
+            [(60, 120, true), (120, 180, false), (180, 120, true)]
         {
             let store = OpenTouchStore::in_memory();
             let earlier = open("t1", KIND_IDLE_AT_PROMPT, earlier_bucket, t0());

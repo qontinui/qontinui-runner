@@ -300,10 +300,10 @@ it returned), and never on a chain whose newest row already records an
      types into the pane before the chain's message reaches it closes the
      stop's touch `answered`, but coord's touch read names neither a touch's
      key nor its session, so you cannot find that close. What the operator
-     types after that closes nothing: the message's delivery already closed
-     the touch `self_resolved`. And a run that relays an operator's answer
-     while the brief's gate runs on another pending question sets both
-     fields, so it reads as a policy-first relay.
+     types after that cannot close the stop's touch: the message's delivery
+     already closed it `self_resolved`. And a run that relays an operator's
+     answer while the brief's gate runs on another pending question sets
+     both fields, so it reads as a policy-first relay.
      So an absorbed touch does not prove the operator took no part.
 
    When the row is E and nothing above dropped the chain:

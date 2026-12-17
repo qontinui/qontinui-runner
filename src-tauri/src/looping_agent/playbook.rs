@@ -354,8 +354,10 @@ mod tests {
         assert!(pb.contains("journal `dropped` with `operator_involved`"));
         // Typing into the pane closes the stop's touch `answered` only before
         // the chain's message arrives: the delivery, an automated input,
-        // closes it `self_resolved`, so typing after it closes nothing.
-        // Neither close is one coord's touch read lets the overlord find.
+        // closes it `self_resolved`, so typing after it cannot close that
+        // touch (an input closes only what is still open on the terminal,
+        // such as a touch opened since). Neither close is one coord's touch
+        // read lets the overlord find.
         assert!(pb.contains("of involvement do not show in what you can read."));
         assert!(pb.contains("types into the pane before the chain's message reaches it closes the"));
         assert!(
@@ -363,9 +365,11 @@ mod tests {
         );
         assert!(pb.contains("key nor its session, so you cannot find that close."));
         assert!(
-            pb.contains("types after that closes nothing: the message's delivery already closed")
+            pb.contains("types after that cannot close the stop's touch: the message's delivery")
         );
-        assert!(pb.contains("the touch `self_resolved`."));
+        assert!(pb.contains("already closed it `self_resolved`."));
+        // Typing after the delivery can still close a touch opened since.
+        assert!(!pb.contains("closes nothing"));
         assert!(!pb.contains("after item 1 read the key closes"));
         assert!(!pb.contains("leaves no row"));
         assert!(pb.contains("so it reads as a policy-first relay."));
