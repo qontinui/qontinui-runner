@@ -19619,24 +19619,33 @@ mod tests {
     fn the_condition_check_waits_for_the_drain_boot_read_before_it_authorizes() {
         let prod = replay_prod_source();
         let body = replay_prod_fn_body(prod, "async fn run_condition_check_terminal(");
+        // Code only: the body carries long comments that cite fns with parens,
+        // and a comment must neither satisfy nor trip a pin.
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect();
 
-        let (before_call, from_call) = body
+        let (before_call, from_call) = code
             .split_once("let authz = authorize_condition_check(")
             .expect("run_condition_check_terminal authorizes through authorize_condition_check");
-        let call = from_call
-            .split_once(".await;")
-            .expect("the authorize_condition_check call is awaited")
-            .0;
+        // The statement's own `.await;` at its indentation, so an `.await` inside
+        // a closure does not cut the call short.
+        let (call, after_call) = from_call
+            .split_once("\n    .await;\n")
+            .expect("the authorize_condition_check call is awaited as one statement");
 
-        let boot = call
-            .find("crate::coord_drain_state::await_boot_read(")
-            .unwrap_or_else(|| panic!("the first closure waits for the drain boot read: {call}"));
-        let authorize = call
-            .find("crate::agent_authorization::authorize_spawn(")
-            .unwrap_or_else(|| panic!("the second closure authorizes the spawn: {call}"));
+        let first_arg = call.trim_start();
         assert!(
-            boot < authorize,
-            "the boot-read closure is the first argument, the authorization the second: {call}"
+            first_arg
+                .starts_with("|| crate::coord_drain_state::await_boot_read(Duration::from_secs("),
+            "the FIRST closure is exactly the bounded boot-read wait, returned to be \
+             awaited: {call}"
+        );
+        assert!(
+            call.contains("crate::agent_authorization::authorize_spawn("),
+            "the second closure authorizes the spawn: {call}"
         );
 
         for early in ["authorize_spawn(", "decide_drain(", "await_boot_read("] {
@@ -19647,14 +19656,16 @@ mod tests {
             );
         }
         assert_eq!(
-            body.matches("authorize_spawn(").count(),
+            code.matches("authorize_spawn(").count(),
             1,
             "the only authorization in run_condition_check_terminal is the one the \
              boot read precedes"
         );
         assert!(
-            from_call.contains("if !authz.allows_spawn()"),
-            "the spawn is gated on that authorization's verdict"
+            after_call
+                .trim_start()
+                .starts_with("if !authz.allows_spawn()"),
+            "the spawn is gated on that authorization's verdict, right after it"
         );
     }
 
