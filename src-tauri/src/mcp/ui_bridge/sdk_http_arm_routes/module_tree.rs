@@ -22,6 +22,12 @@
 //! enclosing inline module) marks nothing test-only, while as a production
 //! edge it reaches every place it could name. Not followed, so read: a
 //! `mod x;` in a fn body, and one a macro expands to.
+//!
+//! Two other resolvers of `#[path]` live in this crate and are deliberately
+//! not this one: `env_test_lock_hierarchy_guard` errs toward reaching files
+//! as TEST scope (see above), and `crate_roots_ratchet` reads lines as text
+//! and keeps EVERY candidate location, because it fails when any of them is
+//! a file the lib owns.
 
 use super::syntax::is_test_item;
 use regex::Regex;
@@ -76,7 +82,10 @@ pub(super) fn test_only_files(files: &BTreeMap<String, String>) -> BTreeSet<Stri
     test.difference(&production).cloned().collect()
 }
 
-fn is_crate_root(f: &str) -> bool {
+/// Whether `f` (`src/`-relative) is where a crate root may be: `main.rs`,
+/// `lib.rs`, `bin/<name>.rs` or `bin/<name>/main.rs`. Held to the manifest
+/// by `module_tree_tests::every_cargo_target_is_a_crate_root`.
+pub(super) fn is_crate_root(f: &str) -> bool {
     matches!(f, "main.rs" | "lib.rs")
         || f.strip_prefix("bin/").is_some_and(|rest| {
             !rest.contains('/')

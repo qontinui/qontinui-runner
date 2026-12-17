@@ -28,10 +28,11 @@
 //! matching (`standalone.ts`: `basePath`, then `findRoute`). So the runner's
 //! `http_path` is compared with an entry's `path` as both stand: neither side
 //! carries a prefix. Matching is `findRoute`'s ([`sdk_route_for`]): same
-//! method, same segment count, an SDK `:param` takes any segment and every
-//! other segment is equal, and the FIRST entry in table order wins. A runner
-//! placeholder (`{}`, `{id}`) matches only an SDK `:param`, and is taken to
-//! fill exactly one segment. A `?query` is dropped.
+//! method, same segment count, an SDK `:param` takes any NON-EMPTY segment
+//! (`findRoute` compiles it to `([^/]+)`) and every other segment is equal,
+//! and the FIRST entry in table order wins. A runner placeholder (`{}`,
+//! `{id}`) matches only an SDK `:param`, and is taken to fill exactly one
+//! segment. A `?query` is dropped.
 //!
 //! A site that names a WS action must name the `handler` of the entry its HTTP
 //! path hits, so both arms ask for the same thing: the class of the old
@@ -40,10 +41,12 @@
 //!
 //! # How a site is read
 //!
-//! Every `.rs` file under `src/` that names an entry point is parsed with
-//! `syn` ([`reader`], with [`templates`] for `format!` paths and queries,
-//! [`mutations`] for a `let mut` local's later changes and [`syntax`] for the
-//! shared tree helpers; what a site is lives in [`site`]). `#[cfg(test)]`
+//! Every `.rs` file under `src/` that names an entry point in any spelling
+//! (a free one anywhere, a method one after `.` or `::`; [`prefilter`]) is
+//! parsed with `syn` ([`reader`], with [`templates`] for `format!` paths and
+//! queries, [`mutations`] for a `let mut` local's later changes and
+//! [`syntax`] for the shared tree helpers; what a site is lives in
+//! [`site`]). `#[cfg(test)]`
 //! items (a `use` included), test fns, `#![cfg(test)]` files and files only a
 //! test build compiles (reached from the crate roots through a
 //! `#[cfg(test)] mod x;` and through no other edge, `#[path]` resolved as
@@ -76,13 +79,15 @@
 //!   `.as_str()`, `.clone()` or `String::from(…)` if at all;
 //! - a `format!` whose template starts with `/` and, before any `?`, has only
 //!   literal segments and whole-segment placeholders (`/x/{}/y`; each `{…}`
-//!   fills one segment). A placeholder glued to the END of the path is read
-//!   only when its argument STARTS a query (`""`, `String::new()`, a `?…`
-//!   literal or `format!`, or an `if`/`match`/local that is one of these; an
-//!   `&…` value only continues a query, so glued to a path with no `?` it
-//!   changes the last segment), and the path is then the text before it;
-//!   `/x/{}{}`, `/x/a{}`, `/x/{}.json` and any other mixed segment are
-//!   unreadable ([`templates`]);
+//!   fills one segment, so an argument that is empty or starts a query, or
+//!   whose known text holds a `/`, is unreadable). A placeholder glued to the
+//!   END of the path is read only when its argument STARTS a query (`""`,
+//!   `String::new()`, a `?…` literal or `format!`, or an `if`/`match`/local
+//!   that is one of these; an `&…` value only continues a query, so glued to a
+//!   path with no `?` it changes the last segment), and the path is then the
+//!   text before it; otherwise `/x/{}{}`, `/x/a{}`, and always `/x/{}.json` and
+//!   any other mixed segment, are unreadable. A template with a `.*`
+//!   precision (`{:.*}` takes two arguments) is unreadable ([`templates`]);
 //! - a `format!` whose template is a placeholder followed by nothing or a
 //!   `?…` query, whose argument is then read as a path: a named argument
 //!   (`p = …`) first, then a positional one (`{0}`, `{}`), else the local the
@@ -98,10 +103,16 @@
 //!   that was rebound after the `let` (a later `let`, an `if let` binding, …)
 //!   makes it unreadable; a `+=` or `push_str` may only append a `?…` query,
 //!   or an `&…` one to a local never reassigned whose initializer holds a
-//!   `?`; and anything else that can change it (`&mut x`, `write!(x, …)`, a
-//!   destructuring assignment naming it, a `ref mut` binding of it, any
-//!   method call on it outside an allowlist of reading methods, so
-//!   `write_str` / `clone_from` / `as_mut_str` included) makes it unreadable.
+//!   `?`; and anything else that can change it makes it unreadable: `&mut`
+//!   of it or of a place rooted at it (`&mut *x`, `&mut x[..]`), an `=` or
+//!   `+=` through such a place, any method call on such a place outside an
+//!   allowlist of reading methods (`write_str`, `clone_from`, `as_mut_str`,
+//!   `x[..].make_ascii_lowercase()` included), `write!(x, …)`, `x` as a bare
+//!   argument of a macro outside an allowlist of reading macros, a
+//!   destructuring assignment naming it, and a `ref mut` binding of it. In a
+//!   macro body that does not parse as expressions (`tokio::select!`) the
+//!   same shapes are looked for in the tokens, and `x` as the whole first
+//!   argument of any macro nested there counts as a change.
 //!
 //! A value that is a parameter of the enclosing fn makes the site a FORWARDER.
 //! The enclosing fn must then be an entry point itself, whose
@@ -119,6 +130,12 @@
 //!
 //! # Reach, stated so it is not trusted past it
 //!
+//! - **Only what safe Rust can do to a local path, in syntax it can see.**
+//!   The mutations read are those ordinary safe code makes to a local
+//!   `String` or `&str` path binding. An `unsafe` write, a raw pointer,
+//!   interior mutability (a `RefCell<String>`, a `Mutex<String>`) and a
+//!   macro's expansion changing a local it was not passed by name are out of
+//!   scope.
 //! - **WS-only dispatches are not sites.** `try_ws_dispatch` and
 //!   `AppDispatcher::dispatch_websocket[_pinned]` have no HTTP arm. A
 //!   `try_ws_dispatch` caller that falls through to HTTP does so through a
@@ -142,6 +159,7 @@ mod checks;
 mod entry_points;
 mod exceptions;
 mod module_tree;
+mod module_tree_tests;
 mod mutations;
 mod reader;
 mod reader_tests;
@@ -181,8 +199,9 @@ fn compared_path(path: &str) -> String {
 
 /// The entry `findRoute` (`standalone.ts`) would pick for `method` + `path`:
 /// the first in table order with the same method and segment count whose
-/// every segment is a `:param` or equal. A runner `{}` placeholder therefore
-/// matches only a `:param`.
+/// every segment is equal, or a `:param` facing a non-empty segment
+/// (`findRoute`'s `([^/]+)`: `/x/` is not `/x/:id`). A runner `{}`
+/// placeholder therefore matches only a `:param`.
 fn sdk_route_for<'a>(routes: &'a [SdkRoute], method: &str, path: &str) -> Option<&'a SdkRoute> {
     let want: Vec<&str> = path.split('/').collect();
     routes.iter().find(|r| {
@@ -192,7 +211,7 @@ fn sdk_route_for<'a>(routes: &'a [SdkRoute], method: &str, path: &str) -> Option
             && have
                 .iter()
                 .zip(&want)
-                .all(|(h, w)| h.starts_with(':') || h == w)
+                .all(|(h, w)| (h.starts_with(':') && !w.is_empty()) || h == w)
     })
 }
 
@@ -216,14 +235,34 @@ fn production() -> &'static Production {
     PRODUCTION.get_or_init(read_production)
 }
 
+/// Which files are parsed: those naming an entry point in ANY spelling, so
+/// a file that calls one, or names one as a value, is never left out. A free
+/// callee (and the WS-only one) is matched anywhere it appears, a `use … as`
+/// included; a method-only callee can be named only after `.` or `::`, which
+/// keeps `dispatch` from matching every file that says the word. A false hit
+/// only costs a parse.
+fn prefilter() -> Regex {
+    let mut alternatives: Vec<String> = Vec::new();
+    for ep in entry_points::ENTRY_POINTS {
+        let free = entry_points::ENTRY_POINTS
+            .iter()
+            .any(|e| e.callee == ep.callee && !e.method_call);
+        let alt = if free {
+            regex::escape(ep.callee)
+        } else {
+            format!(r"(?:\.|::)\s*{}\b", regex::escape(ep.callee))
+        };
+        if !alternatives.contains(&alt) {
+            alternatives.push(alt);
+        }
+    }
+    alternatives.push(regex::escape(entry_points::WS_ONLY));
+    Regex::new(&alternatives.join("|")).expect("the prefilter regex compiles")
+}
+
 fn read_production() -> Production {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    // Any spelling of a callee, so a file that calls one is never left out.
-    // A false hit only costs a parse.
-    let names = Regex::new(
-        r"dispatch_app_request|dispatch_active|sdk_request|sdk_media_override_dispatch|try_ws_dispatch|(?:\.|::)\s*dispatch\s*\(",
-    )
-    .expect("the prefilter regex compiles");
+    let names = prefilter();
     let mut files = BTreeMap::new();
     for entry in walkdir::WalkDir::new(&root).sort_by_file_name() {
         let entry = entry.unwrap_or_else(|e| panic!("walking {}: {e}", root.display()));
