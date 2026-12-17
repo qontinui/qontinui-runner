@@ -2027,3 +2027,96 @@ fn every_claim_write_presents_device_proof() {
         unrouted.join("\n  ")
     );
 }
+
+/// Where a function begins, for [`attach_claim_auth_is_used_only_for_claim_writes`]'s
+/// backward walk: a trimmed code line opening with one of these declares one.
+const FN_STARTS: &[&str] = &[
+    "fn ",
+    "async fn ",
+    "pub fn ",
+    "pub async fn ",
+    "pub(crate) fn ",
+    "pub(crate) async fn ",
+    "pub(super) fn ",
+    "pub(super) async fn ",
+];
+
+/// The converse of [`every_claim_write_presents_device_proof`].
+///
+/// `attach_claim_auth` presents the DEFAULT binding's slot for an `Unresolved`
+/// scope on a multi-bound device, which is right only at coord's claim doors
+/// (the bearer proves the device; the claim's tenant comes from its body and
+/// resource). A non-claim tenant-owned write routed through it would present
+/// that slot where D2 requires sending nothing, and nothing else would notice.
+/// So each call must build its URL, in the same function, from a claim write
+/// path: the nearest URL template (`format!("{base}/...")`) at or above the
+/// call names one.
+#[test]
+fn attach_claim_auth_is_used_only_for_claim_writes() {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    files.sort();
+
+    let mut calls = 0usize;
+    let mut misused: Vec<String> = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("path under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "claim_auth.rs" {
+            continue;
+        }
+        let body = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lines: Vec<&str> = body.lines().collect();
+        let test_ranges = cfg_test_ranges(&lines);
+        let in_test = |i: usize| test_ranges.iter().any(|(a, b)| i >= *a && i <= *b);
+        for i in 0..lines.len() {
+            if in_test(i) || !code_only(&lines, i, i).contains("attach_claim_auth(") {
+                continue;
+            }
+            calls += 1;
+            // The statement may carry its URL inline on the next lines.
+            let from = (i + 3).min(lines.len() - 1);
+            let mut template: Option<String> = None;
+            for j in (0..=from).rev() {
+                let code = code_only(&lines, j, j);
+                if code.contains("format!(") && code.contains("}/") {
+                    template = Some(code.trim().to_string());
+                    break;
+                }
+                let t = code.trim_start();
+                if j < i && FN_STARTS.iter().any(|s| t.starts_with(s)) {
+                    break;
+                }
+            }
+            let ok = template.as_deref().is_some_and(|t| {
+                CLAIM_WRITE_PATHS
+                    .iter()
+                    .any(|p| t.contains(&format!("}}{p}")))
+            });
+            if !ok {
+                misused.push(format!(
+                    "{rel}:{}  nearest URL template in the function: {}",
+                    i + 1,
+                    template.as_deref().unwrap_or("<none>")
+                ));
+            }
+        }
+    }
+
+    assert!(
+        calls >= 7,
+        "only {calls} attach_claim_auth call(s) found (expected at least the 7 claim writes \
+         Phase 4a routed) -- the scan is broken or the writers moved"
+    );
+    assert!(
+        misused.is_empty(),
+        "attach_claim_auth used for a write whose URL is not a claim write path:\n  {}\n\n\
+         It presents the default binding's slot for an Unresolved scope, which only the \
+         claim doors may receive. Use `auth::attach_device_auth_for` for every other write.",
+        misused.join("\n  ")
+    );
+}
