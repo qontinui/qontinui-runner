@@ -4182,6 +4182,35 @@ pub(crate) fn validate_index_param(
     }
 }
 
+/// Reject a `position` that is not an object with finite numeric `x` and `y`
+/// with a 400 naming it, before any side effect (the vision-cache bump, the
+/// IPC). `null` and absent both mean "no position" (the target's centre). The
+/// webview's `parsePosition` (`textActionRequests.ts`) applies the same rule.
+#[allow(clippy::result_large_err)]
+pub(crate) fn validate_position_param(
+    body: &serde_json::Value,
+) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
+    let finite = |v: Option<&serde_json::Value>| {
+        v.and_then(serde_json::Value::as_f64)
+            .is_some_and(f64::is_finite)
+    };
+    match body.get("position") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::Object(o)) if finite(o.get("x")) && finite(o.get("y")) => Ok(()),
+        Some(v) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(api_error(format!(
+                "'position' must be an object with finite numeric 'x' and 'y' (CSS px from the target's border-box top-left), got {v}"
+            ))),
+        )),
+    }
+}
+
+/// The body keys `click-by-text` forwards to the webview's `click_by_text`.
+pub(crate) const CLICK_BY_TEXT_IPC_KEYS: &[&str] = &["text", "tag", "exact", "position"];
+/// The body keys `click-by-selector` forwards to the webview's `click_by_selector`.
+pub(crate) const CLICK_BY_SELECTOR_IPC_KEYS: &[&str] = &["selector", "index", "position"];
+
 // =========================================================================
 // Convenience endpoints — app-agnostic DOM interaction helpers
 //
@@ -4241,7 +4270,10 @@ pub async fn ui_bridge_click_by_text_handler(
 
 /// Click an element by its visible text content.
 /// POST /ui-bridge/control/page/click-by-text
-/// Body: { "text": "Submit", "tag": "button", "exact": true }
+/// Body: { "text": "Submit", "tag": "button", "exact": true, "position": {"x": 4, "y": 4} }
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at,
+/// in CSS px from the target's border-box top-left (not viewport or screenshot
+/// coordinates). Absent or `null` clicks the target's centre.
 async fn ui_bridge_click_by_text_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
@@ -4265,10 +4297,12 @@ async fn ui_bridge_click_by_text_handler_dispatch(
         ));
     }
 
+    validate_position_param(&body)?;
+
     // Bust the vision cache: a click can change rendered pixels.
     crate::mcp::ui_bridge::vision_routes::bump_mutation_id(&state);
 
-    let payload = text_action_ipc_payload(&body, &["text", "tag", "exact"]);
+    let payload = text_action_ipc_payload(&body, CLICK_BY_TEXT_IPC_KEYS);
     wrap_ipc_result(ui_bridge_request_sync(&state, "click_by_text", payload).await)
 }
 
@@ -4288,7 +4322,10 @@ pub async fn ui_bridge_click_by_selector_handler(
 
 /// Click an element by CSS selector.
 /// POST /ui-bridge/control/page/click-by-selector
-/// Body: { "selector": "button[type='submit']", "index": 0 }
+/// Body: { "selector": "button[type='submit']", "index": 0, "position": {"x": 4, "y": 4} }
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at,
+/// in CSS px from the target's border-box top-left (not viewport or screenshot
+/// coordinates). Absent or `null` clicks the target's centre.
 async fn ui_bridge_click_by_selector_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
@@ -4301,11 +4338,12 @@ async fn ui_bridge_click_by_selector_handler_dispatch(
         ));
     }
     validate_index_param(&body)?;
+    validate_position_param(&body)?;
 
     // Bust the vision cache: a click can change rendered pixels.
     crate::mcp::ui_bridge::vision_routes::bump_mutation_id(&state);
 
-    let payload = text_action_ipc_payload(&body, &["selector", "index"]);
+    let payload = text_action_ipc_payload(&body, CLICK_BY_SELECTOR_IPC_KEYS);
     wrap_ipc_result(ui_bridge_request_sync(&state, "click_by_selector", payload).await)
 }
 
@@ -7779,7 +7817,10 @@ mod read_value_payload_tests {
 
 #[cfg(test)]
 mod text_action_helper_tests {
-    use super::{text_action_ipc_payload, validate_index_param};
+    use super::{
+        text_action_ipc_payload, validate_index_param, validate_position_param,
+        CLICK_BY_SELECTOR_IPC_KEYS, CLICK_BY_TEXT_IPC_KEYS,
+    };
     use serde_json::json;
 
     #[test]
@@ -7790,6 +7831,48 @@ mod text_action_helper_tests {
         );
         assert_eq!(p["windowLabel"], "pop");
         assert_eq!(p["params"], json!({"text": "x", "tag": "b", "exact": true}));
+    }
+
+    #[test]
+    fn click_payloads_forward_position() {
+        // The handlers build their payloads from these consts, so dropping
+        // `position` from either key list turns this red.
+        let pos = json!({"x": 3, "y": 7});
+        let p = text_action_ipc_payload(
+            &json!({"text": "x", "position": pos}),
+            CLICK_BY_TEXT_IPC_KEYS,
+        );
+        assert_eq!(p["params"], json!({"text": "x", "position": pos}));
+        let p = text_action_ipc_payload(
+            &json!({"selector": "#a", "index": 1, "position": pos}),
+            CLICK_BY_SELECTOR_IPC_KEYS,
+        );
+        assert_eq!(
+            p["params"],
+            json!({"selector": "#a", "index": 1, "position": pos})
+        );
+    }
+
+    #[test]
+    fn position_must_be_finite_x_and_y() {
+        assert!(validate_position_param(&json!({})).is_ok());
+        assert!(validate_position_param(&json!({"position": null})).is_ok());
+        assert!(validate_position_param(&json!({"position": {"x": 0, "y": 2.5}})).is_ok());
+        for bad in [
+            json!({"x": 1}),
+            json!({"x": "1", "y": 2}),
+            json!([1, 2]),
+            json!(5),
+            json!("c"),
+        ] {
+            let (status, body) =
+                validate_position_param(&json!({ "position": bad })).expect_err("must reject");
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                body.0.error.as_deref().unwrap_or("").contains("position"),
+                "the 400 must name position"
+            );
+        }
     }
 
     #[test]

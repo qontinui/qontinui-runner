@@ -90,14 +90,17 @@ export function extractRunnerActions(src) {
   return out;
 }
 
-// Match the wrapper-SDK relay vocabulary. Three call shapes coexist in
+// Match the wrapper-SDK relay vocabulary. Four call shapes coexist in
 // relay-handlers.ts:
 //   relayCommand('<name>'[, ...])
 //   relay.queueCommand<...>('<name>'[, ...])
 //   relayWithFallback('<name>'[, ...])
+//   liveRelayRead<...>('<name>'[, ...])  (reads routed like relayCommand,
+//     answered by `liveRead`; ui-bridge 39409c71)
 export function extractWrapperActions(src) {
   const patterns = [
     /\brelayCommand(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
+    /\bliveRelayRead(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
     /\.queueCommand(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
     /\brelayWithFallback(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
   ];

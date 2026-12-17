@@ -73,6 +73,14 @@ struct AskQuestionPayload<'a> {
     /// omit-when-`None` (or blank) rule, and the same read-back.
     #[serde(skip_serializing_if = "Option::is_none")]
     if_overturned: Option<&'a str>,
+    /// Why served fleet policy cannot answer this question (plan
+    /// `2026-12-02-operator-questions-carry-a-policy-void-and-the-question-page-answers-it`
+    /// D1): `{why_policy_cannot_answer, clauses_consulted, suggestions?}`.
+    /// REQUIRED: coord's HTTP ask door refuses an ask without one (that plan's
+    /// Phase 5), exactly as its MCP door does. Sent verbatim; coord's
+    /// `validate_policy_void` owns the shape, and a malformed record comes
+    /// back as a 400 ([`CoordQuestionError::Status`]) with nothing recorded.
+    policy_void: &'a JsonValue,
 }
 
 /// The `shape` a coord with the plan's Phase 3 reader serves for a pending
@@ -119,6 +127,19 @@ struct AskQuestionReply {
     /// question coord HAS recorded; [`ask_warnings`] renders it.
     #[serde(default)]
     warnings: Option<JsonValue>,
+    /// The stored policy-void record, echoed on the row. coord's row
+    /// serializer OMITS the key when the column is null, so its presence is
+    /// the read-back that the record was written.
+    #[serde(default)]
+    policy_void: Option<JsonValue>,
+    /// coord's explicit verdict on the supplied policy void: `false` when the
+    /// question was recorded WITHOUT it (a database the policy-void migration
+    /// has not reached, or a failed write), with `policy_void_note` saying
+    /// why. Kept raw for the same reason as the disclosure keys.
+    #[serde(default)]
+    policy_void_recorded: Option<JsonValue>,
+    #[serde(default)]
+    policy_void_note: Option<JsonValue>,
 }
 
 /// Whether coord recorded the `recommendation` / `if_overturned` a question
@@ -147,6 +168,24 @@ pub enum RecommendationRecorded {
     Unknown { reason: String },
 }
 
+/// Whether coord stored the `policy_void` a question was posted with. Read
+/// from the ask reply, never inferred from the 200: a question is recorded
+/// even when its void cannot be (coord degrades rather than refuses on a
+/// database without the column), and the operator's page then shows no
+/// policy-void record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyVoidRecorded {
+    /// The reply echoes the stored record, or says `policy_void_recorded: true`.
+    Yes,
+    /// The reply says `policy_void_recorded: false`; `note` is coord's
+    /// `policy_void_note`.
+    No { note: Option<String> },
+    /// The reply neither echoes the record nor states a verdict (a coord
+    /// predating the HTTP door's disclosure), or states one this client does
+    /// not recognise. Never to be read as `Yes`.
+    Unknown { reason: String },
+}
+
 /// What [`post_question`] returns: the new question's id, and whether coord
 /// recorded the recommendation fields it was posted with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +197,8 @@ pub struct PostedQuestion {
     /// sends any, so empty is not proof that every cited reference can
     /// retire the question.
     pub warnings: Vec<String>,
+    /// Whether coord stored the question's policy void.
+    pub policy_void: PolicyVoidRecorded,
 }
 
 /// What [`ask_via_coord`] returns: the operator's answer, plus whether the
@@ -169,6 +210,8 @@ pub struct AnsweredQuestion {
     pub recommendation: RecommendationRecorded,
     /// [`PostedQuestion::warnings`], carried through to the answer.
     pub warnings: Vec<String>,
+    /// [`PostedQuestion::policy_void`], carried through to the answer.
+    pub policy_void: PolicyVoidRecorded,
     pub response: String,
 }
 
@@ -257,6 +300,36 @@ fn recommendation_recorded(
     }
 }
 
+/// Classify the reply's policy-void read-back. PURE: [`post_question`] does
+/// the warning. An explicit `policy_void_recorded` wins; otherwise the echoed
+/// record proves the write; otherwise the reply cannot say.
+fn policy_void_recorded(reply: &AskQuestionReply) -> PolicyVoidRecorded {
+    let note = reply
+        .policy_void_note
+        .as_ref()
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+    match &reply.policy_void_recorded {
+        Some(JsonValue::Bool(false)) => return PolicyVoidRecorded::No { note },
+        Some(JsonValue::Bool(true)) => return PolicyVoidRecorded::Yes,
+        None | Some(JsonValue::Null) => {}
+        Some(other) => {
+            return PolicyVoidRecorded::Unknown {
+                reason: format!("the reply's policy_void_recorded is not a boolean: {other}"),
+            }
+        }
+    }
+    match &reply.policy_void {
+        Some(v) if !v.is_null() => PolicyVoidRecorded::Yes,
+        _ => PolicyVoidRecorded::Unknown {
+            reason: "the reply neither echoes the stored policy_void nor carries \
+                     policy_void_recorded (a coord predating the HTTP door's policy-void \
+                     disclosure)"
+                .to_string(),
+        },
+    }
+}
+
 /// Subset of the coord-returned row this client cares about. Coord
 /// returns a richer shape (created_at, responded_by_operator, etc.); we
 /// only read the fields needed for the poll loop.
@@ -289,6 +362,9 @@ pub enum CoordQuestionError {
     Parse(String),
     #[error("polling timed out after {0:?} — question {1} still unanswered")]
     PollTimeout(Duration, Uuid),
+    /// Refused before anything was sent: the question cannot be asked as given.
+    #[error("invalid question: {0}")]
+    Invalid(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +375,9 @@ pub enum CoordQuestionError {
 /// question's id, and whether coord recorded the `recommendation` /
 /// `if_overturned` it was posted with ([`PostedQuestion`]). That second half is
 /// read from the reply's fork-shape disclosure, never assumed from the 200. A
-/// `No`, an `Unknown` and an unconfirmed `Yes` are also warned here.
+/// `No`, an `Unknown` and an unconfirmed `Yes` are also warned here. The same
+/// read-back is made for `policy_void` ([`PolicyVoidRecorded`]), which is
+/// REQUIRED: coord's HTTP ask door refuses an ask without one.
 ///
 /// `coord_base` is the HTTP base (no trailing slash, no `/ws` suffix) —
 /// resolve it via `profiles::connected_coord_base()` at the call site; this
@@ -320,12 +398,21 @@ pub async fn post_question(
     device_id: Option<Uuid>,
     recommendation: Option<&str>,
     if_overturned: Option<&str>,
+    policy_void: &JsonValue,
 ) -> Result<PostedQuestion, CoordQuestionError> {
     let url = format!(
         "{}/agents/{}/ask-question",
         coord_base.trim_end_matches('/'),
         agent_id
     );
+    if !policy_void.is_object() {
+        // coord refuses a missing (`null`) void as `policy_void_required` and a
+        // non-object one as malformed; say so here without a round trip.
+        return Err(CoordQuestionError::Invalid(format!(
+            "policy_void must be an object {{why_policy_cannot_answer, clauses_consulted, \
+             suggestions?}}, got: {policy_void}"
+        )));
+    }
     let recommendation = non_blank(recommendation);
     let if_overturned = non_blank(if_overturned);
     let body = AskQuestionPayload {
@@ -337,6 +424,7 @@ pub async fn post_question(
         device_id,
         recommendation,
         if_overturned,
+        policy_void,
     };
 
     let client = reqwest::Client::builder()
@@ -366,6 +454,21 @@ pub async fn post_question(
                     let question_id = parsed.question_id;
                     let recorded = recommendation_recorded(recommendation, if_overturned, &parsed);
                     let warnings = ask_warnings(&parsed);
+                    let void_recorded = policy_void_recorded(&parsed);
+                    match &void_recorded {
+                        PolicyVoidRecorded::Yes => {}
+                        PolicyVoidRecorded::No { note } => warn!(
+                            "coord_questions::post_question: question {question_id} (agent \
+                             {agent_id}) is recorded WITHOUT its policy_void, so the \
+                             operator's page shows no policy-void record: {}",
+                            note.as_deref().unwrap_or("coord gave no policy_void_note")
+                        ),
+                        PolicyVoidRecorded::Unknown { reason } => warn!(
+                            "coord_questions::post_question: question {question_id} (agent \
+                             {agent_id}): whether coord recorded its policy_void is \
+                             UNKNOWN: {reason}"
+                        ),
+                    }
                     for w in &warnings {
                         warn!(
                             "coord_questions::post_question: question {question_id} (agent \
@@ -401,6 +504,7 @@ pub async fn post_question(
                         question_id,
                         recommendation: recorded,
                         warnings,
+                        policy_void: void_recorded,
                     });
                 }
             }
@@ -520,6 +624,7 @@ pub async fn ask_via_coord(
     device_id: Option<Uuid>,
     recommendation: Option<&str>,
     if_overturned: Option<&str>,
+    policy_void: &JsonValue,
     poll_timeout: Duration,
 ) -> Result<AnsweredQuestion, CoordQuestionError> {
     let posted = post_question(
@@ -533,6 +638,7 @@ pub async fn ask_via_coord(
         device_id,
         recommendation,
         if_overturned,
+        policy_void,
     )
     .await?;
     let response = poll_answer(coord_base, posted.question_id, poll_timeout).await?;
@@ -540,6 +646,7 @@ pub async fn ask_via_coord(
         question_id: posted.question_id,
         recommendation: posted.recommendation,
         warnings: posted.warnings,
+        policy_void: posted.policy_void,
         response,
     })
 }
@@ -560,6 +667,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    /// A well-formed policy-void record, as coord's `validate_policy_void`
+    /// accepts it.
+    fn test_void() -> serde_json::Value {
+        serde_json::json!({
+            "why_policy_cannot_answer": "no served clause decides which vendor to pay",
+            "clauses_consulted": [{"doc": "escalation-bar", "clause": "escalation-closed-list"}],
+            "suggestions": [],
+        })
+    }
 
     /// Helper: spin up a local axum server with the two coord endpoints
     /// this client targets. Returns the base URL.
@@ -638,6 +755,7 @@ mod tests {
             None,
             None,
             None,
+            &test_void(),
         )
         .await
         .expect("post_question");
@@ -719,10 +837,14 @@ mod tests {
     ) -> (RecommendationRecorded, String) {
         let _amb = crate::test_env::isolated_ambient();
         let qid = Uuid::parse_str(FORK_QID).unwrap();
+        // The policy void is acknowledged so these fixtures exercise the
+        // recommendation disclosure alone: a reply silent on the void is
+        // its own UNKNOWN (and warning), covered by the policy_void tests.
         let mut reply = serde_json::json!({
             "question_id": qid,
             "response": null,
             "responded_at": null,
+            "policy_void_recorded": true,
         });
         for (k, v) in disclosure.as_object().unwrap() {
             reply[k] = v.clone();
@@ -740,6 +862,7 @@ mod tests {
             None,
             recommendation,
             if_overturned,
+            &test_void(),
         )
         .await
         .expect("post_question");
@@ -780,7 +903,7 @@ mod tests {
                 if reason.contains("no fork-shape disclosure")),
             "{got:?}"
         );
-        assert_warned(&log, "is UNKNOWN");
+        assert_warned(&log, "if_overturned is UNKNOWN");
     }
 
     /// A confirmed write: a fork shape and no `recommendation_recorded` key.
@@ -829,6 +952,7 @@ mod tests {
             None,
             None,
             None,
+            &test_void(),
         )
         .await
         .expect("post_question");
@@ -854,6 +978,9 @@ mod tests {
             recommendation_recorded: None,
             recommendation_note: None,
             warnings: Some(w),
+            policy_void: None,
+            policy_void_recorded: None,
+            policy_void_note: None,
         };
         let not_array = ask_warnings(&reply(serde_json::json!("oops")));
         assert_eq!(not_array.len(), 1);
@@ -967,7 +1094,7 @@ mod tests {
                 if reason.contains("not one this client recognises")),
             "{got:?}"
         );
-        assert_warned(&log, "is UNKNOWN");
+        assert_warned(&log, "if_overturned is UNKNOWN");
     }
 
     /// A non-boolean `recommendation_recorded` is UNKNOWN (and still decodes:
@@ -987,7 +1114,7 @@ mod tests {
             matches!(&got, RecommendationRecorded::Unknown { reason } if reason.contains("not a boolean")),
             "{got:?}"
         );
-        assert_warned(&log, "is UNKNOWN");
+        assert_warned(&log, "if_overturned is UNKNOWN");
     }
 
     /// Nothing sent, nothing to record: the reply's silence is not UNKNOWN.
@@ -1024,6 +1151,7 @@ mod tests {
                 None,
                 recommendation,
                 if_overturned,
+                &test_void(),
             )
             .await
             .expect("post_question");
@@ -1056,6 +1184,7 @@ mod tests {
             "response": null,
             "responded_at": null,
             "shape": "fork_with_recommendation",
+            "policy_void": test_void(),
         })));
         let get_bodies = Arc::new(Mutex::new(vec![serde_json::json!({
             "question_id": qid,
@@ -1075,6 +1204,7 @@ mod tests {
             None,
             Some("b"),
             Some("the phase slips"),
+            &test_void(),
             Duration::from_secs(30),
         )
         .await
@@ -1085,6 +1215,7 @@ mod tests {
                 question_id: qid,
                 recommendation: RecommendationRecorded::Yes { note: None },
                 warnings: Vec::new(),
+                policy_void: PolicyVoidRecorded::Yes,
                 response: "b".to_string(),
             }
         );
@@ -1186,6 +1317,7 @@ mod tests {
             None,
             None,
             None,
+            &test_void(),
         )
         .await;
         match result {
@@ -1201,6 +1333,7 @@ mod tests {
     fn ask_question_payload_serialization_shape() {
         // Lock the wire format the coord side parses.
         let options = serde_json::json!(["a", "b"]);
+        let void = test_void();
         let payload = AskQuestionPayload {
             question: "Q?",
             options: &options,
@@ -1212,6 +1345,7 @@ mod tests {
             device_id: Some(Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap()),
             recommendation: Some("ship it"),
             if_overturned: Some("the phase slips a week"),
+            policy_void: &void,
         };
         let v = serde_json::to_value(&payload).unwrap();
         assert_eq!(v["question"], "Q?");
@@ -1225,6 +1359,7 @@ mod tests {
         assert_eq!(v["device_id"], "22222222-2222-2222-2222-222222222222");
         assert_eq!(v["recommendation"], "ship it");
         assert_eq!(v["if_overturned"], "the phase slips a week");
+        assert_eq!(v["policy_void"], test_void(), "sent verbatim");
     }
 
     #[test]
@@ -1232,6 +1367,7 @@ mod tests {
         // An absent recommendation is omitted from the wire, not sent as
         // `null` — the question is then served as an open question.
         let options = serde_json::json!(["a"]);
+        let void = test_void();
         let payload = AskQuestionPayload {
             question: "Q?",
             options: &options,
@@ -1241,10 +1377,164 @@ mod tests {
             device_id: None,
             recommendation: None,
             if_overturned: None,
+            policy_void: &void,
         };
         let v = serde_json::to_value(&payload).unwrap();
         let obj = v.as_object().expect("payload is an object");
         assert!(!obj.contains_key("recommendation"), "got: {v}");
         assert!(!obj.contains_key("if_overturned"), "got: {v}");
+    }
+    /// The policy void goes on the wire verbatim — coord's HTTP door refuses
+    /// an ask without one.
+    #[tokio::test]
+    async fn post_question_sends_the_policy_void() {
+        let _amb = crate::test_env::isolated_ambient();
+        let qid = Uuid::parse_str("56565656-5656-5656-5656-565656565656").unwrap();
+        let (base, bodies) = spawn_ask_coord(serde_json::json!({
+            "question_id": qid,
+            "response": null,
+            "policy_void": test_void(),
+        }))
+        .await;
+        let out = post_question(
+            &base,
+            Uuid::new_v4(),
+            None,
+            "Q?",
+            &serde_json::json!(["a"]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &test_void(),
+        )
+        .await
+        .expect("post_question");
+        assert_eq!(out.policy_void, PolicyVoidRecorded::Yes);
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["policy_void"], test_void());
+    }
+
+    /// A refused ask (coord's 400 for a void it will not take) is an error,
+    /// never a recorded question.
+    #[tokio::test]
+    async fn a_refused_policy_void_is_a_status_error() {
+        let _amb = crate::test_env::isolated_ambient();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app: Router = Router::new().route(
+            "/agents/{agent_id}/ask-question",
+            post(
+                |AxumPath(_id): AxumPath<Uuid>, Json(_): Json<serde_json::Value>| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "`policy_void.clauses_consulted` is required: an array of {doc, clause, version?} entries",
+                            "code": "policy_void_invalid",
+                            "accepted_policy_void": ["why_policy_cannot_answer", "clauses_consulted", "suggestions"],
+                        })),
+                    )
+                },
+            ),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let result = post_question(
+            &format!("http://{addr}"),
+            Uuid::new_v4(),
+            None,
+            "Q?",
+            &serde_json::json!(["a"]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &serde_json::json!({"why_policy_cannot_answer": "x"}),
+        )
+        .await;
+        match result {
+            Err(CoordQuestionError::Status(400, body)) => {
+                assert!(body.contains("clauses_consulted"), "body was: {body}")
+            }
+            other => panic!("expected Status(400), got {other:?}"),
+        }
+    }
+
+    /// A `null` (or any non-object) void is refused before anything is sent.
+    #[tokio::test]
+    async fn a_non_object_policy_void_is_refused_unsent() {
+        // No server: a request would fail as Http, not Invalid.
+        for void in [serde_json::Value::Null, serde_json::json!("why")] {
+            let result = post_question(
+                "http://127.0.0.1:9",
+                Uuid::new_v4(),
+                None,
+                "Q?",
+                &serde_json::json!(["a"]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                &void,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(CoordQuestionError::Invalid(ref m)) if m.contains("policy_void")),
+                "got {result:?}"
+            );
+        }
+    }
+
+    fn reply_with(extra: serde_json::Value) -> AskQuestionReply {
+        let mut v = serde_json::json!({"question_id": Uuid::nil()});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn policy_void_read_back_is_classified_from_the_reply() {
+        // The echoed record proves the write.
+        assert_eq!(
+            policy_void_recorded(&reply_with(serde_json::json!({"policy_void": test_void()}))),
+            PolicyVoidRecorded::Yes
+        );
+        // An explicit verdict wins over the echo.
+        assert_eq!(
+            policy_void_recorded(&reply_with(serde_json::json!({
+                "policy_void_recorded": false,
+                "policy_void_note": "column absent",
+            }))),
+            PolicyVoidRecorded::No {
+                note: Some("column absent".to_string())
+            }
+        );
+        assert_eq!(
+            policy_void_recorded(&reply_with(
+                serde_json::json!({"policy_void_recorded": true})
+            )),
+            PolicyVoidRecorded::Yes
+        );
+        // Neither: the reply cannot say — never Yes.
+        assert!(matches!(
+            policy_void_recorded(&reply_with(serde_json::json!({}))),
+            PolicyVoidRecorded::Unknown { .. }
+        ));
+        assert!(matches!(
+            policy_void_recorded(&reply_with(serde_json::json!({"policy_void": null}))),
+            PolicyVoidRecorded::Unknown { .. }
+        ));
+        assert!(matches!(
+            policy_void_recorded(&reply_with(
+                serde_json::json!({"policy_void_recorded": "yes"})
+            )),
+            PolicyVoidRecorded::Unknown { .. }
+        ));
     }
 }

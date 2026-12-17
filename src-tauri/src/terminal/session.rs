@@ -4945,6 +4945,13 @@ impl TerminalSession {
         self.total_bytes_produced.load(Ordering::Relaxed)
     }
 
+    /// Test seam: advance the produced-bytes counter of a PTY-less fixture, as
+    /// the reader thread does for real output.
+    #[cfg(test)]
+    pub(crate) fn produce_bytes_for_test(&self, n: u64) {
+        self.total_bytes_produced.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// Monotonic count of mutations to this session's rendered cell grid.
     ///
     /// LOCK-FREE by construction: a single atomic load, no grid lock. The
@@ -8786,6 +8793,9 @@ pub(crate) mod tests {
         ]))));
         // A session flag after `--` is positional; it chooses nothing.
         assert!(loses(&claude_argv(&["--", "--continue"])));
+        // A bare `resume` is a prompt word: Claude Code registers no `resume`
+        // command, so it chooses nothing either.
+        assert!(loses(&claude_argv(&["resume"])));
 
         // A claude named by a path never goes through the PATH shim, so a
         // missing shim changes nothing for it (route (d), not (c)).
@@ -12006,4 +12016,115 @@ pub(crate) mod tests {
     // The operator-input emitter through the real write funnels:
     // `terminal/session/tests/operator_input_funnel.rs`.
     mod operator_input_funnel;
+
+    // ---- operator-touch close signal (plan 2026-10-05-operator-touch-close-
+    // path, Phase 3, D4) — through the real write / submit_prompt funnel ----
+
+    fn open_touch_for(
+        session: &TerminalSession,
+        kind: &str,
+    ) -> crate::session::operator_touch_close::OpenTouch {
+        let sid = uuid::Uuid::new_v4();
+        crate::session::operator_touch_close::OpenTouch {
+            terminal_id: session.id().to_string(),
+            kind: kind.to_string(),
+            coord_session_id: sid,
+            idempotency_key: crate::session::operator_touch::idempotency_key(sid, kind, 60),
+            open_payload: crate::session::operator_touch::touch_payload(kind, sid, None, 60),
+            open_recorded_at: chrono::Utc::now(),
+            open_confirmed: true,
+            failed_close: None,
+            tenant_id: None,
+            reloaded: false,
+        }
+    }
+
+    /// Clicking into a pane (a focus report) is the emulator talking: it
+    /// closes nothing. The first REAL keystroke after it does.
+    #[test]
+    fn a_control_response_never_closes_an_operator_touch_but_the_next_keystroke_does() {
+        use crate::session::operator_touch_close::{
+            test_hook, CloseActorClass, OpenTouchStore, Resolution,
+        };
+        assert!(
+            crate::session::operator_touch::armed(),
+            "QONTINUI_OPERATOR_TOUCH_HOOK=0 is set in the test env — this test would be vacuous"
+        );
+        let session = LiveTestSession::new(Arc::new(Mutex::new(Vec::new())));
+        let store = Arc::new(OpenTouchStore::in_memory());
+        store
+            .remember(open_touch_for(
+                &session,
+                crate::session::operator_touch::KIND_IDLE_AT_PROMPT,
+            ))
+            .unwrap();
+
+        let ((), closed) = test_hook::with_store(store.clone(), || {
+            session
+                .write(b"\x1b[I", PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+            session
+                .write(&[], PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+        });
+        assert!(
+            closed.is_empty(),
+            "a focus report / empty write closed {closed:?}"
+        );
+        assert_eq!(store.snapshot().len(), 1);
+
+        let ((), closed) = test_hook::with_store(store.clone(), || {
+            session
+                .write(b"y", PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+        });
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].resolution, Resolution::Answered);
+        assert_eq!(closed[0].actor_class, Some(CloseActorClass::Human));
+        assert!(store.snapshot().is_empty());
+    }
+
+    /// `submit_prompt` is the second funnel: an automated submit (which opens
+    /// no operator-input episode) still closes a permission prompt as
+    /// `self_resolved`, and an ambiguous-door submit answers it as `unknown`.
+    #[test]
+    fn submit_prompt_closes_an_operator_touch_with_the_doors_words() {
+        use crate::session::operator_touch_close::{
+            test_hook, CloseActorClass, OpenTouchStore, Resolution,
+        };
+        assert!(
+            crate::session::operator_touch::armed(),
+            "QONTINUI_OPERATOR_TOUCH_HOOK=0 is set in the test env — this test would be vacuous"
+        );
+        for (caller, resolution, class) in [
+            (
+                PtyWriteCaller::LoopingAgentNudge,
+                Resolution::SelfResolved,
+                CloseActorClass::None,
+            ),
+            (
+                PtyWriteCaller::HttpSubmitPrompt,
+                Resolution::Answered,
+                CloseActorClass::Unknown,
+            ),
+        ] {
+            let session = LiveTestSession::new(Arc::new(Mutex::new(Vec::new())));
+            let store = Arc::new(OpenTouchStore::in_memory());
+            store
+                .remember(open_touch_for(
+                    &session,
+                    crate::session::operator_touch::KIND_PERMISSION_PROMPT,
+                ))
+                .unwrap();
+            let tag = caller.to_string();
+            let ((), closed) = test_hook::with_store(store.clone(), || {
+                session
+                    .submit_prompt("go on", caller)
+                    .expect("live fixture submit");
+            });
+            assert_eq!(closed.len(), 1, "{tag}");
+            assert_eq!(closed[0].resolution, resolution, "{tag}");
+            assert_eq!(closed[0].actor_class, Some(class), "{tag}");
+        }
+    }
 }

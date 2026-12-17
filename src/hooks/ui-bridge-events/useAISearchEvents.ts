@@ -852,6 +852,25 @@ export function useAISearchEvents(
         }
 
         case "ai_assert_batch": {
+          // `mode` is the SDK's `BatchAssertionRequest.mode`: 'all' (the
+          // default) needs every assertion to hold, 'any' needs one. Any other
+          // value is refused rather than folded as 'all', which would answer an
+          // 'any' caller's [passed, failed] batch as failed.
+          const mode = payload.params?.mode ?? "all";
+          if (mode !== "all" && mode !== "any") {
+            await sendResponse({
+              requestId,
+              type,
+              success: false,
+              // A typed code the runner's TYPED_FRONTEND_CODES table knows, so
+              // the HTTP door answers a caller error, never INTERNAL_ERROR.
+              error: `'mode' must be "all" or "any", got ${JSON.stringify(mode)}`,
+              code: "INVALID_REQUEST",
+              timestamp: Date.now(),
+            });
+            return true;
+          }
+          const startedAt = Date.now();
           const { AssertionExecutor, parseNLAssertion } = await import("@qontinui/ui-bridge/ai");
           const discovered = await currentBridge.discover({ includeHidden: true });
           const executor = new AssertionExecutor();
@@ -867,13 +886,20 @@ export function useAISearchEvents(
               });
             }),
           );
-          const allPassed = results.every((r) => r.passed);
+          // Three-state fold, the SDK's own (`BatchAssertionResult` shape).
+          // 'all': any failed -> failed, else any unknown -> unknown.
+          // 'any' (`foldOutcomesAny`): any passed -> passed, else any unknown
+          // -> unknown. In either mode an EMPTY batch is unknown(no_results) --
+          // never a pass.
+          const { foldOutcomes, foldOutcomesAny } = await import("@qontinui/ui-bridge");
+          const folded = mode === "any" ? foldOutcomesAny(results) : foldOutcomes(results);
+          const finishedAt = Date.now();
           await sendResponse({
             requestId,
             type,
             success: true,
-            data: { passed: allPassed, results },
-            timestamp: Date.now(),
+            data: { ...folded, results, durationMs: finishedAt - startedAt, timestamp: finishedAt },
+            timestamp: finishedAt,
           });
           return true;
         }

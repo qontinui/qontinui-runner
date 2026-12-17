@@ -654,7 +654,10 @@ runtime bound: the `--max-runtime` cap with the owner's liveness UNKNOWN, or the
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
 
-Anything other than `LIVE` means the reserve is **UNKNOWN, not held** — the same
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) mean `/resume-foreign` handed (or, on 13, may have
+handed) the reserve to a successor session: **stop** rather than re-acquire, and name the
+successor in the Step 5 report.
+Anything else but `LIVE` means the reserve is **UNKNOWN, not held** — the same
 `silent-empty-is-unknown` reading the fail-closed arm above applies to the
 acquire. Say so in the Step 5 report rather than assuming the reserve survived.
 

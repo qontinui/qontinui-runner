@@ -215,15 +215,22 @@ cargo_build_jobs = 1
 #
 # - "Build Tauri app (development)" (`pnpm run tauri build --debug
 #   --no-bundle --config src-tauri/tauri.ci.conf.json`): NOT mirrored for the
-#   first shadow soak. The CI config drops only the frontend rebuild from
-#   tauri.conf.json's beforeBuildCommand. Its `bundle:profile-sidecar` half
-#   still runs a full `cargo build --release` of the runner lib, two CLI bins
-#   and the pty holder (scripts/bundle-profile-sidecar.mjs), on top of a second
-#   debug compile and link of the runner bin, and this lane compiles at
-#   CARGO_BUILD_JOBS=1. Unmeasured on a CI node, it is a likely timeout (false
-#   red) and the largest wall-clock and memory cost on a host that also serves
-#   interactive sessions. Add it, with the same `--config`, once a soak has
+#   first shadow soak. The CI config EMPTIES tauri.conf.json's
+#   beforeBuildCommand, so in CI that step is a second debug compile and link
+#   of the runner bin and nothing else; this lane compiles at
+#   CARGO_BUILD_JOBS=1. Add it, with the same `--config`, once a soak has
 #   measured the rest of the lane's wall-clock on a real node.
+#
+# - "Release-profile build of the sidecar bins" (`npm run
+#   bundle:profile-sidecar`, Linux-gated in the `test` step list; the windows
+#   copy runs in `Clippy (windows)`): NOT mirrored yet. It is a full `cargo
+#   build --release` of the runner lib, two CLI bins and the pty holder
+#   (scripts/bundle-profile-sidecar.mjs) — until plan
+#   2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build
+#   it ran inside the Tauri build's hook. Unmeasured on a CI node at
+#   CARGO_BUILD_JOBS=1, it is a likely timeout (false red) and the largest
+#   wall-clock and memory cost on a host that also serves interactive
+#   sessions; add it under the same soak condition.
 #
 # - Hosted-infra setup ("Configure pagefile (Windows)", the Node 20 /
 #   pnpm / Rust toolchain setup actions, the Rust cache): not mirrored — a CI

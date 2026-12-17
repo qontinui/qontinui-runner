@@ -11,9 +11,11 @@
 //! - one exclusive advisory lock (`File::lock`) spans the sequence read, the
 //!   write and the fsync, so two hosts never interleave or reuse a `seq`;
 //! - the file and its directory are created owner-only (0600 / 0700);
-//! - the file must be a regular file, and the handle that was opened must be
-//!   the file the path names (device and inode on unix), so a symlink planted
-//!   or swapped in between the check and the open is refused;
+//! - the file is opened through [`open_regular`]: `O_NOFOLLOW | O_NONBLOCK`
+//!   on unix with the HANDLE judged (`fstat`) and its device and inode
+//!   re-checked against the path, so a symlink or FIFO planted or swapped in
+//!   is refused and never blocks the open; elsewhere a symlink or reparse
+//!   point is refused by name;
 //! - `<device>` is an allow-list of `[A-Za-z0-9._-]` (no leading dot, no
 //!   separator, no shell or path metacharacter), never sanitised-and-used;
 //! - a torn final line (a crash mid-append) is cut off by the next append and
@@ -26,6 +28,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::adapters::files::{open_regular, OpenRefused};
 
 /// A journal line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,7 +68,7 @@ impl std::fmt::Display for JournalError {
             JournalError::Corrupt { line, why } => {
                 write!(f, "journal corrupt at line {line}: {why}")
             }
-            JournalError::Unsafe(e) => write!(f, "journal path refused: {e}"),
+            JournalError::Unsafe(e) => write!(f, "path refused: {e}"),
         }
     }
 }
@@ -214,13 +218,6 @@ impl Journal {
                 create_private_dir(dir)?;
             }
         }
-        if let Ok(m) = fs::symlink_metadata(&self.path) {
-            if !m.file_type().is_file() {
-                return Err(JournalError::Unsafe(
-                    "the journal path is a symlink or not a regular file".into(),
-                ));
-            }
-        }
         let mut o = OpenOptions::new();
         // read+write, NOT append: on Windows an append-mode handle lacks
         // FILE_WRITE_DATA, so the torn-tail repair's `set_len` fails with
@@ -233,28 +230,20 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
-        let f = o.open(&self.path)?;
-        let handle = f.metadata()?;
-        if !handle.is_file() {
-            return Err(JournalError::Unsafe(
-                "opened handle is not a regular file".into(),
-            ));
-        }
-        // TOCTOU: the handle must be the file the path names NOW. A path
-        // swapped for a link after the check above names a different inode.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let named = fs::symlink_metadata(&self.path)?;
-            if !named.file_type().is_file()
-                || (named.dev(), named.ino()) != (handle.dev(), handle.ino())
-            {
-                return Err(JournalError::Unsafe(
-                    "the journal path no longer names the opened file".into(),
-                ));
-            }
-        }
-        Ok(f)
+        open_regular(&self.path, &mut o).map_err(open_error)
+    }
+
+    /// The lifecycle directory the journal lives in: the per-pane locks live
+    /// beside it ([`super::pane_lock`]).
+    pub fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new(""))
+    }
+}
+
+fn open_error(e: OpenRefused) -> JournalError {
+    match e {
+        OpenRefused::Io(e) => JournalError::Io(e.to_string()),
+        OpenRefused::Unsafe(why) => JournalError::Unsafe(why.to_string()),
     }
 }
 
@@ -280,9 +269,14 @@ fn lock_exclusive(f: &File) -> Result<(), JournalError> {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
+    if dir.as_os_str().is_empty() {
         return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(m) => return judge_existing_dir(dir, &m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -292,6 +286,41 @@ fn create_private_dir(dir: &Path) -> Result<(), JournalError> {
         b.mode(0o700);
     }
     b.create(dir)?;
+    // A recursive create answers Ok for a leaf that appeared meanwhile (a
+    // planted link to a dir among them), so judge what is there now.
+    judge_existing_dir(dir, &fs::symlink_metadata(dir)?)
+}
+
+/// An existing state directory must be a real directory (never a link to
+/// one) and, on unix, owned by this user with no group or other write bit,
+/// because the files inside it are opened by name.
+fn judge_existing_dir(dir: &Path, m: &fs::Metadata) -> Result<(), JournalError> {
+    if !m.file_type().is_dir() {
+        return Err(JournalError::Unsafe(format!(
+            "{} is not a real directory (a link or a file)",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if m.uid() != me {
+            return Err(JournalError::Unsafe(format!(
+                "{} is owned by uid {}, not this user ({me})",
+                dir.display(),
+                m.uid()
+            )));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(JournalError::Unsafe(format!(
+                "{} is group- or other-writable (mode {:o})",
+                dir.display(),
+                m.mode() & 0o7777
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -350,7 +379,9 @@ pub(crate) mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        fs::create_dir_all(&d).expect("tmp dir");
+        // Private, as a real state dir must be: under a 0002 umask a plain
+        // `create_dir_all` leaves it group-writable and the journal refuses it.
+        create_private_dir(&d).expect("tmp dir");
         d
     }
 
@@ -478,6 +509,26 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_state_dir_that_is_a_link_or_writable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("dirjudge");
+        let real = base.join("real");
+        fs::create_dir(&real).expect("mkdir");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(
+            matches!(create_private_dir(&link), Err(JournalError::Unsafe(_))),
+            "a link to a dir"
+        );
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert!(create_private_dir(&real).is_err(), "world-writable");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(create_private_dir(&real).is_ok(), "a private dir");
+        assert!(create_private_dir(&base.join("new/sub")).is_ok(), "created");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_file_is_owner_only_and_a_symlink_is_refused() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let d = tmp("perm");
@@ -496,7 +547,7 @@ pub(crate) mod tests {
         let victim = d.join("victim");
         fs::write(&victim, "").expect("victim");
         let k = Journal::at(&d.join("sub2"), "dev-1").expect("journal");
-        fs::create_dir_all(d.join("sub2")).expect("dir");
+        create_private_dir(&d.join("sub2")).expect("dir");
         symlink(&victim, k.path()).expect("link");
         assert!(matches!(
             k.append(1, "a", "o", None, None, json!({})),
