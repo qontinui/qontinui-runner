@@ -9,13 +9,20 @@ use super::syntax::FnDef;
 use super::{compact, compared_path, production, sdk_route_for};
 use crate::mcp::ui_bridge::sdk_route_table::read_sdk_routes;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 /// Ratchet floors under what the reader finds, at the counts
-/// `every_dispatch_site_is_read` printed when they were set: a reader that
-/// silently stops matching fails here. Raise them when the test says the tree
-/// has more; lower them only with the change that removes the sites.
+/// `the_reader_finds_at_least_its_floors` printed when they were set: a reader
+/// that silently stops matching fails here. Raise them when the test says the
+/// tree has more; lower them only with the change that removes the sites.
+///
+/// One-sided on purpose, never `==`: two pull requests that each add a site
+/// are each green against a floor, and would combine into a red main against
+/// an exact pin.
 const MIN_SITES: usize = 173;
 const MIN_SENDS: usize = 162;
+/// WS-only `try_ws_dispatch` calls (not sites; see the module doc's "Reach").
+const MIN_WS_ONLY: usize = 7;
 
 /// `ep`'s definition among `defs` (fns by file).
 pub(super) fn def_of<'d>(
@@ -115,36 +122,12 @@ pub(super) fn forwarder_problems(
     problems
 }
 
-/// Every entry-point call in the crate is read: none is unreadable, every
-/// forwarder is exactly an entry point, every exception still applies, and the
-/// reader found at least the floor. Needs no ui-bridge checkout.
+/// Every entry-point call in the crate is read: none is unreadable. Needs no
+/// ui-bridge checkout.
 #[test]
 fn every_dispatch_site_is_read() {
-    let prod = production();
-    let sites = &prod.sites;
-    let sends = sites
-        .iter()
-        .filter(|s| matches!(s.outcome, Outcome::Sends(_)))
-        .count();
-    let forwarders = sites
-        .iter()
-        .filter(|s| s.outcome == Outcome::Forwarder)
-        .count();
-    let hand = sites.iter().filter(|s| s.hand).count();
-    let mut by_file: BTreeMap<&str, usize> = BTreeMap::new();
-    for s in sites {
-        *by_file.entry(s.file.as_str()).or_default() += 1;
-    }
-    eprintln!(
-        "sdk_http_arm_routes: {} dispatch sites: {sends} read as sends ({hand} of them \
-         hand-resolved), {forwarders} forwarders; by file: {by_file:?}; {} WS-only \
-         try_ws_dispatch calls and {} other types' dispatch calls (not sites)",
-        sites.len(),
-        prod.ws_only.len(),
-        prod.other_types.len()
-    );
-
-    let unreadable: Vec<String> = sites
+    let unreadable: Vec<String> = production()
+        .sites
         .iter()
         .filter_map(|s| match &s.outcome {
             Outcome::Unreadable(why) => Some(format!("{}: {why}", s.at())),
@@ -160,10 +143,23 @@ fn every_dispatch_site_is_read() {
         unreadable.len(),
         unreadable.join("\n  ")
     );
+}
 
-    let problems = forwarder_problems(sites, &prod.defs, ENTRY_POINTS);
+/// Every forwarder is exactly an entry point ([`forwarder_problems`]).
+#[test]
+fn every_forwarder_is_exactly_an_entry_point() {
+    let prod = production();
+    let problems = forwarder_problems(&prod.sites, &prod.defs, ENTRY_POINTS);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
 
+/// Every exception still applies: each [`hand_resolved`] entry matches a site
+/// and its evidence still holds, each [`OTHER_TYPES_DISPATCH`] entry matches a
+/// call, each [`QUERY_ONLY_WRAPPERS`] fn exists.
+#[test]
+fn every_exception_still_applies() {
+    let prod = production();
+    let sites = &prod.sites;
     let mut stale = Vec::new();
     for h in hand_resolved() {
         let used = sites.iter().any(|s| {
@@ -218,17 +214,51 @@ fn every_dispatch_site_is_read() {
         }
     }
     assert!(stale.is_empty(), "{}", stale.join("\n"));
+}
 
+/// The reader finds at least the floors, and says so when the tree has more.
+/// Prints what it read either way.
+#[test]
+fn the_reader_finds_at_least_its_floors() {
+    let prod = production();
+    let sites = &prod.sites;
+    let sends = sites
+        .iter()
+        .filter(|s| matches!(s.outcome, Outcome::Sends(_)))
+        .count();
+    let forwarders = sites
+        .iter()
+        .filter(|s| s.outcome == Outcome::Forwarder)
+        .count();
+    let hand = sites.iter().filter(|s| s.hand).count();
+    let ws_only = prod.ws_only.len();
+    let mut by_file: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in sites {
+        *by_file.entry(s.file.as_str()).or_default() += 1;
+    }
+    eprintln!(
+        "sdk_http_arm_routes: {} dispatch sites: {sends} read as sends ({hand} of them \
+         hand-resolved), {forwarders} forwarders; by file: {by_file:?}; {ws_only} WS-only \
+         try_ws_dispatch calls and {} other types' dispatch calls (not sites); {} test-only \
+         files not read",
+        sites.len(),
+        prod.other_types.len(),
+        prod.test_only
+    );
     assert!(
-        sites.len() >= MIN_SITES && sends >= MIN_SENDS,
-        "only {} dispatch sites ({sends} read as sends) found, under the floors {MIN_SITES} \
-         ({MIN_SENDS}): the reader is likely broken",
+        sites.len() >= MIN_SITES && sends >= MIN_SENDS && ws_only >= MIN_WS_ONLY,
+        "only {} dispatch sites ({sends} read as sends, {ws_only} WS-only calls) found, under \
+         the floors {MIN_SITES} ({MIN_SENDS}, {MIN_WS_ONLY}): the reader is likely broken",
         sites.len()
     );
-    if sites.len() > MIN_SITES || sends > MIN_SENDS {
-        eprintln!(
-            "sdk_http_arm_routes: raise MIN_SITES to {} and MIN_SENDS to {sends} in \
-             sdk_http_arm_routes/checks.rs",
+    if sites.len() > MIN_SITES || sends > MIN_SENDS || ws_only > MIN_WS_ONLY {
+        // Past libtest's capture, as `read_sdk_routes` writes its skip, so a
+        // green run still shows it.
+        let _ = writeln!(
+            std::io::stderr(),
+            "sdk_http_arm_routes: the tree has more than the floors; raise MIN_SITES to {}, \
+             MIN_SENDS to {sends} and MIN_WS_ONLY to {ws_only} in \
+             src/mcp/ui_bridge/sdk_http_arm_routes/checks.rs",
             sites.len()
         );
     }

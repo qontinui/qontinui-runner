@@ -31,11 +31,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const repoRoot = resolve(__dirname, "..", "..");
+// This checkout, whatever its directory is named, and the directory holding
+// it, where the ui-bridge sibling is checked out (`$GITHUB_WORKSPACE/..` in CI).
+const runnerRoot = resolve(__dirname, "..");
+const repoRoot = resolve(runnerRoot, "..");
 
 const sdkClientPath = resolve(
-  repoRoot,
-  "qontinui-runner",
+  runnerRoot,
   "src-tauri",
   "src",
   "mcp",
@@ -104,9 +106,10 @@ export function extractRunnerActions(src) {
 //   relayCommand<{
 //     observedState: { state: Record<string, unknown> | null } | null;
 //   }>('expectElement', …)
-// A `<[^>]*>` pattern stops at the first `>`, so both of those (real sites in
-// relay-handlers.ts) dropped out of the vocabulary. `skipTypeArguments` walks
-// the list instead. Whitespace is admitted between the list's `>` and the `(`.
+// A `<[^>]*>` pattern stops at the first `>`, so it missed both of those (real
+// sites in relay-handlers.ts). Only expectElement dropped out of the
+// vocabulary: getIdleStatus is also called plainly there, which hid the miss.
+// `skipTypeArguments` walks the list instead. Whitespace is admitted between the list's `>` and the `(`.
 const WRAPPER_CALLEE =
   /(?:\b(?:relayCommand|liveRelayRead|relayWithFallback)|\.queueCommand)(?=[<(])/g;
 const WRAPPER_ACTION_ARG = /\s*\(\s*['"]([A-Za-z0-9_]+)['"]/y;

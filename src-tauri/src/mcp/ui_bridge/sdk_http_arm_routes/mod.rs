@@ -14,9 +14,12 @@
 //! serves: `/control/wait-for-element`, `/control/batch-action` and
 //! `/control/batch` were sent to routes no SDK has until runner 25e0135ca
 //! deleted them, and five more senders were found when this test landed.
-//! `scripts/validate-ws-actions.mjs` checks the WS action NAMES, and runs only
-//! in ui-bridge's runner-contract workflow; this is a cargo test, so the
-//! runner's own CI (which checks the ui-bridge sibling out) runs it.
+//! `scripts/validate-ws-actions.mjs` checks the WS action NAMES against
+//! ui-bridge's `relay-handlers.ts`; the runner's CI `test` job runs it and its
+//! unit tests (ui-bridge's runner-contract workflow runs only its
+//! `--check-doc` mode, which compares the generated vocabulary doc and checks
+//! no names). This is a cargo test, so the same job runs it with the
+//! ui-bridge sibling checked out.
 //!
 //! # What is compared
 //!
@@ -40,8 +43,10 @@
 //! Every `.rs` file under `src/` that names an entry point is parsed with
 //! `syn` ([`reader`], with [`mutations`] for a `let mut` local's later changes
 //! and [`syntax`] for the shared tree helpers; what a site is lives in
-//! [`site`]). `#[cfg(test)]` items, test fns and `#![cfg(test)]` files are
-//! skipped; everything else is read, whichever file it is in.
+//! [`site`]). `#[cfg(test)]` items, test fns, `#![cfg(test)]` files and files
+//! declared out of line under `#[cfg(test)]` (`#[cfg(test)] mod tests;`, and
+//! everything under such a module; [`syntax::test_only_files`]) are skipped;
+//! everything else is read, whichever file it is in.
 //!
 //! The files are read from disk when the test runs, not with `include_str!`
 //! as `sdk_contract_pins` does: the reader walks every file under `src/`,
@@ -55,14 +60,25 @@
 //! read and fails loudly rather than passing, until
 //! [`exceptions::OTHER_TYPES_DISPATCH`] names
 //! it by its receiver (`RelayRegistry::dispatch` shares `AppDispatcher::
-//! dispatch`'s five arguments). Its method must be a `Method::<VERB>` and its
-//! action a string literal. Its path must be one of:
+//! dispatch`'s five arguments). A method entry point called by path
+//! (`AppDispatcher::dispatch(&d, …)`, `<T as Tr>::dispatch_active(…)`: its
+//! arity plus the receiver) and a free one imported under another name
+//! (`use … as`) are unreadable sites, never skipped. Its method must be a
+//! `Method::<VERB>` and its action a string literal. Its path must be one of:
 //!
 //! - a string literal, through `&`, `.to_string()`, `.to_owned()`, `.into()`,
 //!   `.as_str()`, `.clone()` or `String::from(…)` if at all;
-//! - a `format!` whose template starts with `/` (each `{…}` a placeholder), or
-//!   is a placeholder followed by a `?…` / `&…` query, whose argument is then
-//!   read as a path;
+//! - a `format!` whose template starts with `/` and, before any `?`, has only
+//!   literal segments and whole-segment placeholders (`/x/{}/y`; each `{…}`
+//!   fills one segment). A placeholder glued to the END of the path is read
+//!   only when its argument reads as a query (`""`, `String::new()`, a
+//!   `?…` / `&…` literal or `format!`, or an `if`/`match`/local that is one of
+//!   these), and the path is then the text before it; `/x/{}{}`, `/x/a{}`,
+//!   `/x/{}.json` and any other mixed segment are unreadable;
+//! - a `format!` whose template is a placeholder followed by a `?…` / `&…`
+//!   query, whose argument is then read as a path: a named argument
+//!   (`p = …`) first, then a positional one (`{0}`, `{}`), else the local the
+//!   template captures;
 //! - a call of an [`exceptions::QUERY_ONLY_WRAPPERS`] fn, whose first argument
 //!   is read;
 //! - an `if` / `else` or `match` each of whose branches is one of these;
@@ -70,9 +86,12 @@
 //!   Scopes and shadowing are followed, including `if let`, `while let`,
 //!   `match`-arm, closure and `for` patterns (a name bound by a pattern is
 //!   unreadable). A `let mut` local's later mutations are read too: a
-//!   reassignment must itself be readable, a `+=` or `push_str` may only append
-//!   a `?…` / `&…` query, and anything else that can change it (`&mut x`,
-//!   `write!(x, …)`, another mutating method) makes it unreadable.
+//!   reassignment must itself be readable where it stands, so a name it uses
+//!   that was rebound after the `let` (a later `let`, an `if let` binding, …)
+//!   makes it unreadable; a `+=` or `push_str` may only append a `?…` / `&…`
+//!   query; and anything else that can change it (`&mut x`, `write!(x, …)`,
+//!   any method call on it outside an allowlist of reading methods, so
+//!   `write_str` / `clone_from` / `as_mut_str` included) makes it unreadable.
 //!
 //! A value that is a parameter of the enclosing fn makes the site a FORWARDER.
 //! The enclosing fn must then be an entry point itself, whose
@@ -100,7 +119,8 @@
 //!   a WS `getControlSnapshot`, while their HTTP fallthrough asks the route
 //!   that answers directly, so the two arms differ by design. The clipboard
 //!   handlers fall through to the system clipboard, not to HTTP. The test
-//!   prints how many `try_ws_dispatch` calls it saw.
+//!   prints how many `try_ws_dispatch` calls it saw and holds a floor under
+//!   that count.
 //! - **A request built without an entry point is not read.** The
 //!   `SdkTransport` impl in `sdk_client.rs` formats its own URL; it is reached
 //!   through `.sdk_request` calls, which are read, but a hand-built `reqwest`
@@ -172,6 +192,8 @@ struct Production {
     other_types: Vec<Site>,
     /// `file:line fn` of each WS-only `try_ws_dispatch` call.
     ws_only: Vec<String>,
+    /// How many files under `src/` only a test build compiles (not read).
+    test_only: usize,
     /// The fns of every parsed file, by file (relative to `src/`).
     defs: BTreeMap<String, Vec<FnDef>>,
 }
@@ -187,12 +209,10 @@ fn read_production() -> Production {
     // Any spelling of a callee, so a file that calls one is never left out.
     // A false hit only costs a parse.
     let names = Regex::new(
-        r"dispatch_app_request|dispatch_active|sdk_request|sdk_media_override_dispatch|try_ws_dispatch|\.\s*dispatch\s*\(",
+        r"dispatch_app_request|dispatch_active|sdk_request|sdk_media_override_dispatch|try_ws_dispatch|(?:\.|::)\s*dispatch\s*\(",
     )
     .expect("the prefilter regex compiles");
-    let mut sites = Vec::new();
-    let mut ws_only = Vec::new();
-    let mut defs = BTreeMap::new();
+    let mut files = BTreeMap::new();
     for entry in walkdir::WalkDir::new(&root).sort_by_file_name() {
         let entry = entry.unwrap_or_else(|e| panic!("walking {}: {e}", root.display()));
         let path = entry.path();
@@ -201,9 +221,6 @@ fn read_production() -> Production {
         }
         let src = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-        if !names.is_match(&src) {
-            continue;
-        }
         let rel = path
             .strip_prefix(&root)
             .unwrap_or(path)
@@ -211,17 +228,27 @@ fn read_production() -> Production {
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
+        files.insert(rel, src);
+    }
+    let test_only = syntax::test_only_files(&files);
+    let mut sites = Vec::new();
+    let mut ws_only = Vec::new();
+    let mut defs = BTreeMap::new();
+    for (rel, src) in &files {
+        if test_only.contains(rel) || !names.is_match(src) {
+            continue;
+        }
         let FileRead {
             sites: file_sites,
             ws_only: file_ws_only,
-        } = reader::read_source(&rel, &src).unwrap_or_else(|e| {
+        } = reader::read_source(rel, src).unwrap_or_else(|e| {
             panic!("src/{rel} does not parse with syn, so its sites cannot be read: {e}")
         });
         sites.extend(file_sites);
         ws_only.extend(file_ws_only);
-        let file_defs = syntax::fn_defs(&src)
+        let file_defs = syntax::fn_defs(src)
             .unwrap_or_else(|e| panic!("src/{rel} does not parse with syn: {e}"));
-        defs.insert(rel, file_defs);
+        defs.insert(rel.clone(), file_defs);
     }
     let (other_types, mut sites): (Vec<Site>, Vec<Site>) = sites.into_iter().partition(|s| {
         exceptions::OTHER_TYPES_DISPATCH.iter().any(|o| {
@@ -249,6 +276,7 @@ fn read_production() -> Production {
         sites,
         other_types,
         ws_only,
+        test_only: test_only.len(),
         defs,
     }
 }

@@ -760,6 +760,28 @@ jobs:
         if: runner.os == 'Linux'
         run: node --test scripts/__tests__/frontend-provenance.test.mjs
 
+      # `validate-ws-actions.mjs` checks every WS action NAME the runner sends
+      # (the `dispatch_app_request*` / `try_ws_dispatch` sites in
+      # `sdk_client.rs`) against the handlers ui-bridge's `relay-handlers.ts`
+      # registers: a name with no handler fails NO_HANDLER on the WS transport
+      # at runtime. Its no-flag mode reads `../ui-bridge`, the sibling checked
+      # out above at its pin, and exits 1 on a missing handler and 2 on an
+      # unreadable or empty input, so an absent sibling is a red step, never a
+      # skip. ui-bridge's runner-contract workflow runs only its `--check-doc`
+      # mode, which checks the generated vocabulary doc and no names; this is
+      # the name check's one CI run. Node built-ins only (the unit tests'
+      # fixtures are committed, and their CLI tests build their own temp
+      # layout), so no install. Linux only, as above: those CLI tests spawn the
+      # script from a temp copy, which has not been verified on the Windows
+      # leg that reuses these steps.
+      - name: Run validate-ws-actions unit tests
+        if: runner.os == 'Linux'
+        run: node --test scripts/__tests__/validate-ws-actions.test.mjs
+
+      - name: Check runner WS action names against ui-bridge relay handlers
+        if: runner.os == 'Linux'
+        run: node scripts/validate-ws-actions.mjs
+
       # Pin matches rust-toolchain.toml (channel = "1.95.0"). The toolchain
       # file overrides any other channel for every cargo invocation, so the
       # rustfmt/clippy components must be installed for 1.95.0 specifically —
