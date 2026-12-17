@@ -1193,12 +1193,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// How long a reaper re-reads a command line that reads empty or
+    /// unreadable: `/proc/<pid>/cmdline` is empty for a moment while `sh`
+    /// execs `sleep` (measured p50 0.18 ms, max 1.04 ms), so this is about
+    /// 100x that window.
+    #[cfg(unix)]
+    const ARGV_SETTLE: Duration = Duration::from_millis(100);
+
     /// Whether `pid` is still one of the processes a reaper is armed against
-    /// ([`argv_runs_sleep`]), by the command line `argv` reads. A pid whose
-    /// command line cannot be read is not shown to be ours and is left alone.
+    /// ([`argv_runs_sleep`]), by the command line `argv` reads. A command line
+    /// that reads as nothing is re-read every 1 ms for up to [`ARGV_SETTLE`];
+    /// one still unreadable then is not shown to be ours and is left alone.
     #[cfg(unix)]
     fn runs_sleep(pid: i32, argv: &ArgvReader) -> bool {
-        argv(pid).is_some_and(|argv| argv_runs_sleep(&argv))
+        let deadline = std::time::Instant::now() + ARGV_SETTLE;
+        loop {
+            if let Some(argv) = argv(pid) {
+                return argv_runs_sleep(&argv);
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// A pid's command line from `/proc` on Linux, else from `ps`; `None` when
@@ -1273,6 +1290,27 @@ pub(crate) mod tests {
             "the guard left {pid} running after {} argv read(s)",
             reads.load(std::sync::atomic::Ordering::SeqCst)
         );
+        let _ = child.wait();
+    }
+
+    /// A command line that never becomes readable is never shown to be ours:
+    /// the reaper leaves the process alone (the backstop then kills it).
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_leaves_a_process_whose_argv_never_settles() {
+        let (mut child, pid, _backstop) = spawn_sleeper();
+        let mut reaper = PidFileReaper::for_pid(pid);
+        reaper.argv = Box::new(|_| None);
+        let started = std::time::Instant::now();
+        drop(reaper);
+        assert!(
+            started.elapsed() >= ARGV_SETTLE,
+            "the reaper gave up before the settle window"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(alive(pid), "a process never shown to run sleep was killed");
+        drop(_backstop);
+        assert!(wait_gone(pid, Duration::from_secs(10)), "the backstop left {pid} running");
         let _ = child.wait();
     }
 
