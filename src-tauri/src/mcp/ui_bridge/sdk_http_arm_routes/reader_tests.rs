@@ -1,0 +1,372 @@
+//! The reader, the forwarder check and the matcher on fixtures.
+
+use super::checks::forwarder_problems;
+use super::entry_points::{EntryPoint, ENTRY_POINTS, SDK_CLIENT};
+use super::reader::read_source;
+use super::site::Outcome;
+use super::syntax::fn_defs;
+use super::SdkRoute;
+use super::{http_call, sdk_route_for};
+use std::collections::BTreeMap;
+
+/// Every shape the reader reads, and the ones it must refuse. Labelled as
+/// `sdk_client.rs`, the file `append_tab_id_query` is a wrapper in.
+const SHAPES: &str = r#"
+pub async fn sdk_request(state: &Arc<ApiState>, method: Method, path: &str, body: Option<Value>) -> R {
+    state.app_dispatcher.dispatch_active_http(&state.sdk_connection, method, path, body).await
+}
+async fn literal(State(state): State<S>) -> J {
+    // dispatch_app_request(&state, "inAComment", json!({}), Method::GET, "/commented", None)
+    let _ = "dispatch_app_request(&state, \"inAString\", x, Method::GET, \"/s\", None)";
+    dispatch_app_request(&state, "literalAction", json!({}), Method::POST, "/control/literal", Some(body)).await
+}
+async fn formatted(Path(id): Path<String>) -> J {
+    dispatch_app_request_typed(
+        &state,
+        "formattedAction",
+        json!({ "id": id }),
+        reqwest::Method::GET,
+        &format!("/control/element/{}/state", id),
+        None,
+    )
+    .await
+}
+async fn let_bound(Path(id): Path<String>) -> J {
+    let mut path = format!("/control/element/{id}/history");
+    if !qs.is_empty() {
+        path = format!("{}?{}", path, qs.join("&"));
+    }
+    path.push_str("&limit=1");
+    path += "&x=1";
+    dispatch_app_request(&state, "letAction", json!({}), Method::GET, &path, None).await
+}
+async fn branched() -> J {
+    let path = if let Some(r) = query.get("recency") {
+        format!("/control/snapshot?recency={}", r)
+    } else {
+        "/control/snapshot".to_string()
+    };
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn matched(kind: Kind) -> J {
+    let path = match kind {
+        Kind::A => "/control/a",
+        Kind::B => String::from("/control/b"),
+    };
+    sdk_request(&state, Method::GET, path, None).await
+}
+async fn by_id() -> J {
+    dispatch_app_request_by_id(&state, app_id, "byIdAction", json!({}), Method::DELETE, "/annotations/x", None).await
+}
+async fn tab_wrapped(Path(id): Path<String>) -> J {
+    let path = append_tab_id_query(&format!("/control/element/{}/action", id), tab);
+    dispatch_app_request(&state, "executeElementAction", json!({}), Method::POST, &path, None).await
+}
+async fn unlisted_wrapper(Path(id): Path<String>) -> J {
+    let path = rewrite_path(&format!("/control/element/{}/action", id), tab);
+    dispatch_app_request(&state, "executeElementAction", json!({}), Method::POST, &path, None).await
+}
+async fn media(d: &AppDispatcher, c: &Conn) -> J {
+    sdk_media_override_dispatch(d, c, "mediaOverride", Method::POST, payloads).await
+}
+async fn trait_transport(sdk_conn: &dyn SdkTransport) -> J {
+    sdk_conn.sdk_request(reqwest::Method::GET, "/control/snapshot", None).await
+}
+async fn by_registry(dispatcher: &AppDispatcher) -> J {
+    relay.dispatch("app", "snap", json!({})).await;
+    dispatcher.dispatch(app_id, "getControlSnapshot", Method::GET, "/control/snapshot", payload).await
+}
+async fn ws_only() -> J {
+    try_ws_dispatch(&state, "getControlSnapshot", json!({})).await
+}
+async fn in_macro() -> J {
+    tokio::join!(sdk_request(&state, Method::GET, "/control/joined", None), other())
+}
+async fn in_unparseable_macro() -> J {
+    tokio::select! { r = sdk_request(&state, Method::GET, "/control/selected", None) => r, }
+}
+async fn as_value() -> J {
+    let f = dispatch_app_request;
+    f(&state, "x", json!({}), Method::GET, "/control/x", None).await
+}
+async fn method_param(method: Method) -> J {
+    dispatcher.dispatch_active(conn, "a", method, "/control/x", payloads).await
+}
+async fn computed_path() -> J {
+    let path = compute();
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn half_branch() -> J {
+    let path = if q { "/control/a".to_string() } else { other() };
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn rewritten() -> J {
+    let mut path = "/control/a".to_string();
+    path = other();
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn inner_shadow_does_not_leak() -> J {
+    let path = "/control/outer".to_string();
+    {
+        let path = other();
+        let _ = path;
+    }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn inner_shadow_at_the_site() -> J {
+    let path = "/control/outer";
+    if q {
+        let path = other();
+        sdk_request(&state, Method::GET, path, None).await;
+    }
+}
+async fn shadowed_mutation_is_not_ours() -> J {
+    let mut path = "/control/outer".to_string();
+    {
+        let mut path = String::new();
+        path.push_str("/elsewhere");
+    }
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn written(id: &str) -> J {
+    let mut path = String::from("/control/a");
+    write!(path, "/{}", id).unwrap();
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn lent_mutably() -> J {
+    let mut path = "/control/a".to_string();
+    extend_path(&mut path);
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn segment_pushed() -> J {
+    let mut path = "/control/a".to_string();
+    path.push_str("/b");
+    sdk_request(&state, Method::GET, &path, None).await
+}
+async fn param_shadowed_by_if_let(path: &str) -> J {
+    if let Some(path) = other() {
+        sdk_request(&state, Method::GET, path, None).await;
+    }
+}
+async fn closure_param(path: &str) -> J {
+    run(|path| sdk_request(&state, Method::GET, path, None))
+}
+#[cfg(test)]
+mod tests {
+    async fn t() { sdk_request(&state, Method::GET, "/test-only", None).await; }
+}
+#[test]
+fn a_test() { sdk_request(&state, Method::GET, "/test-fn", None); }
+#[tokio::test]
+async fn a_tokio_test() { sdk_request(&state, Method::GET, "/tokio-test", None).await; }
+#[cfg(all(test, feature = "x"))]
+fn all_test() { sdk_request(&state, Method::GET, "/all-test", None); }
+#[cfg(any(test, feature = "x"))]
+fn any_test() { sdk_request(&state, Method::GET, "/control/any-test", None); }
+"#;
+
+fn outcome_text(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Forwarder => "forwarder".to_string(),
+        Outcome::Unreadable(_) => "unreadable".to_string(),
+        Outcome::Sends(sends) => sends
+            .iter()
+            .map(|x| {
+                format!(
+                    "{} {} {}",
+                    x.method,
+                    x.path,
+                    x.action.as_deref().unwrap_or("-")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | "),
+    }
+}
+
+#[test]
+fn reader_reads_each_path_shape() {
+    let read = read_source(SDK_CLIENT, SHAPES).expect("the fixture parses");
+    let got: Vec<(&str, &str, String)> = read
+        .sites
+        .iter()
+        .map(|s| (s.func.as_str(), s.callee, outcome_text(&s.outcome)))
+        .collect();
+    let sends =
+        |func: &'static str, callee: &'static str, what: &str| (func, callee, what.to_string());
+    let want: Vec<(&str, &str, String)> = vec![
+        sends("sdk_request", "dispatch_active_http", "forwarder"),
+        sends(
+            "literal",
+            "dispatch_app_request",
+            "POST /control/literal literalAction",
+        ),
+        sends(
+            "formatted",
+            "dispatch_app_request_typed",
+            "GET /control/element/{}/state formattedAction",
+        ),
+        sends(
+            "let_bound",
+            "dispatch_app_request",
+            "GET /control/element/{}/history letAction",
+        ),
+        sends("branched", "sdk_request", "GET /control/snapshot -"),
+        sends(
+            "matched",
+            "sdk_request",
+            "GET /control/a - | GET /control/b -",
+        ),
+        sends(
+            "by_id",
+            "dispatch_app_request_by_id",
+            "DELETE /annotations/x byIdAction",
+        ),
+        sends(
+            "tab_wrapped",
+            "dispatch_app_request",
+            "POST /control/element/{}/action executeElementAction",
+        ),
+        sends("unlisted_wrapper", "dispatch_app_request", "unreadable"),
+        sends(
+            "media",
+            "sdk_media_override_dispatch",
+            "POST /control/media/override mediaOverride",
+        ),
+        sends("trait_transport", "sdk_request", "GET /control/snapshot -"),
+        sends(
+            "by_registry",
+            "dispatch",
+            "GET /control/snapshot getControlSnapshot",
+        ),
+        sends("in_macro", "sdk_request", "GET /control/joined -"),
+        sends("in_unparseable_macro", "sdk_request", "unreadable"),
+        sends("as_value", "dispatch_app_request", "unreadable"),
+        sends("method_param", "dispatch_active", "forwarder"),
+        sends("computed_path", "sdk_request", "unreadable"),
+        sends("half_branch", "sdk_request", "unreadable"),
+        sends("rewritten", "sdk_request", "unreadable"),
+        sends(
+            "inner_shadow_does_not_leak",
+            "sdk_request",
+            "GET /control/outer -",
+        ),
+        sends("inner_shadow_at_the_site", "sdk_request", "unreadable"),
+        sends(
+            "shadowed_mutation_is_not_ours",
+            "sdk_request",
+            "GET /control/outer -",
+        ),
+        sends("written", "sdk_request", "unreadable"),
+        sends("lent_mutably", "sdk_request", "unreadable"),
+        sends("segment_pushed", "sdk_request", "unreadable"),
+        sends("param_shadowed_by_if_let", "sdk_request", "unreadable"),
+        sends("closure_param", "sdk_request", "unreadable"),
+        sends("any_test", "sdk_request", "GET /control/any-test -"),
+    ];
+    assert_eq!(got, want);
+    assert_eq!(read.ws_only.len(), 1, "{:?}", read.ws_only);
+    // The same wrapper call in a file that does not define it is not that wrapper.
+    let elsewhere = read_source("mcp/other.rs", SHAPES).expect("the fixture parses");
+    let tab = elsewhere
+        .sites
+        .iter()
+        .find(|s| s.func == "tab_wrapped")
+        .expect("the site is read");
+    assert!(matches!(tab.outcome, Outcome::Unreadable(_)), "{tab:?}");
+}
+
+/// Forwarding entry points, one right and three wrong ways.
+const FORWARDERS: &str = r#"
+pub async fn sdk_request(state: &S, method: Method, path: &str, body: Option<Value>) -> R {
+    state.app_dispatcher.dispatch_active_http(&state.sdk_connection, method, path, body.unwrap_or(Value::Null)).await
+}
+pub async fn dispatch_app_request(state: &S, ws_payload: Value, action: &str, http_method: Method, http_path: &str, http_body: Option<Value>) -> R {
+    dispatch_active_tagged(&state.c, &state.d, action, ws_payload, http_method, http_path, http_body).await
+}
+async fn sdk_media_override_dispatch(dispatcher: &D, sdk_connection: &C, action: &str, method: Method, payloads: P) -> V {
+    dispatcher.dispatch_active(sdk_connection, action, method, "/control/media/other", payloads).await
+}
+async fn stray(state: &S, path: &str) -> R {
+    sdk_request(state, Method::GET, path, None).await
+}
+"#;
+
+#[test]
+fn forwarders_are_checked_exactly() {
+    let sites = read_source(SDK_CLIENT, FORWARDERS)
+        .expect("the fixture parses")
+        .sites;
+    let defs = BTreeMap::from([(
+        SDK_CLIENT.to_string(),
+        fn_defs(FORWARDERS).expect("the fixture parses"),
+    )]);
+    let in_scope = [
+        "sdk_request",
+        "dispatch_app_request",
+        "sdk_media_override_dispatch",
+        "dispatch_active",
+        "dispatch_active_http",
+    ];
+    let entry_points: Vec<EntryPoint> = ENTRY_POINTS
+        .iter()
+        .filter(|e| in_scope.contains(&e.callee))
+        .copied()
+        .collect();
+    let problems = forwarder_problems(&sites, &defs, &entry_points);
+    let expect = [
+        // its action is parameter 2, ENTRY_POINTS says 1
+        ("dispatch_app_request", "action"),
+        // its fixed path is not the one ENTRY_POINTS states
+        ("sdk_media_override_dispatch", "path"),
+        // forwards without being an entry point
+        ("stray", "not in ENTRY_POINTS"),
+    ];
+    assert_eq!(problems.len(), expect.len(), "{problems:#?}");
+    for (func, says) in expect {
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains(func) && p.contains(says)),
+            "no problem names {func} / {says}: {problems:#?}"
+        );
+    }
+}
+
+#[test]
+fn matching_is_find_routes() {
+    let route = |method: &str, path: &str, handler: &str| SdkRoute {
+        method: method.to_string(),
+        path: path.to_string(),
+        handler: Some(handler.to_string()),
+    };
+    let routes = vec![
+        route("GET", "/control/element/:id/state", "getElementState"),
+        route("GET", "/control/element/snapshot/state", "shadowed"),
+        route("GET", "/control/element/:id", "getElement"),
+        route("POST", "/control/find", "find"),
+    ];
+    let hit = |m: &str, p: &str| sdk_route_for(&routes, m, p).and_then(|r| r.handler.clone());
+    // A placeholder matches a `:param`; a literal runner segment matches one
+    // too, and the first entry in table order wins.
+    assert_eq!(
+        hit("GET", "/control/element/{}/state").as_deref(),
+        Some("getElementState")
+    );
+    assert_eq!(
+        hit("GET", "/control/element/snapshot/state").as_deref(),
+        Some("getElementState")
+    );
+    // Segment count, method and literal segments must all agree.
+    assert_eq!(hit("GET", "/control/element/{}/state/extra"), None);
+    assert_eq!(hit("GET", "/control/find"), None);
+    assert_eq!(hit("POST", "/control/finder"), None);
+    // A runner placeholder never matches an SDK literal segment.
+    let literal_only = vec![route("GET", "/control/element/snapshot", "snap")];
+    assert!(sdk_route_for(&literal_only, "GET", "/control/element/{}").is_none());
+    // `http_call` drops the query and canonicalises every placeholder spelling.
+    assert_eq!(
+        http_call("GET", "/control/element/{id}/state?properties=a", None).path,
+        "/control/element/{}/state"
+    );
+}
