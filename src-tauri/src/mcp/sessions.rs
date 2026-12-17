@@ -188,7 +188,7 @@ fn spawned_session_context(
     pinned_config_dir: Option<String>,
 ) -> AiSessionContext {
     let mut session_ctx = AiSessionContext::for_session(task_run_id, task_name);
-    session_ctx.pinned_config_dir = pinned_config_dir;
+    session_ctx.account = pinned_config_dir.map(crate::ai_provider::AccountChoice::Pinned);
     session_ctx
 }
 
@@ -867,26 +867,52 @@ async fn finish_session(
             "session lifecycle store unavailable".to_string(),
         ))?;
 
-    let outcome = apply_finish_outcome(store.inner(), &id, req)?;
+    let registrar = state
+        .app_handle
+        .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>();
+    let port = registrar
+        .as_ref()
+        .map(|r| r.inner().as_ref() as &dyn crate::session::finish_heal::HealPort);
+    let body = finish_door_body(
+        store.inner(),
+        &crate::session::finish_net_retire::CoordNetRetirer,
+        port,
+        &id,
+        req,
+    )
+    .await?;
+    Ok(Json(body))
+}
+
+/// Everything [`finish_session`] does once it holds the store: retire the
+/// session's implement→ship nets, write (or unmark) the mark, attach `nets`,
+/// and — on a read-back — observe coord and heal. Taking the retirer and the
+/// heal port as arguments is what lets the door test run the REAL handler
+/// path: bypassing the retire or dropping the `nets` attach fails it.
+async fn finish_door_body(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    retirer: &dyn crate::session::finish_net_retire::FinishNetRetirer,
+    heal_port: Option<&dyn crate::session::finish_heal::HealPort>,
+    id: &str,
+    req: FinishSessionRequest,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let (outcome, nets) = apply_finish_with_nets(store, retirer, id, req).await?;
     let mut body = outcome.response_json();
+    nets.attach(&mut body);
     // The READ-BACK (a reason-less re-finish of a finished mark) observes
     // coord: `coord.observed` is coord's own work-status row for this session,
     // and a synced mark coord's own row contradicts is healed — its stamp
     // withdrawn and the finish re-sent (plan
     // 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-
     // status, Phase 5). Bounded by the work-status read's own ≈4 s worst case.
+    // A read-back never runs the net retire (retire_before_finish skips it),
+    // so the two bounds never add up inside one call.
     if is_finish_read_back(&outcome) {
         use crate::session::finish_heal;
-        let registrar = state
-            .app_handle
-            .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>();
-        let port = registrar
-            .as_ref()
-            .map(|r| r.inner().as_ref() as &dyn finish_heal::HealPort);
-        let rb = finish_heal::read_back(store.inner(), port, &id).await;
-        finish_heal::decorate_read_back(&mut body, &rb, store.get(&id).as_ref());
+        let rb = finish_heal::read_back(store, heal_port, id).await;
+        finish_heal::decorate_read_back(&mut body, &rb, store.get(id).as_ref());
     }
-    Ok(Json(body))
+    Ok(body)
 }
 
 /// `GET /sessions/{id}` — the read-only single-record read of a session's
@@ -968,6 +994,38 @@ fn apply_finish(
     req: FinishSessionRequest,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     apply_finish_outcome(store, id, req).map(|o| o.response_json())
+}
+
+/// The finish route's door: retire the session's implement→ship nets FIRST
+/// ([`crate::session::finish_net_retire::retire_before_finish`] — only for a
+/// finish that writes the mark, never an unmark), THEN write the mark. A net
+/// that could not be retired never blocks the mark; the returned report says
+/// so under the body's `nets`.
+async fn apply_finish_with_nets(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    retirer: &dyn crate::session::finish_net_retire::FinishNetRetirer,
+    id: &str,
+    req: FinishSessionRequest,
+) -> Result<
+    (
+        crate::session::session_lifecycle_store::FinishOutcome,
+        crate::session::finish_net_retire::NetsReport,
+    ),
+    (StatusCode, String),
+> {
+    let nets = crate::session::finish_net_retire::retire_before_finish(
+        store,
+        retirer,
+        id,
+        req.finished.unwrap_or(true),
+        req.reason.as_deref(),
+        false,
+        "POST /sessions/{id}/finish",
+        crate::session::finish_net_retire::DOOR_BUDGET,
+    )
+    .await;
+    let outcome = apply_finish_outcome(store, id, req)?;
+    Ok((outcome, nets))
 }
 
 /// [`apply_finish`], returning the outcome itself.
@@ -2230,7 +2288,21 @@ async fn operator_touch_notification(
     }
     let payload: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    let outcome = crate::terminal::operator_touch_watch::on_notification_signal(&id, &payload);
+    // The emit fsyncs the outbox and rewrites the open-touch store (plan
+    // 2026-10-05-operator-touch-close-path Phase 3), so it runs off the async
+    // worker. A failed join is fail-open like every other step here.
+    let key = id.clone();
+    let outcome = spawn_blocking_tracked(move || {
+        crate::terminal::operator_touch_watch::on_notification_signal(&key, &payload)
+    })
+    .await
+    .unwrap_or_else(
+        |e| crate::terminal::operator_touch_watch::NotificationOutcome {
+            recorded: false,
+            kind: None,
+            reason: format!("notification handler task failed: {e}"),
+        },
+    );
     Json(serde_json::json!({
         "recorded": outcome.recorded,
         "kind": outcome.kind,
@@ -2467,11 +2539,42 @@ mod tests {
         assert_eq!(ctx.session_id, trid);
         assert_eq!(ctx.task_run_id(), trid);
         assert!(ctx.to_json().get("phase").is_none());
-        assert_eq!(ctx.pinned_config_dir, None);
+        assert_eq!(ctx.account, None);
 
         let pinned = spawned_session_context(trid, "x", Some("/cfg/acct".to_string()));
-        assert_eq!(pinned.pinned_config_dir.as_deref(), Some("/cfg/acct"));
+        assert_eq!(
+            pinned
+                .account
+                .as_ref()
+                .and_then(crate::ai_provider::AccountChoice::pin),
+            Some("/cfg/acct")
+        );
         assert_eq!(pinned.session_name, "x");
+    }
+
+    /// The HTTP finish door retires the session's nets BEFORE the mark, and
+    /// never on an unmark (plan
+    /// 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net).
+    #[tokio::test]
+    async fn the_http_finish_door_retires_nets_before_the_mark() {
+        crate::session::finish_net_retire::tests::door_contract(
+            |store, retirer, id, finished| {
+                Box::pin(async move {
+                    let req = FinishSessionRequest {
+                        reason: None,
+                        finished: Some(finished),
+                    };
+                    Some(
+                        finish_door_body(&store, retirer.as_ref(), None, id, req)
+                            .await
+                            .expect("a known id answers"),
+                    )
+                })
+            },
+            true,
+            true,
+        )
+        .await;
     }
 
     // =========================================================================

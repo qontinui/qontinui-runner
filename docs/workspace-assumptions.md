@@ -8,7 +8,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 
 | class | rows | hits | unreviewed | fallback_correct | dev_only_surface | defect |
 |---|---:|---:|---:|---:|---:|---:|
-| `repo_layout` | 66 | 79 | 51 | 13 | 2 | 0 |
+| `repo_layout` | 76 | 89 | 51 | 23 | 2 | 0 |
 | `dev_ports` | 28 | 28 | 26 | 0 | 2 | 0 |
 | `supervisor_dependency` | 57 | 57 | 0 | 47 | 4 | 6 |
 | `tenant_literal` | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -16,9 +16,9 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 121 | 122 | 96 | 24 | 1 | 0 |
+| `os_bound_tooling` | 124 | 125 | 96 | 27 | 1 | 0 |
 
-## `repo_layout` (66 rows)
+## `repo_layout` (76 rows)
 
 | file | symbol | excerpt | n | disposition | capability |
 |---|---|---|---:|---|---|
@@ -72,6 +72,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/fleet.rs` | `SkillParityViolation::describe` | `qontinui-claude-config has no readable .claude/skills/{rel} — \` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/fleet.rs` | `SkillParityViolation::describe` | `qontinui-claude-config/.claude/skills/{rel} — sessions read the \` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/fleet.rs` | `const SKILL_SOURCE_REL` | `const SKILL_SOURCE_REL: &[&str] = &["qontinui-claude-config", ".claude", "skills"];` | 1 | unreviewed | — (no CAPABILITY_SPECS row) |
+| `src/fleet/workload_census.rs` | `class_of_unit` | `if unit.starts_with("qontinui-supervisor") {` | 1 | fallback_correct — A classifier arm that names the dev supervisor's systemd unit so its re-parented daemons count as the 'supervisor' workload class. Nothing is resolved, launched or required: on an install with no supervisor (every published one) no unit matches, the arm never fires, and the process falls through to 'other' — the honest class there. The class name is coord's closed vocabulary, not a path. | — (no CAPABILITY_SPECS row) |
 | `src/fleet_commands.rs` | `const FLEET_COMMANDS` | `("ui-bridge", UI_BRIDGE),` | 1 | unreviewed | `fleet_commands` |
 | `src/mcp/plan_library.rs` | `const WRITE_CONTRACT` | `with (a runner scan uses '<repo>/<dir>', e.g. 'qontinui-dev-notes/prompts'). \` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/mcp/shared.rs` | `get_workspace_paths_internal` | `.join("qontinui-claude-config")` | 1 | unreviewed | — (no CAPABILITY_SPECS row) |
@@ -81,6 +82,15 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `src/provenance.rs` | `const CANONICAL_REPO` | `const CANONICAL_REPO: &str = "qontinui-claude-config";` | 1 | fallback_correct — The repository NAME the qontinui-provenance key's canonical= field is relative to — a label in a written grammar, never a path the runner resolves on disk. | — (no CAPABILITY_SPECS row) |
 | `src/reflection/workflow.rs` | `build_ui_bridge_completion_steps` | `- Write the full plan to 'qontinui-dev-notes/ui-bridge-implementation-plan.md'` | 1 | unreviewed — Surfaced by fleet-nouns.toml (A6); not yet triaged. | — (no CAPABILITY_SPECS row) |
 | `src/routing/q_router.rs` | `Domain::from_domain_tags` | `if lower.contains("frontend") \|\| lower.contains("ui-bridge") {` | 1 | unreviewed | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `Classifier::classify` | `"it equals a version qontinui-claude-config origin/main held and replaced, but this \` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `Classifier::classify` | `"it equals neither qontinui-claude-config origin/main nor its checkout's copy"` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `Classifier::classify` | `"neither qontinui-claude-config origin/main nor its checkout holds it".to_string()` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `Classifier::classify` | `"qontinui-claude-config",` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `Classifier::classify` | `match unreadable(ccfg.as_deref(), "qontinui-claude-config") {` | 1 | fallback_correct — The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `Classifier::never_reason` | `("qontinui-claude-config", self.refs.ccfg.as_deref()),` | 1 | fallback_correct — Names the two provisioner-source histories in the never-provisioned reason; an absent checkout yields an UNKNOWN reason, never residue. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `ServedRefs::under` | `ccfg: workspace_root.map(\|w\| w.join("qontinui-claude-config")),` | 1 | fallback_correct — Locates the reference checkout under the resolved workspace root; None or a missing dir is UNKNOWN downstream (fail closed), never a pass. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `const NEVER` | `const NEVER: &str = "no runner provisioner source (the qontinui-claude-config or qontinui-runner history) has ever held this path";` | 1 | fallback_correct — Prose of the never-provisioned verdict reason; no path is opened from it. | — (no CAPABILITY_SPECS row) |
+| `src/session/served_residue.rs` | `static CANONICAL` | `r"^qontinui-claude-config:\.claude/(?:commands/[A-Za-z0-9._-]+\.md\|skills/[A-Za-z0-9._-]+/SKILL\.md)$",` | 1 | fallback_correct — The provenance stamp grammar: canonical= names the qontinui-claude-config source by the stamp's own vocabulary (crate::provenance), not a filesystem path. | — (no CAPABILITY_SPECS row) |
 | `src/slash_commands.rs` | `commands_directory_in` | `"<workspace-root>/qontinui-claude-config/.claude/commands",` | 1 | fallback_correct — The slash-command import scans <root>/qontinui-claude-config/.claude/commands and has no embedded copy. With no root, or no such checkout, it records an unresolved capability-manifest row and the route answers the typed 422 refusal (workspace_root_unresolved / sibling_checkout_absent, next action in the schemas Refusal) without touching the database — never a 500, never a deletion (runner#3129, finding 3dad3856). | `slash_commands` |
 | `src/slash_commands.rs` | `commands_directory_in` | `"this device has no qontinui-claude-config checkout, and this import has \` | 1 | fallback_correct — The slash-command import scans <root>/qontinui-claude-config/.claude/commands and has no embedded copy. With no root, or no such checkout, it records an unresolved capability-manifest row and the route answers the typed 422 refusal (workspace_root_unresolved / sibling_checkout_absent, next action in the schemas Refusal) without touching the database — never a 500, never a deletion (runner#3129, finding 3dad3856). | `slash_commands` |
 | `src/slash_commands.rs` | `const COMMANDS_SIBLING` | `const COMMANDS_SIBLING: &str = "qontinui-claude-config";` | 1 | fallback_correct — The sibling checkout name the slash-command import reads from and names in its sibling_checkout_absent refusal; its absence is handled by commands_directory_in's typed refusal (runner#3129). | `slash_commands` |
@@ -245,7 +255,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (121 rows)
+## `os_bound_tooling` (124 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -258,6 +268,7 @@ _No hits._
 | `src/accessibility/mod.rs` | `window_class_for_target` | `cfg(windows)-only fn 'window_class_for_target' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/agent_skills/self_path.rs` | `const INTERPRETERS` | `const INTERPRETERS: &str = "bash\|sh\|pwsh\|powershell\|python3\|python\|node";` | 1 | unreviewed |
 | `src/agent_skills/self_path.rs` | `const SCRIPT_SUFFIXES` | `const SCRIPT_SUFFIXES: &[&str] = &[".sh", ".ps1", ".py", ".mjs", ".cjs", ".js"];` | 1 | unreviewed |
+| `src/ai_provider/claude_cli.rs` | `cmd_s_c_line` | `refusing to run through cmd.exe: {a:?} contains {c:?}, which cmd.exe \` | 1 | fallback_correct — Builds the 'cmd.exe /d /s /c' line for the one-shot 'claude --print' (the option scorer and the structured one-shot) on Windows; its only caller is the cfg(windows) arm of build_print_command. Other targets spawn the program directly with no shell, so the cmd.exe refusal message never applies there. |
 | `src/ai_provider/claude_cli.rs` | `run_claude_cli_with_file` | `crate::process_helpers::no_window("powershell.exe").args([` | 1 | unreviewed |
 | `src/ai_provider/pi_cli.rs` | `run_pi_cli_in_dir` | `pi prompt is {} chars — too long for the cmd.exe argv limit — and \` | 1 | unreviewed |
 | `src/capability_manifest.rs` | `render_manifest_doc` | `--capability-manifest-doc > docs/runner-capabilities.md'. NOT from PowerShell, \` | 1 | unreviewed |
@@ -269,7 +280,7 @@ _No hits._
 | `src/commands/saved_projects.rs` | `resolve_subst_once` | `cfg(windows)-only fn 'resolve_subst_once' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/commands/saved_projects.rs` | `rewrite_msys_root` | `cfg(windows)-only fn 'rewrite_msys_root' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/config_report.rs` | `render_layer_doc` | `docs/runner-config-layers.md'. NOT from PowerShell, whose '>' writes UTF-16 \` | 1 | unreviewed |
-| `src/config_report_cmd.rs` | `seam_reports` | `&crate::claude_session::runner::build_inline_child_command("cmd.exe", &[], "."),` | 1 | unreviewed |
+| `src/config_report_cmd.rs` | `seam_reports` | `&crate::claude_session::runner::build_inline_child_command("cmd.exe", &[], ".", None),` | 1 | unreviewed |
 | `src/coord_doctor.rs` | `const CHECK_SPECS` | `dev-start.ps1 / the supervisor); spawns are stripped either way` | 1 | unreviewed |
 | `src/crash_observability.rs` | `format_harvest_breadcrumb` | `abort, OOM kill, taskkill /F, or power loss). This artifact was\n\` | 1 | unreviewed |
 | `src/crash_observability.rs` | `install` | `cfg(windows)-only fn 'install' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
@@ -300,6 +311,8 @@ _No hits._
 | `src/fleet/resource_sample.rs` | `wsl_distro` | `cfg(windows)-only fn 'wsl_distro' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fleet/resource_sample.rs` | `wsl_distro_base_path` | `cfg(windows)-only fn 'wsl_distro_base_path' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fleet/resource_sample.rs` | `wsl_probe` | `cfg(windows)-only fn 'wsl_probe' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
+| `src/fleet/resource_sample.rs` | `wsl_probe_within` | `cfg(windows)-only fn 'wsl_probe_within' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The bounded, tree-reaping 'wsl.exe' fork behind 'wsl_probe' (which applies the default bound) and the 'wsl' lane's one 'cat' (whose bound grows by the workload census's in-guest budget). Every caller is cfg(windows); off Windows 'collect_wsl_lane' returns None, because a WSL guest exists only under a Windows host. |
+| `src/fleet/workload_census.rs` | `windows_cpu_readable` | `cfg(windows)-only fn 'windows_cpu_readable' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — An in-process OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) probe — no external tool — that tells the Windows census whether sysinfo could read a process's CPU times, so an unopenable process reports UNKNOWN CPU instead of sysinfo's default 0. Called only from the cfg(windows) HostCensus::take; the Linux and macOS collectors in the same file read /proc and libproc and mark an unreadable process UNKNOWN their own way, and any other host takes no census at all. |
 | `src/fs_atomic.rs` | `is_transient_rename_denial` | `cfg(windows)-only fn 'is_transient_rename_denial' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fs_perms.rs` | `process_owner_sid_blob` | `cfg(windows)-only fn 'process_owner_sid_blob' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fs_perms.rs` | `set_owner_only_dacl` | `cfg(windows)-only fn 'set_owner_only_dacl' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |

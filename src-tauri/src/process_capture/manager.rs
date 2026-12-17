@@ -478,13 +478,7 @@ impl ProcessCaptureManager {
             .ok_or_else(|| format!("Process '{}' not found", id))?;
 
         // Guard: refuse to stop an externally-owned process — we don't own it.
-        if process.runtime.state == ProcessState::ExternallyOwned {
-            return Err(format!(
-                "[ACTION_NOT_SUPPORTED] Process '{}' is externally-owned, not runner-managed; \
-                 stop the external process directly if you want to free the port",
-                id
-            ));
-        }
+        Self::refuse_externally_owned(id, process.runtime.state)?;
 
         process.stop().await;
 
@@ -492,6 +486,24 @@ impl ProcessCaptureManager {
         drop(processes);
         self.emit_state_change(&status);
 
+        Ok(())
+    }
+
+    /// The one `ACTION_NOT_SUPPORTED` refusal for an action that would end the
+    /// process behind an `ExternallyOwned` entry. `ManagedProcess::stop` kills
+    /// the entry's recorded pid (a tree kill on Windows), which for an adopted
+    /// entry is the foreign port owner, and for an entry with a health port it
+    /// also kills whatever process owns that port. So `stop_process` and
+    /// `restart_process` both refuse with this same error before anything is
+    /// stopped.
+    fn refuse_externally_owned(id: &str, state: ProcessState) -> Result<(), String> {
+        if state == ProcessState::ExternallyOwned {
+            return Err(format!(
+                "[ACTION_NOT_SUPPORTED] Process '{}' is externally-owned, not runner-managed; \
+                 stop the external process directly if you want to free the port",
+                id
+            ));
+        }
         Ok(())
     }
 
@@ -506,34 +518,13 @@ impl ProcessCaptureManager {
     /// explicit reap, the next `start_process` fights the orphan for the
     /// health port and lands in the `Bound`-not-`Listen` half-bound state
     /// that triggered this whole plan.
+    ///
+    /// # ExternallyOwned guard
+    /// A restart stops first, so an `ExternallyOwned` entry is refused with
+    /// the same `ACTION_NOT_SUPPORTED` error as [`Self::stop_process`], before
+    /// anything is stopped.
     pub async fn restart_process(&self, id: &str) -> Result<(), String> {
-        // Snapshot the descendant tree BEFORE `stop()` clears it, with each
-        // pid's recorded creation time: the reap below kills a pid only while
-        // it still names that process.
-        let descendant_pids = {
-            let processes = self.processes.read().await;
-            processes
-                .get(id)
-                .map(|p| p.runtime.descendant_pids.clone())
-                .unwrap_or_default()
-        };
-
-        {
-            let mut processes = self.processes.write().await;
-            let process = processes
-                .get_mut(id)
-                .ok_or_else(|| format!("Process '{}' not found", id))?;
-
-            process.stop().await;
-            process.runtime.restart_count += 1;
-
-            // Wait for port to be free if configured
-            if let Some(port) = process.config.health_port {
-                if !health::wait_for_port_free(port, Duration::from_secs(10)).await {
-                    warn!("Port {} still occupied after restart stop phase", port);
-                }
-            }
-        }
+        let descendant_pids = Self::stop_for_restart(&self.processes, id).await?;
 
         // Reap any descendant PIDs `stop()` may have missed. Gated behind
         // an env flag for the first release cycle so the existing
@@ -563,6 +554,48 @@ impl ProcessCaptureManager {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         self.start_process(id).await
+    }
+
+    /// The stop half of [`Self::restart_process`]: everything it does before
+    /// the reap and the start, over the process map alone so a unit test can
+    /// drive it without a `tauri::AppHandle`. Refuses an `ExternallyOwned`
+    /// entry before anything is stopped; otherwise stops the entry, counts the
+    /// restart, waits for its health port to free, and returns the descendant
+    /// tree as it stood before `stop()` cleared it.
+    async fn stop_for_restart(
+        processes: &RwLock<HashMap<String, ManagedProcess>>,
+        id: &str,
+    ) -> Result<Vec<PidWithSpawnedAt>, String> {
+        // Snapshot the descendant tree BEFORE `stop()` clears it, with each
+        // pid's recorded creation time: `restart_process`'s reap kills a pid
+        // only while it still names that process.
+        let descendant_pids = {
+            let processes = processes.read().await;
+            processes
+                .get(id)
+                .map(|p| p.runtime.descendant_pids.clone())
+                .unwrap_or_default()
+        };
+
+        let mut processes = processes.write().await;
+        let process = processes
+            .get_mut(id)
+            .ok_or_else(|| format!("Process '{}' not found", id))?;
+
+        // Guard: the stop below would kill an adopted entry's foreign owner.
+        Self::refuse_externally_owned(id, process.runtime.state)?;
+
+        process.stop().await;
+        process.runtime.restart_count += 1;
+
+        // Wait for port to be free if configured
+        if let Some(port) = process.config.health_port {
+            if !health::wait_for_port_free(port, Duration::from_secs(10)).await {
+                warn!("Port {} still occupied after restart stop phase", port);
+            }
+        }
+
+        Ok(descendant_pids)
     }
 
     /// Get status of all processes.
@@ -1867,6 +1900,14 @@ impl ProcessCaptureManager {
     ) -> Result<(), String> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
+        // An `npx next build` carries the bundler flag the app's own
+        // `package.json` `build` script declares, in both platform arms.
+        let build_args = crate::dev_services::mirror_next_bundler_flag(
+            std::path::Path::new(cwd),
+            build_cmd,
+            build_args,
+        );
+
         let mut cmd;
 
         #[cfg(windows)]
@@ -1890,7 +1931,7 @@ impl ProcessCaptureManager {
         {
             // console-ok: the non-Windows arm; the Windows one above is suppressed.
             cmd = tokio::process::Command::new(build_cmd);
-            cmd.args(build_args);
+            cmd.args(&build_args);
         }
 
         cmd.current_dir(cwd);
@@ -3304,14 +3345,13 @@ mod adoption_settings_tests {
 
     #[test]
     fn externally_owned_guard_stop_error_contains_action_not_supported() {
-        // Construct the exact error string the stop_process guard emits and
-        // verify it contains the contract tokens the spec mandates.
-        let id = "test-proc";
-        let err = format!(
-            "[ACTION_NOT_SUPPORTED] Process '{}' is externally-owned, not runner-managed; \
-             stop the external process directly if you want to free the port",
-            id
-        );
+        // The error the stop_process guard emits, taken from the guard
+        // itself, must carry the contract tokens the spec mandates.
+        let err = ProcessCaptureManager::refuse_externally_owned(
+            "test-proc",
+            ProcessState::ExternallyOwned,
+        )
+        .unwrap_err();
         assert!(
             err.contains("ACTION_NOT_SUPPORTED"),
             "stop guard must embed ACTION_NOT_SUPPORTED code; got: {}",
@@ -3411,6 +3451,127 @@ mod adoption_settings_tests {
             s.external_adoption_in_dev,
             "ProcessManagementSettings default must have external_adoption_in_dev=true"
         );
+    }
+}
+
+// ============================================================================
+// Restarting an ExternallyOwned entry is refused like stopping it
+// (plan `2026-12-07-residual-defects-found-while-authoring-the-in-house-follow-ups`
+// Phase 11)
+// ============================================================================
+
+#[cfg(test)]
+mod restart_externally_owned_tests {
+    //! `restart_process` stops before it starts, and `ManagedProcess::stop`
+    //! kills the entry's recorded pid (a tree kill on Windows) — for an
+    //! `ExternallyOwned` entry, the foreign port owner the reconcile loop
+    //! adopted. The restart must be refused before `stop()` runs, as
+    //! `stop_process` refuses.
+    //!
+    //! A `ProcessCaptureManager` needs a `tauri::AppHandle`, which a unit test
+    //! cannot build (this crate has no `tauri::test` mock), so the test drives
+    //! `stop_for_restart`, the whole of `restart_process` before its reap and
+    //! start, over a process map of its own. The recorded pid is a sleeper the
+    //! test spawns, and the entry has no health port, so a regression that
+    //! does reach `stop()` ends only the test's own child.
+
+    use super::{ManagedProcess, ProcessCaptureManager};
+    use crate::process_capture::types::*;
+    use std::collections::HashMap;
+    use std::process::{Child, Command, Stdio};
+    use tokio::sync::RwLock;
+
+    const ID: &str = "externally-owned";
+
+    /// The sleeper itself, not `cmd /c ping …`: `Child::kill` ends one
+    /// process, so a wrapped sleeper would outlive the test.
+    fn sleeper() -> Child {
+        #[cfg(windows)]
+        let (cmd, args) = ("ping", ["-n", "30", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let (cmd, args) = ("sleep", ["30"]);
+        Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the sleeper whose pid the entry records")
+    }
+
+    fn externally_owned_entry(pid: u32) -> ManagedProcess {
+        let mut process = ManagedProcess::new(ProcessConfig {
+            id: ID.to_string(),
+            name: "Externally owned".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: std::env::temp_dir().to_string_lossy().to_string(),
+            env: HashMap::new(),
+            // No health port: on one, a regression's `stop()` would also free
+            // the port by killing whatever process owns it.
+            health_port: None,
+            parser: ParserType::JavaScript,
+            auto_start: false,
+            category: "frontend".to_string(),
+            buffer_size: 100,
+            enabled: true,
+            ignore_patterns: vec![],
+            start_group: 1,
+            dev_only: true,
+            rebuild_enabled: false,
+            build_command: None,
+            build_args: vec![],
+        });
+        process.runtime.state = ProcessState::ExternallyOwned;
+        process.runtime.pid = Some(pid);
+        process
+    }
+
+    #[tokio::test]
+    async fn restart_of_an_externally_owned_entry_is_refused_before_stop() {
+        let mut child = sleeper();
+        let pid = child.id();
+        let processes = RwLock::new(HashMap::from([(
+            ID.to_string(),
+            externally_owned_entry(pid),
+        )]));
+
+        let result = ProcessCaptureManager::stop_for_restart(&processes, ID).await;
+
+        // Read everything before reaping the sleeper, so the observations are
+        // of what the restart did and the cleanup runs even when they fail.
+        let sleeper_alive = matches!(child.try_wait(), Ok(None));
+        let (state, recorded_pid, restart_count) = {
+            let map = processes.read().await;
+            let entry = &map[ID];
+            (
+                entry.runtime.state,
+                entry.runtime.pid,
+                entry.runtime.restart_count,
+            )
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let err = result.expect_err("a restart of an ExternallyOwned entry must be refused");
+        assert!(
+            err.contains("[ACTION_NOT_SUPPORTED]"),
+            "the refusal must be stop_process's ACTION_NOT_SUPPORTED error; got: {err}"
+        );
+        assert_eq!(
+            err,
+            ProcessCaptureManager::refuse_externally_owned(ID, ProcessState::ExternallyOwned)
+                .unwrap_err(),
+            "restart and stop must refuse with the same error"
+        );
+        // `stop()` sets Stopped, clears the pid and kills it; none of that ran.
+        assert_eq!(state, ProcessState::ExternallyOwned);
+        assert_eq!(recorded_pid, Some(pid));
+        assert!(
+            sleeper_alive,
+            "stop() must not have killed the recorded pid"
+        );
+        assert_eq!(restart_count, 0, "a refused restart is not counted");
     }
 }
 

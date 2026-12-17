@@ -255,6 +255,9 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str, usize)] = &[
     // when there is none: coord's ingest 403s any other credential, so the
     // fail-soft defaulting helper (which would send anonymously) is wrong here.
     ("session/census.rs", "device-jwt-required", 1),
+    // finish_net_retire's gate withdraw/continuation-cancel POST (plan
+    // 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net).
+    ("session/finish_net_retire.rs", "device-jwt-required", 1),
     // The session-identity reporter's POST to coord's
     // /coord/session-identity/:device_id (plan
     // `2026-10-19-session-lookup-by-name-shows-claude-account-in-web` Phase 2).
@@ -942,6 +945,7 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
     ("claude_session/spawn_preconditions.rs", "device", 1),
     ("claude_session/trust_gate.rs", "device", 1),
     ("commands/ai_settings.rs", "device", 1),
+    ("commands/tenant.rs", "device", 1),
     ("commands/claims.rs", "session-noop", 1),
     // `GET /coord/devices/me/drain` (plan
     // `2026-09-13-drained-runner-never-reaches-idle`): `me` resolves to the
@@ -1107,7 +1111,7 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
 /// server-side. So `session-noop` 12 -> 13 (main's 12 already counts
 /// `agent_runtime/pending_launches.rs`'s consumed ack).
 const EXPECTED_TENANT_SCOPE_TOTALS: &[(&str, usize)] = &[
-    ("device", 23),
+    ("device", 24),
     ("session-noop", 13),
     ("session-owed", 0),
     ("work-owed", 9),
@@ -1269,8 +1273,8 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
         "every scanned defaulting call site should have been classified"
     );
     assert_eq!(
-        sites, 46,
-        "expected 46 defaulting call sites — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
+        sites, 47,
+        "expected 47 defaulting call sites (+1 over 46: commands/tenant.rs get_tenant_slugs, the device-scoped tenant-binding read behind /spawn-ai tenant names). Earlier history: 46 — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
          session-scoped ones Phase 5 moved onto the tenant-STATING seam (52 - 12 = 40), plus 1 \
          new work-owed defaulting call site (mcp/plan_library.rs's upstream_get_raw, the \
          body-export forward, which shares upstream_get's qontinui-web base and its \
@@ -1392,6 +1396,11 @@ const EXPECTED_GATED_SITES: &[(&str, usize)] = &[
     ("agent_worktree/mod.rs", 1),
     ("fleet.rs", 1),
     ("fleet/status_report.rs", 1),
+    // The credential-health publish: gated since it declares `tenant_id` on its
+    // body. An unusable default resolves `Unresolved` and the publish still
+    // runs, unauthenticated and declaring nothing, so a dead slot is still
+    // reported (and so re-minted).
+    ("mcp/device_jwt_refresher.rs", 1),
     ("session/coord_sync.rs", 2),
     ("session/handoff.rs", 1),
     ("session/mod.rs", 1),
@@ -1481,13 +1490,6 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
         1,
         "the lease-holder LOOKUP: a GET whose tenant is the caller's own \
          parameter and selects only the bearer. Nothing is declared on a body.",
-    ),
-    (
-        "mcp/device_jwt_refresher.rs",
-        1,
-        "the credential-health publish. It exists to report a DEAD credential \
-         and so must still run without one — gating it would stop an expired \
-         slot from ever being reported, and so from ever being re-minted.",
     ),
     (
         "mcp/policy_tenant.rs",
@@ -1623,11 +1625,11 @@ fn every_ungated_tenant_scope_construction_is_a_reviewed_exception() {
 
     let total: usize = found.values().sum();
     assert_eq!(
-        total, 29,
-        "expected 29 ungated `TenantScope` spellings in production code — 5 in auth.rs \
-         (the type's own module) and 24 reviewed exceptions, every one of them a route whose \
-         body carries no tenant, a caller-named read, the credential-health publish, a \
-         gate's own internals, or a match pattern over an already-resolved scope. Found \
+        total, 28,
+        "expected 28 ungated `TenantScope` spellings in production code — 5 in auth.rs \
+         (the type's own module) and 23 reviewed exceptions, every one of them a route whose \
+         body carries no tenant, a caller-named read, a gate's own internals, or a match \
+         pattern over an already-resolved scope. Found \
          {total}. It goes DOWN when a site adopts a gated \
          constructor, and UP only when a new ungated resolution ships, which is the event \
          this number exists to make visible."

@@ -24,6 +24,7 @@ import { rememberSessionId } from "./lastKnownSessionIds";
 import { loadKnownPageIds, readPinnedPageId } from "./useTerminalPages";
 import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
 import { fetchLiveClaudeSessionIds } from "./liveClaudeSessions";
+import { runClaimedRestoreResume } from "./resumeGate";
 import type { ResourceGuardSource } from "@/lib/resourceGuard";
 import {
   loadDefaultConfigHome,
@@ -286,6 +287,21 @@ export class RestoreRerunQueue {
     for (const id of sessionIds) merged.add(id);
     this.pending.set(pageId, merged);
     return !this.inFlight.has(pageId);
+  }
+
+  /**
+   * Drop everything known about `pageId`: its page scope was replaced (a
+   * reused runner-typed page id re-minted after its old scope unmounted), so
+   * the next run is that new scope's FIRST restore, in full. A run of the old
+   * scope still in flight no longer settles here (the hook skips a stale
+   * run's settle), so its in-flight mark is dropped with the rest.
+   */
+  forget(pageId: string): void {
+    this.inFlight.delete(pageId);
+    this.restored.delete(pageId);
+    this.aborted.delete(pageId);
+    this.pending.delete(pageId);
+    this.taken.delete(pageId);
   }
 
   /** Whether ids for `pageId` are still owed a re-run. */
@@ -862,19 +878,6 @@ export async function reportTreeReset(params: {
 let documentMountCount = 0;
 
 /**
- * Pure guard for the once-per-pageId init backstop (Phase 3 mount-hydration
- * lift). With the session provider lifted above the page, the single
- * `useTerminalInitialization` instance persists across terminal-page switches,
- * so the convergence backstop (reconnect + durable-record restore + resume
- * drain) must run exactly ONCE per pageId — not once per mount. Returns `true`
- * (and records `pageId` as seen) the FIRST time a page is initialized;
- * `false` on every subsequent call for that page.
- *
- * Mutating the passed Set keeps the call-site a one-liner and lets the hook
- * hold the Set in a ref. Exported so the per-pageId semantics can be unit-
- * tested without booting React (vitest `environment: "node"`).
- */
-/**
  * May a restored record claim its RECORDED zone? On a first restore, always
  * (records own their zones — see the binding loop). On a restore RE-RUN after a
  * coord device drain lifted, the operator may have opened terminals in the
@@ -899,9 +902,37 @@ export function mayClaimRecordedZone(
   return holder === undefined || holder === tabId;
 }
 
-export function claimInitForPage(seen: Set<string>, pageId: string): boolean {
-  if (seen.has(pageId)) return false;
-  seen.add(pageId);
+/**
+ * Pure guard for the once-per-page init backstop (Phase 3 mount-hydration
+ * lift). With the session provider lifted above the page, the single
+ * `useTerminalInitialization` instance persists across terminal-page switches,
+ * so the convergence backstop (reconnect + durable-record restore + resume
+ * drain) must run exactly ONCE per page SCOPE, not once per page switch.
+ * Returns `true` (and records `scope` against `pageId`) the first time a page
+ * scope is initialized; `false` on every later call for that same scope.
+ *
+ * `scope` identifies the page's `PageSessionScope` mount: the hook passes that
+ * scope's `setInitialized`, a `useState` setter, which is stable for the life
+ * of one mount and new on a remount. The `initialized` flag the spinner reads
+ * lives in that scope, so the claim must not outlive it. A runner-typed page id
+ * (`post-merge-1`, `resume-2`, ...; `terminal::spawn_pages`) is REUSED by
+ * design: once the page is emptied, auto-pruned or closed, the next spawn of
+ * that kind re-mints it, and its new scope starts at `initialized = false`.
+ * Keyed by page id alone, the old claim then blocked the restore for the new
+ * scope, so nothing (not even the restore watchdog, which only the restore
+ * arms) ever left the "Loading terminals..." spinner.
+ *
+ * Mutating the passed Map keeps the call-site a one-liner and lets the hook
+ * hold the Map in a ref. Exported so the semantics can be unit-tested without
+ * booting React (vitest `environment: "node"`).
+ */
+export function claimInitForPage(
+  seen: Map<string, unknown>,
+  pageId: string,
+  scope: unknown,
+): boolean {
+  if (seen.has(pageId) && seen.get(pageId) === scope) return false;
+  seen.set(pageId, scope);
   return true;
 }
 
@@ -1035,7 +1066,8 @@ export function reconnectedTabFor(
  *   honest surface is the informational "terminal restored — fresh
  *   conversation" note, and the marker is CLEARED because no resume is or will
  *   be pending.
- * - `skip-unknown` — the live registry was unreadable, so we failed closed and
+ * - `skip-unknown` — the live registry was unreadable, or ({@link drainColdResume})
+ *   another resume of the id held its in-flight claim, so we failed closed and
  *   did not resume. The conversation may well still be resumable, so this gets
  *   the actionable `resumeFailed` banner whose Retry re-runs
  *   {@link runVerifiedResume}. The marker is cleared here too: leaving it set
@@ -1125,6 +1157,70 @@ export async function applyDrainSkip(params: {
     }
   }
   return disposition;
+}
+
+/**
+ * The boot drain's typed resume for ONE cold-created tab: the drain-time
+ * liveness re-check and the typed resume, under the id's in-flight claim
+ * (`resumeGate.runClaimedRestoreResume`).
+ *
+ * The claim is what a liveness read cannot give: in the seconds after the
+ * drain types `--resume`, before the restored claude writes its registry file,
+ * a click reads the id as free. Holding the claim across the type, and for the
+ * grace after it, makes that click see the resume in flight instead. An id
+ * already claimed in this window (a click, the Retry, another restore) is
+ * skipped — no read, no type — with the `skip-unknown` disposition
+ * ({@link applyDrainSkip}: resume-failed banner + gated Retry), not
+ * skip-alive's: the claim holder may be a dialog the operator then cancels, so
+ * the claim is no proof the conversation is live.
+ *
+ * Re-read the registry immediately before typing EACH resume, with the
+ * classify-time polarity: the classify-time snapshot is up to ~25 s stale by
+ * the time the drain reaches a tab on a large page. `type` is started and not
+ * awaited, so one slow verification does not serialize the drain.
+ *
+ * Returns the decision it acted on (`respawn` when typing started).
+ */
+export async function drainColdResume(params: {
+  tabId: string;
+  claudeSessionId: string;
+  zoneIndex: number;
+  readLiveIds: () => Promise<ReadonlySet<string> | null>;
+  updateTab: Parameters<typeof applyDrainSkip>[0]["updateTab"];
+  /** Type the resume and verify it (`runVerifiedResume`). */
+  type: () => Promise<unknown>;
+  invokeFn?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+}): Promise<ColdResumeDecision> {
+  const { tabId, claudeSessionId } = params;
+  const result = await runClaimedRestoreResume(
+    claudeSessionId,
+    async () => decideColdResume(await params.readLiveIds(), claudeSessionId),
+    params.type,
+  );
+  if (result.kind === "typing") return "respawn";
+  // A claim held by another resume of this id is NOT proof the conversation is
+  // live: that resume may still be waiting on a dialog the operator cancels.
+  // So it takes the skip-unknown disposition (resume-failed banner + the gated
+  // Retry), never skip-alive's permanent "fresh conversation" rebind.
+  const decision: ColdResumeDecision =
+    result.kind === "skip-alive" && result.inFlight ? "skip-unknown" : result.kind;
+  console.warn(
+    `[TerminalPage] drain-time skip for session ${claudeSessionId}: ` +
+      (result.kind === "skip-alive"
+        ? result.inFlight
+          ? "a resume of this id is already in flight in this window — offering Retry"
+          : "a live Claude process now hosts this id (typing --resume would fork it)"
+        : "live-session registry unreadable at drain time — failing closed toward not-respawning"),
+  );
+  await applyDrainSkip({
+    decision,
+    tabId,
+    claudeSessionId,
+    zoneIndex: params.zoneIndex,
+    updateTab: params.updateTab,
+    invokeFn: params.invokeFn,
+  });
+  return decision;
 }
 
 /** Validate session IDs before interpolating into shell commands. */
@@ -1598,12 +1694,19 @@ export function useTerminalInitialization({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Init / restore guards are keyed by pageId, NOT per hook mount. The single
-  // TerminalPage instance now persists across terminal-page switches (no
-  // remount), so the convergence backstop (reconnect + durable-record restore
-  // + resume-drain) must run exactly ONCE per pageId — the first time each page
-  // becomes active — rather than once per mount.
-  const didInitPages = useRef<Set<string>>(new Set());
+  // Init / restore guards are keyed by pageId and the page's scope mount, NOT
+  // per hook mount. The single TerminalPage instance persists across
+  // terminal-page switches (no remount), so the convergence backstop
+  // (reconnect + durable-record restore + resume-drain) runs exactly ONCE per
+  // page scope — the first time it becomes active — and again only when the
+  // page's scope is remounted (see `claimInitForPage`).
+  const didInitPages = useRef<Map<string, unknown>>(new Map());
+  // The page scope each page's newest run was claimed for. Unlike
+  // `didInitPages`, a release (abort, drain deferral, re-run trigger) never
+  // deletes it, so it always names the LIVE scope: a run whose scope is no
+  // longer this one is stale (its scope unmounted and the page id was
+  // re-minted) and must not touch the page's restore state.
+  const liveScopes = useRef<Map<string, unknown>>(new Map());
 
   // Orphan-record adoption is claimed by the FIRST page to restore after
   // mount (one adopter per boot — two pages both adopting would double-restore
@@ -1760,8 +1863,25 @@ export function useTerminalInitialization({
   );
 
   useEffect(() => {
-    if (!claimInitForPage(didInitPages.current, pageId)) return;
+    const priorScope = liveScopes.current.get(pageId);
+    if (!claimInitForPage(didInitPages.current, pageId, setInitialized)) return;
     const initPageId = pageId;
+    const runScope = setInitialized;
+    if (priorScope !== undefined && priorScope !== runScope) {
+      // A reused page id with a NEW scope (see `claimInitForPage`): what the
+      // dead scope left keyed by this page id must not leak into the new
+      // scope's first restore. Left in place, `restoreCompletePages` would
+      // open its auto-save gate before its tabs are bound, a pending recheck
+      // would narrow it to a recheck-only run, and a drain deferral would turn
+      // it into a merging retry.
+      restoreCompletePages.current.delete(initPageId);
+      drainDeferredPages.current.delete(initPageId);
+      deferredRetryPages.current.delete(initPageId);
+      rerun.timers.cancel(initPageId);
+      rerun.queue.forget(initPageId);
+    }
+    liveScopes.current.set(initPageId, runScope);
+    const isLiveRun = () => liveScopes.current.get(initPageId) === runScope;
     // A re-run after a drain deferral merges with what the operator opened
     // meanwhile (see `drainDeferredPages`). Its auto-save gate is closed for the
     // duration of the restore, exactly like a first restore, and reopened by the
@@ -1778,6 +1898,8 @@ export function useTerminalInitialization({
     const thisRun = (newestRestoreRun.current.get(initPageId) ?? 0) + 1;
     newestRestoreRun.current.set(initPageId, thisRun);
     const openRestoreGate = () => {
+      // A stale run must not mark the page complete under its new scope.
+      if (!isLiveRun()) return;
       restoreCompletePages.current.add(initPageId);
       if (newestRestoreRun.current.get(initPageId) === thisRun) setRestoreSettled(true);
     };
@@ -1880,8 +2002,9 @@ export function useTerminalInitialization({
           // A deferral retry reaches here with the hold still open.
           setRestoreSettled(false);
           // Release the guard so the retry can run — this abort must not
-          // consume the pageId.
-          didInitPages.current.delete(initPageId);
+          // consume the pageId. A stale run's release would instead free the
+          // live scope's claim and start a second, concurrent restore.
+          if (isLiveRun()) didInitPages.current.delete(initPageId);
           console.warn(
             `[TerminalPage] reconnect indeterminate for page "${initPageId}" — aborting restore ` +
               `(nothing spawned, records untouched); the next activation retries. Cold-respawning ` +
@@ -1916,9 +2039,11 @@ export function useTerminalInitialization({
           // the restore re-runs — merging, not re-laying out — when
           // `drainResumeEpoch` moves.
           restoreDeferred = true;
-          deferredRetryPages.current.add(initPageId);
-          drainDeferredPages.current.add(initPageId);
-          didInitPages.current.delete(initPageId);
+          if (isLiveRun()) {
+            deferredRetryPages.current.add(initPageId);
+            drainDeferredPages.current.add(initPageId);
+            didInitPages.current.delete(initPageId);
+          }
           if (adoptOrphans) didClaimOrphanAdoption.current = false;
           console.warn(
             `[TerminalPage] restore for page "${initPageId}" deferred by the coord device ` +
@@ -2309,6 +2434,10 @@ export function useTerminalInitialization({
           drainScheduled = true;
           setTimeout(async () => {
             try {
+              // The page's scope was replaced while this drain waited (a
+              // re-minted page id): the new scope's own restore owns these
+              // records, so typing their resume here could fork a session.
+              if (!isLiveRun()) pendingRestores.length = 0;
               for (const restore of pendingRestores) {
                 const ref = terminalRefs.current.get(restore.tabId);
                 const handle = ref?.current;
@@ -2361,44 +2490,37 @@ export function useTerminalInitialization({
                   // branch, which an unmatched record cannot reach). See
                   // `decideDrainSkipDisposition` for the full mechanism; the
                   // skip now rebinds, clears the marker, and surfaces an
-                  // honest banner. The decision (`decideColdResume`) and the
-                  // disposition + its IPC wiring (`applyDrainSkip`) are both
-                  // covered by pure tests; only this timer closure is not.
-                  const liveNow = await fetchLiveClaudeSessionIds();
-                  const drainDecision = decideColdResume(liveNow, restore.claudeSessionId);
-                  if (drainDecision !== "respawn") {
-                    console.warn(
-                      `[TerminalPage] drain-time skip for session ${restore.claudeSessionId}: ` +
-                        (drainDecision === "skip-alive"
-                          ? "a live Claude process now hosts this id (typing --resume would fork it)"
-                          : "live-session registry unreadable at drain time — failing closed toward not-respawning"),
-                    );
-                    await applyDrainSkip({
-                      decision: drainDecision,
-                      tabId: restore.tabId,
-                      claudeSessionId: restore.claudeSessionId,
-                      zoneIndex: restore.recordOpen?.zoneIndex ?? -1,
-                      updateTab,
-                    });
-                    continue;
-                  }
-                  // Type the resume and VERIFY the handshake (retry once on
-                  // failure). Fire-and-forget per tab so one slow/failed
-                  // verification (up to ~30s) doesn't serialize the drain;
-                  // `runVerifiedResume` owns clearing `isReconnecting` /
-                  // setting `resumeFailed` and never throws.
-                  void runVerifiedResume({
-                    terminalRefs: terminalRefs.current,
+                  // honest banner. The decision (`decideColdResume`), the
+                  // claim, the disposition and its IPC wiring all live in
+                  // `drainColdResume`, which is covered by pure tests; only
+                  // this timer closure is not.
+                  //
+                  // The type itself: VERIFY the handshake (retry once on
+                  // failure). `drainColdResume` starts it without awaiting it,
+                  // so one slow/failed verification (up to ~30s) doesn't
+                  // serialize the drain; `runVerifiedResume` owns clearing
+                  // `isReconnecting` / setting `resumeFailed` and never throws.
+                  const claudeSessionId = restore.claudeSessionId;
+                  await drainColdResume({
                     tabId: restore.tabId,
-                    claudeSessionId: restore.claudeSessionId,
-                    configDir: restore.claudeConfigDir,
-                    provider: restore.provider,
-                    gate: restore.gate,
+                    claudeSessionId,
+                    zoneIndex: restore.recordOpen?.zoneIndex ?? -1,
+                    readLiveIds: fetchLiveClaudeSessionIds,
                     updateTab,
-                    recordOpen: restore.recordOpen,
-                    // The pane was created as a plain shell just above, so no
-                    // claude can be in it before the first type.
-                    verifyOptions: { skipFirstProbe: true },
+                    type: () =>
+                      runVerifiedResume({
+                        terminalRefs: terminalRefs.current,
+                        tabId: restore.tabId,
+                        claudeSessionId,
+                        configDir: restore.claudeConfigDir,
+                        provider: restore.provider,
+                        gate: restore.gate,
+                        updateTab,
+                        recordOpen: restore.recordOpen,
+                        // The pane was created as a plain shell just above, so
+                        // no claude can be in it before the first type.
+                        verifyOptions: { skipFirstProbe: true },
+                      }),
                   });
                 }
               }
@@ -2471,18 +2593,23 @@ export function useTerminalInitialization({
               `[TerminalPage] the holder sweep settled late; resuming ${resumable.length} ` +
                 `session(s) it had kept from a cold resume`,
             );
-            scheduleRecheckRerun(initPageId, resumable);
+            // The new scope of a re-minted page restores in full.
+            if (isLiveRun()) scheduleRecheckRerun(initPageId, resumable);
           });
         }
         for (const id of coldClaims) coldResumeGuard.current.release(id);
         // Re-runs scheduled while this run was in flight: one, now — or,
         // after an abort, a bounded retry for the ids it still owes.
-        settleRestoreRun(
-          rerun,
-          initPageId,
-          restoreAborted ? "aborted" : restoreDeferred ? "deferred" : "restored",
-          isDrainRerun,
-        );
+        // A stale run's queue state was forgotten when the page's new scope
+        // claimed it; settling here would end the NEW scope's run in flight.
+        if (isLiveRun()) {
+          settleRestoreRun(
+            rerun,
+            initPageId,
+            restoreAborted ? "aborted" : restoreDeferred ? "deferred" : "restored",
+            isDrainRerun,
+          );
+        }
       }
     })();
   }, [

@@ -7,10 +7,12 @@ import { STATE_BORDER_COLORS, ZONE_HEADER_HEIGHT_PX } from "./constants";
 import { isNonDurablePty, NON_DURABLE_TOOLTIP, NON_DURABLE_LABEL } from "../sessionDurability";
 import { TenantBadge } from "../TenantBadge";
 import { PendingMessagesBadge } from "../PendingMessagesBadge";
+import { HolderBadge } from "../HolderBadge";
 import { RemoteTabControls } from "../RemoteTabControls";
 import { useTerminalWindowActions } from "../useTerminalWindowActions";
 import { SessionInfoDropdown } from "../SessionInfoDropdown";
-import { TabTitle, useDisplayTitle } from "../displayTitle";
+import { useDisplayTitle, usePaneLabel } from "../displayTitle";
+import { PaneLabelText, TabPaneLabel } from "../PaneLabelView";
 import { zoneHeaderReserveClass, zoneHeaderToggleClass } from "./headerReserve";
 import { formatTotalOutput } from "./outputSize";
 
@@ -133,6 +135,10 @@ export function ZoneLabel({
   // the session title so `ai/find` by title resolves to this header; the
   // session binding rides as data attributes on the registered node.
   const displayTitle = useDisplayTitle(tab);
+  // Phase 4 (plan 2026-10-27-click-resume-forks-a-live-conversation-and-pane-
+  // titles-hide-its-identity): the visible header leads with the
+  // conversation's `<name> · <id8>`, with the OSC activity title secondary.
+  const paneLabelValue = usePaneLabel(tab);
   const headerSpec = zoneHeaderElementSpec(zoneIndex, displayTitle, tab.claudeSessionId);
   const { ref: headerRef } = useUIElement({
     id: headerSpec.id,
@@ -189,10 +195,13 @@ export function ZoneLabel({
         }`}
         style={{ backgroundColor: STATE_BORDER_COLORS[state] }}
       />
-      {/* `title` keeps the full name reachable when the header truncates it. */}
-      <span className="text-[10px] text-[#a9b1d6] truncate font-medium" title={displayTitle}>
-        {displayTitle}
-      </span>
+      {/* The name truncates; the `· <id8>` suffix never does. `title` keeps
+          both lines reachable when the header truncates them. */}
+      <PaneLabelText
+        label={paneLabelValue}
+        tabId={tab.id}
+        primaryClassName="text-[10px] text-[#a9b1d6] font-medium"
+      />
       {/* Truncates like the name (its `title` carries the full position), so a
           narrow zone keeps its toggles out from under the hover cluster. */}
       {position && (
@@ -221,6 +230,11 @@ export function ZoneLabel({
           <span className="truncate">{NON_DURABLE_LABEL}</span>
         </span>
       )}
+
+      {/* Plan 2026-11-24 D7: a pane that would not survive a runner upgrade
+          (in-process PTY, or a holder in the runner's cgroup) says so. Remote
+          and plan tabs have no local pane to ask about. */}
+      {tab.type !== "plan" && !tab.remote && <HolderBadge terminalId={tab.id} />}
 
       {/* F1 — which tenant this session is acting as. Self-hides on a
           single-tenant device, and when nothing names a tenant: no spawn
@@ -339,8 +353,8 @@ export function ZoneLabel({
                         className={`w-1.5 h-1.5 rounded-full shrink-0 ${tabState === "needs-input" ? "animate-pulse" : ""}`}
                         style={{ backgroundColor: STATE_BORDER_COLORS[tabState] }}
                       />
-                      <span className="text-[10px] truncate flex-1">
-                        <TabTitle tab={t} />
+                      <span className="text-[10px] flex-1 min-w-0">
+                        <TabPaneLabel tab={t} />
                       </span>
                       {assignedZone && !isCurrent && (
                         <span className="text-[8px] text-[#565f89]">

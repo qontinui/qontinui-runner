@@ -854,7 +854,14 @@ async fn publish_coord_credential_status(
         "device_id": device_uuid,
         "details": { "coord_credential": bag },
     });
-    if let Some(t) = tenant_id {
+    // ONE scope drives both the declared body tenant and the bearer: a default
+    // this device holds no usable credential for is `Unresolved` and declares
+    // nothing, rather than claiming a tenant the bearer cannot back.
+    let scope = crate::auth::TenantScope::for_bound_device_default(
+        tenant_id,
+        &crate::auth::device_holds_usable_binding,
+    );
+    if let Some(t) = scope.declared_tenant() {
         body["tenant_id"] = serde_json::json!(t);
     }
 
@@ -877,12 +884,9 @@ async fn publish_coord_credential_status(
     // the D2 degrade must not arm on a device-status publish. A non-default
     // slot miss then sends unauthenticated rather than presenting another
     // tenant's JWT (`auth::select_device_bearer`).
-    match crate::auth::attach_device_auth_for(
-        client.post(&url).json(&body),
-        crate::auth::TenantScope::for_device_default(tenant_id),
-    )
-    .send()
-    .await
+    match crate::auth::attach_device_auth_for(client.post(&url).json(&body), scope)
+        .send()
+        .await
     {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
@@ -5694,7 +5698,11 @@ fn derive_and_publish_legacy_posture(
     // A runner holding no credential at all (never paired, a guest tier) has
     // nothing an outage can take away, so it is not warned about one.
     let holds_credential = matches!(read, crate::secure_storage::StoredTokenRead::Present(_));
-    record_recovery_inventory(RecoveryInventory::read(auth_manager), holds_credential);
+    record_and_announce_recovery_inventory(
+        app,
+        RecoveryInventory::read(auth_manager),
+        holds_credential,
+    );
     let obs = legacy_slot_observation(read);
     if let Some(transition) =
         derive_and_publish_posture(&[obs], pins, chrono::Utc::now().timestamp())
@@ -5903,7 +5911,7 @@ pub(crate) async fn refresh_tenant_slots(
     // Before either posture publish below reads it, so the boot publish
     // already carries a missing-recovery warning (P2.3).
     // Tenant slots exist, so this runner holds (or held) a credential.
-    record_recovery_inventory(RecoveryInventory::read(auth_manager), true);
+    record_and_announce_recovery_inventory(app, RecoveryInventory::read(auth_manager), true);
     let mut health: Vec<TenantSlotHealthRow> = Vec::with_capacity(tenants.len());
     // Phase 1 of the coord-credential-posture plan: what each slot HELD when
     // this pass looked at it — `(tenant, exp, present, unknown)`, pushed
@@ -6878,9 +6886,18 @@ pub(crate) fn record_recovery_inventory(
     inventory: RecoveryInventory,
     holds_credential: bool,
 ) -> bool {
+    record_recovery_inventory_returning_previous(inventory, holds_credential).0
+}
+
+/// [`record_recovery_inventory`], also returning the pair it replaced, taken
+/// in the same swap so a concurrent recorder cannot hide a change.
+fn record_recovery_inventory_returning_previous(
+    inventory: RecoveryInventory,
+    holds_credential: bool,
+) -> (bool, Option<(RecoveryInventory, bool)>) {
     let previous = replace_recovery_inventory((inventory, holds_credential));
     if previous == Some((inventory, holds_credential)) {
-        return false;
+        return (false, previous);
     }
     let warn_now = holds_credential && inventory.needs_a_human_after_expiry();
     if warn_now {
@@ -6891,7 +6908,80 @@ pub(crate) fn record_recovery_inventory(
             inventory.missing().join(", ")
         );
     }
-    warn_now
+    (warn_now, previous)
+}
+
+/// Frontend NUDGE: the recovery warning ([`recovery_warning`]) changed —
+/// re-read it with the `get_recovery_warning` command. Carries the new value
+/// for logging only: an event emitted before its listener registered is lost,
+/// so the UI reads the command on mount too.
+///
+/// Its own event, not [`AUTONOMY_CREDENTIAL_DARK_EVENT`]: that one is about a
+/// credential that CANNOT answer, while this warning is shown while it still
+/// can (plan 2026-11-15-headless-runner-recovers-its-coord-credential-without-a-human,
+/// E2: "in the banner, before an outage").
+pub const AUTONOMY_RECOVERY_WARNING_EVENT: &str = "autonomy-recovery-warning";
+
+/// What the banner shows when a runner that holds a credential has no
+/// automatic recovery left. Wire shape of `get_recovery_warning`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryWarning {
+    /// The tokens of [`RecoveryInventory::missing`], e.g. `no_cognito_session`.
+    pub missing: Vec<&'static str>,
+    /// The operator-facing sentence.
+    pub message: String,
+}
+
+/// The sentence a [`RecoveryWarning`] carries.
+pub(crate) const RECOVERY_WARNING_MESSAGE: &str = "This runner holds neither a Cognito \
+     session nor a device machine key. Its credential works now, but if the runner is down for \
+     longer than the device-credential lifetime (~4 h) it cannot recover by itself: someone will \
+     have to sign in again. Signing in now stores a session it can recover with.";
+
+/// Pure: the warning for a recorded `(inventory, holds_credential)` pair.
+/// `None` unless the runner holds a credential AND both automatic recoveries
+/// are KNOWN absent — an UNKNOWN inventory never warns.
+pub(crate) fn recovery_warning_from(
+    inventory: &RecoveryInventory,
+    holds_credential: bool,
+) -> Option<RecoveryWarning> {
+    (holds_credential && inventory.needs_a_human_after_expiry()).then(|| RecoveryWarning {
+        missing: inventory.missing(),
+        message: RECOVERY_WARNING_MESSAGE.to_string(),
+    })
+}
+
+/// The warning for what the latest slot pass recorded, or `None` before the
+/// first pass (UNKNOWN shows nothing).
+pub fn recovery_warning() -> Option<RecoveryWarning> {
+    #[cfg(not(test))]
+    let recorded = *RECOVERY_INVENTORY.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    let recorded = RECOVERY_INVENTORY.with(std::cell::Cell::get);
+    recorded.and_then(|(inventory, holds)| recovery_warning_from(&inventory, holds))
+}
+
+/// [`record_recovery_inventory`], then nudge the UI when the
+/// [`recovery_warning`] it implies changed. `app: None` (hermetic tests,
+/// headless callers) records without emitting; the value stays readable
+/// through the command and `/health`.
+fn record_and_announce_recovery_inventory(
+    app: Option<&tauri::AppHandle>,
+    inventory: RecoveryInventory,
+    holds_credential: bool,
+) {
+    let (_, previous) = record_recovery_inventory_returning_previous(inventory, holds_credential);
+    let before = previous.and_then(|(inv, holds)| recovery_warning_from(&inv, holds));
+    let after = recovery_warning_from(&inventory, holds_credential);
+    if before == after {
+        return;
+    }
+    if let Some(app) = app {
+        if let Err(e) = app.emit(AUTONOMY_RECOVERY_WARNING_EVENT, &after) {
+            warn!("device_jwt_refresher: failed to emit {AUTONOMY_RECOVERY_WARNING_EVENT}: {e}");
+        }
+    }
 }
 
 /// The most recent MEASURED verdict, or `Unknown` before any tick measured one.
@@ -9033,6 +9123,7 @@ mod tenant_slot_refresh_tests {
 
     #[test]
     fn plan_refreshes_stale_but_valid_and_clears_fresh_or_dead() {
+        let _serialised = health_lock();
         let now = 1_000_000_000i64;
         // Opaque/undecodable → cannot be presented; clear and re-derive.
         assert_eq!(
@@ -9392,6 +9483,7 @@ mod tenant_slot_refresh_tests {
     /// authentication rejection qualifies.
     #[test]
     fn only_401_and_403_count_as_a_credential_rejection() {
+        let _serialised = health_lock();
         assert!(slot_refresh_is_credential_rejection(401));
         assert!(slot_refresh_is_credential_rejection(403));
         for status in [400u16, 404, 408, 409, 418, 429, 500, 502, 503, 504] {
@@ -9455,6 +9547,7 @@ mod tenant_slot_refresh_tests {
     /// historical block-until-kick (`None`).
     #[test]
     fn idle_wrong_tier_waits_bounded_only_when_slots_exist() {
+        let _serialised = health_lock();
         assert_eq!(idle_wrong_tier_wait(true), Some(REFRESH_CHECK_INTERVAL));
         assert_eq!(idle_wrong_tier_wait(false), None);
     }
@@ -9676,6 +9769,7 @@ mod tenant_slot_refresh_tests {
     /// upstream input exists to catch.
     #[test]
     fn a_future_exp_slot_that_coord_401s_reads_dark_not_live() {
+        let _serialised = health_lock();
         let now = 1_700_000_000i64;
         let obs = SlotObservation {
             tenant_id: Some("t".into()),
@@ -9771,6 +9865,7 @@ mod tenant_slot_refresh_tests {
     /// tells a user their sessions are broken.
     #[test]
     fn only_a_credential_attributed_401_counts_as_an_upstream_rejection() {
+        let _serialised = health_lock();
         assert_eq!(
             classify_upstream_verdict(401, r#"{"code":"token_expired"}"#),
             UpstreamVerdict::CredentialRejected
@@ -9862,6 +9957,7 @@ mod tenant_slot_refresh_tests {
     /// `/health`'s `coordMcpForwarder.canAnswer` reads this and nothing else.
     #[test]
     fn can_answer_flips_with_the_posture() {
+        let _serialised = health_lock();
         for p in [
             CoordCredentialPosture::Live,
             CoordCredentialPosture::Expiring,
@@ -9890,6 +9986,7 @@ mod tenant_slot_refresh_tests {
     /// to a posture-keyed rule.
     #[test]
     fn posture_notification_fires_once_per_transition_and_at_boot() {
+        let _serialised = health_lock();
         use CoordCredentialPosture as P;
         // Boot into a bad state IS a transition (DD2).
         assert!(should_notify_posture(None, P::Expired));
@@ -9938,6 +10035,7 @@ mod tenant_slot_refresh_tests {
     /// never-paired case, whose sessions also have no coord access.
     #[test]
     fn a_runner_holding_nothing_reads_absent() {
+        let _serialised = health_lock();
         let now = 1_700_000_000i64;
         assert_eq!(
             derive_coord_credential_posture(
@@ -9961,6 +10059,7 @@ mod tenant_slot_refresh_tests {
     /// posture describes what the runner holds now.
     #[test]
     fn a_healed_slot_reads_live_whatever_it_held_before() {
+        let _serialised = health_lock();
         let now = 1_700_000_000i64;
         let dead_then_healed = |outcome: TenantSlotOutcome| SlotObservation {
             tenant_id: None,
@@ -10007,6 +10106,7 @@ mod tenant_slot_refresh_tests {
     /// `exp` — it is dead, not fresh.
     #[test]
     fn an_opaque_slot_value_is_expired_not_live() {
+        let _serialised = health_lock();
         let now = 1_700_000_000i64;
         assert_eq!(
             derive_coord_credential_posture(
@@ -10049,6 +10149,7 @@ mod tenant_slot_refresh_tests {
     /// The `/health` wire shape — the field names the fleet's readers key on.
     #[test]
     fn posture_json_names_state_cause_and_can_answer() {
+        let _serialised = health_lock();
         let status = CoordCredentialStatus {
             posture: CoordCredentialPosture::Dark(DarkCause::UpstreamRejected),
             tenant_id: Some("t".into()),
@@ -10092,6 +10193,7 @@ mod tenant_slot_refresh_tests {
     /// (`crates/coord/src/jwt.rs`) and `crates/coord/src/auth.rs`.
     #[test]
     fn every_coord_credential_refusal_code_classifies_as_a_credential_rejection() {
+        let _serialised = health_lock();
         for code in [
             "token_expired",
             "token_invalid",
@@ -11062,6 +11164,7 @@ mod tenant_slot_refresh_tests {
     /// green.
     #[test]
     fn the_sweep_aborts_on_any_unmeasured_input_and_only_evicts_when_fully_measured() {
+        let _serialised = health_lock();
         use crate::auth::BindingTenantRead;
         use crate::session::tenant_pin::TenantPin;
         let a = tenant(0);
@@ -12312,6 +12415,7 @@ mod tenant_slot_refresh_tests {
     /// never once-then-silent.
     #[test]
     fn a_repeating_sweep_read_failure_is_re_announced_at_a_bounded_cadence() {
+        let _serialised = health_lock();
         assert!(!should_warn_sweep_join_failure(0));
         assert!(should_warn_sweep_join_failure(1), "the first failure warns");
         for n in 2..SWEEP_JOIN_FAILURE_REWARN_EVERY {
@@ -12341,6 +12445,7 @@ mod tenant_slot_refresh_tests {
         reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
     )]
     fn every_in_process_re_pair_path_retires_the_stale_rejection_streak() {
+        let _serialised = health_lock();
         for (file, item) in [
             ("src/commands/auth.rs", "async fn finalize_signed_in("),
             (
@@ -12451,6 +12556,7 @@ mod tenant_slot_refresh_tests {
     /// store's `Err` as UNKNOWN for the sweep.
     #[test]
     fn composed_sweep_inputs_keep_an_unreadable_slot_store_unknown() {
+        let _serialised = health_lock();
         let a = tenant(0);
         let unreadable = SweepInputs {
             tenant_slots: Err(anyhow::anyhow!("undecryptable store")),
@@ -12489,6 +12595,7 @@ mod tenant_slot_refresh_tests {
     /// above cannot notice.
     #[test]
     fn read_sweep_inputs_measures_the_bearer_set_from_disk_without_machine_json() {
+        let _serialised = health_lock();
         use crate::session::tenant_pin::TenantPin;
         let slot = tenant(1);
         let default_binding = tenant(2);
@@ -12636,6 +12743,7 @@ mod tenant_slot_refresh_tests {
     /// `.ok()?` erased.
     #[test]
     fn the_binding_read_separates_a_missing_file_from_an_unreadable_one() {
+        let _serialised = health_lock();
         use crate::auth::{default_binding_tenant_in, BindingTenantRead};
         let dir =
             std::env::temp_dir().join(format!("qontinui_binding_probe_{}", std::process::id()));
@@ -12779,6 +12887,7 @@ mod tenant_slot_refresh_tests {
     /// (`details #>> '{coord_credential,ok}' = 'false'`) selected nothing.
     #[test]
     fn the_published_bag_derives_ok_from_the_posture_and_dates_since_in_iso8601() {
+        let _serialised = health_lock();
         let fallback = coord_credential_health(Decision::Idle, None);
         assert!(fallback.ok, "the old authority says healthy…");
 
@@ -12889,6 +12998,7 @@ mod tenant_slot_refresh_tests {
     /// silently on the other side of the wire.
     #[test]
     fn iso8601_renders_a_z_terminated_second_precision_instant() {
+        let _serialised = health_lock();
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
     }
@@ -12986,6 +13096,7 @@ mod tenant_slot_refresh_tests {
         reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
     )]
     fn every_legacy_mint_in_this_file_retires_the_stale_rejection_streaks() {
+        let _serialised = health_lock();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/mcp/device_jwt_refresher.rs");
         let text = std::fs::read_to_string(&path).expect("read this file");
@@ -16778,6 +16889,47 @@ mod recovery_inventory_tests {
         assert!(record_recovery_inventory(NONE_HELD, true), "paired: warned");
         assert!(!record_recovery_inventory(NONE_HELD, true), "warned once");
         assert_eq!(recovery_inventory(), NONE_HELD);
+    }
+
+    #[test]
+    fn the_banner_warning_needs_a_held_credential_and_both_recoveries_known_absent() {
+        assert_eq!(recovery_warning_from(&NONE_HELD, false), None, "unpaired");
+        assert_eq!(
+            recovery_warning_from(&RecoveryInventory::UNKNOWN, true),
+            None,
+            "UNKNOWN never warns"
+        );
+        let cognito_held = RecoveryInventory {
+            cognito_session: Some(true),
+            ..NONE_HELD
+        };
+        assert_eq!(recovery_warning_from(&cognito_held, true), None);
+        let w = recovery_warning_from(&NONE_HELD, true).expect("a warning");
+        assert_eq!(
+            w.missing,
+            vec![MISSING_COGNITO_SESSION, MISSING_DEVICE_MACHINE_KEY]
+        );
+        let json = serde_json::to_value(&w).expect("serialises");
+        assert_eq!(
+            json["missing"],
+            serde_json::json!(["no_cognito_session", "no_device_machine_key"])
+        );
+        assert!(json["message"].as_str().is_some_and(|m| m.contains("~4 h")));
+    }
+
+    #[test]
+    fn the_recorded_inventory_drives_the_command_answer() {
+        // Thread-local under test, so this sequence is this test's alone.
+        record_and_announce_recovery_inventory(None, NONE_HELD, false);
+        assert_eq!(recovery_warning(), None, "unpaired: nothing to warn");
+        record_and_announce_recovery_inventory(None, NONE_HELD, true);
+        assert!(recovery_warning().is_some(), "paired with no recovery");
+        let key_held = RecoveryInventory {
+            device_machine_key: Some(true),
+            ..NONE_HELD
+        };
+        record_and_announce_recovery_inventory(None, key_held, true);
+        assert_eq!(recovery_warning(), None, "a machine key clears it");
     }
 
     #[test]

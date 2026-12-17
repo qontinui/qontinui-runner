@@ -39,7 +39,25 @@ import {
 // Every IPC read stays pending; the hook is mocked below, so nothing reads.
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(() => new Promise(() => {})) }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
-vi.mock("@qontinui/ui-bridge", () => ({ useUIElement: () => ({ ref: { current: null } }) }));
+// The stub records which ids are registered RIGHT NOW: a hook call registers
+// its id on mount and drops it on unmount, as the real hook's effect does.
+const registry = vi.hoisted(() => ({ live: new Map<string, number>() }));
+vi.mock("@qontinui/ui-bridge", async () => {
+  const { useEffect } = await import("react");
+  return {
+    useUIElement: ({ id }: { id: string }) => {
+      useEffect(() => {
+        registry.live.set(id, (registry.live.get(id) ?? 0) + 1);
+        return () => {
+          const n = (registry.live.get(id) ?? 1) - 1;
+          if (n <= 0) registry.live.delete(id);
+          else registry.live.set(id, n);
+        };
+      }, [id]);
+      return { ref: { current: null } };
+    },
+  };
+});
 
 // The hook's real return shape (`SessionInfoState & { refresh }`). Opening the
 // panel calls `state.refresh()`, so a mock without `refresh` throws on click.
@@ -64,6 +82,7 @@ let root: Root;
 
 beforeEach(() => {
   hook.refresh.mockClear();
+  registry.live.clear();
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -132,5 +151,28 @@ describe("SessionInfoDropdown row titles on the value span", () => {
     const span = valueSpan("terminal-session-info-recorded-zone-0");
     expect(span.textContent).toBe("Zone 4");
     expect(span.getAttribute("title")).toBe("Zone 4");
+  });
+});
+
+describe("SessionInfoDropdown panel registration", () => {
+  // Finding 7ab419d9: the panel's registration lived in the always-mounted
+  // dropdown, so a CLOSED panel stayed registered (0x0, no-layout) with no
+  // rows, and a reader taking "registered" as "open" read 404 for every row.
+  it("registers the panel id only while the panel is open", () => {
+    renderOpenPanel();
+    expect(registry.live.has("terminal-session-info-panel-0")).toBe(true);
+    expect(registry.live.has("terminal-session-info-account-0")).toBe(true);
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="terminal-session-info-trigger-0"]',
+    );
+    act(() => {
+      trigger?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(trigger?.getAttribute("aria-expanded")).toBe("false");
+    expect(registry.live.has("terminal-session-info-panel-0")).toBe(false);
+    expect(registry.live.has("terminal-session-info-account-0")).toBe(false);
+    // The trigger stays registered: it is mounted whether or not the panel is.
+    expect(registry.live.has("terminal-session-info-trigger-0")).toBe(true);
   });
 });

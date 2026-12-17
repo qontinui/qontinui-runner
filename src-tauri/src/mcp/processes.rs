@@ -209,9 +209,10 @@ pub async fn restart_process(
         .await
         .unwrap_or_else(|| id.clone());
     manager.restart_process(&resolved).await.map_err(|e| {
-        (
+        manager_error_to_envelope(
+            &e,
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("Failed to restart process: {}", e))),
+            "Failed to restart process",
         )
     })?;
 

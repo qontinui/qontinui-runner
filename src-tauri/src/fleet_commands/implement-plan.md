@@ -1459,7 +1459,9 @@ runtime bound: the `--max-runtime` cap with the owner's liveness UNKNOWN, or the
 `--max-runtime-hard` ceiling; not a coord verdict; re-`add` then `start`),
 `OWNER_GONE` (11 — the loop saw its owning session exit, go idle, or be closed or
 finished by coord, and RELEASED every row; Step 0.5's implement→ship net fires on
-exactly this).
+exactly this), `TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13 — `/resume-foreign`
+handed, or may have handed, the claims to a successor session: stop, never
+re-acquire).
 Anything but `LIVE` means the claim is **UNKNOWN, not held**.
 
 #### Refresh the agent token — (b) before every phase launch, (c) before every closeout write
@@ -3100,6 +3102,13 @@ launching the NEXT phase, run:
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
 
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) are an exception to what follows,
+and they outrank every verdict below: `/resume-foreign` handed (or, on 13, may
+have handed) this ledger's claims to a
+successor session, so this run's work now belongs to that session. **Stop** —
+do not re-acquire, re-`add` or `start` (that would set this run against its
+successor), and report the successor the verdict line names.
+
 `LIVE` (exit 0) is the only verdict that means the claims are held. `STALE`
 (3), `DEAD` (4), `STOLEN` (5), `LAPSED` (7), `EMPTY` (8), `MAX_RUNTIME` (9
 — the loop ended on its own runtime bound, not a coord verdict) and
@@ -3835,6 +3844,13 @@ pre-flight — i.e. at every phase boundary, not once per run — read the ledge
 ```bash
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
+
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) are an exception to what follows,
+and they outrank every verdict below: `/resume-foreign` handed (or, on 13, may
+have handed) this ledger's claims to a
+successor session, so this run's work now belongs to that session. **Stop** —
+do not re-acquire, re-`add` or `start` (that would set this run against its
+successor), and report the successor the verdict line names.
 
 `LIVE` (exit 0) is the only verdict under which the claims this run already
 holds — the Step 0.48 plan reserve included — are actually held. `STALE` (3),
@@ -6383,7 +6399,7 @@ time window, operator approval). (canonical spec: `_gate-registration` →
   `release_in_sync`, `branch_reapable`,
   `ref_exists`, `metric_threshold`, `time_elapsed`, `unit_ready`,
   `migration_at_head`, `infra_drift_clear`, `file_exists`, `content_matches`, `sql_count`,
-  `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`,
+  `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`, `allocation_available`,
   `schema_object_exists`, `alert_open`, `repo_intake`; plus — **exception cases only,
   see the Continuation bullet below** — an optional typed `continuation` or legacy
   `continuation_prompt` e.g. `run /implement-phase <stem> "Phase N"` for
@@ -6551,7 +6567,13 @@ time window, operator approval). (canonical spec: `_gate-registration` →
   SHAs so the gate rots open, gate `c14d103c` 2026-07-11; or anchor `unit_status`
   instead — **NOT `file_exists`, which is broken, see below**); wait-on-deploy →
   `deploy_healthy`; wait-on-CI → `ci_green`; burn-in / wait-N-days →
-  `time_elapsed`; metric condition → `metric_threshold` (explicit `labels` — e.g.
+  `time_elapsed`;
+  an isolation `wait` on allocate or `coord_explain_isolation_decision` →
+  `allocation_available` `{device_id, repo, build_required?, build_target?,
+  footprint?, footprint_confidence?, placement_dir?, settle_secs?, backstop_at?}`
+  replaying the refused request, continuation `target_device_id` = that device with `pin: "strict"` —
+  NEVER a bare `time_elapsed` re-check (procedure: `/implement-plan`'s
+  `isolation.mode` … `wait` arm); metric condition → `metric_threshold` (explicit `labels` — e.g.
   `coord_ci_runner_count` MUST filter `{status:"idle"}`); a vetted plan that is
   ready, dispatchable work → `unit_ready` `{work_unit_id, ready_status}` —
   transition the unit FIRST (one `→ vetted` call carrying an `independence`
@@ -6813,7 +6835,7 @@ instead of it.
   **Two things the response can say that are NOT "here is your path" — handle both:**
 
   1. **`worktrees[].worktree_path` is RELATIVE**, e.g. `agent-worktrees/<agent_id>/<repo>`. This is deliberate: coord runs on Linux/ECS and a host-absolute path would be meaningless to a Windows runner, so the consumer re-roots it. Re-root it under the runner's workspace root — `<runner-workspace-root>/<worktree_path>`, where `<runner-workspace-root>` is `data.resolved.workspace_root` from `GET http://127.0.0.1:9876/settings/paths`, falling back to the parent directory of the repo's primary checkout (from `git rev-parse --path-format=absolute --git-common-dir`) when that is null or the runner does not answer — and create the checkout there with the **branch coord reserved**: `git -C <repo> worktree add -b <worktrees[].branch> <absolute-path> <worktrees[].parent_sha>`. Use coord's branch verbatim — after `git ls-remote --heads origin 'refs/heads/<branch>'` prints no stdout line whose second field is string-equal to `refs/heads/<branch>` (read stdout only — stderr noise is not an answer — and compare exactly, since the query matches by path suffix and also returns `refs/heads/<anything>/refs/heads/<branch>`; a non-zero `ls-remote` exit or a stdout line that is not a ref line is UNKNOWN — do not materialise — never empty); an exact match is a STALE allocation whose branch holds someone's live work (do not materialise, re-POST, never `--force-with-lease` onto it). It was arbitrated against the `BranchName` claim so two agents declaring the same intent get distinct names.
-  2. **`isolation.mode` may be `shared_branch` or `wait`, not `worktree`.** That field is coord's disk/build-slot budget decision (`policies::isolation`). On `wait`, do not force a worktree — report the `reason` / `blocking_resource` (typically `build_slot` or `disk_or_slot`) and retry, or fall back to a single serialized phase. **Never honor `shared_branch` from a session**: it means "put this branch in the primary checkout", which only the runner's lease-taking materializer can do safely; coord now answers it only to a request carrying `accepts_shared_branch: true`, which no recipe here sends (plan `2026-09-10-coord-allocate-answers-shared-branch-to-callers-that-cannot-honor-it`, claude-config #874). If an older coord still answers it, create the ISOLATED worktree exactly as in item 1 and leave the primary checkout alone — the script does. Treating every `wait` as `worktree` re-creates the disk pressure the budget exists to prevent.
+  2. **`isolation.mode` may be `shared_branch` or `wait`, not `worktree`.** That field is coord's disk/build-slot budget decision (`policies::isolation`). On `wait`, do not force a worktree — report the `reason` / `blocking_resource` (typically `build_slot` or `disk_or_slot`) and retry, or fall back to a single serialized phase. **When the phase cannot run now and you hold it for later, the hold gate is `allocation_available`, never a bare `time_elapsed`** (plan `2026-11-05-coord-a-build-held-plan-re-gates-on-a-blind-timer-because-no-gate-predicate-watches-allocation-headroom`): a timer clears on the clock, so every clearance spawns a session that replays the same `wait`, writes no code, restamps the plan and re-gates — eleven in a row on 2026-11-05 — while a long timer adds hours of latency once a slot does free. Register ONE gate on this phase's anchor (`work_unit_id` + `phase_name`) whose predicate REPLAYS the refused request: `{"kind":"allocation_available","device_id":"<the device the allocate or coord_explain_isolation_decision answered wait for — this machine's>","repo":"<owner/name>","build_required":<as sent; omitted = false>,"build_target":"<as sent; omit for coord's shared default>","footprint":[<as sent, if any>],"footprint_confidence":"<as sent, if any>","placement_dir":"<as sent, if any>"}`. The wait arm of `allocate-worktree.sh` does NOT print the body it sent (coord's `request_echo` carries only `device_id`, `repos` and `intent`), so read the fields off the SAME command re-run with `--dry-run`, which prints `POST <url>` and the exact body and sends nothing — `placement_dir` above all: the script sends one on every run outside MSYS / Git Bash / Cygwin (the data-volume directory, else the resolved `agent-worktrees` directory), so copy it whatever volume it names, and an omitted `placement_dir` grades the workspace-root volume instead of the one that refused. The predicate names ONE `repo`; for a multi-repo allocate register one gate per requested repo on the same anchor — coord releases the continuation only once every one has cleared. Optionally add `settle_secs` (default 60, floored at 10: headroom must be read continuously that long, so a slot that frees for seconds during reclaim churn dispatches nothing) and `backstop_at` (RFC 3339; omitted, the register door fills now + 24 h; one in the past or more than seven days out is refused, and so is a `settle_secs` that cannot elapse before it). Send exactly what the refused request carried — `build_target`, `footprint` and `placement_dir` change which volume and which charge coord grades, so a replay that differs watches a different allocation than the one that will be retried. Attach the same `run_skill` continuation the hold would otherwise carry, with `target_device_id` = the predicate's `device_id` AND `pin: "strict"`: `target_device_id` alone is only a preference, and coord retargets it to a device the gate never graded, which then meets its own `wait` — the no-op session this gate exists to stop. A strict pin on a drained or offline device is held and delivered when the device returns, within the 7-day pending window. Do NOT pair it with a `time_elapsed` sibling on the same anchor — coord dispatches a continuation only once every blocking gate on the anchor has cleared, so a 24 h sibling would hold the release for 24 h; the backstop lives inside the predicate instead. What the verdicts mean: `open` while the replayed decision is `wait`; `cleared` once it has been anything else for `settle_secs`, or unconditionally at `backstop_at` (reason `backstop elapsed; headroom not observed` — the continuation then retries and may meet `wait` again, which is a lost race, not a regression); an unreadable or stale twin, a device that stopped reporting, or a host-memory read coord cannot grade yet stays `open` with an indeterminate reason and is **waited through to `backstop_at`** — the backstop, not an escalation, is what bounds the wait, so a device asleep overnight does not fail the gate. A `failed` `allocation_available` gate means a structural fault coord cannot heal by waiting (no device row, an undecodable device tenant): fix that, then register a fresh gate. A cleared gate reserves nothing — coord's dispatch makes only a best-effort no-build allocation for the continuation's repos — so the resumed run still allocates and still honours a `wait`. Pre-flight the predicate with `coord_check_gate_predicate` when unsure; `valid: false` naming an unrecognized kind means the coord answering you predates qontinui-coord#5058 and only then is a `time_elapsed` hold the fallback. **Never honor `shared_branch` from a session**: it means "put this branch in the primary checkout", which only the runner's lease-taking materializer can do safely; coord now answers it only to a request carrying `accepts_shared_branch: true`, which no recipe here sends (plan `2026-09-10-coord-allocate-answers-shared-branch-to-callers-that-cannot-honor-it`, claude-config #874). If an older coord still answers it, create the ISOLATED worktree exactly as in item 1 and leave the primary checkout alone — the script does. Treating every `wait` as `worktree` re-creates the disk pressure the budget exists to prevent.
 
   **Sibling build-dependency worktrees count.** The `qontinui-schemas` checkout a Rust phase needs to satisfy Cargo path deps must be allocated the same way, with the same `work_unit_id`. It is the nastiest class precisely because it belongs to *none* of the plan's declared repos — so even a "worktrees for this plan's repos" query misses it, and only the work-unit link reaches it.
 
