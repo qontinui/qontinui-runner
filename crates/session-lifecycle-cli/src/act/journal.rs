@@ -103,8 +103,9 @@ pub struct Journal {
     lock_wait: LockWait,
 }
 
-/// How a journal waits for its lock: the bound a waiter gives a holder, and
-/// the longest pause between two `try_lock` polls.
+/// How a journal waits for its lock: how long a waiter gives a holder that
+/// makes NO progress (the journal's size does not change), and the longest
+/// pause between two `try_lock` polls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LockWait {
     pub(crate) stall: std::time::Duration,
@@ -114,7 +115,7 @@ pub(crate) struct LockWait {
 impl Default for LockWait {
     fn default() -> Self {
         LockWait {
-            stall: LOCK_WAIT,
+            stall: LOCK_STALL,
             max_poll: std::time::Duration::from_millis(20),
         }
     }
@@ -171,7 +172,7 @@ impl Journal {
         detail: Value,
     ) -> Result<Entry, JournalError> {
         let mut f = self.open(Access::Append)?;
-        lock_exclusive(&f, self.lock_wait)?;
+        wait_for_lock(&f, self.lock_wait, File::try_lock)?;
         let result = (|| {
             let mut raw = Vec::new();
             f.read_to_end(&mut raw)?;
@@ -229,7 +230,7 @@ impl Journal {
             Ok(_) => {}
         }
         let mut f = self.open(Access::Read)?;
-        f.lock_shared()?;
+        wait_for_lock(&f, self.lock_wait, File::try_lock_shared)?;
         let mut raw = Vec::new();
         let r = f.read_to_end(&mut raw);
         let _ = f.unlock();
@@ -273,22 +274,44 @@ fn open_error(e: OpenRefused) -> JournalError {
     }
 }
 
-/// How long an append waits for another writer: a stuck lock holder must
-/// fail an actuator closed, never hang it mid-operation.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a waiter gives a lock holder that has stopped advancing the
+/// journal: a stuck live holder must fail an actuator closed, never hang it
+/// mid-operation. A DEAD holder needs no bound: the lock is the OS advisory
+/// lock (`flock` / `LockFileEx`), released with the process.
+const LOCK_STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn lock_exclusive(f: &File, wait: LockWait) -> Result<(), JournalError> {
-    let start = std::time::Instant::now();
+/// Poll `try_lock` (exclusive for an append, shared for a read) until it is
+/// granted. The bound is per hold, not total: every poll reads the file's
+/// size through the waiter's own handle, and a change resets the deadline, so
+/// a waiter behind a queue of writers that keep appending waits for them. It
+/// fails with the named error only after `wait.stall` with no advance. The
+/// size is metadata: the file's bytes are never read while waiting, because
+/// on Windows a read through another handle fails under a held `LockFileEx`
+/// range lock.
+fn wait_for_lock(
+    f: &File,
+    wait: LockWait,
+    try_lock: fn(&File) -> Result<(), std::fs::TryLockError>,
+) -> Result<(), JournalError> {
+    let size = || f.metadata().ok().map(|m| m.len());
+    let mut seen = size();
+    let mut deadline = std::time::Instant::now() + wait.stall;
+    let mut poll = std::time::Duration::from_millis(1);
     loop {
-        match f.try_lock() {
+        match try_lock(f) {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
-                if start.elapsed() >= wait.stall {
+                let now = size();
+                if now != seen {
+                    seen = now;
+                    deadline = std::time::Instant::now() + wait.stall;
+                } else if std::time::Instant::now() >= deadline {
                     return Err(JournalError::Io(
                         "journal lock held by another writer".into(),
                     ));
                 }
-                std::thread::sleep(wait.max_poll);
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(wait.max_poll);
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
@@ -674,6 +697,28 @@ pub(crate) mod tests {
         assert!(held >= 5, "the holder advanced the journal ({held} entries)");
         assert_eq!(e.seq, held + 1, "the waiter got the next seq");
         assert_eq!(r.entries.last().map(|e| e.seq), Some(e.seq));
+    }
+
+    #[test]
+    fn an_append_fails_closed_when_the_holder_stalls() {
+        let j = j("append-stall").with_lock_wait(short_stall());
+        let holder = hold_lock(
+            j.path().to_path_buf(),
+            std::time::Duration::from_secs(1),
+            false,
+        );
+        let jj = j.clone();
+        let started = std::time::Instant::now();
+        let r = within(std::time::Duration::from_secs(5), move || {
+            jj.append(1, "late", "waiter", None, None, json!({}))
+        });
+        let took = started.elapsed();
+        holder.join().expect("holder");
+        assert!(
+            matches!(&r, Err(JournalError::Io(m)) if m == "journal lock held by another writer"),
+            "an append behind a stalled holder fails closed, got {r:?}"
+        );
+        assert!(took < std::time::Duration::from_secs(1), "it failed in {took:?}");
     }
 
     #[test]
