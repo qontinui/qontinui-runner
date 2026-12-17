@@ -158,7 +158,9 @@ describe("useShellIntegration — a dialog on a page the operator is not viewing
   it("an open dialog is cancelled when its page becomes inactive, and says so", async () => {
     const notices: string[] = [];
     const notify = (m: string) => notices.push(m);
-    act(() => root.render(createElement(PageScope, { onHook: reportHook, isActive: true, notify })));
+    act(() =>
+      root.render(createElement(PageScope, { onHook: reportHook, isActive: true, notify })),
+    );
     const { outcome } = await clickIntoDialog();
     expect(hook!.resumeGatePrompt?.claudeSessionId).toBe(ID);
 
