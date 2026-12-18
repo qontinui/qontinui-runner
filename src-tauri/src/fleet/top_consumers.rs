@@ -511,7 +511,10 @@ mod tests {
     fn the_published_shape_is_the_d1_contract() {
         let t = rank(vec![e(7, 100)], 3, 1, TOP_CONSUMERS_MAX);
         let v = serde_json::to_value(&t).unwrap();
-        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        // Sorted: serde_json's map order depends on whether some crate in the
+        // graph enables `preserve_order`, which is not this contract.
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
         assert_eq!(
             keys,
             vec![
