@@ -351,16 +351,6 @@
         "xdotool"
       ],
       "reason": "Per-window `xdotool getwindowpid` / `getwindowname` follow-ups inside the user-triggered enumeration above; same one-pass-per-click lifetime."
-    },
-    {
-      "site": "src-tauri/src/wrappers/manager.rs::node_available",
-      "waits": [
-        "node"
-      ],
-      "reason_covers_waits": [
-        "node"
-      ],
-      "reason": "`node --version` with stdio nulled — a fail-fast startup precondition check for the wrapper install pipeline, run once before installs rather than on a schedule."
     }
   ]
 }

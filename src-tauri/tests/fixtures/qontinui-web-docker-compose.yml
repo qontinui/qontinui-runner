@@ -1,0 +1,12 @@
+# The services of qontinui-web's docker-compose.yml at commit 44d7cf105
+# (blob 8906f918) and the `ports` entries each one declares, copied verbatim;
+# everything else in that file is left out. Re-copy them when the web
+# compose's services or published ports change.
+services:
+  redis:
+    ports:
+      - "6379:6379"
+  object-store:
+    ports:
+      - "9000:9000"  # S3 API
+  object-store-init: {}

@@ -105,7 +105,7 @@ fn occluded_element(
 const SCREENSHOTS_SRC: &str = include_str!("screenshots.rs");
 const RELAY_SRC: &str = include_str!("relay.rs");
 const ELEMENTS_SRC: &str = include_str!("elements.rs");
-const MOD_SRC: &str = include_str!("mod.rs");
+const ROUTE_TABLE_SRC: &str = include_str!("sdk_route_table.rs");
 
 /// Normalise CRLF to LF before a source scrape.
 ///
@@ -915,15 +915,17 @@ fn resolve_stable_ref_reply_key_is_pinned_on_both_sides_of_the_boundary() {
 
 /// Where the SDK's `UI_BRIDGE_ROUTES` is expected to be, relative to
 /// `src-tauri/`. The literal is duplicated from
-/// `manifest_drift_tests::sdk_manifest_routes_are_exposed_by_runner` ON
-/// PURPOSE: if that test's path moves and this one's does not, one of the two
-/// goes red, which is the only way a path convention gets noticed at all.
+/// `sdk_route_table::SDK_TYPES_RELATIVE` (which
+/// `manifest_drift_tests::sdk_manifest_routes_are_exposed_by_runner` and
+/// `sdk_http_arm_routes` read through) ON PURPOSE: if that path moves and this
+/// one does not, one of the two goes red, which is the only way a path
+/// convention gets noticed at all.
 const SDK_TYPES_RELATIVE: &str = "../../ui-bridge/packages/ui-bridge/src/server/types.ts";
 
 /// A types.ts this test VALIDATES but never CONSUMES. It does not decide
-/// presence — `mod.rs` honours no override, so this guard reads the default
-/// path or the proxy is worthless — and its contents never reach the default
-/// read's assertions. What it does buy: wherever the variable is set, an
+/// presence — the manifest test honours no override, so this guard reads the
+/// default path or the proxy is worthless — and its contents never reach the
+/// default read's assertions. What it does buy: wherever the variable is set, an
 /// unreadable file, or one declaring no `UI_BRIDGE_ROUTES`, or one yielding
 /// 100 or fewer routes, fails the test — so a typo cannot sit there doing nothing.
 const SDK_TYPES_PATH_ENV: &str = "QONTINUI_UI_BRIDGE_SDK_TYPES";
@@ -979,7 +981,8 @@ fn sdk_sibling_checkout_is_present_and_parseable() {
     //
     // This test is a PROXY for a property of a different test: that
     // `sdk_manifest_routes_are_exposed_by_runner` in `mod.rs` did not take its
-    // silent-skip branch. `mod.rs` hardcodes the default path and honours no
+    // silent-skip branch. That test reads the default path
+    // (`sdk_route_table::SDK_TYPES_RELATIVE`) and honours no
     // override, so keying this guard on an override would let
     // `QONTINUI_UI_BRIDGE_SDK_TYPES=<any readable types.ts>` report "checked
     // something" while `mod.rs` skipped anyway — defeating the proxy in exactly
@@ -1146,28 +1149,28 @@ fn sdk_sibling_checkout_is_present_and_parseable() {
     );
 }
 
-/// The path literal above is duplicated from `mod.rs`'s
-/// `sdk_manifest_routes_are_exposed_by_runner`. Duplication is fine; SILENT
-/// duplication is not, and the asymmetry matters:
+/// The path literal above is duplicated from `sdk_route_table.rs`, which
+/// `mod.rs`'s `sdk_manifest_routes_are_exposed_by_runner` and the
+/// `sdk_http_arm_routes` checks read `UI_BRIDGE_ROUTES` through. Duplication is
+/// fine; SILENT duplication is not, and the asymmetry matters:
 ///
-/// * edit `mod.rs`'s path, not this one → this test reds. Fine.
-/// * edit THIS path, not `mod.rs`'s → `mod.rs` takes its silent-skip branch and
-///   **nothing reds**. That is precisely the vacuous green this module exists
-///   to abolish, reintroduced by a rename.
+/// * edit `sdk_route_table.rs`'s path, not this one → this test reds. Fine.
+/// * edit THIS path, not `sdk_route_table.rs`'s → those tests take their
+///   printed skip branch and **nothing reds**. That is precisely the vacuous
+///   green this module exists to abolish, reintroduced by a rename.
 ///
-/// So assert the two literals are still the same string. Scraping `mod.rs`
-/// rather than sharing a `const` keeps this fix inside this file — a peer holds
-/// unpushed commits on `mod.rs`, and a one-line module declaration is a
-/// cheaper thing to collide on than a new public item.
+/// So assert the two literals are still the same string, by scraping the file
+/// that holds the other one.
 #[test]
-fn the_sdk_path_literal_matches_the_one_mod_rs_scans() {
+fn the_sdk_path_literal_matches_the_one_sdk_route_table_reads() {
     assert!(
-        MOD_SRC.contains(SDK_TYPES_RELATIVE),
-        "mod.rs no longer contains the path literal `{SDK_TYPES_RELATIVE}` that \
-         this module also hardcodes. The two must move together: if only this \
-         file is updated, `sdk_manifest_routes_are_exposed_by_runner` silently \
-         skips against the old path and the SDK-vs-runner drift gate goes vacuous \
-         with nothing reporting it"
+        ROUTE_TABLE_SRC.contains(SDK_TYPES_RELATIVE),
+        "sdk_route_table.rs no longer contains the path literal \
+         `{SDK_TYPES_RELATIVE}` that this module also hardcodes. The two must \
+         move together: if only this file is updated, \
+         `sdk_manifest_routes_are_exposed_by_runner` and the \
+         `sdk_http_arm_routes` checks skip against the old path and the \
+         SDK-vs-runner drift gates go vacuous with nothing failing"
     );
 }
 

@@ -1820,6 +1820,18 @@ mod tests {
     use crate::provision_guard::test_support::assert_not_in_any_repo;
     use std::process::{Command, Stdio};
 
+    /// Ample for every fixture, so no CLI answer is a deadline UNKNOWN.
+    ///
+    /// Production `PROBE_BUDGET` is the 5 s wall a terminal spawn waits on,
+    /// and a loaded box can spend all of it creating processes (coord finding
+    /// `049b1203`: `linked_worktree` read `deadline: git probe budget 5s
+    /// spent`), so no test borrows it as an oracle. A test that means to
+    /// exercise a deadline passes its own short budget, and a test of the
+    /// production wall calls `probe()` and is named on an allowlist in
+    /// `no_test_borrows_the_production_probe_budget`. A test `git` that truly
+    /// hangs is still killed, at this deadline.
+    pub(super) const TEST_PROBE_BUDGET: Duration = Duration::from_secs(120);
+
     /// Run git in `dir` with no dependence on the user's global hooks or
     /// signing config.
     pub(super) fn git(dir: &Path, args: &[&str]) -> String {
@@ -1903,7 +1915,7 @@ mod tests {
     }
 
     pub(super) fn line_for(dir: &Path) -> String {
-        probe_with(dir, OsStr::new("git"), PROBE_BUDGET, None).render_line()
+        probe_with(dir, OsStr::new("git"), TEST_PROBE_BUDGET, None).render_line()
     }
 
     fn provision_both(claude: &Path) {
@@ -2160,7 +2172,7 @@ mod tests {
     fn a_corpus_outside_its_toplevel_is_outside_work_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let elsewhere = tempfile::tempdir().expect("tempdir");
-        let git = Git::new(OsStr::new("git"), PROBE_BUDGET);
+        let git = Git::new(OsStr::new("git"), TEST_PROBE_BUDGET);
         let checkout = repo_at(elsewhere.path(), Probe::Measured(vec![]));
         assert_eq!(
             counts(&git, tmp.path(), &checkout),
@@ -2173,7 +2185,7 @@ mod tests {
         // Not a repository, so `git ls-files` exits non-zero.
         let tmp = tempfile::tempdir().expect("tempdir");
         assert_not_in_any_repo(tmp.path());
-        let git = Git::new(OsStr::new("git"), PROBE_BUDGET);
+        let git = Git::new(OsStr::new("git"), TEST_PROBE_BUDGET);
         let checkout = repo_at(tmp.path(), Probe::Unknown("git status failed".to_string()));
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         assert_eq!(
@@ -2189,7 +2201,7 @@ mod tests {
         let corpus = tmp.path().join(".claude");
 
         let nowhere = tmp.path().join("no-such-git");
-        let git = Git::new(nowhere.as_os_str(), PROBE_BUDGET);
+        let git = Git::new(nowhere.as_os_str(), TEST_PROBE_BUDGET);
         assert_eq!(
             counts(&git, &corpus, &checkout),
             "stamped-tracked=UNKNOWN(git-unavailable) dirty-bundle=0"
@@ -2253,7 +2265,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         let nowhere = tmp.path().join("no-such-git");
-        let line = probe_with(tmp.path(), nowhere.as_os_str(), PROBE_BUDGET, None).render_line();
+        let line =
+            probe_with(tmp.path(), nowhere.as_os_str(), TEST_PROBE_BUDGET, None).render_line();
         assert!(
             line.contains("[checkout: UNKNOWN (git unavailable)]"),
             "{line}"
@@ -2472,8 +2485,13 @@ mod tests {
         let body = "---\ndescription: canonical moved ahead of the build\n---\n# body\n";
         let corpus = canonical_corpus_with(name, body, CANON_SHA);
         let tmp = served_one("canonical", Some(CANON_SHA.get(..12).unwrap()), body);
-        let line =
-            probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, Some(&corpus)).render_line();
+        let line = probe_with(
+            tmp.path(),
+            OsStr::new("git"),
+            TEST_PROBE_BUDGET,
+            Some(&corpus),
+        )
+        .render_line();
         assert!(
             line.contains(&format!(
                 "[bundle: 0/{} identical-to-build {BUILD_SHA} stamped=1 stamped-tracked=n/a \
@@ -2489,8 +2507,13 @@ mod tests {
         let path = tmp.path().join(format!(".claude/commands/{name}.md"));
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{text}edited\n")).unwrap();
-        let line =
-            probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, Some(&corpus)).render_line();
+        let line = probe_with(
+            tmp.path(),
+            OsStr::new("git"),
+            TEST_PROBE_BUDGET,
+            Some(&corpus),
+        )
+        .render_line();
         assert!(
             line.contains("identical-to-source 0/1 unverifiable=0]"),
             "{line}"
@@ -2505,8 +2528,13 @@ mod tests {
         // different generation: identity is never inferred across snapshots.
         let corpus = canonical_corpus_with(name, body, CANON_SHA);
         let tmp = served_one("canonical", Some("0123456789ab"), body);
-        let line =
-            probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, Some(&corpus)).render_line();
+        let line = probe_with(
+            tmp.path(),
+            OsStr::new("git"),
+            TEST_PROBE_BUDGET,
+            Some(&corpus),
+        )
+        .render_line();
         assert!(line.contains("canonical@abcdef012345 1 fetched"), "{line}");
         assert!(
             line.contains("identical-to-source 0/0 unverifiable=1]"),
@@ -2514,7 +2542,7 @@ mod tests {
         );
 
         // With no snapshot loaded at all, the same file is unverifiable too.
-        let line = probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, None).render_line();
+        let line = probe_with(tmp.path(), OsStr::new("git"), TEST_PROBE_BUDGET, None).render_line();
         assert!(
             line.contains("served: canonical@unloaded 1, builtin 0"),
             "{line}"
@@ -3138,6 +3166,221 @@ mod tests {
     #[test]
     fn no_rendered_value_can_close_a_token_early() {
         assert_eq!(clean("a]b[c\nd"), "a)b(c d");
+    }
+
+    #[test]
+    fn the_test_budget_is_ample_and_the_production_budget_is_unchanged() {
+        assert_eq!(
+            PROBE_BUDGET,
+            Duration::from_secs(5),
+            "PROBE_BUDGET is the wall every terminal spawn waits on: changing it \
+             changes each spawn's worst case, so move this pin only with that decision"
+        );
+        assert_eq!(
+            TEST_PROBE_BUDGET,
+            Duration::from_secs(120),
+            "TEST_PROBE_BUDGET must stay ample: a short one turns every test that \
+             asks git for an answer into a deadline UNKNOWN on a loaded box \
+             (coord finding 049b1203)"
+        );
+    }
+
+    /// One use of the production probe budget (kind 1) or call of a
+    /// production probe entry point (kind 2), found by [`budget_hits`].
+    #[derive(Debug)]
+    struct BudgetHit {
+        file: &'static str,
+        line: usize,
+        func: String,
+        kind: u8,
+    }
+
+    fn is_ident(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// The name of the fn a CODE line (comments and literals already
+    /// removed) defines, if it defines one.
+    fn fn_named_on(code: &str) -> Option<String> {
+        let mut words = code.split_whitespace().skip_while(|word| {
+            matches!(
+                *word,
+                "pub" | "pub(crate)" | "pub(super)" | "async" | "const" | "unsafe"
+            )
+        });
+        if words.next()? != "fn" {
+            return None;
+        }
+        let name: String = words.next()?.chars().take_while(|c| is_ident(*c)).collect();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Whether `needle` occurs in `code` with an identifier boundary before
+    /// it and, when `bounded_after`, after it too.
+    fn has_token(code: &str, needle: &str, bounded_after: bool) -> bool {
+        code.match_indices(needle).any(|(at, _)| {
+            let before = code.get(..at).and_then(|head| head.chars().next_back());
+            let after = code
+                .get(at + needle.len()..)
+                .and_then(|tail| tail.chars().next());
+            !before.is_some_and(is_ident) && !(bounded_after && after.is_some_and(is_ident))
+        })
+    }
+
+    /// Every hit in `text` at or after line `from_line` (1-based), each
+    /// attributed to the innermost fn open on that line (`<module>` outside
+    /// every fn), plus the name of every fn seen from `from_line` on. The
+    /// text is read as CODE through the binary's one code-only lexer, so no
+    /// comment or literal (this scan's own patterns included) is ever a hit.
+    fn budget_hits(
+        file: &'static str,
+        text: &str,
+        from_line: usize,
+    ) -> (Vec<BudgetHit>, Vec<String>) {
+        use crate::process_helpers::code_lexer::{code_only_from, Lex};
+        const TOKEN: &str = "PROBE_BUDGET";
+        const ENTRY_CALLS: [&str; 3] = ["probe(", "probe_start(", "probe_async("];
+        let mut lex = Lex::Code;
+        let mut open: Vec<(String, usize)> = Vec::new();
+        let mut hits = Vec::new();
+        let mut fns = Vec::new();
+        for (index, raw) in text.lines().enumerate() {
+            let line = index + 1;
+            let indent = raw.len() - raw.trim_start().len();
+            let code = code_only_from(raw, &mut lex);
+            if let Some(name) = fn_named_on(code.trim()) {
+                open.retain(|(_, at)| *at < indent);
+                open.push((name.clone(), indent));
+                if line >= from_line {
+                    fns.push(name);
+                }
+            } else if code.trim() == "}" && open.last().is_some_and(|(_, at)| *at == indent) {
+                open.pop();
+                continue;
+            }
+            if line < from_line {
+                continue;
+            }
+            let func = open
+                .last()
+                .map_or_else(|| "<module>".to_string(), |(name, _)| name.clone());
+            if has_token(&code, TOKEN, true) {
+                hits.push(BudgetHit {
+                    file,
+                    line,
+                    func: func.clone(),
+                    kind: 1,
+                });
+            }
+            if ENTRY_CALLS.iter().any(|call| has_token(&code, call, false)) {
+                hits.push(BudgetHit {
+                    file,
+                    line,
+                    func,
+                    kind: 2,
+                });
+            }
+        }
+        (hits, fns)
+    }
+
+    /// The scan over the served-corpus test code: `served_corpus` (its own
+    /// text, from the `mod tests {` line on) and `git2_parity.rs` whole.
+    fn scan_served_corpus_tests(served_corpus: &str) -> (Vec<BudgetHit>, Vec<String>) {
+        let from_line = served_corpus
+            .lines()
+            .position(|line| line == "mod tests {")
+            .expect("served_corpus.rs has a `mod tests {` line")
+            + 1;
+        let (mut hits, mut fns) = budget_hits("served_corpus.rs", served_corpus, from_line);
+        let (parity_hits, parity_fns) = budget_hits(
+            "served_corpus/git2_parity.rs",
+            include_str!("served_corpus/git2_parity.rs"),
+            1,
+        );
+        hits.extend(parity_hits);
+        fns.extend(parity_fns);
+        (hits, fns)
+    }
+
+    /// Every hit no allowlist holds, as `file:line (fn)`.
+    fn budget_offenders(hits: &[BudgetHit]) -> Vec<String> {
+        // Kind 1: the production budget is the unit under test.
+        const PRODUCTION_BUDGET_ALLOWED: [&str; 2] = [
+            "probe_returns_inside_its_wall",
+            "the_test_budget_is_ample_and_the_production_budget_is_unchanged",
+        ];
+        // Kind 2: the production entry point, its wall or its memo is the unit
+        // under test (`memo_agrees_within_window` reaches the memo only through
+        // `probe()`).
+        const PRODUCTION_ENTRY_ALLOWED: [&str; 2] =
+            ["memo_agrees_within_window", "probe_returns_inside_its_wall"];
+        hits.iter()
+            .filter(|hit| {
+                let allowed = if hit.kind == 1 {
+                    PRODUCTION_BUDGET_ALLOWED
+                } else {
+                    PRODUCTION_ENTRY_ALLOWED
+                };
+                !allowed.contains(&hit.func.as_str())
+            })
+            .map(|hit| format!("{}:{} ({})", hit.file, hit.line, hit.func))
+            .collect()
+    }
+
+    /// Finding 049b1203: `line_for` probed with the production 5 s budget, and
+    /// a loaded box spent it creating processes. No served-corpus test may
+    /// borrow that budget, or reach it through a production entry point,
+    /// unless an allowlist below names it as the unit under test.
+    #[test]
+    fn no_test_borrows_the_production_probe_budget() {
+        let served_corpus = include_str!("served_corpus.rs");
+        let (hits, fns) = scan_served_corpus_tests(served_corpus);
+        let offenders = budget_offenders(&hits);
+        assert!(
+            offenders.is_empty(),
+            "these served-corpus tests use the production probe budget or call a \
+             production probe entry point; under load that 5 s can be spent creating \
+             processes, and the test then reads a deadline UNKNOWN (coord finding \
+             049b1203). Use `TEST_PROBE_BUDGET`, or an explicit short budget for a test \
+             of the deadline itself; only a test OF the production wall belongs on an \
+             allowlist in this test:\n{}",
+            offenders.join("\n")
+        );
+
+        // Vacuity: the scan read both files and its matcher can match.
+        for name in ["line_for", "parity_git"] {
+            assert!(
+                fns.iter().any(|f| f == name),
+                "the scan never saw `fn {name}`"
+            );
+        }
+        assert!(
+            hits.iter()
+                .any(|hit| hit.kind == 1 && hit.func == "probe_returns_inside_its_wall"),
+            "the scan found no allowlisted use of the production budget, so it reads nothing"
+        );
+        assert!(
+            hits.iter()
+                .any(|hit| hit.kind == 2 && hit.func == "memo_agrees_within_window"),
+            "the scan found no allowlisted production entry call, so it reads nothing"
+        );
+
+        // Negative control: the exact regression must go red.
+        let ample = concat!("probe_with(dir, OsStr::new(\"git\"), TEST_", "PROBE_BUDGET");
+        let production = concat!("probe_with(dir, OsStr::new(\"git\"), ", "PROBE_BUDGET");
+        assert_eq!(
+            served_corpus.matches(ample).count(),
+            1,
+            "the negative control's search string must name `line_for`'s budget exactly once"
+        );
+        let mutant = served_corpus.replacen(ample, production, 1);
+        assert_ne!(mutant, served_corpus);
+        let mutant_offenders = budget_offenders(&scan_served_corpus_tests(&mutant).0);
+        assert!(
+            mutant_offenders.iter().any(|o| o.ends_with("(line_for)")),
+            "a `line_for` that borrows the production budget was not reported: {mutant_offenders:?}"
+        );
     }
 }
 

@@ -76,6 +76,7 @@ mod capability_manifest;
 mod check_executor;
 mod check_generation;
 mod ci_node;
+mod claim_auth; // Which credential a coord claim write presents (plan 2026-10-15-main-merge-claims-are-takeable-by-any-caller Phase 4a)
 mod claude_accounts;
 mod claude_cli_spawn;
 mod claude_cli_update;
@@ -381,6 +382,7 @@ mod ui_bridge_plugin;
 mod ui_error;
 mod ui_ping;
 mod ui_thread_probe;
+mod unattended_spawn_gate; // Plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box Phase 2 — pace + hold unattended PTY spawns
 mod unified_ai_session;
 mod unified_workflow_executor;
 mod unified_workflows;
@@ -804,6 +806,39 @@ pub(crate) mod test_env {
             path,
             path_source,
         )
+    }
+}
+
+/// Marks this bin test binary as a test process at load time, before any test
+/// runs, so `auth::AuthManager` never reaches the developer's real OS keychain
+/// (Windows Credential Manager, macOS Keychain, Secret Service) from a unit
+/// test — whether or not the run set `QONTINUI_DISABLE_KEYCHAIN`. The test
+/// below fails if the hook did not run, so a linker that dropped it cannot
+/// silently re-open the keychain. Plan
+/// `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
+#[cfg(test)]
+mod bin_keychain_test_guard {
+    // While this bin compiles its own `mod auth;`, the test binary holds TWO
+    // copies of the marker: this crate's and the linked lib's, which bin code
+    // reaches through `qontinui_runner_lib::auth` (e.g. `credential_helper`,
+    // `coord_http`). Mark both. Once the bin re-exports the lib's module the
+    // two paths name one static and the second call is a no-op.
+    #[ctor::ctor]
+    unsafe fn deny_os_keychain_in_tests() {
+        crate::auth::deny_os_keychain_for_this_test_process();
+        qontinui_runner_lib::auth::deny_os_keychain_for_this_test_process();
+    }
+
+    #[test]
+    fn this_test_binary_is_marked_before_any_test_runs() {
+        assert!(
+            crate::auth::os_keychain_denied_for_this_test_process(),
+            "the load-time hook did not run: AuthManager could reach the real OS keychain"
+        );
+        assert!(
+            qontinui_runner_lib::auth::os_keychain_denied_for_this_test_process(),
+            "the linked lib's AuthManager is not marked: bin code reaching it could hit the keychain"
+        );
     }
 }
 
@@ -3821,6 +3856,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_grid_search,
             commands::terminal::terminal_grid_text,
             commands::terminal::terminal_list,
+            commands::terminal::terminal_holder_states,
             commands::terminal::terminal_migrate_session_account,
             commands::terminal::terminal_report_tree_reset,
             commands::terminal::terminal_report_bridge_registration_failure,

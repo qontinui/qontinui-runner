@@ -13,14 +13,15 @@
 //! date.
 //!
 //! **Every actuator is journal-then-lease.** Its intent is fsynced before the
-//! lease is asked for, and the lease door does not exist on any running build
-//! yet (Phase 26): [`doors::AbsentDoors`] refuses with `door_absent`, so until
-//! it is built no `--act` of this crate writes to a pane.
+//! lease is asked for, and the lease is coord's session-scope lease (Phase 26,
+//! served; [`crate::coord::lease::CoordLease`]): no grant, no pane write. A
+//! grant covers one pane until a margin before coord's expiry.
 
 pub mod backstop;
 pub mod doors;
 pub mod exit;
 pub mod journal;
+pub mod pane_lock;
 pub mod paste;
 pub mod remedy;
 pub mod residue;

@@ -312,8 +312,9 @@ const MODIFIER_FIELD_ROSTER: Record<string, string> = {
  * No per-file note is required here — a note on `item.key` in a list would
  * be noise, and the tier that demands justification is tier 1.
  *
- * Seventeen `*.test.ts` files are on this tier since the walk stopped
- * skipping them. That is not noise to be filtered back out: a test file reads
+ * `*.test.ts` files are on this tier since the walk stopped skipping them
+ * (count them in the roster below; a count written here goes stale with the
+ * next test file). That is not noise to be filtered back out: a test file reads
  * `key` for the same reasons app code does, and one that grows a chord claim
  * is a claimant like any other. The class was skipped, and skipping it is
  * what let `index.html` and every `.js` file be skipped too.
@@ -406,6 +407,7 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/terminal/LaunchMenu.tsx",
   "components/terminal/OutputSearchBar.tsx",
   "components/terminal/PromptModal.tsx",
+  "components/terminal/ResumeLiveDialog.tsx",
   "components/terminal/SessionCard.tsx",
   "components/terminal/SessionInfoDropdown.tsx",
   "components/terminal/SessionReviewPanel.tsx",
@@ -523,6 +525,7 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "hooks/ui-bridge-events/recoveryScope.test.ts",
   "hooks/ui-bridge-events/recoveryScope.ts",
   "hooks/ui-bridge-events/textActionRequests.ts",
+  "hooks/ui-bridge-events/useAISearchEvents.assertBatch.test.ts",
   "hooks/ui-bridge-events/useAISearchEvents.ts",
   "hooks/ui-bridge-events/useControlEvents.ts",
   "hooks/ui-bridge-events/useDesignEvents.test.ts",

@@ -34,28 +34,113 @@ pub struct Registry {
 /// over it reads as absent (UNKNOWN), never truncated.
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Read a regular file the path still names once opened. A symlink, a
-/// directory or a FIFO, or a path swapped between the check and the open
-/// (TOCTOU: compared by device and inode on unix), reads as `None`: these
-/// files live in user-writable directories, and a planted link must not turn
-/// a read into a read of something else, or into a block on a FIFO.
-pub fn read_regular(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
-        return None;
+/// Why [`open_regular`] gave no handle.
+#[derive(Debug)]
+pub enum OpenRefused {
+    /// The open itself failed (absent, permission, ...).
+    Io(std::io::Error),
+    /// The path is a symlink, a reparse point, a FIFO, a directory or anything
+    /// else that is not a regular file, or it was swapped between the open and
+    /// the comparison.
+    Unsafe(&'static str),
+}
+
+impl std::fmt::Display for OpenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenRefused::Io(e) => write!(f, "{e}"),
+            OpenRefused::Unsafe(why) => f.write_str(why),
+        }
     }
-    let f = fs::File::open(path).ok()?;
-    let handle = f.metadata().ok()?;
-    if !handle.is_file() || handle.len() > MAX_READ_BYTES {
-        return None;
+}
+
+/// Open `path` with `opts` and prove the handle is the regular file the path
+/// names. The one hardened open of this crate: [`read_regular`], the journal
+/// and the per-pane lock all go through it.
+///
+/// On unix the file is OPENED FIRST, with `O_NOFOLLOW | O_NONBLOCK`, and only
+/// the open handle is judged (`fstat`), then its device and inode are compared
+/// with what the path names now (TOCTOU): a check on the name before the open
+/// cannot stop a FIFO swapped in after the check from blocking the open for
+/// ever, while a non-blocking open of a FIFO returns at once and its handle is
+/// then refused as not a regular file. A symlink fails the open (`ELOOP`).
+///
+/// Elsewhere no FIFO can block an open, and a symlink or reparse point is
+/// refused BY NAME before the open (the window that remains is an open of a
+/// swapped regular file, which the handle's own `is_file` still bounds).
+pub fn open_regular(path: &Path, opts: &mut fs::OpenOptions) -> Result<fs::File, OpenRefused> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    refuse_link_by_name(path)?;
+    let f = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(OpenRefused::Unsafe("the path is a symlink"))
+        }
+        Err(e) => return Err(OpenRefused::Io(e)),
+    };
+    let handle = f.metadata().map_err(OpenRefused::Io)?;
+    if !handle.is_file() {
+        return Err(OpenRefused::Unsafe(
+            "the opened handle is not a regular file",
+        ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let named = fs::symlink_metadata(path).ok()?;
-        if (named.dev(), named.ino()) != (handle.dev(), handle.ino()) {
-            return None;
+        let named = fs::symlink_metadata(path).map_err(OpenRefused::Io)?;
+        if !named.file_type().is_file()
+            || (named.dev(), named.ino()) != (handle.dev(), handle.ino())
+        {
+            return Err(OpenRefused::Unsafe(
+                "the path no longer names the opened file",
+            ));
         }
+    }
+    Ok(f)
+}
+
+/// A path that exists and is a symlink, a reparse point (Windows junctions
+/// and mount points included) or not a regular file is refused by name. An
+/// absent path passes: the open creates it or fails on its own.
+#[cfg(not(unix))]
+fn refuse_link_by_name(path: &Path) -> Result<(), OpenRefused> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(OpenRefused::Io(e)),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(OpenRefused::Unsafe("the path is a reparse point"));
+        }
+    }
+    if !m.file_type().is_file() {
+        return Err(OpenRefused::Unsafe(
+            "the path is a symlink or not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// Read a regular file the path still names once opened ([`open_regular`]).
+/// A symlink, a directory or a FIFO, or a path swapped between the open and
+/// the comparison, reads as `None`: these files live in user-writable
+/// directories, and a planted link must not turn a read into a read of
+/// something else, or into a block on a FIFO.
+pub fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let f = open_regular(path, fs::OpenOptions::new().read(true)).ok()?;
+    if f.metadata().ok()?.len() > MAX_READ_BYTES {
+        return None;
     }
     let mut buf = Vec::new();
     f.take(MAX_READ_BYTES + 1).read_to_end(&mut buf).ok()?;
@@ -184,6 +269,31 @@ mod tests {
         fs::write(d.join("secret"), "{\"captured_at_ms\":1,\"payload\":{}}").expect("w");
         symlink(d.join("secret"), d.join("s9.jsonl")).expect("link");
         assert!(last_stop(&d, "s9").is_none());
+    }
+
+    /// The open itself must not block on a FIFO: no name check stands before
+    /// it, so a FIFO swapped in after any such check would otherwise hang
+    /// the read for ever. Run on a thread so a regression fails, not hangs.
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_fifo_returns_at_once_and_reads_as_absent() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmp("fifo");
+        let fifo = d.join("1234.json");
+        let c = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+        // SAFETY: a valid NUL-terminated path; mkfifo touches nothing else.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_regular(&p));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("read_regular blocked on a FIFO (the open must be O_NONBLOCK)");
+        assert_eq!(got, None, "a FIFO is not a regular file");
+        assert!(read_registry(&d, 1234, Some(1)).is_none());
     }
 
     #[test]

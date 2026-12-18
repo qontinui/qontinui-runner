@@ -80,10 +80,70 @@
 # classification -- it contains coord_report_status, a write -- and coord
 # serves no MCP readOnlyHint annotation. When coord does annotate its tools,
 # that annotation becomes the single source and this file goes away.
+#
+# ADDED 2026-12-09, each confirmed a pure read from its live tools/list
+# description AND its handler at qontinui-coord origin/main 49ff02b27 (paths
+# under crates/coord/src): the handler, the core it calls and that core's call
+# graph, read for INSERT / UPDATE / DELETE / ON CONFLICT / ensure_*, SQL held in
+# consts included. The weekly operator-absence snapshot (the operator-absence
+# ledger's snapshots/take_snapshot.py) reads all five through
+# `coord-revive.sh call`; unlisted, each was classed a write and refused unsent
+# (exit 8) wherever the expected tenant could not be settled on a device not
+# proven single-tenant, or differed from the acting one.
+#   coord_project_state ("Read-only") -- handler mcp/tools.rs:59276-59298 ->
+#     project_state::project_state (project_state.rs:3002-3022, behind a 20 s
+#     in-process memo) -> project_state_with (:3025-3076). The module's one
+#     statement that is not a SELECT is `SET LOCAL jit = off` around the
+#     class-split SELECT (query_without_jit, :524-534). Its initiative read is
+#     prompt_documents::get_document (prompt_documents.rs:5309-5327), one
+#     SELECT: the seed INSERT and policy-read record that keep
+#     coord_get_prompt_document ABSENT live in that tool's handler, not here.
+#     Its merge-train arm is compute_train_health_with_authority
+#     (pr_merge/train_health.rs:8298-8470), coord_query_train_health's own
+#     core. Beyond SELECTs, that core can kick a detached git fetch of
+#     coord's on-disk mirror (expected_checks.rs:600, via the open-PR backlog
+#     read at pr_merge/mod.rs:9745) -- coord's cache, not a row.
+#   coord_work_unit_overview -- handler mcp/tools.rs:59188-59199 ->
+#     work_unit_registry::work_unit_overview (work_unit_registry.rs:3118-3134)
+#     -> tally_work_units_by_status (:2883-2910), one SELECT ... GROUP BY
+#     status. The derive-mode writer its description names is
+#     work_unit_derive_worker's; this path only reads the mode from the env
+#     (DeriveMode::from_env, work_unit_derive_worker.rs:309-314).
+#   coord_sessions_unfinished ("Read-only") -- handler
+#     mcp/session_resume_tools.rs:124-156 -> session_unfinished::unfinished_body
+#     (session_unfinished.rs:445-613): five SELECTs (:270, :312, :317, :330,
+#     :345) and an information_schema probe memoized in process. The file's
+#     writes (:632, :688, :893) are the POST finish / resume-attempt doors.
+#   coord_session_census ("Read-only") -- handler mcp/tools.rs:34388-34418 ->
+#     session_census::load_census (session_census.rs:2017-2178), SELECTs only,
+#     plus runner_page::read_placements_pooled (session_card/runner_page.rs:324)
+#     -> read_placements (:268-316, one SELECT). The file's writes (:371-435)
+#     are store_census, the runner's POST ingest. Its `pr=` arm calls
+#     author_feedback::resolve_author_session_db_only_for_caller
+#     (pr_merge/author_feedback.rs:936-957) with no trailer source, so the
+#     trailer arm cannot run: it needs Some(source) (:1094). That arm is the
+#     one that writes -- the pr_events probe INSERT (:2734) and the
+#     repo_branches binding seed (run_trailer_arm, :1731 -> :1905).
+#   coord_fleet_dispatch_roles ("Read-only ... there is no agent write door")
+#     -- handler mcp/tools.rs:45155-45172 ->
+#     dispatch_role_routes::read_dispatch_roles (dispatch_role_routes.rs:
+#     1674-1835): SELECTs at :338, :359, :1201 and :1207, plus
+#     dispatch_role::lane_reads_on (dispatch_role.rs:683-687) and
+#     listing_state::read_listings (ci_runner_registrar/listing_state.rs:
+#     424-432). The file's writes (:732-749) are apply_role_change_tx (:800),
+#     the operator PUT.
+# coord's tool_anchor.rs also marks all five Effect::Read, but it marks six
+# tools this file keeps out as writes (above) Read too:
+# coord_agent_registry_effective :248, coord_get_answer :504,
+# coord_get_prompt_document :506, coord_inbox :511, coord_verification_queue
+# :1110, coord_work_unit_list_citations :1142. So it is no more the authority
+# than READ_ONLY_TOOLS.
+# The names below are in byte order (LC_ALL=C sort).
 coord_alert_queue
 coord_check_gate_predicate
 coord_explain_isolation_decision
 coord_explain_worktree
+coord_fleet_dispatch_roles
 coord_gate_inspect
 coord_gate_list
 coord_list_dossiers
@@ -95,6 +155,7 @@ coord_orient
 coord_overlord_interventions
 coord_pending_agent_questions
 coord_pr_status
+coord_project_state
 coord_query_action_expectations
 coord_query_capability_holders
 coord_query_ci_state
@@ -125,9 +186,12 @@ coord_query_verification_metrics
 coord_query_webhook_pulse
 coord_query_workers
 coord_recent_findings
+coord_session_census
 coord_session_obligations
 coord_session_worktrees
+coord_sessions_unfinished
 coord_subproject_get
 coord_tenants_for_repo
 coord_watch_verdict
 coord_work_unit_list
+coord_work_unit_overview

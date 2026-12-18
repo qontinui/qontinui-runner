@@ -1982,6 +1982,12 @@ pub struct TerminalSession {
     /// holder pane, a remote mirror, a test fixture) reads `absent`.
     permission_request_hook:
         std::sync::OnceLock<crate::session::claude_hook::PermissionRequestHook>,
+    /// What backs this pane's PTY (plan
+    /// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`
+    /// D7): a holder, or an in-process PTY and WHY. Set once, by [`Self::spawn`]
+    /// and by the manager's holder adoption; unset for a remote mirror (the
+    /// holder question is about the session's own device) and a test fixture.
+    holder_state: std::sync::OnceLock<crate::terminal::daemon_pane_io::HolderState>,
     /// The per-spawn nonce this terminal's child carries as
     /// `QONTINUI_PERMREQ_NONCE`, once [`Self::spawn`] registered it as the
     /// terminal's grant (`session::permission_accept`). `Drop` forgets the
@@ -2392,20 +2398,29 @@ impl TerminalSession {
             )
         };
         let sealed = ScrubbedCommand::seal(cmd);
-        let io: Arc<dyn PaneIo> = match opened {
-            // A local spawn that fails started no child.
-            Some(opened) => Arc::new(
-                opened
-                    .spawn(sealed)
-                    .map_err(|m| SpawnFailure::before_child(m).with_cause(exec_cause()))?,
+        let (io, holder_state): (Arc<dyn PaneIo>, _) = match opened {
+            // A local spawn that fails started no child. In-process by
+            // configuration (`terminal.pty_holder` off).
+            Some(opened) => (
+                Arc::new(
+                    opened
+                        .spawn(sealed)
+                        .map_err(|m| SpawnFailure::before_child(m).with_cause(exec_cause()))?,
+                ) as Arc<dyn PaneIo>,
+                crate::terminal::daemon_pane_io::HolderState::in_process(
+                    crate::terminal::daemon_pane_io::NotUpgradeSafe::HolderDisabled,
+                ),
             ),
             // A holder failure has already been through the holder AND its
             // in-process fallback; a holder process may have started before
             // its attach was refused, so it is not proven child-free.
-            None => crate::terminal::daemon_pane_io::spawn_holder_pane_or_fallback(
-                &id, sealed, cols, rows,
-            )
-            .map_err(SpawnFailure::after_child)?,
+            None => {
+                let spawned = crate::terminal::daemon_pane_io::spawn_holder_pane_or_fallback(
+                    &id, sealed, cols, rows,
+                )
+                .map_err(SpawnFailure::after_child)?;
+                (spawned.io, spawned.state)
+            }
         };
 
         let session = Self::spawn_with_io(
@@ -2432,6 +2447,7 @@ impl TerminalSession {
         // written into the pane (an adopted holder pane or a remote mirror
         // skips this and reads UNKNOWN).
         session.mark_input_funnel_observed_from_spawn();
+        session.set_holder_state(holder_state);
         Ok(session)
     }
 
@@ -3018,6 +3034,7 @@ impl TerminalSession {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
+            holder_state: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last,
             session_start_report,
@@ -5011,6 +5028,13 @@ impl TerminalSession {
         self.total_bytes_produced.load(Ordering::Relaxed)
     }
 
+    /// Test seam: advance the produced-bytes counter of a PTY-less fixture, as
+    /// the reader thread does for real output.
+    #[cfg(test)]
+    pub(crate) fn produce_bytes_for_test(&self, n: u64) {
+        self.total_bytes_produced.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// Monotonic count of mutations to this session's rendered cell grid.
     ///
     /// LOCK-FREE by construction: a single atomic load, no grid lock. The
@@ -5284,6 +5308,17 @@ impl TerminalSession {
         hook: crate::session::claude_hook::PermissionRequestHook,
     ) {
         let _ = self.permission_request_hook.set(hook);
+    }
+
+    /// Record what backs this pane's PTY (first write wins).
+    pub fn set_holder_state(&self, state: crate::terminal::daemon_pane_io::HolderState) {
+        let _ = self.holder_state.set(state);
+    }
+
+    /// What backs this pane's PTY, or `None` for a pane with no local holder
+    /// question (a remote mirror) or none recorded.
+    pub fn holder_state(&self) -> Option<&crate::terminal::daemon_pane_io::HolderState> {
+        self.holder_state.get()
     }
 
     /// Register this terminal's permission auto-accept grant: the nonce its
@@ -7097,6 +7132,7 @@ pub(crate) mod tests {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
+            holder_state: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last: Arc::new(Mutex::new(None)),
             session_start_report: Arc::new(Mutex::new(None)),
@@ -8854,6 +8890,9 @@ pub(crate) mod tests {
         ]))));
         // A session flag after `--` is positional; it chooses nothing.
         assert!(loses(&claude_argv(&["--", "--continue"])));
+        // A bare `resume` is a prompt word: Claude Code registers no `resume`
+        // command, so it chooses nothing either.
+        assert!(loses(&claude_argv(&["resume"])));
 
         // A claude named by a path never goes through the PATH shim, so a
         // missing shim changes nothing for it (route (d), not (c)).
@@ -12082,4 +12121,115 @@ pub(crate) mod tests {
     // The operator-input emitter through the real write funnels:
     // `terminal/session/tests/operator_input_funnel.rs`.
     mod operator_input_funnel;
+
+    // ---- operator-touch close signal (plan 2026-10-05-operator-touch-close-
+    // path, Phase 3, D4) — through the real write / submit_prompt funnel ----
+
+    fn open_touch_for(
+        session: &TerminalSession,
+        kind: &str,
+    ) -> crate::session::operator_touch_close::OpenTouch {
+        let sid = uuid::Uuid::new_v4();
+        crate::session::operator_touch_close::OpenTouch {
+            terminal_id: session.id().to_string(),
+            kind: kind.to_string(),
+            coord_session_id: sid,
+            idempotency_key: crate::session::operator_touch::idempotency_key(sid, kind, 60),
+            open_payload: crate::session::operator_touch::touch_payload(kind, sid, None, 60),
+            open_recorded_at: chrono::Utc::now(),
+            open_confirmed: true,
+            failed_close: None,
+            tenant_id: None,
+            reloaded: false,
+        }
+    }
+
+    /// Clicking into a pane (a focus report) is the emulator talking: it
+    /// closes nothing. The first REAL keystroke after it does.
+    #[test]
+    fn a_control_response_never_closes_an_operator_touch_but_the_next_keystroke_does() {
+        use crate::session::operator_touch_close::{
+            test_hook, CloseActorClass, OpenTouchStore, Resolution,
+        };
+        assert!(
+            crate::session::operator_touch::armed(),
+            "QONTINUI_OPERATOR_TOUCH_HOOK=0 is set in the test env — this test would be vacuous"
+        );
+        let session = LiveTestSession::new(Arc::new(Mutex::new(Vec::new())));
+        let store = Arc::new(OpenTouchStore::in_memory());
+        store
+            .remember(open_touch_for(
+                &session,
+                crate::session::operator_touch::KIND_IDLE_AT_PROMPT,
+            ))
+            .unwrap();
+
+        let ((), closed) = test_hook::with_store(store.clone(), || {
+            session
+                .write(b"\x1b[I", PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+            session
+                .write(&[], PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+        });
+        assert!(
+            closed.is_empty(),
+            "a focus report / empty write closed {closed:?}"
+        );
+        assert_eq!(store.snapshot().len(), 1);
+
+        let ((), closed) = test_hook::with_store(store.clone(), || {
+            session
+                .write(b"y", PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+        });
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].resolution, Resolution::Answered);
+        assert_eq!(closed[0].actor_class, Some(CloseActorClass::Human));
+        assert!(store.snapshot().is_empty());
+    }
+
+    /// `submit_prompt` is the second funnel: an automated submit (which opens
+    /// no operator-input episode) still closes a permission prompt as
+    /// `self_resolved`, and an ambiguous-door submit answers it as `unknown`.
+    #[test]
+    fn submit_prompt_closes_an_operator_touch_with_the_doors_words() {
+        use crate::session::operator_touch_close::{
+            test_hook, CloseActorClass, OpenTouchStore, Resolution,
+        };
+        assert!(
+            crate::session::operator_touch::armed(),
+            "QONTINUI_OPERATOR_TOUCH_HOOK=0 is set in the test env — this test would be vacuous"
+        );
+        for (caller, resolution, class) in [
+            (
+                PtyWriteCaller::LoopingAgentNudge,
+                Resolution::SelfResolved,
+                CloseActorClass::None,
+            ),
+            (
+                PtyWriteCaller::HttpSubmitPrompt,
+                Resolution::Answered,
+                CloseActorClass::Unknown,
+            ),
+        ] {
+            let session = LiveTestSession::new(Arc::new(Mutex::new(Vec::new())));
+            let store = Arc::new(OpenTouchStore::in_memory());
+            store
+                .remember(open_touch_for(
+                    &session,
+                    crate::session::operator_touch::KIND_PERMISSION_PROMPT,
+                ))
+                .unwrap();
+            let tag = caller.to_string();
+            let ((), closed) = test_hook::with_store(store.clone(), || {
+                session
+                    .submit_prompt("go on", caller)
+                    .expect("live fixture submit");
+            });
+            assert_eq!(closed.len(), 1, "{tag}");
+            assert_eq!(closed[0].resolution, resolution, "{tag}");
+            assert_eq!(closed[0].actor_class, Some(class), "{tag}");
+        }
+    }
 }

@@ -122,6 +122,7 @@ pub fn register_active_claim(
         claim.agent_session_id,
         &kind,
         resource_key.clone(),
+        claim.repo_path.clone(),
         ttl_seconds,
         move |current_holder, lapsed| {
             emit_stolen_event(
@@ -170,6 +171,7 @@ pub async fn release_for_agent(agent_id: &str) {
     let agent_session_id = h.agent_session_id;
     let kind = h.kind.clone();
     let resource_key = h.resource_key.clone();
+    let repo_path = h.repo_path.clone();
     // Drop the handle to cancel the heartbeat task.
     drop(h);
     // Then call /claims/release. Best-effort.
@@ -179,6 +181,7 @@ pub async fn release_for_agent(agent_id: &str) {
         agent_session_id,
         &kind,
         &resource_key,
+        repo_path.as_deref(),
     )
     .await;
     info!(

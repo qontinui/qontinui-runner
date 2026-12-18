@@ -18,8 +18,8 @@
 //! ```
 //!
 //! Host port note: the dev host already binds 8000, so this test publishes the app on
-//! **8011** and postgres on **55433** (distinct from the manual `run/` defaults so the
-//! two never collide).
+//! **8014** and postgres on **55433** (distinct from the manual `run/` defaults so the
+//! two never collide). It is not 8011, which another dev tool uses.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ use qontinui_types::completeness_verdict::GapReason;
 use qontinui_types::functional_spec::FunctionalSpec;
 use qontinui_types::priorities_profile::Profile;
 
-const APP_HOST_PORT: &str = "8011";
+const APP_HOST_PORT: &str = "8014";
 const DB_HOST_PORT: &str = "55433";
 const PROJECT: &str = "backgen2_itest";
 
@@ -133,7 +133,7 @@ fn up_and_wait_healthy() {
 /// POST a valid pairing to the live endpoint. Returns `(http_status, body)`.
 fn post_pairing() -> (u16, String) {
     // Use curl (present on the dev host + CI images) to avoid adding an HTTP dep.
-    let url = format!("http://localhost:{APP_HOST_PORT}/api/v1/devices/pair-confirm");
+    let url = format!("http://127.0.0.1:{APP_HOST_PORT}/api/v1/devices/pair-confirm");
     // stdout = body, then a sentinel line `<<<HTTP>>>NNN` with the status code.
     let out = Command::new("curl")
         .args([
