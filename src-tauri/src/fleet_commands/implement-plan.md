@@ -3435,8 +3435,9 @@ paraphrase.
 
 They are split by what exists. A successor PR does not exist until this run
 opens one, and every PR this skill opens goes through Step 4.5b (door order,
-read-back, `Plan:` marker, the Step 4.4 review and the Step 4.4b arming record).
-So nothing that needs the successor runs here.
+read-back, the Step 4.4 review and the Step 4.4b arming record, plus the
+`Plan:` marker on a PR for this plan's work). So nothing that needs the
+successor runs here.
 
 **Record every gate this sub-step touches.** Each gate it registers or
 re-points about a case-2c product or its successor — item 2's re-anchors, item
@@ -5704,7 +5705,7 @@ refusal as `arming UNKNOWN: <detail>` (or `arming ABSENT`) in the body and the
 report. Never add a `Coord-Arming-None:` by hand to fill the gap — a
 hand-written discharge is exactly the unobserved claim this step exists to end.
 
-#### Step 4.5: Every PR body MUST carry a line-anchored `Plan:` marker
+#### Step 4.5: This plan's PR bodies MUST carry a line-anchored `Plan:` marker
 
 > **Lane mode (`--lane`):** this step, Step 4.5b and Step 4.8 do not run for the lane repo — L4's release replaces them, and they run once for the lane PR at batch close (L5). Step 4.7 records that no PR was opened.
 
@@ -5722,6 +5723,8 @@ one is harvested.) Put it on its own line — conventionally in a trailer block 
 the end of the body, beside `Session-Id:`. A `Plan:` line also carries the
 delivery scope described under **DECLARE THE PHASES THIS PR DELIVERS** below, a
 one-phase plan included (a `Work-Unit:` line has no scope grammar).
+A PR this run opens for other work, such as a fix found on the way, carries no
+marker line naming this plan, in its body or in any commit message.
 
 **A case-2c successor carries more than the trailers.** When Step 0.5's
 route-around check made this run a case-2c adopter, the PR's TITLE also carries
@@ -5731,23 +5734,27 @@ route-around duties" PR half says what.
 
 **A prose mention does NOT count, and this is the single most common way the
 citation index goes empty.** coord's harvester is line-anchored:
-`scan_citation_lines` (`qontinui-coord/crates/coord/src/data/repo_branches.rs:715-739`)
-trims each line and strips a leading `plan:` / `work-unit:` / `unit:` **prefix**,
-so only a line that *starts* with the marker yields a slug. The webhook then
-guards on `if !wu_citations.is_empty()` (`repo_branches.rs:2108`) — an unmarked
-body never even reaches the writer.
+`parse_plan_citations_scoped` and `scan_citation_lines`, in
+`qontinui-coord/crates/coord/src/data/repo_branches.rs`, trim each line and
+strip a leading `plan:` / `work-unit:` / `unit:` **prefix**, so only a line
+that *starts* with the marker yields a slug. coord reads a body on one of
+two paths, and both parse it with these functions: `markers_of`, in
+`qontinui-coord/crates/coord/src/pr_body_citation_rederive.rs`, once its
+retraction ledger is ready, and `ingest_pull_request`, in
+`repo_branches.rs`, before that. So a body with no marker line yields no
+citation.
 
 Diagnosed live on 2026-08-16: `qontinui-web#994` and `qontinui-runner#1044` both
 opened with the slug in prose on line 1 — *"Implements the qontinui-web half of
 plan `2026-08-10-plan-and-prompt-library-in-web` — …"* — and recorded **zero**
 citations, while the work unit existed and the webhook fired normally on
 `opened`. Neither the hard FK nor backticks were involved (the normalizer strips
-backticks; test `repo_branches.rs:5177`). The only thing missing was a marker
-line, and this skill had no instruction to write one.
+backticks; test `normalize_slug_backtick_wrapped`). The only thing missing was
+a marker line, and this skill had no instruction to write one.
 
 **Why it matters beyond tidiness.** `shipped` is a DERIVED work-unit status:
-coord computes `shipped ⇔ ≥1 PR citation ∧ every numbered cited PR merged`
-(`delivery_view.rs:746`). No citation means no evidence, which means the unit can
+coord derives it from the unit's PR citations (`reduce_delivery_inputs`, in
+`delivery_view.rs`). No citation means no evidence, which means the unit can
 **never** derive `shipped` no matter how completely the work landed — and
 `shipped` is what Step 6.5's gates, the dashboards, and the reclaim engine's
 `work_unit_shipped` signal all read.
@@ -5917,9 +5924,10 @@ The backfill cannot correct a scope that is already recorded but wrong. That
 is plan
 `2026-09-20-a-recorded-delivery-scope-is-permanent-so-a-mis-declared-phase-is-uncorrectable`.
 
-**If a PR is already open without the marker**, do not force-push a body edit —
-add the citation instead (`coord_work_unit_add_citation`, not the delivery-scope
-backfill above), which is the door built for exactly this case:
+**If a PR for this plan's work is already open without the marker**, do not
+force-push a body edit — add the citation instead
+(`coord_work_unit_add_citation`, not the delivery-scope backfill above), which
+is the door built for exactly this case:
 
 ```
 coord_work_unit_add_citation(slug=<plan-stem>, repo=<owner/repo>, pr_number=<n>)
@@ -5931,12 +5939,16 @@ carries no `merged` field to race — coord re-verifies merged-ness at read time
 so it cannot forge `shipped` — and reserved sources (`pr_body`,
 `commit_message`, `legacy_backfill`) are rejected so agent-written rows stay
 distinguishable from coord's own webhook captures. It requires the work unit to
-already exist: the writer resolves the slug against `coord.work_units` and
-**silently skips** an unresolvable one (hard FK, `repo_branches.rs:3396-3402`).
+already exist in your tenant: the door resolves the slug there before it
+writes, and refuses one it cannot resolve ("no work-unit with that slug in
+your tenant", which the tool's handler in `mcp/tools.rs` and the HTTP twin's,
+`post_add_citation` in `work_unit_registry.rs`, return when
+`record_work_unit_citation` finds no unit).
 
 **A second line-anchored trailer, in the same block: `Review-Arm:`.**
-*(Same plan, Phase 2.)* Beside `Plan:` and `Session-Id:`, every PR body this run
-opens **must** carry one line whose first non-whitespace text is:
+*(Same plan, Phase 2.)* Beside `Session-Id:` (and `Plan:`, on a PR for this
+plan's work), every PR body this run opens **must** carry one line whose first
+non-whitespace text is:
 
 ```
 Review-Arm: <arm> (<disposition>) ~/.qontinui/review-arm/<session-id>.json
@@ -5952,9 +5964,10 @@ author reviewed and chose not to say so.
 
 **A third line-anchored trailer, in the same block: `Coord-Reviewed-Head:`.**
 *(Plan `2026-09-09-require-review-consumer-is-an-agent-review-gate` Phase 2;
-decision record `decision_record/review-consumer-is-an-agent`.)* Beside `Plan:`,
-`Session-Id:` and `Review-Arm:`, every PR body this run opens **must** carry one
-line whose first non-whitespace text is:
+decision record `decision_record/review-consumer-is-an-agent`.)* Beside
+`Session-Id:` and `Review-Arm:` (and `Plan:`, on a PR for this plan's work),
+every PR body this run opens **must** carry one line whose first
+non-whitespace text is:
 
 ```
 Coord-Reviewed-Head: <reviewed_head_sha>
@@ -6116,8 +6129,9 @@ push, take its fresh-branch path, and add these steps here:
 1. Re-run Step 4.4 items 3–6, then Step 4.4b, on the new branch's head.
 2. Push the new branch.
 3. Open the new PR through Step 4.5b below — the served door order, then the
-   read-back — with the full Step 4.5 trailer block. Its first
-   `Coord-Reviewed-Head:` line is this new head's review.
+   read-back — with the Step 4.5 trailer block, its `Plan:` line only on a
+   PR for this plan's work. Its first `Coord-Reviewed-Head:` line is this
+   new head's review.
 4. Record its `prs[]` row through `scripts/review-arm-record.sh`, using the
    PR number and URL Step 4.5b's READ returned, never the create call's
    output. coord's `mine=true` coverage will not
@@ -6792,11 +6806,12 @@ If manual testing was performed in Step 2, create a plan (using EnterPlanMode) f
 
 **Do not wait for the land.** When the PRs are pushed but not yet landed — checks
 still running, queued, or awaiting merge — this session does not poll CI or stay
-alive for them: the plan stays `IN PROGRESS`, every open PR gets a citation on
-the work unit, and each open PR that Step 4.8 left clear of its agent escalate
-hit (and whose uncleared hits are not all `operator:`) also gets a `pr_merged`
-gate registered via `/gate` and read back (no offer needed — this is not Step
-6.5's deferred-phase case), and you go to Step 7
+alive for them: the plan stays `IN PROGRESS`, every open PR for this plan's
+work gets a citation on the work unit, and each open PR, whatever its work,
+that Step 4.8 left clear of its agent escalate hit (and whose uncleared hits
+are not all `operator:`) gets a `pr_merged` gate registered via `/gate`
+and read back (no offer needed — this is not Step 6.5's deferred-phase case),
+and you go to Step 7
 (operator decision 2026-10-17; served policy `finished-criteria`). A check your
 own push already turned red for a code reason is still fixed first. The stamp
 below applies once Steps 1–5 have landed cleanly:
