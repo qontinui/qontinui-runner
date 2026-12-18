@@ -2637,6 +2637,95 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     );
 }
 
+/// Plan `2026-12-05-a-newly-published-rustsec-advisory-reds-every-runner-merge-candidate-so-cargo-audit-on-candidates-must-gate-only-what-the-change-introduces`
+/// Phase 2: the Rust half of `security` is the cargo audit gate, and it gates.
+///
+/// 1. `Run security audit on Rust dependencies` runs exactly three commands:
+///    the `--locked` cargo-audit install, the gate's own unit tests, then the
+///    gate with nothing but `--ignore RUSTSEC-YYYY-NNNN` arguments on ONE line
+///    (scripts/ci-audit-ignore-review.mjs reads that line). The step runs
+///    under the default `bash -e`, so a failed install or a failed self-test
+///    ends it red before the gate runs, and the gate's exit status is the
+///    step's. No `|| true`, pipe, `set +e` or trailing command can follow.
+/// 2. Its keys are `name`, `env` and `run` only (no `continue-on-error`, no
+///    `shell:`, no `if:`), and its env is exactly the two BASE inputs the
+///    shared resolveBase reads.
+/// 3. It runs after `Setup Node.js`, which it needs.
+/// 4. No other `security` step runs `cargo audit` or the gate: a second,
+///    non-gating audit (or a raw `cargo audit` whose ignores nobody reviews)
+///    is the shape this replaced.
+#[test]
+fn the_cargo_audit_gate_gates_the_rust_half_of_security() {
+    const STEP: &str = "Run security audit on Rust dependencies";
+    const GATE: &str = "node scripts/ci-cargo-audit-gate.mjs";
+    let doc = ci_workflow();
+    let security = job_steps(&doc, "security");
+    let step = find_step(&security, STEP);
+    let cmds: Vec<String> = command_lines(step, STEP)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        cmds.len(),
+        3,
+        "`{STEP}` must run exactly the install, the gate's tests and the gate: {cmds:?}"
+    );
+    assert_eq!(cmds[0], "cargo install cargo-audit --locked");
+    assert_eq!(
+        cmds[1],
+        "node --test scripts/__tests__/ci-cargo-audit-gate.test.mjs"
+    );
+    let gate_line = regex::Regex::new(
+        r"^node scripts/ci-cargo-audit-gate\.mjs( --ignore RUSTSEC-[0-9]{4}-[0-9]{4})*$",
+    )
+    .expect("the gate-line pattern compiles");
+    assert!(
+        gate_line.is_match(&cmds[2]),
+        "`{STEP}` must end with the gate, carrying only `--ignore RUSTSEC-YYYY-NNNN` \
+         arguments on one line (no fallback, pipe or other flag): {:?}",
+        cmds[2]
+    );
+    assert_eq!(
+        sorted_keys(step),
+        ["env", "name", "run"],
+        "`{STEP}` must carry only `name`, `env` and `run` (a `continue-on-error`, \
+         `shell:` or `if:` changes what its status means)"
+    );
+    assert!(
+        step.get("continue-on-error").is_none(),
+        "`{STEP}` must not carry `continue-on-error`; a gate that cannot fail the job is zero evidence"
+    );
+    let expected_env: serde_yaml::Value = serde_yaml::from_str(
+        "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n\
+         PUSH_BEFORE: ${{ github.event.before }}\n",
+    )
+    .expect("the expected env parses");
+    assert_eq!(
+        step["env"], expected_env,
+        "`{STEP}` env must be exactly the two BASE inputs"
+    );
+    assert!(
+        position(&security, "Setup Node.js") < position(&security, STEP),
+        "`{STEP}` runs node, so it must follow `Setup Node.js`"
+    );
+    let others: Vec<String> = security
+        .iter()
+        .filter(|s| s.get("run").is_some() && step_name(s) != Some(STEP))
+        .filter_map(|s| {
+            let label = step_name(s).unwrap_or("<unnamed>").to_string();
+            let c = command_lines(s, &label);
+            (c.contains("cargo audit") || c.contains("cargo-audit") || c.contains(GATE))
+                .then_some(label)
+        })
+        .collect();
+    assert!(
+        others.is_empty(),
+        "`security` audits Cargo.lock only through `{STEP}`: {others:?}"
+    );
+}
+
 /// Plan `2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer`
 /// D2(a): `CI-integrity guard policy` needs only bash, git, python3 and
 /// PyYAML, so it runs directly after `extract_repos Python port agrees on the

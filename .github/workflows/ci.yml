@@ -3497,9 +3497,12 @@ jobs:
     # 3 min and each audit attempt at 90 s (two attempts per audited side, 15 s
     # apart; BASE is audited only when the lockfile or package.json changed),
     # so a registry stall costs at most about 6.5 min of audit, and a stalled
-    # git fetch up to 3 min each (at most four fetches in a run). Together
-    # with cargo-audit that can pass this bound; a run that hits it is killed
-    # here, which is red too, never a pass.
+    # git fetch up to 3 min each (at most four fetches in a run). The cargo
+    # audit gate bounds each cargo-audit run at 3 min (HEAD tried twice, 15 s
+    # apart; BASE audited once, only when Cargo.lock changed) and its git
+    # calls like the pnpm gate's. Together with `cargo install cargo-audit`
+    # that can pass this bound; a run that hits it is killed here, which is
+    # red too, never a pass.
     timeout-minutes: 20
 
     steps:
@@ -3522,21 +3525,59 @@ jobs:
             echo "removed the previous job's $parent/qontinui-schemas"
           fi
 
-      # cargo audit walks the workspace and resolves path: deps. The runner's
+      # The cargo audit gate audits a copy of Cargo.lock in a scratch dir and
+      # resolves no path: deps; this checkout predates it. The runner's
       # src-tauri/Cargo.toml depends on `qontinui-types` from a sibling repo.
-      # Same sibling checkout as the test job — including the
-      # declared-adaptation resolution, so `cargo audit` resolves the path dep
-      # against the very tree the `test` job compiled. Frontend link: deps have
+      # Same sibling checkout as the test job, including the
+      # declared-adaptation resolution. Frontend link: deps have
       # moved to npm so ui-bridge no longer needs cloning here, and schemas is
       # the only sibling this job needs — hence no "Checkout sibling repos"
       # step at all.
       - name: Check out sibling qontinui-schemas
         uses: ./.github/actions/checkout-sibling
 
+      # A hosted image ships node; a nawa org runner is not known to, and both
+      # gate scripts and pnpm need it. Caches off: this job installs no
+      # dependencies, the gates only audit lockfiles.
+      # This step, `Setup pnpm` and the pnpm gate run on `!cancelled()` and a
+      # successful checkout, not on `success()`: a red cargo audit gate (the
+      # step after this one) must not skip the npm verdict. After a failed
+      # checkout they skip, so the gate never judges a tree this job did not
+      # check out. A failed setup leaves the job red whatever the gates then
+      # print.
+      - name: Setup Node.js
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
       - name: Run security audit on Rust dependencies
-        # Cargo.lock lives at the workspace root (./Cargo.lock), not under
-        # src-tauri/. cargo-audit doesn't auto-walk to the workspace root,
-        # so --file points it at the right lockfile.
+        # cargo audit gate: RustSec vulnerabilities in the workspace-root
+        # Cargo.lock, on two arms (the pnpm gate's model). (a) DIFF: a (crate,
+        # RUSTSEC id) at HEAD that is absent at BASE fails at once (skipped
+        # when Cargo.lock is unchanged). (b) ABSOLUTE, always: an un-ignored
+        # advisory first PUBLISHED more than 7 days ago fails (publication =
+        # max(its `date`, the DB commit that added it), since RustSec's `date`
+        # is often days to weeks before publication; an unreadable DB history
+        # falls back to `date` with a warning); one inside the 7 days only
+        # warns, so an advisory published overnight no longer reds every
+        # candidate and main with no Cargo.lock change (#2501, #3359). The
+        # daily advisory census and /advisory-steward deliver the fix inside
+        # that week. Warnings (unmaintained, unsound, yanked) are not judged,
+        # as before (no --deny). BASE is resolved inside the script exactly as
+        # the pnpm gate resolves it (scripts/lib/ci-audit-base.mjs); HEAD is
+        # audited against a freshly fetched advisory DB and BASE against the
+        # same DB with --no-fetch. It fails closed (exit 1, or 2 for an
+        # unresolvable BASE): a failed DB fetch, an unreadable report, an
+        # advisory with no date, a `.cargo/audit.toml` or any config whose
+        # ignores differ from the --ignore list below. Exit 3 diff, 4 absolute,
+        # 5 both. Logic: scripts/ci-cargo-audit-gate.mjs. Plan
+        # 2026-12-05-a-newly-published-rustsec-advisory-reds-every-runner-merge-candidate-so-cargo-audit-on-candidates-must-gate-only-what-the-change-introduces.
+        #
+        # The --ignore list stays on the gate's ONE command line below (read
+        # by scripts/ci-audit-ignore-review.mjs, nightly), each id justified
+        # here:
         #
         # --ignore RUSTSEC-2023-0071: Marvin Attack timing sidechannel in
         # rsa 0.9.x, pulled in transitively by adb_client v3 (ADB device
@@ -3654,6 +3695,9 @@ jobs:
         # Re-assess immediately if the runner is ever built on a nightly
         # toolchain, or if it starts verifying Ed25519 signatures or doing
         # Edwards/Ristretto arithmetic on input it does not control.
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           # --locked: install cargo-audit against its OWN bundled Cargo.lock.
           # Without it, cargo resolves cargo-audit's transitive deps to latest
@@ -3662,23 +3706,8 @@ jobs:
           # and reds this job on every PR (an upstream ecosystem drift, not a
           # runner vulnerability). --locked pins to cargo-audit's tested deps.
           cargo install cargo-audit --locked
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
-
-      # A hosted image ships node; a nawa org runner is not known to, and both
-      # the gate script and pnpm need it. Caches off: this job installs no
-      # dependencies, the gate only audits lockfiles.
-      # These two steps and the gate run on `!cancelled()` and a successful
-      # checkout, not on `success()`: a red `cargo audit` above (a new RustSec
-      # advisory reds it on every PR at once, with no Cargo.lock change) must
-      # not skip the npm verdict. After a failed checkout they skip, so the
-      # gate never judges a tree this job did not check out. A failed setup
-      # leaves the job red whatever the gate then prints.
-      - name: Setup Node.js
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        uses: actions/setup-node@v5
-        with:
-          node-version: "20"
-          package-manager-cache: false
+          node --test scripts/__tests__/ci-cargo-audit-gate.test.mjs
+          node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
       - name: Setup pnpm
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
