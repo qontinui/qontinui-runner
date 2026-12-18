@@ -439,9 +439,11 @@ const START_ATTEMPTS: usize = 3;
 /// How much of a server log a boot error quotes.
 const LOG_TAIL_BYTES: usize = 2048;
 
-/// Whether a start attempt's server log says the port was already taken.
+/// Whether a start attempt's server log says the port was already taken. Only
+/// the TCP lines count: a `could not bind Unix address` (a socket-dir fault) is
+/// not something a fresh port fixes.
 fn is_port_collision(log: &str) -> bool {
-    log.contains("could not bind") || log.contains("could not create any TCP")
+    log.contains("could not bind IPv4") || log.contains("could not create any TCP")
 }
 
 /// How long a server log is now, in bytes: where whatever is written to it next
@@ -917,6 +919,19 @@ async fn bootstrap_on_port(
     if let Some(port) = first_port {
         settings.port = port;
     }
+    // Listen on the IPv4 loopback ONLY, the address every URL this module
+    // builds dials. With initdb's default (`localhost`) a host that also maps
+    // `localhost` to `::1` lets a postmaster whose 127.0.0.1 bind collided
+    // start on `::1` alone, so `start()` succeeds while 127.0.0.1:<port> is a
+    // foreign listener. Pinned, a collision is a failed start the retry below
+    // reads. `lc_messages=C` keeps the server log that retry reads in English.
+    // Both are `-c` options at start; nothing is written to the data dir.
+    settings
+        .configuration
+        .insert("listen_addresses".to_string(), "127.0.0.1".to_string());
+    settings
+        .configuration
+        .insert("lc_messages".to_string(), "C".to_string());
 
     // Read the stored superuser password back from `password_file`. The
     // `postgresql_embedded` crate (0.20.x) writes that file once at initdb and
@@ -2457,13 +2472,6 @@ mod tests {
     /// between [`free_loopback_port`] releasing a port and the postmaster
     /// binding it, which a busy test process hits — must retry on a fresh
     /// port rather than fail the boot.
-    ///
-    /// Unix only: there a postmaster's `bind` on a port another socket is
-    /// LISTENING on fails (`could not bind`), even with `SO_REUSEADDR`, which is
-    /// the collision the retry reads. On Windows the same squat measured no bind
-    /// failure at all — the postmaster started and connections reached the
-    /// squatter — so the test could not express the collision there.
-    #[cfg(unix)]
     #[tokio::test]
     async fn boot_whose_port_is_taken_retries_on_a_fresh_port() {
         let _guard = PG_TEST_LOCK.lock().await;
