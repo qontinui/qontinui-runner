@@ -14730,7 +14730,7 @@ CREATE TABLE coord.twin_targets (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     production_url text,
-    CONSTRAINT twin_targets_surface_check CHECK ((surface = ANY (ARRAY['vercel'::text, 'ecs'::text, 'npm'::text])))
+    CONSTRAINT twin_targets_surface_check CHECK ((surface = ANY (ARRAY['vercel'::text, 'ecs'::text, 'npm'::text, 'play'::text, 'eas_update'::text, 'pypi'::text])))
 );
 
 
@@ -14812,6 +14812,64 @@ COMMENT ON COLUMN coord.verification_judge_cases.verification_id IS 'The coord.w
 --
 
 COMMENT ON COLUMN coord.verification_judge_cases.labelled_by IS 'Operator principal id or agent/device session id, derived by coord from the authenticated identity; coord::consequence for rows the in-process consequence sweep writes. Never a request body field.';
+
+
+--
+-- Name: verification_runs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.verification_runs (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    client_run_id uuid NOT NULL,
+    device_id uuid,
+    agent_id uuid,
+    session_id uuid,
+    repo text NOT NULL,
+    wrapper text NOT NULL,
+    subcommand text NOT NULL,
+    outcome text NOT NULL,
+    skip_reason text,
+    wait_secs integer,
+    duration_secs integer,
+    memory_shortfall_mb integer,
+    receiver_device_id uuid,
+    tree_sha text,
+    exit_code integer,
+    tests_run integer,
+    observed_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT verification_runs_nonnegative_check CHECK ((((wait_secs IS NULL) OR (wait_secs >= 0)) AND ((duration_secs IS NULL) OR (duration_secs >= 0)) AND ((memory_shortfall_mb IS NULL) OR (memory_shortfall_mb >= 0)) AND ((tests_run IS NULL) OR (tests_run >= 0)))),
+    CONSTRAINT verification_runs_outcome_check CHECK ((outcome = ANY (ARRAY['local'::text, 'local_after_queue'::text, 'offloaded'::text, 'offload_failed_then_local'::text, 'skipped'::text]))),
+    CONSTRAINT verification_runs_receiver_only_when_offloaded_check CHECK (((receiver_device_id IS NULL) OR (outcome = ANY (ARRAY['offloaded'::text, 'offload_failed_then_local'::text])))),
+    CONSTRAINT verification_runs_repo_length_check CHECK (((char_length(repo) >= 1) AND (char_length(repo) <= 200))),
+    CONSTRAINT verification_runs_skip_reason_iff_skipped_check CHECK (((outcome = 'skipped'::text) = (skip_reason IS NOT NULL))),
+    CONSTRAINT verification_runs_skip_reason_length_check CHECK (((skip_reason IS NULL) OR ((char_length(skip_reason) <= 500) AND (btrim(skip_reason) <> ''::text)))),
+    CONSTRAINT verification_runs_subcommand_length_check CHECK (((char_length(subcommand) >= 1) AND (char_length(subcommand) <= 64))),
+    CONSTRAINT verification_runs_tree_sha_shape_check CHECK (((tree_sha IS NULL) OR (tree_sha ~ '^[0-9a-f]{7,64}$'::text))),
+    CONSTRAINT verification_runs_wrapper_check CHECK ((wrapper = ANY (ARRAY['cargo-guard'::text, 'cargo-verify'::text])))
+);
+
+
+--
+-- Name: TABLE verification_runs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.verification_runs IS 'One row per Rust verification-wrapper invocation (cargo-guard.sh / cargo-verify.sh) and how it ended. Owned by coord; append-only.';
+
+
+--
+-- Name: COLUMN verification_runs.outcome; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.verification_runs.outcome IS 'local | local_after_queue | offloaded | offload_failed_then_local | skipped. skipped = the caller declared the verification skipped; skip_reason is required iff skipped.';
+
+
+--
+-- Name: COLUMN verification_runs.tests_run; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.verification_runs.tests_run IS 'Tests the run executed, or NULL when UNKNOWN (no test run, a cache hit, an uncountable output). NULL is never zero.';
 
 
 --
@@ -29134,6 +29192,14 @@ ALTER TABLE ONLY coord.verification_judge_cases
 
 
 --
+-- Name: verification_runs verification_runs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.verification_runs
+    ADD CONSTRAINT verification_runs_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: verified_advances verified_advances_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -33297,6 +33363,13 @@ CREATE INDEX idx_agent_logs_session_reported ON coord.agent_logs USING btree (te
 
 
 --
+-- Name: idx_agent_logs_spawn_precedence_device; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_agent_logs_spawn_precedence_device ON coord.agent_logs USING btree (tenant_id, device_id, occurred_at DESC) WHERE (event = 'spawn_precedence'::text);
+
+
+--
 -- Name: idx_agent_logs_tenant_id; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -35864,6 +35937,20 @@ CREATE INDEX idx_subproject_members_live_subproject ON coord.subproject_members 
 
 
 --
+-- Name: idx_subproject_members_rehome_live_session; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_subproject_members_rehome_live_session ON coord.subproject_members USING btree (tenant_id, id) WHERE ((added_by = 'reconciler:rehome'::text) AND (removed_at IS NULL) AND (member_kind = 'session'::text));
+
+
+--
+-- Name: idx_subproject_members_session_added; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_subproject_members_session_added ON coord.subproject_members USING btree (tenant_id, agent_session_id, added_at);
+
+
+--
 -- Name: idx_subproject_members_subproject_history; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -36197,6 +36284,20 @@ CREATE INDEX idx_user_overrides_tenant_recent ON coord.user_overrides USING btre
 --
 
 CREATE INDEX idx_verification_judge_cases_tenant_source_created ON coord.verification_judge_cases USING btree (tenant_id, label_source, created_at);
+
+
+--
+-- Name: idx_verification_runs_observed_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_verification_runs_observed_at ON coord.verification_runs USING btree (observed_at);
+
+
+--
+-- Name: idx_verification_runs_tenant_observed_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_verification_runs_tenant_observed_at ON coord.verification_runs USING btree (tenant_id, observed_at);
 
 
 --
@@ -38248,6 +38349,13 @@ CREATE UNIQUE INDEX uq_topic_members_live_topic_subproject ON coord.topic_member
 --
 
 CREATE UNIQUE INDEX uq_verification_judge_cases_verification_source ON coord.verification_judge_cases USING btree (verification_id, label_source) WHERE (verification_id IS NOT NULL);
+
+
+--
+-- Name: uq_verification_runs_tenant_client_run; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_verification_runs_tenant_client_run ON coord.verification_runs USING btree (tenant_id, client_run_id);
 
 
 --
