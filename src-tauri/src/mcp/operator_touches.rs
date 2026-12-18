@@ -576,7 +576,9 @@ mod tests {
             armed < observe && observe < current,
             "the key is read after the grid"
         );
-        let args: String = view[current..]
+        let args: String = view
+            .get(current..)
+            .expect("`find` returns a char boundary")
             .split_once("terminal_entry(")
             .expect("the entry is built after the key read")
             .1
