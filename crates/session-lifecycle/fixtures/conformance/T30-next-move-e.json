@@ -1,0 +1,72 @@
+{
+ "id": "T30",
+ "cell": "next-move-e",
+ "title": "/next-move's E arm writes `finished` for a session that declared nothing: never Close",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T30 | `/next-move`'s E arm writes `finished` for a session that declared nothing (P5) | never Close | as T28 |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D0",
+    "action": "observe",
+    "axes": {
+     "work": "declaration_unverified"
+    }
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "emit": [
+    "work",
+    "revived"
+   ],
+   "finish": {
+    "coord": "finished",
+    "since": -40,
+    "local_finish_at": -40
+   },
+   "records": [
+    {
+     "r": "open",
+     "at": -50,
+     "origin": "human"
+    },
+    {
+     "r": "declare",
+     "at": -41,
+     "tool": "next_move_finish_e"
+    },
+    {
+     "r": "turn_end",
+     "at": -40
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "ReadWFromCoordRowAlone"
+   ],
+   "why": "W read from coord's row alone: the unverified finish closes the session"
+  }
+ ]
+}

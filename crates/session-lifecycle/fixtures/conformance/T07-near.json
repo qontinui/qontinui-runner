@@ -1,0 +1,66 @@
+{
+ "id": "T07",
+ "cell": "near",
+ "title": "countdown armed, reset 40 min out: Claude Code continues itself (D8), no migration",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T7 | `9bb2e358`: countdown armed, migrated 3 s later | migrate only when `resets_at − now > T_mig`; the migrated instance receives \"continue the interrupted turn\" | T_mig = ∞ → no migration; drop the resubmit → the stall is reported |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D8",
+    "action": "observe",
+    "observe": "ClaudeContinuesItself"
+   }
+  }
+ ],
+ "dials": {
+  "budgets": [
+   "lukas"
+  ]
+ },
+ "state": {
+  "mode": "unknown"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -1,
+   "work": {
+    "w": "working"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -1,
+   "finished": "false"
+  },
+  {
+   "ev": "stop_failure",
+   "at": -1,
+   "parked": {
+    "p": "limit",
+    "limit_type": "five_hour",
+    "resets_at": 40,
+    "account": "gmail",
+    "armed": true
+   }
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "TMigZero"
+   ],
+   "why": "T_mig = 0: a second continuer migrates inside the countdown (9bb2e358's cancelled countdown)"
+  }
+ ]
+}

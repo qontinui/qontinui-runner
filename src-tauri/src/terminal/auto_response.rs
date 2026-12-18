@@ -722,27 +722,10 @@ mod scoring {
         }
     }
 
-    /// Strip a single leading/trailing Markdown code fence pair if present,
-    /// tolerating an optional language tag (```json). Returns the inner content;
-    /// if no fence is found, returns the input unchanged.
-    #[expect(
-        clippy::string_slice,
-        reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-    )]
-    fn strip_code_fences(raw: &str) -> String {
-        let t = raw.trim();
-        if let Some(rest) = t.strip_prefix("```") {
-            // Drop the optional language tag up to the first newline.
-            let after_tag = match rest.find('\n') {
-                Some(nl) => &rest[nl + 1..],
-                None => rest,
-            };
-            let inner = after_tag.strip_suffix("```").unwrap_or(after_tag);
-            // Also handle a trailing fence on its own line.
-            return inner.trim_end_matches('`').trim().to_string();
-        }
-        t.to_string()
-    }
+    // The fence stripper is shared with the structured one-shot
+    // (`ai_provider::claude_cli::strip_code_fences`), so both CLI consumers
+    // tolerate the same fenced shapes.
+    use crate::ai_provider::claude_cli::strip_code_fences;
 
     /// Run the one-shot CLI scorer on a blocking thread (it spawns + waits on a
     /// subprocess) and parse its output. `None` on a missing binary, nonzero
@@ -866,7 +849,7 @@ mod resolve {
         // tenancy input — so the bearer is the only thing that decides which
         // tenant's policy set answers. `coord_session_id` here IS a registry id
         // (`TerminalSession::coord_session_id`, set from
-        // `SessionRegistry::register_external`), so the registry can answer.
+        // `SessionRegistry::register_external_with_lineage`), so the registry can answer.
         //
         // `crate::auth`, not `qontinui_runner_lib::auth`: this module compiles
         // into the bin target only, so the lib path would bump the lib crate's

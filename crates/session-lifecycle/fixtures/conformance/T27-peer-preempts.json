@@ -1,0 +1,74 @@
+{
+ "id": "T27",
+ "cell": "peer-preempts",
+ "title": "a peer message lands after the Close decision: re-decided with the reads invalidated -> D0, then D14 once R is re-read",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T27 | a peer message lands on the session's socket between the Closer's step 2 and its typed `/exit` (S1) | `close_preempted`; no CR, no signal; D1 | drop the pre-write re-read |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  },
+  {
+   "now": 11,
+   "expect": {
+    "rule": "D0",
+    "action": "observe"
+   },
+   "events": [
+    {
+     "ev": "turn_start",
+     "at": 0.2
+    },
+    {
+     "ev": "turn_end",
+     "at": 0.4
+    }
+   ]
+  },
+  {
+   "now": 12,
+   "expect": {
+    "rule": "D1",
+    "action": "withdraw_finish"
+   },
+   "events": [
+    {
+     "ev": "revived",
+     "at": 11.5,
+     "value": "true"
+    },
+    {
+     "ev": "coord_row",
+     "at": 11.5,
+     "finished": "true"
+    }
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "TurnKeepsStaleReads"
+   ],
+   "why": "a turn does not invalidate R: the revived session closes on its stale read"
+  }
+ ],
+ "deferred_partners": [
+  {
+   "mutation": "drop the Closer's pre-write re-read (close_preempted)",
+   "lands_in": "Phase 92 (the Closer's interlocks)"
+  }
+ ]
+}

@@ -980,8 +980,11 @@ else
     mc_expect_red "L6 web-host LIVE names no tenant" \
       "$SCRIPT" 's/tenant_lines "\$WEBJWT" .* claim-only$/:/' \
       -- bash "$0"
+    # tenant_label moved to the call-tenant module beside envelope.sh (plan
+    # 2026-11-23-coord-revive-call-acts-in-an-unchecked-tenant, D6), so the
+    # mutant now drops the label at the TENANT line's own call site.
     mc_expect_red "name the acting tenant without its slug" \
-      "$SCRIPT" 's/^tenant_label() { local g; g="\$(slug_of "\$1")"; /tenant_label() { local g; g=""; /' \
+      "$SCRIPT" 's/^  LIVE_TENANT_NOTE="acting tenant \$(tenant_label_or "\$acting" UNKNOWN) /  LIVE_TENANT_NOTE="acting tenant ${acting:-UNKNOWN} /' \
       -- bash "$0"
     mc_expect_red "trust whatever token comes back, whichever tenant it claims" \
       "$SCRIPT" 's/^      if \[ "\$MCLAIM" != /      if false \&\& [ "$MCLAIM" != /' \
@@ -1013,7 +1016,7 @@ else
       "$SCRIPT" 's/^            if \[ -n "\$SESSION_TENANT" \]; then$/            if false; then/' \
       -- bash "$0"
     mc_expect_red "re-read the census on the runner that answered the mint (C1)" \
-      "$SCRIPT" '/^      # The session tenant was resolved ONCE, before the mint; nothing here re-reads it\.$/a\      SESSION_TENANT_DONE=""; SESSION_TENANT=""; SESSION_TENANT_SRC=""; RUNNER_DEFAULT_ORIGIN="${NURL%/coord-mcp}"; resolve_session_tenant' \
+      "$SCRIPT" '/^      # The session tenant was resolved ONCE, before the mint; nothing here re-reads it\.$/a\      SESSION_TENANT_DONE=""; CENSUS_DONE=""; SESSION_TENANT=""; SESSION_TENANT_SRC=""; RUNNER_DEFAULT_ORIGIN="${NURL%/coord-mcp}"; resolve_session_tenant' \
       -- bash "$0"
     mc_expect_red "check the invoke token's claim only for get_coord_device_token (W1)" \
       "$SCRIPT" 's/^    if \[ -n "\$SESSION_TENANT" \]; then$/    if [ -n "$SESSION_TENANT" ] \&\& [ "$MCMD" = get_coord_device_token ]; then/' \

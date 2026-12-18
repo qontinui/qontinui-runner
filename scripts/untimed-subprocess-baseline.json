@@ -171,7 +171,7 @@
       "reason": "`tsc --version` resolution for a typecheck scope. Runs on the operator/agent-initiated typecheck path, not a timer, and only after `find_tsc` has already located the binary on disk."
     },
     {
-      "site": "src-tauri/src/mcp/trace_verification.rs::extract_video_frames",
+      "site": "src-tauri/src/mcp/ai_session_media.rs::extract_video_frames",
       "waits": [
         "ffmpeg"
       ],
@@ -351,16 +351,6 @@
         "xdotool"
       ],
       "reason": "Per-window `xdotool getwindowpid` / `getwindowname` follow-ups inside the user-triggered enumeration above; same one-pass-per-click lifetime."
-    },
-    {
-      "site": "src-tauri/src/wrappers/manager.rs::node_available",
-      "waits": [
-        "node"
-      ],
-      "reason_covers_waits": [
-        "node"
-      ],
-      "reason": "`node --version` with stdio nulled — a fail-fast startup precondition check for the wrapper install pipeline, run once before installs rather than on a schedule."
     }
   ]
 }

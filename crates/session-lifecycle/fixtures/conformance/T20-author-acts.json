@@ -1,0 +1,63 @@
+{
+ "id": "T20",
+ "cell": "author-acts",
+ "title": "qontinui-web#1576 / qontinui-coord#2661: `author_acts`: Continue{rebase and push}",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T20 | qontinui-web#1576 / qontinui-coord#2661: `author_acts` | Continue{rebase and push} | read `mergeable:false` instead (it decides nothing) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D15",
+    "action": "continue",
+    "message": "OwedItems"
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -1,
+   "work": {
+    "w": "working"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -1,
+   "finished": "false"
+  }
+ ],
+ "items": [
+  {
+   "id": "conflict-1576",
+   "kind": "pr_conflict",
+   "state": "open"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "ConflictWatchedNotOwed"
+   ],
+   "why": "the author_acts conflict read as watched: no rebase-and-push Continue (finished-criteria a-textual-conflict-is-owed-not-watched)"
+  }
+ ],
+ "deferred_partners": [
+  {
+   "mutation": "read `mergeable:false` instead (it decides nothing)",
+   "lands_in": "Phase 35 (C2's obligations read: the PR card's `rebase_block_disposition`)"
+  }
+ ]
+}

@@ -1781,15 +1781,77 @@ mod timeout_tests {
         }
     }
 
+    /// [`sleeper`] that first creates `marker`, so a test can tell WHEN the
+    /// child actually started. The budget clock inside `run_with_timeout` and
+    /// friends starts after the spawn, but a stopwatch taken before the call
+    /// also counts `reap_detached_children()` and process creation — which on a
+    /// loaded box took 12 s against a 400 ms budget. The marker lets a test
+    /// time only what the budget governs.
+    fn sleeper_marked(marker: &std::path::Path) -> std::process::Command {
+        #[cfg(target_os = "windows")]
+        {
+            let mut c = no_window("cmd.exe");
+            // `raw_arg`: Rust's own quoting would backslash-escape the quotes,
+            // which cmd.exe does not understand.
+            use std::os::windows::process::CommandExt;
+            c.raw_arg(format!(
+                "/C echo.>\"{}\" & ping -n 60 127.0.0.1",
+                marker.display()
+            ));
+            c
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut c = no_window("sh");
+            c.arg("-c")
+                .arg(format!("touch '{}'; sleep 60", marker.display()));
+            c
+        }
+    }
+
+    /// Run `f` (which must run a child that creates `marker` as its first act)
+    /// and return its result with the time from the moment the marker was
+    /// first seen to the moment `f` returned. The marker appears after the
+    /// spawn, so this excludes the spawn cost the budget does not cover; if
+    /// `f` returns without the marker ever appearing, the whole span is
+    /// reported (the strictest reading).
+    fn timed_after_child_start<R: Send>(
+        marker: &std::path::Path,
+        f: impl FnOnce() -> R + Send,
+    ) -> (R, Duration) {
+        let whole = Instant::now();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(f);
+            let mut seen: Option<Instant> = None;
+            while !handle.is_finished() {
+                if seen.is_none() && marker.exists() {
+                    seen = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let result = handle.join().expect("the timed call must not panic");
+            // Seen on the last poll's blind spot: the child ran, then the call
+            // returned inside one poll interval.
+            let start = seen.or_else(|| marker.exists().then(Instant::now));
+            let elapsed = match start {
+                Some(t) => t.elapsed(),
+                None => whole.elapsed(),
+            };
+            (result, elapsed)
+        })
+    }
+
     /// Item 1 core assertion: a child that never returns must NOT hold the
     /// calling thread. Without the timeout this test hangs for ~59s and the
     /// elapsed assertion fails.
     #[test]
     fn a_blocking_child_returns_within_the_budget_and_is_reaped() {
         let budget = Duration::from_millis(400);
-        let started = Instant::now();
-        let out = run_with_timeout(sleeper(), budget).expect("spawn");
-        let elapsed = started.elapsed();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let (out, elapsed) = timed_after_child_start(&marker, || {
+            run_with_timeout(sleeper_marked(&marker), budget).expect("spawn")
+        });
 
         match out {
             TimedOutput::TimedOut { pid, reaped } => {
@@ -1820,9 +1882,11 @@ mod timeout_tests {
     #[test]
     fn run_probe_degrades_within_budget_and_reaps() {
         let budget = Duration::from_millis(300);
-        let started = Instant::now();
-        let outcome = run_probe(sleeper(), budget, "test: hung probe");
-        let elapsed = started.elapsed();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let (outcome, elapsed) = timed_after_child_start(&marker, || {
+            run_probe(sleeper_marked(&marker), budget, "test: hung probe")
+        });
 
         match outcome {
             ProbeOutcome::Degraded(DegradeReason::TimedOut { pid, reaped }) => {
@@ -1958,16 +2022,19 @@ mod timeout_tests {
     #[test]
     fn output_with_timeout_reports_a_hang_as_an_io_timeout() {
         let budget = Duration::from_millis(300);
-        let started = Instant::now();
-        let err = output_with_timeout(sleeper(), budget)
-            .expect_err("a hung child must be Err, never Ok(Output)");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let (err, elapsed) = timed_after_child_start(&marker, || {
+            output_with_timeout(sleeper_marked(&marker), budget)
+                .expect_err("a hung child must be Err, never Ok(Output)")
+        });
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         let msg = err.to_string();
         assert!(
             msg.contains("pid=") && msg.contains("reaped=true"),
             "the error must name the killed pid and prove it was reaped; got {msg:?}"
         );
-        assert!(started.elapsed() < budget * 8 + KILLED_DRAIN_GRACE);
+        assert!(elapsed < budget * 8 + KILLED_DRAIN_GRACE);
     }
 
     // ── Credential-leak regression (2026-08-30 review, CRITICAL 4) ───────────
@@ -2090,10 +2157,16 @@ mod timeout_tests {
     /// the shape a `git` that spawns a credential/askpass helper takes. Eight
     /// seconds is comfortably longer than `COMPLETED_DRAIN_GRACE`, which is all
     /// the assertion needs.
+    ///
+    /// The child creates `marker` as its first act, so a test can time the
+    /// call from the moment the child started (see [`timed_after_child_start`])
+    /// instead of from before the spawn, whose cost on a loaded box the drain
+    /// grace does not cover.
     #[cfg(unix)]
-    fn completed_with_surviving_grandchild() -> std::process::Command {
+    fn completed_with_surviving_grandchild(marker: &std::path::Path) -> std::process::Command {
         let mut c = no_window("sh");
-        c.args(["-c", "sleep 8 & exit 0"]);
+        c.arg("-c")
+            .arg(format!("touch '{}'; sleep 8 & exit 0", marker.display()));
         c
     }
 
@@ -2103,9 +2176,12 @@ mod timeout_tests {
     /// *become* the second sleep, so killing "the child" is one `SIGKILL` on a
     /// process whose sibling still owns both write ends.
     #[cfg(unix)]
-    fn hung_with_surviving_grandchild() -> std::process::Command {
+    fn hung_with_surviving_grandchild(marker: &std::path::Path) -> std::process::Command {
         let mut c = no_window("sh");
-        c.args(["-c", "sleep 60 & exec sleep 60"]);
+        c.arg("-c").arg(format!(
+            "touch '{}'; sleep 60 & exec sleep 60",
+            marker.display()
+        ));
         c
     }
 
@@ -2126,13 +2202,15 @@ mod timeout_tests {
     fn a_completed_child_with_a_surviving_grandchild_does_not_block_forever() {
         let _serial = GAUGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let before = live_pipe_readers();
-        let started = Instant::now();
-        let out = run_with_timeout(
-            completed_with_surviving_grandchild(),
-            Duration::from_secs(20),
-        )
-        .expect("spawn");
-        let elapsed = started.elapsed();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let (out, elapsed) = timed_after_child_start(&marker, || {
+            run_with_timeout(
+                completed_with_surviving_grandchild(&marker),
+                Duration::from_secs(20),
+            )
+            .expect("spawn")
+        });
 
         match out {
             TimedOutput::Completed(o) => {
@@ -2147,7 +2225,7 @@ mod timeout_tests {
         }
 
         // The whole point: bounded by the drain grace, NOT by the grandchild's
-        // 30s lifetime and NOT forever.
+        // 8s lifetime and NOT forever.
         assert!(
             elapsed < COMPLETED_DRAIN_GRACE + Duration::from_secs(3),
             "the completed path blocked for {elapsed:?} waiting on a grandchild-held pipe"
@@ -2179,9 +2257,11 @@ mod timeout_tests {
         let _serial = GAUGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let before = live_pipe_readers();
         let budget = Duration::from_millis(300);
-        let started = Instant::now();
-        let out = run_with_timeout(hung_with_surviving_grandchild(), budget).expect("spawn");
-        let elapsed = started.elapsed();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let (out, elapsed) = timed_after_child_start(&marker, || {
+            run_with_timeout(hung_with_surviving_grandchild(&marker), budget).expect("spawn")
+        });
 
         match out {
             TimedOutput::TimedOut { pid, reaped } => {
@@ -3533,6 +3613,27 @@ mod console_window_guard {
     const CREATE_NO_WINDOW: &str = "CREATE_NO_WINDOW";
     const CREATE_NO_WINDOW_BIT: u64 = 0x0800_0000;
 
+    /// `DETACHED_PROCESS`: the child has no console at all.
+    const DETACHED_PROCESS: &str = "DETACHED_PROCESS";
+    const DETACHED_PROCESS_BIT: u64 = 0x0000_0008;
+
+    /// The process-creation flag names scan 3 can judge without resolving a
+    /// binding. The no-console ones are here too, so a mixed argument is plain.
+    const PLAIN_FLAG_NAMES: &[&str] = &[
+        "CREATE_NO_WINDOW",
+        "DETACHED_PROCESS",
+        "CREATE_NEW_CONSOLE",
+        "CREATE_NEW_PROCESS_GROUP",
+        "CREATE_SUSPENDED",
+        "CREATE_UNICODE_ENVIRONMENT",
+        "CREATE_BREAKAWAY_FROM_JOB",
+        "CREATE_DEFAULT_ERROR_MODE",
+        "BELOW_NORMAL_PRIORITY_CLASS",
+        "ABOVE_NORMAL_PRIORITY_CLASS",
+        "HIGH_PRIORITY_CLASS",
+        "IDLE_PRIORITY_CLASS",
+    ];
+
     /// Files scan 1 (`Command::new(`) does not apply to.
     ///
     /// `src/bin/` holds standalone CONSOLE-subsystem binaries (`qontinui_cli`,
@@ -3695,6 +3796,36 @@ mod console_window_guard {
             .collect()
     }
 
+    /// Scan 3: the indices of unmarked `creation_flags(..)` lines whose
+    /// argument carries neither `CREATE_NO_WINDOW` nor `DETACHED_PROCESS`
+    /// (by name, by a file-local alias, or as a literal with the bit set).
+    /// `creation_flags` REPLACES the command's flags, so a command built
+    /// through `no_window(..)` and then handed `CREATE_NEW_PROCESS_GROUP`
+    /// alone opens a window without ever naming `CREATE_NEW_CONSOLE`.
+    ///
+    /// Only an argument made wholly of integer literals and the process-creation
+    /// flag names in [`PLAIN_FLAG_NAMES`] is judged. One naming anything else
+    /// (a `flags` variable, a parameter, a call) is opaque to a line scan, so
+    /// it is left alone rather than reported on a guess.
+    fn flags_dropping_no_window(lines: &[(usize, &str)], codes: &[String]) -> Vec<usize> {
+        let no_window = flag_names(codes, Some(CREATE_NO_WINDOW), CREATE_NO_WINDOW_BIT);
+        let detached = flag_names(codes, Some(DETACHED_PROCESS), DETACHED_PROCESS_BIT);
+        let plain = |arg: &str| {
+            let mut toks = tokens(arg).peekable();
+            toks.peek().is_some()
+                && toks.all(|t| integer_literal(t).is_some() || PLAIN_FLAG_NAMES.contains(&t))
+        };
+        (0..codes.len())
+            .filter(|&i| {
+                creation_flags_args(codes, i).iter().any(|arg| {
+                    plain(arg)
+                        && !carries(arg, &no_window, CREATE_NO_WINDOW_BIT)
+                        && !carries(arg, &detached, DETACHED_PROCESS_BIT)
+                }) && !marked(lines, i)
+            })
+            .collect()
+    }
+
     /// Scan 2: the indices of unmarked production lines that hand a command
     /// `CREATE_NEW_CONSOLE`, whatever built it:
     /// - any line whose code NAMES `CREATE_NEW_CONSOLE` (a call, a multi-line
@@ -3726,6 +3857,7 @@ mod console_window_guard {
         let lines = production_lines(src);
         let codes: Vec<String> = lines.iter().map(|(_, l)| code_only(l)).collect();
         let mut hits = new_console_sites(&lines, &codes);
+        hits.extend(flags_dropping_no_window(&lines, &codes));
         if !exempt_from_command_new_scan(rel) {
             hits.extend(unsuppressed_command_new(&lines, &codes));
         }
@@ -3773,7 +3905,7 @@ mod console_window_guard {
         let raw = "fn f() {\n    let mut c = std::process::Command::new(\"x\");\n    \
                    c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NEW_CONSOLE);\n}\n";
         // An argument that spans lines is reported where the flag is named.
-        let multi_line = "fn f(c: &mut C) {\n    c.creation_flags(\n        CREATE_NEW_PROCESS_GROUP\n            \
+        let multi_line = "fn f(c: &mut C) {\n    c.creation_flags(\n        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP\n            \
                           | CREATE_NEW_CONSOLE,\n    );\n}\n";
         let alias =
             "const VISIBLE: u32 = 0x0000_0010;\nfn f(c: &mut C) { c.creation_flags(VISIBLE); }\n";
@@ -3878,25 +4010,25 @@ mod console_window_guard {
             (
                 "0x100",
                 "a.rs",
-                "fn f(c: &mut C) { c.creation_flags(0x100); }\n",
+                "fn f(c: &mut C) { c.creation_flags(0x0800_0100); }\n",
                 none,
             ),
             (
                 "0x1000",
                 "a.rs",
-                "fn f(c: &mut C) { c.creation_flags(0x1000); }\n",
+                "fn f(c: &mut C) { c.creation_flags(0x0800_1000); }\n",
                 none,
             ),
             (
                 "decimal 512",
                 "a.rs",
-                "fn f(c: &mut C) { c.creation_flags(512); }\n",
+                "fn f(c: &mut C) { c.creation_flags(512 | CREATE_NO_WINDOW); }\n",
                 none,
             ),
             (
                 "binary 0b10_0000_0000",
                 "a.rs",
-                "fn f(c: &mut C) { c.creation_flags(0b10_0000_0000); }\n",
+                "fn f(c: &mut C) { c.creation_flags(0b10_0000_0000 | CREATE_NO_WINDOW); }\n",
                 none,
             ),
             (
@@ -3908,7 +4040,7 @@ mod console_window_guard {
             (
                 "longer identifier",
                 "a.rs",
-                "fn f(c: &mut C) { c.creation_flags(NOT_CREATE_NEW_CONSOLE_X); }\n",
+                "fn f(c: &mut C) { c.creation_flags(NOT_CREATE_NEW_CONSOLE_X | CREATE_NO_WINDOW); }\n",
                 none,
             ),
             (
@@ -4016,7 +4148,10 @@ mod console_window_guard {
                 "process group only",
                 "a.rs",
                 group_only.as_str(),
-                &["a.rs:2: let mut c = std::process::Command::new(\"python\");"][..],
+                &[
+                    "a.rs:2: let mut c = std::process::Command::new(\"python\");",
+                    "a.rs:3: c.creation_flags(0x0000_0200);",
+                ][..],
             ),
             ("CREATE_NO_WINDOW by name", "a.rs", by_name.as_str(), none),
             (
@@ -4120,6 +4255,37 @@ mod console_window_guard {
             "only the two production spawns are sites; the test helper and the \
              all(test, unix) module are not"
         );
+    }
+
+    /// A `creation_flags(..)` that replaces `CREATE_NO_WINDOW` without naming
+    /// `CREATE_NEW_CONSOLE` is a site (scan 3); one keeping either no-console
+    /// bit, by name, alias or literal, is not. The fixtures are built with
+    /// `format!` so this module's own text holds no literal call to scan.
+    #[test]
+    fn a_creation_flags_that_drops_no_window_is_a_site() {
+        let call = |arg: &str| format!("c.{}({arg});", "creation_flags");
+        let bad = format!(
+            "fn f(c: &mut C) {{\n    {}\n}}\n",
+            call("CREATE_NEW_PROCESS_GROUP")
+        );
+        assert_eq!(
+            file_violations("a.rs", &bad),
+            vec![format!("a.rs:2: {}", call("CREATE_NEW_PROCESS_GROUP"))]
+        );
+        for arg in [
+            "CREATE_NO_WINDOW",
+            "CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW",
+            "0x0800_0000",
+            "DETACHED_PROCESS",
+        ] {
+            let ok = format!("fn f(c: &mut C) {{ {} }}\n", call(arg));
+            assert!(file_violations("a.rs", &ok).is_empty(), "{arg}");
+        }
+        let marked = format!(
+            "fn f(c: &mut C) {{\n    // console-ok: fixture\n    {}\n}}\n",
+            call("CREATE_NEW_PROCESS_GROUP")
+        );
+        assert!(file_violations("a.rs", &marked).is_empty());
     }
 
     /// Every `Command::new(` in production code must either be suppressed

@@ -84,7 +84,7 @@ const LEGACY_COLUMN_FILLS: &[(&str, &str, &str)] =
     &[("proposal_events", "app_id", "'qontinui-runner'")];
 
 /// `pg_advisory_xact_lock` key for the move ("atlasmv" in ASCII).
-const MOVE_LOCK_KEY: i64 = 0x0061_746c_6173_6d76;
+pub(crate) const MOVE_LOCK_KEY: i64 = 0x0061_746c_6173_6d76;
 
 /// How long the pass waits for any single lock (the advisory lock, or a table
 /// lock for `SET SCHEMA` / `DROP`) before giving up for this boot.
@@ -92,7 +92,7 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upper bound on any single statement of the pass (the merge copy of a large
 /// table is the long one).
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const STATEMENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What happened to one table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -968,10 +968,9 @@ mod tests {
     /// search_path, so a bare name would fail at runtime.
     #[test]
     fn call_sites_address_atlas_managed_only() {
-        let sources: [(&str, &str); 6] = [
+        let sources: [(&str, &str); 5] = [
             ("pg/regression.rs", include_str!("regression.rs")),
             ("pg/spec_proposals.rs", include_str!("spec_proposals.rs")),
-            ("pg/proposal_events.rs", include_str!("proposal_events.rs")),
             ("pg/mod.rs", include_str!("mod.rs")),
             (
                 "bin/qontinui_specs.rs",
@@ -1141,26 +1140,17 @@ mod tests {
         assert!(report.changed_anything());
     }
 
-    /// Postgres-backed boot scenarios against scratch schemas on the
-    /// `DATABASE_URL` fixture (same fixture `PgDb::new_for_test` uses). Needs a
-    /// reachable Postgres, hence the feature gate.
-    ///
-    /// Run: `cargo test --features pg_integration_tests -- atlas_managed_move::tests::pg`
-    #[cfg(feature = "pg_integration_tests")]
+    /// Postgres-backed boot scenarios against scratch schemas, each in its own
+    /// fresh database on the bundled-Postgres test harness.
     mod pg {
         use super::super::*;
 
         const ALL: &[&str] = &ATLAS_MANAGED_TABLES;
 
-        fn url() -> String {
-            std::env::var("DATABASE_URL")
-                .unwrap_or_else(|_| "postgres://localhost:5432/qontinui_test".to_string())
-        }
-
-        async fn connect() -> Client {
-            let (client, conn) = tokio_postgres::connect(&url(), tokio_postgres::NoTls)
+        async fn connect(url: &str) -> Client {
+            let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
                 .await
-                .expect("connect to DATABASE_URL");
+                .expect("connect to the harness test database");
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -1168,6 +1158,8 @@ mod tests {
         }
 
         struct Scratch {
+            /// Held so the database outlives the test and is dropped with it.
+            db: crate::embedded_pg::test_harness::TestDatabase,
             client: Client,
             source: String,
             target: String,
@@ -1181,8 +1173,11 @@ mod tests {
                     .chars()
                     .take(12)
                     .collect();
+                let db = crate::embedded_pg::test_harness::fresh_database().await;
+                let client = connect(db.url()).await;
                 Self {
-                    client: connect().await,
+                    db,
+                    client,
                     source: format!("amv_src_{tag}"),
                     target: format!("amv_dst_{tag}"),
                 }
@@ -1634,7 +1629,7 @@ mod tests {
             let mut s = Scratch::new().await;
             let dst = s.target.clone();
             s.create(&dst, false, ALL).await;
-            let holder = connect().await;
+            let holder = connect(s.db.url()).await;
             holder
                 .execute("SELECT pg_advisory_lock($1)", &[&MOVE_LOCK_KEY])
                 .await
@@ -1659,7 +1654,7 @@ mod tests {
             let mut s = Scratch::new().await;
             let src = s.source.clone();
             s.create(&src, true, &["spec_proposals"]).await;
-            let holder = connect().await;
+            let holder = connect(s.db.url()).await;
             holder
                 .execute("SELECT pg_advisory_lock($1)", &[&MOVE_LOCK_KEY])
                 .await

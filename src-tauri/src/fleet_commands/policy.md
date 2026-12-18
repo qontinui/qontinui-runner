@@ -263,8 +263,9 @@ fi
 # 2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages). Expand
 # it from THIS shell's environment exactly as Claude Code does, through the one
 # bash owner - never stage the literal reference as a bearer. The _for_url form
-# reads the environment only for a strictly-loopback $url (else the default), so
-# a sibling .mcp.json naming another host never receives an environment value.
+# reads the environment only for 127.0.0.1 on this terminal's hosting-runner port
+# ($QONTINUI_RUNNER_API_PORT; else the file's default), so a sibling .mcp.json
+# naming another host or port never receives an environment value.
 # Without the helper a key carrying a reference is skipped; a literal key still works.
 MCP_ENV_REF_LIB="$ROOT/qontinui-claude-config/scripts/lib/mcp-env-ref.sh"
 if [ -r "$MCP_ENV_REF_LIB" ]; then . "$MCP_ENV_REF_LIB"; else MCP_ENV_REF_LIB=""; fi
@@ -1416,6 +1417,8 @@ exist" are searches, and a cascade of probes is a sample:
 >
 > Where no census tool is reachable at all, a route negative cannot be
 > settled and is UNVERIFIED.
+> Your deployment's reference documentation names where these tools are
+> installed and how to invoke them.
 >
 > A stamp counts only when the tool EMITTED it on this box; a line you typed,
 > however well-formed, is not evidence. It counts only beside the negative it

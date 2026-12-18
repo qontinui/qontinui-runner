@@ -10,9 +10,10 @@
 import type { ReactNode } from "react";
 import { MessageSquare, ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import type { TerminalTab } from "../useTerminalManager";
-import { TabTitle } from "../displayTitle";
+import { TabPaneLabel } from "../PaneLabelView";
 import { SessionInfoDropdown } from "../SessionInfoDropdown";
 import { TenantBadge } from "../TenantBadge";
+import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { MAXIMIZED_HEADER_HEIGHT_PX } from "./constants";
 
 /** Neighbour navigation within the maximized view. */
@@ -58,8 +59,8 @@ export function MaximizedHeader({
       style={{ height: `${MAXIMIZED_HEADER_HEIGHT_PX}px` }}
     >
       <span className="text-[10px] text-[#7aa2f7] font-medium">Maximized</span>
-      <span className="text-[10px] text-[#a9b1d6]">
-        <TabTitle tab={tab} />
+      <span className="text-[10px] text-[#a9b1d6] min-w-0">
+        <TabPaneLabel tab={tab} />
       </span>
       {/* Tenant parity with the zone header: the badge renders wherever the
           dropdown renders, under the same zone's id. */}
@@ -69,6 +70,8 @@ export function MaximizedHeader({
         zoneIndex={zoneIdx}
       />
       <SessionInfoDropdown claudeSessionId={tab.claudeSessionId} zoneIndex={zoneIdx} />
+      {/* Pending coord messages, at parity with the zone header. */}
+      {!tab.remote && <PendingMessagesBadge terminalId={tab.id} zoneIndex={zoneIdx} />}
       {onTogglePrompts && (
         <button
           onClick={(e) => {

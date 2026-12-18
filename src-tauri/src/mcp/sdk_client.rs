@@ -10,7 +10,7 @@
 //! This is faster and more reliable for apps that have the UI Bridge SDK embedded.
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -26,7 +26,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use super::app_dispatch::{AppDispatcher, ArmPayloads, DispatchError};
+use super::app_dispatch::{
+    ws_result_envelope, AppDispatcher, ArmPayloads, DispatchError, Dispatched,
+};
 use super::app_registry::AppTransport;
 use super::types::{ApiResponse, ApiState};
 use super::ui_bridge::ui_bridge_request_sync;
@@ -516,6 +518,10 @@ fn dispatch_err_message(err: &DispatchError) -> String {
 /// still rely on the tri-state shape (they synthesize derived responses
 /// from `getControlSnapshot` for WS apps before falling through to the
 /// dedicated HTTP endpoint).
+///
+/// The `Some` value is the wrapper's BARE result ([`Dispatched::into_raw`]):
+/// a caller that forwards it rather than synthesizing from it wraps it with
+/// [`ws_result_envelope`] itself.
 async fn try_ws_dispatch(
     state: &Arc<ApiState>,
     action: &str,
@@ -575,6 +581,12 @@ fn ws_only_outcome(
 /// responsiveness cache for HTTP-transport apps. Errors are flattened to
 /// `String` for backward compatibility — handler call sites have not
 /// changed and still pattern-match on a `Result<Value, String>`.
+///
+/// The `Ok` value is ALWAYS the `{success, data}` API envelope, whichever
+/// transport answered ([`Dispatched::into_envelope`]): the HTTP arm's body
+/// already is one, and a WS-transport app's bare result is wrapped. An action
+/// whose result declares its own outcome dispatches through
+/// [`dispatch_app_request_action`] instead.
 pub async fn dispatch_app_request(
     state: &Arc<ApiState>,
     action: &str,
@@ -599,13 +611,128 @@ async fn dispatch_app_request_typed(
     http_path: &str,
     http_body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, DispatchError> {
+    dispatch_app_request_typed_with(
+        &state.sdk_connection,
+        &state.app_dispatcher,
+        action,
+        ws_payload,
+        http_method,
+        http_path,
+        http_body,
+    )
+    .await
+}
+
+/// [`dispatch_app_request_typed`] over its two dependencies alone, so a test
+/// drives the real body without building an `ApiState`.
+async fn dispatch_app_request_typed_with(
+    sdk_connection: &Arc<tokio::sync::Mutex<SdkConnectionManager>>,
+    dispatcher: &AppDispatcher,
+    action: &str,
+    ws_payload: serde_json::Value,
+    http_method: Method,
+    http_path: &str,
+    http_body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, DispatchError> {
+    dispatch_active_tagged(
+        sdk_connection,
+        dispatcher,
+        action,
+        ws_payload,
+        http_method,
+        http_path,
+        http_body,
+    )
+    .await
+    .map(Dispatched::into_envelope)
+}
+
+/// [`dispatch_app_request_typed`] for an ACTION whose SDK result type declares
+/// a boolean `success`: the WS arm's bare result is read with the strict action
+/// reader ([`Dispatched::into_action_envelope`]), so an outcome-less result is
+/// an indeterminate FAILURE, never the `success: true` a read's envelope
+/// defaults to.
+///
+/// Wrapper-reached actions (`executeComponentAction`, `setClipboard`,
+/// `executeWithDiff`) stay on the read envelope: under the wrapper protocol a
+/// frame's `success: true` means the handler ran, so a result of theirs that
+/// carries no `success` key is not a failure. One that does carry a boolean
+/// `success` has it lifted by the read envelope all the same.
+async fn dispatch_app_request_action_typed(
+    state: &Arc<ApiState>,
+    action: &str,
+    ws_payload: serde_json::Value,
+    http_method: Method,
+    http_path: &str,
+    http_body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, DispatchError> {
+    dispatch_app_request_action_typed_with(
+        &state.sdk_connection,
+        &state.app_dispatcher,
+        action,
+        ws_payload,
+        http_method,
+        http_path,
+        http_body,
+    )
+    .await
+}
+
+/// [`dispatch_app_request_action_typed`] over its two dependencies alone, so a
+/// test drives the real body without building an `ApiState`.
+async fn dispatch_app_request_action_typed_with(
+    sdk_connection: &Arc<tokio::sync::Mutex<SdkConnectionManager>>,
+    dispatcher: &AppDispatcher,
+    action: &str,
+    ws_payload: serde_json::Value,
+    http_method: Method,
+    http_path: &str,
+    http_body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, DispatchError> {
+    dispatch_active_tagged(
+        sdk_connection,
+        dispatcher,
+        action,
+        ws_payload,
+        http_method,
+        http_path,
+        http_body,
+    )
+    .await
+    .map(Dispatched::into_action_envelope)
+}
+
+/// [`dispatch_app_request_action_typed`] with the error flattened to `String`.
+async fn dispatch_app_request_action(
+    state: &Arc<ApiState>,
+    action: &str,
+    ws_payload: serde_json::Value,
+    http_method: Method,
+    http_path: &str,
+    http_body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    dispatch_app_request_action_typed(state, action, ws_payload, http_method, http_path, http_body)
+        .await
+        .map_err(dispatch_err_to_string)
+}
+
+/// The active-app dispatch with its transport TAG kept, for the two
+/// normalizations above.
+async fn dispatch_active_tagged(
+    sdk_connection: &Arc<tokio::sync::Mutex<SdkConnectionManager>>,
+    dispatcher: &AppDispatcher,
+    action: &str,
+    ws_payload: serde_json::Value,
+    http_method: Method,
+    http_path: &str,
+    http_body: Option<serde_json::Value>,
+) -> Result<Dispatched, DispatchError> {
     // `ws_payload` goes to the WS arm and `http_body` (or `null`) to the HTTP
     // arm. `dispatch_active` picks the body from the same registry read that
     // picks the arm (`ArmPayloads`), so the two cannot disagree.
-    state
-        .app_dispatcher
+    dispatcher
         .dispatch_active(
-            &state.sdk_connection,
+            sdk_connection,
             action,
             http_method,
             http_path,
@@ -706,6 +833,7 @@ async fn dispatch_app_request_by_id_with(
     dispatcher
         .dispatch(app_id, action, http_method, http_path, payloads)
         .await
+        .map(Dispatched::into_envelope)
         .map_err(dispatch_err_to_string)
 }
 
@@ -2282,11 +2410,14 @@ fn append_tab_id_query(path: &str, tab_id: Option<&str>) -> String {
 
 /// `(body, success, error)` for the WS/HTTP arm of [`handle_element_action`].
 ///
-/// Normalised at THIS boundary: the app's JSON is forwarded to the caller and
-/// persisted as an `action_executed` event, so a body with no boolean `success`
-/// (a relay frame whose `result` was absent arrives as `null`) is rewritten to
+/// An HTTP-transport app's body arrives verbatim, so it is normalised at THIS
+/// boundary: it is forwarded to the caller and persisted as an
+/// `action_executed` event, so a body with no boolean `success` is rewritten to
 /// an explicit `success: false` + `INDETERMINATE:` error instead of reading as
-/// success here and at every permissive consumer downstream.
+/// success here and at every permissive consumer downstream. A WS result has
+/// already been through the same reader ([`Dispatched::into_action_envelope`])
+/// and carries a boolean `success`, so this only reads its verdict and leaves
+/// the body untouched.
 fn ws_element_action_result(data: serde_json::Value) -> (serde_json::Value, bool, Option<String>) {
     let (data, outcome) = super::ui_bridge::request::normalize_action_result(data);
     let err = outcome.error_message();
@@ -2354,6 +2485,91 @@ fn record_journey_snapshot(
         app_version,
         Arc::clone(body),
     );
+}
+
+/// Which surface answered `GET /ui-bridge/sdk/snapshot`, served as
+/// `data.source`. Both arms are labelled, so an absent label means a runner
+/// that predates the label (UNKNOWN), never "the app". Which arm answers is
+/// decided by [`ipc_fallback_refusal`] alone; this only names the outcome.
+///
+/// Plan `2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door`
+/// Phase 2 item 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotSource {
+    /// A connected SDK app answered (the active connection or `?app_id=`).
+    SdkApp,
+    /// No SDK app was connected at dispatch time ([`DispatchError::NotConnected`]),
+    /// so the runner's own UI answered.
+    RunnerUi,
+}
+
+impl SnapshotSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SdkApp => "sdk_app",
+            Self::RunnerUi => "runner_ui",
+        }
+    }
+}
+
+/// A snapshot body served with `data.source` added, WITHOUT touching the
+/// shared body: the journey ledger holds the same `Arc` and digests it later
+/// on its worker, so the label is applied only while the response is
+/// serialized, and the digest is the unlabelled snapshot's (no deep copy).
+///
+/// A body whose `data` is not a JSON object is served unchanged, with no
+/// label: inventing a `data` object would change the answer's shape. That
+/// answer reads UNKNOWN, exactly as an older runner's does. A `source` key the
+/// app already put in `data` is replaced, so the key is never duplicated.
+struct SourceLabelledSnapshot {
+    body: Arc<serde_json::Value>,
+    source: SnapshotSource,
+}
+
+impl Serialize for SourceLabelledSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        struct LabelledData<'a> {
+            data: &'a serde_json::Map<String, serde_json::Value>,
+            source: SnapshotSource,
+        }
+        impl Serialize for LabelledData<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let kept = self.data.iter().filter(|(k, _)| k.as_str() != "source");
+                let mut map = serializer.serialize_map(Some(kept.clone().count() + 1))?;
+                for (k, v) in kept {
+                    map.serialize_entry(k, v)?;
+                }
+                map.serialize_entry("source", self.source.as_str())?;
+                map.end()
+            }
+        }
+
+        let labelled = self.body.as_object().and_then(|obj| {
+            obj.get("data")
+                .and_then(serde_json::Value::as_object)
+                .map(|data| (obj, data))
+        });
+        let Some((obj, data)) = labelled else {
+            return self.body.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(obj.len()))?;
+        for (k, v) in obj {
+            if k == "data" {
+                map.serialize_entry(
+                    k,
+                    &LabelledData {
+                        data,
+                        source: self.source,
+                    },
+                )?;
+            } else {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// The origin of the app an element action dispatched now lands on, decided
@@ -2455,11 +2671,13 @@ async fn handle_element_action(
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     let id = id.trim().to_string();
-    let action_name = body
-        .get("action")
-        .and_then(|v| v.as_str())
-        .unwrap_or("click")
-        .to_string();
+    // A request with no action name is refused before anything is dispatched
+    // (to an SDK app or to the runner's own webview). It used to be recorded
+    // and dispatched as a click.
+    let action_name = match crate::mcp::ui_bridge::action_wire::require_action_name(&body) {
+        Ok(name) => name,
+        Err(missing) => return Json(missing.response()),
+    };
     let start = std::time::Instant::now();
 
     // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
@@ -2489,7 +2707,7 @@ async fn handle_element_action(
         Err(refused) => {
             crate::condition_secrets::refused_action(&refused, "the action was not dispatched")
         }
-        Ok((ws_payload, app_body)) => match dispatch_app_request_typed(
+        Ok((ws_payload, app_body)) => match dispatch_app_request_action_typed(
             &state,
             "executeElementAction",
             ws_payload,
@@ -2500,12 +2718,8 @@ async fn handle_element_action(
         .await
         {
             Ok(data) => {
-                // Normalised at THIS boundary: the app's JSON is forwarded to the
-                // caller and logged below, so a body with no boolean `success` (a
-                // relay frame whose `result` was absent arrives as `null`) is
-                // rewritten to an explicit `success: false` + `INDETERMINATE:`
-                // error instead of reading as success here and at every
-                // permissive consumer downstream.
+                // The answer is forwarded to the caller and logged below, so it
+                // is read strictly: see `ws_element_action_result`.
                 let (data, success, err) = ws_element_action_result(data);
                 (Json(data), success, err)
             }
@@ -2534,33 +2748,17 @@ async fn handle_element_action(
                     )
                 } else {
                     acted_via_ipc = true;
-                    // Fall back to IPC — wrap action in an object to match the format
-                    // expected by the TypeScript handler (action.action, action.params, etc.)
-                    let params = body
-                        .get("params")
-                        .cloned()
-                        .unwrap_or(serde_json::json!(null));
-                    let wait_options = body
-                        .get("waitOptions")
-                        .cloned()
-                        .unwrap_or(serde_json::json!(null));
-                    // Forward the D3 effect-calculus per-request opt-in so the IPC path
-                    // matches the WS/HTTP path (which forwards the body verbatim). Without
-                    // this, `effect_check` would never receive `effectVerification` when
-                    // the executor falls back to IPC.
-                    let verify_effect = body
-                        .get("verifyEffect")
-                        .cloned()
-                        .unwrap_or(serde_json::json!(null));
-                    let payload = serde_json::json!({
-                        "elementId": id,
-                        "action": {
-                            "action": action_name,
-                            "params": params,
-                            "waitOptions": wait_options,
-                            "verifyEffect": verify_effect
-                        }
-                    });
+                    // Fall back to IPC. The body IS the SDK's `ControlActionRequest`
+                    // (the WS/HTTP arms above forward it whole), so this arm forwards
+                    // it whole too, through the one payload builder. It used to rebuild
+                    // `{action, params, waitOptions, verifyEffect}` and drop the rest.
+                    let payload = match crate::mcp::ui_bridge::action_wire::sdk_fallback_payload(
+                        &id, &body,
+                    ) {
+                        Ok(payload) => payload,
+                        // Unreachable past the check at the top; refuse rather than guess.
+                        Err(missing) => return Json(missing.response()),
+                    };
                     match ui_bridge_request_sync(&state, "execute_action", payload).await {
                         Ok(data) => {
                             let (data, success, err) = ipc_element_action_result(data);
@@ -2585,11 +2783,20 @@ async fn handle_element_action(
     // users-path-and-the-passage-of-time, D3): open a pending edge for the app
     // acted on. Only the action NAME and the element id are read — never the
     // body's `params`, which carries typed text.
-    // The IPC fallback acted on the runner's own webview (its main window),
-    // so the relay tab scope does not apply there.
+    // The IPC fallback acted on the runner's own webview, in the window the
+    // body's `windowLabel` names (the payload builder routes it there), so the
+    // scope is that window; the main window (no label, or `main`) is unscoped,
+    // which is how the snapshot cursor keys it. The control route still keys
+    // an explicit `main` as `Some("main")`, so the two routes are not yet one
+    // cursor for that spelling. The relay tab scope does not apply here.
     let (journey_app, app_version, scope) = match (acted_via_ipc, active_app) {
         (false, Some((app_id, version))) => (app_id, version, tab_id),
-        _ => (
+        (true, _) => (
+            crate::spec_api::storage::RUNNER_APP_ID.to_string(),
+            None,
+            crate::mcp::ui_bridge::action_wire::sdk_fallback_window(&body),
+        ),
+        (false, None) => (
             crate::spec_api::storage::RUNNER_APP_ID.to_string(),
             None,
             None,
@@ -2654,6 +2861,9 @@ async fn handle_element_action(
 /// GET /ui-bridge/sdk/snapshot — Full UI snapshot
 ///
 /// Falls back to the runner's own control endpoint when no SDK app is connected.
+/// Every 200 names the surface that answered in `data.source`: `"sdk_app"` or
+/// `"runner_ui"` ([`SnapshotSource`]), added after the journey ledger took the
+/// body, so the ledger's digest is the unlabelled snapshot's.
 ///
 /// When `?app_id=<...>` is present, snapshot the named registered app
 /// directly (via `AppDispatcher::dispatch`) instead of relying on the
@@ -2738,7 +2948,11 @@ async fn handle_snapshot(
                 let version = app_version_for(&state, app_id).await;
                 let data = Arc::new(data);
                 record_journey_snapshot(&state, app_id, tab_id, version, &data, filtered);
-                (StatusCode::OK, Json(data)).into_response()
+                let labelled = SourceLabelledSnapshot {
+                    body: data,
+                    source: SnapshotSource::SdkApp,
+                };
+                (StatusCode::OK, Json(labelled)).into_response()
             }
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
@@ -2764,7 +2978,11 @@ async fn handle_snapshot(
             if let Some((app_id, version)) = active_app {
                 record_journey_snapshot(&state, &app_id, tab_id, version, &data, filtered);
             }
-            (StatusCode::OK, Json(data)).into_response()
+            let labelled = SourceLabelledSnapshot {
+                body: data,
+                source: SnapshotSource::SdkApp,
+            };
+            (StatusCode::OK, Json(labelled)).into_response()
         }
         Err(sdk_err) => {
             // An app WAS the target and failed, a phone refusing an unpaired runner
@@ -2787,7 +3005,11 @@ async fn handle_snapshot(
                         &body,
                         false,
                     );
-                    (StatusCode::OK, Json(body)).into_response()
+                    let labelled = SourceLabelledSnapshot {
+                        body,
+                        source: SnapshotSource::RunnerUi,
+                    };
+                    (StatusCode::OK, Json(labelled)).into_response()
                 }
                 Err(e) => (
                     StatusCode::BAD_GATEWAY,
@@ -3216,14 +3438,18 @@ async fn handle_ai_assert(
 async fn handle_clipboard_read(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
     match try_ws_dispatch(&state, "getClipboard", serde_json::json!({})).await {
-        Ok(Some(data)) => return Json(data),
+        Ok(Some(data)) => return Json(ws_result_envelope(data)),
         Ok(None) => {}
         Err(e) => return Json(serde_json::json!({ "success": false, "error": e })),
     }
-    // Clipboard is a system resource — read directly via arboard, not through the SDK app
-    match arboard::Clipboard::new() {
-        Ok(mut clipboard) => {
-            let text = clipboard.get_text().ok();
+    // Clipboard is a system resource — read directly via arboard, not through
+    // the SDK app, through the shared instance (see `SYSTEM_CLIPBOARD`).
+    let read = crate::commands::clipboard::run_system_clipboard(
+        crate::commands::clipboard::system_clipboard_read_text,
+    )
+    .await;
+    match read {
+        Ok(text) => {
             let has_text = text.is_some();
             Json(serde_json::json!({
                 "success": true,
@@ -3249,35 +3475,40 @@ async fn handle_clipboard_write(
 ) -> Json<serde_json::Value> {
     // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
     match try_ws_dispatch(&state, "setClipboard", body.clone()).await {
-        Ok(Some(data)) => return Json(data),
+        Ok(Some(data)) => return Json(ws_result_envelope(data)),
         Ok(None) => {}
         Err(e) => return Json(serde_json::json!({ "success": false, "error": e })),
     }
-    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let html = body.get("html").and_then(|v| v.as_str());
+    let text = body
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let html = body
+        .get("html")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let has_html = html.is_some();
 
-    match arboard::Clipboard::new() {
-        Ok(mut clipboard) => {
-            let result = if let Some(html_content) = html {
-                clipboard.set_html(html_content, Some(text))
-            } else {
-                clipboard.set_text(text)
-            };
-            match result {
-                Ok(()) => Json(serde_json::json!({
-                    "success": true,
-                    "data": {
-                        "written": true,
-                        "formats": if html.is_some() { vec!["text/html", "text/plain"] } else { vec!["text/plain"] },
-                    }
-                })),
-                Err(e) => Json(
-                    serde_json::json!({ "success": false, "error": format!("Clipboard write failed: {}", e) }),
-                ),
+    // The shared instance, not a fresh one: a dropped instance takes the
+    // content with it on Linux (see `SYSTEM_CLIPBOARD`).
+    let result = crate::commands::clipboard::run_system_clipboard(move || {
+        crate::commands::clipboard::with_system_clipboard(|clipboard| match &html {
+            Some(html_content) => clipboard.set_html(html_content.as_str(), Some(text.as_str())),
+            None => clipboard.set_text(text.as_str()),
+        })
+    })
+    .await;
+    match result {
+        Ok(()) => Json(serde_json::json!({
+            "success": true,
+            "data": {
+                "written": true,
+                "formats": if has_html { vec!["text/html", "text/plain"] } else { vec!["text/plain"] },
             }
-        }
+        })),
         Err(e) => Json(
-            serde_json::json!({ "success": false, "error": format!("Clipboard init failed: {}", e) }),
+            serde_json::json!({ "success": false, "error": format!("Clipboard write failed: {}", e) }),
         ),
     }
 }
@@ -3710,27 +3941,6 @@ async fn handle_wait_for_targets(
     }
 }
 
-/// POST /ui-bridge/sdk/control/wait-for-element — Wait for an element matching a query
-async fn handle_wait_for_element_sdk(
-    State(state): State<Arc<ApiState>>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
-    match dispatch_app_request(
-        &state,
-        "waitForElement",
-        body.clone(),
-        Method::POST,
-        "/control/wait-for-element",
-        Some(body),
-    )
-    .await
-    {
-        Ok(data) => Json(data),
-        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
-    }
-}
-
 /// POST /ui-bridge/sdk/control/wait-for-element-by-condition — Wait until an element satisfies a condition
 async fn handle_wait_for_element_by_condition(
     State(state): State<Arc<ApiState>>,
@@ -3742,7 +3952,7 @@ async fn handle_wait_for_element_by_condition(
         "waitForElementByCondition",
         body.clone(),
         Method::POST,
-        "/control/wait-for-element-by-condition",
+        "/ai/wait-for-element-condition",
         Some(body),
     )
     .await
@@ -3763,7 +3973,7 @@ async fn handle_wait_for_element_registered(
         "waitForElementRegistered",
         body.clone(),
         Method::POST,
-        "/control/wait-for-element-registered",
+        "/ai/wait-for-element",
         Some(body),
     )
     .await
@@ -3784,7 +3994,7 @@ async fn handle_wait_for_route_change(
         "waitForRouteChange",
         body.clone(),
         Method::POST,
-        "/control/wait-for-route-change",
+        "/ai/wait-for-route-change",
         Some(body),
     )
     .await
@@ -4014,7 +4224,7 @@ async fn handle_page_navigate_dispatch(
                             "error_detail": {
                                 "code": "INVALID_REQUEST",
                                 "message": message,
-                                "recovery": "UNRECOVERABLE",
+                                "recovery": {"kind": "fix_request"},
                                 "context": {
                                     "code": "INVALID_REQUEST",
                                     "url": url,
@@ -4217,7 +4427,7 @@ pub(crate) async fn sdk_text_visibility(
         )
         .await
     {
-        Ok(data) => data,
+        Ok(data) => data.into_envelope(),
         Err(e) => serde_json::json!({ "success": false, "error": dispatch_err_to_string(e) }),
     };
     bump();
@@ -4348,7 +4558,7 @@ async fn sdk_media_override_dispatch(
         )
         .await
     {
-        Ok(data) => data,
+        Ok(data) => data.into_envelope(),
         Err(e) => serde_json::json!({ "success": false, "error": dispatch_err_to_string(e) }),
     }
 }
@@ -4818,7 +5028,7 @@ async fn handle_delete_cached_specs(
 // Design Review Handlers
 // =============================================================================
 
-/// GET /ui-bridge/sdk/design/element/:id/styles — Extended computed styles for one element
+/// GET /ui-bridge/sdk/design/element/:id/styles — `ElementDesignData` for one element: extended computed styles, its own custom properties, token scopes, per-property token attribution (`tokenMatches`: `derived` / `overridden` / `unverified` / `matches` / `inherited`), pseudo-elements, plus the page's root tokens (`tokens`), `scopes` and `tokenCoverage`
 async fn handle_design_element_styles(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
@@ -4868,7 +5078,7 @@ async fn handle_design_element_state_styles(
     }
 }
 
-/// POST /ui-bridge/sdk/design/snapshot — Design data for all/filtered elements
+/// POST /ui-bridge/sdk/design/snapshot — Design data for all/filtered elements, bounded by `limit` (default 250) and reported (`totalElements`, `returned`, `truncated`); the page's root design tokens and theme scopes once (`tokens`, `scopes`), per element only `tokenScopes` and `tokenMatches`
 async fn handle_design_snapshot(
     State(state): State<Arc<ApiState>>,
     body: Option<Json<serde_json::Value>>,
@@ -4890,7 +5100,7 @@ async fn handle_design_snapshot(
     }
 }
 
-/// POST /ui-bridge/sdk/design/responsive — Snapshots at multiple viewports
+/// POST /ui-bridge/sdk/design/responsive — Snapshots at constrained root widths; `method: 'document-width-constraint'`, `mediaQueriesReevaluated: false` (`@media` width queries do not switch)
 async fn handle_design_responsive(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
@@ -4921,7 +5131,7 @@ async fn handle_set_viewport_constraints(
         "setViewportConstraints",
         body.clone(),
         Method::POST,
-        "/control/viewport",
+        "/control/viewport-constraints",
         Some(body),
     )
     .await
@@ -4931,7 +5141,7 @@ async fn handle_set_viewport_constraints(
     }
 }
 
-/// POST /ui-bridge/sdk/design/audit — Run style audit against style guide
+/// POST /ui-bridge/sdk/design/audit — Style audit against the provided or loaded guide (`mode: 'style-guide'`), else built-in heuristics (`mode: 'heuristic'`)
 async fn handle_design_audit(
     State(state): State<Arc<ApiState>>,
     body: Option<Json<serde_json::Value>>,
@@ -4944,6 +5154,50 @@ async fn handle_design_audit(
         ws_payload,
         Method::POST,
         "/design/audit",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
+/// POST /ui-bridge/sdk/design/style-guide/infer — Infer a draft style guide
+async fn handle_design_infer_style_guide(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "inferStyleGuide",
+        ws_payload,
+        Method::POST,
+        "/design/style-guide/infer",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
+/// POST /ui-bridge/sdk/design/tokens/drift — Diff used values against declared tokens
+async fn handle_design_tokens_drift(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "diffDesignTokens",
+        ws_payload,
+        Method::POST,
+        "/design/tokens/drift",
         body_inner,
     )
     .await
@@ -5968,40 +6222,81 @@ pub(crate) async fn handle_render_log_path(
 // =============================================================================
 
 /// GET /ui-bridge/sdk/element/:id/state — Get element state
+///
+/// Forwards the request-scoped `?properties=` / `?attributes=` projection
+/// (repeats preserved, SDK validates the grammar) on the WS, HTTP and IPC arms.
+/// With no projection every arm asks for the same thing without one: WS
+/// `getElementState` with `{id}`, HTTP `/control/element/{id}/state`, IPC
+/// `get_element_state` with `{elementId}`. A projection over the defensive cap
+/// is refused whole with HTTP 400.
 async fn handle_element_state(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
-) -> Json<serde_json::Value> {
+    RawQuery(raw): RawQuery,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use super::element_state_projection::{ipc_args_for, StateProjection};
     let id = id.trim().to_string();
+    let projection = match StateProjection::from_raw_query(raw.as_deref()) {
+        Ok(p) => p,
+        Err(refusal) => return (StatusCode::BAD_REQUEST, Json(refusal.to_json())),
+    };
     // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
-    let path = format!("/control/element/{}/state", id);
-    match dispatch_app_request_typed(
-        &state,
-        "getElementReactState",
-        serde_json::json!({ "id": id }),
-        Method::GET,
-        &path,
-        None,
-    )
-    .await
-    {
-        Ok(data) => Json(data),
+    let result = match &projection {
+        // Projection-aware tab action (`getReactState` ignores a projection).
+        Some(p) => {
+            dispatch_app_request_typed(
+                &state,
+                "getElementState",
+                p.ws_payload(&id),
+                Method::GET,
+                &p.http_path(&id),
+                None,
+            )
+            .await
+        }
+        None => {
+            // `getElementState` is the SDK action the HTTP arm's route serves;
+            // `getElementReactState` answers a different question (the
+            // component's React props/state), not the element's state.
+            let path = format!("/control/element/{}/state", id);
+            dispatch_app_request_typed(
+                &state,
+                "getElementState",
+                serde_json::json!({ "id": id }),
+                Method::GET,
+                &path,
+                None,
+            )
+            .await
+        }
+    };
+    match result {
+        Ok(data) => (StatusCode::OK, Json(data)),
         Err(sdk_err) => {
             // An app WAS the target and failed, a phone refusing an unpaired runner
             // among them: say so. The runner's own UI is not that app's.
             if let Some(refusal) = ipc_fallback_refusal(&sdk_err, "element state") {
-                return Json(refusal);
+                return (StatusCode::OK, Json(refusal));
             }
-            // Fall back to IPC — get element details which include state
-            match ui_bridge_request_sync(
+            // Fall back to IPC: the page-side `get_element_state` case answers
+            // with or without a projection (`ipc_args_for` sends `{elementId}`
+            // alone when there is none), so this arm, like the WS and HTTP
+            // arms, asks for the element's STATE, never the element itself.
+            let ipc = ui_bridge_request_sync(
                 &state,
-                "get_element",
-                serde_json::json!({ "elementId": id }),
+                "get_element_state",
+                ipc_args_for(projection.as_ref(), &id),
             )
-            .await
-            {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
-                Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+            .await;
+            match ipc {
+                Ok(data) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "success": true, "data": data })),
+                ),
+                Err(e) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "success": false, "error": e })),
+                ),
             }
         }
     }
@@ -6179,7 +6474,7 @@ async fn handle_element_state_generic(
     Path(id): Path<String>,
 ) -> Json<serde_json::Value> {
     let id = id.trim().to_string();
-    let path = format!("/control/element/{}/state-generic", id);
+    let path = format!("/control/element/{}/state", id);
     match dispatch_app_request(
         &state,
         "getElementState",
@@ -6226,45 +6521,20 @@ async fn handle_element_history(
     }
 }
 
-/// POST /ui-bridge/sdk/control/batch-action — Execute a batch of element actions
-async fn handle_execute_batch_action(
-    State(state): State<Arc<ApiState>>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    // `BatchActionRequest.steps[]` — every step acts on an element.
-    let steps = body
-        .get("steps")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let active_app = active_app_identity(&state).await;
-    // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
-    let response = match dispatch_app_request(
-        &state,
-        "executeBatchAction",
-        serde_json::json!({ "request": body.clone() }),
-        Method::POST,
-        "/control/batch-action",
-        Some(body),
-    )
-    .await
-    {
-        Ok(data) => data,
-        Err(e) => serde_json::json!({ "success": false, "error": e }),
-    };
-    record_sdk_batch(&state, active_app, &steps, &response);
-    Json(response)
-}
-
-/// The steps of a `ControlBatchRequest` that act on an element
-/// (`type: "action"`); `wait` and `snapshot` steps act on nothing.
+/// The steps of a `ControlBatchRequest` that act: an element `action` or a
+/// `componentAction`; `wait` and `snapshot` steps act on nothing. The steps
+/// are read from `actions` or its alias `steps`, the same spellings the SDK's
+/// `controlBatch` accepts, through the runner's one resolver.
 fn control_batch_action_steps(body: &serde_json::Value) -> Vec<serde_json::Value> {
-    body.get("actions")
-        .and_then(|v| v.as_array())
+    super::ui_bridge::capabilities::resolve_batch_steps(body)
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .filter(|step| step.get("type").and_then(|t| t.as_str()) == Some("action"))
-        .cloned()
+        .filter(|step| {
+            matches!(
+                step.get("type").and_then(|t| t.as_str()),
+                Some("action" | "componentAction")
+            )
+        })
         .collect()
 }
 
@@ -6276,12 +6546,12 @@ async fn handle_control_batch(
     let steps = control_batch_action_steps(&body);
     let active_app = active_app_identity(&state).await;
     // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
-    let response = match dispatch_app_request(
+    let response = match dispatch_app_request_action(
         &state,
         "controlBatch",
         body.clone(),
         Method::POST,
-        "/control/batch",
+        "/control/batch-execute",
         Some(body),
     )
     .await
@@ -7615,6 +7885,14 @@ pub fn routes() -> Router<Arc<ApiState>> {
         )
         .route("/ui-bridge/sdk/design/audit", post(handle_design_audit))
         .route(
+            "/ui-bridge/sdk/design/style-guide/infer",
+            post(handle_design_infer_style_guide),
+        )
+        .route(
+            "/ui-bridge/sdk/design/tokens/drift",
+            post(handle_design_tokens_drift),
+        )
+        .route(
             "/ui-bridge/sdk/design/style-guide/load",
             post(handle_design_load_style_guide),
         )
@@ -8210,10 +8488,6 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/ui-bridge/sdk/control/element/{id}/history",
             get(handle_element_history),
         )
-        .route(
-            "/ui-bridge/sdk/control/batch-action",
-            post(handle_execute_batch_action),
-        )
         .route("/ui-bridge/sdk/control/batch", post(handle_control_batch))
         // Page (additional)
         .route(
@@ -8238,10 +8512,6 @@ pub fn routes() -> Router<Arc<ApiState>> {
             post(handle_set_viewport_constraints),
         )
         // Wait-for-* (additional)
-        .route(
-            "/ui-bridge/sdk/control/wait-for-element",
-            post(handle_wait_for_element_sdk),
-        )
         .route(
             "/ui-bridge/sdk/control/wait-for-element-by-condition",
             post(handle_wait_for_element_by_condition),
@@ -8495,7 +8765,11 @@ async fn handle_read_value(
             if let Some(refusal) = ipc_fallback_refusal(&e, "page/read-value") {
                 return Json(refusal);
             }
-            let payload = serde_json::json!({ "params": body });
+            // The SAME payload builder the direct `/control/page/read-value`
+            // handler uses, so both doors send one request shape: `windowLabel`
+            // hoisted to the top level (where `ui_bridge_request_sync` routes
+            // on it) and only the read params forwarded to `readValuePrimitive`.
+            let payload = crate::mcp::ui_bridge::elements::read_value_ipc_payload(&body);
             match ui_bridge_request_sync(&state, "read_value", payload).await {
                 Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
@@ -8916,13 +9190,14 @@ mod tests {
         let src = include_str!("sdk_client.rs");
         // Every dispatch entry point that carries a literal action name —
         // the same set `scripts/validate-ws-actions.mjs` matches (#2480):
-        // `dispatch_app_request` and `dispatch_app_request_typed` and
+        // `dispatch_app_request`, `dispatch_app_request_typed`, their
+        // `_action` / `_action_typed` twins (the strict action envelope) and
         // `try_ws_dispatch` take the action as the 2nd argument;
         // `dispatch_app_request_by_id` takes it as the 3rd (the 2nd is the
         // app id). `\s*` crosses newlines, so rustfmt's multi-line call
         // shape is matched — a literal single-line needle saw 8 of ~145.
         let site = regex::Regex::new(concat!(
-            r#"\b(?:(dispatch_app_request(?:_typed)?|try_ws_dispatch)\(\s*&state,\s*"#,
+            r#"\b(?:(dispatch_app_request(?:_action)?(?:_typed)?|try_ws_dispatch)\(\s*&state,\s*"#,
             r#"|(dispatch_app_request_by_id)\(\s*&state,\s*&?[A-Za-z_][A-Za-z0-9_.]*,\s*)"#,
             r#""([^"]*)""#,
         ))
@@ -9200,6 +9475,147 @@ mod tests {
         ]
     }
 
+    // ------------------------------------------------------------------
+    // GET /ui-bridge/sdk/snapshot labels its answering surface in `data.source`
+    // (plan 2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door
+    // Phase 2 item 3)
+    // ------------------------------------------------------------------
+
+    fn served(body: &Arc<serde_json::Value>, source: SnapshotSource) -> serde_json::Value {
+        serde_json::to_value(SourceLabelledSnapshot {
+            body: Arc::clone(body),
+            source,
+        })
+        .expect("a labelled snapshot serializes")
+    }
+
+    #[test]
+    fn snapshot_from_a_connected_app_is_labelled_sdk_app() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "web", "elements": [{ "id": "a" }], "scenes": [] },
+        }));
+        let out = served(&body, SnapshotSource::SdkApp);
+        assert_eq!(out["data"]["source"], "sdk_app");
+        assert_eq!(out["data"]["appId"], "web");
+        assert_eq!(out["data"]["elements"][0]["id"], "a");
+        assert_eq!(out["data"]["scenes"], serde_json::json!([]));
+        assert_eq!(out["success"], true);
+    }
+
+    #[test]
+    fn snapshot_from_the_runner_fallback_is_labelled_runner_ui() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "qontinui-runner", "elements": [] },
+        }));
+        let out = served(&body, SnapshotSource::RunnerUi);
+        assert_eq!(out["data"]["source"], "runner_ui");
+        assert_eq!(out["data"]["appId"], "qontinui-runner");
+    }
+
+    /// The journey ledger holds the same `Arc` and digests it on its worker,
+    /// later: labelling the response must leave that body unlabelled.
+    #[test]
+    fn labelling_leaves_the_ledgers_shared_body_unlabelled() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "appId": "web", "elements": [] },
+        }));
+        let ledger_copy = Arc::clone(&body);
+        let before = (*ledger_copy).clone();
+        let out = served(&body, SnapshotSource::SdkApp);
+        assert_eq!(out["data"]["source"], "sdk_app");
+        assert_eq!(*ledger_copy, before, "the digested body is unchanged");
+        assert!(ledger_copy["data"].get("source").is_none());
+    }
+
+    /// The runner's label wins over a `source` the app put in `data`, and the
+    /// key is emitted once (with a duplicate key, which value a reader sees
+    /// depends on its parser).
+    #[test]
+    fn an_app_supplied_data_source_is_replaced_not_duplicated() {
+        let body = Arc::new(serde_json::json!({
+            "success": true,
+            "data": { "source": "app-said", "appId": "web" },
+        }));
+        let text = serde_json::to_string(&SourceLabelledSnapshot {
+            body,
+            source: SnapshotSource::SdkApp,
+        })
+        .unwrap();
+        assert_eq!(text.matches("\"source\"").count(), 1, "{text}");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["data"]["source"], "sdk_app");
+    }
+
+    /// A body whose `data` is not an object is served as it came: no `data`
+    /// object is invented, so the missing label reads UNKNOWN.
+    #[test]
+    fn a_body_without_a_data_object_is_served_unchanged() {
+        for raw in [
+            serde_json::json!({ "success": true, "data": [1, 2] }),
+            serde_json::json!({ "success": true }),
+            serde_json::json!({ "elements": [] }),
+            serde_json::json!("bare"),
+        ] {
+            let body = Arc::new(raw.clone());
+            assert_eq!(served(&body, SnapshotSource::SdkApp), raw);
+        }
+    }
+
+    /// Each of `handle_snapshot`'s three 200 arms records the journey snapshot
+    /// BEFORE it labels the response, and the labels match the arms: two
+    /// connected-app arms (`?app_id=` and the active connection), then the
+    /// fallback that `ipc_fallback_refusal` allowed.
+    #[test]
+    fn handle_snapshot_labels_each_arm_after_recording_it() {
+        let src = include_str!("sdk_client.rs");
+        let body = src
+            .split("\nasync fn handle_snapshot(")
+            .nth(1)
+            .expect("handle_snapshot")
+            .split("\nasync fn ")
+            .next()
+            .unwrap();
+        let mut labels: Vec<(usize, &str)> = ["SnapshotSource::SdkApp", "SnapshotSource::RunnerUi"]
+            .iter()
+            .flat_map(|needle| body.match_indices(needle))
+            .collect();
+        labels.sort();
+        let names: Vec<&str> = labels.iter().map(|(_, n)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "SnapshotSource::SdkApp",
+                "SnapshotSource::SdkApp",
+                "SnapshotSource::RunnerUi"
+            ]
+        );
+        let records: Vec<usize> = body
+            .match_indices("record_journey_snapshot(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(records.len(), 3);
+        let gate = body
+            .find("ipc_fallback_refusal(&")
+            .expect("the fallback gate");
+        for ((label, _), record) in labels.iter().zip(&records) {
+            assert!(
+                record < label,
+                "the label is applied after the ledger took the body"
+            );
+        }
+        assert!(
+            gate < labels[2].0,
+            "the runner_ui label is on the gated fallback arm"
+        );
+        assert!(
+            labels[1].0 < gate,
+            "both sdk_app labels precede the fallback gate"
+        );
+    }
+
     #[test]
     fn ipc_fallback_allowed_only_for_not_connected() {
         assert!(
@@ -9413,7 +9829,8 @@ mod tests {
                 .next()
                 .unwrap_or_default();
             assert!(
-                body.contains("dispatch_app_request_typed("),
+                body.contains("dispatch_app_request_typed(")
+                    || body.contains("dispatch_app_request_action_typed("),
                 "{handler} must keep the typed DispatchError"
             );
             assert!(
@@ -9434,6 +9851,50 @@ mod tests {
                 "{handler} must ask the gate BEFORE falling back to IPC"
             );
         }
+    }
+
+    /// `handle_element_state` forwards the projection on the projection-aware
+    /// action and keeps the legacy action for an absent projection, as two
+    /// literal call sites (so `validate-ws-actions.mjs` still matches both);
+    /// `state-generic` takes no projection.
+    #[test]
+    fn element_state_branches_on_projection_with_literal_actions() {
+        let src = include_str!("sdk_client.rs");
+        let body_of = |name: &str| -> String {
+            src.split(
+                format!(
+                    "
+async fn {name}("
+                )
+                .as_str(),
+            )
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name} not found"))
+            .split(
+                "
+async fn ",
+            )
+            .next()
+            .unwrap_or_default()
+            .to_string()
+        };
+        let state = body_of("handle_element_state");
+        assert!(state.contains("\"getElementState\""), "projection arm lost");
+        assert!(
+            !state.contains("\"getElementReactState\""),
+            "no-projection arm must ask for the element's state, not its React state"
+        );
+        assert!(state.contains("RawQuery(raw)"), "query is no longer read");
+        assert!(
+            state.contains("StatusCode::BAD_REQUEST"),
+            "refusal must be 400"
+        );
+        let generic = body_of("handle_element_state_generic");
+        assert!(
+            !generic.contains("RawQuery"),
+            "state-generic must stay unchanged"
+        );
+        assert!(!generic.contains("element_state_projection"));
     }
 
     /// Every production `async fn` that both dispatches to the app and falls
@@ -9460,6 +9921,8 @@ mod tests {
                 "dispatch_app_request(",
                 "dispatch_app_request_typed(",
                 "dispatch_app_request_by_id(",
+                "dispatch_app_request_action(",
+                "dispatch_app_request_action_typed(",
                 "dispatch_active(",
                 "sdk_request(",
                 "try_ws_dispatch(",
@@ -9662,6 +10125,81 @@ mod tests {
     }
 }
 
+/// Which steps of a `ControlBatchRequest` the SDK batch route's journey record
+/// counts as acting (plan
+/// `2026-12-06-scene-actions-have-no-batch-step-mcp-tool-or-runner-door`,
+/// Phase 2): a `componentAction` step acts on a component the way an `action`
+/// step acts on an element, and ui-bridge core reads the step array under
+/// either `actions` or `steps`. `record_sdk_batch` needs a live `ApiState`, so
+/// these tests pin the two pure halves it composes.
+#[cfg(test)]
+mod sdk_batch_journey_tests {
+    use super::control_batch_action_steps;
+    use crate::journey::cursor::{ActionSpec, TriggerTarget};
+    use serde_json::json;
+
+    fn component_step(component: &str, action: &str) -> serde_json::Value {
+        json!({ "type": "componentAction", "componentId": component, "actionId": action })
+    }
+
+    fn element_step(element: &str) -> serde_json::Value {
+        json!({ "type": "action", "elementId": element, "action": "click" })
+    }
+
+    #[test]
+    fn element_and_component_steps_act_but_wait_and_snapshot_do_not() {
+        let body = json!({ "actions": [
+            { "type": "wait", "ms": 10 },
+            component_step("grid", "refresh"),
+            { "type": "snapshot" },
+            element_step("save"),
+        ]});
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh"), element_step("save")],
+            "the acting steps, in order, with the wait and the snapshot dropped"
+        );
+    }
+
+    #[test]
+    fn the_steps_spelling_is_read_when_actions_is_absent() {
+        let body = json!({ "steps": [component_step("grid", "refresh"), element_step("save")] });
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh"), element_step("save")]
+        );
+    }
+
+    #[test]
+    fn actions_wins_when_both_spellings_are_present() {
+        // The first present key, as `resolve_batch_steps` reads the twin's body.
+        let body = json!({
+            "actions": [component_step("grid", "refresh")],
+            "steps": [element_step("elsewhere")],
+        });
+        assert_eq!(
+            control_batch_action_steps(&body),
+            vec![component_step("grid", "refresh")]
+        );
+    }
+
+    #[test]
+    fn a_component_first_batch_is_recorded_on_its_component() {
+        let body = json!({ "steps": [component_step("grid", "refresh"), element_step("save")] });
+        let spec = ActionSpec::batch(&control_batch_action_steps(&body))
+            .expect("two acting steps are a batch that acted");
+        assert_eq!(spec.action_type, "batch:2");
+        assert_eq!(
+            spec.target,
+            TriggerTarget::Component {
+                component_id: "grid".into(),
+                action_id: "refresh".into(),
+            },
+            "the batch is one trigger on its FIRST acting step, a component here"
+        );
+    }
+}
+
 #[cfg(test)]
 mod element_action_result_tests {
     //! R1 / R2 of plan
@@ -9691,6 +10229,235 @@ mod element_action_result_tests {
         let (body, ok, _) = ws_element_action_result(serde_json::Value::Null);
         assert!(!ok);
         assert_eq!(body["success"], json!(false));
+    }
+
+    /// The production half of this file, for the source pins below.
+    fn production_source() -> &'static str {
+        include_str!("sdk_client.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// The body of `async fn <name>(`, up to the next `async fn`.
+    fn fn_body(src: &'static str, name: &str) -> &'static str {
+        src.split(format!("\nasync fn {name}(").as_str())
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name} not found"))
+            .split("\nasync fn ")
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// The dispatch argument run of `handler`'s arm opened by `arm_open`, up to
+    /// the arm's `.await`: the WS action and HTTP path it pairs, in order.
+    fn dispatch_arm(handler: &str, arm_open: &str) -> &'static str {
+        fn_body(production_source(), handler)
+            .split(arm_open)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{handler}: arm `{arm_open}` not found"))
+            .split(".await")
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// `handle_element_state` with no projection asks the app for what its
+    /// HTTP arm's route promises: the element's STATE. `getElementReactState`
+    /// (the component's React props) answered a different question over WS.
+    #[test]
+    fn element_state_no_projection_arms_pair_element_state() {
+        let arm = dispatch_arm("handle_element_state", "None => {");
+        let ws = arm
+            .find("\"getElementState\",")
+            .expect("WS arm must send getElementState");
+        let http = arm
+            .find("format!(\"/control/element/{}/state\", id)")
+            .expect("HTTP arm must read /control/element/{id}/state");
+        assert!(
+            http < ws,
+            "the HTTP path is built, then dispatched beside the WS action"
+        );
+        assert!(arm.contains("&path,"), "the built path is the HTTP arm");
+        assert!(!arm.contains("\"getElementReactState\""));
+        // The projection arm asks for the same action.
+        // The IPC fallback asks for the element's state too, not the element.
+        let body = fn_body(production_source(), "handle_element_state");
+        assert!(body.contains("\"get_element_state\","));
+        assert!(!body.contains("\"get_element\","));
+        let projected = dispatch_arm("handle_element_state", "Some(p) => {");
+        assert!(projected.contains("\"getElementState\","));
+        assert!(projected.contains("&p.http_path(&id),"));
+    }
+
+    /// `handle_control_batch` pairs the SDK's `controlBatch` relay action with
+    /// the route the SDK serves for it, `/control/batch-execute`.
+    #[test]
+    fn control_batch_arms_pair_the_sdk_batch_contract() {
+        let call = dispatch_arm("handle_control_batch", "dispatch_app_request_action(");
+        let ws = call
+            .find("\"controlBatch\"")
+            .expect("WS arm must send controlBatch");
+        let method = call.find("Method::POST").expect("HTTP arm must POST");
+        let http = call
+            .find("\"/control/batch-execute\"")
+            .expect("HTTP arm must post to /control/batch-execute");
+        assert!(
+            ws < method && method < http,
+            "controlBatch, then POST /control/batch-execute, in dispatch order"
+        );
+        assert!(
+            !call.contains("\"/control/batch\""),
+            "/control/batch is not an SDK route"
+        );
+    }
+
+    /// Five HTTP arms that named a path no SDK serves now name the
+    /// `UI_BRIDGE_ROUTES` entry whose handler IS their WS action, with the body
+    /// forwarded unchanged on both arms as before. Pinned as literal
+    /// `(action, body, method, path)` runs in dispatch order;
+    /// `ui_bridge::sdk_http_arm_routes` checks every site against the SDK
+    /// table itself.
+    #[test]
+    fn retargeted_http_arms_pair_their_sdk_routes() {
+        let compact = |s: &str| s.split_whitespace().collect::<String>();
+        for (handler, pair, retired) in [
+            (
+                "handle_wait_for_element_by_condition",
+                "\"waitForElementByCondition\",body.clone(),Method::POST,\"/ai/wait-for-element-condition\",",
+                "\"/control/wait-for-element-by-condition\"",
+            ),
+            (
+                "handle_wait_for_element_registered",
+                "\"waitForElementRegistered\",body.clone(),Method::POST,\"/ai/wait-for-element\",",
+                "\"/control/wait-for-element-registered\"",
+            ),
+            (
+                "handle_wait_for_route_change",
+                "\"waitForRouteChange\",body.clone(),Method::POST,\"/ai/wait-for-route-change\",",
+                "\"/control/wait-for-route-change\"",
+            ),
+            (
+                "handle_set_viewport_constraints",
+                "\"setViewportConstraints\",body.clone(),Method::POST,\"/control/viewport-constraints\",",
+                "\"/control/viewport\",",
+            ),
+        ] {
+            let body = compact(fn_body(production_source(), handler));
+            assert!(body.contains(pair), "{handler} must dispatch {pair}");
+            assert!(
+                !body.contains(retired),
+                "{handler}: {retired} is not an SDK route"
+            );
+        }
+        // The generic read asks for the element's state on the route
+        // handle_element_state's no-projection arm uses.
+        let generic = compact(fn_body(production_source(), "handle_element_state_generic"));
+        assert!(generic.contains("letpath=format!(\"/control/element/{}/state\",id);"));
+        assert!(generic
+            .contains("\"getElementState\",serde_json::json!({\"id\":id}),Method::GET,&path,"));
+        assert!(!generic.contains("state-generic"));
+    }
+
+    /// `control_batch_action_steps` reads `actions` and its alias `steps`, as
+    /// the SDK's `controlBatch` does, keeping only element-acting steps.
+    #[test]
+    fn control_batch_action_steps_reads_actions_and_steps() {
+        let steps = json!([
+            {"type": "action", "elementId": "a", "action": "click"},
+            {"type": "wait", "ms": 10},
+            {"type": "action", "elementId": "b", "action": "type"},
+        ]);
+        for key in ["actions", "steps"] {
+            let got = super::control_batch_action_steps(&json!({ key: steps.clone() }));
+            assert_eq!(got.len(), 2, "{key}: {got:?}");
+            assert_eq!(got[0]["elementId"], json!("a"));
+            assert_eq!(got[1]["elementId"], json!("b"));
+        }
+        assert!(super::control_batch_action_steps(&json!({})).is_empty());
+        assert!(super::control_batch_action_steps(&json!({"actions": "x"})).is_empty());
+    }
+
+    /// The two ACTION handlers whose SDK result types declare `success`
+    /// dispatch through the strict action envelope: moved back to a READ
+    /// dispatch, an outcome-less WS result would read as success again.
+    #[test]
+    fn action_handlers_dispatch_through_the_strict_action_envelope() {
+        let production = production_source();
+        for handler in ["handle_element_action", "handle_control_batch"] {
+            let body = fn_body(production, handler);
+            assert!(
+                body.contains("dispatch_app_request_action_typed(")
+                    || body.contains("dispatch_app_request_action("),
+                "{handler} must dispatch through the strict action envelope"
+            );
+            for read in ["dispatch_app_request_typed(", "dispatch_app_request("] {
+                assert!(
+                    !body.contains(read),
+                    "{handler} still dispatches via {read}"
+                );
+            }
+        }
+        // Every dispatch of those two action names goes through an
+        // `_action` variant, wherever it sits.
+        for action in ["executeElementAction", "controlBatch"] {
+            let quoted = format!("\"{action}\",");
+            let mut seen = 0;
+            for (i, _) in production.match_indices(quoted.as_str()) {
+                let before = production.get(i.saturating_sub(120)..i).unwrap_or_default();
+                let Some(at) = before.rfind("dispatch_app_request") else {
+                    continue; // a mention that is not a dispatch argument
+                };
+                seen += 1;
+                let call = before.get(at..).unwrap_or_default();
+                assert!(
+                    call.starts_with("dispatch_app_request_action"),
+                    "{action} is dispatched through a READ envelope: {call}"
+                );
+            }
+            assert!(seen >= 1, "{action}: no dispatch call found");
+        }
+    }
+
+    /// The `dispatch_app_request*` wrappers already answer the `{success, data}`
+    /// envelope, so no handler wraps their answer a second time: no handler
+    /// that calls one normalizes again, and `ws_result_envelope` only follows
+    /// the bare-result probe `try_ws_dispatch`.
+    #[test]
+    fn no_handler_wraps_an_already_enveloped_result_again() {
+        let production = production_source();
+        // Split on every `async fn`, `pub` and `pub(crate)` ones included.
+        for chunk in production.split("async fn ").skip(1) {
+            let name = chunk.split('(').next().unwrap_or_default();
+            if name.starts_with("dispatch_app_request") || name == "dispatch_active_tagged" {
+                continue;
+            }
+            let dispatches = chunk.contains("dispatch_app_request");
+            if !dispatches {
+                continue;
+            }
+            // (A `{"success": true, "data": data}` around an IPC fallback's
+            // answer is not a dispatch answer, so it is not checked here.)
+            for rewrap in ["into_envelope()", "into_action_envelope()"] {
+                assert!(
+                    !chunk.contains(rewrap),
+                    "{name} wraps an already-enveloped dispatch answer again ({rewrap})"
+                );
+            }
+            if chunk.contains("ws_result_envelope(") {
+                assert!(
+                    chunk.contains("try_ws_dispatch("),
+                    "{name} envelopes a dispatch_app_request answer a second time"
+                );
+            }
+        }
+        // `ws_result_envelope` follows the bare-result probe and nothing else.
+        for (i, _) in production.match_indices("Json(ws_result_envelope(") {
+            let before = production.get(i.saturating_sub(200)..i).unwrap_or_default();
+            assert!(
+                before.contains("try_ws_dispatch("),
+                "ws_result_envelope wraps something other than try_ws_dispatch's bare result"
+            );
+        }
     }
 
     #[test]
@@ -10819,6 +11586,316 @@ mod text_visibility_dispatch_tests {
         );
         assert!(body.contains("bump_after_ttl,"), "{body}");
     }
+
+    // ------------------------------------------------------------------
+    // Plan 2026-10-25-websocket-transport-sdk-replies-reach-ui-bridge-mcp-
+    // as-bare-bodies, Phase 1: a WS-transport app's answer reaches every SDK
+    // route in the HTTP arm's `{success, data}` shape.
+    // ------------------------------------------------------------------
+
+    /// A live WS-transport app `wapp`, made the active SDK connection: the
+    /// registry, the dispatcher over it, the connection manager, the relay and
+    /// the socket's (conn id, outbound frames) so a test can answer a command.
+    struct WsTarget {
+        registry: Arc<AppRegistry>,
+        dispatcher: Arc<AppDispatcher>,
+        connection: Arc<Mutex<SdkConnectionManager>>,
+        relay: Arc<CommandRelay>,
+        conn_id: u64,
+        outbound: tokio::sync::mpsc::Receiver<String>,
+    }
+
+    async fn ws_target() -> WsTarget {
+        let registry = AppRegistry::new();
+        let ws = WsConnectionManager::new();
+        let (conn_id, outbound) = ws.test_register("wapp").await;
+        registry
+            .upsert(
+                sample_app("wapp", "ws-app://wapp"),
+                None,
+                AppTransport::Websocket,
+                Some(1),
+                None,
+            )
+            .await;
+        let relay = CommandRelay::with_timeout(ws.clone(), Duration::from_secs(5));
+        WsTarget {
+            dispatcher: AppDispatcher::new(registry.clone(), relay.clone()),
+            registry,
+            connection: active("wapp", "ws-app://wapp"),
+            relay,
+            conn_id,
+            outbound,
+        }
+    }
+
+    /// Answer the next command frame on the socket with a successful frame
+    /// carrying `result`, and return the action the frame named.
+    async fn answer_next(target: &mut WsTarget, result: Option<Value>) -> String {
+        let frame = tokio::time::timeout(Duration::from_secs(5), target.outbound.recv())
+            .await
+            .expect("no frame within 5 s")
+            .expect("outbound channel closed");
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        target
+            .relay
+            .resolve(
+                target.conn_id,
+                crate::mcp::relay_binding::BindingMode::Enforce,
+                crate::mcp::command_relay::CommandResponse {
+                    command_id: frame["commandId"].as_str().unwrap().to_string(),
+                    success: true,
+                    result,
+                    error: None,
+                },
+            )
+            .await;
+        frame["action"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// The arming test: a pass-through SDK route served by a WS-transport app
+    /// answers a top-level boolean `success`, entering through the body every
+    /// `dispatch_app_request` / `dispatch_app_request_typed` handler runs.
+    #[tokio::test]
+    async fn ws_pass_through_route_answers_top_level_success() {
+        let mut t = ws_target().await;
+        let summary = json!({"title": "Home", "elementCount": 3});
+        let (dispatcher, connection) = (Arc::clone(&t.dispatcher), Arc::clone(&t.connection));
+        let pending = tokio::spawn(async move {
+            super::dispatch_app_request_typed_with(
+                &connection,
+                &dispatcher,
+                "getPageSummary",
+                json!({}),
+                reqwest::Method::GET,
+                "/ai/summary",
+                None,
+            )
+            .await
+        });
+        assert_eq!(
+            answer_next(&mut t, Some(summary.clone())).await,
+            "getPageSummary"
+        );
+        let out = pending.await.unwrap().expect("dispatch ok");
+        assert_eq!(out["success"], json!(true), "{out}");
+        assert_eq!(out["data"], summary, "{out}");
+    }
+
+    /// The handler composition for `/ai/find`: a WS `aiFind` result reaches the
+    /// handler's response with `success: true`. The handler needs an
+    /// `ApiState`, which no test builds, so the dispatch is driven through the
+    /// handler's own body and the handler is pinned to forward that value.
+    #[tokio::test]
+    async fn ws_ai_find_result_reaches_handle_ai_find_with_success() {
+        let mut t = ws_target().await;
+        let found = json!({"found": true, "element": {"id": "save"}, "confidence": 0.9});
+        let (dispatcher, connection) = (Arc::clone(&t.dispatcher), Arc::clone(&t.connection));
+        let pending = tokio::spawn(async move {
+            super::dispatch_app_request_typed_with(
+                &connection,
+                &dispatcher,
+                "aiFind",
+                json!({"query": "save"}),
+                reqwest::Method::POST,
+                "/ai/find",
+                Some(json!({"query": "save"})),
+            )
+            .await
+        });
+        assert_eq!(answer_next(&mut t, Some(found.clone())).await, "aiFind");
+        let out = pending.await.unwrap().expect("dispatch ok");
+        assert_eq!(out, json!({"success": true, "data": found}));
+
+        let src = include_str!("sdk_client.rs");
+        let body = src
+            .split_once("async fn handle_ai_find(")
+            .expect("handle_ai_find")
+            .1
+            .split("\nasync fn ")
+            .next()
+            .unwrap_or_default();
+        // The dispatch arm only: from the dispatch call to its first `Err(`
+        // arm, so the IPC fallback's own `Ok(data) => Json(data)` further
+        // down cannot satisfy the pin.
+        let dispatch_arm = body
+            .split_once("dispatch_app_request_typed(")
+            .expect("handle_ai_find must dispatch through the read envelope")
+            .1
+            .split("Err(")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            dispatch_arm.contains("Ok(data) => Json(data)")
+                // The shape peer PR #2396's `ai_read_envelope` gives this arm.
+                || dispatch_arm.contains("Ok(data) => Json(ai_read_envelope(\"ai/find\", data))"),
+            "handle_ai_find must forward the enveloped answer: {dispatch_arm}"
+        );
+    }
+
+    /// The by-id half of the arming: a `?app_id=` route served by a
+    /// WS-transport app answers a top-level boolean `success`.
+    #[tokio::test]
+    async fn ws_by_id_route_answers_top_level_success() {
+        let mut t = ws_target().await;
+        let snapshot = json!({"elements": [{"id": "a"}]});
+        let dispatcher = Arc::clone(&t.dispatcher);
+        let pending = tokio::spawn(async move {
+            super::dispatch_app_request_by_id_with(
+                &dispatcher,
+                "wapp",
+                "getControlSnapshot",
+                json!({}),
+                reqwest::Method::GET,
+                "/control/snapshot",
+                None,
+            )
+            .await
+        });
+        assert_eq!(
+            answer_next(&mut t, Some(snapshot.clone())).await,
+            "getControlSnapshot"
+        );
+        let out = pending.await.unwrap().expect("dispatch ok");
+        assert_eq!(out, json!({"success": true, "data": snapshot}));
+    }
+
+    /// The action half: an outcome-less WS element action is a FAILURE with
+    /// the `INDETERMINATE:` error, at the dispatch and at the handler's reader.
+    #[tokio::test]
+    async fn ws_outcome_less_element_action_is_indeterminate_failure() {
+        use crate::mcp::ui_bridge::request::INDETERMINATE_ACTION_ERROR;
+        for result in [None, Some(json!({"elementId": "save"}))] {
+            let mut t = ws_target().await;
+            let (dispatcher, connection) = (Arc::clone(&t.dispatcher), Arc::clone(&t.connection));
+            let pending = tokio::spawn(async move {
+                super::dispatch_app_request_action_typed_with(
+                    &connection,
+                    &dispatcher,
+                    "executeElementAction",
+                    json!({"id": "save", "request": {"action": "click"}}),
+                    reqwest::Method::POST,
+                    "/control/element/save/action",
+                    Some(json!({"action": "click"})),
+                )
+                .await
+            });
+            assert_eq!(
+                answer_next(&mut t, result.clone()).await,
+                "executeElementAction"
+            );
+            let out = pending.await.unwrap().expect("dispatch ok");
+            assert_eq!(out["success"], json!(false), "{result:?} -> {out}");
+            assert_eq!(out["error"], json!(INDETERMINATE_ACTION_ERROR), "{out}");
+            let (body, ok, err) = super::ws_element_action_result(out.clone());
+            assert!(!ok, "{result:?} must not read as success");
+            assert_eq!(err.as_deref(), Some(INDETERMINATE_ACTION_ERROR));
+            assert_eq!(body, out, "an enveloped verdict is not re-normalized");
+        }
+    }
+
+    /// An explicit WS action outcome is kept, success or failure.
+    #[tokio::test]
+    async fn ws_element_action_with_an_outcome_keeps_it() {
+        for (result, expect) in [
+            (json!({"success": true, "elementId": "save"}), true),
+            (json!({"success": false, "error": "disabled"}), false),
+        ] {
+            let mut t = ws_target().await;
+            let (dispatcher, connection) = (Arc::clone(&t.dispatcher), Arc::clone(&t.connection));
+            let pending = tokio::spawn(async move {
+                super::dispatch_app_request_action_typed_with(
+                    &connection,
+                    &dispatcher,
+                    "executeElementAction",
+                    json!({}),
+                    reqwest::Method::POST,
+                    "/control/element/save/action",
+                    None,
+                )
+                .await
+            });
+            answer_next(&mut t, Some(result.clone())).await;
+            let out = pending.await.unwrap().expect("dispatch ok");
+            assert_eq!(out["success"], json!(expect), "{out}");
+            assert_eq!(out["data"], result, "{out}");
+            let (_, ok, _) = super::ws_element_action_result(out);
+            assert_eq!(ok, expect);
+        }
+    }
+
+    /// The HTTP arm is byte-identical: the SDK server's body, verbatim, through
+    /// both the read and the action body.
+    #[tokio::test]
+    async fn the_http_arm_answers_the_apps_body_verbatim() {
+        let registry = AppRegistry::new();
+        let url = json_echo_app().await;
+        registry
+            .upsert(
+                sample_app("happ", &url),
+                None,
+                AppTransport::Http,
+                None,
+                None,
+            )
+            .await;
+        let dispatcher = AppDispatcher::new(
+            registry.clone(),
+            CommandRelay::new(WsConnectionManager::new()),
+        );
+        let connection = active("happ", &url);
+        let expected = json!({"success": true, "path": "/ai/find", "got": {"q": 1}});
+        let read = super::dispatch_app_request_typed_with(
+            &connection,
+            &dispatcher,
+            "aiFind",
+            json!({"ignored": true}),
+            reqwest::Method::POST,
+            "/ai/find",
+            Some(json!({"q": 1})),
+        )
+        .await
+        .expect("read ok");
+        assert_eq!(read, expected);
+        let action = super::dispatch_app_request_action_typed_with(
+            &connection,
+            &dispatcher,
+            "executeElementAction",
+            json!({"ignored": true}),
+            reqwest::Method::POST,
+            "/ai/find",
+            Some(json!({"q": 1})),
+        )
+        .await
+        .expect("action ok");
+        assert_eq!(action, expected);
+    }
+
+    /// `/control/text-visibility` is a pass-through route too: a WS app's bare
+    /// reply is enveloped.
+    #[tokio::test]
+    async fn a_websocket_apps_text_visibility_reply_is_enveloped() {
+        let mut t = ws_target().await;
+        let (dispatcher, connection) = (Arc::clone(&t.dispatcher), Arc::clone(&t.connection));
+        let pending = tokio::spawn(async move {
+            sdk_text_visibility(
+                &dispatcher,
+                &connection,
+                json!({"hidden": true}),
+                || {},
+                |_| {},
+            )
+            .await
+        });
+        assert_eq!(
+            answer_next(&mut t, Some(json!({"hidden": true, "count": 4}))).await,
+            "textVisibility"
+        );
+        assert_eq!(
+            pending.await.unwrap(),
+            json!({"success": true, "data": {"hidden": true, "count": 4}})
+        );
+    }
 }
 
 /// The `/sdk/` media override, entered through its handler bodies with a real
@@ -11106,7 +12183,8 @@ mod condition_secrets_dispatch_tests {
                 split_arm_payloads(ws_payload.clone(), Some(http_body.clone())),
             )
             .await
-            .expect("dispatched");
+            .expect("dispatched")
+            .into_raw();
         assert_eq!(
             answered["got"]["params"]["text"],
             json!(SECRET),
@@ -11378,6 +12456,99 @@ mod condition_secrets_dispatch_tests {
                     .to_string()
                     .contains(SECRET));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sdk_element_fallback_wire_tests {
+    //! `POST /ui-bridge/sdk/element/{id}/action` with no SDK app connected falls
+    //! back to the runner's own webview. The fallback forwards the request body
+    //! whole, and a body with no action name is refused before dispatch.
+    use crate::mcp::ui_bridge::action_wire::test_support::{
+        assert_reached_ipc_payload, one_test_per_control_field, sample_value,
+    };
+    use crate::mcp::ui_bridge::action_wire::{require_action_name, sdk_fallback_payload};
+    use serde_json::json;
+
+    fn field_check(key: &str) {
+        let mut body = serde_json::Map::new();
+        body.insert("action".into(), json!("type"));
+        body.insert(key.into(), sample_value(key));
+        let body = serde_json::Value::Object(body);
+        // The handler reads the name first, then builds the fallback payload.
+        assert!(require_action_name(&body).is_ok());
+        let payload = sdk_fallback_payload("e1", &body).expect("body names an action");
+        assert_eq!(payload["elementId"], json!("e1"));
+        assert_reached_ipc_payload("sdk element fallback", key, &payload);
+    }
+    one_test_per_control_field!(field_check);
+
+    #[test]
+    fn a_body_with_no_action_name_is_refused_before_dispatch() {
+        for body in [
+            json!({}),
+            json!({"action": null}),
+            json!({"action": 42}),
+            json!({"action": {"params": {}}}),
+        ] {
+            let err = require_action_name(&body).expect_err("nameless body");
+            assert_eq!(err.response()["code"], json!("action_missing"), "{body}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sdk_element_fallback_source_guard {
+    //! The handler's IPC fallback must dispatch exactly what
+    //! `action_wire::sdk_fallback_payload` returns. The handler needs an
+    //! `ApiState` with a Tauri app handle, so this guards its source: it fails
+    //! if the fallback goes back to hand-rebuilding the four-field envelope.
+    fn handler_source() -> &'static str {
+        const SRC: &str = include_str!("sdk_client.rs");
+        let start = SRC
+            .find("async fn handle_element_action(")
+            .expect("handle_element_action present");
+        let rest = SRC.get(start..).expect("`find` returns a char boundary");
+        let end = rest.find("\nasync fn ").expect("another handler follows");
+        rest.get(..end).expect("`find` returns a char boundary")
+    }
+
+    #[test]
+    fn the_fallback_dispatches_the_action_wire_payload() {
+        let src = handler_source();
+        assert!(src.contains("action_wire::sdk_fallback_payload("), "{src}");
+        assert!(
+            src.contains("ui_bridge_request_sync(&state, \"execute_action\", payload)"),
+            "{src}"
+        );
+    }
+
+    /// The fallback acts in the window the body's `windowLabel` names, so the
+    /// journey ledger must key its scope by that window, not the main one.
+    #[test]
+    fn the_fallback_journey_scope_is_the_window_it_acted_in() {
+        let src = handler_source();
+        assert!(
+            src.contains("action_wire::sdk_fallback_window(&body)"),
+            "{src}"
+        );
+    }
+
+    #[test]
+    fn the_fallback_does_not_rebuild_the_envelope_by_hand() {
+        let src = handler_source();
+        for forbidden in [
+            "\"waitOptions\"",
+            "\"verifyEffect\"",
+            "\"elementId\": id",
+            "wait_options",
+            "verify_effect",
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "fallback reintroduced `{forbidden}`"
+            );
         }
     }
 }

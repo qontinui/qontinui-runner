@@ -84,10 +84,12 @@ use crate::terminal::graceful_exit::PaneLook;
 use qontinui_runner_lib::session_archive::discovery::config_dir_compare_key;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
-/// The per-tick repair that writes a record's `config_dir` from its own pane's
-/// provider row (D2 of plan
-/// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`).
-pub mod config_dir_repair;
+/// The per-tick repair that writes a record's identity — its `config_dir`, and
+/// its session id when the pane runs another — from its own pane's provider row
+/// (D2 of plan
+/// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`;
+/// the re-key: plan `2026-11-27-coord-message-to-cross-account-pane-never-pushed`).
+pub mod identity_repair;
 
 /// One live PTY the reconcile considers, projected from
 /// [`crate::terminal::manager::TerminalManager::list`].
@@ -117,6 +119,24 @@ pub struct LivePty {
     /// correlation then degrades to the shell `pid`'s start, and failing that
     /// to the uniqueness gate alone.
     pub ai_start_unix: Option<i64>,
+}
+
+impl LivePty {
+    /// Project one terminal-manager row into the reconcile's view — the ONE
+    /// `TerminalInfo` → `LivePty` mapping. The claude anchor (`ai_pid` /
+    /// `ai_start_unix`) is left `None`: [`run_reconcile_pass`] and
+    /// [`run_at_boot`] resolve it from the snapshot they are handed.
+    pub fn from_info(info: &crate::terminal::types::TerminalInfo) -> Self {
+        LivePty {
+            terminal_id: info.id.clone(),
+            pid: info.pid,
+            working_dir: info.working_dir.clone(),
+            page_id: info.page_id.clone(),
+            title: info.title.clone(),
+            ai_pid: None,
+            ai_start_unix: None,
+        }
+    }
 }
 
 /// A transcript candidate discovered on disk for a `(config_dir, project_path)`.
@@ -348,7 +368,7 @@ pub fn decide_bind_for_live_pty(
 /// reconcile re-wrote a session migrated to `.claude-erik` back to `~/.claude`
 /// (roster index 0), and the next migration carried that root's stale copy.
 /// Which root a live session runs under is pid-exact evidence, the pane's
-/// provider row, which [`config_dir_repair`] applies from the next tick on (a
+/// provider row, which [`identity_repair`] applies from the next tick on (a
 /// record this tick wrote is past that tick's pre-evidence snapshot).
 ///
 /// Spellings of one root (separators, a trailing slash, Windows case) are one
@@ -478,6 +498,7 @@ fn bind_record(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     }
 }
 
@@ -1023,10 +1044,15 @@ pub trait ProviderSessionIndex {
 ///
 /// ## Why this file and not the transcript
 ///
-/// An in-Claude `/rename` sets the session's name but emits NO OSC-0 title, so
-/// the runner's existing rename sink
-/// ([`SessionLifecycleStore::update_title_by_terminal`]) — which is driven by
-/// terminal title escapes — is never called for it, and the registry keeps the
+/// An in-Claude `/rename` sets the session's name. The OSC-0/2 title a current
+/// CLI emits has been observed to carry its current ACTIVITY (e.g. the last
+/// subagent's description) rather than that name — and whatever a title escape
+/// carries, since plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+/// D3 it lands on `TerminalSession::activity_title` and never reaches the record.
+/// So the record's rename sink
+/// ([`SessionLifecycleStore::update_title_by_terminal`]) has no writer for the
+/// name but [`refresh_titles`] — without it the registry would keep the
 /// spawn-time title forever. The obvious alternative source, a `summary` record
 /// in the transcript JSONL, **does not exist**: a sweep of every transcript
 /// under every config root found zero `{"type":"summary"}` records, and
@@ -1149,20 +1175,25 @@ pub struct TitleRefresh {
 }
 
 /// Refresh each live PTY's registry title from the provider's own session name,
-/// routing through the EXISTING rename sink
+/// routing through the record's rename sink
 /// ([`SessionLifecycleStore::update_title_by_terminal`]) rather than adding a
 /// parallel title writer — so an in-Claude `/rename` converges on the registry
-/// within one reconcile tick, exactly like an OSC-0 rename does immediately.
+/// within one reconcile tick.
 ///
 /// Only terminals with a bound open record are considered: the title belongs to
 /// a record, and an unbound PTY has none to update.
 ///
-/// Precedence note: the other writer into the same sink is `terminal_set_title`
-/// (xterm.js's OSC-0 `onTitleChange`). These do not fight in practice — the very
-/// symptom this fixes is that a provider session emits no OSC-0 title, so the
-/// registry title sits frozen at its spawn-time value. Were a PTY to emit OSC-0
-/// titles continuously, the two would alternate at one write per tick; the
-/// `info!` below makes that visible rather than silent.
+/// Precedence note: this is the record title's ONLY writer. The OSC-0/2 title (xterm.js `onTitleChange` →
+/// `terminal_set_title` → `TerminalManager::set_title`) does NOT write here.
+/// An earlier note assumed a provider session "emits no OSC-0 title", so the
+/// two writers would not fight. That premise is false: current Claude Code CLIs
+/// emit their current activity (e.g. the description of the last subagent
+/// launched, "Fix Phase 5b round 11") as the OSC title, and mirroring it into
+/// the record erased the conversation's name. Since plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+/// D3 the OSC title lives on `TerminalSession::activity_title` and is never
+/// persisted, so the record's `title` names the conversation and this refresh
+/// is the authority on it.
 pub fn refresh_titles<N: ProviderSessionIndex>(
     store: &SessionLifecycleStore,
     live: &[LivePty],
@@ -1221,7 +1252,7 @@ pub fn refresh_titles_pass(
 /// STRICT [`provider_row_validity`](crate::session::claude_activity::provider_row_validity)
 /// verdict for each live PTY's claude anchor pid. Computed once per tick (off
 /// the async executor) and handed to the bind pass's rung-2 pre-emption, to
-/// the coord re-key and to [`config_dir_repair`], so all three read the same
+/// the coord re-key and to [`identity_repair`], so all three read the same
 /// answer.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProviderRows {
@@ -1389,6 +1420,17 @@ fn anchor_live_ptys(live: &[LivePty], look: &PaneLook) -> Vec<LivePty> {
     out
 }
 
+/// Claude anchor pid -> terminal id for every live PTY in `live` whose anchor
+/// resolves from `look` ([`anchor_live_ptys`], the resolution the provider-row
+/// read uses). The session census's pid-exact "is this claude one of our
+/// panes?" probe.
+pub fn claude_anchor_terminals(live: &[LivePty], look: &PaneLook) -> HashMap<u32, String> {
+    anchor_live_ptys(live, look)
+        .into_iter()
+        .filter_map(|p| Some((p.ai_pid?, p.terminal_id)))
+        .collect()
+}
+
 /// Run ONE reconcile/bind pass against an ALREADY-TAKEN process snapshot: resolve
 /// the claude anchors, issue the TARGETED cmdline query for the unbound
 /// terminals' anchor pids only, build the disk transcript index, run the graded
@@ -1532,7 +1574,7 @@ pub async fn run_at_boot(
     // restore read, so the read itself is made collision-immune independently by
     // the one-live-session-per-terminal dedupe inside
     // `SessionLifecycleStore::restorable_records` (both rank the same contenders
-    // — open rows bound to a terminal — by `open_authority_key`, so they agree on
+    // — unfinished open rows bound to a terminal — by `open_authority_key`, so they agree on
     // which row to keep; a row held for an account choice is unbound, so it is a
     // contender in neither). Idempotent — a healthy registry closes
     // nothing. Runs before the nothing-to-do fast path so a registry that holds
@@ -1908,6 +1950,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -2106,6 +2149,66 @@ mod tests {
         assert!(
             refresh_titles(&store, &live, &index).is_empty(),
             "a converged title does not re-write every tick"
+        );
+    }
+
+    /// Review W8: the poll tick builds its rows with `LivePty::from_info` (the
+    /// one `TerminalInfo` projection), leaves the claude anchor to the
+    /// snapshot, and `refresh_titles` still adopts a provider rename on them.
+    #[test]
+    fn refresh_titles_adopts_a_rename_on_rows_projected_by_from_info() {
+        let info = crate::terminal::types::TerminalInfo {
+            id: "term-1".into(),
+            title: "Terminal 1".into(),
+            pid: Some(4241),
+            cols: 80,
+            rows: 24,
+            working_dir: "C:/repo".into(),
+            is_alive: true,
+            exit_code: None,
+            created_at: 0,
+            total_bytes_produced: 0,
+            page_id: "page-1".into(),
+        };
+        let pty = LivePty::from_info(&info);
+        assert_eq!(pty.terminal_id, "term-1");
+        assert_eq!(pty.pid, Some(4241));
+        assert_eq!(pty.working_dir, "C:/repo");
+        assert_eq!(pty.page_id, "page-1");
+        assert_eq!(pty.title, "Terminal 1");
+        assert_eq!((pty.ai_pid, pty.ai_start_unix), (None, None));
+
+        // A fresh read: `ProcessSnapshot::default()` is `stale` (UNKNOWN),
+        // and an unknown snapshot anchors nothing.
+        let mut snap = ProcessSnapshot {
+            stale: false,
+            ..Default::default()
+        };
+        snap.parent_map.insert(4241, vec![4242]);
+        snap.names.insert(4241, "pwsh.exe".into());
+        snap.names.insert(4242, "claude.exe".into());
+        snap.creation_times.insert(4241, 1_000);
+        snap.creation_times.insert(4242, 1_001);
+        let anchored = anchor_live_ptys(
+            &[pty],
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+        );
+        assert_eq!(anchored[0].ai_pid, Some(4242));
+
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(title_rec("sess-1", "term-1", Some("maxim")));
+        let index = FakeProviderIndex(
+            [(4242, meta("sess-1", Some("maxim renamed")))]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            refresh_titles(&store, &anchored, &index),
+            vec![TitleRefresh {
+                terminal_id: "term-1".into(),
+                title: "maxim renamed".into(),
+            }]
         );
     }
 
@@ -2429,6 +2532,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         };
         store.record_open(phantom);
 
@@ -2605,6 +2709,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         });
 
         let live = vec![pty_anchored("live-term", 4242, 1_000, "C:/repo")];
@@ -2701,6 +2806,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         });
 
         let live = vec![pty_anchored("live-term", 4242, 1_000, "C:/repo")];
@@ -3137,7 +3243,7 @@ mod tests {
     /// B, and neither this tick's repair nor the next one writes A.
     #[test]
     fn a_settle_window_bind_from_the_old_pane_leaves_the_row_and_its_config_dir() {
-        use super::config_dir_repair::{repair_config_dirs, AnchorArgvIds, PreEvidenceSnapshot};
+        use super::identity_repair::{repair_identities, AnchorArgvIds, PreEvidenceSnapshot};
         let dir = tempdir().unwrap();
         let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
         store.record_open(rec_under("d1-c", "term-new", ROOT_B, true));
@@ -3174,9 +3280,9 @@ mod tests {
                 },
             ]
         );
-        assert!(repair_config_dirs(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
+        assert!(repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
         // The next tick's repair, from a fresh snapshot.
-        assert!(repair_config_dirs(
+        assert!(repair_identities(
             &store,
             &PreEvidenceSnapshot::take(&store),
             &rows,
@@ -3289,9 +3395,9 @@ mod tests {
         store: &SessionLifecycleStore,
         sid: &str,
         pre: TerminalSessionRecord,
-    ) -> super::config_dir_repair::PreEvidenceSnapshot {
+    ) -> super::identity_repair::PreEvidenceSnapshot {
         store.record_open(pre);
-        let snapshot = super::config_dir_repair::PreEvidenceSnapshot::take(store);
+        let snapshot = super::identity_repair::PreEvidenceSnapshot::take(store);
 
         // The migration, after the snapshot: the row moves to the new pane.
         store.record_open(rec_under(sid, "term-new", ROOT_B, true));
@@ -3335,7 +3441,7 @@ mod tests {
     /// the record now holds B, so the compare-and-set does.
     #[test]
     fn a_boot_bind_that_moves_a_migrated_row_does_not_let_the_repair_write_the_old_account() {
-        use super::config_dir_repair::{repair_config_dirs, AnchorArgvIds};
+        use super::identity_repair::{repair_identities, AnchorArgvIds};
         let dir = tempdir().unwrap();
         let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
         let pre = TerminalSessionRecord {
@@ -3345,7 +3451,7 @@ mod tests {
         let snapshot = boot_replay(&store, "d1-boot", pre);
 
         let rows = ProviderRows::from_pairs([old_pane_row_a("d1-boot")]);
-        assert!(repair_config_dirs(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
+        assert!(repair_identities(&store, &snapshot, &rows, &AnchorArgvIds::none()).is_empty());
         assert_eq!(
             store.get("d1-boot").unwrap().config_dir.as_deref(),
             Some(ROOT_B)
@@ -3360,7 +3466,7 @@ mod tests {
     /// guard keeps B.
     #[test]
     fn the_tick_after_a_boot_replay_does_not_write_the_old_account() {
-        use super::config_dir_repair::{repair_config_dirs, AnchorArgvIds, PreEvidenceSnapshot};
+        use super::identity_repair::{repair_identities, AnchorArgvIds, PreEvidenceSnapshot};
         let dir = tempdir().unwrap();
         let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
         let boot_snapshot = boot_replay(
@@ -3370,7 +3476,7 @@ mod tests {
         );
         let boot_rows = ProviderRows::from_pairs([old_pane_row_a("d1-tick")]);
         let boot_argv = AnchorArgvIds::from_pairs([("term-old", "d1-tick")]);
-        assert!(repair_config_dirs(&store, &boot_snapshot, &boot_rows, &boot_argv).is_empty());
+        assert!(repair_identities(&store, &boot_snapshot, &boot_rows, &boot_argv).is_empty());
 
         // The next tick: both panes are live and anchored.
         let rows = ProviderRows::from_pairs([
@@ -3379,7 +3485,7 @@ mod tests {
         ]);
         let argv = AnchorArgvIds::from_pairs([("term-old", "d1-tick"), ("term-new", "d1-tick")]);
         let snapshot = PreEvidenceSnapshot::take(&store);
-        assert!(repair_config_dirs(&store, &snapshot, &rows, &argv).is_empty());
+        assert!(repair_identities(&store, &snapshot, &rows, &argv).is_empty());
         assert_eq!(
             store.get("d1-tick").unwrap().config_dir.as_deref(),
             Some(ROOT_B)

@@ -207,7 +207,7 @@ and prints `PROPOSED …`. A caller holding coord's MCP door that wants
 `coord_create_pr` sets `LAND_PLAN_STAMP_NO_PR=1` — the helper then pushes and
 reads back the branch, prints it, and opens nothing — and opens the PR itself
 in `/implement-plan` Step 4.5b's served door order (the runner's loopback door
-sits between the coord door and the `gh` fallback). A non-zero exit means the plan is NOT published. The failure this
+sits between the coord door and the `gh` fallback). When stderr carries a `SUPERSEDES_SUFFIX` line, append its value (it begins with a space; keep it) to the title you open the PR with; when it carries a `SUPERSEDES_BODY_LINE` line, put that line's value on its own paragraph just above the body's `Plan:` line. A non-zero exit means the plan is NOT published. The failure this
 guards is real: a branch pushed with no pull request, onto a repo that needs one,
 never reaches the default branch, so the plan is on `origin` and still unreadable
 to every peer who reads `origin/main` — which defeats the same attestation this
@@ -355,9 +355,19 @@ of plan `2026-05-21-coordination-improvements.md` — Phase 1.1 added the
 `tenant_id` column on `coord.device_status`; Phase 1.3 wires the
 dashboard's `MachineCard` to render it. This step fills the row.
 
-The UPSERT is keyed on `device_id`, so each call overwrites the prior
-row for this machine. Skip-and-warn if `device_id` cannot be resolved —
-status publication is observability, not gating.
+The UPSERT is keyed on `(device_id, tenant_id)`, so there is one row per
+machine and tenant (coord falls back to `device_id` alone only against a
+database without that composite key). The
+row's typed columns are `current_task`, `current_repo`, `current_branch`
+and `free_text`; this skill never writes `free_text`, so it never needs
+to clear it. Once coord keeps omitted fields (plan
+`2026-11-27-coord-status-upsert-blanks-omitted-typed-columns` Phase 4),
+a post is a per-field write, not an overwrite: a typed field it omits is
+left as stored, and only an explicit JSON `null` clears it. Until then an
+omitted field is cleared. So both posts below send the three they write,
+as a value or as `null`, which is correct either way. Skip-and-warn if
+`device_id` cannot be resolved — status publication is observability,
+not gating.
 
 **Resolution chain:**
 
@@ -376,12 +386,18 @@ status publication is observability, not gating.
    `--git-common-dir` resolves to the main checkout's `.git` from a worktree and
    from the canonical checkout alike, and `--path-format=absolute` (git >= 2.31)
    keeps it from returning a relative `.git`. **If it prints nothing or `.`** —
-   not a git tree — omit `current_repo` rather than sending what the expression
+   not a git tree — send `"current_repo": null` rather than what the expression
    then evaluates to (the parent directory's name, a wrong-but-plausible repo).
-   (Inside a git submodule it yields `modules`; no submodules exist here.)
-3. **`current_branch`.** `git symbolic-ref --short HEAD`.
+   Never omit the field: once coord keeps omitted fields, an omitted one keeps
+   the PREVIOUS task's repo beside this one. (Inside a git submodule it yields
+   `modules`; no submodules exist here.)
+3. **`current_branch`.** `git symbolic-ref --short HEAD`. If it fails (a
+   detached HEAD, or not a git tree), send `"current_branch": null`, for the
+   same reason.
 4. **`tenant_id`.** Env `QONTINUI_TENANT_ID` if set; otherwise omit
-   the field (coord column is nullable).
+   the field (coord then uses the device's sole binding, else its legacy
+   `coord.devices.tenant_id` pointer; a `tenant_id` the device is not
+   bound to is refused 422 `tenant_not_bound`).
 5. **Coord HTTP base.** Env `COORD_HTTP_URL` first, else
    `https://coord.qontinui.io`.
 
@@ -399,8 +415,8 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
   "current_task": "vet-plan: <plan-stem>",
   "current_repo": "<repo basename>",
   "current_branch": "<branch name>",
-  "details": {},
-  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>"
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
+  "details": {}
 }
 EOF
 )"
@@ -411,8 +427,9 @@ warning (`⚠️ coord status publish failed: <status> <body>`) and the
 skill continues. NEVER abort vetting on a status publication error.
 
 **Clear on completion (Step 6).** After Step 5 stamps the plan as
-VETTED, fire a clearing UPSERT with `current_task: null` so the
-dashboard tile stops showing this vet session as in-flight:
+VETTED, fire a clearing UPSERT with `current_task`, `current_repo` and
+`current_branch` all `null` so the dashboard tile stops showing this vet
+session as in-flight:
 
 ```bash
 curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
@@ -421,18 +438,38 @@ curl -fsS -X POST "$COORD_HTTP_URL/coord/status" \
 {
   "device_id": "<device_id>",
   "current_task": null,
-  "current_repo": "<repo basename>",
-  "current_branch": "<branch name>",
+  "current_repo": null,
+  "current_branch": null,
+  "tenant_id": "<QONTINUI_TENANT_ID, omit field entirely if unset>",
   "details": {}
 }
 EOF
 )"
 ```
 
+The three typed fields this skill writes go as `null`, not their
+values: re-sending `current_repo` and `current_branch` would keep a
+finished session's repo and branch on the row, where coord's
+`repo_pull` timing reads `current_repo` as a session still active on
+that repo. `tenant_id` goes
+as the initial post sent it: without it coord resolves the tenant
+itself, and on a device bound to more than one tenant that can be a
+different row from the one this run wrote.
+
+**The trade-off this clear makes.** It is unconditional, so if another
+session of this tenant on this device posted after this run, the clear
+nulls that session's later task too (on a database without the composite
+key, any tenant's session on the device). Not clearing would instead
+leave this run's finished task on the row for up to about an hour
+(until coord keeps omitted fields, the next post to the row clears it
+sooner). A coord-side conditional clear (null a column only while it
+still holds this run's value) would remove the trade-off; until coord
+offers one, this run clears.
+
 If the skill aborts before Step 5 (e.g. the plan was already SHIPPED
 and the user declined to overwrite), fire the clearing POST
-best-effort. If that also fails, `prune_stale()` TTLs the row within
-an hour.
+best-effort. If that also fails, coord clears a typed column about an
+hour after its last write.
 
 ### 0.2. Reserve the PLAN in coord (before the first edit)
 
@@ -711,7 +748,11 @@ three ways relative to a whole-plan vet:
    a new branch with `--create` and open a PR) or a ruleset probe GitHub did not
    answer — a rate limit or a transport failure (retry once the GitHub budget
    resets or the network answers, or publish this single plan file through
-   `scripts/land-plan-stamp.sh`, which rides both). The
+   `scripts/land-plan-stamp.sh`, which rides both). Exit 8 `SHAPE` means the
+   file you staged is not an edit of the blob you read — a different first H1
+   (another plan: re-stage at a unique `mktemp` path and re-read), an EOL-only
+   rewrite, or a collapse; pass `--allow-retitle plans/<stem>.md` only when
+   the vet deliberately retitles the plan. The
    scoped entry reads:
    ```
    Phase N: VETTED <date> (session <short-id>) — see § Phase N.
@@ -974,8 +1015,8 @@ still holds, and why:
   index refuses that stop. A false negative here falls through to the stamp
   arms, which still guard, while a false STOP has no guard after it.
 - **`phases_complete_scope: true` satisfies the coverage half by itself** (a
-  non-empty `phases_declared_indices` is still required). coord (on a coord carrying the `phases_complete_scope` change — the qontinui-coord PR is pending)
-  serves it `true` only when a LANDED, non-document citation's `Plan:`
+  non-empty `phases_declared_indices` is still required). coord (qontinui-coord#3873,
+  landed in `fa8e64d8b`) serves it `true` only when a LANDED, non-document citation's `Plan:`
   marker declared `delivers: complete` — a landed PR attributed the whole plan,
   so the stop still rests on a PR, not on attestations. Its residue — an author
   over-declaring `complete` — is the same trust as a wrongly scoped `phases:`
@@ -1048,7 +1089,8 @@ attribution is rare), not an edge case.
 arms read the status block captured from disk at item 1, a stamp that lags by
 construction (see above). A `SHIPPED`, `SUPERSEDED` or `OBSOLETE` stamp, or a
 foreign `IN PROGRESS` whose session left PRs (unless it is case 2b's
-gate-delegated stamp and this run is that hold gate's continuation), still
+gate-delegated stamp and this run is that hold gate's continuation, or case 2c
+adopts a verified-dead owner's pushed work by route-around), still
 stops there; a complete plan
 still stamped `VETTED` or `DRAFT` (including the `— partial` / `— not started` forms, or a legacy `PARTIAL` / `NOT STARTED`) is re-vetted, and under `/vet-imp` the only
 remaining MECHANICAL guard is `/implement-plan` Step 0.45 check 2 — a `git log
@@ -1112,13 +1154,22 @@ If, on the values captured above:
   them is read-only: does the stamping session's transcript tail show it died;
   for a death read on this device, does no live successor carry its id (§5's
   void rule: `claude-successor.sh <sid>` must answer 1, and a 0 or 2 is a
-  STOP); are its worktrees clean and 0 ahead of `origin/main`; do any PRs or branches
+  STOP); are its worktrees clean and 0 ahead of `origin/main` (one that is not
+  is a STOP naming it and `/adopt-wip`); do any PRs or pushed branches
   exist for the plan. If all of them hold this is case 2 (**adopt**) and you
   proceed — do not STOP. **Evaluate case 2b HERE too, before taking any STOP**:
   when `printenv QONTINUI_GATE_ID` names the gate in the captured block's last
   `Held behind gate` line, run case 2b's fresh `coord_gate_inspect` read (also read-only); if every
-  2b conjunct holds you **adopt** and proceed. If neither case 2 nor case 2b
-  holds, STOP.
+  2b conjunct holds you **adopt** and proceed. **And evaluate case 2c HERE**:
+  when the death test holds but PRs or pushed branches exist, run §5's case 2c
+  conjuncts 2-5 (each open PR's and bare pushed branch's owner dead, no delegated successor pending,
+  no on-disk-only work, no successor owned by a LIVE or UNKNOWN session (a dead owner's successor becomes the product; your own is your own work) — all read-only except
+  conjunct 2's `resource:` probe message, which is a measurement and allowed
+  before any edit); if
+  every one holds you **adopt** and proceed, recording the `work products:`
+  History line §5's case 2c row names. If none of case 2, case 2b or case 2c
+  holds, STOP — and when a failing conjunct is on-disk work (case 2's unclean
+  worktree or case 2c's conjunct 4), name the item and `/adopt-wip` in the STOP.
 
   **An ABSENT marker cannot reach case 2 at all**, because case 2's probes are
   keyed on "the marker is a session id ≠ yours" and there is no session to probe.
@@ -1228,13 +1279,10 @@ The property is served policy `verification-and-evidence`
 `independence-is-context-not-credential` — read the clause live, do not restate
 it here [policy: never-pin-a-mutable-policy-value].
 
-**Pass `effort` on this Agent call** (served policy `production-and-cost`
-`spawn-effort-profiles`). Vetting a plan is research, so pass the effort of the `research` profile in
-`agent_playbook/spawn-effort-profiles`. Read it with
-`/policy get agent_playbook spawn-effort-profiles`; never take the level
-from this file or from memory. If the playbook cannot be read, or the Agent tool has no `effort` parameter
-(it has none while `CLAUDE_CODE_EFFORT_LEVEL` is set), pass none and say so in
-the report. Never guess a level.
+**Effort and ultracode for this Agent call:** read
+`agent_playbook/spawn-effort-profiles` (`/policy get agent_playbook
+spawn-effort-profiles`, in the tenant that owns the repo) and apply it. This
+file sets no level.
 
 **Spawn unconditionally — including when this session did not author the
 plan.** A session cannot reliably tell whether its context carries authoring
@@ -1339,6 +1387,49 @@ silence [policy: unknown-must-not-render-as-a-default].
 
 Wait for the verdict on a bounded timer, per the **Parallelize research** rule
 under Rules; never end a turn purely awaiting it.
+
+### 1.6. For a plan that designs a surface: a second independent pass, the user advocate
+
+When the plan is in the scope of §3's audience audit, spawn the `user-advocate`
+agent beside the Step 1.5 subagent. It speaks for the people who will use the
+surface, and it derives what they come for BEFORE it opens the design.
+
+- **The prompt carries these things, and nothing else:** the plan's path; the
+  name of the surface; the `audience_profile` documents the surface's audience
+  needs, saved as files and read under the tenant that owns the plan's
+  repository; the smallest and largest width the product supports. No defect
+  list, no author's reasoning, no summary of this session. Add one sentence:
+  where the plan has no `## Audience and questions` section, write the
+  derivation first, then read the whole plan.
+- **Where the harness lists no `user-advocate` agent type**, spawn a
+  `general-purpose` subagent and give it that agent definition's body (the
+  session's `.claude/agents/user-advocate.md`) as its brief, adding that it may
+  use only Read, Grep and Glob: the body's sentence about its tools is then
+  untrue. Say which you did. Where no copy of the definition is present either,
+  make no advocate pass and write `Advocate: none (agent not installed)` on the
+  stamp's `Advocate:` line (§5).
+- **Where the spawn is refused because the user deselected the agent, or no
+  spawn is possible at all** (Step 1.5's no-spawn case), do not spawn. Do its
+  pass inline and write `Advocate: inline (deselected)` or `Advocate: inline
+  (no spawn)` on the stamp's `Advocate:` line (§5). Never report that pass as
+  independent.
+- **It returns** its own per-role question list, a per-role reading of the
+  first screen, and numbered objections marked `answers-nobody`,
+  `not-on-first-screen` or `other`.
+- **You file** each `answers-nobody` objection as a §3 Misaligned defect and
+  each `not-on-first-screen` objection as a §3 Missing defect **only when the
+  Step 1.5 subagent confirms it against the profile**: an element it can tie
+  to no profile question, or an every-visit question the profile states that
+  the first screen does not answer per unit of work. Once both have returned,
+  send it the objections (continue it where the harness can; otherwise a
+  fresh subagent given the plan's path, the profile files and the objections;
+  on the self path you confirm them). An unconfirmed objection is counted on
+  the stamp's `Advocate:` line (§5) as `advisory` and changes nothing: the
+  reviewer raised both kinds on a question-shaped design in 3 of 3 canary
+  runs (plan
+  `2026-11-23-agents-design-a-page-from-what-each-audience-comes-to-it-to-do`
+  Phase 3). An `other` objection goes to the report notes. Where the Step 1.5
+  verdict and the advocate disagree, both go in the §6 report.
 
 ### 2. Verify every concrete claim
 
@@ -1722,7 +1813,7 @@ verdict shape named there; you apply it. Its categories:
 **A phase with no parseable `Arming:` line is a Missing defect** *(plan
 `2026-09-20-a-landed-change-is-never-observed-to-run-on-the-population-it-was-written-for` Phase 4)*. Every phase carries one beside `Gate:` —
 `<seam_class> | <what is observed to change> | <entry point>` (`seam_class`:
-gate, sentinel, sweep_narrowing, convention, detect_deliver, counter), or
+gate, sentinel, sweep_narrowing, convention, detect_deliver, counter, library), or
 `none — <reason>`. A phase that has none, or one whose value does not parse,
 is **Missing** — it names how the code is proved correct and never what will be
 observed to change on the population it was written for. **Scope:** the
@@ -1731,6 +1822,89 @@ rule applies to phases NOT YET SHIPPED, in plans dated on or after 2026-10-07
 retro-failed; under `--phase N` it applies to phase N only. This is THE
 enforcement point: plans reach the corpus by direct push, so no CI gate sees
 them, and the corpus measurement (check #75) only counts.
+
+**A phase that builds a requirement whose criterion text does not exist yet is
+a Missing defect** *(plan
+`2026-11-26-acceptance-results-are-not-kept-and-the-regression-tests-page-has-no-role-beside-ci`
+Phase 3, its D6)*. A requirement's acceptance criteria are the oracle its tests
+check, so they are written before the code, at one of two timings: a
+**behaviour** criterion (data truth, permissions, unknown states) with the
+`domain_spec` behaviour, whose `probe:` line names the AC id; a **surface**
+criterion at the surface's audience-first derivation in the module plan, before
+the phase that builds it. A criterion written before a customer contract carries
+`[assumption]` until the customer confirms it. Each phase of a plan whose repos
+carry a requirement registry (`requirements/registry.yaml` on the repo's
+`origin/main`) declares a `- Requirements:` line — the REQ ids it builds, or
+`none — <reason>` — and a named REQ id passes only when the registry holds its
+row with criterion text, or the plan writes `AC-<P>-<n>.<k>: <text>` for it
+first: in an earlier phase, or in the same phase before its first code step. A
+write is a list item or numbered step that begins with the AC id; prose that
+merely quotes one ("Phase 3 will write …") is not a write. **Scope:** plans
+dated on or after 2026-11-26 ("dated" is the filename's stem, as above) whose
+repos carry a registry. Every checkout the `Repo(s)` field names anywhere counts
+as one of the plan's repos, unless one of three exact forms says it is not
+changed, with the repo immediately adjacent: `No change(s) in|to <repo>[, <repo>]
+[and|or <repo>]` ending its clause, `<repo> [is] [cited] read-only [and is never written [by this
+plan]]` ending its clause, or `<repo>['s changes] belongs to the
+sibling|other|another plan`. Only the occurrence a form names is skipped:
+any other occurrence of that repo in the field keeps it checked, as does any
+other phrasing.
+The 2026-11-26 cutoff is the date the rule was implemented, not the date it
+lands, so a plan dated between the two can be returned for a missing
+`Requirements:` line, which §4 fixes by writing it. Under `--phase N`, pass
+`--phase N` to the script, which then reports phase N's defects only. The
+Step 1.5 subagent runs the check and returns each defect line it prints as a
+Missing defect:
+
+```bash
+python3 <workspace-root>/qontinui-claude-config/scripts/plan-criteria-check.py --plan <plan file> --workspace <the directory holding the repo checkouts> [--phase N]
+```
+
+Exit 0 is clean (or `not applicable` / `not checked`). Exit 1 prints the defects
+(`phase <N> builds <REQ id>, which has no criterion text yet`, `phase <N> names no
+requirement`). Exit 2 is UNKNOWN, and its causes are: an unreadable plan; no
+`Repo(s):` field, or one that names no repository checked out here; a named repo
+(`owner/name` of a known owner) with no checkout here; a repo whose `origin/main`
+does not resolve (fetch it); an unparseable registry; a registry plan in which
+no phase heading was recognised; no phase N for `--phase`; PyYAML missing; or a
+usage error. Report each exit 2 as UNKNOWN with the reason line the script
+printed, never as clean, and never as a defect the plan must fix
+[policy: silent-empty-is-unknown]. A requirement held in the spec service rather
+than a registry is the spec front end's `spec_gate_run`'s to check, not this
+rule's, so one requirement is checked once.
+
+**Audit `## Audience and questions` — a surface is derived from what its audiences
+come to it to do** *(served `ux-priorities`
+`a-surface-is-designed-from-what-its-audiences-come-to-do`; the template is
+`/create-plan` §5)*. **Scope:** a plan dated on or after 2026-11-30 (the date
+plans are expected to be authored against that template; the same population
+cutoff as check #105, `scripts/lint-plan-audience.py`) with an
+unshipped phase that creates a page, screen or panel, or changes what one shows
+or its order; a restyle, a copy fix or a bug fix that changes neither is out of
+scope. Read the cited `audience_profile` documents and the surface's
+`domain_spec` yourself, under the tenant that owns the plan's repository. Five
+checks, each failure a defect:
+
+1. **Section absent → Missing, and NOT fixable by mapping.** Never propose a
+   section written around the layout the plan already has. Say so, and leave
+   the section to the independent pass.
+2. **A question id that does not resolve in the served profile's per-surface
+   section → Wrong.** The fix is the profile write, marked `proposed`, then the
+   citation. A profile that reads `unedited_seed: true` is no audience.
+3. **An every-visit question with no element on the first screen of the role
+   that asks it, at a width the plan names → Missing.**
+4. **A first-screen element that answers no question, or an order that follows
+   modules, navigation entries or a permission table → Misaligned.** Propose
+   the removal, the move behind one step, or the re-order. An empty answer to
+   "what did you decide NOT to put on this surface" is the same defect.
+5. **A definition for an unanswerable top question parked as a question for the
+   operator → Wrong.** The clause's tier is proceed. Propose the fix: record
+   the definition as an assumption in the surface's spec and the profile, and
+   remove the open question. Only the clause's two named cases are surfaced.
+   Such a definition is not a "surfaced for user" product/scope call in the
+   Step 1.5 verdict and not `escalation-closed-list` item 3: the clause's more
+   specific trigger and its tier decide it [policy: clause-precedence;
+   policy-answers-before-the-operator].
 
 **Audit `## Done when` — acceptance is a served claim** *(plan
 `2026-10-05-declared-intent-drives-autonomous-work-selection` Phase 2; the
@@ -1778,7 +1952,12 @@ the subagent returns each failure as a defect in the Step 1.5 verdict shape:
    non-blank `reason`), `verified_at` (RFC 3339 UTC), `verified_against` — plus
    the OPTIONAL `addressed_by: <plan-stem>#<phase>[, …]` (stem
    `[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+`, naming THIS plan when present; its
-   absence is not a defect). Coord's parser
+   absence is not a defect). `<phase>` must be a phase index (`5`, or the
+   `phase5` / `Phase-5` spellings coord also reads) or a lettered phase heading
+   label (`A1`, `B5`; coord upper-cases a leading lower-case letter, so `b5`
+   is not a defect) — `AddressedBy::phase_index`,
+   `delivery_view::normalize_phase_label`; a token that is neither (`5-g2`,
+   `S1a`) reads `phase_unaddressable`, never fires, and is **Wrong**. Coord's parser
    ignores every other key, so a misspelled key is silently dropped: treat any
    key outside those five as **Wrong**. Inside the plan the block must sit in a
    `text` fence; a `probe` fence there is **Wrong** — it is parsed as a live claim
@@ -1796,6 +1975,20 @@ the subagent returns each failure as a defect in the Step 1.5 verdict shape:
 by name in §6 every time. A reason that only asserts difficulty ("hard to
 probe") rather than naming why no served anchor can observe the outcome is
 **Missing**: propose the claim instead.
+
+**Audit a declared `**Intake-exempt:** <class> — <reason>` header line** *(plan
+`2026-11-28-repo-intake-read-is-intermittent-and-step-0-47-proceeds-on-one-unknown`)*.
+It lets `/implement-plan` Step 0.47 and `/vet-imp-sweep` Step 3 proceed on a
+repo whose intake reads HOLD or UNKNOWN, so it must be honest against the plan's
+content: `fixer` / `steward` / `shepherd` only for a plan that IS that drain lane's
+work, `control-repair` only for a plan that repairs the intake control itself,
+and `throughput` only for a plan whose phases measurably cut CI or land time on the
+held repo itself (served clause `a-throughput-repair-of-a-held-repo-is-drain-class`).
+The exemption itself is served policy
+[policy: planning-and-scope/a-repair-of-the-intake-cap-is-drain-class]; this audit
+is what keeps it honest. A class the plan's phases do not bear out is **Wrong** — delete the line, reported
+by name in §6. A class outside those five is unparseable and already read as
+absent; delete it as **Wrong** too.
 
 Don't flag style preferences or hypothetical concerns — only material defects.
 
@@ -1828,11 +2021,48 @@ Use `Edit` (not `Write`) to surgically fix the plan, preserving the author's voi
   that changes no behaviour (docs, a plan edit) gets `Arming: none — <reason>`.
   Never invent an observation the phase does not already imply — when the
   phase's text supports none, that is itself the defect to surface.
+- **Write each missing criterion** (the §3 criterion-text Missing defect, within
+  its scope): insert, before the phase's first numbered step, the step that
+  writes `AC-<P>-<n>.<k>: <text>` for the requirement. The check reads a write
+  only in this grammar: a list item or numbered step whose FIRST token is the AC
+  id followed by `:` and the text, or a table row whose first cell is the AC id
+  and second cell the criterion's prose (a row whose second cell holds any path
+  or `file:line` token is a citation, not a write); a criterion quoted inside a sentence is
+  not a write. Write it for a behaviour from the
+  `domain_spec` behaviour whose `probe:` line names the AC id; for a surface, at
+  the surface's audience-first derivation through the `audience-task-analysis`
+  skill. Mark a criterion written before a customer contract `[assumption]`. A
+  phase with no `- Requirements:` line gets one naming the REQ ids it builds, or
+  `none — <reason>` when it builds none.
 - **Write a missing `## Done when`** (the §3 Done-when Missing defect, same
   scope rule): the claim §3 check 1 proposed, placed after `## Phases` and
   before `## Risks`, in `/create-plan` §5's shape — appended probe blocks in a
   `text` fence, never a `probe` fence. Fix a Wrong citation by replacing it with
   the served id it meant, never by deleting it and leaving the section empty.
+- **Never write a missing `## Audience and questions` around the layout the plan
+  has** (the §3 audience audit, check 1). Record the spawned advocate's own
+  per-role question list as the section's questions, headed `derived at vet by
+  an independent pass`, and write them into the profile as `proposed` (a
+  served-document write: post the notification finding first where the
+  document's authorship tier asks for one [policy:
+  agent-authorship-is-the-default]). Apply each
+  objection you filed (a confirmed one, §1.6; an `advisory` one changes
+  nothing) as a change to the phases, under the same rule as any
+  other defect, then write the section's first-screen table for the phases as
+  changed, each element against one of those question ids, and keep the
+  advocate's own reading of the first screen beside it as `first screen as
+  submitted`. Only a spawned pass is recorded as the section. After an inline
+  pass (§1.6), which read the design before it listed any question, or after
+  none at all, leave the section absent and say so on the stamp's `Advocate:`
+  line (`section: absent`): an absent section is honest, a rationalised one is
+  not. The check-1 Missing defect then counts in "Defects found" and not in
+  "Auto-fixed"; it is not a "Surfaced for user" item, which stays exactly the
+  Step 1.5 verdict's set. The plan is stamped VETTED only with the
+  derived section or a recorded reason for its absence: the `Advocate:` line's
+  pass kind (`inline (…)` or `none (…)`) is that reason.
+- **Turn a parked definition into a recorded assumption** (check 5): write it
+  into the surface's spec and the profile, cite it in the section, and delete
+  the open question.
 - **Verify `Depends-On:` targets exist** — see [Depends-On verification](#depends-on-verification) below.
 - **Don't gut sections that are already correct** — the goal is targeted fixes, not a rewrite.
 
@@ -1940,7 +2170,12 @@ use, so the lifecycle reads cleanly:
 > line>. Served
 > policy <names>@<versions>.
 > Independence: context — the reviewer did not hold the author's reasoning.
+> Advocate: <spawned (user-advocate|general-purpose) | inline (deselected|no spawn) | none (agent not installed)>; advisory: <n>; section: <derived at vet|present|absent>
 ```
+
+**The `Advocate:` line** is written for a plan in the scope of §3's audience
+audit (§1.6, §4) and omitted otherwise. It carries no `Area:`, `Depends-On:` or
+`Initiative-Item:`, which the plan adapter parses off any stamp line.
 
 **The stamp records WHO vetted, and with what context** *(plan
 `2026-09-08-vetting-is-not-independent-and-nothing-records-that-it-was`)*. The
@@ -1967,6 +2202,7 @@ lifecycle still reads it:
 > <summary as above>.
 > Vetted-by: the invoking session (no subagent: <why the spawn was not made>).
 > Independence: NONE — vetted in the invoking session's context.
+> Advocate: <as above>
 ```
 
 The test-equivalent, stated so it can be checked: **a vet run with the spawn
@@ -2021,7 +2257,22 @@ and the body. Before writing your stamp:
    in a separate `> **Edit:` block), include the salient info in
    **one trailing line inside your new block**, prefixed `History:` or
    `Previously:`. Never as a sibling blockquote. A re-vet that lifts a hold
-   keeps its trail here (§5.4 step 6, "And the converse").
+   keeps its trail here (§5.4 step 6, "And the converse"). The route-around `History:` line that item 4b carries is the one permitted
+   second `History:` line: keep it verbatim beside your trailing line (a
+   takeover trail included), never merged into it.
+4b. **Carry every route-around `History:` line verbatim**, whatever its head
+   (`adopted from …; work products: …; route-around owed`, `[adopted from …;
+   ][work products: …; ]route-around opened as <owner/repo>#P`, `inherited from <source stem>`,
+   `route-around discharged: …` or `route-around transferred to <stem>: …`)
+   and every segment it carries (`work products:`, `owed for`, `superseded successors:`,
+   `inherited from`, `route-around discharged:`, `prior art:`, `gates:`).
+   A plan carries at most one
+   such line: an adopting run takes an inherited line as its own, and rule
+   6's inherit exit inserts its segments into a line already there, each at
+   its place in the segment order (`/implement-plan` Step 4.5b item 5). It is the case-2c hand-off `/implement-plan`
+   Step 0.5's route-around check reads, so folding history is NOT optional
+   for it, on a re-vet as on a first vet: dropping it strands the
+   route-around. It is changed only by `/implement-plan` (the route-around check's `; owed for` insertion, its `; gates:` record, Step 4.5b item 5's or the adoption half's transition, which rewrites the head and keeps every other segment, and Step 6's catch-up), by `/verify-plan-status` taking status-guard rule 6's exits, or retired by status-guard rule 6.
 5. **Carry the `**Area:**`, `Initiative-Item:` and `Depends-On:`
    declarations.** If any block you are replacing (item 2 deletes every
    status-adjacent blockquote, not only the Status one) carries an
@@ -2089,7 +2340,7 @@ arms after it are this command's own, and they are what the block points at.
 — so read its "the stamp already there" through this command's own capture.**
 For `/vet-plan` the stamp is NOT re-read here: §4 has already rewritten the
 plan, so "the stamp already there" means **Step 0.25's capture** of it (the
-verbatim token, date and session marker), and the five rules are applied to that
+verbatim token, date and session marker), and the six rules are applied to that
 captured value. Rule 2's resume branch — refresh the date, keep the trail —
 likewise describes the writer's own token; `/vet-plan` writes `VETTED`, so a
 resume here means proceeding to that write with the trail kept, never re-dating
@@ -2104,7 +2355,7 @@ inline.
 > arm table and its evaluation order: `/vet-plan`, "`IN PROGRESS` is
 > CONDITIONALLY overwritable".)* Before this command writes, replaces,
 > downgrades or re-dates a plan's lifecycle stamp, read the stamp already there
-> and apply these five rules.
+> and apply these six rules.
 >
 > 1. **An `IN PROGRESS` stamp is a conditional STOP, not a value to replace.**
 >    It protects a live peer's in-flight work. Read the whole HEADLINE, not only
@@ -2115,14 +2366,24 @@ inline.
 > 2. **The discriminator is the SESSION MARKER, not the token.** A marker that
 >    IS your own current session id is a resume: refresh the date and keep the
 >    trail, never take over. A marker that is a different session id is a LIVE
->    PEER unless you can positively verify that session died with zero work
->    products — transcript tail shows death (a death read on THIS device also
+>    PEER unless you can positively verify that session died — transcript
+>    tail shows death (a death read on THIS device also
 >    needs `bash <workspace-root>/qontinui-claude-config/scripts/lib/claude-successor.sh <sid>`
 >    to answer 1, and a 0 or 2 is a STOP; across machines, `/vet-plan`'s "Case
->    2 across machines" decides), its worktrees clean and 0 ahead of
->    `origin/main`, and no PRs and no branches for the plan — **or that it
->    delegated the plan to a hold gate whose continuation you are (the arm
->    table's case 2b)**. Only then adopt it and append your own marker.
+>    2 across machines" decides) — and that either **case 2** holds (its
+>    worktrees clean and 0 ahead of `origin/main` — a worktree that is not
+>    is a STOP that names it and `/adopt-wip` — and no PRs and no branches
+>    for the plan) or **case 2c, adopt by route-around**, holds (PRs or
+>    pushed branches exist, and every case-2c conjunct in `/vet-plan`'s arm
+>    table holds, among them: every open PR and bare pushed branch among them
+>    is that session's, or another session's whose death reads by the same
+>    test (a phase subagent is no exemption; a closed PR is prior art,
+>    whoever wrote it), no `WIP` / `UNPUSHED`
+>    checkout of that session holds work only on disk, and no open gate with
+>    an armed continuation holds the plan beyond conjunct 3's named
+>    exceptions) — **or that it delegated the plan to a hold gate whose
+>    continuation you are (the arm table's case 2b)**. Only then adopt it and
+>    append your own marker.
 > 3. **No marker, or one you cannot positively attribute, is the UNIDENTIFIED
 >    DEFAULT: STOP.** Not an overwrite, and not an adoption. Adoption is the
 >    earned branch; stopping is the fallback.
@@ -2135,6 +2396,98 @@ inline.
 >    non-2xx, unparseable or carrying `merged_degraded_reason` leaves the
 >    stamp's meaning unestablished. Fall through to STOP, never to overwrite,
 >    and say the read was inconclusive.
+> 6. **Owed route-around work blocks a terminal word.** While the block
+>    carries a `route-around owed` or `… owed for …` `History:` line, never
+>    write `SHIPPED`, `SUPERSEDED` or `OBSOLETE`: write the non-terminal word
+>    your own rules allow (for `/verify-plan-status`, its `— partial` verdict
+>    stamp), keep the line verbatim, and report it. Two exits, each on evidence, and each
+>    rewrites ONLY the owed token, keeping the line's `adopted from …`,
+>    `prior art:` and `gates:` parts: a predecessor that is MERGED, or CLOSED
+>    after a successor carrying its content merged, is discharged (the token
+>    becomes `route-around discharged: <evidence>` once none is left owed);
+>    one that is CLOSED with no merged successor is reclassified from
+>    `owed for` into `prior art: <owner/repo>#N (closed)` and removed from
+>    `work products:`. Once nothing is left owed, the owed token is replaced
+>    by `route-around discharged: <evidence>` if any predecessor was
+>    discharged, and otherwise deleted; a discharged record that is not the
+>    line's head stands in the slot `/implement-plan` Step 4.5b item 5's one
+>    segment order fixes for it. **The PRs a route-around line names**
+>    are those in its `work products:`, `owed for`, `route-around opened as`
+>    and `superseded successors:` segments, never those in `prior art:` or a
+>    `route-around transferred to …` token. A line that owes nothing still
+>    holds one word: while any PR it names is OPEN, never write `SUPERSEDED`
+>    or `OBSOLETE`, because that open PR can still land the work the word
+>    calls dead. Two more exits release both holds for a plan whose verdict
+>    is `SUPERSEDED` or `OBSOLETE`. `/verify-plan-status` is the ONE writer
+>    that takes them; every other writer, `/implement-plan` included, keeps
+>    the hold and reports `rule-6 exit available: run /verify-plan-status <stem>`.
+>    Before either, run the two exits above over every PR the line names, so
+>    each merged or closed one is recorded as `route-around discharged:` or
+>    `prior art:` before any segment moves. Inherit comes first: when a
+>    non-terminal plan supersedes this one, Inherit is the only exit and
+>    nothing is closed, and if Inherit cannot finish, the hold stands.
+>    - **Inherit** (`SUPERSEDED`, with a non-terminal inheritor). The
+>      superseding plan must be non-terminal, must cite this plan, and must
+>      not be held `IN PROGRESS` by a LIVE or UNKNOWN other session (if it is,
+>      STOP and `coord_send_message` the holder naming the open PRs). Under
+>      `git-operations` `an-obsolete-plans-owed-predecessor-is-closed`, then
+>      re-check, exactly as Close does, that every OPEN PR the line names has
+>      no live owner: a LIVE or UNKNOWN owner on any of them, other than the
+>      session running this exit, means the hold stands, nothing moves, and
+>      the owner is named. Every
+>      OPEN PR the line names moves to it as `owed for`. If it carries no
+>      route-around line, land `History: inherited from <this stem>; owed for
+>      <owner/repo>#N[, …]` on it. If it already carries one, add only the
+>      moved PRs that line names in no segment yet (`work products:`, `owed
+>      for`, `route-around opened as`, `superseded successors:`) (or insert `; owed
+>      for <owner/repo>#N[, …]` right after its head) and, unless the line
+>      already carries it, insert `; inherited from <this stem>` after
+>      any `superseded successors:` segment. Both go before any `route-around
+>      discharged:` segment, `prior art:` and `gates:`, in the one segment
+>      order `/implement-plan` Step 4.5b item 5 fixes; never add a second line.
+>      Land it with `land-plan-stamp.sh --based-on <blob>` and read it back off
+>      `origin/main`. Only then rewrite this plan's line: every segment that
+>      names a moved PR, and the `route-around owed` token, are replaced by one
+>      token, `route-around transferred to <stem>: <owner/repo>#N[, …]`, where
+>      the first of them stood. Every other segment is kept (`adopted from …`,
+>      `inherited from …`, `route-around discharged: …`, `prior art:`,
+>      `gates:`), so the line no longer carries an owed token. If any step
+>      fails, the hold stands. A retry after a failed rewrite of this plan's
+>      line re-runs this exit only against the plan that already carries
+>      `inherited from <this stem>`, and only while that plan still meets
+>      every precondition above; its add step adds only the moved PRs that
+>      line names in no segment yet, so nothing is added twice. Otherwise
+>      the hold stands and is reported as above: while any plan carries
+>      `inherited from <this stem>`, neither Close nor an inherit to a
+>      different plan is taken, because that plan, or a plan it passed them
+>      to, may still owe the moved PRs.
+>    - **Close** (`OBSOLETE`, or `SUPERSEDED` by landed work — a merged PR or a
+>      `SHIPPED` plan — and no non-terminal plan inherits the line). Under `git-operations`
+>      `an-obsolete-plans-owed-predecessor-is-closed`, re-check at close time
+>      that every OPEN PR the line names has no live owner. A LIVE or UNKNOWN
+>      owner on any of them means the hold stands and nothing is closed.
+>      That includes a live adopter's own successor (`route-around opened as
+>      <owner/repo>#P`, owned by the session running this exit or by another
+>      LIVE session): the hold is intended, not stuck, and that adopter closes
+>      or finishes its own PR first.
+>      Otherwise close each with a comment naming the evidence and the death
+>      evidence and saying its branch is left untouched, and leave every
+>      branch untouched. Then dispose of every open gate anchored to a closed
+>      PR or whose predicate names one, `case-2c-close-predecessor` gates and
+>      the `pr_merged` gates they ride included: withdraw each that this
+>      session or a verified-dead author registered; for any other, or one
+>      whose withdraw is refused, cancel its continuation
+>      (`coord_cancel_continuation`); read every one back. The exit above then
+>      moves each closed owed PR into `prior art: <owner/repo>#N (closed)`; a
+>      closed PR in another segment stays as written and no longer holds. If
+>      any step fails before the first close, the hold stands. A close that
+>      is refused leaves that PR open, so the hold stands for it: record a
+>      finding, and still dispose of the gates of the PRs that did close.
+>      Once any PR is closed the hold can no longer be restored, so a gate
+>      that is neither withdrawn nor cancelled is not left silent: record a
+>      finding (`coord_post_finding`) naming its gate ids, and report those
+>      gates in the closeout as unretired, as `/implement-plan` Step 4.5b
+>      item 7 does.
 <!-- status-guard:end -->
 
 `IN PROGRESS` is deliberately **not** a fourth unconditional token in the list
@@ -2165,10 +2518,175 @@ refusing a first-time vet.
 |---|---|---|---|
 | 0 | The marker **IS** your own current session id | a resume, or a Step 0.5 re-run | **Refresh**, never take over: update the date and keep the trail. |
 | 1 | Work has **landed** | delivery **arm 1** | **Refuse.** Do not overwrite; route to closeout. |
-| 2 | The stamping session is **dead with zero work products** | the marker is a session id ≠ yours, AND its transcript tail shows death (or, on the same device, its claim ledger's `.alert` records `OWNER_GONE … pid_dead`; a cleared `implement→ship safety net` gate alone is a reason to probe, not evidence, since it also clears on a lapse — `/implement-plan` Step 0.5) — **or, when that transcript is not on this box, one of the three positive signals below the table** — AND, when that death was read on THIS device (the ledger `.alert`, a transcript on this box, or a coord row for a session that last ran here), no live successor carries its id (the void rule below the table; a cross-machine death is decided by "Case 2 across machines" alone) — AND its worktrees are clean and 0 ahead of `origin/main`, AND no PRs and no branches exist for the plan | **Adopt.** Keep the fresh `VETTED` and record the takeover as the `History:` line **inside that one block** (never a second blockquote — see the single-stamp invariant), naming both session ids and the evidence. |
+| 2 | The stamping session is **dead with zero work products** | the marker is a session id ≠ yours, AND its transcript tail shows death (or, on the same device, its claim ledger's `.alert` records `OWNER_GONE … pid_dead`; a cleared `implement→ship safety net` gate alone is a reason to probe, not evidence, since it also clears on a lapse — `/implement-plan` Step 0.5) — **or, when that transcript is not on this box, one of the three positive signals below the table** — AND, when that death was read on THIS device (the ledger `.alert`, a transcript on this box, or a coord row for a session that last ran here), no live successor carries its id (the void rule below the table; a cross-machine death is decided by "Case 2 across machines" alone) — AND its worktrees are clean and 0 ahead of `origin/main` (a worktree that is not is a STOP that names it and `/adopt-wip`, as case 2c's conjunct 4 routes it), AND no PRs and no branches exist for the plan | **Adopt.** Keep the fresh `VETTED` and record the takeover as the `History:` line **inside that one block** (never a second blockquote — see the single-stamp invariant), naming both session ids and the evidence. |
 | 2b | The stamping session **handed the rest to a hold gate, and you are that gate's continuation** (gate-delegated adoption) | the marker is a session id ≠ yours, AND `printenv QONTINUI_GATE_ID` (by NAME, never an `env` dump) names gate G, AND the **last** `Held behind gate` line in the captured block is literally `Held behind gate <full gate_id> (<predicate>; anchor <work_unit_id>)` with G's **full** id (written only at the owner's closeout — `/implement-plan` Step 6.5), AND a FRESH `coord_gate_inspect {gate_id: G}` reads `verdict: cleared`, `continuation.consumed_by` equal to `$QONTINUI_GATE_DEVICE_ID` **and** to this device (`$QONTINUI_MACHINE_ID`, else `device_id` in `~/.qontinui/machine.json`), and an `anchor.work_unit_id` equal to this plan's unit or to the line's `anchor <work_unit_id>`. The `anchor <work_unit_id>` token is the last thing before the line's closing `)` — parse it from the RIGHT, so a predicate containing `;` or `)` cannot break the match. Case 2's zero-work-products checks do **not** apply: the predecessor's PRs are the expected state | **Adopt**, as case 2: keep the fresh write, and in place of the `Held behind gate` line (never keep it) write `History: adopted from <prior session id> via consumed hold <G full id>` **inside that one block** — a spelling that can never satisfy case 2b again. |
-| 3 | The stamping session is a **LIVE PEER** | the marker is a session id ≠ yours and neither case 2's nor case 2b's checks all hold | **STOP.** Do not vet and do not implement. |
+| 2c | The stamping session is **dead and left pushed work products** (route-around adoption) | case 2's death test, in full — the same evidence, the same successor void rule, the same "Case 2 across machines" signals — AND PRs or PUSHED branches exist for the plan, AND all four of the conjuncts listed under "Case 2c — the conjuncts and the work products" below the table hold: (2) every OPEN PR or bare pushed branch adopted is that session's, or another session's whose death reads by the same test (a phase subagent is no exemption), and the resource message answers PARKED; (3) no delegated successor is pending; (4) no work exists only on disk; (5) no successor owned by a LIVE or UNKNOWN session (a dead owner's successor becomes the product; your own is your own work) | **Adopt by route-around.** Keep the fresh `VETTED` and write `History: adopted from <prior sid> (case 2c, <death evidence>); work products: <owner/repo>#N[, …]; route-around owed[; prior art: <owner/repo>#N (closed) | <repo>:<branch>@<sha>[, …]]` **inside that one block**. When the block already carries a route-around `History:` line (whole-list, partial, finished or inherited), write no second line: insert the newly found open PRs into THAT line as `; owed for <owner/repo>#N[, …]` at their slot in the one segment order (`/implement-plan` Step 4.5b item 5; a PR the line already names in any segment is not added again), and record `adopted from <prior sid> (case 2c, <death evidence>)` in the takeover trail line (single-stamp item 4) only. Only OPEN PRs are `work products:` — the owed route-around items, and only they make `/implement-plan` a route-around adopter. A closed-unmerged PR (whoever wrote it) or a verified-dead author's tied bare pushed branch is PRIOR ART: read, never owed, parked, superseded or closed, listed only after `prior art:`, and never by itself an adoption by route-around. When no open PR exists, the line is `History: adopted from <prior sid> (case 2c, <death evidence>); prior art: <…>`, with no `route-around owed`. The `History:` line's `route-around owed` token is the hand-off: `/implement-plan` Step 0.5's route-around check reads it whatever lifecycle word the stamp carries by then, and its "Case 2c route-around duties" run in two halves — the adoption half (allocate the branch, find the predecessor's gates) at Step 0.5, the PR half (`supersedes` title, disclosure, park, re-point, close) at Step 4.5b item 5, once the successor exists; `/vet-plan` itself opens, parks and closes nothing. |
+| 3 | The stamping session is a **LIVE PEER** | the marker is a session id ≠ yours and none of case 2's, case 2b's or case 2c's checks all hold | **STOP.** Do not vet and do not implement. |
 | — | **Anything else** — the stamp carries **no** session marker, or one you cannot positively attribute | no evidence of death, and no evidence it is yours | **STOP**, exactly as case 3. |
+
+**Case 2c — the conjuncts and the work products** *(plan
+`2026-11-23-dead-owner-in-progress-adoption-routes-around-its-prs`)*. Case 2
+STOPs on a dead owner's pushed PR or branch, and served policy says the opposite:
+a dead author's pushed work is adopted by route-around [policy:
+`git-operations` `abandoned-pr-branch-is-adoptable-by-route-around`], and when
+the author is not open the work is finished by whoever finds it [policy:
+`planning-and-scope` `discovered-work-goes-to-its-author-else-you`]. Case 2c is
+that branch. The death test is case 2's, word for word; what changes is only
+what a pushed work product means. Four more conjuncts must ALL hold, each a read,
+and any one UNKNOWN is a STOP:
+
+2. **Each work product's own owner is dead too.** Every OPEN PR or bare pushed
+   branch you would adopt, or read as prior art, is attributable — by the `Session-Id` trailer on its head commit, the
+   `agent/<device>-<session>/…` branch shape, or
+   `coord_session_census {pr: "<owner/repo#n>"}` — to the stamping session, or
+   to a session whose death you have read by the same test. Any author whose
+   session id differs from the stamper's gets that test in full (its census
+   row, `claude-successor.sh <sid>`): "phase subagent" may describe a product,
+   but it never waives the test. A
+   product whose author is a different session that is LIVE or UNKNOWN makes
+   the row **case 3: STOP**; a live peer is never routed around, and the GitHub
+   author is not an ownership signal. The clause's own first measurement holds
+   too: a `coord_send_message` to `resource:<a file the branch touches>` answers
+   PARKED (its "ESTABLISH LIVE OWNERSHIP FIRST") (a probe whose `delivered_to` names only your own session id counts as PARKED: the live holder it reached is you).
+3. **No delegated successor is pending.** When the stamp's last `Held behind
+   gate <id>` line names a gate that is still OPEN with an armed continuation,
+   or `coord_gate_list {work_unit_id}` serves any other open gate on the plan's
+   unit with an armed `run_skill` continuation, the owner handed the plan to
+   coord: you are that continuation (case 2b) or you STOP and name the gate.
+   Three kinds of gate are exceptions and never count here: the implement→ship
+   net whose consumed continuation dispatched this run; any gate YOUR OWN
+   current session registered (its own implement→ship net, its own Step 6.5
+   hold gate), so a same-session resume never STOPs against itself; and any
+   gate whose id is on the History line's `gates:` list — the gates a
+   route-around registered or re-pointed about a case-2c product or its
+   successor (each predecessor-close gate, the land gate of an open healthy
+   predecessor left to land, and every predecessor gate re-pointed at the
+   successor). Those watch work already in flight (conjunct 5 judges that),
+   not a hand-off of the plan. `/implement-plan`'s "Case 2c route-around duties"
+   records every such id there as `; gates: <id>[, …]`; a gate it did not record
+   counts.
+4. **No `WIP` / `UNPUSHED` checkout owned by that session** (no work exists
+   only on disk). `bash <workspace-root>/qontinui-claude-config/scripts/scan-worktree-wip.sh`
+   over the plan's paths
+   reports no `WIP` / `UNPUSHED` checkout owned by that session, and no
+   `refs/wip/*` leaf names it. A hit is a STOP that names the item and
+   `/adopt-wip` — the gated door for another session's uncommitted work, since
+   no served clause licenses this command to dispose of it. Exit 3 (INCOMPLETE)
+   is UNKNOWN, so it STOPs too.
+5. **No successor is owned by a LIVE or UNKNOWN session.** For each open predecessor, read
+   `coord_pr_status` `superseded_by`, and search `--state all` for a
+   `supersedes <owner/repo>#N` title. A successor found becomes the work product, and
+   is judged by conjunct 2 like any other: a dead owner's successor is adopted
+   as the product, a LIVE or UNKNOWN owner's is case 3. A successor authored by
+   YOUR OWN current session id is your own work (a resumed run meeting the PR
+   it opened): it is neither a blocker nor a product to adopt, so it never
+   STOPs this conjunct.
+
+**Sorting the work products.** Find them with a `--state all` PR search on the
+stem across the plan's repos, a `git ls-remote` branch search, and
+`coord_work_unit_list_citations`. Each is handled by its state, and the clauses
+named here govern how — this section does not restate their procedure:
+
+- **merged** → delivered work. Make sure the unit cites it, and do nothing else
+  with it.
+- **already has an open successor** — its `coord_pr_status` `superseded_by`, or
+  a `--state all` search for a `supersedes <owner/repo>#N` title, names one,
+  whoever authored it. Never open a second successor for the same `#N`,
+  except in the chained supersession below. The
+  successor is judged first (conjunct 5): a LIVE or UNKNOWN owner's is case 3;
+  a dead owner's is also a product in its own right; yours is your own work.
+  Sort every product's own state first: a successor that is itself a product
+  and sorts as routed around is decided before any predecessor it
+  supersedes, and a predecessor whose successor is so sorted skips
+  **successor exists, PR half owed** and is handled only by the chained
+  supersession below.
+  When it is yours or a dead adopter's and is not itself routed around, the
+  predecessor is **cite only** only
+  if its PR half is verifiably complete — it is a draft, at least one LIVE
+  close chain for it exists (a gate with `phase_name`
+  `case-2c-close-predecessor <owner/repo>#N` whose continuation-free
+  `pr_merged` gate is non-terminal and watches an open or merged PR), and no
+  open gate is anchored to it or names it, other than its close gates. Otherwise it is **successor exists, PR half owed**:
+  `/implement-plan` runs the park / re-point / close against that existing
+  successor, idempotently, before counting it as routed around, and a close
+  gate counts as already registered only when its chain is live (one gone
+  terminal counts as absent, so a fresh close gate is registered). When a
+  dead adopter's successor #M is itself red and routed around by a new
+  successor #P, that is a chained supersession, the one exception to "never
+  open a second successor" and to **cite only**: #N is not cite only, and #P's
+  title carries
+  `supersedes` for both #M and #N (#M's `superseded_by` naming #P is what
+  authorizes the non-registrant re-point, and `coord_pr_status` for both #M
+  and #N must serve #P), and the `pr_merged` gate on #M that #N's close gate
+  rides is re-pointed onto #P. A refused re-point, or a
+  read-back that does not show that gate non-terminal and watching #P, means
+  the chain is not live: a fresh `case-2c-close-predecessor` close gate for #N
+  is registered on #P and read back, and if that fails too the run STOPs and
+  reports it. Once the fresh chain reads back, the stale pair (the old #N
+  close gate and the `pr_merged` gate on #M) is withdrawn where this session
+  or a verified-dead author registered it, and otherwise has its continuation
+  cancelled. A gate whose withdraw and cancel are both refused is recorded as a
+  finding and reported in the closeout as unretired, never passed over
+  silently. The plan's route-around line names #M in
+  `; superseded successors: <owner/repo>#M`, kept verbatim, so status-guard
+  rule 6 still sees #M while it is open. `/implement-plan` Step 4.5b
+  items 3, 6 and 7 carry this out. This row is read before the state rows
+  below.
+- **open and healthy** (green, mergeable, not stale) → it lands without its
+  author, so leave it to land and cite it; a phase that depends on it waits on a
+  gate on its land. Routing around it would fork it, and friction is not
+  evidence of abandonment (the clause's ANTI-TRIGGER). If it later goes red or
+  conflicted, route around it then.
+- **open and red, conflicted or stale** → route around it [policy:
+  `git-operations` `abandoned-pr-branch-is-adoptable-by-route-around`]: a fresh
+  branch off `origin/main`, the original never pushed to, rebased or deleted.
+  The successor's TITLE carries `supersedes <owner/repo>#N` [policy: `git-operations`
+  `a-landed-adoption-closes-its-predecessor`]; the predecessor is parked as a
+  draft while the successor is in flight [policy: `git-operations`
+  `park-the-predecessor-while-its-successor-is-in-flight`]; the gates watching
+  it, including those whose predicate names it, are re-anchored [policy:
+  `git-operations` `an-adoption-must-re-anchor-the-gates-watching-what-it-supersedes`,
+  `a-predecessor's-gates-include-those-whose-predicate-names-it`]; and its close
+  is registered without riding the successor's `pr_merged` continuation [policy:
+  `git-operations` `a-distinct-landing-follow-up-must-not-ride-a-pr-merged-continuation`].
+  `/implement-plan`'s "Case 2c route-around duties" sub-step lists them and says
+  where each runs: the fresh branch and the gate search at adoption (Step 0.5),
+  the title, disclosure, parking, re-pointing and close once the successor PR
+  exists (Step 4.5b item 5). Parking waits for the successor, because the
+  comment names it.
+- **closed unmerged** → **prior art, not owed**, whoever wrote it: a closed PR
+  is read, never acted on, so its author does not matter here (conjunct 2 is
+  read for open PRs and bare branches only). Read its diff and take what is
+  still needed onto the route-around branch. It is never owed, parked,
+  superseded or closed, and it is recorded only as `prior art:
+  <owner/repo>#N (closed)` in the `History:` line, never in the `work products:`
+  / `owed for` grammar.
+- **a pushed branch with no PR** → **prior art, not owed**, when its author is
+  verified dead: read its diff, take what is still needed, leave the branch
+  untouched, and record it as `prior art: <repo>:<branch>@<sha>`. A bare pushed
+  branch whose author is LIVE or UNKNOWN is a STOP, labelled as `/implement-plan`
+  Step 0.45 check 3 labels it: tied by a `Plan:` trailer for this plan, it is a
+  live peer (case 3); otherwise it is untied, and an untied match is UNKNOWN:
+  STOP. A
+  branch found only by the stem's 40-character prefix, with no `Plan:` trailer
+  (no fleet hook writes one), is tied to THIS plan by the same rule
+  `/implement-plan` Step 0.45 check 3 applies. A dead author is not evidence
+  of which plan the branch is for, so the NAME ties it: the branch name's
+  final path segment (after the `agent/<device>-<session>/` prefix) must
+  EQUAL this plan's full stem exactly. A truncated name ties only when its
+  head commit's full `Session-Id` trailer resolves (`coord_session_census
+  session_id=<id>`) to a session whose recorded plan or work unit is this
+  plan's stem; otherwise it stays UNKNOWN: STOP, and the report names the
+  branch so an operator or a later run can record it. Then identify its author from the head commit's full `Session-Id`
+  trailer (the branch shape's 12-hex prefix is not enough) and run the death
+  test; it counts as this plan's prior art only when the name ties it, that
+  author passes, and no `Plan:` trailer names a different stem. A name that
+  does not tie it, a LIVE or UNKNOWN author, or no full session id leaves it
+  untied, and an untied match is UNKNOWN: STOP.
+
+Only OPEN PRs are owed route-around items, so only they are ever parked,
+superseded by a `supersedes` title, re-pointed or closed. That leaves nothing
+to transition, dedupe or discharge for prior art.
 
 **A live successor VOIDS every death signal on this device.** A live Claude
 process whose argv carries the stamping session's id is that session, resumed:
@@ -2217,8 +2735,11 @@ owner's own PR fails case 2's no-PRs check.)*
 D3)*. When the stamping session's transcript is not on this box, the death probe
 is **UNKNOWN**, and with it case 2 does not hold — the row is **STOP** unless one
 of these says dead-or-done. A signal stands in for the transcript-tail check
-ONLY; case 2's other three checks (worktrees clean and 0 ahead, no PRs, no
-branches) must still all hold beside it. Across machines no process scan can
+ONLY; the case's other checks must still all hold beside it: for case 2,
+worktrees clean and 0 ahead (an unclean one a STOP naming `/adopt-wip`), no PRs
+and no branches; for case 2c, conjuncts 2-5
+(each open PR's and bare pushed branch's owner dead, no delegated successor pending, no on-disk-only
+work, no successor owned by a LIVE or UNKNOWN session (a dead owner's successor becomes the product; your own is your own work)). Across machines no process scan can
 run, so where signal 3 is the stand-in it holds only if EVERY row matching the
 `claudeCodeSessionId`, in every tenant, reads closed or finished — one open row
 means LIVE. Signals 1 and 2 are unchanged.
@@ -2306,7 +2827,7 @@ current session id** is refreshing its own stamp, not taking one over.
 
 **The unidentified default is not a formality.** An unmarked `IN PROGRESS` stamp
 (hand-written, operator-written, or predating the marker convention) matches
-neither case 2, case 2b nor case 3, and without this row the reader falls back to the
+neither case 2, case 2b, case 2c nor case 3, and without this row the reader falls back to the
 pre-change behaviour — overwrite — which is the regression this section opens by
 forbidding. It bites hardest in the motivating scenario: under delivery arm 2 or
 3 (UNKNOWN) with an unmarked stamp, no other row fires at all.
@@ -2314,8 +2835,8 @@ forbidding. It bites hardest in the motivating scenario: under delivery arm 2 or
 **Case 3 is invisible to the delivery read, by construction** — a peer
 mid-implementation has no merged PRs yet, so the unit returns
 `{shipped: false, evidence_complete: true, evidence_gaps: []}`, a clean
-non-degraded arm-5 reading. Only case 2's four checks, or case 2b's gate read,
-separate adoption from case 3, and **the default when they fail is STOP, never adopt.** Adoption is the
+non-degraded arm-5 reading. Only case 2's four checks, case 2b's gate read, or
+case 2c's death test with its four conjuncts separate adoption from case 3, and **the default when they fail is STOP, never adopt.** Adoption is the
 *earned* branch; stopping is the fallback.
 
 **Routing to closeout (cases 1 and 2's terminal half) has two halves, and one of
@@ -2333,12 +2854,22 @@ Sources — read them before "simplifying" this condition away, because each
 records a real cost already paid:
 [[feedback_adopt_dead_session_in_progress_plans]] (case 2's checks; a plan
 stamped by a session that died at its usage limit with zero work products should
-be adopted, not re-vetted) and
+be adopted, not re-vetted),
 [[feedback_plan_already_stamped_by_other_session_is_live_peer]] (case 3; on
 2026-06-08 a session rationalized a peer's stamp as "an automated self-stamp",
 built four phases plus tests plus PR #479, and found on rebase that peer PR #468
 had merged the same plan one commit after its branch point — a full
-implementation wasted).
+implementation wasted) and plan
+`2026-11-23-dead-owner-in-progress-adoption-routes-around-its-prs` (case 2c;
+plan `2026-11-08-an-agents-relay-tab-spends-the-operators-ui-bridge-budget` was
+stamped `IN PROGRESS` by `61a189b8`, and its PR #2618 was authored by a
+different session, `c760b72e`, a gate continuation for #2589 — exactly the
+conjunct-2 shape, where each work product's OWN author must read dead, not only
+the stamping owner. A later run would STOP under case 2's no-PRs conjunct until
+session `db0d2123` followed served policy over this table, adopted it as #3109
+`supersedes #2618`, parked #2618 as a draft and put its close on a gate; coord
+finding `c1a5b241-ec17-4f83-a42a-61cf67e1191f`, the POLICY_GAP that session
+posted on 2026-11-23).
 
 This stamp is mandatory. A vetted plan without the stamp is
 indistinguishable from a draft, and `/implement-plan` will treat it as
@@ -2416,13 +2947,14 @@ whose PR coord already landed (plan
 `2026-09-10-stamp-pushes-reuse-a-landed-branch-and-strand-the-first-pr-unobserved`).
 Its single stdout line — `LANDED <commit|unchanged> <blob>` or
 `PROPOSED <pr-url|branch> <branch>` — is the evidence the stamp is published;
-quote it in the §6 report. **A non-zero exit means the stamp is NOT published**:
+quote it in the §6 report. A `PROPOSED` stamp that declares supersession (its title ends `(supersedes #…)`, including a suffix you appended from `SUPERSEDES_SUFFIX`, or its body carries the `Supersedes (earlier stamps of this plan by this session)` line) obliges you to park each named predecessor and register its close, per `git-operations` `park-the-predecessor-while-its-successor-is-in-flight`. **A non-zero exit means the stamp is NOT published**:
 report the exit and the failure it names, and do not describe the plan as
 VETTED-on-`origin` until a later run prints the line.
 
 After stamping, fire the clearing `POST /coord/status` documented in
-Step 0 with `current_task: null` so the dashboard tile stops showing
-this vet session as in-flight.
+Step 0 with `current_task`, `current_repo` and `current_branch` all
+`null` so the dashboard tile stops showing this vet session as
+in-flight.
 
 **Then release the plan reserve — only if THIS run acquired it.** In the same
 try/finally (so it fires on every abort path too, including the step 0.2 conflict
@@ -2694,8 +3226,10 @@ decisions only — see the predicate guidance in `_gate-registration`).
 > stops publishing "ready, dispatchable work" for the whole window. And
 > `cancel_continuation` writes only the `continuation_*` columns — **the verdict
 > is untouched** — so a chain that cancels and walks away leaves the net gate
-> open FOREVER, pinning `unit_ready` open with it: the silent fail-open this
-> section exists to prevent, merely relocated. `/implement-plan` Step 0.5
+> open until its own 30-minute predicate clears, pinning `unit_ready` open with it
+> for that whole window, delaying `unit_ready` from publishing the unit as ready
+> by up to 30 minutes.
+> `/implement-plan` Step 0.5
 > therefore **withdraws** the net — `coord_withdraw_gate` `{gate_id, reason}`, or
 > its HTTP twin, the bare device-authed `POST .../coord/gates/<id>/withdraw`
 > `{reason}` (no `/agent/` infix exists for withdraw). `withdraw_gate_core`
@@ -2731,11 +3265,10 @@ decisions only — see the predicate guidance in `_gate-registration`).
 > (`caller_is_registrant`, `gates.rs:9029`), so when THIS vet and the
 > implementing session run on different devices (or other not-the-registrant
 > cases — MCP error or HTTP 403; `_gate-registration` → "Continuation cancel +
-> refresh", point 2) the withdraw answers `NotRegistrant`; Step 0.5 then falls back to the cancel plus the mute
-> (`coord_mute_gate` `{gate_id}`, or its twin
-> `POST .../coord/gates/<id>/agent/mute`) and names the gate id in its closeout,
-> until plan `2026-09-27-agent-gate-cleanup-verbs-cover-every-gate-an-agent-finds`
-> ships `coord_retire_gate`.
+> refresh", point 2) the withdraw answers `NotRegistrant`; Step 0.5 then falls back to the cancel alone,
+> never a mute (a cancelled net still clears on its own predicate, dispatching
+> nothing; a muted one stays open forever — `coordination`
+> `gate-lifecycle-end`), and names the gate id in its closeout.
 >
 > | window at the IN PROGRESS stamp | remedy from THIS session |
 > |---|---|
@@ -2964,7 +3497,12 @@ Register exactly once per VETTED stamp (refresh, don't duplicate):
    refreshing, retire the prior net gate** so the old queued runner-terminal spawn
    does not fire alongside the new one: for any OPEN **prior net** row in that GET — an
    armed `time_elapsed` gate under `phase_name` `vet→implement safety net` (or
-   under a non-canonical name, per step 8) — carrying a
+   under a non-canonical name, per step 8, but
+   never a gate whose `phase_name` begins `repo_intake hold`: `/implement-plan`
+   Step 0.47's hold falls back to a 24 h `time_elapsed` gate on that anchor (its
+   step 3: coord does not serve the `repo_intake` kind, or a registration is
+   dropped), an armed timer under a non-canonical name that is the held plan's
+   trigger) — carrying a
    `continuation_spawn` that is not yet consumed or cancelled — **pre-dispatch
    rows included**, which under the 30-minute net is the usual state — **withdraw
    it**: `coord_withdraw_gate` `{gate_id, reason}`, or its HTTP twin, the bare
@@ -2979,12 +3517,12 @@ Register exactly once per VETTED stamp (refresh, don't duplicate):
    device-authed `/agent/` **infix** twin of `coord_cancel_continuation`), may
    precede the withdraw as a race optimisation; it is legal pre-dispatch.
    If the withdraw answers `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2),
-   fall back to that cancel **then**
-   `POST $COORD_HTTP_URL/coord/gates/:gate_id/agent/mute` (`coord_mute_gate`)
-   on the same gate, and name the gate id in this session's closeout. The device
+   fall back to that cancel alone — never a mute — on the same gate (one that can
+   never clear takes that same point 2's never-clear arm), and name
+   the gate id in this session's closeout. The device
    session does the whole loop itself: `/coord/agent-gates` discovers the row.
    `cancelled_by` derives from the JWT and is not a body field. (The unprefixed
-   cancel/mute routes are the operator's and answer an agent 401.) Never withdraw
+   cancel route is the operator's and answers an agent 401.) Never withdraw
    the `unit_ready` record gate you are refreshing — refresh it.
    Best-effort: a 409 `already_consumed` on the cancel = a spawn already happened
    (report it, don't pretend the cancel landed; still withdraw).
@@ -3488,7 +4026,15 @@ Register exactly once per VETTED stamp (refresh, don't duplicate):
    answer this step exists to prevent
    [policy: `verification-and-evidence` `unknown-must-not-render-as-a-default`].
    If you find an armed `time_elapsed` row under a non-canonical `phase_name`,
-   say so and note it needs correcting; do not call it absent.
+   say so and note it needs correcting; do not call it absent. The exception
+   is a row whose `phase_name` begins `repo_intake hold`, which
+   is an intake hold, never the net: `/implement-plan` Step 0.47's hold falls
+   back to a 24 h `time_elapsed` gate on that anchor (its step 3: coord does
+   not serve the `repo_intake` kind, or a registration is dropped), an armed
+   timer under a non-canonical name that is the held plan's trigger, and its
+   `repo_intake` hold gates sit on the same anchor. Count no such row as the
+   net, in the table above or in any count this step asserts, report none as
+   needing correction, and never withdraw, mute or cancel one (step 3).
 
    **Read `armed` and `will_dispatch` TOGETHER on the net row.** `armed: true`
    says a continuation is ATTACHED, never that anything would run — an inert
@@ -4078,9 +4624,9 @@ leave it in the report.
   `pr_ci_red`, `pr_conflicting`,
   `release_in_sync`, `branch_reapable`,
   `ref_exists`, `metric_threshold`, `time_elapsed`, `unit_ready`,
-  `migration_at_head`, `infra_drift_clear`, `file_exists`, `sql_count`,
-  `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`,
-  `schema_object_exists`, `alert_open`; plus — **exception cases only,
+  `migration_at_head`, `infra_drift_clear`, `file_exists`, `content_matches`, `sql_count`,
+  `unit_status`, `gate_cleared`, `commit_live`, `runner_served_sha`, `allocation_available`,
+  `schema_object_exists`, `alert_open`, `repo_intake`; plus — **exception cases only,
   see the Continuation bullet below** — an optional typed `continuation` or legacy
   `continuation_prompt`). **HTTP fallback** when MCP is unavailable — for a
   plan-anchored gate it is now TWO device-authed calls on coord's `require_jwt`
@@ -4275,9 +4821,10 @@ leave it in the report.
   twin; `cancel_continuation` is deliberately unguarded on
   `continuation_dispatched_at`) — may precede it as a race optimisation. On
   `NotRegistrant` (not the registrant — MCP error or HTTP 403; causes: `_gate-registration` → "Continuation cancel + refresh", point 2) fall back to that
-  cancel **followed by** the mute — `coord_mute_gate` `{gate_id}` (native MCP) or
-  its REST twin `POST .../coord/gates/:gate_id/agent/mute` — and name the gate id
-  in the session closeout. These are the device-authed doors, so a device
+  cancel alone — **never mute**: a cancelled gate dispatches nothing and stays
+  open until its own predicate clears; one that can never clear takes `_gate-registration` → "Continuation cancel + refresh" point 2's never-clear arm (`coord_retire_gate` where coord serves it, else leave it for coord's terminal-anchor retirement and record a finding naming the gate id and the evidence) — and name the gate id in the
+  session closeout.
+  These are the device-authed doors, so a device
   session does the whole loop itself. `cancelled_by` derives from the JWT and is
   not a body field. Best-effort. (This bullet used to say the cancel "stays
   operator-only" and that a device session had to reach an operator door; that
@@ -4299,8 +4846,8 @@ gate rots open until a human clicks it).
   the device loopback forwarder `POST http://127.0.0.1:{runner_port}/coord-mcp/gates/{gate_id}/attest`
   (header `X-Coord-Mcp-Proxy-Key`, or `Authorization: Bearer <nonce>` on configs
   written after the Phase 2 header move, a `${QONTINUI_COORD_MCP_NONCE_<K>:-<nonce>}`
-  value expanded from your own environment first — `mcp_expand_env_ref`,
-  `scripts/lib/mcp-env-ref.sh`, never sent literally — no body bearer; maskless fallback), then the
+  value expanded from your own environment first — `mcp_expand_env_ref_for_url <var> <door url> <value>`, `scripts/lib/mcp-env-ref.sh`,
+  handed the SAME url you send to: it reads the environment only for `127.0.0.1:$QONTINUI_RUNNER_API_PORT` and gives every other door the file's own default (never the plain `mcp_expand_env_ref`, which reads it for any destination), never sent literally — no body bearer; maskless fallback), then the
   direct device-authed `POST $COORD_HTTP_URL/coord/gates/:gate_id/attest`. Tenant
   derives server-side — never pass it. Legal only on an OPEN `operator_approval`
   gate with `clearance_audience = 'agent'` in the caller's own tenant; coord flips
@@ -4413,6 +4960,6 @@ instruction fired and `/vet-imp`'s Steps 3-5 were never reached.
 - **Cite the code.** Every claim added to the plan should reference a file:line. "Almost certainly exists" is not good enough.
 - **Verify memories before quoting them.** `MEMORY.md` entries are point-in-time observations; check the current code before treating a memory as fact.
 - **Don't add new phases or scope.** If you find work the plan missed, note it in the report — adding a new phase is a decision for the user.
-- **Parallelize research.** Use Glob, Grep, and Read in parallel; spawn `Explore` for broad surveys (passing the `research` profile's `effort`, under Step 1.5's rule; or, where the session has a Workflow tool, as Workflow agents passing `opts.effort`). When you spawn agents, never end a turn purely "awaiting notification" on their results — completion notifications are an optimization, never a guarantee (the wake-up channel is at-most-once); re-check for finished results on a bounded timer and proceed on evidence. On any nudge / system-reminder wake, FIRST re-check whether the awaited research already finished (evidence over memory), collect it, and continue — never re-spawn completed research.
+- **Parallelize research.** Use Glob, Grep, and Read in parallel; spawn `Explore` for broad surveys (or, where the session has a Workflow tool, Workflow agents; effort and ultracode per `agent_playbook/spawn-effort-profiles`, as Step 1.5 points to). When you spawn agents, never end a turn purely "awaiting notification" on their results — completion notifications are an optimization, never a guarantee (the wake-up channel is at-most-once); re-check for finished results on a bounded timer and proceed on evidence. On any nudge / system-reminder wake, FIRST re-check whether the awaited research already finished (evidence over memory), collect it, and continue — never re-spawn completed research.
 - **No new files.** The plan file is the only thing you should be writing to.
 - **Decide; don't escalate.** Engineering trade-offs surfaced during vetting must be resolved in the plan using the Decision policy. Effort and backward compatibility are not factors. Only kick a question up to the user when it is in the verdict's **surfaced for user** set (Step 1.5): an operator-resource need, a plan too large for orchestration, or a genuine product/scope call on the `escalation-closed-list`.

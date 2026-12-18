@@ -126,6 +126,22 @@ fn timeout_minutes(step: &serde_yaml::Value, name: &str) -> u64 {
         })
 }
 
+/// A mapping's keys, sorted, with a non-string key rendered rather than
+/// dropped (so it fails a comparison instead of vanishing from it). A value
+/// that is not a mapping has no keys.
+fn sorted_keys(v: &serde_yaml::Value) -> Vec<String> {
+    let mut keys: Vec<String> = v
+        .as_mapping()
+        .map(|m| {
+            m.keys()
+                .map(|k| k.as_str().map_or_else(|| format!("{k:?}"), str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
 fn run_body(step: &serde_yaml::Value, name: &str) -> String {
     step.get("run")
         .and_then(|r| r.as_str())
@@ -245,10 +261,23 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     // 2026-10-28-one-session-lifecycle-authority, Phase 37) is a separate
     // workspace member: a bare `cargo test --no-run` from `src-tauri` builds
     // only `qontinui-runner`'s tests, so the kernel's would never run in the
-    // required job nor reach the ingest. Both packages are named.
-    for package in ["-p qontinui-runner", "-p session-lifecycle"] {
+    // required job nor reach the ingest. So is the interim host CLI built on
+    // it (same plan, Phase 40), and so is the spec-check crate (plan
+    // 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass,
+    // Phase 1c), whose verdict tests ran in no CI job before it was named.
+    // Every package is named, each as a whole token: `-p session-lifecycle`
+    // is a prefix of `-p session-lifecycle-cli`, so a substring test would
+    // let the kernel's name go missing unnoticed.
+    let build_tokens: Vec<&str> = build_run.split_whitespace().collect();
+    for package in [
+        "-p qontinui-runner",
+        "-p session-lifecycle",
+        "-p session-lifecycle-cli",
+        "-p qontinui-spec-check",
+    ] {
+        let name = package.trim_start_matches("-p ");
         assert!(
-            build_run.contains(package),
+            build_tokens.windows(2).any(|w| w == ["-p", name]),
             "`{BUILD}` must build `{package}`'s tests: the required job runs \
              only the binaries the build half printed, so a package it does \
              not name has no tests in CI at all"
@@ -290,8 +319,9 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
     // HISTORY. A rewrite of the run step dropped its `shell: bash` line, and
     // nothing here noticed: five review rounds and a mutation-proof pass went
     // by, while this file's own comments REASONED FROM `shell: bash` being
-    // present. This job's matrix includes windows-latest, GitHub's default
-    // shell there is PowerShell, and this workflow declares no `defaults:`
+    // present. These steps also run as `test-windows` (one shared step list,
+    // pinned identical below), on windows-latest, where GitHub's default
+    // shell is PowerShell, and this workflow declares no `defaults:`
     // block — so a bash body with no `shell:` is dot-sourced into pwsh and dies
     // at parse, on a branch-protection-required check.
     for name in [BUILD, RUN] {
@@ -300,8 +330,8 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
                 .get("shell")
                 .and_then(|v| v.as_str()),
             Some("bash"),
-            "step `{name}` must declare `shell: bash`. The `test` job's matrix \
-             includes windows-latest, where the default shell is PowerShell and \
+            "step `{name}` must declare `shell: bash`. The same steps run as \
+             `test-windows` on windows-latest, where the default shell is PowerShell and \
              this bash body would fail to parse; the workflow carries no \
              `defaults:` block to inherit from."
         );
@@ -665,26 +695,234 @@ fn the_memory_sampler_is_gated_to_the_windows_leg() {
 /// GitHub concludes `cancelled`, and the `if: failure()` expiry summariser
 /// never runs — the attribution the build/run split exists to provide is
 /// erased one level up. 150 failed this: 90 + 20 + 49 = 159.
+///
+/// Steps added AFTER that measurement window cannot be inside its 49 minutes,
+/// so their own bounds join the floor (plan
+/// `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
+/// 2.6 and 4.1), read from the workflow so that raising one moves the floor.
 #[test]
 fn the_job_cap_contains_both_rust_step_bounds_plus_measured_overhead() {
     const MEASURED_OVERHEAD_MAX_MINUTES: u64 = 50; // 49.0 measured, rounded up
+    const BOUNDED_AFTER_THE_MEASUREMENT: [&str; 4] = [
+        UNIX_EXTRACTOR_SENTINEL,
+        PROVISIONING_E2E_UNKNOWN,
+        PROVISIONING_E2E_SETUP,
+        PROVISIONING_E2E,
+    ];
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
     let build_bound = timeout_minutes(find_step(&steps, BUILD), BUILD);
     let run_bound = timeout_minutes(find_step(&steps, RUN), RUN);
-    let job_cap = doc
-        .get("jobs")
-        .and_then(|j| j.get("test"))
-        .and_then(|j| j.get("timeout-minutes"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(|| panic!("job `test` must carry an integer job-level `timeout-minutes`"));
-    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES;
+    let added: u64 = BOUNDED_AFTER_THE_MEASUREMENT
+        .iter()
+        .map(|name| timeout_minutes(find_step(&steps, name), name))
+        .sum();
+    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES + added;
+    // Both legs run these steps, so both carry the cap (the windows leg is the
+    // slower one the overhead was measured on).
+    for job in ["test", "test-windows"] {
+        let job_cap = doc
+            .get("jobs")
+            .and_then(|j| j.get(job))
+            .and_then(|j| j.get("timeout-minutes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| {
+                panic!("job `{job}` must carry an integer job-level `timeout-minutes`")
+            });
+        assert!(
+            job_cap >= floor,
+            "job `{job}` timeout-minutes ({job_cap}) must be >= `{BUILD}` ({build_bound}) \
+             + `{RUN}` ({run_bound}) + measured non-Rust overhead ({MEASURED_OVERHEAD_MAX_MINUTES}) \
+             + the bounds of {BOUNDED_AFTER_THE_MEASUREMENT:?} ({added}) = {floor}. A smaller \
+             cap turns a build-bound expiry into a job-level `cancelled`, which the \
+             `if: failure()` expiry summariser never explains."
+        );
+    }
+}
+
+const UNIX_EXTRACTOR_SENTINEL: &str = "Unix extractor tests ran (ubuntu)";
+const PROVISIONING_E2E_UNKNOWN: &str = "Provisioning env e2e UNKNOWN (self-hosted)";
+const PROVISIONING_E2E_SETUP: &str = "Setup Python (provisioning env e2e)";
+const PROVISIONING_E2E: &str = "Provisioning env e2e";
+
+/// Plan `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
+/// Phase 4: the ubuntu leg fails unless the three Unix-discriminating
+/// extractor tests printed `... ok` in the run half's log. Pinned here because
+/// every way this step can rot is silent: a lost name, a lost `if:`, or a
+/// `continue-on-error` all leave the job green.
+#[test]
+fn the_ubuntu_leg_proves_the_unix_extractor_tests_ran() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let sentinel = find_step(&steps, UNIX_EXTRACTOR_SENTINEL);
     assert!(
-        job_cap >= floor,
-        "job `test` timeout-minutes ({job_cap}) must be >= `{BUILD}` ({build_bound}) \
-         + `{RUN}` ({run_bound}) + measured non-Rust overhead ({MEASURED_OVERHEAD_MAX_MINUTES}) \
-         = {floor}. A smaller cap turns a build-bound expiry into a job-level \
-         `cancelled`, which the `if: failure()` expiry summariser never explains."
+        position(&steps, RUN) < position(&steps, UNIX_EXTRACTOR_SENTINEL),
+        "`{UNIX_EXTRACTOR_SENTINEL}` must read the log `{RUN}` writes, so it runs after it"
+    );
+    assert_eq!(
+        sentinel.get("if").and_then(|v| v.as_str()),
+        Some("matrix.platform == 'ubuntu-22.04'"),
+        "`{UNIX_EXTRACTOR_SENTINEL}` belongs to the ubuntu leg, the one that runs the Unix arms"
+    );
+    assert!(
+        sentinel.get("continue-on-error").is_none(),
+        "`{UNIX_EXTRACTOR_SENTINEL}` is gating"
+    );
+    timeout_minutes(sentinel, UNIX_EXTRACTOR_SENTINEL);
+    let body = command_lines(sentinel, UNIX_EXTRACTOR_SENTINEL);
+    assert!(
+        body.contains("cargo-test-output.log"),
+        "`{UNIX_EXTRACTOR_SENTINEL}` must read the run half's log"
+    );
+    for name in [
+        "ci_node::tools::tests::two_link_chain_cannot_escape_the_extraction_root",
+        "ci_node::tools::tests::no_symlink_is_ever_created_under_the_destination",
+        "ci_node::tools::tests::a_contained_link_chain_materialises",
+    ] {
+        assert!(
+            body.contains(name),
+            "`{UNIX_EXTRACTOR_SENTINEL}` must name {name} as a literal"
+        );
+    }
+    assert!(
+        body.contains(r#""test $name ... ok""#),
+        "`{UNIX_EXTRACTOR_SENTINEL}` must require each name's `... ok` line"
+    );
+}
+
+/// Plan `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
+/// 2.6: the provisioning-env e2e runs on both hosted legs, after every step
+/// that runs Python (`setup-python` changes what later steps resolve), as a
+/// gating step that requires its one pass and carries its two canaries.
+#[test]
+fn the_provisioning_env_e2e_gates_both_hosted_legs() {
+    const TEST: &str =
+        "ci_node::child_env::tests::provisioning_children_see_only_allowlisted_names";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let setup = find_step(&steps, PROVISIONING_E2E_SETUP);
+    let e2e = find_step(&steps, PROVISIONING_E2E);
+    let setup_at = position(&steps, PROVISIONING_E2E_SETUP);
+
+    assert_eq!(
+        position(&steps, PROVISIONING_E2E),
+        setup_at + 1,
+        "`{PROVISIONING_E2E_SETUP}` must come right before `{PROVISIONING_E2E}`"
+    );
+    assert!(
+        position(&steps, RUN) < setup_at,
+        "`{PROVISIONING_E2E}` runs the binary `{BUILD}` built, after `{RUN}`"
+    );
+    // Nothing after the setup step may run Python: it would get the
+    // setup-python interpreter, PATH and LD_LIBRARY_PATH instead of its own.
+    for (i, step) in steps.iter().enumerate().skip(setup_at + 1) {
+        let label = step_name(step)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("<unnamed step #{i}>"));
+        if label == PROVISIONING_E2E || step.get("run").is_none() {
+            continue;
+        }
+        assert!(
+            !command_lines(step, &label).contains("python"),
+            "`{label}` runs Python after `{PROVISIONING_E2E_SETUP}`; move the setup \
+             step and the e2e below it"
+        );
+    }
+
+    assert!(
+        setup
+            .get("uses")
+            .and_then(|v| v.as_str())
+            .is_some_and(|uses| uses.starts_with("actions/setup-python@")),
+        "`{PROVISIONING_E2E_SETUP}` must use a pinned `actions/setup-python`"
+    );
+    for (name, step) in [(PROVISIONING_E2E_SETUP, setup), (PROVISIONING_E2E, e2e)] {
+        timeout_minutes(step, name);
+        assert!(
+            step.get("if")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cond| cond.contains("runner.environment == 'github-hosted'")),
+            "`{name}` must run on the hosted floor of BOTH legs (no platform gate)"
+        );
+        assert!(
+            step.get("continue-on-error").is_none(),
+            "`{name}` is gating, never continue-on-error"
+        );
+    }
+
+    let env = e2e
+        .get("env")
+        .unwrap_or_else(|| panic!("`{PROVISIONING_E2E}` must set the two canaries"));
+    for canary in ["HTTPS_PROXY", "QONTINUI_E2E_CANARY_PASSWORD"] {
+        assert!(
+            env.get(canary).is_some(),
+            "`{PROVISIONING_E2E}` must set the canary {canary}"
+        );
+    }
+    assert_eq!(
+        e2e.get("shell").and_then(|v| v.as_str()),
+        Some("bash"),
+        "`{PROVISIONING_E2E}` runs a bash body on windows-latest too"
+    );
+    let body = command_lines(e2e, PROVISIONING_E2E);
+    for needle in [
+        "cargo-test-build.log",
+        "cd src-tauri",
+        "--ignored --exact",
+        TEST,
+        r"test result: ok\. 1 passed",
+    ] {
+        assert!(
+            body.contains(needle),
+            "`{PROVISIONING_E2E}` must contain `{needle}`"
+        );
+    }
+}
+
+/// The e2e runs on hosted runners only, and the ubuntu leg routes a same-repo
+/// pull request to the self-hosted Linux pool when its lane says so — so on
+/// such a run the e2e is SKIPPED. That skip must be visible: a bounded step
+/// gated on exactly the complement of the e2e's `if:` prints a `::notice`
+/// naming it UNKNOWN. Pinned because a skip that says nothing reads as a pass.
+#[test]
+fn a_self_hosted_run_says_the_provisioning_env_e2e_did_not_run() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let notice = find_step(&steps, PROVISIONING_E2E_UNKNOWN);
+    assert_eq!(
+        notice.get("if").and_then(|v| v.as_str()),
+        Some("runner.environment != 'github-hosted'"),
+        "`{PROVISIONING_E2E_UNKNOWN}` must run exactly where `{PROVISIONING_E2E}` does not"
+    );
+    assert_eq!(
+        find_step(&steps, PROVISIONING_E2E)
+            .get("if")
+            .and_then(|v| v.as_str()),
+        Some("runner.environment == 'github-hosted'"),
+        "`{PROVISIONING_E2E_UNKNOWN}`'s `if:` is the complement of this one; \
+         change both together"
+    );
+    assert_eq!(
+        timeout_minutes(notice, PROVISIONING_E2E_UNKNOWN),
+        1,
+        "`{PROVISIONING_E2E_UNKNOWN}` only prints, so it is bounded at one minute"
+    );
+    assert!(
+        notice.get("continue-on-error").is_none(),
+        "`{PROVISIONING_E2E_UNKNOWN}` prints a notice and cannot fail"
+    );
+    // Before the setup step: nothing after it may name Python, and the
+    // notice names `setup-python`.
+    assert!(
+        position(&steps, RUN) < position(&steps, PROVISIONING_E2E_UNKNOWN)
+            && position(&steps, PROVISIONING_E2E_UNKNOWN)
+                < position(&steps, PROVISIONING_E2E_SETUP),
+        "`{PROVISIONING_E2E_UNKNOWN}` sits after `{RUN}` and before `{PROVISIONING_E2E_SETUP}`"
+    );
+    let body = command_lines(notice, PROVISIONING_E2E_UNKNOWN);
+    assert!(
+        body.contains("::notice title=Provisioning env e2e UNKNOWN::"),
+        "`{PROVISIONING_E2E_UNKNOWN}` must emit the UNKNOWN notice: {body}"
     );
 }
 
@@ -700,8 +938,9 @@ fn no_step_after_the_build_half_invokes_cargo_again() {
     // the step text can see that. So a pass here does not prove the job has
     // no second compile. `Live AI extractor smoke` ran `cargo test` there until
     // this test was added, with no bound of its own and no compile throttle. It stayed
-    // dormant only because its secret is unset. Later steps run the binaries
-    // the build half produced, as the run half does.
+    // dormant only because its secret was unset, and was deleted in plan
+    // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 3.
+    // Later steps run the binaries the build half produced, as the run half does.
     //
     // Unnamed steps are checked too. `step_name` returns `None` for them, and
     // skipping them would let an anonymous `run: cargo test` through.
@@ -746,17 +985,22 @@ fn no_step_after_the_build_half_invokes_cargo_again() {
 fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     const FMT: &str = "Format Rust code check";
     const CLIPPY: &str = "Clippy check";
-    const CLIPPY_LINE: &str = "cargo clippy -p session-lifecycle --all-targets -- -D warnings";
+    // The kernel and the interim host CLI built on it (plan
+    // 2026-10-28-one-session-lifecycle-authority, Phase 40): both are sibling
+    // workspace members, both are gated the same way.
+    const PACKAGES: [&str; 2] = ["session-lifecycle", "session-lifecycle-cli"];
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
 
     let fmt = command_lines(find_step(&steps, FMT), FMT);
-    assert!(
-        fmt.lines()
-            .any(|l| l.trim() == "cargo fmt -p session-lifecycle -- --check"),
-        "`{FMT}` must check the session-lifecycle crate's formatting: `cargo fmt` \
-         from src-tauri does not reach a sibling workspace member. Body was:\n{fmt}"
-    );
+    for package in PACKAGES {
+        let line = format!("cargo fmt -p {package} -- --check");
+        assert!(
+            fmt.lines().any(|l| l.trim() == line),
+            "`{FMT}` must run `{line}`: `cargo fmt` from src-tauri does not reach \
+             a sibling workspace member. Body was:\n{fmt}"
+        );
+    }
 
     let clippy = find_step(&steps, CLIPPY);
     assert_eq!(
@@ -787,11 +1031,14 @@ fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     }
 
     let body = command_lines(clippy, CLIPPY);
-    assert!(
-        body.lines().any(|l| l.trim() == CLIPPY_LINE),
-        "`{CLIPPY}` in the required `test` job must run `{CLIPPY_LINE}`. Body \
-         was:\n{body}"
-    );
+    for package in PACKAGES {
+        let line = format!("cargo clippy -p {package} --all-targets -- -D warnings");
+        assert!(
+            body.lines().any(|l| l.trim() == line),
+            "`{CLIPPY}` in the required `test` job must run `{line}`. Body \
+             was:\n{body}"
+        );
+    }
 
     let elsewhere: Vec<String> = ["holder-crates", "clippy-windows"]
         .into_iter()
@@ -1174,9 +1421,8 @@ fn the_pool_label_set_is_the_same_in_route_and_in_the_forced_lane() {
         .and_then(|v| v.as_str())
         .expect("job `test` must carry a `runs-on` expression string");
     // The forced arm is the JSON array literal in `runs-on` that names
-    // `self-hosted` AND `Linux`: since the windows leg routes too, the windows
-    // arm also names `self-hosted` (pinned by the Windows twin below), and the
-    // hosted arms name `windows-latest` / `ubuntu-22.04`.
+    // `self-hosted` AND `Linux`; the hosted arm names `ubuntu-22.04`. (The
+    // windows leg is `test-windows`, pinned by the Windows twin below.)
     let forced = forced_label_set(runs_on, "Linux", "test");
 
     assert_eq!(
@@ -1242,8 +1488,8 @@ fn job_runs_on(doc: &serde_yaml::Value, job: &str) -> String {
 /// The Windows twin of the test above (plan
 /// `2026-11-03-route-qontinui-runner-windows-ci-legs-to-dell-2020`). The
 /// Windows pool's label set is spelled in `route-windows`' `--self-hosted-labels`
-/// and in the forced arm of EVERY Windows leg's `runs-on` — `test`'s windows
-/// leg, `clippy-windows` and `holder-crates`. A leg edited alone would route
+/// and in the forced arm of EVERY Windows leg's `runs-on` — `test-windows`,
+/// `clippy-windows` and `holder-crates`. A leg edited alone would route
 /// its forced lane to a different pool than `auto` does.
 #[test]
 fn the_windows_pool_label_set_is_the_same_in_route_windows_and_every_forced_windows_arm() {
@@ -1253,7 +1499,7 @@ fn the_windows_pool_label_set_is_the_same_in_route_windows_and_every_forced_wind
         routed.iter().any(|l| l == "Windows") && routed.iter().any(|l| l == "self-hosted"),
         "`route-windows` must route to a self-hosted Windows pool: {routed:?}"
     );
-    for job in ["test", "clippy-windows", "holder-crates"] {
+    for job in ["test-windows", "clippy-windows", "holder-crates"] {
         let runs_on = job_runs_on(&doc, job);
         assert!(
             runs_on.contains("needs['route-windows'].outputs.labels"),
@@ -1275,7 +1521,7 @@ fn the_windows_pool_label_set_is_the_same_in_route_windows_and_every_forced_wind
 #[test]
 fn every_windows_leg_waits_on_route_windows_and_is_never_skipped() {
     let doc = ci_workflow();
-    for job in ["test", "clippy-windows", "holder-crates"] {
+    for job in ["test-windows", "clippy-windows", "holder-crates"] {
         let spec = doc
             .get("jobs")
             .and_then(|j| j.get(job))
@@ -1327,7 +1573,7 @@ fn every_windows_pool_arm_carries_its_pull_request_and_rerun_guards() {
                                 && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '[";
     const ROUTED: &str = "needs['route-windows'].outputs.labels";
     const ROUTED_GUARD: &str = "github.run_attempt == 1 && ";
-    for job in ["test", "clippy-windows", "holder-crates"] {
+    for job in ["test-windows", "clippy-windows", "holder-crates"] {
         let runs_on = job_runs_on(&doc, job);
         let forced_guard = FORCED_GUARD
             .split_whitespace()
@@ -1488,7 +1734,7 @@ fn the_self_hosted_steps_are_split_by_operating_system() {
     }
     const PREP: &str =
         "Self-hosted Windows: sibling cleanup, host preflight, compile caps and the persistent target";
-    for job in ["test", "clippy-windows", "holder-crates"] {
+    for job in ["test-windows", "clippy-windows", "holder-crates"] {
         let steps = job_steps(&doc, job);
         let prep = find_step(&steps, PREP);
         let cond = prep.get("if").and_then(|v| v.as_str()).unwrap_or_default();
@@ -1554,6 +1800,1134 @@ fn the_linux_pool_arms_keep_fork_prs_and_reruns_on_the_floor() {
                 .get(..at)
                 .is_some_and(|before| before.ends_with("github.run_attempt == 1 && ")),
             "`test` must read `{ROUTED}` on attempt 1 only: {runs_on}"
+        );
+    }
+}
+
+/// `needs:` of one job as a list (a bare string is a one-element list).
+fn job_needs(doc: &serde_yaml::Value, job: &str) -> Vec<String> {
+    let spec = doc
+        .get("jobs")
+        .and_then(|j| j.get(job))
+        .unwrap_or_else(|| panic!("ci.yml has no job `{job}`"));
+    match spec.get("needs") {
+        Some(serde_yaml::Value::String(one)) => vec![one.clone()],
+        Some(serde_yaml::Value::Sequence(many)) => many
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .unwrap_or_else(|| panic!("`{job}` has a non-string `needs:` entry: {v:?}"))
+                    .to_string()
+            })
+            .collect(),
+        None => Vec::new(),
+        Some(other) => panic!("`{job}` has an unreadable `needs:`: {other:?}"),
+    }
+}
+
+/// Asserts `job`'s WHOLE `strategy.matrix` mapping is exactly
+/// `{platform: [<platform>]}`. Reading only `matrix.platform` would let an
+/// `include:` (or any other matrix key) add a leg unseen.
+fn assert_matrix_is_exactly(doc: &serde_yaml::Value, job: &str, platform: &str) {
+    let matrix = doc
+        .get("jobs")
+        .and_then(|j| j.get(job))
+        .and_then(|s| s.get("strategy"))
+        .and_then(|s| s.get("matrix"))
+        .unwrap_or_else(|| panic!("`{job}` must carry strategy.matrix"));
+    let want: serde_yaml::Value =
+        serde_yaml::from_str(&format!("platform: [{platform}]")).expect("expected matrix parses");
+    assert_eq!(
+        matrix, &want,
+        "`{job}`'s strategy.matrix must be exactly {{platform: [{platform}]}} — no \
+         `include:`, `exclude:` or other key, each of which adds or removes a leg"
+    );
+}
+
+/// Plan `2026-11-25-shard-runner-candidate-ci-after-moving-it-off-the-hosted-queue`,
+/// Phase 2. The windows leg of the Rust/Tauri tests is its own job,
+/// `test-windows`, so it waits on its own router (`route-windows`) and never on
+/// the ubuntu leg's (`route`): one matrix job could not do that, because
+/// `needs:` cannot vary per matrix entry. What must hold, on LITERALS:
+/// - `test` needs exactly `[route]` and `test-windows` exactly
+///   `[route-windows]` (a `route` on the windows job puts the wait back; a
+///   missing `route-windows` lets the leg start before its pool is decided);
+/// - the WHOLE matrices are exactly `{platform: [ubuntu-22.04]}` and
+///   `{platform: [windows-latest]}`, no `include:` (a
+///   windows entry left in `test` would run the windows leg twice, the second
+///   time behind `route` and with no windows routing);
+/// - both are named `test (${{ matrix.platform }})`, so the two required
+///   contexts keep their exact spelling;
+/// - the two `steps:` lists are IDENTICAL (one YAML anchor in ci.yml; this
+///   is what catches someone replacing the alias with a copy that drifts);
+/// - every other job-level key is identical, so an `env:`, `defaults:` or
+///   `continue-on-error:` on one leg only cannot change what the shared steps
+///   do there or make one required context unable to fail.
+#[test]
+fn the_windows_test_leg_is_its_own_job_waiting_only_on_route_windows() {
+    let doc = ci_workflow();
+
+    assert_eq!(
+        job_needs(&doc, "test"),
+        vec!["route".to_string()],
+        "`test` (the ubuntu leg) must need exactly [route]"
+    );
+    assert_eq!(
+        job_needs(&doc, "test-windows"),
+        vec!["route-windows".to_string()],
+        "`test-windows` must need exactly [route-windows]: waiting on `route` too \
+         puts the ubuntu leg's router back in front of the longest required leg"
+    );
+    assert_matrix_is_exactly(&doc, "test", "ubuntu-22.04");
+    assert_matrix_is_exactly(&doc, "test-windows", "windows-latest");
+
+    let job = |name: &str| -> serde_yaml::Value {
+        doc.get("jobs")
+            .and_then(|j| j.get(name))
+            .unwrap_or_else(|| panic!("ci.yml has no job `{name}`"))
+            .clone()
+    };
+    let test = job("test");
+    let windows = job("test-windows");
+    for (spec, name) in [(&test, "test"), (&windows, "test-windows")] {
+        assert_eq!(
+            spec.get("name").and_then(|n| n.as_str()),
+            Some("test (${{ matrix.platform }})"),
+            "`{name}` must be named `test (${{{{ matrix.platform }}}})`, so its required \
+             context renders exactly `test (<platform>)`"
+        );
+        assert!(
+            spec.get("continue-on-error").is_none(),
+            "`{name}` must carry no job-level `continue-on-error`: it turns a red \
+             required context green"
+        );
+    }
+
+    // Only the keys that ARE the split may differ. `strategy` differs only in
+    // its matrix, so compare it with the matrix removed.
+    const MAY_DIFFER: [&str; 3] = ["needs", "runs-on", "strategy"];
+    let rest = |spec: &serde_yaml::Value| -> serde_yaml::Mapping {
+        let mut m = spec.as_mapping().cloned().unwrap_or_default();
+        for k in MAY_DIFFER {
+            m.remove(k);
+        }
+        m
+    };
+    let strategy_sans_matrix = |spec: &serde_yaml::Value| -> serde_yaml::Mapping {
+        let mut m = spec
+            .get("strategy")
+            .and_then(|s| s.as_mapping())
+            .cloned()
+            .unwrap_or_default();
+        m.remove("matrix");
+        m
+    };
+    assert_eq!(
+        strategy_sans_matrix(&test),
+        strategy_sans_matrix(&windows),
+        "`test` and `test-windows` must share their `strategy:` apart from the matrix"
+    );
+    let (test_rest, windows_rest) = (rest(&test), rest(&windows));
+    if test_rest != windows_rest {
+        let keys = |m: &serde_yaml::Mapping| -> Vec<String> {
+            m.keys()
+                .map(|k| k.as_str().unwrap_or("<non-string>").to_string())
+                .collect()
+        };
+        let differing: Vec<String> = keys(&test_rest)
+            .into_iter()
+            .chain(keys(&windows_rest))
+            .filter(|k| test_rest.get(k.as_str()) != windows_rest.get(k.as_str()))
+            .collect();
+        panic!(
+            "`test` and `test-windows` may differ only in {MAY_DIFFER:?}; these differ too: \
+             {differing:?}"
+        );
+    }
+    // `steps` is part of `rest` above; restated so the failure names the step.
+    let test_steps = job_steps(&doc, "test");
+    let windows_steps = job_steps(&doc, "test-windows");
+    if test_steps != windows_steps {
+        let names = |s: &[serde_yaml::Value]| -> Vec<String> {
+            s.iter()
+                .map(|st| step_name(st).unwrap_or("<unnamed>").to_string())
+                .collect()
+        };
+        let first_diff = test_steps
+            .iter()
+            .zip(windows_steps.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(test_steps.len().min(windows_steps.len()));
+        panic!(
+            "`test` and `test-windows` must run IDENTICAL `steps:` (the `test-steps` anchor). \
+             First difference at index {first_diff}: test={:?} test-windows={:?}",
+            names(&test_steps).get(first_diff),
+            names(&windows_steps).get(first_diff)
+        );
+    }
+
+    // The ubuntu leg's runs-on carries no windows arm any more, and the
+    // windows leg's no Linux arm: each leg reads only its own router.
+    let test_runs_on = job_runs_on(&doc, "test");
+    assert!(
+        !test_runs_on.contains("route-windows") && !test_runs_on.contains("windows-latest"),
+        "`test` is the ubuntu leg only; its runs-on must not route a windows leg: {test_runs_on}"
+    );
+    let windows_runs_on = job_runs_on(&doc, "test-windows");
+    assert!(
+        !windows_runs_on.contains("needs.route.") && !windows_runs_on.contains("\"Linux\""),
+        "`test-windows`' runs-on must not read `route` or name a Linux pool: {windows_runs_on}"
+    );
+}
+
+/// published-parity.yml restores the windows leg's cache by
+/// `shared-key: "test"`, and rust-cache otherwise keys on the job id, which is
+/// now `test-windows` for that leg. So the shared step pins the key, and
+/// published-parity asserts this exact line exists in ci.yml.
+#[test]
+fn the_shared_rust_cache_step_saves_under_the_key_published_parity_reads() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let cache = find_step(&steps, "Cache Rust dependencies");
+    assert_eq!(
+        cache
+            .get("with")
+            .and_then(|w| w.get("shared-key"))
+            .and_then(|k| k.as_str()),
+        Some("test"),
+        "`Cache Rust dependencies` must pin `shared-key: \"test\"`: the windows leg's \
+         job id is `test-windows`, and published-parity.yml restores by `test`"
+    );
+    let parity_path = repo_root()
+        .join(".github")
+        .join("workflows")
+        .join("published-parity.yml");
+    let parity = std::fs::read_to_string(&parity_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", parity_path.display()));
+    let ci_text =
+        std::fs::read_to_string(repo_root().join(".github").join("workflows").join("ci.yml"))
+            .expect("read ci.yml");
+    const LINE: &str = "          shared-key: \"test\"";
+    assert!(
+        ci_text.lines().any(|l| l == LINE),
+        "published-parity.yml greps ci.yml for the whole line `{LINE}`; keep it spelled so"
+    );
+    assert!(
+        parity.contains("grep -qE '^          shared-key: \"test\"$' .github/workflows/ci.yml"),
+        "published-parity.yml must guard the coupling on ci.yml's shared-key line, not \
+         on a job name"
+    );
+}
+
+/// The light self-hosted lane expression `frontend-tests`, `seam-gate` and
+/// `security` use, with the `ubuntu-latest` fallback, at the route jobs' size
+/// class.
+const LIGHT_LANE_RUNS_ON: &str = "${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '[\"self-hosted\",\"Linux\",\"X64\",\"qontinui-host-nawa\",\"qontinui\",\"ram-2g\"]' || '\"ubuntu-latest\"') }}";
+
+/// Plan `2026-11-25-shard-runner-candidate-ci-after-moving-it-off-the-hosted-queue`,
+/// Phase 1b. Every test leg `needs` a route job, so a route job on the hosted
+/// queue puts that queue back in front of a leg routed to the pool. Both route
+/// jobs run on the light self-hosted lane with the hosted fallback; their
+/// router gets per-event thresholds (pull_request strict, push tolerant) as
+/// explicit numbers in both arms; and the re-run floor is still asked for.
+#[test]
+fn both_route_jobs_run_on_the_light_lane_with_per_event_thresholds() {
+    let doc = ci_workflow();
+    for (job, prefix) in [
+        ("route", "RUNNER_CI_LINUX"),
+        ("route-windows", "RUNNER_CI_WINDOWS"),
+    ] {
+        assert_eq!(
+            job_runs_on(&doc, job),
+            LIGHT_LANE_RUNS_ON,
+            "`{job}` must run on the light self-hosted lane with the ubuntu-latest fallback"
+        );
+        let step = job_steps(&doc, job)
+            .into_iter()
+            .find(|s| {
+                s.get("run")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r.contains("route-ci-lane.py"))
+            })
+            .unwrap_or_else(|| panic!("`{job}` must run .github/scripts/route-ci-lane.py"));
+        let run = step.get("run").and_then(|v| v.as_str()).unwrap_or_default();
+        assert!(
+            run.split_whitespace().any(|w| w == "--hosted-on-rerun"),
+            "`{job}` must still pass `--hosted-on-rerun`: {run}"
+        );
+        assert!(
+            run.split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w == ["--env-prefix", prefix]),
+            "`{job}` must read its thresholds under `{prefix}`: {run}"
+        );
+        let env = step
+            .get("env")
+            .unwrap_or_else(|| panic!("`{job}`'s route step must carry an `env:` mapping"));
+        for (var, strict, tolerant) in
+            [("MAX_QUEUE_DEPTH", "1", "8"), ("STALL_MINUTES", "10", "20")]
+        {
+            let name = format!("{prefix}_{var}");
+            assert_eq!(
+                env.get(name.as_str()).and_then(|v| v.as_str()),
+                Some(
+                    format!(
+                        "${{{{ github.event_name == 'pull_request' && '{strict}' || '{tolerant}' }}}}"
+                    )
+                    .as_str()
+                ),
+                "`{job}` must set `{name}` per event: '{strict}' (strict) on pull_request, \
+                 '{tolerant}' (tolerant) on push"
+            );
+        }
+    }
+}
+
+/// The sidecar release build runs once per OS on every merge candidate, as its
+/// own step (plan
+/// `2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build`
+/// Phase 1, after plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests` Phase 1).
+///
+/// tauri.conf.json's `beforeBuildCommand` is `npm run build && npm run
+/// bundle:profile-sidecar`. CI's Tauri dev build EMPTIES it: the frontend
+/// rebuild duplicated `Build frontend`, and the sidecar build's
+/// `cargo build --release` (ci.yml's only release-profile compile of the runner
+/// lib, two CLI bins and the pty holder) moved to an explicit step: on ubuntu in
+/// the shared `test` step list (Linux-gated), on windows in `Clippy (windows)`,
+/// off `test (windows-latest)`'s critical path.
+///
+/// That move is not a narrowing only because `clippy-windows` runs whenever
+/// `test-windows` does: same `needs` set, same `if`, same `runs-on`, and both
+/// are required contexts. Together with
+/// `every_windows_leg_waits_on_route_windows_and_is_never_skipped`, this is the
+/// union-equality certificate. Each of these reds the test: deleting the
+/// `clippy-windows` step, dropping the Linux `if` (windows would run it twice),
+/// restoring the old hook, or changing `clippy-windows`' `if`.
+///
+/// It keeps the previous test's other assertions: the build step passes the CI
+/// config and `--no-bundle`; `Build frontend` precedes it, so the embedded
+/// `dist/` is real; and a step directly after it proves the build wrote a
+/// fresh, non-empty exe, since the Windows contract smoke runs that exe.
+#[test]
+fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
+    const TAURI_BUILD: &str = "Build Tauri app (development)";
+    const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
+    const CI_CONFIG: &str = "src-tauri/tauri.ci.conf.json";
+    const SIDECAR_STEP: &str = "Release-profile build of the sidecar bins";
+    const SIDECAR_BUILD: &str = "npm run bundle:profile-sidecar";
+    const CLIPPY: &str = "Clippy check";
+
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+
+    // 1. The hooks: CI's is empty, the release bundle's still builds sidecars.
+    let hook_of = |rel: &str| -> String {
+        let path = repo_root().join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let config: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        config
+            .pointer("/build/beforeBuildCommand")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("{rel} sets no string `build.beforeBuildCommand`"))
+            .to_string()
+    };
+    assert_eq!(
+        hook_of(CI_CONFIG),
+        "",
+        "{CI_CONFIG}'s `beforeBuildCommand` must be empty: the sidecar release build runs as \
+         its own step (`{SIDECAR_STEP}`), and keeping it in the hook too would run it on the \
+         windows test leg's critical path again"
+    );
+    let full_hook = hook_of("src-tauri/tauri.conf.json");
+    assert!(
+        full_hook.contains(SIDECAR_BUILD),
+        "tauri.conf.json's `beforeBuildCommand` ({full_hook:?}) must still run \
+         `{SIDECAR_BUILD}`: release.yml's bundle reads the sidecars it writes"
+    );
+
+    // 2. The Tauri build still uses the CI config and does not bundle.
+    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
+    let invocation = build
+        .lines()
+        .find(|l| l.contains("tauri build"))
+        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
+    assert!(
+        invocation.contains(&format!("--config {CI_CONFIG}")),
+        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
+         tauri.conf.json's whole `beforeBuildCommand` (a second frontend build and a third \
+         copy of the sidecar release build). Got: {invocation}"
+    );
+    assert!(
+        invocation.contains("--no-bundle"),
+        "nothing in CI bundles, so nothing reads the sidecars there: `--no-bundle` must stay. \
+         Got: {invocation}"
+    );
+
+    // 3. The ubuntu half: once, Linux-gated, before the Tauri build.
+    let named = |steps: &[serde_yaml::Value]| {
+        steps
+            .iter()
+            .filter(|s| step_name(s) == Some(SIDECAR_STEP))
+            .count()
+    };
+    assert_eq!(
+        named(&steps),
+        1,
+        "job `test` must carry `{SIDECAR_STEP}` exactly once"
+    );
+    let ubuntu = find_step(&steps, SIDECAR_STEP);
+    assert_eq!(
+        ubuntu.get("if").and_then(|v| v.as_str()),
+        Some("runner.os == 'Linux'"),
+        "`{SIDECAR_STEP}` in the shared `test` step list must be gated exactly \
+         `runner.os == 'Linux'`: test-windows reuses that list, and its windows copy runs \
+         in `Clippy (windows)`, so an ungated step would build it twice on windows and put \
+         it back on the windows leg's critical path"
+    );
+    assert!(
+        command_lines(ubuntu, SIDECAR_STEP).contains(SIDECAR_BUILD),
+        "`{SIDECAR_STEP}` in job `test` must run `{SIDECAR_BUILD}`"
+    );
+    assert!(
+        position(&steps, SIDECAR_STEP) < position(&steps, TAURI_BUILD),
+        "`{SIDECAR_STEP}` must come before `{TAURI_BUILD}`"
+    );
+
+    // 4. The windows half: once, ungated, after clippy.
+    let clippy_steps = job_steps(&doc, "clippy-windows");
+    assert_eq!(
+        named(&clippy_steps),
+        1,
+        "job `clippy-windows` must carry `{SIDECAR_STEP}` exactly once: it is the windows \
+         copy of ci.yml's only release-profile compile"
+    );
+    let windows = find_step(&clippy_steps, SIDECAR_STEP);
+    assert!(
+        windows.get("if").is_none(),
+        "`{SIDECAR_STEP}` in `clippy-windows` must carry no `if`: that job is windows-only, \
+         and any condition can skip the only windows release-profile compile"
+    );
+    assert!(
+        command_lines(windows, SIDECAR_STEP).contains(SIDECAR_BUILD),
+        "`{SIDECAR_STEP}` in `clippy-windows` must run `{SIDECAR_BUILD}`"
+    );
+    assert!(
+        position(&clippy_steps, CLIPPY) < position(&clippy_steps, SIDECAR_STEP),
+        "`{SIDECAR_STEP}` must come after `{CLIPPY}` in `clippy-windows`"
+    );
+
+    // 5. clippy-windows runs whenever test-windows does: same needs SET (one
+    //    spells it as a list, the other as a string, so normalize as
+    //    `every_windows_leg_waits_on_route_windows_and_is_never_skipped` does),
+    //    same `if`, byte-identical `runs-on`.
+    let job = |name: &str| -> serde_yaml::Value {
+        doc.get("jobs")
+            .and_then(|j| j.get(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("ci.yml has no job `{name}`"))
+    };
+    let needs_set = |name: &str| -> std::collections::BTreeSet<String> {
+        match job(name).get("needs") {
+            Some(serde_yaml::Value::String(one)) => [one.clone()].into_iter().collect(),
+            Some(serde_yaml::Value::Sequence(many)) => many
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Default::default(),
+        }
+    };
+    let field = |name: &str, key: &str| -> String {
+        job(name)
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("job `{name}` has no string `{key}`"))
+            .to_string()
+    };
+    // Not vacuous: an absent or mapping-shaped `needs` reads as the empty set,
+    // which two jobs could otherwise share.
+    for name in ["clippy-windows", "test-windows"] {
+        assert!(
+            needs_set(name).contains("route-windows"),
+            "`{name}` must `needs: route-windows` (found {:?})",
+            needs_set(name)
+        );
+    }
+    assert_eq!(
+        needs_set("clippy-windows"),
+        needs_set("test-windows"),
+        "`clippy-windows` and `test-windows` must `needs` the same jobs, or one can run \
+         without the other and the windows release-profile compile drops off that run"
+    );
+    assert_eq!(
+        field("clippy-windows", "if"),
+        field("test-windows", "if"),
+        "`clippy-windows` and `test-windows` must carry the same `if`, or one can be skipped \
+         while the other runs"
+    );
+    assert_eq!(
+        field("clippy-windows", "runs-on"),
+        field("test-windows", "runs-on"),
+        "`clippy-windows` and `test-windows` must have byte-identical `runs-on`"
+    );
+
+    // 6. Both windows jobs, and the ubuntu leg, are required contexts.
+    let contributing =
+        std::fs::read_to_string(repo_root().join("CONTRIBUTING.md")).expect("read CONTRIBUTING.md");
+    for context in [
+        "test (ubuntu-22.04)",
+        "test (windows-latest)",
+        "Clippy (windows)",
+    ] {
+        assert!(
+            contributing
+                .lines()
+                .any(|l| l.trim() == format!("- `{context}`")),
+            "CONTRIBUTING.md's `main-merge-gates` ruleset list must name `{context}`: the \
+             release-profile compile is evidence only in a REQUIRED job"
+        );
+    }
+
+    // 7. Retained: frontend before the build, exe freshness check after it.
+    assert!(
+        position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
+        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook empty it is the only \
+         thing that produces the `dist/` the exe embeds"
+    );
+    let assert_at = position(&steps, ASSERT_EXE);
+    assert_eq!(
+        assert_at,
+        position(&steps, TAURI_BUILD) + 1,
+        "`{ASSERT_EXE}` must directly follow `{TAURI_BUILD}`"
+    );
+    let check = command_lines(&steps[assert_at], ASSERT_EXE);
+    for needle in [
+        "target/debug/qontinui-runner",
+        "-s \"$exe\"",
+        "-nt \"$RUNNER_TEMP/tauri-build-start\"",
+    ] {
+        assert!(
+            check.contains(needle),
+            "`{ASSERT_EXE}` must check `{needle}`; got:\n{check}"
+        );
+    }
+    assert!(
+        build.contains("touch \"$RUNNER_TEMP/tauri-build-start\""),
+        "`{TAURI_BUILD}` must stamp its start time for `{ASSERT_EXE}`'s freshness check"
+    );
+}
+
+/// Plan `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane`.
+/// `holder-changes` is git + python3 only and waited 42 min on the hosted queue
+/// for a 1 s job, so it runs on the light lane. Two neighbours are pinned HOSTED
+/// on purpose, so a later edit cannot move them without meeting the reason:
+/// `design-guide` installs Chromium's system libraries with `sudo apt`, and the
+/// ubuntu arm of `holder-crates` spawns processes and binds sockets under the
+/// uid-wide `/run/user/<uid>` root.
+#[test]
+fn holder_changes_runs_on_the_light_lane_and_its_two_hosted_neighbours_stay_hosted() {
+    let doc = ci_workflow();
+    assert_eq!(
+        job_runs_on(&doc, "holder-changes"),
+        LIGHT_LANE_RUNS_ON,
+        "`holder-changes` (git + python3 only) must run on the light self-hosted lane at \
+         ram-2g with the ubuntu-latest fallback"
+    );
+    let steps = job_steps(&doc, "holder-changes");
+    assert!(
+        steps
+            .iter()
+            .all(|s| s.get("run").and_then(|r| r.as_str()).is_none_or(|r| {
+                !r.contains("sudo ") && !r.contains("apt-get") && !r.contains("cargo ")
+            })),
+        "`holder-changes` must stay free of sudo, apt and cargo: the light lane has none of them \
+         for a job account"
+    );
+    assert_eq!(
+        job_runs_on(&doc, "design-guide"),
+        "ubuntu-latest",
+        "`design-guide` runs `playwright install-deps` (sudo apt-get), which a pool job account \
+         lacks: it stays hosted until the light hosts carry Chromium's libraries"
+    );
+    let holder = job_runs_on(&doc, "holder-crates");
+    assert!(
+        holder.ends_with("|| '[\"ubuntu-latest\"]') }}")
+            && !holder.contains("qontinui-host-nawa")
+            && !holder.contains("\"Linux\""),
+        "`holder-crates`' ubuntu arm stays hosted until its tests are proven safe on a shared \
+         light host: {holder}"
+    );
+}
+
+/// The Linux frontend checks are owned by `frontend-tests` (plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+/// Phase 2). The ubuntu `test` leg ran lint, the effect fixture, `tsc` and
+/// vitest a second time on Linux, ~4 min behind the cargo critical path. That
+/// de-dup is certified only while all of this holds together:
+///
+/// 1. `frontend-tests` runs lint, the effect fixture, `pnpm run build` (its
+///    typecheck) and vitest, and carries no `needs`, `if` or `continue-on-error`
+///    (no `needs`/`if` is what makes it run on every event the ubuntu leg runs
+///    on; ci.yml has no `paths` filter at workflow level, also pinned here);
+/// 2. the shared test steps gate lint, the effect fixture and vitest to the
+///    windows leg, and `Build frontend` runs `pnpm run build` there and
+///    `pnpm exec vite build` (no `tsc`) on ubuntu;
+/// 3. no separate `Typecheck frontend code` step comes back: `pnpm run build`
+///    already runs `tsc` in the same job.
+#[test]
+fn frontend_checks_are_owned_by_frontend_tests() {
+    const WINDOWS_ONLY: &str = "matrix.platform == 'windows-latest'";
+    const BUILD_FRONTEND: &str = "Build frontend";
+    // Step name -> the command it must run in `frontend-tests`.
+    const OWNED: [(&str, &str); 4] = [
+        ("Lint frontend code", "pnpm run lint"),
+        (
+            "Verify component-action effect fixture",
+            "pnpm run effect:fixture:check",
+        ),
+        (BUILD_FRONTEND, "pnpm run build"),
+        ("Run frontend unit tests", "pnpm test"),
+    ];
+
+    let doc = ci_workflow();
+
+    // 1. `frontend-tests` owns all four, in that order, unconditionally.
+    let job = doc
+        .get("jobs")
+        .and_then(|j| j.get("frontend-tests"))
+        .expect("ci.yml has a `frontend-tests` job");
+    assert_eq!(
+        job.get("name").and_then(|v| v.as_str()),
+        Some("Frontend unit tests (vitest)"),
+        "`frontend-tests` is a required context under this name; renaming it breaks the ruleset"
+    );
+    for key in ["needs", "if", "continue-on-error"] {
+        assert!(
+            job.get(key).is_none(),
+            "`frontend-tests` must carry no `{key}`: the ubuntu `test` leg dropped \
+             its frontend checks only because this job runs, and fails, on every \
+             event that leg runs on"
+        );
+    }
+    // `on` may parse as YAML 1.1's boolean `true`; look it up under both, and
+    // require it, so a missing or misread block cannot pass this vacuously.
+    let on = doc
+        .get("on")
+        .or_else(|| {
+            doc.as_mapping()
+                .and_then(|m| m.get(serde_yaml::Value::Bool(true)))
+        })
+        .expect("ci.yml has an `on:` block");
+    assert!(
+        on.get("push").is_some() && on.get("pull_request").is_some(),
+        "ci.yml `on:` must name `push` and `pull_request` as mappings; got {on:?}"
+    );
+    for event in ["push", "pull_request", "merge_group"] {
+        if let Some(trigger) = on.get(event) {
+            assert!(
+                trigger.get("paths").is_none() && trigger.get("paths-ignore").is_none(),
+                "ci.yml `on.{event}` must not filter on paths: `frontend-tests` and \
+                 the `test` leg would then stop running on the same event set"
+            );
+        }
+    }
+    let fe_steps = job_steps(&doc, "frontend-tests");
+    let mut last: Option<usize> = None;
+    for (name, command) in OWNED {
+        let step = find_step(&fe_steps, name);
+        assert!(
+            step.get("if").is_none() && step.get("continue-on-error").is_none(),
+            "`frontend-tests` step `{name}` must run unconditionally and gate"
+        );
+        assert_eq!(
+            command_lines(step, name).trim(),
+            command,
+            "`frontend-tests` step `{name}` must run `{command}`"
+        );
+        let at = position(&fe_steps, name);
+        assert!(
+            last.is_none_or(|l| at > l),
+            "`frontend-tests` must run lint, effect fixture, build, vitest in that order"
+        );
+        last = Some(at);
+    }
+
+    // 2. The shared heavy-leg steps: windows-only checks, per-leg build.
+    let steps = job_steps(&doc, "test");
+    for (name, command) in OWNED.iter().filter(|(n, _)| *n != BUILD_FRONTEND) {
+        let step = find_step(&steps, name);
+        assert_eq!(
+            step.get("if").and_then(|v| v.as_str()),
+            Some(WINDOWS_ONLY),
+            "`{name}` in the shared test steps must run on the windows leg only: \
+             `frontend-tests` owns it on Linux, and the windows leg keeps it (D3)"
+        );
+        assert_eq!(command_lines(step, name).trim(), *command);
+    }
+    let build = find_step(&steps, BUILD_FRONTEND);
+    assert!(
+        build.get("if").is_none(),
+        "`{BUILD_FRONTEND}` must run on both legs: the Tauri build embeds its `dist/`"
+    );
+    assert_eq!(
+        run_body(build, BUILD_FRONTEND).trim(),
+        "${{ matrix.platform == 'windows-latest' && 'pnpm run build' || 'pnpm exec vite build' }}",
+        "`{BUILD_FRONTEND}` must run `pnpm run build` (tsc + vite) on windows and \
+         `pnpm exec vite build` alone on ubuntu, where `frontend-tests` runs the tsc"
+    );
+
+    // 3. No second tsc in the heavy legs.
+    assert!(
+        steps
+            .iter()
+            .all(|s| step_name(s) != Some("Typecheck frontend code")),
+        "`Typecheck frontend code` ran the `tsc` that `pnpm run build` already runs in \
+         the same job; it must not come back"
+    );
+
+    // 4. Bounds and CPU evidence (plan
+    //    `2026-12-12-runner-light-lane-vitest-job-times-out-and-reddens-whole-candidates`
+    //    Phase 2, D4). Every step that runs pnpm carries its own literal
+    //    `timeout-minutes`, so an overrun fails naming that step; the job cap
+    //    contains their sum plus the measured overhead, so an overrun is never
+    //    a job-level `cancelled` first.
+    // `pnpm` anywhere in a command line, not only at its start, so
+    // `FOO=1 pnpm ...`, `cd x && pnpm ...` and an expression body are caught.
+    let pnpm_word = regex::Regex::new(r"\bpnpm\b").expect("the pnpm pattern compiles");
+    let pnpm_steps: Vec<&serde_yaml::Value> = fe_steps
+        .iter()
+        .filter(|s| {
+            s.get("run").is_some()
+                && pnpm_word.is_match(&command_lines(s, step_name(s).unwrap_or("<unnamed>")))
+        })
+        .collect();
+    assert!(
+        pnpm_steps.len() > OWNED.len(),
+        "`frontend-tests` must run pnpm in the install step and the four owned steps; \
+         found {} pnpm steps",
+        pnpm_steps.len()
+    );
+    for s in &pnpm_steps {
+        let name = step_name(s).unwrap_or("<unnamed>");
+        assert!(
+            s.get("timeout-minutes").is_some(),
+            "`frontend-tests` step `{name}` runs pnpm and carries no `timeout-minutes`: \
+             every pnpm step needs its own bound, so an overrun fails naming that step \
+             rather than reaching the job cap"
+        );
+    }
+    // The floor sums EVERY step bound in the job (the pnpm steps and any
+    // other bounded step, such as the CPU-notice self-test), so raising any
+    // one of them has to move the cap too.
+    let step_bounds: u64 = fe_steps
+        .iter()
+        .filter(|s| s.get("timeout-minutes").is_some())
+        .map(|s| timeout_minutes(s, step_name(s).unwrap_or("<unnamed>")))
+        .sum();
+    // Job minus its five pnpm steps: max 49 s over the 329 jobs measured
+    // 2026-12-12..18, rounded up. Plus one minute for the two CPU-notice
+    // steps, whose reads are bounded inside the step rather than by a step
+    // `timeout-minutes` (see below).
+    const FRONTEND_MEASURED_OVERHEAD_MAX_MINUTES: u64 = 1;
+    const CPU_NOTICE_ALLOWANCE_MINUTES: u64 = 1;
+    let floor = step_bounds + FRONTEND_MEASURED_OVERHEAD_MAX_MINUTES + CPU_NOTICE_ALLOWANCE_MINUTES;
+    let job_cap = job
+        .get("timeout-minutes")
+        .and_then(|v| v.as_u64())
+        .expect("`frontend-tests` must carry an integer job-level `timeout-minutes`");
+    assert!(
+        job_cap >= floor,
+        "`frontend-tests` timeout-minutes ({job_cap}) must be >= the step bounds \
+         ({step_bounds}) + measured overhead ({FRONTEND_MEASURED_OVERHEAD_MAX_MINUTES}) + \
+         the CPU-notice allowance ({CPU_NOTICE_ALLOWANCE_MINUTES}) = {floor}: a smaller cap \
+         cancels the job before a step bound can name the step that overran"
+    );
+
+    // The notice script's fixture tests run in this job, gating, so its
+    // absent-never-zero contract is checked on the lane that emits it.
+    const NOTICE_SELFTEST: &str = "Test the CPU-notice script";
+    let selftest = find_step(&fe_steps, NOTICE_SELFTEST);
+    assert_eq!(
+        command_lines(selftest, NOTICE_SELFTEST).trim(),
+        "bash scripts/tests/test_frontend_tests_cpu.sh"
+    );
+    assert!(
+        selftest.get("continue-on-error").is_none() && selftest.get("if").is_none(),
+        "`{NOTICE_SELFTEST}` must gate"
+    );
+    assert!(
+        position(&fe_steps, NOTICE_SELFTEST) > position(&fe_steps, "Run frontend unit tests"),
+        "`{NOTICE_SELFTEST}` must run after vitest: a fault in the CPU evidence must never \
+         keep the frontend check itself from running"
+    );
+
+    // The CPU notices: one immediately before vitest, one immediately after
+    // it that runs `if: always()`, both unable to fail the job.
+    const NOTICE_BEFORE: &str = "Record CPU pressure (before vitest)";
+    const NOTICE_AFTER: &str = "Record CPU pressure (after vitest)";
+    const VITEST: &str = "Run frontend unit tests";
+    let vitest_at = position(&fe_steps, VITEST);
+    assert_eq!(
+        position(&fe_steps, NOTICE_BEFORE) + 1,
+        vitest_at,
+        "`{NOTICE_BEFORE}` must directly precede `{VITEST}`"
+    );
+    assert_eq!(
+        position(&fe_steps, NOTICE_AFTER),
+        vitest_at + 1,
+        "`{NOTICE_AFTER}` must directly follow `{VITEST}`"
+    );
+    for (name, args) in [
+        (NOTICE_BEFORE, "before"),
+        (NOTICE_AFTER, "after \"${{ steps.vitest.outcome }}\""),
+    ] {
+        let step = find_step(&fe_steps, name);
+        assert_eq!(
+            step.get("continue-on-error").and_then(|v| v.as_bool()),
+            Some(true),
+            "`{name}` must carry `continue-on-error: true`: CPU evidence may never fail the job"
+        );
+        assert!(
+            step.get("timeout-minutes").is_none(),
+            "`{name}` must carry no step `timeout-minutes`: paired with `continue-on-error` \
+             it is the combination ci.yml leaves unreconciled (it may cancel the JOB); the \
+             script bounds each read with `timeout` instead"
+        );
+        assert_eq!(
+            command_lines(step, name).trim(),
+            format!("bash scripts/ci/frontend-tests-cpu.sh {args}"),
+            "`{name}` must run the CPU-notice script for its phase"
+        );
+    }
+    assert_eq!(
+        find_step(&fe_steps, VITEST)
+            .get("id")
+            .and_then(|v| v.as_str()),
+        Some("vitest"),
+        "`{VITEST}` must carry `id: vitest`: the after-notice reports its outcome"
+    );
+    assert_eq!(
+        find_step(&fe_steps, NOTICE_AFTER)
+            .get("if")
+            .and_then(|v| v.as_str()),
+        Some("always()"),
+        "`{NOTICE_AFTER}` must run `if: always()`: a failed vitest is the run whose load matters"
+    );
+    let script = std::fs::read_to_string(repo_root().join("scripts/ci/frontend-tests-cpu.sh"))
+        .expect("scripts/ci/frontend-tests-cpu.sh exists");
+    assert!(
+        script.contains("::notice title=frontend-tests-cpu::")
+            && script.trim_end().ends_with("exit 0"),
+        "the CPU-notice script must emit `::notice title=frontend-tests-cpu::` and end `exit 0`"
+    );
+}
+
+/// Plan `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+/// Phase 3: the format check runs first and the zero-evidence steps are gone.
+///
+/// 1. `Format Rust code check` directly follows `Setup Rust`, ahead of apt,
+///    the caches, the frontend and the Rust build: it compiles nothing, so an
+///    unformatted file should red the leg in seconds.
+/// 2. `Live AI extractor smoke` does not come back. Its secret is unset, so it
+///    exited 0 before running anything (main run 47376960996 logs "secret not
+///    set — skipping", and run 48949460451 spent 0 s in it); it was
+///    `continue-on-error` besides.
+/// 3. `security` runs exactly one `pnpm audit`, the `pnpm audit gate` step, and
+///    it gates: it runs the gate script's unit tests and then the gate, with
+///    no `|| true` and no `continue-on-error`. The old step ran
+///    `pnpm audit --audit-level=moderate || true` and so could never fail
+///    (plan `2026-11-02-only-cargo-lock-is-gated-by-a-dependency-audit`, PR B).
+#[test]
+fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
+    const FMT: &str = "Format Rust code check";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    assert_eq!(
+        position(&steps, FMT),
+        position(&steps, "Setup Rust") + 1,
+        "`{FMT}` must directly follow `Setup Rust`"
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|s| step_name(s) != Some("Live AI extractor smoke")),
+        "`Live AI extractor smoke` exited before running anything (its secret is unset); it must not come back"
+    );
+    const GATE: &str = "pnpm audit gate";
+    let security = job_steps(&doc, "security");
+    let gate = find_step(&security, GATE);
+    // The RAW body (comment lines included: the runner expands `${{ }}` inside
+    // a shell comment too) is matched EXACTLY, as the shared heavy-leg steps
+    // are above. Every other spelling can hand the step a status that is not
+    // the gate's: a `||` fallback or `set +e` (the old step's `|| true` made it
+    // zero evidence), a trailing `; true`, a pipe (the step runs under
+    // `bash -e` with no pipefail, so `| tee` reports tee's status), a
+    // backgrounded `&`, an `exit`, a `trap` or a function shadowing `node`. A
+    // list of forbidden tokens cannot name them all; an exact match closes
+    // every spelling of the body at once.
+    assert_eq!(
+        run_body(gate, GATE).trim(),
+        "node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs && node scripts/ci-pnpm-audit-gate.mjs",
+        "`{GATE}` must run exactly the gate's own tests and then the gate, so the \
+         gate's exit status is the step's (no fallback, pipe, background, `exit`, \
+         `trap` or wrapper)"
+    );
+    // The body is not the only thing that decides the step's status: a
+    // `shell:` (say `true {0}`), an env such as NODE_OPTIONS at the step, the
+    // job or the workflow, a job `if:` or `container:`, or a
+    // `defaults.run.shell` can too. So the step's keys, its env, the
+    // `security` job's keys and the workflow's env keys are pinned as well,
+    // order-independently. Out of reach of any shape pin: what an EARLIER step
+    // of the job writes to $GITHUB_ENV or $GITHUB_PATH.
+    assert_eq!(
+        sorted_keys(gate),
+        ["env", "if", "name", "run"],
+        "`{GATE}` must carry only `name`, `if`, `env` and `run` (a `shell:` or \
+         `continue-on-error` changes what its status means)"
+    );
+    // The npm half of the job runs even when `cargo audit` above it is red,
+    // so a Rust advisory can never skip the npm verdict; `!cancelled()` and
+    // nothing looser, so the steps still stop on a cancel; and only after
+    // this job's own checkout succeeded, so the gate never judges a tree the
+    // job did not check out (a persistent self-hosted runner keeps the
+    // previous job's).
+    const NPM_HALF_IF: &str = "${{ !cancelled() && steps.checkout.outcome == 'success' }}";
+    for name in ["Setup Node.js", "Setup pnpm", GATE] {
+        assert_eq!(
+            find_step(&security, name)
+                .get("if")
+                .and_then(|v| v.as_str()),
+            Some(NPM_HALF_IF),
+            "`{name}` must carry exactly `if: {NPM_HALF_IF}`, so a red `cargo audit` \
+             does not skip the npm verdict and a failed checkout does"
+        );
+    }
+    let checkout_ids: Vec<&str> = security
+        .iter()
+        .filter(|s| {
+            s.get("uses")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.starts_with("actions/checkout@"))
+        })
+        .map(|s| s.get("id").and_then(|v| v.as_str()).unwrap_or("<no id>"))
+        .collect();
+    assert_eq!(
+        checkout_ids,
+        ["checkout"],
+        "`security` must check out once, as step id `checkout`, which the npm half's \
+         `if:` reads (an unknown step id expands to the empty string, so the npm half \
+         would never run)"
+    );
+    let expected_env: serde_yaml::Value = serde_yaml::from_str(
+        "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n\
+         PUSH_BEFORE: ${{ github.event.before }}\n",
+    )
+    .expect("the expected env parses");
+    assert_eq!(
+        gate["env"], expected_env,
+        "`{GATE}` env must be exactly the two BASE inputs; anything else (NODE_OPTIONS, \
+         a pnpm or npm setting) can change what the gate runs"
+    );
+    assert_eq!(
+        sorted_keys(&doc["jobs"]["security"]),
+        ["runs-on", "steps", "timeout-minutes"],
+        "the `security` job must carry no `env`, `if`, `container`, `defaults` or \
+         `continue-on-error`: each changes what `{GATE}`'s status means"
+    );
+    assert_eq!(
+        sorted_keys(&doc["env"]),
+        ["CARGO_TERM_COLOR", "GITHUB_TOKEN"],
+        "a workflow-level env reaches `{GATE}` too (NODE_OPTIONS would run code inside \
+         it); review any new key against the gate, then add it here"
+    );
+    assert!(
+        doc.get("defaults").is_none(),
+        "the workflow may not set `defaults`: a `defaults.run.shell` changes how \
+         `{GATE}`'s body runs"
+    );
+    assert!(
+        gate.get("continue-on-error").is_none(),
+        "`{GATE}` must not carry `continue-on-error`; a gate that cannot fail the \
+         job is zero evidence"
+    );
+    assert!(
+        doc["jobs"]["security"].get("continue-on-error").is_none(),
+        "the `security` job must not carry `continue-on-error`; it would make `{GATE}` advisory"
+    );
+    // Any other step that audits npm is the non-gating shape coming back.
+    let other_audits: Vec<String> = security
+        .iter()
+        .filter(|s| s.get("run").is_some() && step_name(s) != Some(GATE))
+        .filter_map(|s| {
+            let label = step_name(s).unwrap_or("<unnamed>").to_string();
+            let cmds = command_lines(s, &label);
+            (cmds.contains("pnpm audit") || cmds.contains("ci-pnpm-audit")).then_some(label)
+        })
+        .collect();
+    assert!(
+        other_audits.is_empty(),
+        "`security` audits npm only through `{GATE}`: {other_audits:?}"
+    );
+}
+
+/// Plan `2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer`
+/// D2(a): `CI-integrity guard policy` needs only bash, git, python3 and
+/// PyYAML, so it runs directly after `extract_repos Python port agrees on the
+/// shared cases`, the step whose comment sets that convention. Per the plan, a
+/// red candidate holds the lane until its first red is reported, so a step
+/// that compiles nothing must not wait behind the Rust and Tauri builds to
+/// report. The step keeps its ubuntu-only `if:` and its two commands.
+#[test]
+fn the_ci_integrity_guard_runs_right_after_checkout() {
+    const GUARD: &str = "CI-integrity guard policy";
+    const EXTRACT: &str = "extract_repos Python port agrees on the shared cases";
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    assert_eq!(
+        position(&steps, GUARD),
+        position(&steps, EXTRACT) + 1,
+        "`{GUARD}` must directly follow `{EXTRACT}`"
+    );
+    assert!(
+        position(&steps, GUARD) < position(&steps, "Setup Rust"),
+        "`{GUARD}` must run before `Setup Rust` and everything that compiles"
+    );
+    let guard = find_step(&steps, GUARD);
+    assert_eq!(
+        guard.get("if").and_then(|v| v.as_str()),
+        Some("matrix.platform == 'ubuntu-22.04'"),
+        "`{GUARD}` stays ubuntu-only (the shared step list also runs on Windows)"
+    );
+    let body = run_body(guard, GUARD);
+    for line in [
+        "bash scripts/tests/ci-integrity/run-scenarios.sh",
+        "python3 scripts/tests/ci-integrity/test-surface.py",
+    ] {
+        assert!(body.contains(line), "`{GUARD}` must still run `{line}`");
+    }
+    // Running ahead of the self-hosted package check, the guard names a host
+    // without PyYAML itself, before its scenarios fail on the import.
+    const PROBE: &str = "python3 -c 'import yaml'";
+    let probe_at = body.find(PROBE);
+    let scenarios_at = body.find("bash scripts/tests/ci-integrity/run-scenarios.sh");
+    assert!(
+        matches!((probe_at, scenarios_at), (Some(p), Some(s)) if p < s),
+        "`{GUARD}` must probe `{PROBE}` before it runs its scenarios"
+    );
+}
+
+/// R19 Phases 1-2 (plan
+/// `2026-12-12-runner-merge-candidates-defer-the-windows-legs-that-already-ran-on-the-pull-request`;
+/// served `testing` `a-platform-leg-deferral-is-certified-by-its-paired-lanes`).
+/// The deferral selector is SHADOW until the arming PR: it runs only on
+/// merge-candidate pushes, nothing `needs` it, and it carries no cargo. The
+/// main backstop check runs only on a push to `main`, after both test legs,
+/// under `always()` so a red leg still reaches it. Version 1 defers only
+/// `test (windows-latest)`: `clippy-windows` and `holder-crates` never wait on
+/// the selector.
+#[test]
+fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
+    let doc = ci_workflow();
+    let scope_if = doc
+        .get("jobs")
+        .and_then(|j| j.get("windows-scope"))
+        .and_then(|j| j.get("if"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        scope_if,
+        "${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/merge-candidate/') \
+         || startsWith(github.ref, 'refs/heads/merge-candidate-batch/') \
+         || startsWith(github.ref, 'refs/heads/merge-candidate-spec/')) }}",
+        "`windows-scope` must run on merge-candidate pushes only"
+    );
+    assert!(
+        job_needs(&doc, "windows-scope").is_empty(),
+        "`windows-scope` waits on nothing"
+    );
+    assert_eq!(job_runs_on(&doc, "windows-scope"), LIGHT_LANE_RUNS_ON);
+    assert_eq!(
+        job_runs_on(&doc, "windows-backstop-check"),
+        LIGHT_LANE_RUNS_ON
+    );
+    assert_eq!(
+        job_runs_on(&doc, "windows-deferral-selftest"),
+        LIGHT_LANE_RUNS_ON
+    );
+
+    // SHADOW: no job reads the selector's decision before the arming PR.
+    let jobs = doc
+        .get("jobs")
+        .and_then(|j| j.as_mapping())
+        .expect("ci.yml has a jobs mapping");
+    for (id, _) in jobs {
+        let id = id.as_str().unwrap_or_default();
+        assert!(
+            !job_needs(&doc, id).iter().any(|n| n == "windows-scope"),
+            "`{id}` needs `windows-scope`: arming is a separate gated PR (plan Phase 3)"
+        );
+    }
+
+    let mut needs = job_needs(&doc, "windows-backstop-check");
+    needs.sort();
+    assert_eq!(needs, ["test", "test-windows"]);
+    let backstop_if = doc
+        .get("jobs")
+        .and_then(|j| j.get("windows-backstop-check"))
+        .and_then(|j| j.get("if"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        backstop_if,
+        "${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+        "`windows-backstop-check` must run on every main push, red legs included"
+    );
+
+    for job in [
+        "windows-scope",
+        "windows-backstop-check",
+        "windows-deferral-selftest",
+    ] {
+        for step in job_steps(&doc, job) {
+            if let Some(run) = step.get("run").and_then(|r| r.as_str()) {
+                assert!(
+                    !run.contains("cargo ") && !run.contains("sudo ") && !run.contains("apt-get"),
+                    "`{job}` must stay free of cargo, sudo and apt (light lane): {run}"
+                );
+            }
+        }
+    }
+    let scope_run: String = job_steps(&doc, "windows-scope")
+        .iter()
+        .filter_map(|s| s.get("run").and_then(|r| r.as_str()).map(str::to_string))
+        .collect();
+    for needle in [
+        "git show refs/remotes/origin/main:scripts/ci/windows_scope.py",
+        "git show refs/remotes/origin/main:scripts/ci/windows-relevance.toml",
+        "DEFERRAL_MODE=shadow python3 -I scripts/ci/windows_scope.py",
+    ] {
+        assert!(
+            scope_run.contains(needle),
+            "`windows-scope` must judge a candidate with MAIN's selector (or its own in shadow \
+             only): missing `{needle}`"
+        );
+    }
+    let selftest: Vec<String> = job_steps(&doc, "windows-deferral-selftest")
+        .iter()
+        .filter_map(|s| s.get("run").and_then(|r| r.as_str()).map(str::to_string))
+        .collect();
+    for script in [
+        "python3 -I scripts/tests/test_windows_scope.py",
+        "python3 -I scripts/tests/test_windows_backstop_check.py",
+    ] {
+        assert!(
+            selftest.iter().any(|r| r.trim() == script),
+            "`windows-deferral-selftest` must run `{script}`"
         );
     }
 }

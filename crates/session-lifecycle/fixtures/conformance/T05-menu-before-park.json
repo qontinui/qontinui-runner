@@ -1,0 +1,44 @@
+{
+ "id": "T05",
+ "cell": "menu-before-park",
+ "title": "limit menu open before its StopFailure is read, on a finished session: Observe (D7)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T5 | limit menu open (`waiting`) | as T4 via D7 | drop G6 |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D7",
+    "action": "observe",
+    "observe": "Dialog"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "input",
+   "at": -1,
+   "input": {
+    "i": "dialog",
+    "kind": "limit_menu",
+    "since": -1
+   }
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DropG6"
+   ],
+   "why": "without G6 the session closes under an open limit menu"
+  }
+ ]
+}

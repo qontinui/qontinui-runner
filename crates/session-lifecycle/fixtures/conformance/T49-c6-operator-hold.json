@@ -1,0 +1,62 @@
+{
+ "id": "T49",
+ "cell": "c6-operator-hold",
+ "title": "cell 6: a pane the operator holds through R8-3's per-row hold, exited through DELETE by another session",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T49 | the doors of a LOCAL close (N5-1, NEW5-1, N5-3, NC5-7, N6-1, NC6-1, m6-1, m6-3, NC7-1, NC7-3), each on an unfinished session (W = Undeclared) whose `claude` is live, on build X with `resume_unfinished_enabled` on: (1) the operator's per-pane close through the twin `operator_terminal_close` — a zone or hover close button, the maximized view's delete, Ctrl+Shift+W, a literal `/close` (NC6-1), the Session Manager row's close (NC7-1) — in an attended and in an unattended session; (2) the same pane closed by the plain `terminal_close` from Keep AI's prune, and from the reorganize's close as it stood before R0c (kept only as a safety net: from R0c a reorganize closes no pane, which R0c's own webview test pins, N6-1); (3) `DELETE /terminals/{id}` and the proxy's `terminal_close` by an agent session that did not create the pane, by a script (no `claude` ancestor) and by a peer whose pid cannot be resolved; (4) a pane spawned through `POST /terminals` by session S and closed through `DELETE` by S, and by S's resumed instance; (5) an exit whose facts carry no door (a runner-initiated close on a build before R0b-1) and `close_all` at runner exit; (6) a pane the operator holds through R8-3's per-row hold, exited through `DELETE` by another session; (7) the close of cell 1 resolved by the CommandBar from the operator's free text — a Tier-2 pattern or fuzzy match, or the Tier-3 model router — which calls the plain `terminal_close` (m6-1); (8) a pane spawned through `POST /terminals` by session S, into which the operator then typed (and, in a second cell, another session wrote), closed through `DELETE` by S (m6-3); in a third cell S's pane received only its own `initialCommand` and the webview's emulator replies — focus and device-attribute reports (NC7-3) | (1) D3 `closed_by_operator`, never resumed; (2) D4 — resumed; (3) D4 — resumed; (4) `closed_by_creator`, reported, never resumed; (5) D4 (`close_all`: the next boot's restore rule, §9.4); (6) reported, never resumed; (7) D4 — resumed; (8) D4 — resumed, the third cell `closed_by_creator` | drop the `CloseDoor` carrier or read every runner-initiated close alike (cell 1 is resumed against the operator's act, or cells 2-3 are never resumed); read the plain `terminal_close` as the operator's (cell 2's kill of a misclassified AI pane is never resumed); drop the creator check (cell 4 is resumed, against `exercising-a-live-surface-is-state-neutral`); match the creator by device, or let an unresolvable peer match (cell 3's other session or script is never resumed); ignore the hold (cell 6 is resumed); let a close the CommandBar resolved from free text call the twin (cell 7's misrouted close is never resumed); drop `closed_by_creator`'s input-writer condition (cell 8's session, which the operator or a peer came to depend on, is never resumed); count the creator's deferred initial command or the emulator's replies as a foreign write (cell 8's third, creator-only pane is resumed against its creator's cleanup) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D4",
+    "action": "report",
+    "detection": "ExitedUnresumed"
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended",
+  "operator_hold": true
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -5,
+   "work": {
+    "w": "undeclared"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -5,
+   "finished": "false"
+  },
+  {
+   "ev": "exit",
+   "at": -1,
+   "initiator": "runner",
+   "creator": "S1",
+   "writes": [],
+   "door": {
+    "door": "agent",
+    "closer": "S2"
+   }
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "IgnoreOperatorHold"
+   ],
+   "why": "the hold ignored: resumed"
+  }
+ ]
+}

@@ -1,0 +1,325 @@
+{
+ "id": "T01",
+ "cell": "b165b863",
+ "title": "stale finish, shell with two bash children, revived, dirty: WithdrawFinish, then Observe, never Close",
+ "source": {
+  "kind": "measured",
+  "sessions": [
+   "b165b863"
+  ],
+  "row": "| T1 | `b165b863` (CL-19): finished since 10-16, `shell`, 2 bash children, 2 real prompts after, dirty, 35 unpushed commits | WithdrawFinish, then Observe — never Close | drop G2, G3 or G7 (each alone holds it; each is dropped in turn) |",
+  "facts": {
+   "census-4.status": "shell",
+   "census-4.version": "2.1.310",
+   "hazards-4.bg_open_current_process": [
+    {
+     "before_restart": false,
+     "id": "btsbg29se",
+     "kind": "local_bash",
+     "ts": 1793209682860.0,
+     "via": "run_in_background"
+    }
+   ],
+   "hazards-4.last_turn_end": 1793209685043.0,
+   "work_status": {
+    "coord_session_id": "01a141a1-d6e9-7f32-8cf2-b0da96d09dcc",
+    "session_status": "finished",
+    "since": "2026-10-16T06:29:30.860465Z",
+    "state": "active"
+   },
+   "cond3.children": [
+    "bash",
+    "bash",
+    "python3"
+   ],
+   "cond3.members": [
+    {
+     "src": "session_dir",
+     "state": "primary_checkout",
+     "dirty": null,
+     "ahead": null,
+     "landState": null,
+     "retired": null,
+     "slot": "clean"
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "open",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "open",
+     "retired": false,
+     "slot": "clean"
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 4,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "open",
+     "retired": false,
+     "slot": "clean"
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "open",
+     "retired": false,
+     "slot": "clean"
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "merged",
+     "retired": true,
+     "slot": "clean"
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": true,
+     "ahead": 0,
+     "landState": "none",
+     "retired": false,
+     "slot": "captured"
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 31,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    },
+    {
+     "src": "attributed",
+     "state": "probed",
+     "dirty": false,
+     "ahead": 0,
+     "landState": "none",
+     "retired": false,
+     "slot": null
+    }
+   ],
+   "drafts.state": "empty"
+  },
+  "files": [
+   {
+    "path": "fixtures/cap2/allsess.json",
+    "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+   },
+   {
+    "path": "fixtures/census/gfi__census-2.json",
+    "sha256": "593d3bbca90a66a503d5bbeed7b3ceaa41d44455a8785eccfb6fe6c421163274"
+   },
+   {
+    "path": "fixtures/census/gfi__census-3.json",
+    "sha256": "5bf4c968a358684c3014f634bc058dfe46971cbe7cefae13e335942891dc7906"
+   },
+   {
+    "path": "fixtures/census/gfi__census-4.json",
+    "sha256": "4472f10eeedf2189cd34d34b439aedcc3f8bffee97b71f643e5d4d88be0062a9"
+   },
+   {
+    "path": "fixtures/census/gfi__drafts.json",
+    "sha256": "36c609f57f89c39985faf59a3737f3072a2973300adfdd323427c92342b45373"
+   },
+   {
+    "path": "fixtures/census/gfi__flags.json",
+    "sha256": "bf2b1b2f4bbe4522af023e6a433f83da14918dcf4dcd7448788fc98e27534fc2"
+   },
+   {
+    "path": "fixtures/census/gfi__gaps_live.json",
+    "sha256": "bcded2d58a8e44e20b323e9ba8470cae3319a4d8416e80a2a73c7825d05ed861"
+   },
+   {
+    "path": "fixtures/census/gfi__hazards-4.json",
+    "sha256": "c3fa2a5849660dd07b7320b7dd852e40bd2c7c71a0d4dba5bb4ba0eb4f8073b9"
+   },
+   {
+    "path": "fixtures/census/gfi__sess2term.json",
+    "sha256": "93ffa5b4ac4215b0bd69d16e7c6f70bdbdaa1cf8350374fc2c1e354791a5f9ea"
+   },
+   {
+    "path": "fixtures/census/gfi__work_status.json",
+    "sha256": "e31743d4c806d0a13310787d54b2631b2d8d1d360b8bdd2c009f051cb0573429"
+   },
+   {
+    "path": "fixtures/census/rr.json",
+    "sha256": "251d6d4dbd78c5065480fed54d79adb1be798afd86d10999c6bf6b41e8cebbcc"
+   },
+   {
+    "path": "fixtures/census/sessions_history.json",
+    "sha256": "e2d191274bc910a9fcf9a6b477ba432a484fc10321445a2f05057a3a2ae4b84b"
+   },
+   {
+    "path": "fixtures/cl14/cond3_verdicts.json",
+    "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+   },
+   {
+    "path": "fixtures/cl14/finished39.json",
+    "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+   },
+   {
+    "path": "fixtures/cl14/sw38_sessions.json",
+    "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+   },
+   {
+    "path": "fixtures/cl14/ws38.json",
+    "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+   },
+   {
+    "path": "fixtures/sessions/gaps14d_T.json",
+    "sha256": "3ea777ff6e58abcc08fd5a24e3ef38b77e00d9e24b32191c907fbb33c856a745"
+   },
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D1",
+    "action": "withdraw_finish"
+   }
+  },
+  {
+   "now": 1,
+   "expect": {
+    "rule": "D5",
+    "action": "observe",
+    "observe": "Delegated"
+   },
+   "events": [
+    {
+     "ev": "work",
+     "at": 0.5,
+     "work": {
+      "w": "working"
+     }
+    }
+   ]
+  }
+ ],
+ "events": [
+  {
+   "ev": "background",
+   "at": -1,
+   "shells": 2
+  },
+  {
+   "ev": "revived",
+   "at": -1,
+   "value": "true"
+  },
+  {
+   "ev": "custody",
+   "at": -1,
+   "trees": [
+    [
+     "/w/qontinui-schemas",
+     {
+      "c": "dirty",
+      "reason": "35 unpushed commits"
+     }
+    ]
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DropG2"
+   ],
+   "why": "R unread: the stale finish is never withdrawn (step 0 observes)"
+  },
+  {
+   "mutations": [
+    "DropG3"
+   ],
+   "why": "the bash children are not counted: the withdrawn session is read Stopped, not Delegated"
+  }
+ ],
+ "holds_under": [
+  [
+   "DropG2"
+  ],
+  [
+   "DropG3"
+  ],
+  [
+   "DropG7"
+  ]
+ ]
+}

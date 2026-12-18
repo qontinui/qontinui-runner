@@ -576,10 +576,12 @@ pub async fn ui_bridge_batch_actions_handler(
         // "elementId and action are required"), and it reads `params` off the
         // action envelope, never as a top-level sibling — so the parameters
         // were unreachable even once the id was fixed. See
-        // `request::element_action_payload` for the full contract.
-        let payload = super::request::step_action_payload(step);
-
-        let result = ui_bridge_request_sync(&state, "execute_action", payload).await;
+        // `action_wire::element_action_payload` for the full contract. A step
+        // with no action name is refused and nothing is dispatched.
+        let result = match super::action_wire::step_action_payload(step) {
+            Ok(payload) => ui_bridge_request_sync(&state, "execute_action", payload).await,
+            Err(missing) => Ok(missing.response()),
+        };
 
         let (success, response) = match result {
             Ok(data) => {
@@ -1058,7 +1060,9 @@ pub(crate) fn as_action_failure(
                         UiBridgeError {
                             code: super::types::UiBridgeErrorCode::ActionFailed,
                             message: d.message,
-                            recovery: Some(super::types::RecoveryHint::Resnapshot),
+                            recovery: Some(qontinui_types::refusal::NextAction::new(
+                                qontinui_types::refusal::NextActionKind::Resnapshot,
+                            )),
                             context: Some(attach(d.context)),
                         }
                     }
@@ -1069,7 +1073,9 @@ pub(crate) fn as_action_failure(
                     None => UiBridgeError {
                         code: super::types::UiBridgeErrorCode::ActionFailed,
                         message: message.clone(),
-                        recovery: Some(super::types::RecoveryHint::Resnapshot),
+                        recovery: Some(qontinui_types::refusal::NextAction::new(
+                            qontinui_types::refusal::NextActionKind::Resnapshot,
+                        )),
                         context: Some(attach(None)),
                     },
                 };
@@ -1316,6 +1322,17 @@ async fn execute_action_dispatch(
         }
     };
 
+    // ── Action-name gate ────────────────────────────────────────────────
+    // A request that names no action is refused here, before the element
+    // probes, the expectChange pre-snapshot or any IPC, so the refusal's
+    // "Nothing was dispatched" holds. Same rule as every other hop
+    // (`action_wire::require_action_name`); it used to be dispatched.
+    if let Err(missing) = super::action_wire::require_action_name(&serde_json::json!({
+        "action": &request.action
+    })) {
+        return Err((StatusCode::BAD_REQUEST, Json(missing.error_response())));
+    }
+
     // Target pop-out window (`?windowLabel=term-1`); scopes the action AND its
     // detector/validation queries below so the element id resolves in the right
     // window's registry. Owned so it survives the awaits without borrowing query.
@@ -1325,14 +1342,10 @@ async fn execute_action_dispatch(
     // body field. The SDK's `ControlActionRequest` and the `windowScope` facade
     // send the label in the body (like `page_evaluate` and the read/convenience
     // family), so without this fallback a body-only label would silently run in
-    // the main window. Removed from `extra` so it never leaks into the merged
-    // action params.
-    let window_label = query.window_label.clone().or_else(|| {
-        request
-            .extra
-            .remove("windowLabel")
-            .and_then(|v| v.as_str().map(String::from))
-    });
+    // the main window. Always removed from `extra` (even when the query wins)
+    // so it never leaks into the merged action params.
+    let body_window_label = super::action_wire::take_body_window_label(&mut request.extra);
+    let window_label = query.window_label.clone().or(body_window_label);
     let window_label = window_label.as_deref().filter(|s| !s.is_empty());
 
     // ── Unknown-window gate ─────────────────────────────────────────────
@@ -1576,35 +1589,26 @@ async fn execute_action_dispatch(
             None
         };
 
-    // Merge flat top-level fields into params so actions like drag work with
-    // both {"action":"drag","params":{"targetPosition":{...}}} and
-    // {"action":"drag","targetPosition":{...}} formats.
-    let merged_params = if request.extra.is_empty() {
-        request.params
-    } else {
-        let mut base = match request.params {
-            Some(serde_json::Value::Object(m)) => m,
-            _ => serde_json::Map::new(),
-        };
-        for (k, v) in request.extra {
-            base.entry(k).or_insert(v);
-        }
-        Some(serde_json::Value::Object(base))
-    };
-
-    let action_obj = serde_json::json!({
-        "action": action_name,
-        "params": merged_params,
-        "waitOptions": request.wait_options
-    });
-
-    let payload = super::request::target_window_payload(
-        serde_json::json!({
-            "elementId": id,
-            "action": action_obj.clone()
-        }),
+    // Hoist the SDK's listed request fields (`verifyEffect`, `captureAfter`,
+    // `requestId`, ...) onto the envelope and merge only the remaining flat
+    // top-level fields into params, so actions like drag work with both
+    // {"action":"drag","params":{"targetPosition":{...}}} and
+    // {"action":"drag","targetPosition":{...}} formats. See
+    // `action_wire::control_element_action`.
+    let split = super::action_wire::control_element_action(
+        &action_name,
+        request.params,
+        request.wait_options,
         window_label,
+        request.extra,
     );
+    let merged_params = split.params;
+    let payload = match super::action_wire::element_action_payload(&id, split.envelope) {
+        Ok(payload) => payload,
+        // Unreachable past the action-name gate at the top; refuse rather
+        // than guess.
+        Err(missing) => return Err((StatusCode::BAD_REQUEST, Json(missing.error_response()))),
+    };
 
     // ── Issue 2: Disabled-state detection ──────────────────────────────
     // Before dispatching the action, fetch the element state and reject
@@ -1678,7 +1682,7 @@ async fn execute_action_dispatch(
                     error_detail: None,
                     hint: None,
                     code: None,
-                    suggestions: None,
+                    refusal: None,
                 }));
             }
 
@@ -1933,13 +1937,14 @@ async fn execute_action_dispatch(
                             {
                                 info!("execute_action: stable ref resolved {} -> {}", id, new_id);
                                 // Retry with the resolved ID
-                                let retry_payload = super::request::target_window_payload(
-                                    serde_json::json!({
-                                        "elementId": new_id,
-                                        "action": action_obj
-                                    }),
-                                    window_label,
-                                );
+                                // The same dispatched payload, re-addressed.
+                                let mut retry_payload = payload.clone();
+                                if let Some(obj) = retry_payload.as_object_mut() {
+                                    obj.insert(
+                                        "elementId".to_string(),
+                                        serde_json::Value::String(new_id.to_string()),
+                                    );
+                                }
                                 let retry_result = wrap_ipc_result(
                                     ui_bridge_request_sync(&state, "execute_action", retry_payload)
                                         .await,
@@ -2728,14 +2733,18 @@ pub async fn ui_bridge_get_component_handler(
 pub async fn ui_bridge_execute_component_action_handler(
     State(state): State<Arc<ApiState>>,
     Path((id, action_id)): Path<(String, String)>,
+    Query(query): Query<ComponentActionQueryParams>,
     request: UiBridgeJson<UIBridgeComponentActionRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     // Which app the action landed on — a WS wrapper registered under the
     // component id, else the runner's own webview — as the dispatch itself
-    // routed it, not from a second registry read that could disagree.
-    let (app_id, result) = component_action_dispatch(
+    // routed it, not from a second registry read that could disagree. The
+    // window scope is the pop-out window the IPC arm targeted (None for
+    // `main` and for the WS arm), read off the payload the dispatch sent.
+    let (app_id, window_scope, result) = component_action_dispatch(
         State(Arc::clone(&state)),
         Path((id.clone(), action_id.clone())),
+        query.window_label,
         request,
     )
     .await;
@@ -2743,10 +2752,11 @@ pub async fn ui_bridge_execute_component_action_handler(
     // `ChokePoint::ComponentAction`, the same kind as the SDK component action
     // (`sdk_client::record_sdk_component_action`): the choke point names the
     // ACTION KIND, so the SDK/control transport distinction is NOT recorded.
+    // The cursor scope is the targeted window, as `execute_action` records it.
     if let Some(failed) = crate::journey::capture::control_action_verdict(&result) {
         crate::journey::capture::record_action(
             state.app_state.pg_db.clone(),
-            crate::journey::cursor::CursorKey::new(app_id, None),
+            crate::journey::cursor::CursorKey::new(app_id, window_scope.as_deref()),
             crate::journey::cursor::ActionSpec::component(&id, &action_id),
             crate::journey::cursor::Provenance::default(),
             failed,
@@ -2755,32 +2765,94 @@ pub async fn ui_bridge_execute_component_action_handler(
     result
 }
 
+/// Optional query parameters for the component-action route (and its
+/// sibling predict route in `effects.rs`).
+#[derive(Debug, Deserialize, Default)]
+pub struct ComponentActionQueryParams {
+    /// Optional `?windowLabel=term-1` — run the component action in a pop-out
+    /// runner window (discoverable via `GET /ui-bridge/control/runner-windows`
+    /// or the `list-runner-windows` component action). Omitted, empty, or
+    /// `main` → the main window, byte-identical to the single-window request.
+    #[serde(default, rename = "windowLabel")]
+    pub window_label: Option<String>,
+}
+
+/// Resolve the target window of a component-action-shaped request from the
+/// `?windowLabel=` QUERY only (empty = absent).
+///
+/// Unlike `execute_action`, the body is never read for routing: a component
+/// action's flat body keys ARE its params (`merged_params()`), and an action
+/// may declare `windowLabel` as its own param — `move-terminal-to-window` does
+/// (`TerminalPage.tsx`). Taking a body `windowLabel` for routing would strip
+/// that param and send the call to the wrong window.
+pub(crate) fn component_target_window(query_label: Option<String>) -> Option<String> {
+    query_label.filter(|s| !s.is_empty())
+}
+
+/// Build the IPC payload of a component action: `{componentId, actionId,
+/// params}` plus the target window (via
+/// [`super::request::target_window_payload`], which `ui_bridge_request_sync`
+/// splits back off to route the emit). Pure, so the routing is unit-tested
+/// without a Tauri app.
+pub(crate) fn component_action_ipc_payload(
+    id: &str,
+    action_id: &str,
+    request: UIBridgeComponentActionRequest,
+    query_label: Option<String>,
+) -> serde_json::Value {
+    let window_label = component_target_window(query_label);
+    // Accept both `{"params":{...}}` and the bare `{"layoutId":"single"}`
+    // shape the action's `paramSchema` advertises — merged_params() folds any
+    // flat top-level keys into params (element-action route parity).
+    let merged_params = request.merged_params();
+    super::request::target_window_payload(
+        serde_json::json!({
+            "componentId": id,
+            "actionId": action_id,
+            "params": merged_params
+        }),
+        window_label.as_deref(),
+    )
+}
+
+/// Split the target window back off an IPC payload built by
+/// [`component_action_ipc_payload`]: `(window, payload without it)`. `None`
+/// means the main window.
+pub(crate) fn split_component_target_window(
+    mut payload: serde_json::Value,
+) -> (Option<String>, serde_json::Value) {
+    let label = payload
+        .as_object_mut()
+        .and_then(|o| o.remove(super::request::TARGET_WINDOW_FIELD))
+        .and_then(|v| v.as_str().map(String::from));
+    (label, payload)
+}
+
 type ComponentActionResult =
     Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)>;
 
 /// The body of [`ui_bridge_execute_component_action_handler`], split out so
 /// the journey capture sees every exit in one place. Returns the app the
-/// action was routed to beside its result.
+/// action was routed to and the pop-out window it targeted beside its result.
 async fn component_action_dispatch(
     State(state): State<Arc<ApiState>>,
     Path((id, action_id)): Path<(String, String)>,
+    query_label: Option<String>,
     UiBridgeJson(request): UiBridgeJson<UIBridgeComponentActionRequest>,
-) -> (String, ComponentActionResult) {
+) -> (String, Option<String>, ComponentActionResult) {
     info!(
         "UI Bridge API: Executing action {} on component {}",
         action_id, id
     );
 
-    // Accept both `{"params":{...}}` and the bare `{"layoutId":"single"}`
-    // shape the action's `paramSchema` advertises — merged_params() folds any
-    // flat top-level keys into params (element-action route parity).
-    let merged_params = request.merged_params();
-    let payload = serde_json::json!({
-        "componentId": id,
-        "actionId": action_id,
-        "params": merged_params
-    });
+    let payload = component_action_ipc_payload(&id, &action_id, request, query_label);
 
+    // The WS fast path is deliberately left window-agnostic: it reaches an
+    // EXTERNAL SDK app registered over WS under this component id, never one
+    // of this runner's own webview windows, so a `windowLabel` means nothing
+    // there. It gets the payload WITHOUT the target-window field — identical
+    // to what it received before per-window routing existed.
+    let (window_scope, ws_payload) = split_component_target_window(payload.clone());
     let ws_path = format!("/ui-bridge/control/component/{}/action/{}", id, action_id);
     if let Some(ws_outcome) = try_ws_dispatch_for_app(
         &state.app_registry,
@@ -2789,7 +2861,7 @@ async fn component_action_dispatch(
         "executeComponentAction",
         Method::POST,
         &ws_path,
-        payload.clone(),
+        ws_payload,
     )
     .await
     {
@@ -2797,10 +2869,11 @@ async fn component_action_dispatch(
             Ok(value) => Ok(Json(ApiResponse::success(value))),
             Err(e) => Err(ws_dispatch_error_response(e)),
         };
-        return (id, result);
+        return (id, None, result);
     }
     (
         crate::spec_api::storage::RUNNER_APP_ID.to_string(),
+        window_scope,
         component_action_ipc(&state, &id, &action_id, payload).await,
     )
 }
@@ -2845,7 +2918,9 @@ async fn component_action_ipc(
                 let detail = UiBridgeError {
                     code: super::types::UiBridgeErrorCode::ActionNotSupported,
                     message: error_msg.to_string(),
-                    recovery: Some(super::types::RecoveryHint::Unrecoverable),
+                    recovery: Some(qontinui_types::refusal::NextAction::new(
+                        qontinui_types::refusal::NextActionKind::FixRequest,
+                    )),
                     context: Some(serde_json::json!({
                         "componentId": id,
                         "actionId": action_id,
@@ -3659,7 +3734,7 @@ fn api_error_to_value(message: impl Into<String>) -> ApiResponse<serde_json::Val
         error_detail: None,
         hint: None,
         code: None,
-        suggestions: None,
+        refusal: None,
     }
 }
 
@@ -3898,7 +3973,7 @@ fn apply_strict_timeout_reshape(
                 error_detail: err.error_detail,
                 hint: err.hint,
                 code: err.code,
-                suggestions: err.suggestions,
+                refusal: err.refusal,
             };
             Err((status, Json(widened)))
         }
@@ -4067,102 +4142,88 @@ pub async fn ui_bridge_find_handler(
     wrap_ipc_result(result)
 }
 
-// =========================================================================
-// Convenience endpoints — app-agnostic DOM interaction helpers
-// =========================================================================
-
-/// The script `page/find-by-text` evaluates: the visible `tag` elements whose
-/// trimmed text equals `text` case-sensitively (`exact`), or else contains it
-/// case-insensitively, as a JSON array. Both caller values enter the script
-/// only as single-quoted string data, `\` and `'` escaped, so neither can close
-/// its literal and splice code. That is the invariant the unguarded fallback
-/// of `evaluate_js_expression` (helpers.rs) relies on.
-fn find_by_text_js(text: &str, tag: &str, exact: bool) -> String {
-    let escaped_text = text.replace('\\', "\\\\").replace('\'', "\\'");
-    let escaped_tag = tag.replace('\\', "\\\\").replace('\'', "\\'");
-    let match_expr = if exact {
-        format!("el.textContent.trim() === '{}'", escaped_text)
-    } else {
-        format!(
-            "el.textContent.trim().toLowerCase().includes('{}')",
-            escaped_text.to_lowercase()
-        )
-    };
-
-    format!(
-        r#"JSON.stringify(Array.from(document.querySelectorAll('{tag}'))
-            .filter(el => el.offsetParent !== null && {match_expr})
-            .map((el, i) => ({{
-                index: i,
-                tag: el.tagName,
-                text: el.textContent.trim().slice(0, 100),
-                id: el.id || null,
-                disabled: el.disabled || false,
-                visible: el.offsetParent !== null,
-                rect: (() => {{ const r = el.getBoundingClientRect(); return {{ x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }}; }})()
-            }})))"#,
-        tag = escaped_tag,
-        match_expr = match_expr
-    )
-}
-
-#[cfg(test)]
-mod find_by_text_js_tests {
-    use super::find_by_text_js;
-
-    /// A caller's `tag` enters the script as escaped string data, exactly as
-    /// `text` does. A tag that tries to close its `querySelectorAll('...')`
-    /// literal and call `fetch` stays inside the literal. So does one that
-    /// puts a backslash before that quote, which only the backslash doubling
-    /// catches: without it, `\'` becomes `\\'`, an escaped backslash and then
-    /// a quote that closes the literal. And so does a trailing backslash that
-    /// would otherwise escape the closing quote.
-    #[test]
-    fn a_hostile_tag_stays_inside_its_string_literal() {
-        for exact in [true, false] {
-            let js = find_by_text_js(
-                "Submit",
-                "*'),fetch('/x'),document.querySelectorAll('*",
-                exact,
-            );
-            assert!(
-                js.contains(
-                    r"querySelectorAll('*\'),fetch(\'/x\'),document.querySelectorAll(\'*')"
-                ),
-                "the tag must sit escaped inside its literal, got: {js}"
-            );
-            assert!(
-                !js.contains("'),fetch('"),
-                "the tag must not close its literal and splice a call, got: {js}"
-            );
-
-            // The absence check is anchored at the literal's opening quote:
-            // the bare `\\'),fetch(` also occurs inside the correctly escaped
-            // `*\\\'),fetch(`.
-            let js = find_by_text_js(
-                "Submit",
-                r"*\'),fetch('/x'),document.querySelectorAll('*",
-                exact,
-            );
-            assert!(
-                js.contains(
-                    r"querySelectorAll('*\\\'),fetch(\'/x\'),document.querySelectorAll(\'*')"
-                ),
-                "a backslash before the quote must be escaped too, got: {js}"
-            );
-            assert!(
-                !js.contains(r"querySelectorAll('*\\'),fetch("),
-                "a backslash before the quote must not let the quote close its literal, got: {js}"
-            );
-
-            let js = find_by_text_js("Submit", r"button\", exact);
-            assert!(
-                js.contains(r"querySelectorAll('button\\')"),
-                "a trailing backslash in the tag must be escaped, got: {js}"
-            );
+/// Build an IPC payload carrying only `keys` from `body`. `windowLabel` rides
+/// at the TOP level (`ui_bridge_request_sync` strips it there to pick the
+/// window); the frontend reads `payload.params`.
+pub(crate) fn text_action_ipc_payload(
+    body: &serde_json::Value,
+    keys: &[&str],
+) -> serde_json::Value {
+    let mut params = serde_json::Map::new();
+    for key in keys {
+        if let Some(v) = body.get(*key) {
+            params.insert((*key).to_string(), v.clone());
         }
     }
+    serde_json::json!({
+        "windowLabel": read_window_label(body),
+        "params": params,
+    })
 }
+
+/// Reject an `index` that is not a non-negative integer with a 400 naming it.
+/// `null` and absent both mean "no index".
+// The Err IS the handler's response tuple, returned straight through `?`;
+// boxing it would only move the unbox into every call site (same reason as
+// `plan_library::authorize_write`).
+#[allow(clippy::result_large_err)]
+pub(crate) fn validate_index_param(
+    body: &serde_json::Value,
+) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
+    match body.get("index") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(v) if v.as_u64().is_some() => Ok(()),
+        Some(v) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(api_error(format!(
+                "'index' must be a non-negative integer, got {v}"
+            ))),
+        )),
+    }
+}
+
+/// Reject a `position` that is not an object with finite numeric `x` and `y`
+/// with a 400 naming it, before any side effect (the vision-cache bump, the
+/// IPC). `null` and absent both mean "no position" (the target's centre). The
+/// webview's `parsePosition` (`textActionRequests.ts`) applies the same rule.
+#[allow(clippy::result_large_err)]
+pub(crate) fn validate_position_param(
+    body: &serde_json::Value,
+) -> Result<(), (StatusCode, Json<ApiResponse<()>>)> {
+    let finite = |v: Option<&serde_json::Value>| {
+        v.and_then(serde_json::Value::as_f64)
+            .is_some_and(f64::is_finite)
+    };
+    match body.get("position") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::Object(o)) if finite(o.get("x")) && finite(o.get("y")) => Ok(()),
+        Some(v) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(api_error(format!(
+                "'position' must be an object with finite numeric 'x' and 'y' (CSS px from the target's border-box top-left), got {v}"
+            ))),
+        )),
+    }
+}
+
+/// The body keys `click-by-text` forwards to the webview's `click_by_text`.
+pub(crate) const CLICK_BY_TEXT_IPC_KEYS: &[&str] = &["text", "tag", "exact", "position"];
+/// The body keys `click-by-selector` forwards to the webview's `click_by_selector`.
+pub(crate) const CLICK_BY_SELECTOR_IPC_KEYS: &[&str] = &["selector", "index", "position"];
+
+// =========================================================================
+// Convenience endpoints — app-agnostic DOM interaction helpers
+//
+// find-by-text, click-by-text and click-by-selector dispatch the same IPC
+// request the relay fallback (`/ui-bridge/sdk/page/*`) serves, so every door
+// shares ONE implementation: the SDK's `findByTextPrimitive` /
+// `clickByTextPrimitive` / `clickBySelectorPrimitive`, which own the §4.6
+// redaction verdict (a content-redacted element is never matched or echoed).
+// These handlers used to inject private JS that matched and echoed raw
+// `textContent`. A miss is now an error (400, `ELEMENT_NOT_FOUND`), not HTTP
+// 200 `clicked:false`; `index` on click-by-text is gone (the primitive clicks
+// the first match).
+// =========================================================================
 
 /// Find elements by visible text content.
 /// POST /ui-bridge/control/page/find-by-text
@@ -4172,33 +4233,25 @@ pub async fn ui_bridge_find_by_text_handler(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let tag = body.get("tag").and_then(|v| v.as_str()).unwrap_or("*");
-    let exact = body.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
-
     if text.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(api_error("'text' field is required")),
         ));
     }
+    let tag = body.get("tag").and_then(|v| v.as_str()).unwrap_or("*");
+    let exact = body.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let js = find_by_text_js(text, tag, exact);
-
-    // Optional `windowLabel` scopes the read to a pop-out window (Phase 4 of
-    // plan 2026-06-07-multi-window-sdk-automation); omit -> main window.
-    let window_label = read_window_label(&body);
-    match evaluate_js_expression_in_window(&state, &js, window_label).await {
-        Ok(result) => {
-            let parsed: serde_json::Value =
-                serde_json::from_str(&result).unwrap_or(serde_json::Value::Array(vec![]));
-            Ok(Json(ApiResponse::success(serde_json::json!({
-                "matches": parsed,
-                "count": parsed.as_array().map(|a| a.len()).unwrap_or(0),
-                "query": { "text": text, "tag": tag, "exact": exact }
-            }))))
-        }
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(e)))),
-    }
+    let payload = text_action_ipc_payload(&body, &["text", "tag", "exact"]);
+    let Json(resp) =
+        wrap_ipc_result(ui_bridge_request_sync(&state, "find_by_text", payload).await)?;
+    let matches = resp.data.unwrap_or(serde_json::Value::Array(vec![]));
+    let count = matches.as_array().map(|a| a.len()).unwrap_or(0);
+    Ok(Json(ApiResponse::success(serde_json::json!({
+        "matches": matches,
+        "count": count,
+        "query": { "text": text, "tag": tag, "exact": exact }
+    }))))
 }
 
 /// Journey ledger choke point (plan
@@ -4217,16 +4270,15 @@ pub async fn ui_bridge_click_by_text_handler(
 
 /// Click an element by its visible text content.
 /// POST /ui-bridge/control/page/click-by-text
-/// Body: { "text": "Submit", "tag": "button", "exact": true, "index": 0 }
+/// Body: { "text": "Submit", "tag": "button", "exact": true, "position": {"x": 4, "y": 4} }
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at,
+/// in CSS px from the target's border-box top-left (not viewport or screenshot
+/// coordinates). Absent or `null` clicks the target's centre.
 async fn ui_bridge_click_by_text_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let tag = body.get("tag").and_then(|v| v.as_str()).unwrap_or("*");
-    let exact = body.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
-    let index = body.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-
     if text.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -4234,53 +4286,24 @@ async fn ui_bridge_click_by_text_handler_dispatch(
         ));
     }
 
+    // The primitive clicks the first match; a caller-supplied `index` would be
+    // silently ignored (a wrong-element click), so refuse it.
+    if body.get("index").is_some_and(|v| !v.is_null()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(api_error(
+                "'index' is not supported on click-by-text (the first match is clicked); use click-by-selector with 'index'",
+            )),
+        ));
+    }
+
+    validate_position_param(&body)?;
+
     // Bust the vision cache: a click can change rendered pixels.
     crate::mcp::ui_bridge::vision_routes::bump_mutation_id(&state);
 
-    let escaped_text = text.replace('\\', "\\\\").replace('\'', "\\'");
-    let match_expr = if exact {
-        format!("el.textContent.trim() === '{}'", escaped_text)
-    } else {
-        format!(
-            "el.textContent.trim().toLowerCase().includes('{}')",
-            escaped_text.to_lowercase()
-        )
-    };
-
-    let js = format!(
-        r#"(() => {{
-            const matches = Array.from(document.querySelectorAll('{tag}'))
-                .filter(el => el.offsetParent !== null && {match_expr});
-            if (matches.length === 0) return JSON.stringify({{ clicked: false, error: 'No matching elements found' }});
-            const idx = {index};
-            if (idx >= matches.length) return JSON.stringify({{ clicked: false, error: 'Index ' + idx + ' out of range (found ' + matches.length + ')' }});
-            const el = matches[idx];
-            el.scrollIntoView({{ block: 'center' }});
-            el.click();
-            return JSON.stringify({{
-                clicked: true,
-                tag: el.tagName,
-                text: el.textContent.trim().slice(0, 100),
-                index: idx,
-                totalMatches: matches.length
-            }});
-        }})()"#,
-        tag = tag,
-        match_expr = match_expr,
-        index = index
-    );
-
-    // Optional `windowLabel` scopes the read to a pop-out window (Phase 4 of
-    // plan 2026-06-07-multi-window-sdk-automation); omit -> main window.
-    let window_label = read_window_label(&body);
-    match evaluate_js_expression_in_window(&state, &js, window_label).await {
-        Ok(result) => Ok(Json(ApiResponse::success(parse_eval_result(
-            "click-by-text",
-            "click result",
-            &result,
-        )?))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(e)))),
-    }
+    let payload = text_action_ipc_payload(&body, CLICK_BY_TEXT_IPC_KEYS);
+    wrap_ipc_result(ui_bridge_request_sync(&state, "click_by_text", payload).await)
 }
 
 /// Journey ledger choke point (plan
@@ -4299,59 +4322,29 @@ pub async fn ui_bridge_click_by_selector_handler(
 
 /// Click an element by CSS selector.
 /// POST /ui-bridge/control/page/click-by-selector
-/// Body: { "selector": "button[type='submit']", "index": 0 }
+/// Body: { "selector": "button[type='submit']", "index": 0, "position": {"x": 4, "y": 4} }
+/// `position` (optional) is the click point the SDK's primary-click sequence aims at,
+/// in CSS px from the target's border-box top-left (not viewport or screenshot
+/// coordinates). Absent or `null` clicks the target's centre.
 async fn ui_bridge_click_by_selector_handler_dispatch(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     let selector = body.get("selector").and_then(|v| v.as_str()).unwrap_or("");
-    let index = body.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-
     if selector.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(api_error("'selector' field is required")),
         ));
     }
+    validate_index_param(&body)?;
+    validate_position_param(&body)?;
 
     // Bust the vision cache: a click can change rendered pixels.
     crate::mcp::ui_bridge::vision_routes::bump_mutation_id(&state);
 
-    let escaped_selector = selector.replace('\\', "\\\\").replace('\'', "\\'");
-
-    let js = format!(
-        r#"(() => {{
-            const matches = Array.from(document.querySelectorAll('{selector}'))
-                .filter(el => el.offsetParent !== null);
-            if (matches.length === 0) return JSON.stringify({{ clicked: false, error: 'No elements match selector' }});
-            const idx = {index};
-            if (idx >= matches.length) return JSON.stringify({{ clicked: false, error: 'Index ' + idx + ' out of range (found ' + matches.length + ')' }});
-            const el = matches[idx];
-            el.scrollIntoView({{ block: 'center' }});
-            el.click();
-            return JSON.stringify({{
-                clicked: true,
-                tag: el.tagName,
-                text: el.textContent.trim().slice(0, 100),
-                index: idx,
-                totalMatches: matches.length
-            }});
-        }})()"#,
-        selector = escaped_selector,
-        index = index
-    );
-
-    // Optional `windowLabel` scopes the read to a pop-out window (Phase 4 of
-    // plan 2026-06-07-multi-window-sdk-automation); omit -> main window.
-    let window_label = read_window_label(&body);
-    match evaluate_js_expression_in_window(&state, &js, window_label).await {
-        Ok(result) => Ok(Json(ApiResponse::success(parse_eval_result(
-            "click-by-selector",
-            "click result",
-            &result,
-        )?))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(e)))),
-    }
+    let payload = text_action_ipc_payload(&body, CLICK_BY_SELECTOR_IPC_KEYS);
+    wrap_ipc_result(ui_bridge_request_sync(&state, "click_by_selector", payload).await)
 }
 
 /// Build the `read_value` IPC payload. `windowLabel` must ride at the TOP
@@ -4400,6 +4393,8 @@ pub async fn ui_bridge_read_value_handler(
             Json(api_error("'selector' field is required")),
         ));
     }
+
+    validate_index_param(&body)?;
 
     let payload = read_value_ipc_payload(&body);
     wrap_ipc_result(ui_bridge_request_sync(&state, "read_value", payload).await)
@@ -4582,7 +4577,7 @@ async fn ui_bridge_type_into_handler_dispatch(
     } else if let Some(lbl) = label {
         let escaped = lbl.replace('\\', "\\\\").replace('\'', "\\'");
         format!(
-            "(() => {{ const lb = Array.from(document.querySelectorAll('label')).find(l => l.textContent.trim().toLowerCase().includes('{}')); return lb && lb.htmlFor ? [document.getElementById(lb.htmlFor)] : []; }})()",
+            "(() => {{ const lb = Array.from(document.querySelectorAll('label')).find(l => !l.closest('[data-bridge-redact=\"true\"]') && !l.querySelector('[data-bridge-redact=\"true\"]') && l.textContent.trim().toLowerCase().includes('{}')); return lb && lb.htmlFor ? [document.getElementById(lb.htmlFor)] : []; }})()",
             escaped.to_lowercase()
         )
     } else {
@@ -4605,8 +4600,7 @@ async fn ui_bridge_type_into_handler_dispatch(
     // `ApiResponse::success({"typed": false, "error": "Parse error"})` — an
     // HTTP 200 for a call that demonstrably never ran. Report the runner-side
     // failure it actually is. `parse_eval_result` is the shared form of that
-    // rule, so the four sibling routes that kept the laundering arm answer the
-    // same way.
+    // rule (`page.rs` uses it too).
     let resolved = parse_eval_result("type-into", "element-resolution result", &raw)?;
 
     if resolved.get("found").and_then(|v| v.as_bool()) != Some(true) {
@@ -4942,7 +4936,7 @@ pub async fn ui_bridge_expect_element_handler(
                 error_detail: None,
                 hint: Some(envelope.data.unwrap_or(serde_json::Value::Null)),
                 code: None,
-                suggestions: None,
+                refusal: None,
             }),
         ))
     }
@@ -7395,11 +7389,11 @@ mod action_not_supported_tests {
     #[test]
     fn typed_terminal_codes_survive_dispatch() {
         for (code, expected_recovery) in [
-            ("SEND_KEYS_INVALID", "FIX_REQUEST"),
-            ("WRITE_TEXT_INVALID", "FIX_REQUEST"),
-            ("PASTE_TEXT_INVALID", "FIX_REQUEST"),
-            ("SCROLLBACK_MAX_LINES_INVALID", "FIX_REQUEST"),
-            ("TERMINAL_NO_MOUNTED_VIEW", "SCROLL_INTO_VIEW"),
+            ("SEND_KEYS_INVALID", "fix_request"),
+            ("WRITE_TEXT_INVALID", "fix_request"),
+            ("PASTE_TEXT_INVALID", "fix_request"),
+            ("SCROLLBACK_MAX_LINES_INVALID", "fix_request"),
+            ("TERMINAL_NO_MOUNTED_VIEW", "scroll_into_view"),
         ] {
             let msg = format!("{code}: the handler's own diagnosis, verbatim");
             let failure: ActionResult = Err((
@@ -7419,7 +7413,7 @@ mod action_not_supported_tests {
                 "the handler's typed code must not be re-coded: {wire}"
             );
             assert_eq!(
-                wire.pointer("/error_detail/recovery")
+                wire.pointer("/error_detail/recovery/kind")
                     .and_then(|v| v.as_str()),
                 Some(expected_recovery),
                 "RESNAPSHOT is wrong advice for {code}: {wire}"
@@ -7478,7 +7472,9 @@ mod action_not_supported_tests {
                  Element advertises: {:?}",
                 action_name, supported
             ),
-            recovery: Some(crate::mcp::ui_bridge::types::RecoveryHint::Unrecoverable),
+            recovery: Some(qontinui_types::refusal::NextAction::new(
+                qontinui_types::refusal::NextActionKind::FixRequest,
+            )),
             context: Some(json!({
                 "code": "ACTION_NOT_SUPPORTED",
                 "supported_actions": supported,
@@ -7492,7 +7488,7 @@ mod action_not_supported_tests {
             error_detail: Some(detail),
             hint: None,
             code: None,
-            suggestions: None,
+            refusal: None,
         };
         let env_json = serde_json::to_value(&envelope).unwrap();
         assert_eq!(
@@ -7794,10 +7790,215 @@ mod read_value_payload_tests {
         assert!(p["params"].get("windowLabel").is_none());
     }
 
+    /// The relay `/sdk/page/read-value` IPC fallback must build its payload
+    /// with the same helper, or a `windowLabel` there lands inside `params`
+    /// and the read silently targets the main window.
+    #[test]
+    fn the_relay_fallback_uses_the_same_payload_builder() {
+        let src = include_str!("../sdk_client.rs");
+        let (_, after) = src
+            .split_once("\nasync fn handle_read_value(")
+            .expect("handle_read_value exists");
+        let (body, _) = after.split_once("\n}\n").expect("fn end");
+        assert!(
+            body.contains("read_value_ipc_payload(&body)"),
+            "handle_read_value must build its IPC payload via read_value_ipc_payload"
+        );
+        assert!(!body.contains(r#"json!({ "params": body })"#));
+    }
+
     #[test]
     fn absent_window_label_is_empty_for_the_main_window() {
         let p = read_value_ipc_payload(&json!({"selector":"#a"}));
         assert_eq!(p["windowLabel"], "");
         assert_eq!(p["params"], json!({"selector":"#a"}));
+    }
+}
+
+#[cfg(test)]
+mod text_action_helper_tests {
+    use super::{
+        text_action_ipc_payload, validate_index_param, validate_position_param,
+        CLICK_BY_SELECTOR_IPC_KEYS, CLICK_BY_TEXT_IPC_KEYS,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn payload_hoists_window_label_and_forwards_only_named_keys() {
+        let p = text_action_ipc_payload(
+            &json!({"text": "x", "tag": "b", "exact": true, "index": 3, "windowLabel": "pop"}),
+            &["text", "tag", "exact"],
+        );
+        assert_eq!(p["windowLabel"], "pop");
+        assert_eq!(p["params"], json!({"text": "x", "tag": "b", "exact": true}));
+    }
+
+    #[test]
+    fn click_payloads_forward_position() {
+        // The handlers build their payloads from these consts, so dropping
+        // `position` from either key list turns this red.
+        let pos = json!({"x": 3, "y": 7});
+        let p = text_action_ipc_payload(
+            &json!({"text": "x", "position": pos}),
+            CLICK_BY_TEXT_IPC_KEYS,
+        );
+        assert_eq!(p["params"], json!({"text": "x", "position": pos}));
+        let p = text_action_ipc_payload(
+            &json!({"selector": "#a", "index": 1, "position": pos}),
+            CLICK_BY_SELECTOR_IPC_KEYS,
+        );
+        assert_eq!(
+            p["params"],
+            json!({"selector": "#a", "index": 1, "position": pos})
+        );
+    }
+
+    #[test]
+    fn position_must_be_finite_x_and_y() {
+        assert!(validate_position_param(&json!({})).is_ok());
+        assert!(validate_position_param(&json!({"position": null})).is_ok());
+        assert!(validate_position_param(&json!({"position": {"x": 0, "y": 2.5}})).is_ok());
+        for bad in [
+            json!({"x": 1}),
+            json!({"x": "1", "y": 2}),
+            json!([1, 2]),
+            json!(5),
+            json!("c"),
+        ] {
+            let (status, body) =
+                validate_position_param(&json!({ "position": bad })).expect_err("must reject");
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                body.0.error.as_deref().unwrap_or("").contains("position"),
+                "the 400 must name position"
+            );
+        }
+    }
+
+    #[test]
+    fn index_must_be_a_non_negative_integer() {
+        assert!(validate_index_param(&json!({})).is_ok());
+        assert!(validate_index_param(&json!({"index": null})).is_ok());
+        assert!(validate_index_param(&json!({"index": 0})).is_ok());
+        for bad in [json!(-1), json!(1.5), json!("0"), json!(true)] {
+            let (status, body) =
+                validate_index_param(&json!({ "index": bad })).expect_err("must reject");
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                body.0.error.as_deref().unwrap_or("").contains("index"),
+                "the 400 must name index"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod component_action_window_tests {
+    //! The component-action route honours `windowLabel` (plan
+    //! 2026-11-23-runner-terminal-page-popout-ui-bridge-and-resync-lag, D2).
+    use super::{component_action_ipc_payload, split_component_target_window};
+    use crate::mcp::ui_bridge::types::UIBridgeComponentActionRequest;
+    use serde_json::json;
+
+    fn req(body: serde_json::Value) -> UIBridgeComponentActionRequest {
+        serde_json::from_value(body).expect("deserialize")
+    }
+
+    #[test]
+    fn absent_label_targets_main_byte_identically() {
+        let p = component_action_ipc_payload("terminal-page", "get-x", req(json!({})), None);
+        assert_eq!(
+            p,
+            json!({"componentId":"terminal-page","actionId":"get-x","params":null})
+        );
+    }
+
+    #[test]
+    fn label_from_the_query_reaches_the_payload() {
+        let p = component_action_ipc_payload(
+            "terminal-page",
+            "get-x",
+            req(json!({"pageId":"p1"})),
+            Some("term-2".into()),
+        );
+        assert_eq!(p["windowLabel"], "term-2");
+        assert_eq!(p["params"], json!({"pageId":"p1"}));
+    }
+
+    #[test]
+    fn a_body_window_label_is_a_param_not_a_route() {
+        // `move-terminal-to-window` declares `windowLabel` as its own flat
+        // param: it must reach the handler in main, not reroute the call.
+        let p = component_action_ipc_payload(
+            "terminal-page",
+            "move-terminal-to-window",
+            req(json!({"terminalId":"t1","windowLabel":"term-2"})),
+            None,
+        );
+        assert!(p.get("windowLabel").is_none(), "{p}");
+        assert_eq!(
+            p["params"],
+            json!({"terminalId":"t1","windowLabel":"term-2"})
+        );
+    }
+
+    #[test]
+    fn query_routes_while_a_body_window_label_stays_a_param() {
+        let p = component_action_ipc_payload(
+            "terminal-page",
+            "move-terminal-to-window",
+            req(json!({"terminalId":"t1","windowLabel":"main"})),
+            Some("term-2".into()),
+        );
+        assert_eq!(p["windowLabel"], "term-2");
+        assert_eq!(p["params"], json!({"terminalId":"t1","windowLabel":"main"}));
+    }
+
+    #[test]
+    fn an_empty_query_label_is_absent() {
+        let p = component_action_ipc_payload("c", "a", req(json!({})), Some(String::new()));
+        assert!(p.get("windowLabel").is_none(), "{p}");
+        assert_eq!(p["params"], json!(null));
+    }
+
+    #[test]
+    fn main_label_is_the_default_payload() {
+        let p = component_action_ipc_payload("c", "a", req(json!({})), Some("main".into()));
+        assert!(p.get("windowLabel").is_none(), "{p}");
+    }
+
+    /// The HTTP entry seam: `?windowLabel=` (camelCase, via the serde rename)
+    /// must deserialize into `window_label`, or every pop-out-targeted call
+    /// would silently run in main with every builder test still green.
+    #[test]
+    fn the_window_label_query_param_deserializes() {
+        use super::ComponentActionQueryParams;
+        use axum::extract::Query;
+        let parse = |uri: &str| {
+            Query::<ComponentActionQueryParams>::try_from_uri(&uri.parse().unwrap())
+                .expect("query parses")
+                .0
+                .window_label
+        };
+        assert_eq!(parse("/x?windowLabel=term-2").as_deref(), Some("term-2"));
+        assert_eq!(parse("/x").as_deref(), None);
+        // The snake_case spelling is not the wire name.
+        assert_eq!(parse("/x?window_label=term-2").as_deref(), None);
+    }
+
+    #[test]
+    fn split_hands_the_ws_arm_the_payload_without_the_window() {
+        let p = component_action_ipc_payload(
+            "c",
+            "a",
+            req(json!({"params":{"x":1}})),
+            Some("term-1".into()),
+        );
+        let (label, ws) = split_component_target_window(p);
+        assert_eq!(label.as_deref(), Some("term-1"));
+        assert_eq!(
+            ws,
+            json!({"componentId":"c","actionId":"a","params":{"x":1}})
+        );
     }
 }

@@ -7,22 +7,23 @@
 //! # Why this module exists at all
 //!
 //! `tauri::Window::hwnd()` looks like a cheap accessor and is not one. It is an
-//! **unbounded event-loop getter**: `tauri-2.11.1/src/window/mod.rs:1656` →
-//! `get_raw_window_handle` (`tauri-runtime-wry-2.11.2/src/lib.rs:1971`) →
-//! `window_getter!` → `getter!` (`:197-204`), whose last act is `rx.recv()`
+//! **unbounded event-loop getter**: `tauri-2.12.5/src/window/mod.rs:1765` →
+//! `WindowDispatch::window_handle` (`tauri-runtime-wry-2.12.3/src/lib.rs:2000-2006`)
+//! → `get_raw_window_handle` (`:1837-1841`) → `window_getter!` (`:205-210`) →
+//! `getter!` (`:196-203`), whose last act is `rx.recv()`
 //! **with no timeout**. Calling it from a native-hang detector parks the
 //! detector on precisely the thread it was written to observe — the detector
 //! then shares fate with its subject and reports nothing, forever.
 //!
 //! Calling it **once, at startup, on the UI thread** is safe: `send_user_message`
 //! short-circuits to a direct inline call when it is already on the main thread
-//! (`tauri-runtime-wry-2.11.2/src/lib.rs:239-247`), so there is no channel and
+//! (`tauri-runtime-wry-2.12.3/src/lib.rs:263-280`), so there is no channel and
 //! no `recv()`. That is the only place [`set_main_hwnd`] should be called from.
 //!
 //! # Crate choice is load-bearing
 //!
 //! Three `windows`-family crates are in this build at three versions
-//! (`windows-sys 0.59`, `windows 0.58`, and `windows 0.61` renamed to
+//! (`windows-sys 0.59`, `windows 0.58`, and `windows 0.62` renamed to
 //! `windows-capture`), and `HWND` is a *distinct type* in each. This module
 //! stays entirely inside **`windows-sys 0.59`** and hands out a plain `isize`,
 //! so a consumer can cast to whichever `HWND` its own call site needs without
@@ -56,7 +57,28 @@ pub fn set_main_hwnd(hwnd: isize) {
         return;
     }
     MAIN_HWND.store(hwnd, std::sync::atomic::Ordering::SeqCst);
-    tracing::info!("ui_thread_probe: cached main-window HWND {hwnd:#x}");
+    let tid = publish_ui_thread_of(hwnd);
+    tracing::info!("ui_thread_probe: cached main-window HWND {hwnd:#x} (UI thread id {tid})");
+}
+
+/// Publish the OS thread id that owns `hwnd` — the native UI thread — so a
+/// `wedge_diagnostics` record can name THAT thread's wait reason rather than
+/// only an anonymous histogram (plan
+/// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`,
+/// Phase 1). Returns the id, `0` when the handle names no window.
+///
+/// `GetWindowThreadProcessId` is a message-free window-table read (the same
+/// call the sweep below relies on), so it is safe on every path that caches a
+/// handle, including the fallback one a detector reaches.
+#[cfg(windows)]
+fn publish_ui_thread_of(hwnd: isize) -> u32 {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    // SAFETY: read-only window-table query; a stale handle yields 0. The pid
+    // out-parameter is optional and passed as null.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd as HWND, std::ptr::null_mut()) };
+    qontinui_runner_lib::wedge_diagnostics::set_ui_thread_os_id(tid);
+    tid
 }
 
 /// Forget the cached handle, so the next [`main_hwnd`] re-resolves from
@@ -152,6 +174,7 @@ pub fn main_hwnd() -> Option<isize> {
     // writers necessarily agree (same process, same window), so a plain store
     // is fine.
     MAIN_HWND.store(found, std::sync::atomic::Ordering::SeqCst);
+    publish_ui_thread_of(found);
     STALE_CACHE_LOGGED.store(false, std::sync::atomic::Ordering::SeqCst);
     tracing::info!("ui_thread_probe: resolved main-window HWND {found:#x} via EnumWindows");
     Some(found)

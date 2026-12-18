@@ -51,13 +51,20 @@ pub use qontinui_runner_lib::instance_env::{
 /// it is consulted on write-decision paths that can run many times per session,
 /// and `data_subdir` already logs that supervisor bug loudly on the boot path.
 pub fn owns_shared_root_state() -> bool {
+    data_subdir_quiet().is_none()
+}
+
+/// [`data_subdir`] WITHOUT the nameless-secondary `error!`: the same token,
+/// for callers that run per event (a pressure stop names its instance with it)
+/// and would otherwise re-log that supervisor bug on every call. The boot path
+/// still calls [`data_subdir`], so the bug is logged loudly once.
+pub fn data_subdir_quiet() -> Option<String> {
     resolve_data_subdir(
         instance_name().as_deref(),
         instance_root().as_deref(),
         primary_port(),
         crate::mcp::types::get_mcp_api_port(),
     )
-    .is_none()
 }
 
 /// Classify this runner from the env it was launched with.
@@ -770,10 +777,16 @@ mod tests {
     fn the_mcp_api_bind_loop_takes_its_ports_from_api_ports_to_try() {
         // The whole `mcp_api` module (root plus `mcp_api/**`): the bind loop
         // lives in `mcp_api/serve.rs` since the split, and a scan of the root
-        // alone could no longer see a regression there.
-        let src = crate::mcp_api::mcp_api_sources();
+        // alone could no longer see a regression there. PRODUCTION text only:
+        // a test that drives the bind loop with an explicit port list (the
+        // listener-adoption tests in `serve.rs`) is not a fallback in the loop.
+        let src: String = crate::mcp_api::production_files(&crate::mcp_api::mcp_api_source_files())
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            src.contains("let ports_to_try = crate::instance::api_ports_to_try(port);"),
+            src.contains("&crate::instance::api_ports_to_try(port),"),
             "the bind loop no longer asks instance::api_ports_to_try for its ports"
         );
         assert!(

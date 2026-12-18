@@ -22,6 +22,7 @@ import { useCallback, useMemo, useState } from "react";
 import { CheckCheck, X, Send, MousePointerClick, HelpCircle } from "lucide-react";
 
 import { deliverApprovals } from "./approveAll";
+import { takeSourceVerdict, type SourceVerdict } from "./terminalWrite";
 import type { SessionState } from "./useZoneLayout";
 import { useTerminalSession, useZoneMetadata, useUIStateCx } from "./contexts";
 
@@ -102,10 +103,14 @@ export function BatchActions() {
    * both derived from how many tabs were iterated, never from how many writes
    * reached a process. `deliverApprovals` gives an unmounted pane a real route
    * (`terminal_write` by id) and returns the envelope.
+   *
+   * `verdict` is the batch's, taken when its button was pressed: every pane
+   * after the first is written after an await, when the last gesture may be
+   * someone else's (`terminalWrite.ts`).
    */
   const deliver = useCallback(
-    async (tabId: string, text: string): Promise<number> => {
-      const report = await deliverApprovals([tabId], terminalRefs.current, text);
+    async (tabId: string, text: string, verdict: SourceVerdict): Promise<number> => {
+      const report = await deliverApprovals([tabId], terminalRefs.current, text, verdict);
       return report.delivered;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- terminalRefs is a stable ref object
@@ -153,9 +158,10 @@ export function BatchActions() {
   const onClearSelection = useCallback(() => dispatch({ type: "CLEAR_SELECTION" }), [dispatch]);
 
   const runApprove = useCallback(async () => {
+    const verdict = takeSourceVerdict("operator_action");
     let count = 0;
     for (const tab of needsInputTabs) {
-      count += await deliver(tab.id, "y\r");
+      count += await deliver(tab.id, "y\r", verdict);
     }
     onMetrics("approve", count, needsInputTabs.length);
     flashAction(summarize("Approved", count, needsInputTabs.length));
@@ -174,9 +180,10 @@ export function BatchActions() {
 
   const handleRejectAll = useCallback(async () => {
     setConfirmApprove(false);
+    const verdict = takeSourceVerdict("operator_action");
     let count = 0;
     for (const tab of needsInputTabs) {
-      count += await deliver(tab.id, "n\r");
+      count += await deliver(tab.id, "n\r", verdict);
     }
     onMetrics("reject", count, needsInputTabs.length);
     flashAction(summarize("Rejected", count, needsInputTabs.length));
@@ -186,6 +193,7 @@ export function BatchActions() {
 
   const handleBroadcast = useCallback(async () => {
     if (!broadcastInput.trim()) return;
+    const verdict = takeSourceVerdict("operator_action");
     let count = 0;
     let targeted = 0;
 
@@ -213,13 +221,13 @@ export function BatchActions() {
           tag: tags[0] ?? "",
         });
 
-        count += await deliver(tabId, expanded + "\r");
+        count += await deliver(tabId, expanded + "\r", verdict);
       }
     } else {
       // Plain text mode: send identical text to all targets.
       targeted = needsInputTabs.length;
       for (const tab of needsInputTabs) {
-        count += await deliver(tab.id, broadcastInput + "\r");
+        count += await deliver(tab.id, broadcastInput + "\r", verdict);
       }
     }
 

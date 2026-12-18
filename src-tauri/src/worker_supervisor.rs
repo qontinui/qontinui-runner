@@ -912,6 +912,16 @@ mod tests {
                 "fleet.budget_republisher",
             ),
             (
+                "fleet/database_report.rs",
+                "pub fn spawn_database_report_publisher()",
+                "fleet.database_report_publisher",
+            ),
+            (
+                "pressure_stop.rs",
+                "pub(crate) fn spawn_flusher(",
+                "pressure_stop.flusher",
+            ),
+            (
                 "fleet.rs",
                 "pub fn spawn_tree_publisher()",
                 "fleet.tree_publisher",
@@ -1070,7 +1080,8 @@ mod tests {
             }
             // Non-vacuity: main.rs starts this entry point.
             let fn_name = signature
-                .trim_start_matches("pub fn ")
+                .split_once("fn ")
+                .map_or(*signature, |(_, rest)| rest)
                 .split('(')
                 .next()
                 .unwrap();

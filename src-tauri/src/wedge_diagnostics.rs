@@ -48,7 +48,7 @@ use serde::Serialize;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -521,6 +521,67 @@ pub struct ThreadCensus {
     pub by_wait_reason: BTreeMap<String, usize>,
 }
 
+/// OS thread id of the thread that owns the runner's main window — the native
+/// UI thread. `0` = not identified yet (before the window exists, server mode,
+/// a headless build, or a non-Windows platform).
+///
+/// Plan `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`,
+/// Phase 1. The anonymous [`ThreadCensus`] histogram cannot say what THE UI
+/// thread is waiting on — the one diagnostics record of a `ui_thread_wedged`
+/// escalation on file held only the histogram, with nothing to pick the main
+/// thread out of it. Published by the bin's `ui_thread_probe` whenever it
+/// caches the main window's handle; read by the [`CaptureStep::UiThread`] step.
+static UI_THREAD_OS_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Record the native UI thread's OS thread id. `0` is ignored — it is the
+/// "not identified" sentinel, and a failed lookup must not erase a good id.
+pub fn set_ui_thread_os_id(tid: u32) {
+    if tid != 0 {
+        UI_THREAD_OS_ID.store(tid, Ordering::SeqCst);
+    }
+}
+
+/// The native UI thread's OS thread id, or `None` when it is not identified.
+pub fn ui_thread_os_id() -> Option<u32> {
+    match UI_THREAD_OS_ID.load(Ordering::SeqCst) {
+        0 => None,
+        tid => Some(tid),
+    }
+}
+
+/// The native UI thread's kernel scheduling state, read from the same native
+/// enumeration as [`ThreadCensus`] but for ONE identified thread.
+///
+/// **What a `ui_thread_wedged` reader does with it.** `state` says whether the
+/// thread is blocked (`Waiting`) or busy (`Running` / `Ready`); `wait_reason`
+/// says on what kind of wait (`UserRequest` is an ordinary wait on a handle,
+/// `WrLpcReply` / `WrAlertByThreadId` a synchronous call into another process
+/// or thread). The CPU times and `context_switches` are cumulative, so two
+/// records of one incident (escalate, re-escalate) tell a thread that is
+/// spinning (times climb) from one parked on a single wait (nothing moves).
+///
+/// **No stack, deliberately.** A user-mode stack of another thread needs
+/// `SuspendThread` on the UI thread plus `StackWalk64` and symbol loading.
+/// Suspending the thread the detector is reporting on, from the detector, is
+/// exactly the shared-fate move this module's rules forbid, and symbol loading
+/// is neither bounded nor cheap. A live dump of a reproduced freeze is the tool
+/// for the stack; this record says when and where to take it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiThreadState {
+    pub os_thread_id: u32,
+    /// `KTHREAD_STATE` name — see [`thread_state_name`].
+    pub state: &'static str,
+    /// `KWAIT_REASON` name — see [`wait_reason_name`]. Meaningful only when
+    /// `state` is `Waiting`.
+    pub wait_reason: &'static str,
+    /// Cumulative user-mode CPU time, milliseconds.
+    pub user_time_ms: u64,
+    /// Cumulative kernel-mode CPU time, milliseconds.
+    pub kernel_time_ms: u64,
+    /// Cumulative context switches.
+    pub context_switches: u32,
+}
+
 /// Per-thread NAME tally for THIS process — the sibling of [`ThreadCensus`]
 /// that answers "what are these threads?" rather than "what are they waiting
 /// on?" (plan `2026-09-21-runner-blocking-pool-ratchets-to-peak-because-
@@ -775,8 +836,9 @@ pub struct WedgeDiagnosticRecord {
     /// never for elapsed arithmetic (see `unresponsive_for_secs`).
     pub ts: String,
     pub pid: u32,
-    /// `"escalate"` or `"re-escalate"` — the escalation that triggered this
-    /// capture.
+    /// `"escalate"`, `"re-escalate"`, or `"never-answered"` (the backend
+    /// rung's one-shot report of a `/livez` that has not answered since process
+    /// start) — the escalation that triggered this capture.
     pub event: &'static str,
     pub consecutive_failures: u32,
     /// Phase 3's REAL elapsed since the first failed probe of this incident,
@@ -785,7 +847,25 @@ pub struct WedgeDiagnosticRecord {
     pub unresponsive_for_ms: u64,
     pub tracked_blocking_bodies: TrackedBlockingBodies,
     pub threads: Captured<ThreadCensus>,
+    /// The native UI thread, named separately from the anonymous `threads`
+    /// histogram. `"ui_thread_not_identified"` when no main window has been
+    /// cached (server mode, before the window exists), `"ui_thread_not_found"`
+    /// when the identified thread is not among this process's threads.
+    pub ui_thread: Captured<UiThreadState>,
     pub children: Captured<ChildCensus>,
+    /// `<collapsed thread name>[ [worker]]` × wait reason, written only by the
+    /// runtime-lag probe's `runtime_starved` capture (plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 0 item 2): "`app-rt [worker]`: 16 in `WrPushLock`" names a
+    /// convoy without WPR. Absent from every other record, and absent (not
+    /// empty) when the per-thread walk could not be made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_by_name_and_wait: Option<BTreeMap<String, BTreeMap<String, usize>>>,
+    /// The runtime whose starvation episode triggered a `runtime_starved`
+    /// capture (e.g. `"app-rt"`). Written only by that capture; absent from
+    /// every other record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<&'static str>,
 }
 
 /// Serialize one record as a single JSONL line (trailing `\n` included).
@@ -906,6 +986,24 @@ pub fn cap_tally(tally: BTreeMap<String, usize>, keep: usize) -> BTreeMap<String
 // everywhere even though only Windows produces these codes
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Name of a kernel `KTHREAD_STATE` value
+/// (`SYSTEM_THREAD_INFORMATION.ThreadState`).
+pub fn thread_state_name(code: u32) -> &'static str {
+    match code {
+        0 => "Initialized",
+        1 => "Ready",
+        2 => "Running",
+        3 => "Standby",
+        4 => "Terminated",
+        5 => "Waiting",
+        6 => "Transition",
+        7 => "DeferredReady",
+        8 => "GateWaitObsolete",
+        9 => "WaitingForProcessInSwap",
+        _ => "UnknownThreadState",
+    }
+}
+
 /// Render a Windows `KWAIT_REASON` code as its kernel name.
 ///
 /// These are the kernel's own names, not WMI's `Win32_Thread.ThreadWaitReason`
@@ -1016,6 +1114,8 @@ pub fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureStep {
     Threads,
+    /// The identified native UI thread ([`ui_thread_os_id`]).
+    UiThread,
     Children,
 }
 
@@ -1025,6 +1125,8 @@ pub enum CaptureStep {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepOutput {
     Threads(Option<ThreadCensus>),
+    /// `Err` carries the reason string for the record.
+    UiThread(Result<UiThreadState, &'static str>),
     Children(Option<ChildCensus>),
 }
 
@@ -1033,6 +1135,7 @@ impl StepOutput {
         matches!(
             (self, step),
             (StepOutput::Threads(_), CaptureStep::Threads)
+                | (StepOutput::UiThread(_), CaptureStep::UiThread)
                 | (StepOutput::Children(_), CaptureStep::Children)
         )
     }
@@ -1044,6 +1147,7 @@ impl StepOutput {
 pub fn run_capture_step(step: CaptureStep) -> StepOutput {
     match step {
         CaptureStep::Threads => StepOutput::Threads(capture_thread_census()),
+        CaptureStep::UiThread => StepOutput::UiThread(capture_ui_thread_state()),
         CaptureStep::Children => StepOutput::Children(capture_child_census()),
     }
 }
@@ -1075,6 +1179,20 @@ pub fn capture_thread_census() -> Option<ThreadCensus> {
 #[cfg(target_os = "windows")]
 pub fn capture_thread_census() -> Option<ThreadCensus> {
     windows_thread_census::census()
+}
+
+/// The identified native UI thread's scheduling state — see [`UiThreadState`].
+#[cfg(target_os = "windows")]
+pub fn capture_ui_thread_state() -> Result<UiThreadState, &'static str> {
+    let tid = ui_thread_os_id().ok_or("ui_thread_not_identified")?;
+    windows_thread_census::thread_state(tid)
+}
+
+/// No native UI thread is identified off Windows: the main-window handle the
+/// id is derived from is a Win32 concept (`ui_thread_probe`).
+#[cfg(not(target_os = "windows"))]
+pub fn capture_ui_thread_state() -> Result<UiThreadState, &'static str> {
+    Err("unsupported_platform")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -1158,6 +1276,97 @@ fn is_session_thread(name: &str) -> bool {
 fn in_families(name: &str, families: &[&str]) -> bool {
     let name = name.trim();
     families.iter().any(|family| name.starts_with(family))
+}
+
+/// One thread of THIS process: OS thread id, its name, and its kernel wait
+/// reason (Windows `KWAIT_REASON` name, Linux `/proc` state long form). The
+/// input of [`tally_by_name_and_wait`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRow {
+    pub tid: u64,
+    pub name: String,
+    pub wait: &'static str,
+}
+
+/// Every thread of this process with its name and wait reason. `None` = could
+/// not enumerate (UNKNOWN), never an empty list.
+#[cfg(target_os = "windows")]
+pub fn capture_thread_rows() -> Option<Vec<ThreadRow>> {
+    windows_thread_census::rows().filter(|rows| !rows.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+pub fn capture_thread_rows() -> Option<Vec<ThreadRow>> {
+    let entries = std::fs::read_dir("/proc/self/task").ok()?;
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let name = std::fs::read_to_string(entry.path().join("comm"))
+            .map(|s| s.trim_end_matches('\n').to_string())
+            .unwrap_or_default();
+        let wait = std::fs::read_to_string(entry.path().join("stat"))
+            .ok()
+            .and_then(|s| parse_proc_stat_state(&s))
+            .map(linux_state_name)
+            .unwrap_or("UnknownState");
+        rows.push(ThreadRow { tid, name, wait });
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn capture_thread_rows() -> Option<Vec<ThreadRow>> {
+    None
+}
+
+/// Tally `rows` by `<collapsed name>[ [worker]]` × wait reason. A thread whose
+/// id is in `worker_tids` is a tokio SCHEDULER worker (tokio fires
+/// `on_thread_park` only from workers); every other thread sharing the name is
+/// that runtime's blocking pool or an unrelated thread. Pure. Capped at
+/// [`MAX_THREAD_NAME_ROWS`] names, keeping the largest.
+///
+/// The `[worker]` split is APPROXIMATE: `tokio::task::block_in_place` hands
+/// the calling worker's core to a blocking-pool thread, which then runs as a
+/// scheduler worker (and is noted on its first park) while the original
+/// thread, still in the set, runs the blocking closure. A thread is removed
+/// from the set only when it exits (`runtime_lag::forget_worker_thread`).
+pub fn tally_by_name_and_wait(
+    rows: &[ThreadRow],
+    worker_tids: &std::collections::HashSet<u64>,
+) -> BTreeMap<String, BTreeMap<String, usize>> {
+    let mut out: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for r in rows {
+        let base = collapse_thread_name(&r.name);
+        let key = if worker_tids.contains(&r.tid) {
+            format!("{base} [worker]")
+        } else {
+            base
+        };
+        *out.entry(key)
+            .or_default()
+            .entry(r.wait.to_string())
+            .or_insert(0) += 1;
+    }
+    if out.len() > MAX_THREAD_NAME_ROWS {
+        let mut by_size: Vec<(String, usize)> = out
+            .iter()
+            .map(|(k, v)| (k.clone(), v.values().sum()))
+            .collect();
+        by_size.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let keep: std::collections::HashSet<String> = by_size
+            .into_iter()
+            .take(MAX_THREAD_NAME_ROWS)
+            .map(|(k, _)| k)
+            .collect();
+        out.retain(|k, _| keep.contains(k));
+    }
+    out
 }
 
 /// Collapse a list of thread names into the top [`MAX_THREAD_NAME_ROWS`] rows.
@@ -1331,7 +1540,7 @@ pub fn capture_child_census() -> Option<ChildCensus> {
 #[cfg(target_os = "windows")]
 #[allow(dead_code, non_snake_case)]
 mod windows_thread_census {
-    use super::{wait_reason_name, ThreadCensus};
+    use super::{thread_state_name, wait_reason_name, ThreadCensus, ThreadRow, UiThreadState};
     use std::collections::BTreeMap;
 
     const SYSTEM_PROCESS_INFORMATION: u32 = 5;
@@ -1512,6 +1721,30 @@ mod windows_thread_census {
         })
     }
 
+    /// One identified thread's scheduling state —
+    /// [`super::capture_ui_thread_state`]'s arm. `Err` names why there is no
+    /// value.
+    pub(super) fn thread_state(tid: u32) -> Result<UiThreadState, &'static str> {
+        let table = ProcessTable::read().ok_or("enumeration_failed")?;
+        table
+            .with_own_threads(|threads| {
+                threads
+                    .iter()
+                    .find(|t| t.client_id.unique_thread as usize as u32 == tid)
+                    .map(|t| UiThreadState {
+                        os_thread_id: tid,
+                        state: thread_state_name(t.thread_state),
+                        wait_reason: wait_reason_name(t.wait_reason),
+                        // The kernel reports both times in 100 ns units.
+                        user_time_ms: (t.user_time.max(0) as u64) / 10_000,
+                        kernel_time_ms: (t.kernel_time.max(0) as u64) / 10_000,
+                        context_switches: t.context_switches,
+                    })
+            })
+            .ok_or("enumeration_failed")?
+            .ok_or("ui_thread_not_found")
+    }
+
     /// Every thread's description — [`super::capture_thread_name_census`]'s
     /// arm. One entry per thread the snapshot saw; a thread that has since
     /// exited, or that carries no description, yields an empty string, which
@@ -1521,6 +1754,25 @@ mod windows_thread_census {
             threads
                 .iter()
                 .map(|t| thread_description(t.client_id.unique_thread as usize as u32))
+                .collect()
+        })
+    }
+
+    /// Every thread's id, description and wait reason —
+    /// [`super::capture_thread_rows`]'s arm, the join of [`census`] and
+    /// [`names`] on thread id.
+    pub(super) fn rows() -> Option<Vec<ThreadRow>> {
+        ProcessTable::read()?.with_own_threads(|threads| {
+            threads
+                .iter()
+                .map(|t| {
+                    let tid = t.client_id.unique_thread as usize as u32;
+                    ThreadRow {
+                        tid: u64::from(tid),
+                        name: thread_description(tid),
+                        wait: wait_reason_name(t.wait_reason),
+                    }
+                })
                 .collect()
         })
     }
@@ -1628,8 +1880,9 @@ mod windows_thread_census {
 // Bounded capture: one long-lived worker thread, one deadline per step
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Default per-step budget. Short enough that both steps together stay far
-/// inside `health_monitor`'s 180s monitor-stall window (so a slow capture can
+/// Default per-step budget. Short enough that all three steps together (the
+/// child census, the thread census and the UI-thread read, so at most 9s)
+/// stay far inside `health_monitor`'s 180s monitor-stall window (so a slow capture can
 /// never present as a dead detector), long enough that a healthy enumeration of
 /// a few hundred processes finishes comfortably.
 pub const CAPTURE_STEP_DEADLINE_SECS: u64 = 3;
@@ -1793,6 +2046,12 @@ impl WedgeDiagnostics {
             Ok(_) => Captured::Unavailable("timed_out"),
             Err(reason) => Captured::Unavailable(reason),
         };
+        let ui_thread = match self.capturer.capture(CaptureStep::UiThread) {
+            Ok(StepOutput::UiThread(Ok(state))) => Captured::Value(state),
+            Ok(StepOutput::UiThread(Err(reason))) => Captured::Unavailable(reason),
+            Ok(_) => Captured::Unavailable("timed_out"),
+            Err(reason) => Captured::Unavailable(reason),
+        };
         let children = match self.capturer.capture(CaptureStep::Children) {
             Ok(StepOutput::Children(Some(c))) => Captured::Value(c),
             Ok(StepOutput::Children(None)) => Captured::Unavailable("enumeration_failed"),
@@ -1809,7 +2068,10 @@ impl WedgeDiagnostics {
             unresponsive_for_ms: unresponsive_for.as_millis().min(u64::MAX as u128) as u64,
             tracked_blocking_bodies,
             threads,
+            ui_thread,
             children,
+            threads_by_name_and_wait: None,
+            runtime: None,
         }
     }
 
@@ -1863,6 +2125,34 @@ impl WedgeDiagnostics {
         let record = self.sample(event, consecutive_failures, unresponsive_for);
         // The UTC day comes from the record's own timestamp, so the line and
         // the file it lands in can never disagree about which day it is.
+        let day = record.ts.get(..10).unwrap_or("unknown").to_string();
+        let line = render_record(&record);
+        self.append(&day, &line);
+    }
+
+    /// The runtime-lag probe's capture: the ordinary record plus the joint
+    /// name × wait-reason tally, with `worker_tids` (the OS ids
+    /// `runtime_lag::note_worker_thread` recorded) marking scheduler workers.
+    ///
+    /// The per-thread walk runs INLINE on the caller — the dedicated
+    /// `runtime-lag-capture` OS thread `runtime_lag::install_attribution`
+    /// starts at boot, at most once per `runtime_lag::CAPTURE_MIN_INTERVAL` per runtime
+    /// (never the `runtime-lag-watch` thread, which only hands it a request
+    /// and never waits) — not through the bounded capturer, whose step
+    /// protocol carries the two fixed censuses only. It is the same `NtQuerySystemInformation` read plus one
+    /// `GetThreadDescription` per thread that `capture_thread_name_census`
+    /// already pays on `/health`.
+    pub fn capture_and_append_with_tally(
+        &mut self,
+        event: &'static str,
+        runtime: &'static str,
+        unresponsive_for: Duration,
+        worker_tids: &std::collections::HashSet<u64>,
+    ) {
+        let mut record = self.sample(event, 0, unresponsive_for);
+        record.threads_by_name_and_wait =
+            capture_thread_rows().map(|rows| tally_by_name_and_wait(&rows, worker_tids));
+        record.runtime = Some(runtime);
         let day = record.ts.get(..10).unwrap_or("unknown").to_string();
         let line = render_record(&record);
         self.append(&day, &line);
@@ -2636,6 +2926,14 @@ mod tests {
                     ("UserRequest".to_string(), 528),
                 ]),
             }),
+            ui_thread: Captured::Value(UiThreadState {
+                os_thread_id: 7104,
+                state: "Waiting",
+                wait_reason: "WrUserRequest",
+                user_time_ms: 1234,
+                kernel_time_ms: 56,
+                context_switches: 789,
+            }),
             children: Captured::Value(ChildCensus {
                 total: 324,
                 by_name: BTreeMap::from([("git.exe".to_string(), 324)]),
@@ -2646,7 +2944,57 @@ mod tests {
                     cpu_percent: 0.0,
                 }],
             }),
+            threads_by_name_and_wait: None,
+            runtime: None,
         }
+    }
+
+    #[test]
+    fn the_joint_tally_separates_workers_from_the_blocking_pool_of_one_name() {
+        let row = |tid: u64, name: &str, wait: &'static str| ThreadRow {
+            tid,
+            name: name.to_string(),
+            wait,
+        };
+        let rows = vec![
+            row(1, "app-rt", "WrPushLock"),
+            row(2, "app-rt", "WrPushLock"),
+            row(3, "app-rt", "WrQueue"),
+            row(4, "mcp-api-rt", "UserRequest"),
+        ];
+        let workers = std::collections::HashSet::from([1u64, 2]);
+        let t = tally_by_name_and_wait(&rows, &workers);
+        assert_eq!(t["app-rt [worker]"]["WrPushLock"], 2);
+        assert_eq!(
+            t["app-rt"]["WrQueue"], 1,
+            "a non-worker app-rt thread is the blocking pool"
+        );
+        assert_eq!(t["mcp-api-rt"]["UserRequest"], 1);
+        assert!(!t.contains_key("mcp-api-rt [worker]"));
+    }
+
+    #[test]
+    fn the_joint_tally_is_absent_from_every_ordinary_record() {
+        let line = render_record(&fixture_record());
+        assert!(
+            !line.contains("threads_by_name_and_wait"),
+            "the tally is written only by the runtime_starved capture: {line}"
+        );
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).expect("valid JSON");
+        assert!(
+            v.get("runtime").is_none(),
+            "`runtime` is written only by the runtime_starved capture: {line}"
+        );
+    }
+
+    #[test]
+    fn a_runtime_starved_record_names_the_runtime_that_starved() {
+        let mut record = fixture_record();
+        record.event = "runtime_starved";
+        record.runtime = Some("app-rt");
+        let line = render_record(&record);
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).expect("valid JSON");
+        assert_eq!(v["runtime"], "app-rt", "{line}");
     }
 
     #[test]
@@ -2680,6 +3028,8 @@ mod tests {
         );
         assert_eq!(v["threads"]["total"], 540);
         assert_eq!(v["threads"]["by_wait_reason"]["UserRequest"], 528);
+        assert_eq!(v["ui_thread"]["os_thread_id"], 7104);
+        assert_eq!(v["ui_thread"]["wait_reason"], "WrUserRequest");
         assert_eq!(v["children"]["total"], 324);
         assert_eq!(v["children"]["oldest"][0]["pid"], 9001);
     }
@@ -2710,6 +3060,8 @@ mod tests {
             + &untracked
             + r#"},"#
             + r#""threads":{"total":540,"by_wait_reason":{"Executive":12,"UserRequest":528}},"#
+            + r#""ui_thread":{"os_thread_id":7104,"state":"Waiting","wait_reason":"WrUserRequest","#
+            + r#""user_time_ms":1234,"kernel_time_ms":56,"context_switches":789},"#
             + r#""children":{"total":324,"by_name":{"git.exe":324},"#
             + r#""oldest":[{"pid":9001,"name":"git.exe","elapsed_secs":4000,"#
             + r#""cpu_percent":0.0}]}}"#
@@ -2901,6 +3253,7 @@ mod tests {
             tmp.path().to_path_buf(),
             BoundedCapturer::with_runner(Duration::from_millis(50), |s| match s {
                 CaptureStep::Threads => StepOutput::Threads(None),
+                CaptureStep::UiThread => StepOutput::UiThread(Err("ui_thread_not_identified")),
                 CaptureStep::Children => StepOutput::Children(None),
             }),
         );
@@ -2943,6 +3296,7 @@ mod tests {
             let _ = release_rx.recv();
             match s {
                 CaptureStep::Threads => StepOutput::Threads(None),
+                CaptureStep::UiThread => StepOutput::UiThread(Err("ui_thread_not_identified")),
                 CaptureStep::Children => StepOutput::Children(None),
             }
         });
@@ -2979,6 +3333,7 @@ mod tests {
                 let _ = release_rx.recv();
                 match s {
                     CaptureStep::Threads => StepOutput::Threads(None),
+                    CaptureStep::UiThread => StepOutput::UiThread(Err("ui_thread_not_identified")),
                     CaptureStep::Children => StepOutput::Children(None),
                 }
             }),
@@ -2996,6 +3351,7 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(body.trim_end()).expect("a valid JSONL record");
         assert_eq!(v["threads"], "timed_out");
+        assert_eq!(v["ui_thread"], "timed_out");
         assert_eq!(v["children"], "timed_out");
         assert_eq!(v["consecutive_failures"], 63);
         assert_eq!(
@@ -3021,6 +3377,14 @@ mod tests {
                     total: 7,
                     by_wait_reason: BTreeMap::from([("UserRequest".to_string(), 7)]),
                 })),
+                CaptureStep::UiThread => StepOutput::UiThread(Ok(UiThreadState {
+                    os_thread_id: 4242,
+                    state: "Waiting",
+                    wait_reason: "UserRequest",
+                    user_time_ms: 10,
+                    kernel_time_ms: 2,
+                    context_switches: 30,
+                })),
                 CaptureStep::Children => StepOutput::Children(Some(ChildCensus {
                     total: 2,
                     by_name: BTreeMap::from([("git".to_string(), 2)]),
@@ -3035,6 +3399,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(body.trim_end()).expect("valid JSONL");
         assert_eq!(v["event"], "re-escalate");
         assert_eq!(v["threads"]["total"], 7);
+        assert_eq!(v["ui_thread"]["os_thread_id"], 4242);
+        assert_eq!(v["ui_thread"]["state"], "Waiting");
         assert_eq!(v["children"]["total"], 2);
 
         // A second escalation appends rather than truncating.
@@ -3050,6 +3416,7 @@ mod tests {
     fn a_round_trip_returns_the_steps_own_output() {
         let mut cap = BoundedCapturer::with_runner(Duration::from_secs(30), |s| match s {
             CaptureStep::Threads => StepOutput::Threads(None),
+            CaptureStep::UiThread => StepOutput::UiThread(Err("ui_thread_not_found")),
             CaptureStep::Children => StepOutput::Children(Some(ChildCensus {
                 total: 0,
                 by_name: BTreeMap::new(),
@@ -3064,6 +3431,42 @@ mod tests {
             cap.capture(CaptureStep::Children),
             Ok(StepOutput::Children(Some(_)))
         ));
+        // A reason the step itself returned comes back as that reason, never as
+        // a timeout.
+        assert_eq!(
+            cap.capture(CaptureStep::UiThread),
+            Ok(StepOutput::UiThread(Err("ui_thread_not_found")))
+        );
+    }
+
+    #[test]
+    fn thread_state_names_are_the_kernels() {
+        assert_eq!(thread_state_name(2), "Running");
+        assert_eq!(thread_state_name(5), "Waiting");
+        assert_eq!(thread_state_name(9), "WaitingForProcessInSwap");
+        assert_eq!(thread_state_name(42), "UnknownThreadState");
+    }
+
+    /// The native arm finds a thread it was pointed at in THIS process — the
+    /// test thread itself stands in for the UI thread.
+    #[test]
+    #[cfg_attr(
+        not(target_os = "windows"),
+        ignore = "the UI thread is a Win32 concept"
+    )]
+    fn the_ui_thread_step_reads_an_identified_thread_of_this_process() {
+        #[cfg(target_os = "windows")]
+        {
+            let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            let state = windows_thread_census::thread_state(me).expect("own thread found");
+            assert_eq!(state.os_thread_id, me);
+            // This thread is executing the enumeration, so it is not Waiting.
+            assert_ne!(state.state, "Waiting", "{state:?}");
+            assert_eq!(
+                windows_thread_census::thread_state(u32::MAX - 3),
+                Err("ui_thread_not_found")
+            );
+        }
     }
 
     // ---- native census: it must produce plausible values for THIS process ----

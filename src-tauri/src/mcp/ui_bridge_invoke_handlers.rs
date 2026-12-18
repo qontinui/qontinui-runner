@@ -251,30 +251,44 @@ pub(crate) fn no_webview_rejection(
     if !server_mode {
         return None;
     }
+    let message = format!(
+        "invoke proxy: this runner was launched in server mode (QONTINUI_SERVER_MODE) \
+         and has no webview, so no frontend can answer the invoke of '{}'. This is not \
+         a timeout and will not succeed on retry.",
+        command
+    );
+    // The next action is the CLI pairing door; the detail keeps the
+    // diagnosis and the windowed-runner alternative.
+    let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+        SERVER_MODE_NO_WEBVIEW_CODE,
+        StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        Some(
+            qontinui_types::refusal::NextAction::new(
+                qontinui_types::refusal::NextActionKind::RunCommand,
+            )
+            .with_target(SERVER_MODE_PAIR_COMMAND),
+        ),
+        None,
+    )
+    .with_detail(format!(
+        "{message} A server-mode runner reports frontendState \"window_missing\" at \
+         GET /health and never grows a window. For a webview-backed invoke, run a windowed \
+         runner (launch without QONTINUI_SERVER_MODE)."
+    ));
     Some((
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ApiResponse::<()>::error_with_code_and_suggestions(
-            format!(
-                "invoke proxy: this runner was launched in server mode (QONTINUI_SERVER_MODE) \
-                 and has no webview, so no frontend can answer the invoke of '{}'. This is not \
-                 a timeout and will not succeed on retry.",
-                command
-            ),
+        Json(ApiResponse::<()>::error_with_refusal(
+            message,
             SERVER_MODE_NO_WEBVIEW_CODE,
-            vec![
-                "Pair this runner over the CLI door instead of the UI: \
-                 `qontinui_profile device pair --pair-code <CODE>`"
-                    .to_string(),
-                "Confirm the diagnosis with `GET /health` — a server-mode runner reports \
-                 frontendState \"window_missing\" and never grows a window."
-                    .to_string(),
-                "If you need a webview-backed invoke, run a windowed runner (launch without \
-                 QONTINUI_SERVER_MODE)."
-                    .to_string(),
-            ],
+            refusal,
         )),
     ))
 }
+
+/// The CLI pairing door a server-mode runner is paired through — the
+/// refusal's `run_command` target.
+const SERVER_MODE_PAIR_COMMAND: &str = "qontinui_profile device pair --pair-code <CODE>";
 
 /// Build the in-process dispatch table and the list of names it covers from a
 /// SINGLE source.
@@ -333,6 +347,7 @@ macro_rules! in_process_dispatch_table {
 in_process_dispatch_table! {
     (state, args) {
         "redeem_pair_code" => in_process_redeem_pair_code(args),
+        "get_web_integration_status" => in_process_get_web_integration_status(state, args),
         "dismiss_recent_crash" => in_process_dismiss_recent_crash(state),
         "get_coord_device_token" => in_process_get_coord_device_token(args),
         "get_access_token_for_websocket" => in_process_get_access_token_for_websocket(args),
@@ -491,6 +506,126 @@ async fn in_process_redeem_pair_code(
     })
 }
 
+/// Upper bound on one in-process `get_web_integration_status`.
+///
+/// The arm exists so this command answers when the webview IPC is wedged
+/// (plan `2026-10-11-runner-coord-credential-self-renewal-land-and-close-the-dark-gap`,
+/// G2: every frontend-dispatched invoke 504'd at 30 s on 2026-10-11 while the
+/// in-process arms answered in ~11 ms). The body takes the server-mode read
+/// lock and awaits `ServerModeState` accessors; if a future command-side block
+/// ever holds one of those, this bound keeps the HTTP handler from hanging
+/// with it. Kept well under [`DEFAULT_INVOKE_TIMEOUT_MS`] so the answer is
+/// distinguishable from a frontend timeout.
+const IN_PROCESS_WEB_INTEGRATION_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Typed `code` of the 504 an in-process arm returns when its own body does
+/// not answer within its bound — distinct from the frontend round-trip's
+/// code-less 504, so a caller can tell which transport timed out.
+const IN_PROCESS_INVOKE_TIMEOUT_CODE: &str = "IN_PROCESS_INVOKE_TIMEOUT";
+
+/// In-process arm for `get_web_integration_status`
+/// (`crate::commands::web_integration::get_web_integration_status`).
+///
+/// Runs the SAME `get_web_integration_status_impl` the Tauri command wraps,
+/// against the `AppState::server_mode` slot `ApiState` already carries — the
+/// slot `backend_relay` reads through `AppState::current_server_mode`. So an
+/// agent (or `/coord-revive`) reads the web-integration state without the
+/// window, and the HTTP door cannot drift from the IPC one.
+///
+/// Takes no arguments; a non-empty `args` object is a 400. Bounded by
+/// [`IN_PROCESS_WEB_INTEGRATION_STATUS_TIMEOUT`]: on expiry, a 504 naming the
+/// command and saying the in-process body (not the webview) did not answer.
+async fn in_process_get_web_integration_status(
+    state: &Arc<ApiState>,
+    args: &Value,
+) -> Result<Value, (StatusCode, Json<ApiResponse<()>>)> {
+    web_integration_status_bounded(
+        &state.app_state.server_mode,
+        args,
+        IN_PROCESS_WEB_INTEGRATION_STATUS_TIMEOUT,
+    )
+    .await
+}
+
+/// Body of [`in_process_get_web_integration_status`], with the server-mode
+/// slot and the bound passed in so tests can drive it with no `ApiState`
+/// (which needs a Tauri `AppHandle`) and with a short bound.
+async fn web_integration_status_bounded(
+    server_mode: &tokio::sync::RwLock<Option<crate::server_mode::ServerModeState>>,
+    args: &Value,
+    bound: Duration,
+) -> Result<Value, (StatusCode, Json<ApiResponse<()>>)> {
+    const COMMAND: &str = "get_web_integration_status";
+
+    match args {
+        Value::Null => {}
+        Value::Object(o) if o.is_empty() => {}
+        _ => {
+            return Err(in_process_bad_args(
+                COMMAND,
+                "takes no arguments — send `{}`",
+            ))
+        }
+    }
+
+    web_integration_status_within(
+        bound,
+        crate::commands::web_integration::get_web_integration_status_impl(server_mode),
+    )
+    .await
+}
+
+/// Bound `body` (the status read) by `bound` and map it onto the invoke
+/// envelope: 504 on expiry, 500 on the command's own `Err`.
+///
+/// Generic over the body so the timeout test can hand it a future that never
+/// completes and touches nothing — no settings read on the blocking pool that
+/// could outlive the test's ambient fixture once the timeout drops its handle.
+async fn web_integration_status_within<F>(
+    bound: Duration,
+    body: F,
+) -> Result<Value, (StatusCode, Json<ApiResponse<()>>)>
+where
+    F: std::future::Future<
+        Output = Result<crate::commands::web_integration::GetWebIntegrationStatusResponse, String>,
+    >,
+{
+    const COMMAND: &str = "get_web_integration_status";
+
+    let response = match tokio::time::timeout(bound, body).await {
+        Ok(result) => result.map_err(|e| in_process_command_failed(COMMAND, e))?,
+        Err(_) => {
+            let message = format!(
+                "invoke proxy: in-process invoke of '{}' did not answer within {}ms — \
+                 the runner's own status read is blocked (blocking-pool queue, \
+                 settings read, the server-mode lock or a ServerModeState \
+                 accessor), not the webview",
+                COMMAND,
+                bound.as_millis()
+            );
+            let refusal = crate::mcp::refusal_envelope::refusal_for_envelope(
+                IN_PROCESS_INVOKE_TIMEOUT_CODE,
+                StatusCode::GATEWAY_TIMEOUT,
+                Some(&message),
+                None,
+                None,
+            );
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ApiResponse::<()>::error_with_refusal(
+                    message,
+                    IN_PROCESS_INVOKE_TIMEOUT_CODE,
+                    refusal,
+                )),
+            ));
+        }
+    };
+
+    serde_json::to_value(response).map_err(|e| {
+        in_process_command_failed(COMMAND, format!("could not serialize response: {}", e))
+    })
+}
+
 /// In-process arm for `dismiss_recent_crash` (`crate::crash_dumps`).
 ///
 /// The command takes `tauri::State<'_, Arc<AppState>>`, which is resolved from
@@ -545,7 +680,7 @@ async fn in_process_dismiss_recent_crash(
 ///
 /// - **The only gates in front of `POST /ui-bridge/invoke/{command}`** are
 ///   (1) the API listener binding the IPv4 loopback only
-///   (`mcp_api::try_bind_port`, `127.0.0.1`), (2) the command-NAME allowlist
+///   (`mcp_api::serve::api_addr`, `127.0.0.1`), (2) the command-NAME allowlist
 ///   ([`is_allowlisted`] — it gates which command, never who calls), and (3) the
 ///   backend relay's closed path allowlist (`mcp::relay_path_policy`), which
 ///   refuses this exact route to the remote `http_request` arm. There is NO
@@ -1047,13 +1182,21 @@ mod server_mode_gate_tests {
             "the body must name the command that was refused: {error}"
         );
 
-        let suggestions = body.suggestions.expect("recovery suggestions present");
-        assert!(
-            suggestions
-                .iter()
-                .any(|s| s.contains("qontinui_profile device pair --pair-code <CODE>")),
-            "the caller must be pointed at the CLI pairing door: {suggestions:?}"
+        let refusal = body.refusal.expect("the refusal names the next action");
+        assert_eq!(
+            refusal.next_action.kind,
+            qontinui_types::refusal::NextActionKind::RunCommand
         );
+        assert_eq!(
+            refusal.next_action.target.as_deref(),
+            Some("qontinui_profile device pair --pair-code <CODE>"),
+            "the caller must be pointed at the CLI pairing door: {refusal:?}"
+        );
+        assert_eq!(
+            refusal.discriminator.as_deref(),
+            Some(SERVER_MODE_NO_WEBVIEW_CODE)
+        );
+        assert!(refusal.render().contains("qontinui_profile device pair"));
     }
 
     #[test]
@@ -1192,6 +1335,15 @@ mod in_process_dispatch_tests {
         // `2026-07-10-split-cloud-sync-consent`): same shape, same argument —
         // a local consent flag with no credential, already reachable via
         // `page/evaluate` on a windowed runner.
+        //
+        // `get_web_integration_status` joined for plan
+        // `2026-10-11-runner-coord-credential-self-renewal-land-and-close-the-dark-gap`
+        // Phase 5: a read of the persisted web-integration settings plus live
+        // relay state, so an agent can read it while the webview IPC is wedged.
+        // The surface is unchanged on windowed runners (the identical response
+        // was already served by the frontend round-trip on the same loopback
+        // door) and newly readable on headless (server_mode) runners; either
+        // way it carries no credential — `runnerTokenMasked` is a 16+4-char mask.
         let mut in_process: Vec<&str> = all_entries()
             .filter(|c| c.dispatch == Dispatch::InProcess)
             .map(|c| c.name)
@@ -1205,6 +1357,7 @@ mod in_process_dispatch_tests {
                 "get_cloud_sync_settings",
                 "get_coord_device_token",
                 "get_session_metadata_sync_settings",
+                "get_web_integration_status",
                 "redeem_pair_code",
                 "save_cloud_sync_settings",
                 "save_session_metadata_sync_settings",
@@ -1338,7 +1491,10 @@ mod in_process_dispatch_tests {
         assert_eq!(entry.args_schema, "{}");
         assert_eq!(entry.response_schema, "string");
         assert!(
-            entry.description.contains("NOT a coord device JWT"),
+            entry.description.contains("coord DEVICE JWT")
+                && entry
+                    .description
+                    .contains("NOT the operator's Cognito token"),
             "the description must say which token this is"
         );
     }
@@ -1366,7 +1522,7 @@ mod in_process_dispatch_tests {
         // This is the whole point of the phase. Same runner, same
         // `server_mode = true`, two commands, two outcomes.
         let InvokeDecision::NoWebview((status, Json(body))) =
-            decide_invoke("get_web_integration_status", true)
+            decide_invoke("get_scripted_output_settings", true)
         else {
             panic!("a Dispatch::Frontend command must still be refused on a webview-less runner");
         };
@@ -1414,7 +1570,7 @@ mod in_process_dispatch_tests {
     #[test]
     fn a_frontend_command_on_a_windowed_runner_still_takes_the_round_trip() {
         assert!(matches!(
-            decide_invoke("get_web_integration_status", false),
+            decide_invoke("get_scripted_output_settings", false),
             InvokeDecision::Frontend
         ));
     }
@@ -1475,6 +1631,105 @@ mod in_process_dispatch_tests {
             .error
             .expect("error message present")
             .contains("backendUrl"));
+    }
+
+    #[tokio::test]
+    async fn in_process_get_web_integration_status_answers_without_a_frontend() {
+        // No webview, no AppHandle, no oneshot: the arm reads settings and the
+        // server-mode slot directly. Before Phase 5 this command only had the
+        // frontend round-trip, which 504'd at 30 s with the IPC wedged.
+        let _amb = crate::test_env::isolated_ambient();
+        let slot = tokio::sync::RwLock::new(None);
+
+        let value = web_integration_status_bounded(
+            &slot,
+            &serde_json::json!({}),
+            IN_PROCESS_WEB_INTEGRATION_STATUS_TIMEOUT,
+        )
+        .await
+        .unwrap_or_else(|(status, body)| {
+            panic!("arm must answer, got {status}: {:?}", body.0.error)
+        });
+
+        let obj = value.as_object().expect("a JSON object");
+        for key in [
+            "enabled",
+            "backendUrl",
+            "webBaseUrl",
+            "runnerTokenMasked",
+            "runnerId",
+            "lastHeartbeatAt",
+            "registrationError",
+            "wsConnected",
+            "settingsFault",
+        ] {
+            assert!(
+                obj.contains_key(key),
+                "missing camelCase key `{key}`: {value}"
+            );
+        }
+        assert!(obj["enabled"].is_boolean());
+        assert!(obj["backendUrl"].is_string());
+        // An empty server-mode slot means no live relay state.
+        assert_eq!(obj["runnerId"], Value::Null);
+        assert_eq!(obj["wsConnected"], Value::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn in_process_get_web_integration_status_is_bounded_with_a_504() {
+        // A body that never completes — the shape of a future command-side
+        // block. The arm must give up with a 504 naming the command, not hang
+        // the HTTP handler. The body is `pending()` rather than the real status
+        // read so nothing (no settings read on the blocking pool) is left
+        // running after the timeout drops it, and no ambient fixture is needed.
+        let (status, body) = web_integration_status_within(
+            Duration::from_millis(200),
+            std::future::pending::<
+                Result<crate::commands::web_integration::GetWebIntegrationStatusResponse, String>,
+            >(),
+        )
+        .await
+        .expect_err("a blocked body must time out");
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body.0.code.as_deref(), Some(IN_PROCESS_INVOKE_TIMEOUT_CODE));
+        assert!(
+            body.0.refusal.is_some(),
+            "the 504 must carry a typed refusal"
+        );
+        let error = body.0.error.clone().unwrap_or_default();
+        assert!(error.contains("get_web_integration_status"), "{error}");
+        assert!(error.contains("did not answer within 200ms"), "{error}");
+        assert!(
+            !error.contains("  "),
+            "the message must not carry whitespace runs from a lost line continuation: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_get_web_integration_status_rejects_args_with_400() {
+        let slot = tokio::sync::RwLock::new(None);
+        let (status, _) = web_integration_status_bounded(
+            &slot,
+            &serde_json::json!({ "x": 1 }),
+            IN_PROCESS_WEB_INTEGRATION_STATUS_TIMEOUT,
+        )
+        .await
+        .expect_err("unexpected args must be refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn web_integration_status_is_served_in_process_with_or_without_a_window() {
+        for server_mode in [false, true] {
+            assert!(
+                matches!(
+                    decide_invoke("get_web_integration_status", server_mode),
+                    InvokeDecision::InProcess
+                ),
+                "get_web_integration_status must not depend on the webview \
+                 (server_mode={server_mode})"
+            );
+        }
     }
 
     #[test]

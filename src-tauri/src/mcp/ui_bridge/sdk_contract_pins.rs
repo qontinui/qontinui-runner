@@ -63,7 +63,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::relay::tabs_response_body;
-use super::screenshots::{build_visibility_report, VisibilityRequest};
+use super::screenshots::{build_visibility_report, disclose_occlusion_text, VisibilityRequest};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -105,7 +105,7 @@ fn occluded_element(
 const SCREENSHOTS_SRC: &str = include_str!("screenshots.rs");
 const RELAY_SRC: &str = include_str!("relay.rs");
 const ELEMENTS_SRC: &str = include_str!("elements.rs");
-const MOD_SRC: &str = include_str!("mod.rs");
+const ROUTE_TABLE_SRC: &str = include_str!("sdk_route_table.rs");
 
 /// Normalise CRLF to LF before a source scrape.
 ///
@@ -306,6 +306,12 @@ fn visibility_report_pins_the_sdk_report_level_keys() {
         "`occlusions` is the SDK's entry list"
     );
     assert_eq!(
+        report["clipped"].as_array().map(Vec::len),
+        Some(0),
+        "`clipped` is a required key of the SDK's VisibilityReport, present \
+         (empty) even when nothing is clipped"
+    );
+    assert_eq!(
         report["elementCount"], 1,
         "`elementCount` is the size of the swept population, not of the result \
          — it is what separates 'clear' from 'nothing was looked at'"
@@ -417,6 +423,66 @@ fn visibility_verdict_union_is_exactly_the_sdk_three() {
     assert_eq!(found["verdict"], "occlusions_found");
 }
 
+/// Ancestor-overflow clipping is NOT a fourth verdict and NOT an occlusion.
+///
+/// Plan `2026-11-24-the-visibility-sweep-counts-an-ancestors-overflow-clipping-as-occlusion`
+/// Phase 2: the SDK's `VisibilityReport` gains `clipped:
+/// VisibilityClippedEntry[]` (`{element, label?, text?, ratio,
+/// scrollReachable}`), which never moves `verdict` or `hidesText`. A clipped-
+/// only page therefore reads `clear`, with the list beside it. And on a
+/// relayed read the entry carries no `element` / `label` / `text`, because an
+/// id is commonly a slug of the element's text.
+#[test]
+fn a_clipped_only_element_reads_clear_with_one_clipped_entry_and_relays_no_element() {
+    let elements = [serde_json::json!({
+        "id": "button-gates-12",
+        "label": "Gates",
+        "state": {
+            "visible": false,
+            "visibilityReason": "clipped",
+            "clippedPct": 100,
+            "clipScrollable": true,
+            "textContent": "Gates",
+        }
+    })];
+    let mut report = build_visibility_report(&elements, 0.02, false, None);
+
+    assert_eq!(
+        report["verdict"], "clear",
+        "clipping is not covering: a clipped-only page is `clear`, never a fourth verdict and never `occlusions_found`"
+    );
+    assert_eq!(report["occlusions"].as_array().map(Vec::len), Some(0));
+    let clipped = report["clipped"]
+        .as_array()
+        .expect("`clipped` is the SDK's clipped-entry list");
+    assert_eq!(clipped.len(), 1, "exactly one clipped entry");
+    let entry = &clipped[0];
+    assert_eq!(entry["element"], "button-gates-12");
+    assert_eq!(entry["ratio"], 1.0, "`ratio` is clippedPct / 100");
+    assert_eq!(
+        entry["scrollReachable"], true,
+        "`scrollReachable` is camelCase and carries `clipScrollable`"
+    );
+    for absent in ["occludedBy", "scroll_reachable", "clippedPct", "hidesText"] {
+        assert!(
+            entry.get(absent).is_none(),
+            "`{absent}` is not a clipped-entry key"
+        );
+    }
+
+    disclose_occlusion_text(&mut report, true);
+    let relayed = &report["clipped"][0];
+    for stripped in ["element", "label", "text"] {
+        assert!(
+            relayed.get(stripped).is_none(),
+            "a relayed clipped entry must carry no `{stripped}`: {relayed}"
+        );
+    }
+    assert_eq!(relayed["ratio"], 1.0);
+    assert_eq!(relayed["scrollReachable"], true);
+    assert_eq!(report["verdict"], "clear");
+}
+
 /// `minRatio` is a `<` filter, and its boundary is shared with the SDK
 /// (`if (ratio < minRatio) continue`). Off-by-one here means the two
 /// implementations disagree about the same page at exactly the threshold a
@@ -448,6 +514,31 @@ fn visibility_min_ratio_is_a_strict_below_filter() {
         below_threshold["verdict"], "clear",
         "a fully-filtered list is `clear`, not `unknown_empty_registry` — the \
          registry was not empty"
+    );
+
+    // The clipped list shares the boundary: the SDK keeps a clip when
+    // `clipRatio >= minRatio`, so a clip exactly AT the threshold is listed and
+    // one just below it is not.
+    let clipped = [serde_json::json!({
+        "id": "tab-2",
+        "state": {
+            "visible": false,
+            "visibilityReason": "clipped",
+            "clippedPct": 2,
+            "clipScrollable": false,
+        }
+    })];
+    let at = build_visibility_report(&clipped, 0.02, false, None);
+    assert_eq!(
+        at["clipped"].as_array().map(Vec::len),
+        Some(1),
+        "a clip exactly AT minRatio is listed, matching the SDK's `>=`"
+    );
+    let below = build_visibility_report(&clipped, 0.020_001, false, None);
+    assert_eq!(
+        below["clipped"].as_array().map(Vec::len),
+        Some(0),
+        "a clip just below minRatio is dropped"
     );
 }
 
@@ -824,15 +915,17 @@ fn resolve_stable_ref_reply_key_is_pinned_on_both_sides_of_the_boundary() {
 
 /// Where the SDK's `UI_BRIDGE_ROUTES` is expected to be, relative to
 /// `src-tauri/`. The literal is duplicated from
-/// `manifest_drift_tests::sdk_manifest_routes_are_exposed_by_runner` ON
-/// PURPOSE: if that test's path moves and this one's does not, one of the two
-/// goes red, which is the only way a path convention gets noticed at all.
+/// `sdk_route_table::SDK_TYPES_RELATIVE` (which
+/// `manifest_drift_tests::sdk_manifest_routes_are_exposed_by_runner` and
+/// `sdk_http_arm_routes` read through) ON PURPOSE: if that path moves and this
+/// one does not, one of the two goes red, which is the only way a path
+/// convention gets noticed at all.
 const SDK_TYPES_RELATIVE: &str = "../../ui-bridge/packages/ui-bridge/src/server/types.ts";
 
 /// A types.ts this test VALIDATES but never CONSUMES. It does not decide
-/// presence — `mod.rs` honours no override, so this guard reads the default
-/// path or the proxy is worthless — and its contents never reach the default
-/// read's assertions. What it does buy: wherever the variable is set, an
+/// presence — the manifest test honours no override, so this guard reads the
+/// default path or the proxy is worthless — and its contents never reach the
+/// default read's assertions. What it does buy: wherever the variable is set, an
 /// unreadable file, or one declaring no `UI_BRIDGE_ROUTES`, or one yielding
 /// 100 or fewer routes, fails the test — so a typo cannot sit there doing nothing.
 const SDK_TYPES_PATH_ENV: &str = "QONTINUI_UI_BRIDGE_SDK_TYPES";
@@ -888,7 +981,8 @@ fn sdk_sibling_checkout_is_present_and_parseable() {
     //
     // This test is a PROXY for a property of a different test: that
     // `sdk_manifest_routes_are_exposed_by_runner` in `mod.rs` did not take its
-    // silent-skip branch. `mod.rs` hardcodes the default path and honours no
+    // silent-skip branch. That test reads the default path
+    // (`sdk_route_table::SDK_TYPES_RELATIVE`) and honours no
     // override, so keying this guard on an override would let
     // `QONTINUI_UI_BRIDGE_SDK_TYPES=<any readable types.ts>` report "checked
     // something" while `mod.rs` skipped anyway — defeating the proxy in exactly
@@ -1055,27 +1149,152 @@ fn sdk_sibling_checkout_is_present_and_parseable() {
     );
 }
 
-/// The path literal above is duplicated from `mod.rs`'s
-/// `sdk_manifest_routes_are_exposed_by_runner`. Duplication is fine; SILENT
-/// duplication is not, and the asymmetry matters:
+/// The path literal above is duplicated from `sdk_route_table.rs`, which
+/// `mod.rs`'s `sdk_manifest_routes_are_exposed_by_runner` and the
+/// `sdk_http_arm_routes` checks read `UI_BRIDGE_ROUTES` through. Duplication is
+/// fine; SILENT duplication is not, and the asymmetry matters:
 ///
-/// * edit `mod.rs`'s path, not this one → this test reds. Fine.
-/// * edit THIS path, not `mod.rs`'s → `mod.rs` takes its silent-skip branch and
-///   **nothing reds**. That is precisely the vacuous green this module exists
-///   to abolish, reintroduced by a rename.
+/// * edit `sdk_route_table.rs`'s path, not this one → this test reds. Fine.
+/// * edit THIS path, not `sdk_route_table.rs`'s → those tests take their
+///   printed skip branch and **nothing reds**. That is precisely the vacuous
+///   green this module exists to abolish, reintroduced by a rename.
 ///
-/// So assert the two literals are still the same string. Scraping `mod.rs`
-/// rather than sharing a `const` keeps this fix inside this file — a peer holds
-/// unpushed commits on `mod.rs`, and a one-line module declaration is a
-/// cheaper thing to collide on than a new public item.
+/// So assert the two literals are still the same string, by scraping the file
+/// that holds the other one.
 #[test]
-fn the_sdk_path_literal_matches_the_one_mod_rs_scans() {
+fn the_sdk_path_literal_matches_the_one_sdk_route_table_reads() {
     assert!(
-        MOD_SRC.contains(SDK_TYPES_RELATIVE),
-        "mod.rs no longer contains the path literal `{SDK_TYPES_RELATIVE}` that \
-         this module also hardcodes. The two must move together: if only this \
-         file is updated, `sdk_manifest_routes_are_exposed_by_runner` silently \
-         skips against the old path and the SDK-vs-runner drift gate goes vacuous \
-         with nothing reporting it"
+        ROUTE_TABLE_SRC.contains(SDK_TYPES_RELATIVE),
+        "sdk_route_table.rs no longer contains the path literal \
+         `{SDK_TYPES_RELATIVE}` that this module also hardcodes. The two must \
+         move together: if only this file is updated, \
+         `sdk_manifest_routes_are_exposed_by_runner` and the \
+         `sdk_http_arm_routes` checks skip against the old path and the \
+         SDK-vs-runner drift gates go vacuous with nothing failing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CONTROL_ACTION_REQUEST_FIELDS — the request field list the runner mirrors
+// ---------------------------------------------------------------------------
+
+/// Where the SDK spells `CONTROL_ACTION_REQUEST_FIELDS`, relative to this
+/// crate's manifest — the same sibling layout `SDK_TYPES_RELATIVE` assumes.
+const SDK_REQUEST_FIELDS_RELATIVE: &str =
+    "../../ui-bridge/packages/ui-bridge/src/control/request-fields.ts";
+
+/// The keys of the SDK's `CONTROL_ACTION_REQUEST_FIELDS` object literal, in
+/// source order: each `<ident>: true` entry between its `= {` and the closing
+/// `}`. Comment lines are ignored.
+fn sdk_control_action_request_fields(src: &str) -> Vec<String> {
+    let decl = src
+        .find("export const CONTROL_ACTION_REQUEST_FIELDS")
+        .expect("request-fields.ts declares no `export const CONTROL_ACTION_REQUEST_FIELDS`");
+    let rest = src.get(decl..).expect("`find` returns a char boundary");
+    let open = rest
+        .find("= {")
+        .expect("CONTROL_ACTION_REQUEST_FIELDS is not an object literal (`= {`)");
+    let body = rest
+        .get(open + "= {".len()..)
+        .expect("`find` returns a char boundary");
+    let close = body
+        .find("};")
+        .expect("CONTROL_ACTION_REQUEST_FIELDS object literal is not closed");
+    let body = body.get(..close).expect("`find` returns a char boundary");
+    let entry = regex::Regex::new(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*true\s*,?\s*$").unwrap();
+    body.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.starts_with("//") && !t.starts_with("/*") && !t.starts_with('*')
+        })
+        .map(|line| {
+            entry
+                .captures(line)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "unparseable CONTROL_ACTION_REQUEST_FIELDS entry `{line}` — \
+                         the SDK changed the list's shape; update this scrape"
+                    )
+                })
+        })
+        .collect()
+}
+
+/// The runner's `action_wire::CONTROL_ACTION_REQUEST_FIELDS` mirror must equal
+/// the SDK's list key for key. The control element route hoists exactly the
+/// mirrored keys onto the envelope and folds every other flat key into
+/// `params`, so a field the SDK adds and the mirror lacks is silently misrouted
+/// into `params` — the class plan
+/// `2026-11-11-ui-bridge-request-path-loses-fields-successor-runner-twins-and-non-recurrence`
+/// closes. This test turns that drift red.
+///
+/// An unreadable sibling FAILS under CI (both lanes check ui-bridge out); outside
+/// CI it prints a `skip` line to the process's stderr (bypassing the capture, as
+/// `sdk_sibling_checkout_is_present_and_parseable` does) and returns.
+#[test]
+fn control_action_request_fields_match_the_sdk() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SDK_REQUEST_FIELDS_RELATIVE);
+    let src = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            let truthy = |k: &str| {
+                std::env::var(k)
+                    .map(|v| {
+                        let v = v.trim().to_ascii_lowercase();
+                        !v.is_empty() && v != "false" && v != "0"
+                    })
+                    .unwrap_or(false)
+            };
+            assert!(
+                !(truthy("CI") || truthy("GITHUB_ACTIONS")),
+                "UI BRIDGE SDK CHECKOUT MISSING: {} ({e}). Under CI the sibling is \
+                 checked out, so the CONTROL_ACTION_REQUEST_FIELDS parity pin must \
+                 read it rather than pass vacuously.",
+                path.display()
+            );
+            let _ = writeln!(
+                std::io::stderr(),
+                "skip control_action_request_fields_match_the_sdk: {} unreadable ({e}); \
+                 the runner's CONTROL_ACTION_REQUEST_FIELDS mirror is UNVERIFIED in this run",
+                path.display()
+            );
+            return;
+        }
+    };
+
+    let sdk = sdk_control_action_request_fields(&src);
+    assert!(
+        !sdk.is_empty(),
+        "{} parsed to an empty CONTROL_ACTION_REQUEST_FIELDS — a vacuous pin",
+        path.display()
+    );
+    let mut sdk_sorted = sdk.clone();
+    sdk_sorted.sort();
+    sdk_sorted.dedup();
+    assert_eq!(sdk_sorted.len(), sdk.len(), "duplicate SDK keys: {sdk:?}");
+
+    let mut runner: Vec<String> = super::action_wire::CONTROL_ACTION_REQUEST_FIELDS
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    runner.sort();
+    runner.dedup();
+    assert_eq!(
+        runner.len(),
+        super::action_wire::CONTROL_ACTION_REQUEST_FIELDS.len(),
+        "duplicate keys in the runner's CONTROL_ACTION_REQUEST_FIELDS mirror"
+    );
+
+    let missing: Vec<&String> = sdk_sorted.iter().filter(|k| !runner.contains(k)).collect();
+    let extra: Vec<&String> = runner.iter().filter(|k| !sdk_sorted.contains(k)).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "action_wire::CONTROL_ACTION_REQUEST_FIELDS drifted from the SDK ({}).\n\
+         In the SDK, not the runner (the control element route would fold these into \
+         params): {missing:?}\n\
+         In the runner, not the SDK: {extra:?}",
+        path.display()
     );
 }

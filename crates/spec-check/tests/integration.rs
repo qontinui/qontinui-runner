@@ -5,7 +5,9 @@
 //! and three matching assertions — so the test stays a fast canary rather
 //! than a coverage instrument.
 
-use qontinui_spec_check::{evaluate, AssertionOutcome, IrPageSpec, MatchOutcome, UIBridgeSnapshot};
+use qontinui_spec_check::{
+    evaluate, IrPageSpec, MatchOutcome, SpecAssertionVerdict, UIBridgeSnapshot,
+};
 
 #[test]
 fn smoke_evaluate_returns_full_match_on_matching_fixture() {
@@ -19,10 +21,19 @@ fn smoke_evaluate_returns_full_match_on_matching_fixture() {
     let result = evaluate(&snapshot, &spec);
 
     // Top-level shape.
-    assert_eq!(result.result_schema_version, 1);
+    assert_eq!(result.result_schema_version, 2);
     assert_eq!(result.spec_version, "1.0");
     assert_eq!(result.page_id, "smoke-page");
-    assert!(result.spec_content_hash.starts_with("sha256-"));
+    let v = serde_json::to_value(&result).unwrap();
+    let hash = v
+        .as_object()
+        .and_then(|o| {
+            o.iter()
+                .find(|(k, _)| k.to_lowercase().replace('_', "") == "speccontenthash")
+        })
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or_default();
+    assert!(hash.starts_with("sha256-"));
 
     // One state, three assertions, all passing.
     assert_eq!(result.state_results.len(), 1);
@@ -32,7 +43,7 @@ fn smoke_evaluate_returns_full_match_on_matching_fixture() {
     assert_eq!(state.assertions.len(), 3);
     for ar in &state.assertions {
         assert!(
-            matches!(ar.outcome, AssertionOutcome::Pass { .. }),
+            matches!(ar.outcome, SpecAssertionVerdict::Pass { .. }),
             "assertion {} expected to pass, got {:?}",
             ar.assertion_id,
             ar.outcome

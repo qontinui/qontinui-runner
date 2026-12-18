@@ -926,6 +926,16 @@ fn probe_with_opts(
     canonical: Option<&crate::canonical_corpus::CanonicalCorpus>,
 ) -> ServedCorpus {
     let git = Git::until(git_program, budget, deadline, spawner);
+    probe_with_questions(workdir, &git, canonical)
+}
+
+/// The measurement over any [`RepoQuestions`] back end: the git CLI in
+/// production ([`probe_with_opts`]), git2 beside it in the parity harness.
+fn probe_with_questions(
+    workdir: &Path,
+    questions: &dyn RepoQuestions,
+    canonical: Option<&crate::canonical_corpus::CanonicalCorpus>,
+) -> ServedCorpus {
     let claude = workdir.join(".claude");
     let corpus = match std::fs::canonicalize(&claude) {
         Ok(p) if p.is_dir() => Probe::Measured(p),
@@ -949,12 +959,12 @@ fn probe_with_opts(
     );
 
     let checkout = match &corpus {
-        Probe::Measured(dir) => probe_checkout(&git, dir, DirtyScope::Subtree),
+        Probe::Measured(dir) => probe_checkout(questions, dir, DirtyScope::Subtree),
         Probe::Unknown(_) => Probe::Unknown("no served corpus".to_string()),
     };
     identity.in_checkout = match (&corpus, &checkout) {
         (Probe::Measured(dir), Probe::Measured(c)) => {
-            bundle_in_checkout(&git, dir, c, &identity.stamped_rels)
+            bundle_in_checkout(questions, dir, c, &identity.stamped_rels)
         }
         (Probe::Unknown(_), _) => BundleInCheckout::Unknown(CountUnknown::NoServedCorpus),
         (Probe::Measured(_), Probe::Unknown(_)) => {
@@ -963,7 +973,7 @@ fn probe_with_opts(
     };
     let bundle = Probe::Measured(identity);
 
-    let cwd = probe_cwd(&git, workdir, &checkout);
+    let cwd = probe_cwd(questions, workdir, &checkout);
 
     ServedCorpus {
         corpus,
@@ -977,11 +987,11 @@ fn probe_with_opts(
 /// The `cwd` token: `same checkout` when the workdir's work tree is the served
 /// corpus's, else the workdir measured on its own.
 fn probe_cwd(
-    git: &Git<'_>,
+    questions: &dyn RepoQuestions,
     workdir: &Path,
     corpus_checkout: &Probe<Checkout>,
 ) -> Probe<CwdCheckout> {
-    let located = match locate(git, workdir) {
+    let located = match questions.locate(workdir) {
         Ok(l) => l,
         Err(reason) => return Probe::Unknown(reason),
     };
@@ -997,7 +1007,7 @@ fn probe_cwd(
         }
     }
     Probe::Measured(CwdCheckout::Other(Checkout::Repo(measure(
-        git,
+        questions,
         workdir,
         located,
         DirtyScope::WholeTree,
@@ -1005,7 +1015,7 @@ fn probe_cwd(
 }
 
 /// Which paths `dirty` counts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirtyScope {
     /// Only under the probed directory — the served `.claude/`.
     Subtree,
@@ -1013,19 +1023,22 @@ enum DirtyScope {
     WholeTree,
 }
 
-fn probe_checkout(git: &Git<'_>, dir: &Path, scope: DirtyScope) -> Probe<Checkout> {
-    match locate(git, dir) {
+fn probe_checkout(questions: &dyn RepoQuestions, dir: &Path, scope: DirtyScope) -> Probe<Checkout> {
+    match questions.locate(dir) {
         Ok(None) => Probe::Measured(Checkout::NotAWorkTree),
-        Ok(Some(located)) => Probe::Measured(Checkout::Repo(measure(git, dir, located, scope))),
+        Ok(Some(located)) => {
+            Probe::Measured(Checkout::Repo(measure(questions, dir, located, scope)))
+        }
         Err(reason) => Probe::Unknown(reason),
     }
 }
 
 /// The bundle roster against the served checkout's git: which stamped files
-/// it tracks (one `git ls-files`, run only when a stamped file exists) and
-/// which roster paths the checkout's `git status` already reported changed.
+/// it tracks (one [`RepoQuestions::tracked`], asked only when a stamped file
+/// exists) and which roster paths the checkout's `git status` already reported
+/// changed.
 fn bundle_in_checkout(
-    git: &Git<'_>,
+    questions: &dyn RepoQuestions,
     corpus: &Path,
     checkout: &Checkout,
     stamped_rels: &[String],
@@ -1065,18 +1078,12 @@ fn bundle_in_checkout(
     let stamped_tracked = if stamped_rels.is_empty() {
         Ok(0)
     } else {
-        match git.run(corpus, &["ls-files", "-z", "--full-name", "--", "."]) {
-            Err(e) => Err(CountUnknown::Git(e.code)),
-            Ok(out) if !out.success => Err(CountUnknown::LsFilesFailed),
-            Ok(out) => {
-                let tracked: std::collections::HashSet<&str> =
-                    out.stdout.split('\0').filter(|p| !p.is_empty()).collect();
-                Ok(stamped_rels
-                    .iter()
-                    .filter(|rel| tracked.contains(in_repo(rel).as_str()))
-                    .count())
-            }
-        }
+        questions.tracked(corpus).map(|tracked| {
+            stamped_rels
+                .iter()
+                .filter(|rel| tracked.contains(&in_repo(rel)))
+                .count()
+        })
     };
 
     BundleInCheckout::Repo {
@@ -1093,60 +1100,177 @@ struct Located {
     head: Probe<Head>,
 }
 
-/// `Ok(None)` when `dir` is not inside a git work tree.
-fn locate(git: &Git<'_>, dir: &Path) -> Result<Option<Located>, String> {
-    let out = git.run(
-        dir,
-        &[
-            "rev-parse",
-            "--show-toplevel",
-            "--absolute-git-dir",
-            "--git-common-dir",
-            "HEAD",
-            "--abbrev-ref",
-            "HEAD",
-        ],
-    )?;
-    if !out.success && out.stderr.contains("not a git repository") {
-        return Ok(None);
-    }
-    let lines: Vec<&str> = out.stdout.lines().collect();
-    let (Some(top), Some(gd), Some(cd)) = (lines.first(), lines.get(1), lines.get(2)) else {
-        return Err(format!("git rev-parse failed: {}", first_line(&out.stderr)));
-    };
-    let toplevel = std::fs::canonicalize(top).unwrap_or_else(|_| PathBuf::from(top));
-    let git_dir = PathBuf::from(gd);
-    // `--git-common-dir` is relative to the directory git ran in.
-    let common_dir = {
-        let p = PathBuf::from(cd);
-        if p.is_absolute() {
-            p
-        } else {
-            dir.join(p)
-        }
-    };
-    let head = if out.success {
-        match (lines.get(3), lines.get(4)) {
-            (Some(sha), Some(branch)) => Probe::Measured(Head {
-                sha: (*sha).to_string(),
-                branch: (*branch != "HEAD").then(|| (*branch).to_string()),
-            }),
-            _ => Probe::Unknown("git rev-parse printed no HEAD".to_string()),
-        }
-    } else if out.stderr.contains("unknown revision") {
-        Probe::Unknown("no commit on HEAD".to_string())
-    } else {
-        Probe::Unknown(format!("git rev-parse failed: {}", first_line(&out.stderr)))
-    };
-    Ok(Some(Located {
-        toplevel,
-        git_dir,
-        common_dir,
-        head,
-    }))
+/// The `HEAD` reason both back ends give for a branch with no commit yet.
+const NO_COMMIT_ON_HEAD: &str = "no commit on HEAD";
+
+/// The `upstream=` reason both back ends give when the upstream ref is absent.
+fn no_upstream_ref(upstream_short: &str) -> String {
+    format!("no {upstream_short} ref")
 }
 
-fn measure(git: &Git<'_>, dir: &Path, located: Located, scope: DirtyScope) -> RepoState {
+/// The four questions one measurement asks a repository, by MEANING rather
+/// than by argv (plan
+/// `2026-10-24-served-corpus-probe-git2-parity-decides-whether-terminal-create-needs-a-process`,
+/// D3). [`Git`] answers them with the git CLI; the test-only
+/// `git2_parity::Git2` answers them in-process and is measured against it
+/// token by token. Every answer is already in the module's own vocabulary, so
+/// the rendering never knows which back end produced it.
+trait RepoQuestions {
+    /// Q1 — the work tree around `dir`: `Ok(None)` when `dir` is not inside a
+    /// git work tree, `Err(reason)` when that could not be told.
+    fn locate(&self, dir: &Path) -> Result<Option<Located>, String>;
+
+    /// Q2 — how far `HEAD` (of the repository around `dir`) is from the LOCAL
+    /// ref `upstream_ref`, which renders as `upstream_short`. Asked only when
+    /// [`locate`](Self::locate) measured a `HEAD`.
+    fn ahead_behind(&self, dir: &Path, upstream_ref: &str, upstream_short: &str)
+        -> Probe<Upstream>;
+
+    /// Q3 — the toplevel-relative paths of tracked entries with staged or
+    /// unstaged changes: no untracked files, no renames, no submodules, and
+    /// under `dir` only for [`DirtyScope::Subtree`].
+    fn changed(&self, dir: &Path, scope: DirtyScope) -> Probe<Vec<String>>;
+
+    /// Q4 — the toplevel-relative path of every index entry under `dir`.
+    fn tracked(&self, dir: &Path) -> Result<std::collections::HashSet<String>, CountUnknown>;
+}
+
+impl RepoQuestions for Git<'_> {
+    fn locate(&self, dir: &Path) -> Result<Option<Located>, String> {
+        let out = self.run(
+            dir,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+                "HEAD",
+                "--abbrev-ref",
+                "HEAD",
+            ],
+        )?;
+        if !out.success && out.stderr.contains("not a git repository") {
+            return Ok(None);
+        }
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        let (Some(top), Some(gd), Some(cd)) = (lines.first(), lines.get(1), lines.get(2)) else {
+            return Err(format!("git rev-parse failed: {}", first_line(&out.stderr)));
+        };
+        let toplevel = std::fs::canonicalize(top).unwrap_or_else(|_| PathBuf::from(top));
+        let git_dir = PathBuf::from(gd);
+        // `--git-common-dir` is relative to the directory git ran in.
+        let common_dir = {
+            let p = PathBuf::from(cd);
+            if p.is_absolute() {
+                p
+            } else {
+                dir.join(p)
+            }
+        };
+        let head = if out.success {
+            match (lines.get(3), lines.get(4)) {
+                (Some(sha), Some(branch)) => Probe::Measured(Head {
+                    sha: (*sha).to_string(),
+                    branch: (*branch != "HEAD").then(|| (*branch).to_string()),
+                }),
+                _ => Probe::Unknown("git rev-parse printed no HEAD".to_string()),
+            }
+        } else if out.stderr.contains("unknown revision") {
+            Probe::Unknown(NO_COMMIT_ON_HEAD.to_string())
+        } else {
+            Probe::Unknown(format!("git rev-parse failed: {}", first_line(&out.stderr)))
+        };
+        Ok(Some(Located {
+            toplevel,
+            git_dir,
+            common_dir,
+            head,
+        }))
+    }
+
+    fn ahead_behind(
+        &self,
+        dir: &Path,
+        upstream_ref: &str,
+        upstream_short: &str,
+    ) -> Probe<Upstream> {
+        let range = format!("{upstream_ref}...HEAD");
+        match self.run(dir, &["rev-list", "--count", "--left-right", &range]) {
+            Err(e) => Probe::Unknown(e.reason),
+            Ok(out) if !out.success => {
+                if out.stderr.contains("unknown revision") || out.stderr.contains("bad revision") {
+                    Probe::Unknown(no_upstream_ref(upstream_short))
+                } else {
+                    Probe::Unknown(format!("git rev-list failed: {}", first_line(&out.stderr)))
+                }
+            }
+            Ok(out) => {
+                let mut counts = out.stdout.split_whitespace().map(str::parse::<u64>);
+                match (counts.next(), counts.next()) {
+                    (Some(Ok(behind)), Some(Ok(ahead))) => Probe::Measured(Upstream {
+                        name: upstream_short.to_string(),
+                        behind,
+                        ahead,
+                    }),
+                    _ => Probe::Unknown("git rev-list printed no counts".to_string()),
+                }
+            }
+        }
+    }
+
+    fn changed(&self, dir: &Path, scope: DirtyScope) -> Probe<Vec<String>> {
+        // Tracked changes only, the cheapest status git offers: no untracked
+        // walk, no rename detection, no descent into submodules. `-z` porcelain
+        // paths are toplevel-relative and unquoted.
+        const STATUS: &[&str] = &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=no",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ];
+        let mut status_args: Vec<&str> = STATUS.to_vec();
+        if let DirtyScope::Subtree = scope {
+            status_args.extend(["--", "."]);
+        }
+        match self.run(dir, &status_args) {
+            Err(e) => Probe::Unknown(e.reason),
+            Ok(out) if !out.success => {
+                Probe::Unknown(format!("git status failed: {}", first_line(&out.stderr)))
+            }
+            // Each record is `XY <path>`.
+            Ok(out) => Probe::Measured(
+                out.stdout
+                    .split('\0')
+                    .filter_map(|r| r.get(3..))
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+        }
+    }
+
+    fn tracked(&self, dir: &Path) -> Result<std::collections::HashSet<String>, CountUnknown> {
+        match self.run(dir, &["ls-files", "-z", "--full-name", "--", "."]) {
+            Err(e) => Err(CountUnknown::Git(e.code)),
+            Ok(out) if !out.success => Err(CountUnknown::LsFilesFailed),
+            Ok(out) => Ok(out
+                .stdout
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()),
+        }
+    }
+}
+
+fn measure(
+    questions: &dyn RepoQuestions,
+    dir: &Path,
+    located: Located,
+    scope: DirtyScope,
+) -> RepoState {
     let upstream_ref = upstream_ref(&located.common_dir);
     let upstream_short = upstream_ref
         .strip_prefix("refs/remotes/")
@@ -1155,66 +1279,12 @@ fn measure(git: &Git<'_>, dir: &Path, located: Located, scope: DirtyScope) -> Re
 
     let upstream = match &located.head {
         Probe::Unknown(r) => Probe::Unknown(r.clone()),
-        Probe::Measured(_) => {
-            let range = format!("{upstream_ref}...HEAD");
-            match git.run(dir, &["rev-list", "--count", "--left-right", &range]) {
-                Err(e) => Probe::Unknown(e.reason),
-                Ok(out) if !out.success => {
-                    if out.stderr.contains("unknown revision")
-                        || out.stderr.contains("bad revision")
-                    {
-                        Probe::Unknown(format!("no {upstream_short} ref"))
-                    } else {
-                        Probe::Unknown(format!("git rev-list failed: {}", first_line(&out.stderr)))
-                    }
-                }
-                Ok(out) => {
-                    let mut counts = out.stdout.split_whitespace().map(str::parse::<u64>);
-                    match (counts.next(), counts.next()) {
-                        (Some(Ok(behind)), Some(Ok(ahead))) => Probe::Measured(Upstream {
-                            name: upstream_short.clone(),
-                            behind,
-                            ahead,
-                        }),
-                        _ => Probe::Unknown("git rev-list printed no counts".to_string()),
-                    }
-                }
-            }
-        }
+        Probe::Measured(_) => questions.ahead_behind(dir, &upstream_ref, &upstream_short),
     };
 
     let as_of = fetch_age(&located, &upstream_ref);
 
-    // Tracked changes only, the cheapest status git offers: no untracked
-    // walk, no rename detection, no descent into submodules. `-z` porcelain
-    // paths are toplevel-relative and unquoted.
-    const STATUS: &[&str] = &[
-        "status",
-        "--porcelain",
-        "-z",
-        "--untracked-files=no",
-        "--no-renames",
-        "--ignore-submodules=all",
-    ];
-    let mut status_args: Vec<&str> = STATUS.to_vec();
-    if let DirtyScope::Subtree = scope {
-        status_args.extend(["--", "."]);
-    }
-    let changed: Probe<Vec<String>> = match git.run(dir, &status_args) {
-        Err(e) => Probe::Unknown(e.reason),
-        Ok(out) if !out.success => {
-            Probe::Unknown(format!("git status failed: {}", first_line(&out.stderr)))
-        }
-        // Each record is `XY <path>`.
-        Ok(out) => Probe::Measured(
-            out.stdout
-                .split('\0')
-                .filter_map(|r| r.get(3..))
-                .filter(|p| !p.is_empty())
-                .map(str::to_string)
-                .collect(),
-        ),
-    };
+    let changed = questions.changed(dir, scope);
     let dirty = match &changed {
         Probe::Measured(paths) => Probe::Measured(paths.len()),
         Probe::Unknown(r) => Probe::Unknown(r.clone()),
@@ -1548,6 +1618,15 @@ struct Git<'a> {
     deadline: Instant,
     spawner: crate::process_deadline::Spawner,
     dead: std::cell::RefCell<Option<GitError>>,
+    /// Test-only: child environment set (`Some`) or removed (`None`) after
+    /// the scrub, so the parity harness states every config variable its CLI
+    /// child sees instead of inheriting the test process's.
+    #[cfg(test)]
+    env: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
+    /// Test-only: total process-creation time of every run so far, so the
+    /// parity harness can time the CLI from after `spawn()` returns.
+    #[cfg(test)]
+    spawn_spent: std::cell::Cell<Duration>,
 }
 
 impl<'a> Git<'a> {
@@ -1576,7 +1655,18 @@ impl<'a> Git<'a> {
             deadline,
             spawner,
             dead: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            env: Vec::new(),
+            #[cfg(test)]
+            spawn_spent: std::cell::Cell::new(Duration::ZERO),
         }
+    }
+
+    /// This runner with `env` applied to every child after the scrub.
+    #[cfg(test)]
+    fn with_env(mut self, env: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>) -> Self {
+        self.env = env;
+        self
     }
 
     /// The error for a question the spent budget cut short: `code` says
@@ -1602,6 +1692,13 @@ impl<'a> Git<'a> {
             // `git status` otherwise refreshes and rewrites the index: this
             // probe never writes.
             .env("GIT_OPTIONAL_LOCKS", "0");
+        #[cfg(test)]
+        for (k, v) in &self.env {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
         cmd
     }
 
@@ -1651,6 +1748,8 @@ impl<'a> Git<'a> {
         }
         if let Some(d) = result.as_ref().ok().and_then(|r| r.spawn_elapsed) {
             span.record("spawn_ms", u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            #[cfg(test)]
+            self.spawn_spent.set(self.spawn_spent.get() + d);
         }
         drop(span);
         match result {
@@ -1705,6 +1804,14 @@ impl<'a> Git<'a> {
     }
 }
 
+/// The git2 back end of [`RepoQuestions`] and the harness that measures it
+/// against the CLI, token by token (plan
+/// `2026-10-24-served-corpus-probe-git2-parity-decides-whether-terminal-create-needs-a-process`,
+/// Phase 1). Test-only: nothing on the population changes until that plan's
+/// Phase 2 decides from these measurements.
+#[cfg(test)]
+mod git2_parity;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1713,9 +1820,21 @@ mod tests {
     use crate::provision_guard::test_support::assert_not_in_any_repo;
     use std::process::{Command, Stdio};
 
+    /// Ample for every fixture, so no CLI answer is a deadline UNKNOWN.
+    ///
+    /// Production `PROBE_BUDGET` is the 5 s wall a terminal spawn waits on,
+    /// and a loaded box can spend all of it creating processes (coord finding
+    /// `049b1203`: `linked_worktree` read `deadline: git probe budget 5s
+    /// spent`), so no test borrows it as an oracle. A test that means to
+    /// exercise a deadline passes its own short budget, and a test of the
+    /// production wall calls `probe()` and is named on an allowlist in
+    /// `no_test_borrows_the_production_probe_budget`. A test `git` that truly
+    /// hangs is still killed, at this deadline.
+    pub(super) const TEST_PROBE_BUDGET: Duration = Duration::from_secs(120);
+
     /// Run git in `dir` with no dependence on the user's global hooks or
     /// signing config.
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(super) fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -1779,7 +1898,7 @@ mod tests {
     }
 
     /// A committed checkout whose `.claude/` holds every bundled file verbatim.
-    fn checkout_with_bundle() -> tempfile::TempDir {
+    pub(super) fn checkout_with_bundle() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
         git(tmp.path(), &["init", "--quiet"]);
         for f in bundled_files() {
@@ -1795,8 +1914,8 @@ mod tests {
         tmp
     }
 
-    fn line_for(dir: &Path) -> String {
-        probe_with(dir, OsStr::new("git"), PROBE_BUDGET, None).render_line()
+    pub(super) fn line_for(dir: &Path) -> String {
+        probe_with(dir, OsStr::new("git"), TEST_PROBE_BUDGET, None).render_line()
     }
 
     fn provision_both(claude: &Path) {
@@ -2053,7 +2172,7 @@ mod tests {
     fn a_corpus_outside_its_toplevel_is_outside_work_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let elsewhere = tempfile::tempdir().expect("tempdir");
-        let git = Git::new(OsStr::new("git"), PROBE_BUDGET);
+        let git = Git::new(OsStr::new("git"), TEST_PROBE_BUDGET);
         let checkout = repo_at(elsewhere.path(), Probe::Measured(vec![]));
         assert_eq!(
             counts(&git, tmp.path(), &checkout),
@@ -2066,7 +2185,7 @@ mod tests {
         // Not a repository, so `git ls-files` exits non-zero.
         let tmp = tempfile::tempdir().expect("tempdir");
         assert_not_in_any_repo(tmp.path());
-        let git = Git::new(OsStr::new("git"), PROBE_BUDGET);
+        let git = Git::new(OsStr::new("git"), TEST_PROBE_BUDGET);
         let checkout = repo_at(tmp.path(), Probe::Unknown("git status failed".to_string()));
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         assert_eq!(
@@ -2082,7 +2201,7 @@ mod tests {
         let corpus = tmp.path().join(".claude");
 
         let nowhere = tmp.path().join("no-such-git");
-        let git = Git::new(nowhere.as_os_str(), PROBE_BUDGET);
+        let git = Git::new(nowhere.as_os_str(), TEST_PROBE_BUDGET);
         assert_eq!(
             counts(&git, &corpus, &checkout),
             "stamped-tracked=UNKNOWN(git-unavailable) dirty-bundle=0"
@@ -2146,7 +2265,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         let nowhere = tmp.path().join("no-such-git");
-        let line = probe_with(tmp.path(), nowhere.as_os_str(), PROBE_BUDGET, None).render_line();
+        let line =
+            probe_with(tmp.path(), nowhere.as_os_str(), TEST_PROBE_BUDGET, None).render_line();
         assert!(
             line.contains("[checkout: UNKNOWN (git unavailable)]"),
             "{line}"
@@ -2365,8 +2485,13 @@ mod tests {
         let body = "---\ndescription: canonical moved ahead of the build\n---\n# body\n";
         let corpus = canonical_corpus_with(name, body, CANON_SHA);
         let tmp = served_one("canonical", Some(CANON_SHA.get(..12).unwrap()), body);
-        let line =
-            probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, Some(&corpus)).render_line();
+        let line = probe_with(
+            tmp.path(),
+            OsStr::new("git"),
+            TEST_PROBE_BUDGET,
+            Some(&corpus),
+        )
+        .render_line();
         assert!(
             line.contains(&format!(
                 "[bundle: 0/{} identical-to-build {BUILD_SHA} stamped=1 stamped-tracked=n/a \
@@ -2382,8 +2507,13 @@ mod tests {
         let path = tmp.path().join(format!(".claude/commands/{name}.md"));
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{text}edited\n")).unwrap();
-        let line =
-            probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, Some(&corpus)).render_line();
+        let line = probe_with(
+            tmp.path(),
+            OsStr::new("git"),
+            TEST_PROBE_BUDGET,
+            Some(&corpus),
+        )
+        .render_line();
         assert!(
             line.contains("identical-to-source 0/1 unverifiable=0]"),
             "{line}"
@@ -2398,8 +2528,13 @@ mod tests {
         // different generation: identity is never inferred across snapshots.
         let corpus = canonical_corpus_with(name, body, CANON_SHA);
         let tmp = served_one("canonical", Some("0123456789ab"), body);
-        let line =
-            probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, Some(&corpus)).render_line();
+        let line = probe_with(
+            tmp.path(),
+            OsStr::new("git"),
+            TEST_PROBE_BUDGET,
+            Some(&corpus),
+        )
+        .render_line();
         assert!(line.contains("canonical@abcdef012345 1 fetched"), "{line}");
         assert!(
             line.contains("identical-to-source 0/0 unverifiable=1]"),
@@ -2407,7 +2542,7 @@ mod tests {
         );
 
         // With no snapshot loaded at all, the same file is unverifiable too.
-        let line = probe_with(tmp.path(), OsStr::new("git"), PROBE_BUDGET, None).render_line();
+        let line = probe_with(tmp.path(), OsStr::new("git"), TEST_PROBE_BUDGET, None).render_line();
         assert!(
             line.contains("served: canonical@unloaded 1, builtin 0"),
             "{line}"
@@ -3031,6 +3166,221 @@ mod tests {
     #[test]
     fn no_rendered_value_can_close_a_token_early() {
         assert_eq!(clean("a]b[c\nd"), "a)b(c d");
+    }
+
+    #[test]
+    fn the_test_budget_is_ample_and_the_production_budget_is_unchanged() {
+        assert_eq!(
+            PROBE_BUDGET,
+            Duration::from_secs(5),
+            "PROBE_BUDGET is the wall every terminal spawn waits on: changing it \
+             changes each spawn's worst case, so move this pin only with that decision"
+        );
+        assert_eq!(
+            TEST_PROBE_BUDGET,
+            Duration::from_secs(120),
+            "TEST_PROBE_BUDGET must stay ample: a short one turns every test that \
+             asks git for an answer into a deadline UNKNOWN on a loaded box \
+             (coord finding 049b1203)"
+        );
+    }
+
+    /// One use of the production probe budget (kind 1) or call of a
+    /// production probe entry point (kind 2), found by [`budget_hits`].
+    #[derive(Debug)]
+    struct BudgetHit {
+        file: &'static str,
+        line: usize,
+        func: String,
+        kind: u8,
+    }
+
+    fn is_ident(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// The name of the fn a CODE line (comments and literals already
+    /// removed) defines, if it defines one.
+    fn fn_named_on(code: &str) -> Option<String> {
+        let mut words = code.split_whitespace().skip_while(|word| {
+            matches!(
+                *word,
+                "pub" | "pub(crate)" | "pub(super)" | "async" | "const" | "unsafe"
+            )
+        });
+        if words.next()? != "fn" {
+            return None;
+        }
+        let name: String = words.next()?.chars().take_while(|c| is_ident(*c)).collect();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Whether `needle` occurs in `code` with an identifier boundary before
+    /// it and, when `bounded_after`, after it too.
+    fn has_token(code: &str, needle: &str, bounded_after: bool) -> bool {
+        code.match_indices(needle).any(|(at, _)| {
+            let before = code.get(..at).and_then(|head| head.chars().next_back());
+            let after = code
+                .get(at + needle.len()..)
+                .and_then(|tail| tail.chars().next());
+            !before.is_some_and(is_ident) && !(bounded_after && after.is_some_and(is_ident))
+        })
+    }
+
+    /// Every hit in `text` at or after line `from_line` (1-based), each
+    /// attributed to the innermost fn open on that line (`<module>` outside
+    /// every fn), plus the name of every fn seen from `from_line` on. The
+    /// text is read as CODE through the binary's one code-only lexer, so no
+    /// comment or literal (this scan's own patterns included) is ever a hit.
+    fn budget_hits(
+        file: &'static str,
+        text: &str,
+        from_line: usize,
+    ) -> (Vec<BudgetHit>, Vec<String>) {
+        use crate::process_helpers::code_lexer::{code_only_from, Lex};
+        const TOKEN: &str = "PROBE_BUDGET";
+        const ENTRY_CALLS: [&str; 3] = ["probe(", "probe_start(", "probe_async("];
+        let mut lex = Lex::Code;
+        let mut open: Vec<(String, usize)> = Vec::new();
+        let mut hits = Vec::new();
+        let mut fns = Vec::new();
+        for (index, raw) in text.lines().enumerate() {
+            let line = index + 1;
+            let indent = raw.len() - raw.trim_start().len();
+            let code = code_only_from(raw, &mut lex);
+            if let Some(name) = fn_named_on(code.trim()) {
+                open.retain(|(_, at)| *at < indent);
+                open.push((name.clone(), indent));
+                if line >= from_line {
+                    fns.push(name);
+                }
+            } else if code.trim() == "}" && open.last().is_some_and(|(_, at)| *at == indent) {
+                open.pop();
+                continue;
+            }
+            if line < from_line {
+                continue;
+            }
+            let func = open
+                .last()
+                .map_or_else(|| "<module>".to_string(), |(name, _)| name.clone());
+            if has_token(&code, TOKEN, true) {
+                hits.push(BudgetHit {
+                    file,
+                    line,
+                    func: func.clone(),
+                    kind: 1,
+                });
+            }
+            if ENTRY_CALLS.iter().any(|call| has_token(&code, call, false)) {
+                hits.push(BudgetHit {
+                    file,
+                    line,
+                    func,
+                    kind: 2,
+                });
+            }
+        }
+        (hits, fns)
+    }
+
+    /// The scan over the served-corpus test code: `served_corpus` (its own
+    /// text, from the `mod tests {` line on) and `git2_parity.rs` whole.
+    fn scan_served_corpus_tests(served_corpus: &str) -> (Vec<BudgetHit>, Vec<String>) {
+        let from_line = served_corpus
+            .lines()
+            .position(|line| line == "mod tests {")
+            .expect("served_corpus.rs has a `mod tests {` line")
+            + 1;
+        let (mut hits, mut fns) = budget_hits("served_corpus.rs", served_corpus, from_line);
+        let (parity_hits, parity_fns) = budget_hits(
+            "served_corpus/git2_parity.rs",
+            include_str!("served_corpus/git2_parity.rs"),
+            1,
+        );
+        hits.extend(parity_hits);
+        fns.extend(parity_fns);
+        (hits, fns)
+    }
+
+    /// Every hit no allowlist holds, as `file:line (fn)`.
+    fn budget_offenders(hits: &[BudgetHit]) -> Vec<String> {
+        // Kind 1: the production budget is the unit under test.
+        const PRODUCTION_BUDGET_ALLOWED: [&str; 2] = [
+            "probe_returns_inside_its_wall",
+            "the_test_budget_is_ample_and_the_production_budget_is_unchanged",
+        ];
+        // Kind 2: the production entry point, its wall or its memo is the unit
+        // under test (`memo_agrees_within_window` reaches the memo only through
+        // `probe()`).
+        const PRODUCTION_ENTRY_ALLOWED: [&str; 2] =
+            ["memo_agrees_within_window", "probe_returns_inside_its_wall"];
+        hits.iter()
+            .filter(|hit| {
+                let allowed = if hit.kind == 1 {
+                    PRODUCTION_BUDGET_ALLOWED
+                } else {
+                    PRODUCTION_ENTRY_ALLOWED
+                };
+                !allowed.contains(&hit.func.as_str())
+            })
+            .map(|hit| format!("{}:{} ({})", hit.file, hit.line, hit.func))
+            .collect()
+    }
+
+    /// Finding 049b1203: `line_for` probed with the production 5 s budget, and
+    /// a loaded box spent it creating processes. No served-corpus test may
+    /// borrow that budget, or reach it through a production entry point,
+    /// unless an allowlist below names it as the unit under test.
+    #[test]
+    fn no_test_borrows_the_production_probe_budget() {
+        let served_corpus = include_str!("served_corpus.rs");
+        let (hits, fns) = scan_served_corpus_tests(served_corpus);
+        let offenders = budget_offenders(&hits);
+        assert!(
+            offenders.is_empty(),
+            "these served-corpus tests use the production probe budget or call a \
+             production probe entry point; under load that 5 s can be spent creating \
+             processes, and the test then reads a deadline UNKNOWN (coord finding \
+             049b1203). Use `TEST_PROBE_BUDGET`, or an explicit short budget for a test \
+             of the deadline itself; only a test OF the production wall belongs on an \
+             allowlist in this test:\n{}",
+            offenders.join("\n")
+        );
+
+        // Vacuity: the scan read both files and its matcher can match.
+        for name in ["line_for", "parity_git"] {
+            assert!(
+                fns.iter().any(|f| f == name),
+                "the scan never saw `fn {name}`"
+            );
+        }
+        assert!(
+            hits.iter()
+                .any(|hit| hit.kind == 1 && hit.func == "probe_returns_inside_its_wall"),
+            "the scan found no allowlisted use of the production budget, so it reads nothing"
+        );
+        assert!(
+            hits.iter()
+                .any(|hit| hit.kind == 2 && hit.func == "memo_agrees_within_window"),
+            "the scan found no allowlisted production entry call, so it reads nothing"
+        );
+
+        // Negative control: the exact regression must go red.
+        let ample = concat!("probe_with(dir, OsStr::new(\"git\"), TEST_", "PROBE_BUDGET");
+        let production = concat!("probe_with(dir, OsStr::new(\"git\"), ", "PROBE_BUDGET");
+        assert_eq!(
+            served_corpus.matches(ample).count(),
+            1,
+            "the negative control's search string must name `line_for`'s budget exactly once"
+        );
+        let mutant = served_corpus.replacen(ample, production, 1);
+        assert_ne!(mutant, served_corpus);
+        let mutant_offenders = budget_offenders(&scan_served_corpus_tests(&mutant).0);
+        assert!(
+            mutant_offenders.iter().any(|o| o.ends_with("(line_for)")),
+            "a `line_for` that borrows the production budget was not reported: {mutant_offenders:?}"
+        );
     }
 }
 

@@ -3,15 +3,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   computeFrontendProvenance,
   computeRustSrcHash,
   foldLines,
+  isEntryScript,
   frontendInputs,
   unignoredPaths,
   verifyFrontend,
@@ -174,6 +175,59 @@ test("rust half: match, then mismatch after an uncommitted .rs edit; absent expe
     assert.equal(computeRustSrcHash(dir), h);
     assert.equal(verifyRust(dir, {}).verdict, "unknown");
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the CLI runs when invoked through a symlinked directory, not a silent exit 0", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "prov-link-"));
+  const link = path.join(dir, "linked-scripts");
+  try {
+    // a junction on Windows needs no privilege; elsewhere the type is ignored
+    symlinkSync(path.resolve(here, ".."), link, "junction");
+    let status = 0;
+    let stderr = "";
+    try {
+      execFileSync(process.execPath, [path.join(link, "frontend-provenance.mjs")], { stdio: "pipe" });
+    } catch (e) {
+      status = e.status;
+      stderr = String(e.stderr);
+    }
+    // no arguments: the CLI answers usage (64), which only a run CLI can do
+    assert.equal(status, 64);
+    assert.match(stderr, /usage: frontend-provenance\.mjs/);
+  } finally {
+    // drop the link itself first: the recursive remove must never walk into
+    // the checkout's own scripts/ through it
+    try {
+      unlinkSync(link);
+    } catch {
+      // never created
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isEntryScript: a linked argv[1] matches the realpath url and the link url; others do not", () => {
+  const self = realpathSync(path.resolve(here, "../frontend-provenance.mjs"));
+  const url = pathToFileURL(self).href;
+  const dir = mkdtempSync(path.join(os.tmpdir(), "prov-entry-"));
+  const link = path.join(dir, "linked-scripts");
+  try {
+    symlinkSync(path.dirname(self), link, "junction");
+    const viaLink = path.join(link, "frontend-provenance.mjs");
+    assert.equal(isEntryScript(viaLink, url), true); // the realpath branch
+    // --preserve-symlinks-main keeps the link path in import.meta.url
+    assert.equal(isEntryScript(viaLink, pathToFileURL(viaLink).href), true);
+    assert.equal(isEntryScript(path.join(here, "frontend-provenance.test.mjs"), url), false);
+    assert.equal(isEntryScript(path.join(dir, "absent.mjs"), url), false);
+    assert.equal(isEntryScript(undefined, url), false);
+  } finally {
+    try {
+      unlinkSync(link);
+    } catch {
+      // never created
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });

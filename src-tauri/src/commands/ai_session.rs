@@ -576,7 +576,7 @@ pub async fn create_ai_session(
         // Create an AiSessionContext so output events include the taskRunId.
         // Without this, emit_ai_output would emit events with taskRunId=null
         // and the frontend would be unable to filter them.
-        let session_ctx = AiSessionContext::setup(&trid, &name_for_ctx);
+        let session_ctx = AiSessionContext::for_session(&trid, &name_for_ctx);
 
         // Pin the Claude CLI session id to the task_run_id on this fresh launch
         // (Phase 3, restart resilience). This makes the on-disk transcript land
@@ -1353,26 +1353,53 @@ pub async fn commit_session_progress(
 /// mid-merge. Called by `useCommitState` on mount and on a 30 s interval per
 /// tab.
 ///
-/// All errors collapse to `success: false` with the inner status code +
-/// message in `message`. The `data` field carries the `CommitState` JSON
-/// blob.
+/// Gated by the background-work verdict: the tracker read (no `git`) always
+/// runs, and [`crate::mcp::ai_session::poll_commit_state`] decides whether the
+/// `git` probe does. Under memory pressure the answer may be the last known
+/// state with `stale: true`, or — with no recent one — `success: false`
+/// (UNKNOWN), never a fresh-looking guess.
+///
+/// All errors collapse to `success: false` with the inner message in
+/// `message`. The `data` field carries the `CommitState` JSON blob.
 #[tauri::command]
 pub async fn get_session_commit_state(
     app: tauri::AppHandle,
     task_run_id: String,
 ) -> Result<CommandResponse, String> {
-    use crate::mcp::ai_session::session_commit_state_inner;
-    match session_commit_state_inner(&app, &task_run_id).await {
+    use crate::mcp::ai_session::{
+        commit_state_poll_ctx, poll_commit_state, probe_commit_state, session_touched_files,
+    };
+
+    let failed = |msg: String| CommandResponse {
+        success: false,
+        message: Some(msg),
+        data: None,
+    };
+    let files = match session_touched_files(&app, &task_run_id).await {
+        Ok(files) => files,
+        Err((_status, msg)) => return Ok(failed(msg)),
+    };
+    let verdict = crate::resource_guard::background_work_verdict();
+    match poll_commit_state(
+        &verdict,
+        &commit_state_poll_ctx(),
+        &task_run_id,
+        files,
+        crate::git_status_subset::now_ms(),
+        probe_commit_state,
+    )
+    .await
+    {
         Ok(state) => Ok(CommandResponse {
             success: true,
-            message: None,
+            message: state.stale.then(|| {
+                "Last known commit state, not a fresh one — the probe was skipped under \
+                 memory pressure."
+                    .to_string()
+            }),
             data: Some(serde_json::to_value(&state).unwrap_or_default()),
         }),
-        Err((_status, msg)) => Ok(CommandResponse {
-            success: false,
-            message: Some(msg),
-            data: None,
-        }),
+        Err(msg) => Ok(failed(msg)),
     }
 }
 
@@ -1472,35 +1499,6 @@ fn honest_summary_marker(turns_covered: usize) -> String {
 /// parsed turns the summary was built from.
 fn build_honest_summary_prompt(replay_prompt: &str, turns_covered: usize) -> String {
     format!("{}{}", honest_summary_marker(turns_covered), replay_prompt)
-}
-
-/// Does an on-disk Claude transcript exist for `(working_dir, cli_session_id)`?
-///
-/// The chat path pins the CLI session id to the `task_run_id` (see
-/// `create_ai_session`), so the transcript lands at
-/// `<config_dir>/projects/<encoded(working_dir)>/<cli_session_id>.jsonl`. When
-/// it exists we can resume LOSSLESSLY via `--resume <cli_session_id>` and skip
-/// the lossy output_log summary entirely. We probe every discovered Claude
-/// config dir (multi-account installs) and the resolved effective dir.
-fn transcript_exists_for(working_dir: &str, cli_session_id: &str) -> bool {
-    use crate::terminal::transcript;
-
-    // The effective config dir for the active account, plus all discovered
-    // config dirs (multi-account). Any hit means the transcript is resumable.
-    let mut config_dirs: Vec<std::path::PathBuf> = transcript::find_claude_config_dirs();
-    let (effective_config_dir, _config_dir_source) = crate::ai_provider::get_effective_config_dir(
-        &crate::settings::get_ai_settings().claude_cli,
-    );
-    if let Some(eff) = effective_config_dir {
-        let p = std::path::PathBuf::from(eff);
-        if !config_dirs.iter().any(|d| d == &p) {
-            config_dirs.push(p);
-        }
-    }
-
-    config_dirs
-        .iter()
-        .any(|cfg| transcript::session_transcript_path(cfg, working_dir, cli_session_id).exists())
 }
 
 /// Re-acquire the coord `kind=worktree` claim(s) for a resumed chat session and
@@ -1606,6 +1604,7 @@ async fn reacquire_and_restore_session_worktree(
         edit_siblings: &edit_siblings,
         // An interactive spawn has a user waiting: no retry budget.
         transport_retry: std::time::Duration::ZERO,
+        continuation_gate_id: None,
     })
     .await
     {
@@ -1956,21 +1955,27 @@ pub async fn resume_ai_sessions(
         // transcript-keyed `--resume` lossless AND keeps the session's coord
         // digital-twin tools: re-provision coord-mcp there (re-mint evicts the
         // stale nonce and rewrites `.mcp.json` for the respawned CLI).
-        let working_dir = workdir_override.clone().unwrap_or_else(|| {
-            match crate::mcp::backend_relay::existing_relay_session_workdir(&task_run_id) {
+        //
+        // A `match` rather than `unwrap_or_else`: the provisioning pass blocks
+        // (secure-store read, keychain fallback), so it runs on the blocking
+        // pool and is awaited, which a closure cannot do.
+        let working_dir = match workdir_override.clone() {
+            Some(dir) => dir,
+            None => match crate::mcp::backend_relay::existing_relay_session_workdir(&task_run_id) {
                 Some(relay_dir) => {
-                    crate::coord_mcp::provision_coord_mcp_for_session(
+                    crate::coord_mcp::provision_coord_mcp_for_session_off_worker(
                         &relay_dir,
                         Some(my_port),
                         None,
-                    );
+                    )
+                    .await;
                     relay_dir
                 }
                 None => std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|_| ".".to_string()),
-            }
-        });
+            },
+        };
 
         // ── (B) Prefer lossless `--resume`; honestly label the summary ─────
         // The chat path pins the CLI session id to the task_run_id, so an
@@ -1979,7 +1984,50 @@ pub async fn resume_ai_sessions(
         // output_log summary entirely. Only when no transcript exists do we
         // fall back to `build_replay_prompt` — and we LABEL it honestly so the
         // operator/agent knows earlier context may be missing.
-        let can_full_resume = transcript_exists_for(&working_dir, &task_run_id);
+        //
+        // A `--resume` finds its conversation only under the account that
+        // wrote it, so the resumed session runs under THAT account (pinned),
+        // or under the ambient default when that is where the transcript is —
+        // never a fresh pick, which would usually land on another account and
+        // find nothing. A transcript whose account cannot authenticate is
+        // treated as not resumable, so the replay summary is sent instead.
+        // Every discovered config dir (multi-account) plus the effective dir
+        // for the active account is searched.
+        let (can_full_resume, resume_account, resume_inherit_ambient) = {
+            // Blocking (a config-dir sweep, canonicalize, credential reads and,
+            // on macOS, the `security` subprocess): off the async worker.
+            let probe_dir = working_dir.clone();
+            let probe_id = task_run_id.clone();
+            let decision = spawn_blocking_tracked(move || {
+                let cli = crate::settings::get_ai_settings().claude_cli;
+                // The dir a no-choice spawn would run under, never the shared
+                // resolved dir a sibling's pick may have just rewritten.
+                let (effective_config_dir, _config_dir_source) =
+                    crate::ai_provider::get_effective_config_dir_for(&cli, None);
+                crate::terminal::transcript::resume_account_on_this_machine(
+                    effective_config_dir.as_deref(),
+                    &probe_dir,
+                    &probe_id,
+                    &cli,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                crate::terminal::transcript::ResumeAccount::NotResumable {
+                    reason: format!("the resume-account probe task failed: {e}"),
+                }
+            });
+            match decision.into_session_account() {
+                Ok((account, inherit_ambient)) => (true, account, inherit_ambient),
+                Err(reason) => {
+                    info!(
+                        "AI session resume: {} cannot resume losslessly ({}) — using the replay summary",
+                        task_run_id, reason
+                    );
+                    (false, None, false)
+                }
+            }
+        };
 
         // The replay prompt is only used on the summary fallback. When we have
         // a full transcript we send NO initial prompt (the --resume restores
@@ -2088,7 +2136,10 @@ pub async fn resume_ai_sessions(
             .and_then(crate::claude_session::coord_register::AgentLogEmitter::start);
 
         let joined = spawn_blocking_tracked(move || -> Result<(), ResumeSpawnFailure> {
-            let session_ctx = AiSessionContext::setup(&trid, &name_for_ctx);
+            let mut session_ctx = AiSessionContext::for_session(&trid, &name_for_ctx);
+            // A lossless resume runs under the transcript's account (see (B)).
+            session_ctx.account = resume_account;
+            session_ctx.inherit_ambient_account = resume_inherit_ambient;
 
             // Pin/resume the CLI session id to the task_run_id. `is_resume` is
             // true ONLY when an on-disk transcript exists (→ `--resume`); else

@@ -40,6 +40,7 @@ import {
   scrollbackTail,
 } from "./terminalScrollbackParams";
 import { PASTE_TEXT_INVALID, WRITE_TEXT_INVALID, requireTextPayload } from "./terminalTextPayload";
+import { takeSourceVerdict, terminalWriteArgs, type WriteSource } from "./terminalWrite";
 import {
   buildWriteFailure,
   readClipboardForPaste,
@@ -69,6 +70,11 @@ import {
 import { declarePaneTier } from "./terminalVisibilityTiers";
 import { PaneVisibilityService, mountBootstrapPlan } from "./paneVisibilityService";
 import { setWebglSlotVisible } from "./backends/webglContextLru";
+import {
+  shellMarksSink,
+  type ShellIntegrationEvent,
+  type ShellMarksSink,
+} from "./shellIntegrationEvents";
 import { describeThrown } from "@/lib/utils";
 
 export type { TerminalWriteResult } from "./terminalWriteResult";
@@ -81,8 +87,11 @@ export interface TerminalInstanceHandle {
    * NOT throw, and it does NOT silently succeed on a dead terminal. Callers
    * that don't care may ignore the promise; the ones that report to an
    * operator or an automation client must not.
+   *
+   * `source` declares who is writing (see `terminalWrite.ts`): the runner
+   * counts only `keyboard` and `operator_action` as a person at the keyboard.
    */
-  writeToTerminal: (text: string) => Promise<TerminalWriteResult>;
+  writeToTerminal: (text: string, source: WriteSource) => Promise<TerminalWriteResult>;
   /**
    * Write raw output data directly to the terminal display without sending to the PTY.
    * Used for replaying saved scrollback buffers on session restore.
@@ -96,13 +105,7 @@ export interface TerminalInstanceHandle {
   focus: () => void;
 }
 
-export type ShellIntegrationEvent =
-  | { type: "prompt_start" }
-  | { type: "command_ready" }
-  | { type: "command_execute" }
-  | { type: "command_done"; exitCode: number }
-  | { type: "command_line"; command: string }
-  | { type: "cwd"; path: string };
+export type { ShellIntegrationEvent } from "./shellIntegrationEvents";
 
 interface TerminalInstanceProps {
   terminalId: string;
@@ -151,17 +154,6 @@ interface TerminalInstanceProps {
 // `@qontinui/shared-types/tauri-events` — generated from the canonical Rust
 // structs in `qontinui-schemas/rust/src/terminal.rs`. Future serde renames
 // will break this file at compile time instead of silently dropping events.
-
-/** Encode a Uint8Array to base64 without stack overflow on large buffers. */
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const CHUNK = 8192;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
 
 const encoder = new TextEncoder();
 
@@ -333,6 +325,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
      * cost far more than the throttling saves.
      */
     const paneServiceRef = useRef<PaneVisibilityService | null>(null);
+    /** This mount's shell-marks sink, for the `visible`-prop effect (see `resumed`). */
+    const shellMarksRef = useRef<ShellMarksSink | null>(null);
     const visibleRef = useRef(visible);
     visibleRef.current = visible;
 
@@ -430,7 +424,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
      * about it.
      */
     const writePty = useCallback(
-      async (text: string): Promise<TerminalWriteResult> => {
+      async (text: string, source: WriteSource): Promise<TerminalWriteResult> => {
         const exit = exitedRef.current;
         if (exit) {
           if (!refusalNoticeShownRef.current) {
@@ -446,7 +440,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
         const bytes = encoder.encode(text);
         try {
-          await invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) });
+          await invoke("terminal_write", terminalWriteArgs(terminalId, bytes, source));
           return { success: true, bytes: bytes.length };
         } catch (err) {
           return buildWriteFailure(terminalId, exitedRef.current, err);
@@ -464,7 +458,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
     useImperativeHandle(ref, () => ({
       getSelection: () => backendRef.current?.getSelection() ?? "",
       hasSelection: () => backendRef.current?.hasSelection() ?? false,
-      writeToTerminal: (text: string) => writePtyRef.current(text),
+      writeToTerminal: (text: string, source: WriteSource) => writePtyRef.current(text, source),
       writeToDisplay: (data: string) => {
         backendRef.current?.write(data);
       },
@@ -573,13 +567,30 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       // bytes it wrote: an unacked remainder above the runner's Low watermark
       // wedges a paused emission gate for good (see `ackedWriteQueue.ts`).
       const ackQueue = new AckedWriteQueue(renderAck, sendAck);
+      // Shell integration for this mount (`shellIntegrationEvents.ts`). Output
+      // this window loses (a chunk dropped while hidden, a ring overrun, a
+      // spliced resync) and this mount's end each tell the page's handler the
+      // pane's prompt-state marks are no longer current; a loss is reported a
+      // second time behind xterm's write queue, which parses asynchronously.
+      const shellMarks = shellMarksSink(
+        () => onShellIntegrationRef.current,
+        (cb) => {
+          const b = backendRef.current;
+          if (b) b.write(new Uint8Array(0), cb);
+          else cb();
+        },
+      );
+      shellMarksRef.current = shellMarks;
       // The hooks close over `paneService` (declared further down). They only
       // run once a chunk arrives, which is after the handler is registered,
       // and that is after `paneService` exists.
       const stream = new PaneOutputStream(ackQueue, {
         isPaused: () => paneService.paused,
         hasBackend: () => backendRef.current !== null,
-        noteMissedOutput: (end) => paneService.noteMissedOutput(end),
+        noteMissedOutput: (end) => {
+          paneService.noteMissedOutput(end);
+          shellMarks.outputDropped();
+        },
         requestResync: () => void resyncFromRing(),
         scheduleFlush: () => scheduleFlush(),
       });
@@ -714,6 +725,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         noteRingReplay,
         noteResynced: (through) => paneService.noteResynced(through),
         noteResyncFailed: () => paneService.noteResyncFailed(),
+        outputLost: () => shellMarks.outputLost(),
         flushStaged: () => flushCoalesced(),
         flowReset,
         warn: (message, error) =>
@@ -965,6 +977,15 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
         backendRef.current = backend;
 
+        // OSC 633 shell integration. Registered BEFORE anything is written, in
+        // replay mode: the mount's ring replay (and the chunks drained behind
+        // it) are parsed only for their prompt-state marks, summarised once
+        // that parse is done (`endReplay`, below) — the ring is contiguous with
+        // the live stream, so its last 633;A/C is current. Its E/D/cwd are
+        // history and are not re-reported.
+        disposables.push(backend.onOsc633((data) => shellMarks.osc633(data)));
+        shellMarks.beginReplay();
+
         // Register file path link provider (backend-agnostic)
         disposables.push(
           backend.registerLinkProvider(
@@ -1065,6 +1086,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // listener would otherwise write the same text a second time (see
           // `pasteChord.ts`).
           if (claimPasteChord(event)) {
+            // Judged now, while the chord is being handled: the clipboard
+            // read awaits, and a gesture landing during it must not decide
+            // who pasted (`terminalWrite.ts`).
+            const verdict = takeSourceVerdict("keyboard");
             readClipboard()
               .then((text) => {
                 if (text) {
@@ -1075,7 +1100,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // vim, fzf). See `preparePaste.ts`.
                   const prepared = preparePasteData(text, backend.bracketedPasteMode);
                   const bytes = encoder.encode(prepared);
-                  invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) }).catch(
+                  invoke("terminal_write", terminalWriteArgs(terminalId, bytes, verdict)).catch(
                     () => {},
                   );
                 }
@@ -1182,13 +1207,17 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             return;
           }
           // No selection → paste, mirroring the Ctrl+V path (bracketed-paste +
-          // newline normalization; see `preparePaste.ts`).
+          // newline normalization; see `preparePaste.ts`), and judged now for
+          // the same reason.
+          const verdict = takeSourceVerdict("keyboard");
           readClipboard()
             .then((text) => {
               if (!text) return;
               const prepared = preparePasteData(text, b.bracketedPasteMode);
               const bytes = encoder.encode(prepared);
-              invoke("terminal_write", { terminalId, data: uint8ToBase64(bytes) }).catch(() => {});
+              invoke("terminal_write", terminalWriteArgs(terminalId, bytes, verdict)).catch(
+                () => {},
+              );
             })
             .catch((err: unknown) => {
               // contextmenu is preventDefaulted above, so no native paste
@@ -1228,10 +1257,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
             if (!isOwnedRef.current) return; // owner-gated stdin (Phase 1)
             const bytes = encoder.encode(data);
-            invoke("terminal_write", {
-              terminalId,
-              data: uint8ToBase64(bytes),
-            }).catch(() => {});
+            invoke("terminal_write", terminalWriteArgs(terminalId, bytes, "keyboard")).catch(
+              () => {},
+            );
           }),
         );
 
@@ -1243,10 +1271,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             for (let i = 0; i < data.length; i++) {
               bytes[i] = data.charCodeAt(i);
             }
-            invoke("terminal_write", {
-              terminalId,
-              data: uint8ToBase64(bytes),
-            }).catch(() => {});
+            invoke("terminal_write", terminalWriteArgs(terminalId, bytes, "keyboard")).catch(
+              () => {},
+            );
           }),
         );
 
@@ -1310,6 +1337,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // of any live chunk.
         bytesReceivedRef.current += stream.drainPending();
         flushCoalesced();
+        // Everything written so far is the replay; once xterm has parsed it,
+        // report the marks it ends in and go live.
+        backend.write(new Uint8Array(0), () => shellMarks.endReplay());
 
         // Wait for the container to have non-zero dimensions before
         // fitting. On fast initial mount the layout is already done; on
@@ -1468,7 +1498,13 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // the paint shows them, they are skipped; if not, they are replayed
           // from the ring (a resync), unless the snapshot proves there were
           // none.
-          const behind = stream.lateAttachSettled(lateAttachPaint.painted, lateAttachPaint.offset);
+          const { behind, skipped } = stream.lateAttachSettled(
+            lateAttachPaint.painted,
+            lateAttachPaint.offset,
+          );
+          // Bytes the paint showed but this pane never parsed: their marks
+          // (a 633;C among them) are lost, so the replay's are not current.
+          if (skipped > 0) shellMarks.outputLost();
           if (behind > 0) {
             console.warn(
               `[Terminal ${terminalId}] reconnect paint is ${behind} bytes behind the mount ring; replaying them from the paint`,
@@ -1534,25 +1570,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // `visible` effect below ran before the backend existed, so a pane
         // that mounted hidden would otherwise outrank a watched one.
         setWebglSlotVisible(terminalId, visibleRef.current);
-
-        // OSC 633 shell integration handler
-        disposables.push(
-          backend.onOsc633((data) => {
-            const cb = onShellIntegrationRef.current;
-            if (!cb) return;
-            if (data === "A") cb({ type: "prompt_start" });
-            else if (data === "B") cb({ type: "command_ready" });
-            else if (data === "C") cb({ type: "command_execute" });
-            else if (data.startsWith("D")) {
-              const code = parseInt(data.slice(2), 10);
-              cb({ type: "command_done", exitCode: isNaN(code) ? 0 : code });
-            } else if (data.startsWith("E;")) {
-              cb({ type: "command_line", command: data.slice(2).replace(/\\x3b/g, ";") });
-            } else if (data.startsWith("P;Cwd=")) {
-              cb({ type: "cwd", path: data.slice(6) });
-            }
-          }),
-        );
       })().catch((err) => {
         // The init IIFE used to be fire-and-forget. Anything it threw —
         // `createTerminalBackend` rejecting on WASM/WebGL, a link-provider or
@@ -1572,6 +1589,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // bytes reach the (about-to-be-disposed) backend rather than being
         // dropped. Harmless if nothing is staged.
         if (flushScheduled) flushCoalesced();
+        // This mount no longer parses the pane's output. The next mount
+        // re-derives the marks from its ring replay (replay mode, above).
+        shellMarks.unmounted();
+        if (shellMarksRef.current === shellMarks) shellMarksRef.current = null;
         // Stops the ack timer + observer and hands acking back to the page tap.
         paneService.dispose();
         if (paneServiceRef.current === paneService) paneServiceRef.current = null;
@@ -1693,7 +1714,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // text "Enter" / "[object Object]", reported as success. See the
                   // header of `./terminalKeySequence.ts`.
                   const { keys } = args as { keys?: unknown };
-                  return throwIfWriteFailed(await writePtyRef.current(toPtySequence(keys)));
+                  return throwIfWriteFailed(
+                    await writePtyRef.current(toPtySequence(keys), "ui_bridge_action"),
+                  );
                 },
                 { valuesCheckedBy: "handler" },
               ),
@@ -1738,7 +1761,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // valid falsy string `"0"` into the bargain.
                   const { text } = args as { text?: unknown };
                   const value = requireTextPayload(text, WRITE_TEXT_INVALID, "writeToTerminal");
-                  return throwIfWriteFailed(await writePtyRef.current(value));
+                  return throwIfWriteFailed(await writePtyRef.current(value, "ui_bridge_action"));
                 },
                 { valuesCheckedBy: "handler" },
               ),
@@ -1777,7 +1800,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   text,
                   backendRef.current?.bracketedPasteMode ?? false,
                 );
-                return throwIfWriteFailed(await writePtyRef.current(prepared));
+                return throwIfWriteFailed(await writePtyRef.current(prepared, "ui_bridge_action"));
               },
             },
             pasteText: {
@@ -1822,7 +1845,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                   // Same envelope as sendKeys / writeToTerminal: this is an
                   // automation surface, so a write that reached no process must
                   // not answer `success: true`.
-                  return throwIfWriteFailed(await writePtyRef.current(prepared));
+                  return throwIfWriteFailed(
+                    await writePtyRef.current(prepared, "ui_bridge_action"),
+                  );
                 },
                 { valuesCheckedBy: "handler" },
               ),
@@ -1937,6 +1962,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
      * WebGL context (ghostty is Canvas 2D).
      */
     useEffect(() => {
+      // Shown: writes resume here (the reveal resync first), so a drop clear
+      // queued while hidden no longer sits behind everything written. Told
+      // before the pane service starts them.
+      if (visible) shellMarksRef.current?.resumed();
       paneServiceRef.current?.setVisible(visible);
       setWebglSlotVisible(terminalId, visible);
     }, [visible, terminalId]);

@@ -9,11 +9,11 @@ use tracing::{debug, info, warn};
 
 use crate::commands::CommandResponse;
 use crate::error::AppError;
-use crate::session::pane_store::{PaneKey, PaneSessionStore};
+use crate::session::pane_store::{PaneKey, PaneSessionStore, TerminalCoordBinding};
 use crate::session::session_lifecycle_store::{
     CloseOutcome, SessionLifecycleStore, TerminalSessionRecord,
 };
-use crate::session::{Intent, SessionKind, SessionRegistry};
+use crate::session::{Intent, ResumePin, SessionKind, SessionRegistry};
 use crate::terminal::visibility::VisibilityTier;
 use crate::terminal::{strip_ansi, TerminalManager};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -32,6 +32,301 @@ pub(crate) mod coord_wiring;
 fn intent_sharing_from_settings() -> (bool, Option<bool>) {
     let perf = crate::settings::get_performance_settings();
     (perf.share_terminal_output, perf.redact_terminal_secrets)
+}
+
+/// The coord binding an ADOPTED holder pane should resume: the one recorded
+/// for this same terminal before the last runner let go of it.
+pub(crate) fn adoption_prior_binding(
+    pane_store: &PaneSessionStore,
+    terminal_id: &str,
+) -> Option<TerminalCoordBinding> {
+    pane_store.get_terminal(terminal_id)
+}
+
+/// The intent an adopted pane's coord row is resumed with: the recorded
+/// binding's tenant, repo, work unit and topic, plus what the adopted session
+/// itself knows (title, working dir) and the current sharing posture.
+pub(crate) fn adoption_intent(
+    binding: &TerminalCoordBinding,
+    title: &str,
+    working_dir: &str,
+    (share_output, redact_secrets): (bool, Option<bool>),
+) -> Intent {
+    Intent {
+        kind: SessionKind::TerminalShell,
+        purpose: Some(title.to_string())
+            .filter(|t| t.trim().len() >= 3)
+            .unwrap_or_else(|| "Terminal shell session".to_string()),
+        repo: binding.repo.clone(),
+        branch: None,
+        work_unit_slug: binding.work_unit_slug.clone(),
+        plan_slug: None,
+        correlation_topic: binding.correlation_topic.clone(),
+        page_id: None,
+        declared_paths: Some(working_dir.to_string())
+            .filter(|w| !w.is_empty())
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .collect(),
+        share_output,
+        redact_secrets,
+        tenant_id: binding.tenant_id,
+    }
+}
+
+/// Re-attach an adopted holder pane to its coord session (D8): resume the row
+/// the terminal's recorded binding names, with that binding's intent
+/// ([`adoption_intent`]), through `resume` (production:
+/// [`SessionRegistry::resume_external`]), then `wire` it (production:
+/// [`coord_wiring::bind_registered_coord_session`]) — so the row stays `active` across the restart, in
+/// its own tenant, and the pane's eventual real exit closes it. A pane with no
+/// binding (it was never registered, or predates it) is left unbound and
+/// logged. Returns the bound coord id.
+pub(crate) fn rebind_adopted_coord_session(
+    session: &crate::terminal::session::TerminalSession,
+    pane_store: &PaneSessionStore,
+    sharing: (bool, Option<bool>),
+    resume: impl FnOnce(uuid::Uuid, Intent) -> Result<uuid::Uuid, String>,
+    wire: impl FnOnce(uuid::Uuid, &coord_wiring::CoordBindingIntent),
+) -> Option<uuid::Uuid> {
+    let Some(prior) = adoption_prior_binding(pane_store, session.id()) else {
+        info!(
+            terminal_id = %session.id(),
+            "adoption: no coord session recorded for this terminal — the adopted pane is left \
+             without a coord row"
+        );
+        return None;
+    };
+    let intent = adoption_intent(&prior, &session.title(), session.working_dir(), sharing);
+    match resume(prior.coord_id, intent) {
+        Ok(coord_id) => {
+            wire(
+                coord_id,
+                &coord_wiring::CoordBindingIntent::from_binding(&prior),
+            );
+            info!(
+                terminal_id = %session.id(),
+                prior_coord_session = %prior.coord_id,
+                coord_session = %coord_id,
+                tenant = ?prior.tenant_id,
+                resumed = coord_id == prior.coord_id,
+                "adoption: coord session re-bound to the adopted pane"
+            );
+            Some(coord_id)
+        }
+        Err(e) => {
+            warn!(
+                terminal_id = %session.id(),
+                prior_coord_session = %prior.coord_id,
+                error = %e,
+                "adoption: coord session resume failed — the adopted pane is left without a \
+                 coord row"
+            );
+            None
+        }
+    }
+}
+
+/// How long [`rebind_adopted_terminal`] waits for `setup()` to manage the
+/// `SessionRegistry` before it gives the rebind up. The boot sweep starts in
+/// `setup()` well before the registry is managed, so a fast census can adopt a
+/// pane first. The rebind runs on its own thread, off the sweep's settle path
+/// (`holder_boot_sweep::spawn_adoption_rebind`), so neither this wait nor the
+/// resume probe after it is a term of `holder_boot_sweep::RESTORE_WAIT`.
+const ADOPTION_REGISTRY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Wait (bounded by `bound`, polling) until `ready` answers true. Returns
+/// whether it did.
+fn wait_until(bound: std::time::Duration, ready: impl Fn() -> bool) -> bool {
+    let end = std::time::Instant::now() + bound;
+    loop {
+        if ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The [`ResumePin`] an adopted pane's resumed row is keyed by: the id its
+/// terminal's CONFIRMED lifecycle record names, else its spawn pin, unconfirmed.
+fn adopted_resume_pin(confirmed: Option<String>, spawn_pin: &str) -> ResumePin {
+    match confirmed {
+        Some(id) => ResumePin::Confirmed(id),
+        None => ResumePin::Unconfirmed(spawn_pin.to_string()),
+    }
+}
+
+/// [`rebind_adopted_coord_session`] wired to this app: the registry and pane
+/// store from managed state, `resume_external` blocked on from the boot
+/// sweep's plain OS thread. The sweep can adopt before `setup()` has managed
+/// the `SessionRegistry` ([`crate::tauri_app_handle::mark_runtime_ready`] marks
+/// that), so this waits for it, bounded by [`ADOPTION_REGISTRY_WAIT`]. A runner
+/// still missing either state skips the rebind, and says so.
+pub(crate) fn rebind_adopted_terminal(
+    app_handle: &tauri::AppHandle,
+    terminal_manager: &TerminalManager,
+    terminal_id: &str,
+) -> Option<uuid::Uuid> {
+    let session = terminal_manager.get(terminal_id)?;
+    if !wait_until(ADOPTION_REGISTRY_WAIT, || {
+        crate::tauri_app_handle::runtime_ready()
+            || app_handle.try_state::<Arc<SessionRegistry>>().is_some()
+    }) {
+        warn!(
+            terminal_id = %terminal_id,
+            waited = ?ADOPTION_REGISTRY_WAIT,
+            "adoption: the SessionRegistry was never managed — the adopted pane is left \
+             without a coord row"
+        );
+        return None;
+    }
+    let Some(registry) = app_handle
+        .try_state::<Arc<SessionRegistry>>()
+        .map(|s| s.inner().clone())
+    else {
+        warn!(
+            terminal_id = %terminal_id,
+            "adoption: no SessionRegistry in managed state — the adopted pane is left without \
+             a coord row"
+        );
+        return None;
+    };
+    let Some(pane_store) = app_handle
+        .try_state::<Arc<PaneSessionStore>>()
+        .map(|s| s.inner().clone())
+    else {
+        warn!(
+            terminal_id = %terminal_id,
+            "adoption: no PaneSessionStore in managed state — the adopted pane is left without \
+             a coord row"
+        );
+        return None;
+    };
+    let resume_claim: std::cell::RefCell<Option<crate::session::pane_store::ResumeClaim>> =
+        std::cell::RefCell::new(None);
+    let resume_registry = registry.clone();
+    // Re-key the resumed row to the harness session id this pane's process
+    // runs (plan
+    // 2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row,
+    // Phase 2): the adopted pane runs the very same process, so a CONFIRMED
+    // lifecycle record on this terminal (a SessionStart hook fired, or a
+    // start-anchored bind proved it) names that id. With none, the spawn pin is
+    // UNCONFIRMED — a `claude --resume <id>` typed into the pane runs `<id>`,
+    // and the pin is a phantom — so the resumed row is not re-keyed to it.
+    let pinned_session_id = Some(adopted_resume_pin(
+        app_handle
+            .try_state::<Arc<SessionLifecycleStore>>()
+            .and_then(|store| store.find_confirmed_open_by_terminal(terminal_id))
+            .map(|rec| rec.claude_session_id),
+        session.pinned_session_id(),
+    ));
+    // The boot sweep runs on its own OS thread, and the wiring needs a tokio
+    // runtime: the exit hook captures its handle, and the output pipe is a
+    // tokio task.
+    let rt = tauri::async_runtime::handle().inner().clone();
+    rebind_adopted_coord_session(
+        &session,
+        &pane_store,
+        intent_sharing_from_settings(),
+        |prior, intent| {
+            adoption_resume_guarded(terminal_manager, &pane_store, prior, &resume_claim, || {
+                tauri::async_runtime::block_on(resume_registry.resume_external(
+                    prior,
+                    intent,
+                    pinned_session_id,
+                ))
+                .map_err(|e| e.to_string())
+            })
+        },
+        // The resumed row's registry record carries the binding's tenant and
+        // intent, which `bind_registered_coord_session` reads back and
+        // re-records.
+        |coord_id, _binding| {
+            let _rt = rt.enter();
+            adoption_bind_resumed(
+                terminal_manager,
+                &registry,
+                &pane_store,
+                &session,
+                coord_id,
+                &resume_claim,
+            );
+        },
+    )
+}
+
+/// The resume half of [`rebind_adopted_terminal`]. A row another live pane of
+/// this runner is bound to — or one another create is resuming right now — is
+/// not this pane's to resume: two panes on one coord row would each close it on
+/// exit (finding 77046422, the rule `coord_wiring::wire_coord_session` applies
+/// to every resume). An unreadable terminal map is UNKNOWN and refused the same
+/// way. Otherwise the resume claim is parked in `claim_slot` — held until
+/// [`adoption_bind_resumed`] has bound the pane — and `resume` runs.
+fn adoption_resume_guarded(
+    terminal_manager: &TerminalManager,
+    pane_store: &PaneSessionStore,
+    prior: uuid::Uuid,
+    claim_slot: &std::cell::RefCell<Option<crate::session::pane_store::ResumeClaim>>,
+    resume: impl FnOnce() -> Result<uuid::Uuid, String>,
+) -> Result<uuid::Uuid, String> {
+    let Some(claim) = pane_store.claim_resume(prior) else {
+        return Err("another create is resuming this coord row right now".to_string());
+    };
+    match terminal_manager.coord_row_bound_at(prior) {
+        Some(None) => {}
+        Some(Some(_)) => return Err("another live pane is bound to this coord row".to_string()),
+        None => return Err("the terminal map is unreadable (UNKNOWN)".to_string()),
+    }
+    *claim_slot.borrow_mut() = Some(claim);
+    resume()
+}
+
+/// The wire half of [`rebind_adopted_terminal`], run under a tokio runtime:
+/// bind the adopted pane to its resumed coord row through the shared wiring
+/// (`coord_wiring::bind_registered_coord_session` — hook, holder binding,
+/// output pipe), release the resume claim, then catch an exit that came first.
+///
+/// The hook is installed FIRST and the exit checked AFTER (the relay's
+/// remote-create pattern): a pane that exited before the hook was in place —
+/// during the registry wait or the resume — ran its exit with no hook, so the
+/// row it just resumed is closed here. An exit after the install fires the
+/// hook; both is a no-op repeat. The REAL exit is the waiter's
+/// `exit_snapshot`, never `!is_alive()`: a handoff detach (a restart landing
+/// inside this window) also clears `alive`, and closing then would retire a
+/// live process's row and drop the binding the next runner adopts it by.
+fn adoption_bind_resumed(
+    terminal_manager: &TerminalManager,
+    registry: &Arc<SessionRegistry>,
+    pane_store: &Arc<PaneSessionStore>,
+    session: &crate::terminal::session::TerminalSession,
+    coord_id: uuid::Uuid,
+    claim_slot: &std::cell::RefCell<Option<crate::session::pane_store::ResumeClaim>>,
+) {
+    coord_wiring::bind_registered_coord_session(
+        terminal_manager,
+        registry,
+        session.id(),
+        coord_id,
+        Some(pane_store.clone()),
+        "holder_adoption",
+    );
+    // Bound: the terminal map alone protects the row from here on.
+    drop(claim_slot.borrow_mut().take());
+    if session.exit_snapshot().is_some() {
+        if let Err(e) = registry.close_by_id(coord_id) {
+            warn!(
+                terminal_id = %session.id(),
+                coord_session = %coord_id,
+                error = %e,
+                "adoption: the adopted pane exited before its hook was installed — \
+                 coord session close failed"
+            );
+        }
+        pane_store.remove_terminal(session.id());
+    }
 }
 
 /// Parse a spawn surface's optional tenant argument.
@@ -150,8 +445,10 @@ pub async fn terminal_create(
     // windows don't collide on one coord session.
     window_label: Option<String>,
     // Phase 8b / F2 — the tenant the operator picked for THIS spawn. `None`
-    // (every legacy caller) keeps the prior behavior exactly: the registry
-    // stamps the device default (`machine.json::active_tenant_id`). A
+    // (every legacy caller): nobody chose one, so the post-create wiring
+    // decides the pane's coord-row tenant from its working dir
+    // (`coord_wiring::decide_terminal_tenant`), and the registry stamps the
+    // machine pin only when nothing was decided. A
     // malformed uuid is rejected rather than silently falling back, so a
     // typo'd `/spawn-ai --tenant` can never bind the session to the wrong
     // tenant.
@@ -377,12 +674,19 @@ pub async fn terminal_create(
 
 /// Write data (keystrokes) to a terminal's PTY stdin.
 ///
-/// Data is a base64-encoded byte array from the frontend.
+/// Data is a base64-encoded byte array from the frontend. `source` is the
+/// caller's declaration of WHO is writing (`keyboard`, `operator_action`,
+/// `auto_approve`, `launch`, `ui_bridge_action`), built by the frontend's
+/// `terminalWriteArgs`; it picks the write's caller tag, which the
+/// operator-input emitter classifies. Absent or unknown, the write is
+/// `unspecified`, and an unspecified write never counts as a person
+/// ([`crate::terminal::write_source`]).
 #[tauri::command]
 pub fn terminal_write(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     terminal_id: String,
     data: String,
+    source: Option<String>,
 ) -> Result<CommandResponse, String> {
     let session = terminal_manager
         .get(&terminal_id)
@@ -405,7 +709,7 @@ pub fn terminal_write(
     // pane has not yet seen its own `terminal-exit` event.
     session.write(
         &bytes,
-        crate::terminal::session::PtyWriteCaller::TauriTerminalWrite,
+        crate::terminal::write_source::TerminalWriteSource::from_wire(source.as_deref()).caller(),
     )?;
 
     Ok(CommandResponse {
@@ -422,9 +726,12 @@ pub fn terminal_write(
 /// frontend's xterm.js `onTitleChange` handler (see
 /// `components/terminal/ZoneGrid.tsx`) invokes this whenever it
 /// observes a new OSC 0/2 title in a `terminal-output` paint. The
-/// runner mirrors the new title onto `TerminalSession.title` and emits
-/// a `terminal-title-changed` event so other webview windows / WS
-/// subscribers stay consistent.
+/// runner stores it as `TerminalSession::activity_title` and emits a
+/// `terminal-title-changed` event (`{id, activityTitle}`) so other webview
+/// windows / WS subscribers stay consistent. It writes ONLY the activity
+/// title: never `TerminalSession.title` and never the lifecycle record's
+/// `title`, which names the conversation (plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`, D3).
 ///
 #[tauri::command]
 pub fn terminal_set_title(
@@ -439,6 +746,48 @@ pub fn terminal_set_title(
         message: None,
         data: None,
     })
+}
+
+/// Move a terminal onto a different terminal page, keeping its PTY alive.
+///
+/// The IPC twin of `POST /terminals/{id}/move` (`mcp/terminals.rs`), routed to
+/// [`TerminalManager::set_page`] as [`terminal_set_title`] is to `set_title`:
+/// the manager mutates the session, flushes the move into the durable lifecycle
+/// registry and emits `terminal-page-changed`, which the webview answers by
+/// adopting the tab on its new page and evicting it from the old one WITHOUT a
+/// `terminal_close` — so the process in the PTY (an AI session included) runs
+/// on. The page reorganize moves panes through this instead of the
+/// close-and-recreate that ended every session it touched.
+///
+/// Refuses an empty `page_id`, as the HTTP twin answers 400 for one.
+#[tauri::command]
+pub fn terminal_set_page(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    app_handle: tauri::AppHandle,
+    terminal_id: String,
+    page_id: String,
+) -> Result<CommandResponse, String> {
+    route_set_page(page_id, |page_id| {
+        terminal_manager.set_page(&terminal_id, page_id, &app_handle)
+    })?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: None,
+    })
+}
+
+/// [`terminal_set_page`]'s routing: refuse an empty page id — it names no page,
+/// and a terminal parked there renders on no tab — and otherwise hand the id to
+/// `set`. `set` is never called for a refused id.
+fn route_set_page(
+    page_id: String,
+    set: impl FnOnce(String) -> Result<(), String>,
+) -> Result<(), String> {
+    if page_id.is_empty() {
+        return Err("pageId is required and must be non-empty".to_string());
+    }
+    set(page_id)
 }
 
 /// Resize a terminal's PTY dimensions.
@@ -511,13 +860,32 @@ pub async fn terminal_close(
 /// frontend stores it as the immutable `TerminalTab.spawnName`.
 pub const SPAWN_NAME_EVENT: &str = "terminal-spawn-name";
 
+/// Every open terminal's holder state keyed by terminal id (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`
+/// D7): `{holder, upgradeSafe, notUpgradeSafe}`, or `null` for a remote mirror.
+/// The tab header marks a pane that is not upgrade-safe from this. Rides
+/// beside `terminal_list` because `TerminalInfo` is the cross-repo schema.
+#[tauri::command]
+pub fn terminal_holder_states(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+) -> Result<CommandResponse, String> {
+    let map = terminal_manager.holder_states()?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(serde_json::to_value(map).map_err(|e| e.to_string())?),
+    })
+}
+
 /// List all terminal sessions.
 ///
 /// Alongside the `terminals` array (`TerminalInfo`, which structurally does
 /// NOT carry a Claude session id), returns `sessionIdsByTerminal`: a
 /// `{ terminal_id -> { claudeSessionId, configDir } }` map derived from the
 /// durable [`SessionLifecycleStore`]'s `terminal_id -> claude_session_id`
-/// index ([`SessionLifecycleStore::find_confirmed_open_by_terminal`]).
+/// index ([`SessionLifecycleStore::find_confirmed_open_by_terminal`]),
+/// through the join `GET /terminal-layout` shares
+/// ([`crate::terminal::layout::join_terminals`]).
 ///
 /// This is what lets the frontend attach `claudeSessionId` to a RECONNECTED
 /// tab. The per-session PR dropdown (and anything else session-scoped) gates
@@ -541,35 +909,43 @@ pub fn terminal_list(
     app: tauri::AppHandle,
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
 ) -> Result<CommandResponse, String> {
-    let terminals = terminal_manager.list();
+    // The shared join: each terminal with its spawn name and its CONFIRMED
+    // open record. With no store managed, no terminal has a session id.
+    let store = app.try_state::<Arc<SessionLifecycleStore>>();
+    let joined = crate::terminal::layout::join_terminals(
+        terminal_manager.list(),
+        store.as_deref().map(Arc::as_ref),
+        |id| terminal_manager.get(id).and_then(|s| s.spawn_name()),
+    );
 
     // `{ terminal_id -> spawnName }` for runner-spawned sessions, so a
     // reconnecting webview that missed `terminal-spawn-name` still gets it.
-    let spawn_names_by_terminal: serde_json::Map<String, serde_json::Value> = terminals
+    let spawn_names_by_terminal: serde_json::Map<String, serde_json::Value> = joined
         .iter()
-        .filter_map(|info| {
-            terminal_manager
-                .get(&info.id)
-                .and_then(|s| s.spawn_name())
-                .map(|n| (info.id.clone(), serde_json::Value::String(n)))
+        .filter_map(|j| {
+            j.spawn_name
+                .clone()
+                .map(|n| (j.info.id.clone(), serde_json::Value::String(n)))
         })
         .collect();
 
-    let mut session_ids_by_terminal = serde_json::Map::new();
-    if let Some(store) = app.try_state::<Arc<SessionLifecycleStore>>() {
-        for info in &terminals {
-            if let Some(rec) = store.find_confirmed_open_by_terminal(&info.id) {
-                session_ids_by_terminal.insert(
-                    info.id.clone(),
+    let session_ids_by_terminal: serde_json::Map<String, serde_json::Value> = joined
+        .iter()
+        .filter_map(|j| {
+            j.session.as_ref().map(|rec| {
+                (
+                    j.info.id.clone(),
                     serde_json::json!({
                         "claudeSessionId": rec.claude_session_id,
                         "configDir": rec.config_dir,
                     }),
-                );
-            }
-        }
-    }
+                )
+            })
+        })
+        .collect();
 
+    let terminals: Vec<&crate::terminal::types::TerminalInfo> =
+        joined.iter().map(|j| &j.info).collect();
     Ok(CommandResponse {
         success: true,
         message: None,
@@ -677,6 +1053,17 @@ pub fn terminal_get_bracketed_paste(
 /// - `remote` — the pane has no local pid; the subtree cannot be observed.
 /// - `unknown` — a LOCAL pane whose process table could not be read. Says
 ///   nothing either way, and the caller must not treat it as `absent`.
+///
+/// On `live` / `absent` the answer also carries the pane's ROOT process, read
+/// from the same single process-table snapshot as the claude half:
+/// `rootImage` (the root's image name, `null` when the table does not hold
+/// the root pid), `rootIsShell` (that image is a shell — the runner's one
+/// shell list, `claude_hook::is_shell_program`, so never a `claude` of any
+/// install) and `rootDescendants` (processes under the root at any depth).
+/// A bare idle shell is `rootIsShell && rootDescendants == 0`, which the
+/// project move ("Move them") requires before it replaces a pane: an
+/// npm-installed claude runs as `node … cli.js`, reads `absent` here, and is
+/// still a descendant. On `remote` / `unknown` the three are `null`.
 #[tauri::command]
 pub async fn terminal_probe_claude(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
@@ -691,11 +1078,7 @@ pub async fn terminal_probe_claude(
         return Ok(CommandResponse {
             success: true,
             message: None,
-            data: Some(serde_json::json!({
-                "state": "remote",
-                "claudePids": [],
-                "sessionIds": [],
-            })),
+            data: Some(probe_unobservable_answer("remote", None)),
         });
     };
     let data = match probe_claude_under(Some(root_pid), Vec::new()).await {
@@ -717,18 +1100,9 @@ pub async fn terminal_probe_claude(
                     })
                     .collect()
             };
-            serde_json::json!({
-                "state": if pids.is_empty() { "absent" } else { "live" },
-                "claudePids": pids,
-                "sessionIds": session_ids,
-            })
+            probe_readable_answer(&p, session_ids)
         }
-        ClaudeProbe::Unreadable(detail) => serde_json::json!({
-            "state": "unknown",
-            "claudePids": [],
-            "sessionIds": [],
-            "detail": detail,
-        }),
+        ClaudeProbe::Unreadable(detail) => probe_unobservable_answer("unknown", Some(detail)),
     };
     Ok(CommandResponse {
         success: true,
@@ -810,6 +1184,46 @@ pub async fn terminal_agent_panes(
         message: None,
         data: Some(serde_json::json!({ "panes": serde_json::Value::Object(result) })),
     })
+}
+
+/// [`terminal_probe_claude`]'s answer for a readable pane: the claude half and
+/// the root half of ONE snapshot. PURE.
+fn probe_readable_answer(
+    p: &crate::terminal::graceful_exit::PaneProcesses,
+    session_ids: Vec<String>,
+) -> serde_json::Value {
+    let pids: Vec<u32> = p.subtree_claude.iter().map(|id| id.pid).collect();
+    let root_is_shell = p
+        .root
+        .image
+        .as_deref()
+        .is_some_and(crate::session::claude_hook::is_shell_program);
+    serde_json::json!({
+        "state": if pids.is_empty() { "absent" } else { "live" },
+        "claudePids": pids,
+        "sessionIds": session_ids,
+        "rootImage": p.root.image,
+        "rootIsShell": root_is_shell,
+        "rootDescendants": p.root.descendants,
+    })
+}
+
+/// [`terminal_probe_claude`]'s answer when the pane's subtree was not read
+/// (`remote`: no local pid; `unknown`: the table could not be read). The root
+/// fields are `null` — UNKNOWN, never a bare shell. PURE.
+fn probe_unobservable_answer(state: &str, detail: Option<String>) -> serde_json::Value {
+    let mut answer = serde_json::json!({
+        "state": state,
+        "claudePids": [],
+        "sessionIds": [],
+        "rootImage": null,
+        "rootIsShell": null,
+        "rootDescendants": null,
+    });
+    if let Some(detail) = detail {
+        answer["detail"] = serde_json::Value::String(detail);
+    }
+    answer
 }
 
 /// Compact text-only snapshot for verifiers and external tools.
@@ -1309,6 +1723,65 @@ pub fn terminal_session_record_open(
     origin: Option<String>,
     provider: Option<String>,
 ) -> Result<CommandResponse, String> {
+    record_session_open(
+        &store,
+        SessionRecordOpenArgs {
+            claude_session_id,
+            config_dir,
+            working_dir,
+            page_id,
+            zone_index,
+            title,
+            terminal_id,
+            origin,
+            provider,
+        },
+    )
+}
+
+/// The arguments of [`terminal_session_record_open`], as one value — what the
+/// webview passes as the command's camelCase args and what the tauri invoke
+/// proxy (`mcp::tauri_proxy`, `"terminal_session_record_open"`) deserializes
+/// from its JSON `args`. Unknown keys are refused rather than dropped, so a
+/// misspelled `configDir` cannot record a row with no account.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SessionRecordOpenArgs {
+    pub claude_session_id: String,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub page_id: Option<String>,
+    pub zone_index: i32,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub terminal_id: String,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+/// [`terminal_session_record_open`]'s body, callable without `tauri::State` —
+/// the Tauri command and the invoke proxy both enter here, so a headless
+/// driver's pane gets exactly the provisional row the webview writes.
+pub(crate) fn record_session_open(
+    store: &Arc<SessionLifecycleStore>,
+    args: SessionRecordOpenArgs,
+) -> Result<CommandResponse, String> {
+    let SessionRecordOpenArgs {
+        claude_session_id,
+        config_dir,
+        working_dir,
+        page_id,
+        zone_index,
+        title,
+        terminal_id,
+        origin,
+        provider,
+    } = args;
     // Blank identity fields are refused before anything is written — the same
     // guard the seed-lifecycle fixture door applies. See the helper for why,
     // and for why `config_dir` is deliberately not among them.
@@ -1364,16 +1837,17 @@ pub fn terminal_session_record_open(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
     store.record_open(record);
     // The verified-resume re-assert of a boot restore lands here: adopt a
     // resumed gate continuation into this generation (plan 2026-10-03 D3).
-    adopt_restored_continuation(&store, &session_id);
+    adopt_restored_continuation(store, &session_id);
     Ok(CommandResponse {
         success: true,
         message: None,
-        data: Some(record_open_confirmation_report(&store, &session_id)),
+        data: Some(record_open_confirmation_report(store, &session_id)),
     })
 }
 
@@ -1524,6 +1998,37 @@ pub(crate) fn rebind_and_sync_page(
     })
 }
 
+/// Make an open session record's recorded zone follow the grid zone its LIVE
+/// terminal renders in.
+///
+/// Called by the frontend zone backstop (`useRecordedZoneBackstop`) for a
+/// session it sees for the first time — a record this page never wrote, such
+/// as one recorded by the `POST /terminals` spawn seam or the typed-line sniff,
+/// both of which have no view of the grid and record zone 0.
+///
+/// Deliberately neither [`terminal_session_record_open`] (refreshes
+/// `last_seen_at`, which makes ghost rows immortal) nor
+/// [`terminal_session_rebind_terminal`] (re-points the terminal and stamps the
+/// terminal-only restore tier — this is no restore). See
+/// [`SessionLifecycleStore::sync_zone`] for the guard: open record, bound to
+/// exactly `terminal_id`, zone differs.
+///
+/// A frontend command only: NOT in `UI_BRIDGE_COMMANDS`.
+#[tauri::command]
+pub fn terminal_session_sync_zone(
+    store: tauri::State<'_, Arc<SessionLifecycleStore>>,
+    claude_session_id: String,
+    terminal_id: String,
+    zone_index: i32,
+) -> Result<CommandResponse, String> {
+    let outcome = store.sync_zone(&claude_session_id, &terminal_id, zone_index);
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(serde_json::json!(outcome)),
+    })
+}
+
 /// Mark a session restore-pending in the lifecycle registry: a resume is
 /// about to type `claude --resume` into a freshly-created plain shell and the
 /// handshake is not yet verified. While the marker is set the backend liveness
@@ -1617,7 +2122,16 @@ fn mark_awaiting_account_unless_live(
 /// first npm-installed session there is seen.
 #[tauri::command]
 pub fn claude_default_config_home() -> Option<String> {
-    dirs::home_dir().and_then(|h| h.join(".claude").to_str().map(|p| p.replace('\\', "/")))
+    dirs::home_dir().and_then(|h| {
+        let dir = h.join(".claude");
+        // A default home that does not exist is a retired account: answering
+        // `null` stops a stale record naming it from being "resumed" with no
+        // `CLAUDE_CONFIG_DIR`, which lands on the shell's ambient account.
+        if !dir.is_dir() {
+            return None;
+        }
+        dir.to_str().map(|p| p.replace('\\', "/"))
+    })
 }
 
 /// Clear a session's restore-pending marker: the restore drain verified the
@@ -1722,19 +2236,60 @@ pub(crate) fn record_close_for(
 /// no-op nor a local-only mark can read as a coord write.
 ///
 /// [`FinishOutcome::response_json`]: crate::session::session_lifecycle_store::FinishOutcome::response_json
+///
+/// **Nets first.** A finish that writes the mark first retires the session's
+/// implement→ship safety nets
+/// ([`crate::session::finish_net_retire::retire_before_finish`]), and the body
+/// carries what that did under `nets`; an unmark never re-arms one
+/// (`nets.rearm`). Async, so the coord calls leave the main thread.
 #[tauri::command]
-pub fn terminal_session_set_finished(
+pub async fn terminal_session_set_finished(
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
     claude_session_id: String,
     finished: bool,
     reason: Option<String>,
 ) -> Result<CommandResponse, String> {
+    let store = store.inner().clone();
+    set_finished_command(
+        &store,
+        &crate::session::finish_net_retire::CoordNetRetirer,
+        &claude_session_id,
+        finished,
+        reason,
+    )
+    .await
+}
+
+/// [`terminal_session_set_finished`]'s body, over an injected retirer so the
+/// retire-before-mark order is testable without a Tauri app.
+pub(crate) async fn set_finished_command(
+    store: &SessionLifecycleStore,
+    retirer: &dyn crate::session::finish_net_retire::FinishNetRetirer,
+    claude_session_id: &str,
+    finished: bool,
+    reason: Option<String>,
+) -> Result<CommandResponse, String> {
     use crate::session::session_lifecycle_store::SetFinishedError;
-    match store.set_finished(&claude_session_id, finished, reason) {
+    let nets = crate::session::finish_net_retire::retire_before_finish(
+        store,
+        retirer,
+        claude_session_id,
+        finished,
+        reason.as_deref(),
+        false,
+        "the runner UI (terminal_session_set_finished)",
+        crate::session::finish_net_retire::DOOR_BUDGET,
+    )
+    .await;
+    match store.set_finished(claude_session_id, finished, reason) {
         Ok(outcome) => Ok(CommandResponse {
             success: true,
             message: None,
-            data: Some(outcome.response_json()),
+            data: Some({
+                let mut body = outcome.response_json();
+                nets.attach(&mut body);
+                body
+            }),
         }),
         Err(SetFinishedError::UnknownSession) => Ok(CommandResponse {
             success: false,
@@ -2236,9 +2791,40 @@ pub fn terminal_report_bridge_registration_failure(
 /// while an operator's click refuses a session the partial read DOES show
 /// live, and the window-name hook keeps updating. Failing the whole read would
 /// hand the click paths `null`, which they read as "go ahead".
+///
+/// With `withHolders: true`, each row also names the runner pane that holds
+/// it — `terminalId` / `pageId` — attributed by
+/// `session::live_holders::attribute_holders` over a `PaneLook` taken AFTER
+/// the liveness snapshot (a second fresh process snapshot, so a row's pid is
+/// judged live against one table and placed in a pane against a slightly
+/// newer one; a pid that exits in between is left unattributed, never
+/// reported not-live) (plan
+/// 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity,
+/// Phase 2). Both keys are OMITTED when the pane is unknown: a process outside
+/// every runner pane, one under two panes, or one whose pane root failed the
+/// PID-reuse guard. An omitted pane never means "not live".
+///
+/// Pane attribution is OPT-IN because it costs a holder census (bounded at
+/// `holder_census::CENSUS_TIMEOUT`) and that second process snapshot on top
+/// of the liveness one. Only the
+/// click-resume gate needs it, to offer "go to the existing pane"; the names
+/// poller and the restore paths need liveness alone and omit the argument.
 #[tauri::command]
-pub async fn terminal_claude_session_list_live() -> Result<CommandResponse, String> {
+pub async fn terminal_claude_session_list_live(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    with_holders: Option<bool>,
+) -> Result<CommandResponse, String> {
     let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
+    let terminal_manager: Arc<TerminalManager> = terminal_manager.inner().clone();
+    // The holder census BEFORE the snapshot (as `tracking_health::compute`
+    // takes it): every holder pid it names is then judged against a snapshot
+    // at least as new as the answer. Never fails — an unreadable pane
+    // directory only leaves holder-backed panes rooted at their child pid.
+    let census = if with_holders.unwrap_or(false) {
+        Some(crate::terminal::holder_census::take(&terminal_manager).await)
+    } else {
+        None
+    };
     // Re-check liveness: a crashed process cannot remove its own registry file,
     // so PID presence is the guard against reporting a dead session as open.
     //
@@ -2256,26 +2842,60 @@ pub async fn terminal_claude_session_list_live() -> Result<CommandResponse, Stri
         &live_pids,
         &crate::session::claude_session_registry::may_host_claude(&snapshot),
     );
+    let crate::session::claude_session_registry::LiveSessions {
+        sessions,
+        unlistable,
+        unreadable_records,
+    } = read;
+
+    let sessions = match &census {
+        Some(census) => {
+            let panes = crate::session::live_holders::pane_roots(&terminal_manager.list(), census);
+            // The walk reads liveness through a PaneLook, as every subtree
+            // read does, so an npm-installed `claude` (a `node` process the
+            // registry names) is attributed to its pane too.
+            let look = crate::terminal::graceful_exit::PaneLook::take_fresh(
+                &crate::session::live_holders::look_roots(&panes),
+            )
+            .await;
+            let guard = crate::session::live_holders::ReuseGuard {
+                verified: &census.verified_terminal_pids,
+                boot_unix_millis: crate::session::tracking_health::primary_boot_unix_millis(),
+            };
+            crate::session::live_holders::with_holding_panes(
+                sessions,
+                &panes,
+                &look,
+                std::process::id(),
+                &guard,
+            )
+        }
+        None => crate::session::live_holders::without_holding_panes(sessions),
+    };
     Ok(CommandResponse {
         success: true,
         message: None,
-        data: Some(live_sessions_payload(read)),
+        data: Some(live_sessions_payload(
+            &sessions,
+            &unlistable,
+            &unreadable_records,
+        )),
     })
 }
 
-/// The `data` of [`terminal_claude_session_list_live`]: the rows, plus what
-/// the read could not see (see that command's docs for why both travel).
+/// The `data` of [`terminal_claude_session_list_live`]: the rows (each with
+/// its holding pane when one was attributed), plus what the read could not
+/// see (see that command's docs for why both travel).
 fn live_sessions_payload(
-    read: crate::session::claude_session_registry::LiveSessions,
+    sessions: &[crate::session::live_holders::LiveSessionRow],
+    unlistable: &[crate::session::claude_activity::UnlistableSessionsDir],
+    unreadable_records: &[crate::session::claude_session_registry::UnreadableRecord],
 ) -> serde_json::Value {
-    let unlistable: Vec<String> = read.unlistable.iter().map(ToString::to_string).collect();
-    let unreadable_records: Vec<String> = read
-        .unreadable_records
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let unlistable: Vec<String> = unlistable.iter().map(ToString::to_string).collect();
+    let unreadable_records: Vec<String> =
+        unreadable_records.iter().map(ToString::to_string).collect();
     serde_json::json!({
-        "sessions": read.sessions,
+        "sessions": sessions,
         "unlistable": unlistable,
         "unreadableRecords": unreadable_records,
     })
@@ -2296,17 +2916,20 @@ fn live_sessions_payload(
 ///
 /// **This call can take minutes to resolve, and it reports no progress
 /// meanwhile.** It resolves only once the resumed CLI is PROVEN alive or the
-/// respawn has given up (`respawn_liveness::confirm_respawn`). Worst case, per
-/// attempt: up to 45 s for a launchable `claude` to reappear on PATH
-/// (`claude_cli_spawn::RESUME_RESOLVE_DELAYS`), plus up to 180 s for the pane
-/// to paint (`respawn_liveness::RESUME_LIVENESS_DEADLINE`). With
+/// respawn has given up (`respawn_liveness::confirm_respawn`). Worst case: the
+/// migration HOLDS for a stably launchable `claude` for up to 15 min in all
+/// (`cli_availability::MIGRATION_CLI_HOLD_CEILING`, one budget across every
+/// attempt — a CLI mid-reinstall), and each attempt then gets up to 180 s to
+/// paint (`respawn_liveness::RESUME_LIVENESS_DEADLINE`) plus, for a death that
+/// reads as a launch failure, a 3 s stamp grace
+/// (`respawn_liveness::LAUNCH_STAMP_GRACE`). With
 /// `respawn_liveness::MAX_RESPAWN_ATTEMPTS` (3) attempts and the 1 s and 3 s
-/// pauses between them, that comes to about 11 minutes (3 × 225 s + 4 s =
-/// 679 s), plus the transcript carry before the first spawn. While a
+/// pauses between them, that comes to about 24 minutes (900 s + 3 × 183 s +
+/// 4 s = 1453 s), plus the transcript carry before the first spawn. While a
 /// runner-owned CLI install is running, each attempt first waits it out, for
-/// up to `claude_cli_spawn::CLI_UPDATE_WAIT` (120 s) more. Only an install
-/// running at the start of each of the three attempts reaches the full
-/// 3 × 345 s + 4 s = 1039 s, about 17 minutes. A caller with a
+/// up to `claude_cli_spawn::CLI_UPDATE_WAIT` (120 s) more: an install running
+/// at the start of each of the three attempts reaches 1453 s + 360 s = 1813 s,
+/// about 30 minutes. A caller with a
 /// UI should show the migration as pending for that long, and must not read a
 /// slow answer as a hang. Returning at the first spawn and reporting the
 /// verdict by event would take a new event contract with the webview. That is
@@ -2318,8 +2941,57 @@ pub async fn terminal_migrate_session_account(
     claude_session_id: String,
     target_config_dir: Option<String>,
 ) -> Result<CommandResponse, String> {
+    migrate_session_account(
+        &app,
+        &store,
+        &claude_session_id,
+        target_config_dir,
+        crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+    )
+    .await
+}
+
+/// [`terminal_migrate_session_account`]'s body, callable without
+/// `tauri::State` — the Tauri command and the tauri invoke proxy
+/// (`mcp::tauri_proxy`, `"terminal_migrate_session_account"`) both enter here,
+/// so a headless driver runs the operator migration, not a second path. Its
+/// duration is the command's (see there: up to ~17 minutes). `origin` is the
+/// caller's: the webview's command passes `OperatorTerminal`, the proxy
+/// `Unknown` (see [`run_session_migration`]).
+pub(crate) async fn migrate_session_account(
+    app: &tauri::AppHandle,
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    target_config_dir: Option<String>,
+    origin: crate::coord_drain_state::SpawnOrigin,
+) -> Result<CommandResponse, String> {
+    let plan = plan_session_migration(store, claude_session_id, target_config_dir)?;
+    run_session_migration(app, plan, origin).await
+}
+
+/// What [`plan_session_migration`] resolved: the session's row and the two
+/// accounts, before anything is moved or recorded.
+#[derive(Debug)]
+pub(crate) struct SessionMigrationPlan {
+    pub record: TerminalSessionRecord,
+    pub src: String,
+    pub dst: String,
+    /// The caller named `dst`, so the handoff ledger does not hold it yet.
+    pub explicit_target: bool,
+}
+
+/// The refusals a migration answers before it touches anything: an unknown
+/// session, an unknown current account, a target that is not a configured
+/// `claude_config_dir`, no usable auto-picked target, or a target equal to the
+/// source. Side-effect free — the handoff is recorded by
+/// [`run_session_migration`].
+pub(crate) fn plan_session_migration(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    target_config_dir: Option<String>,
+) -> Result<SessionMigrationPlan, String> {
     let record = store
-        .get(&claude_session_id)
+        .get(claude_session_id)
         .ok_or_else(|| format!("unknown session: {claude_session_id}"))?;
     let src = record
         .config_dir
@@ -2342,6 +3014,43 @@ pub async fn terminal_migrate_session_account(
     if dst == src {
         return Err("target account equals the session's current account".to_string());
     }
+    Ok(SessionMigrationPlan {
+        record,
+        src,
+        dst,
+        explicit_target,
+    })
+}
+
+/// Carry out a resolved [`SessionMigrationPlan`]: record the handoff, migrate,
+/// and answer the command's payload.
+///
+/// `origin` labels the replacement pane's spawn (the focus coalescer,
+/// `intent.spawn_origin`, `is_autonomous`), so a caller passes its own: the
+/// webview's command `OperatorTerminal`, the invoke proxy `Unknown` — the same
+/// split the two `terminal_create` doors make.
+///
+/// No coord device-drain check, deliberately, on either door. A drain
+/// withholds NEW work from a device; a migration moves a session that is
+/// already live here onto another account and closes the old pane only once
+/// the new one is proven, so the device's session count does not grow. The
+/// automatic token-exhaustion migration (`account_migration::handle_usage_limit_hint`'s
+/// `migrate_session_off_runtime` call, `SpawnOrigin::Respawn`) is the precedent
+/// and is not drain-gated either; the doors that ARE (`session::respawn`,
+/// `session::resume_door`) start a session that is not running on this device.
+/// Deferring a migration would leave a token-exhausted session stuck instead.
+pub(crate) async fn run_session_migration(
+    app: &tauri::AppHandle,
+    plan: SessionMigrationPlan,
+    origin: crate::coord_drain_state::SpawnOrigin,
+) -> Result<CommandResponse, String> {
+    let SessionMigrationPlan {
+        record,
+        src,
+        dst,
+        explicit_target,
+    } = plan;
+    let claude_session_id = record.claude_session_id.clone();
     // A picked target is already in the handoff ledger; an explicit one is not.
     if explicit_target {
         crate::ai_provider::record_handoff(&dst);
@@ -2353,11 +3062,7 @@ pub async fn terminal_migrate_session_account(
     // (the new pane closed), unless the old pane is read to host no CLI — then
     // the new pane keeps the session.
     let outcome = crate::terminal::account_migration::migrate_session_off_runtime(
-        &app,
-        &record,
-        &src,
-        &dst,
-        crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+        app, &record, &src, &dst, origin,
     )
     .await
     .map_err(|e| {
@@ -2800,6 +3505,14 @@ pub(crate) fn create_terminal_session_backend(
     // `create` call consumes `app_handle`. `AppHandle` is a cheap Arc clone.
     let app_state = capture_hint.as_ref().map(|_| app_handle.clone());
     let app_handle_for_spawn_name = app_handle.clone();
+    // The coord row's tenant, decided from `working_dir` as every create door
+    // decides it, and BEFORE the spawn: once the PTY runs, its output is a
+    // broadcast with no replay, so a wait between the spawn and the bind would
+    // drop what it printed from the coord output pipe. This fn is synchronous
+    // (under tokio), so the decision goes through the blocking bridge: its
+    // credential-store probe runs directly, outside the budget, and only the
+    // workspace read is bounded by the async doors' budget.
+    let tenant = coord_wiring::decide_terminal_tenant_blocking(None, Some(working_dir.as_str()));
     let info = terminal_manager.create(
         Some(title.clone()),
         Some(working_dir.clone()),
@@ -2899,8 +3612,11 @@ pub(crate) fn create_terminal_session_backend(
         declared_paths: vec![std::path::PathBuf::from(&working_dir)],
         share_output,
         redact_secrets,
-        // Gate-continuation terminal — device-default binding; the registry
-        // stamps machine.json's default-for-new-sessions.
+        // No caller-chosen tenant: a gate continuation is coord-spawned. The
+        // row's tenant was DECIDED from `working_dir` above, before the spawn
+        // (`coord_wiring::decide_terminal_tenant_blocking`), as every other
+        // create door decides it; the registry falls back to the machine pin
+        // only when nothing was decided.
         tenant_id: None,
     };
 
@@ -2909,10 +3625,11 @@ pub(crate) fn create_terminal_session_backend(
         registration_lineage_args(capture_hint.as_ref());
 
     let mut coord_session_id: Option<uuid::Uuid> = None;
-    match session_registry.register_external_with_lineage(
+    match session_registry.register_external_with_lineage_decided(
         intent,
         parent_session_id,
         claude_code_session_id_override,
+        tenant.decided,
     ) {
         Ok(coord_id) => {
             coord_session_id = Some(coord_id);
@@ -2924,12 +3641,31 @@ pub(crate) fn create_terminal_session_backend(
                 session_registry,
                 &info.id,
                 coord_id,
+                app_handle_for_spawn_name
+                    .try_state::<Arc<PaneSessionStore>>()
+                    .map(|s| s.inner().clone()),
                 "create_terminal_session_backend",
             );
             info!(
                 terminal_id = %info.id,
                 coord_session = %coord_id,
-                "create_terminal_session_backend: coord session ready"
+                tenant = ?session_registry.tenant_scope_of(coord_id),
+                tenant_decision = ?tenant.decided,
+                tenant_tier = tenant.tier,
+                repo_settled = ?tenant.repo_settled,
+                "{}",
+                if matches!(
+                    tenant.decided,
+                    Some(
+                        crate::session::NewSessionTenant::Refused
+                            | crate::session::NewSessionTenant::Undetermined
+                    )
+                ) {
+                    "create_terminal_session_backend: coord row withheld — no tenant decided; \
+                     coord will refuse the create"
+                } else {
+                    "create_terminal_session_backend: coord session ready"
+                }
             );
         }
         Err(e) => {
@@ -3113,7 +3849,8 @@ async fn poll_and_record_session<F>(
 ) where
     F: Fn() -> Option<String>,
 {
-    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms) = gate_record_fields(gate);
+    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms, gate_dispatched_at) =
+        gate_record_fields(gate);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(claude_session_id) = resolve() {
@@ -3164,6 +3901,7 @@ async fn poll_and_record_session<F>(
                 gate_id: gate_id.clone(),
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
+                gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
             info!(
@@ -3202,7 +3940,8 @@ pub(crate) fn record_pinned_session_open(
     provider: String,
     gate: Option<GateIdentity>,
 ) {
-    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms) = gate_record_fields(gate);
+    let (gate_id, gate_consuming_device_id, gate_bound_boot_ms, gate_dispatched_at) =
+        gate_record_fields(gate);
     // D1 account stamp at spawn. The runner genuinely knows the ACCOUNT here —
     // it just placed `config_dir` into the PTY env — so derive the label +
     // wrapper from it rather than waiting on the live registry. It does NOT
@@ -3267,6 +4006,7 @@ pub(crate) fn record_pinned_session_open(
         gate_id,
         gate_consuming_device_id,
         gate_bound_boot_ms,
+        gate_dispatched_at,
     });
     info!(
         terminal_id = %terminal_id,
@@ -3281,19 +4021,24 @@ pub(crate) fn record_pinned_session_open(
     }
 }
 
-/// The three durable gate fields for a record written by THIS process (plan
+/// The durable gate fields for a record written by THIS process (plan
 /// `2026-10-03-a-runner-crash-leaves-its-continuations-spawned-forever-…` D1):
-/// the gate id, the CONSUMING device id, and this process's boot instant as
-/// the generation that bound them. All `None` for a non-gate spawn — which the
-/// sticky merge reads as "keep whatever is stored".
-fn gate_record_fields(gate: Option<GateIdentity>) -> (Option<String>, Option<String>, Option<i64>) {
+/// the gate id, the CONSUMING device id, this process's boot instant as the
+/// generation that bound them, and the dispatch episode the claim remembered
+/// (`continuation_outcome_outbox::peek_episode`, read without taking it from
+/// the PTY exit fallback). All `None` for a non-gate spawn — which the sticky
+/// merge reads as "keep whatever is stored".
+type GateRecordFields = (Option<String>, Option<String>, Option<i64>, Option<String>);
+
+fn gate_record_fields(gate: Option<GateIdentity>) -> GateRecordFields {
     match gate {
         Some(g) => (
             Some(g.gate_id.to_string()),
             Some(g.consuming_device_id.to_string()),
             Some(crate::session::tracking_health::primary_boot_unix_millis_or_init()),
+            crate::session::continuation_outcome_outbox::peek_episode(g.gate_id),
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     }
 }
 
@@ -3330,6 +4075,20 @@ pub(crate) fn adopt_restored_continuation_at(
 ) -> Option<(String, uuid::Uuid, Option<uuid::Uuid>)> {
     let (terminal_id, gate_id, consuming_device_id) =
         store.adopt_restored_gate(claude_session_id, current_boot_ms)?;
+    // Seed the in-memory episode book from the durable record, so this
+    // generation's PTY exit fallback (which takes the episode in
+    // `ExitedContinuation::left_live`) names the episode the crashed
+    // generation claimed under. Only an EMPTY book slot is filled: an entry
+    // already there is THIS process's own (newer) claim of the gate, which
+    // the older durable episode must not overwrite.
+    if crate::session::continuation_outcome_outbox::peek_episode(gate_id).is_none() {
+        if let Some(episode) = store
+            .get(claude_session_id)
+            .and_then(|rec| rec.gate_dispatched_at)
+        {
+            crate::session::continuation_outcome_outbox::remember_episode(gate_id, Some(&episode));
+        }
+    }
     crate::agent_runtime::register_restored_continuation(
         terminal_id.clone(),
         gate_id,
@@ -3395,6 +4154,7 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
             terminal_write,
             terminal_resize,
             terminal_set_title,
+            terminal_set_page,
             terminal_close,
             terminal_list,
             terminal_ack,
@@ -3415,6 +4175,7 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
             terminal_session_mark_restore_pending,
             terminal_session_clear_restore_pending,
             terminal_session_rebind_terminal,
+            terminal_session_sync_zone,
             terminal_report_tree_reset,
             terminal_report_bridge_registration_failure,
         ])
@@ -3422,8 +4183,362 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
 }
 
 #[cfg(test)]
+mod adoption_coord_tests {
+    //! D8 of plan
+    //! `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`:
+    //! an adopted holder pane keeps the coord session it had before the
+    //! handoff, and its eventual real exit closes that row exactly once.
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::commands::terminal::coord_wiring::{
+        wire_coord_hook, CoordBindingIntent, CoordExitTarget,
+    };
+    use crate::terminal::session::tests::{
+        make_test_session, FakeHolderIo, RecordingWaiterEffects,
+    };
+
+    /// The adoption rebind's wait for the `SessionRegistry`: it returns as
+    /// soon as the state appears (the sweep adopted before `setup()` managed
+    /// it), and gives up at its bound when it never does.
+    #[test]
+    fn the_adoption_wait_returns_when_ready_and_gives_up_at_its_bound() {
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        assert!(wait_until(std::time::Duration::from_secs(5), || {
+            polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2
+        }));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let start = std::time::Instant::now();
+        assert!(!wait_until(std::time::Duration::from_millis(120), || false));
+        assert!(start.elapsed() >= std::time::Duration::from_millis(120));
+    }
+
+    #[derive(Default)]
+    struct RecordingTarget {
+        closed: Mutex<Vec<uuid::Uuid>>,
+    }
+
+    impl CoordExitTarget for RecordingTarget {
+        fn close_session(&self, coord_id: uuid::Uuid, _door: &'static str) {
+            self.closed.lock().unwrap().push(coord_id);
+        }
+        fn session_exit(&self, _coord_id: uuid::Uuid, _pinned: &str, _code: Option<i32>) {}
+    }
+
+    fn pane(id: &str) -> crate::terminal::session::TerminalSession {
+        let mut s = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        s.set_id_for_test(id);
+        s.set_io_for_test(Arc::new(FakeHolderIo::holder()));
+        s
+    }
+
+    fn binding_in(tenant: uuid::Uuid) -> CoordBindingIntent {
+        CoordBindingIntent {
+            tenant_id: Some(tenant),
+            repo: Some("qontinui-runner".to_string()),
+            work_unit_slug: Some("2026-10-21-graceful-handoff".to_string()),
+            correlation_topic: Some("handoff".to_string()),
+        }
+    }
+
+    #[test]
+    fn an_adopted_pane_keeps_its_pre_handoff_coord_session_and_a_real_exit_closes_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PaneSessionStore::open(dir.path().join("panes.json")).unwrap());
+        let tm = TerminalManager::new();
+        let target = Arc::new(RecordingTarget::default());
+        let effects = RecordingWaiterEffects::default();
+        let terminal_id = format!("adopt-{}", uuid::Uuid::new_v4());
+        let pre_handoff = uuid::Uuid::new_v4();
+        // A NON-default tenant: the resume must probe and keep the row there.
+        let tenant = uuid::Uuid::new_v4();
+
+        // The pane as the old runner wired it.
+        let old = pane(&terminal_id);
+        wire_coord_hook(
+            &tm,
+            &old,
+            target.clone(),
+            pre_handoff,
+            &binding_in(tenant),
+            Some(store.clone()),
+            "test",
+        );
+        assert_eq!(
+            adoption_prior_binding(&store, &terminal_id).map(|b| b.coord_id),
+            Some(pre_handoff)
+        );
+
+        // The handoff: detached, so the waiter runs no exit hook.
+        let sink = Option::<&crate::terminal::exit_notice::RecordingExitSink>::None;
+        old.close_for_handoff_with(None, sink);
+        assert!(old.settle_waiter_for_test(Ok(0), &effects));
+        assert!(
+            target.closed.lock().unwrap().is_empty(),
+            "a handoff closes no coord row"
+        );
+
+        // The next runner adopts the same terminal id and re-binds.
+        let adopted = pane(&terminal_id);
+        let mut resumed_with: Option<(uuid::Uuid, Intent)> = None;
+        let bound = rebind_adopted_coord_session(
+            &adopted,
+            &store,
+            (true, None),
+            |prior, intent| {
+                resumed_with = Some((prior, intent));
+                Ok(prior)
+            },
+            |coord_id, binding| {
+                wire_coord_hook(
+                    &tm,
+                    &adopted,
+                    target.clone(),
+                    coord_id,
+                    binding,
+                    Some(store.clone()),
+                    "test",
+                )
+            },
+        );
+        let (prior, intent) = resumed_with.expect("the resume ran");
+        assert_eq!(prior, pre_handoff, "the prior row is the one resumed");
+        assert_eq!(
+            intent.tenant_id,
+            Some(tenant),
+            "resumed in ITS OWN tenant, not the default"
+        );
+        assert_eq!(
+            intent.repo.as_deref(),
+            Some("qontinui-runner"),
+            "repo intact"
+        );
+        assert_eq!(
+            intent.work_unit_slug.as_deref(),
+            Some("2026-10-21-graceful-handoff")
+        );
+        assert_eq!(intent.correlation_topic.as_deref(), Some("handoff"));
+        assert_eq!(bound, Some(pre_handoff));
+        assert_eq!(adopted.coord_session_id(), Some(pre_handoff));
+        assert_eq!(
+            adoption_prior_binding(&store, &terminal_id).and_then(|b| b.tenant_id),
+            Some(tenant),
+            "the re-recorded binding keeps the tenant for a second restart"
+        );
+
+        // Its eventual REAL exit closes that row, once, and forgets the binding.
+        assert!(!adopted.settle_waiter_for_test(Ok(0), &effects));
+        assert_eq!(*target.closed.lock().unwrap(), vec![pre_handoff]);
+        assert_eq!(adoption_prior_binding(&store, &terminal_id), None);
+    }
+
+    /// Only a HOLDER-backed pane is recorded: an in-process pane cannot be
+    /// adopted, so a binding for it would only accumulate.
+    #[test]
+    fn an_in_process_pane_records_no_terminal_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PaneSessionStore::open(dir.path().join("panes.json")).unwrap());
+        let tm = TerminalManager::new();
+        let mut local = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        let id = format!("local-{}", uuid::Uuid::new_v4());
+        local.set_id_for_test(&id);
+        local.set_io_for_test(Arc::new(FakeHolderIo::in_process()));
+        wire_coord_hook(
+            &tm,
+            &local,
+            Arc::new(RecordingTarget::default()),
+            uuid::Uuid::new_v4(),
+            &CoordBindingIntent::default(),
+            Some(store.clone()),
+            "test",
+        );
+        assert_eq!(adoption_prior_binding(&store, &id), None);
+        assert!(
+            local.coord_session_id().is_some(),
+            "still bound to its coord row"
+        );
+    }
+
+    /// The production rebind's resume half (rebase review A2): a free row is
+    /// resumed with its claim parked until the bind; a row another create is
+    /// resuming, or one another live pane is bound to, is refused without
+    /// running the resume and without parking a claim.
+    #[test]
+    fn the_adoption_resume_refuses_a_row_it_cannot_prove_free() {
+        use std::cell::RefCell;
+        let dir = tempfile::tempdir().unwrap();
+        let store = PaneSessionStore::open(dir.path().join("panes.json")).unwrap();
+        let tm = TerminalManager::new();
+        let row = uuid::Uuid::new_v4();
+
+        let slot = RefCell::new(None);
+        assert_eq!(
+            adoption_resume_guarded(&tm, &store, row, &slot, || Ok(row)),
+            Ok(row)
+        );
+        assert!(slot.borrow().is_some(), "the claim is held until the bind");
+
+        // Another create (the claim above) is resuming the same row.
+        let other = RefCell::new(None);
+        let mut ran = false;
+        assert!(adoption_resume_guarded(&tm, &store, row, &other, || {
+            ran = true;
+            Ok(row)
+        })
+        .is_err());
+        assert!(!ran, "a refused resume never runs");
+        assert!(other.borrow().is_none());
+        drop(slot.borrow_mut().take());
+
+        // A live pane of this runner is bound to the row.
+        let holder = Arc::new(pane(&format!("bound-{}", uuid::Uuid::new_v4())));
+        tm.insert_for_test(holder.id(), holder.clone());
+        tm.bind_coord_session(&holder, row);
+        let mut ran = false;
+        assert!(adoption_resume_guarded(&tm, &store, row, &other, || {
+            ran = true;
+            Ok(row)
+        })
+        .is_err());
+        assert!(!ran, "a row another live pane holds is never resumed");
+        assert!(other.borrow().is_none());
+        assert!(
+            store.claim_resume(row).is_some(),
+            "a refusal releases its claim"
+        );
+    }
+
+    /// The production rebind's wire half (rebase review A2), over a real
+    /// `SessionRegistry`: it binds the adopted pane, records its holder
+    /// binding and releases the claim; and a pane whose process already
+    /// EXITED before the hook was installed has the resumed row closed and its
+    /// binding forgotten.
+    #[tokio::test]
+    async fn the_adoption_bind_wires_the_pane_and_closes_a_row_whose_pane_exited_first() {
+        use std::cell::RefCell;
+        let fx = coord_wiring::test_support::registry();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PaneSessionStore::open(dir.path().join("panes.json")).unwrap());
+        let tm = TerminalManager::new();
+        let register = || {
+            fx.registry
+                .register_external_with_lineage(
+                    coord_wiring::terminal_shell_intent(
+                        Some("adoption test"),
+                        "x",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    None,
+                    None,
+                )
+                .expect("registers")
+        };
+        let state = |id| fx.registry.describe_by_id(id).expect("row").state;
+
+        // Live pane: bound, binding recorded, row left active, claim released.
+        let live_id = format!("adopt-live-{}", uuid::Uuid::new_v4());
+        let live = Arc::new(pane(&live_id));
+        tm.insert_for_test(&live_id, live.clone());
+        let live_row = register();
+        let slot = RefCell::new(store.claim_resume(live_row));
+        assert!(slot.borrow().is_some());
+        adoption_bind_resumed(&tm, &fx.registry, &store, &live, live_row, &slot);
+        assert_eq!(live.coord_session_id(), Some(live_row));
+        assert!(slot.borrow().is_none(), "the claim is released once bound");
+        assert!(store.claim_resume(live_row).is_some());
+        assert_eq!(
+            adoption_prior_binding(&store, &live_id).map(|b| b.coord_id),
+            Some(live_row)
+        );
+        assert!(
+            !matches!(state(live_row), crate::session::SessionState::Closed),
+            "a live adopted pane's row stays open"
+        );
+
+        // A pane that exited during the registry wait / the resume.
+        let gone_id = format!("adopt-gone-{}", uuid::Uuid::new_v4());
+        let gone = Arc::new(pane(&gone_id));
+        tm.insert_for_test(&gone_id, gone.clone());
+        assert!(!gone.settle_waiter_for_test(Ok(0), &RecordingWaiterEffects::default()));
+        assert!(gone.exit_snapshot().is_some());
+        let gone_row = register();
+        let slot = RefCell::new(store.claim_resume(gone_row));
+        adoption_bind_resumed(&tm, &fx.registry, &store, &gone, gone_row, &slot);
+        assert!(
+            matches!(state(gone_row), crate::session::SessionState::Closed),
+            "the row a pane that already exited was resumed onto is closed"
+        );
+        assert_eq!(adoption_prior_binding(&store, &gone_id), None);
+    }
+
+    #[test]
+    fn a_pane_with_no_recorded_coord_session_is_left_unbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PaneSessionStore::open(dir.path().join("panes.json")).unwrap();
+        let adopted = pane(&format!("adopt-none-{}", uuid::Uuid::new_v4()));
+        let mut resumed = false;
+        let bound = rebind_adopted_coord_session(
+            &adopted,
+            &store,
+            (true, None),
+            |p, _| {
+                resumed = true;
+                Ok(p)
+            },
+            |_, _| panic!("nothing to wire"),
+        );
+        assert_eq!(bound, None);
+        assert!(!resumed);
+        assert_eq!(adopted.coord_session_id(), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::graceful_exit::PaneProcesses;
+
+    /// An adopted pane's resumed row is re-keyed only to an id a CONFIRMED
+    /// lifecycle record names; with none the spawn pin is unconfirmed (a typed
+    /// `claude --resume <id>` keeps `<id>`, so the pin is a phantom).
+    #[test]
+    fn an_adopted_pane_resumes_with_a_confirmed_pin_only_when_its_record_is_confirmed() {
+        let pin = "cc0dd21b-82e7-4b31-bb8c-7ae6642fdf09";
+        let real = "b354c2e7-b90a-4afd-8933-85f7716fc5d0";
+        assert_eq!(
+            adopted_resume_pin(Some(real.to_string()), pin),
+            ResumePin::Confirmed(real.to_string())
+        );
+        let unconfirmed = adopted_resume_pin(None, pin);
+        assert_eq!(unconfirmed, ResumePin::Unconfirmed(pin.to_string()));
+        assert_eq!(unconfirmed.confirmed(), None);
+    }
+
+    /// The Tauri finish door retires the session's nets BEFORE the mark, and
+    /// never on an unmark (plan
+    /// 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net).
+    #[tokio::test]
+    async fn the_tauri_finish_door_retires_nets_before_the_mark() {
+        crate::session::finish_net_retire::tests::door_contract(
+            |store, retirer, id, finished| {
+                Box::pin(async move {
+                    let resp = set_finished_command(&store, retirer.as_ref(), id, finished, None)
+                        .await
+                        .expect("a known id answers");
+                    assert!(resp.success);
+                    resp.data
+                })
+            },
+            true,
+            true,
+        )
+        .await;
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -3434,25 +4549,50 @@ mod tests {
     #[test]
     fn the_live_session_payload_names_what_the_read_could_not_see() {
         use crate::session::claude_activity::UnlistableSessionsDir;
-        use crate::session::claude_session_registry::{LiveSessions, UnreadableRecord};
+        use crate::session::claude_session_registry::UnreadableRecord;
 
-        let complete = live_sessions_payload(LiveSessions::default());
+        use crate::session::claude_session_registry::LiveClaudeSession;
+        use crate::session::past_sessions::PastSessionAccount;
+
+        let complete = live_sessions_payload(&[], &[], &[]);
         assert_eq!(
             complete,
             serde_json::json!({ "sessions": [], "unlistable": [], "unreadableRecords": [] })
         );
 
-        let partial = live_sessions_payload(LiveSessions {
-            sessions: Vec::new(),
-            unlistable: vec![UnlistableSessionsDir {
+        let row = LiveClaudeSession {
+            session_id: "9b40e22d".into(),
+            name: "maxim".into(),
+            name_source: None,
+            pid: 49448,
+            account: PastSessionAccount {
+                label: "hotmail".into(),
+                wrapper: "clh".into(),
+            },
+            working_dir: "D:/qontinui-root".into(),
+            status: "busy".into(),
+            kind: "interactive".into(),
+            started_at: 1,
+            updated_at: 2,
+            status_updated_at: None,
+            proc_start: None,
+            entrypoint: None,
+            tmux: None,
+            resume_command: None,
+        };
+        let rows = crate::session::live_holders::without_holding_panes(vec![row]);
+        let partial = live_sessions_payload(
+            &rows,
+            &[UnlistableSessionsDir {
                 sessions_dir: std::path::PathBuf::from("/h/.claude-a/sessions"),
                 error: "Permission denied".to_string(),
             }],
-            unreadable_records: vec![UnreadableRecord {
+            &[UnreadableRecord {
                 path: std::path::PathBuf::from("/h/.claude/sessions/7.json"),
                 error: "does not parse".to_string(),
             }],
-        });
+        );
+        assert_eq!(partial["sessions"][0]["sessionId"], "9b40e22d");
         assert_eq!(
             partial["unlistable"],
             serde_json::json!(["/h/.claude-a/sessions (Permission denied)"])
@@ -3573,6 +4713,101 @@ mod tests {
 
         let env = gate_identity_env(gate, FlagReading::Explicit(Mode::Off));
         assert_eq!(get(&env, FLAG_ENV).as_deref(), Some("off"));
+    }
+
+    /// `terminal_set_page` refuses an empty page id before it reaches the
+    /// manager, as its HTTP twin answers 400 for one; a real id is handed on.
+    #[test]
+    fn set_page_refuses_an_empty_page_id() {
+        let mut reached = Vec::new();
+        let refused = route_set_page(String::new(), |id| {
+            reached.push(id);
+            Ok(())
+        })
+        .expect_err("an empty page id must be refused");
+        assert!(refused.contains("pageId"), "{refused}");
+        assert!(reached.is_empty(), "the manager must not see a refused id");
+
+        route_set_page("default".to_string(), |id| {
+            reached.push(id);
+            Ok(())
+        })
+        .expect("a real page id is routed");
+        assert_eq!(reached, vec!["default".to_string()]);
+
+        // The manager's own refusal (an unknown terminal) comes back as is.
+        let unknown = route_set_page("p".to_string(), |_| {
+            Err("Terminal session not found: t".into())
+        });
+        assert_eq!(unknown, Err("Terminal session not found: t".to_string()));
+    }
+
+    fn pane(image: Option<&str>, descendants: usize, claude: &[u32]) -> PaneProcesses {
+        use crate::terminal::graceful_exit::{PaneRoot, ProcIdentity};
+        PaneProcesses {
+            subtree_claude: claude
+                .iter()
+                .map(|&pid| ProcIdentity { pid, started_at: 1 })
+                .collect(),
+            top_level_children: 0,
+            exempted_children: Vec::new(),
+            tracked_alive: Vec::new(),
+            root: PaneRoot {
+                image: image.map(str::to_string),
+                descendants,
+            },
+        }
+    }
+
+    /// The widened probe answer: the root's image, whether that image is a
+    /// shell, and its descendant count — the three facts the project move reads
+    /// to tell a bare idle shell from a pane with anything running in it.
+    #[test]
+    fn probe_answer_carries_the_root_image_shellness_and_descendants() {
+        let idle = probe_readable_answer(&pane(Some("pwsh.exe"), 0, &[]), Vec::new());
+        assert_eq!(idle["state"], "absent");
+        assert_eq!(idle["rootImage"], "pwsh.exe");
+        assert_eq!(idle["rootIsShell"], true);
+        assert_eq!(idle["rootDescendants"], 0);
+
+        // `node … cli.js` (an npm-installed claude) under the shell: `absent`
+        // to the image test, but the shell has a descendant.
+        let npm = probe_readable_answer(&pane(Some("bash"), 1, &[]), Vec::new());
+        assert_eq!(npm["state"], "absent");
+        assert_eq!(npm["rootIsShell"], true);
+        assert_eq!(npm["rootDescendants"], 1);
+
+        // A pane spawned as `claude` directly: its root is no shell.
+        let direct = probe_readable_answer(
+            &pane(Some("claude"), 0, &[42]),
+            vec!["0d9f8e7c-6b5a-4f3e-9d2c-1b0a9f8e7d6c".to_string()],
+        );
+        assert_eq!(direct["state"], "live");
+        assert_eq!(direct["claudePids"], serde_json::json!([42]));
+        assert_eq!(direct["rootIsShell"], false);
+
+        // A root the table does not hold has no image and is no shell.
+        let gone = probe_readable_answer(&pane(None, 0, &[]), Vec::new());
+        assert_eq!(gone["rootImage"], serde_json::Value::Null);
+        assert_eq!(gone["rootIsShell"], false);
+    }
+
+    /// A pane whose subtree was not read reports its root as UNKNOWN (`null`),
+    /// never as a bare shell.
+    #[test]
+    fn an_unobserved_pane_reports_no_root() {
+        for answer in [
+            probe_unobservable_answer("remote", None),
+            probe_unobservable_answer("unknown", Some("table unreadable".to_string())),
+        ] {
+            assert_eq!(answer["rootImage"], serde_json::Value::Null);
+            assert_eq!(answer["rootIsShell"], serde_json::Value::Null);
+            assert_eq!(answer["rootDescendants"], serde_json::Value::Null);
+        }
+        assert_eq!(
+            probe_unobservable_answer("unknown", Some("table unreadable".to_string()))["detail"],
+            "table unreadable"
+        );
     }
 
     /// The close envelope carries the outcome as a TYPED value in `data`, never
@@ -3712,7 +4947,7 @@ mod tests {
         assert!(matches!(before, CloseOutcome::Closed { .. }), "{before:?}");
         assert_eq!(store.get("before").unwrap().state, "closed");
 
-        let _ = tm.close_all(std::time::Instant::now());
+        let _ = tm.close_all(std::time::Instant::now(), crate::terminal::CloseMode::Kill);
 
         let after = record_close_for(&tm, &store, "after", Some("term-after"), "pty-exit");
         assert!(
@@ -3802,6 +5037,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -4199,6 +5435,11 @@ mod tests {
             gate_id: uuid::Uuid::now_v7(),
             consuming_device_id: uuid::Uuid::now_v7(),
         };
+        // The claim remembered its dispatch episode before the spawn.
+        crate::session::continuation_outcome_outbox::remember_episode(
+            gate.gate_id,
+            Some("2026-12-01T10:00:00.123456Z"),
+        );
         poll_and_record_session(
             store.clone(),
             || Some("resolved-gate-sess".to_string()),
@@ -4222,6 +5463,17 @@ mod tests {
         assert_eq!(
             rec.gate_bound_boot_ms,
             Some(crate::session::tracking_health::primary_boot_unix_millis_or_init())
+        );
+        // The episode is copied onto the durable record (so a restart can
+        // still name it) WITHOUT being taken from the exit fallback.
+        assert_eq!(
+            rec.gate_dispatched_at.as_deref(),
+            Some("2026-12-01T10:00:00.123456Z")
+        );
+        assert_eq!(
+            crate::session::continuation_outcome_outbox::take_episode(gate.gate_id).as_deref(),
+            Some("2026-12-01T10:00:00.123456Z"),
+            "the record write must peek, not take"
         );
     }
 

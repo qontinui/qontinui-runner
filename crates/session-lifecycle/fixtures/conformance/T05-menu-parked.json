@@ -1,0 +1,81 @@
+{
+ "id": "T05",
+ "cell": "menu-parked",
+ "title": "limit menu open (`waiting`) over a limit park: as T4 via D7; G5 and G6 each hold it",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T5 | limit menu open (`waiting`) | as T4 via D7 | drop G6 |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D10",
+    "action": "resume_at"
+   }
+  }
+ ],
+ "dials": {
+  "budgets": []
+ },
+ "state": {
+  "mode": "unknown"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -1,
+   "work": {
+    "w": "undeclared"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -1,
+   "finished": "false"
+  },
+  {
+   "ev": "stop_failure",
+   "at": -2,
+   "parked": {
+    "p": "limit",
+    "limit_type": "seven_day",
+    "resets_at": 1500,
+    "account": "a",
+    "armed": false
+   }
+  },
+  {
+   "ev": "input",
+   "at": -1,
+   "input": {
+    "i": "dialog",
+    "kind": "limit_menu",
+    "since": -1
+   }
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DropG5",
+    "DropG6"
+   ],
+   "why": "with both P and I unread the session is a plain Stopped one"
+  }
+ ],
+ "holds_under": [
+  [
+   "DropG5"
+  ],
+  [
+   "DropG6"
+  ]
+ ]
+}

@@ -1,0 +1,54 @@
+{
+ "id": "T21",
+ "cell": "impeded",
+ "title": "qontinui-web#1596: escalate evidence refused `reversal_gate_not_green`: not closable; Report",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T21 | qontinui-web#1596: escalate evidence refused `reversal_gate_not_green` | not closable; Report with the finding id | treat Impeded as Watched |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D19",
+    "action": "observe"
+   }
+  },
+  {
+   "now": 31,
+   "expect": {
+    "rule": "D19",
+    "action": "report"
+   },
+   "state": {
+    "ledger": {
+     "unknown_since": {
+      "finished_unverified": 0
+     }
+    }
+   }
+  }
+ ],
+ "items": [
+  {
+   "id": "escalate-1596",
+   "kind": "escalate_hit",
+   "state": "impeded",
+   "detail": "reversal_gate_not_green"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "TreatImpededAsWatched"
+   ],
+   "why": "Impeded read as Watched: the session closes over a refused door"
+  }
+ ]
+}

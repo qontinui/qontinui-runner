@@ -664,7 +664,7 @@
                                               "target":  {
                                                              "type":  "search",
                                                              "criteria":  {
-                                                                              "id":  "process-tile-docker-services-postgresql-redis-minio"
+                                                                              "id":  "process-tile-docker-services-redis-object-store"
                                                                           },
                                                              "label":  "Docker Services tile present."
                                                          },

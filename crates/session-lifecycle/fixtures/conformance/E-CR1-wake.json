@@ -1,0 +1,162 @@
+{
+ "id": "E-CR1",
+ "cell": "wake",
+ "title": "E-CR1 cell wake: S reads armed exactly when work is scheduled",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CR1",
+  "note": "the wake cell's S reconstruction from its content-free trim (keepalive off, launch-env.txt); the session is set finished and attended so S alone decides: armed -> D13 finished_yet_armed, empty -> Close. Armed samples 2 s before the first and last fire; the end sample at the end event + the record's needed window.",
+  "files": [
+   {
+    "path": "experiments/E-CR1/wake/transcript.trim.jsonl",
+    "sha256": "417c938f9ba7f5431b15fa4001571751b32b2e6afc658bbcbb5ea52e79cd57eb"
+   },
+   {
+    "path": "experiments/E-CR1.md",
+    "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+   },
+   {
+    "path": "experiments/E-CR1/results.json",
+    "sha256": "d1ced767fdca0dccb1c7c142fd6c81839981ee4b4b78164c6d30a476cf499302"
+   },
+   {
+    "path": "experiments/E-CR1/launch-env.txt",
+    "sha256": "30276f4d54ed28331e5ad19eae2571eda1a2fe965fdc613ed2eb33d2f0f4046d"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 2.538483,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  },
+  {
+   "now": 4.539067,
+   "expect": {
+    "rule": "D13",
+    "action": "report",
+    "detection": "FinishedYetArmed"
+   }
+  },
+  {
+   "now": 6.173517,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "t0_ms": 1795735945876,
+ "state": {
+  "mode": "attended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -1
+   ],
+   "keepalive_flag": "false",
+   "emit": [
+    "selfcont"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": 1.0,
+     "origin": "human"
+    },
+    {
+     "r": "wakeup",
+     "at": 1.037383,
+     "target": 2.568733,
+     "stop": false
+    },
+    {
+     "r": "turn_end",
+     "at": 1.054233,
+     "loop": true
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 2.571817
+    },
+    {
+     "r": "queue",
+     "at": 2.571833,
+     "id": "q1"
+    },
+    {
+     "r": "queue",
+     "at": 2.57205,
+     "id": "q1",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 2.57295,
+     "origin": "scheduled"
+    },
+    {
+     "r": "wakeup",
+     "at": 2.601217,
+     "target": 4.568733,
+     "stop": false
+    },
+    {
+     "r": "turn_end",
+     "at": 2.615883,
+     "loop": true
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 4.5724
+    },
+    {
+     "r": "queue",
+     "at": 4.572433,
+     "id": "q2"
+    },
+    {
+     "r": "queue",
+     "at": 4.572617,
+     "id": "q2",
+     "dequeue": true
+    },
+    {
+     "r": "open",
+     "at": 4.573833,
+     "origin": "scheduled"
+    },
+    {
+     "r": "wakeup",
+     "at": 4.590183,
+     "target": 0,
+     "stop": true
+    },
+    {
+     "r": "turn_end",
+     "at": 4.61025,
+     "loop": true
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "DropG4"
+   ],
+   "why": "S unread: the armed windows read empty (no E-CR1 mutation fails wake)"
+  }
+ ],
+ "widening": {
+  "reviewed_against": "architecture §2.4 keepalive row and §2.1 S; the 2.1.332 bundle's useScheduledTasks arming (CR-1)",
+  "evidence": "E-CR1 keep, keep2, keep4 (typed or flag-off declines arm nothing; mutations typed_tick_arms, no_flag_gate caught); E-CR1-wake (recorded in Phase 39: the same typed-tick/flag-gate rule changed this cell)"
+ }
+}

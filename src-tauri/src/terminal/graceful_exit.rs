@@ -28,10 +28,10 @@
 //!    **Then check the close authority.** A live `claude` has been found and
 //!    nothing has been typed yet. A caller that presents no
 //!    [`CloseAuthority`] is refused `NoCloseAuthority` here (plan
-//!    `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). No
-//!    production code can mint one until the lifecycle Closer does (Phase
-//!    93), so today EVERY production call that finds a live `claude` ends
-//!    here — see [`crate::terminal::close_authority`].
+//!    `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). The one
+//!    production minter is the wind-down executor's `finished_close` arm, from
+//!    a guard `Close`; every other production call that finds a live `claude`
+//!    ends here — see [`crate::terminal::close_authority`].
 //!
 //!    Past the authority: more than one `claude` (a nested one would not
 //!    leave with `/exit`), or a `claude` with child processes attached →
@@ -488,6 +488,32 @@ pub struct PaneProcesses {
     pub exempted_children: Vec<u32>,
     /// Of the identities asked about, those alive ANYWHERE in the table.
     pub tracked_alive: Vec<ProcIdentity>,
+    /// The pane's root process itself, read from the SAME snapshot.
+    pub root: PaneRoot,
+}
+
+/// The pane's root process (the PTY child) as one snapshot shows it.
+///
+/// This is what tells a bare idle shell from a pane with work in it: a shell
+/// pane's root is the shell, and the shell has no descendant at all while it
+/// sits at its prompt. Whether `image` is a shell is the caller's question
+/// (`terminal_probe_claude` answers it against the runner's shell list); the
+/// probe only reports what the table holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneRoot {
+    /// The root's image name as the table records it (`bash`, `pwsh.exe`, …);
+    /// `None` when the root pid is not in the table.
+    pub image: Option<String>,
+    /// How many processes descend from the root, at any depth.
+    pub descendants: usize,
+}
+
+/// The pane's root process in `snapshot`. PURE.
+pub fn pane_root_in(root_pid: u32, snapshot: &ProcessSnapshot) -> PaneRoot {
+    PaneRoot {
+        image: snapshot.names.get(&root_pid).cloned(),
+        descendants: crate::process_capture::process_tree::descendant_count(root_pid, snapshot),
+    }
 }
 
 /// What a probe saw.
@@ -965,10 +991,15 @@ where
 }
 
 /// One of [`MAX_REGISTRY_READS_IN_FLIGHT`] read slots, given back on drop.
-struct InFlightRead(&'static AtomicUsize);
+/// `pub(crate)` so another bounded blocking read (the message poller's
+/// transcript read) caps itself the same way, over its own counter.
+pub(crate) struct InFlightRead(&'static AtomicUsize);
 
 impl InFlightRead {
-    fn claim(counter: &'static AtomicUsize) -> Option<Self> {
+    /// A slot of `counter`, or `None` when [`MAX_REGISTRY_READS_IN_FLIGHT`]
+    /// reads on it are still running (a read that overran its budget keeps
+    /// its slot until it really ends).
+    pub(crate) fn claim(counter: &'static AtomicUsize) -> Option<Self> {
         counter
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_REGISTRY_READS_IN_FLIGHT).then_some(n + 1)
@@ -981,6 +1012,139 @@ impl InFlightRead {
 impl Drop for InFlightRead {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One pid's raw registry status
+// ---------------------------------------------------------------------------
+
+/// The raw `status` Claude Code wrote in `claude`'s OWN session record
+/// (`<CLAUDE_CONFIG_DIR>/sessions/<pid>.json`) — `idle`, `waiting`, `busy`,
+/// `shell`, or whatever a later Claude Code writes — read through the same
+/// [`claude_activity::read_records`] the [`RegistryWitness`] uses
+/// ([`RecordDepth::Identity`]), over the same dirs: the discovered config
+/// dirs, the default config home, and the pid's own `CLAUDE_CONFIG_DIR`.
+/// Off the async executor, bounded by [`REGISTRY_READ_TIMEOUT`] and
+/// [`MAX_REGISTRY_READS_IN_FLIGHT`], exactly like the witness.
+///
+/// The status is handed back RAW on purpose. [`claude_activity::classify_from_record`]
+/// folds `waiting` into `Idle`, and the witness keeps only "is this a live
+/// `claude`", so neither can say "the record reads exactly `idle`", which is
+/// what the message poller's paste gate admits on (plan
+/// `2026-10-28-one-session-lifecycle-authority`, Phase 81).
+///
+/// The record's `sessionId` comes back beside the status: a `/clear` or a
+/// `/resume` moves a live process to another session, so a caller that reads
+/// that session's transcript keys it on this, not on an older binding.
+///
+/// `Err` names why there is no status: any reading but `Parsed` (no record,
+/// an unlisted dir, a reused pid, an unparseable or late-stamped record, two
+/// records disagreeing), a read that failed, overran its budget, or found the
+/// in-flight cap full. Every one of those is UNKNOWN, never a status.
+pub(crate) async fn registry_status_for(claude: ProcIdentity) -> Result<RegistryRecord, String> {
+    registry_status_with(
+        claude,
+        move |pid: u32| {
+            with_pid_config_dirs(
+                with_default_home(
+                    crate::terminal::transcript::find_claude_config_dirs(),
+                    default_config_home(),
+                ),
+                &[pid],
+                crate::process_capture::process_tree::config_dir_of_pid,
+            )
+        },
+        claude_activity::proc_start_ticks,
+        REGISTRY_READ_TIMEOUT,
+        &REGISTRY_READS_IN_FLIGHT,
+    )
+    .await
+}
+
+/// [`registry_status_for`] with every input injected. `config_dirs` is
+/// resolved INSIDE the blocking read, because finding the dirs reads the
+/// filesystem too.
+async fn registry_status_with<D>(
+    claude: ProcIdentity,
+    config_dirs: D,
+    proc_start: fn(u32) -> Option<String>,
+    timeout: Duration,
+    in_flight: &'static AtomicUsize,
+) -> Result<RegistryRecord, String>
+where
+    D: FnOnce(u32) -> Vec<PathBuf> + Send + 'static,
+{
+    let Some(slot) = InFlightRead::claim(in_flight) else {
+        return Err(format!(
+            "{MAX_REGISTRY_READS_IN_FLIGHT} earlier Claude Code session-registry reads are still \
+             in flight"
+        ));
+    };
+    let live = LivePid {
+        pid: claude.pid,
+        process_started_ms: (claude.started_at > 0).then(|| claude.started_at * 1000),
+    };
+    let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        let _slot = slot;
+        let dirs = config_dirs(live.pid);
+        let readings =
+            claude_activity::read_records(&dirs, &[live], &proc_start, RecordDepth::Identity);
+        UNLISTABLE_SESSIONS_LOG.observe(&dirs, &readings.unlistable);
+        status_from_reading(live.pid, readings.by_pid.get(&live.pid))
+    });
+    match tokio::time::timeout(timeout, read).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => Err(format!(
+            "the Claude Code session-registry read failed ({e})"
+        )),
+        Err(_) => Err(format!(
+            "the Claude Code session-registry read exceeded {timeout:?}"
+        )),
+    }
+}
+
+/// One pid's own registry record, as the paste gate reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegistryRecord {
+    /// The raw `status`, unfolded.
+    pub status: String,
+    /// The record's `sessionId`, when it names one.
+    pub session_id: Option<String>,
+}
+
+/// The raw status a reading carries, or why it carries none. Pure.
+fn status_from_reading(
+    pid: u32,
+    reading: Option<&RecordReading>,
+) -> Result<RegistryRecord, String> {
+    // Exhaustive on purpose: a new reading must be placed here, not fall
+    // through to a status.
+    match reading {
+        Some(RecordReading::Parsed(evidence)) => Ok(RegistryRecord {
+            status: evidence.status.clone(),
+            session_id: evidence.session_id.clone(),
+        }),
+        Some(RecordReading::Missing) => Err(format!("pid {pid} has no session record")),
+        Some(RecordReading::Unlisted) => Err(format!(
+            "pid {pid}'s session record is in no dir that listed, and a sessions dir could not \
+             be listed"
+        )),
+        Some(RecordReading::Unparseable) => Err(format!(
+            "pid {pid}'s session record could not be read or parsed"
+        )),
+        Some(RecordReading::Ambiguous) => Err(format!(
+            "two config dirs hold a session record for pid {pid} naming different sessions"
+        )),
+        Some(RecordReading::PidReused) => Err(format!(
+            "pid {pid}'s session record was written by an earlier holder of the pid"
+        )),
+        Some(RecordReading::LateStamp) => Err(format!(
+            "pid {pid}'s session record is stamped later than its process's start allows"
+        )),
+        None => Err(format!(
+            "the registry read returned no reading for pid {pid}"
+        )),
     }
 }
 
@@ -1268,16 +1432,7 @@ impl PaneLook {
 /// malformed one list a pid under several, the LOWEST parent pid wins, so the
 /// answer never depends on `HashMap` iteration order.
 fn parent_index(snapshot: &ProcessSnapshot) -> std::collections::HashMap<u32, u32> {
-    let mut parents: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    for (&parent, kids) in &snapshot.parent_map {
-        for &kid in kids {
-            parents
-                .entry(kid)
-                .and_modify(|seen| *seen = (*seen).min(parent))
-                .or_insert(parent);
-        }
-    }
-    parents
+    crate::session::tracking_health::child_to_min_parent(&snapshot.parent_map)
 }
 
 /// The pids of `subtree` (the inclusive subtree of `root`) that descend from
@@ -1466,6 +1621,7 @@ fn probe_within(
         top_level_children,
         exempted_children,
         tracked_alive,
+        root: pane_root_in(root_pid, snapshot),
     })
 }
 
@@ -1739,9 +1895,8 @@ pub enum GracefulExitOutcome {
     /// [`CloseAuthority`]. Nothing was typed and nothing was closed (plan
     /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a).
     ///
-    /// On every build that ships today, EVERY caller that finds a live
-    /// `claude` gets this answer. No production code can mint an authority
-    /// until the lifecycle Closer does (Phase 93).
+    /// Every caller that finds a live `claude` gets this answer except the
+    /// `finished_close` arm acting on a guard `Close`, the one production minter.
     NoCloseAuthority {
         /// The `claude` pids the probe found.
         claude_pids: Vec<u32>,
@@ -2109,6 +2264,19 @@ pub(crate) mod fake_process_table {
         }
     }
 
+    impl FakePane {
+        /// The pane's `claude` exits: every later probe finds no `claude` in it,
+        /// as it does once a real `/exit` has been honoured. Only a registered
+        /// view can leave; a scripted table's `claude` is its snapshot's.
+        pub(crate) fn claude_leaves(&self) {
+            let mut table = table().lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(Registered::View { view, .. }) = table.get_mut(&self.root_pid) {
+                view.subtree_claude.clear();
+                view.tracked_alive.clear();
+            }
+        }
+    }
+
     /// Register a pane whose every probe reads `view`, under a fresh fake root
     /// pid.
     pub(crate) fn register(view: PaneProcesses) -> FakePane {
@@ -2285,6 +2453,25 @@ pub(crate) mod probe_fixtures {
 
 #[cfg(test)]
 mod tests {
+    /// A probe with the pane-root half cleared. The marks tests below assert
+    /// the claude half of an answer; the root half has its own test
+    /// (`probe_reports_the_root_image_and_every_descendant`).
+    fn sans_root(p: ClaudeProbe) -> ClaudeProbe {
+        match p {
+            ClaudeProbe::Readable(mut v) => {
+                v.root = PaneRoot::default();
+                ClaudeProbe::Readable(v)
+            }
+            other => other,
+        }
+    }
+
+    macro_rules! assert_probe_eq {
+        ($l:expr, $r:expr $(, $($m:tt)+)?) => {
+            assert_eq!(sans_root($l), sans_root($r) $(, $($m)+)?)
+        };
+    }
+
     use super::*;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -2837,6 +3024,56 @@ mod tests {
         assert_eq!(view.tracked_alive, vec![id(200, 20)]);
     }
 
+    /// The root half of the answer comes from the same snapshot as the claude
+    /// half: the root's own image, and every process under it at any depth.
+    #[test]
+    fn probe_reports_the_root_image_and_every_descendant() {
+        // An npm-installed claude: `node … cli.js` under the shell, which
+        // `is_claude_image` does not count — the descendants still do.
+        let busy = snapshot(&[
+            (100, 1, "bash", 10),
+            (200, 100, "node", 20),
+            (210, 200, "rg", 21),
+            (300, 1, "sshd", 5),
+        ]);
+        let ClaudeProbe::Readable(view) =
+            probe_from_snapshot(100, &busy, &[], &RegistryWitness::naming(&[]))
+        else {
+            panic!("readable");
+        };
+        assert!(view.subtree_claude.is_empty());
+        assert_eq!(
+            view.root,
+            PaneRoot {
+                image: Some("bash".to_string()),
+                descendants: 2,
+            }
+        );
+
+        // A bare shell at its prompt: the root is the shell, nothing under it.
+        let idle = snapshot(&[(100, 1, "pwsh.exe", 10), (300, 1, "sshd", 5)]);
+        let ClaudeProbe::Readable(view) =
+            probe_from_snapshot(100, &idle, &[], &RegistryWitness::naming(&[]))
+        else {
+            panic!("readable");
+        };
+        assert_eq!(
+            view.root,
+            PaneRoot {
+                image: Some("pwsh.exe".to_string()),
+                descendants: 0,
+            }
+        );
+
+        // A root pid the table does not hold has no image to report.
+        let ClaudeProbe::Readable(view) =
+            probe_from_snapshot(4242, &idle, &[], &RegistryWitness::naming(&[]))
+        else {
+            panic!("readable");
+        };
+        assert_eq!(view.root, PaneRoot::default());
+    }
+
     #[test]
     fn a_claude_gone_from_the_subtree_but_alive_elsewhere_is_still_alive() {
         // Re-parented to init (pid 1) while still running.
@@ -3143,6 +3380,7 @@ mod tests {
                 top_level_children: 0,
                 exempted_children: Vec::new(),
                 tracked_alive: Vec::new(),
+                root: PaneRoot::default(),
             },
             vec![77, 78],
         );
@@ -3216,7 +3454,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let recorded = config_dir(root.path(), ".claude-npm", &[(NODE, npm_record(NODE, 20))]);
         let pane = node_pane(vec![recorded], no_kernel);
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(pane.root_pid), vec![]).await,
             readable(&[id(NODE, 20)], 0, &[]),
             "a registry-named `node` is a live claude"
@@ -3224,7 +3462,7 @@ mod tests {
 
         let unrecorded = config_dir(root.path(), ".claude-other", &[]);
         let bare = node_pane(vec![unrecorded], no_kernel);
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(bare.root_pid), vec![]).await,
             readable(&[], 0, &[]),
             "a `node` no record names is judged by its image"
@@ -3330,7 +3568,7 @@ mod tests {
             config_dirs: vec![dir],
             proc_start: no_kernel,
         });
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(pane.root_pid), vec![]).await,
             readable(&[id(NATIVE, 20)], 1, &[])
         );
@@ -3363,7 +3601,7 @@ mod tests {
                 .is_some_and(|why| why.contains("could not be listed")),
             "{witness:?}"
         );
-        assert_eq!(
+        assert_probe_eq!(
             probe_from_snapshot(100, &snap, &[], &witness),
             readable(&[id(NODE, 20)], 0, &[])
         );
@@ -3423,7 +3661,7 @@ mod tests {
             no_kernel,
         )
         .await;
-        assert_eq!(
+        assert_probe_eq!(
             probe_from_snapshot(100, &snap, &[], &witness),
             readable(&[id(NODE, 20)], 0, &[]),
             "the default home's record was read"
@@ -3491,7 +3729,7 @@ mod tests {
             config_dirs: vec![dir],
             proc_start: no_kernel,
         });
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(pane.root_pid), vec![]).await,
             readable(&[id(NATIVE, 20)], 0, &[])
         );
@@ -3556,7 +3794,7 @@ mod tests {
             config_dirs: vec![fresh, never],
             proc_start: no_kernel,
         });
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(pane.root_pid), vec![]).await,
             readable(&[], 0, &[])
         );
@@ -3584,13 +3822,13 @@ mod tests {
             )],
         );
         let reused = node_pane(vec![stale.clone()], kernel_disagrees);
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(reused.root_pid), vec![]).await,
             readable(&[], 0, &[]),
             "procStart disagrees with the kernel: an earlier holder's record"
         );
         let same = node_pane(vec![stale], kernel_agrees);
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(same.root_pid), vec![]).await,
             readable(&[id(NODE, 20)], 0, &[])
         );
@@ -3608,7 +3846,7 @@ mod tests {
             )],
         );
         let reused = node_pane(vec![day_old], no_kernel);
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(reused.root_pid), vec![]).await,
             readable(&[], 0, &[]),
             "startedAt a day before the process began: an earlier holder's record"
@@ -3644,7 +3882,7 @@ mod tests {
         let unreadable = RegistryWitness::unreadable("x");
         let native = snapshot(&[(100, 1, "bash", 10), (200, 100, "claude", 20)]);
         for witness in [unreadable.clone(), RegistryWitness::default()] {
-            assert_eq!(
+            assert_probe_eq!(
                 probe_from_snapshot(100, &native, &[], &witness),
                 readable(&[id(200, 20)], 0, &[]),
                 "{witness:?}"
@@ -3698,7 +3936,7 @@ mod tests {
             snapshot(&[(100, 1, "bash", 10), (300, 1, "bash", 30)]),
             RegistryWitness::naming(&[]),
         );
-        assert_eq!(look.probe(100, &[]), readable(&[], 0, &[]));
+        assert_probe_eq!(look.probe(100, &[]), readable(&[], 0, &[]));
         assert!(matches!(look.probe(300, &[]), ClaudeProbe::Unreadable(_)));
         assert!(matches!(
             PaneLook::default().probe(100, &[]),
@@ -3801,6 +4039,7 @@ mod tests {
             top_level_children: children,
             exempted_children: Vec::new(),
             tracked_alive: alive.to_vec(),
+            root: PaneRoot::default(),
         })
     }
 
@@ -4340,9 +4579,10 @@ mod tests {
             top_level_children: 0,
             exempted_children: Vec::new(),
             tracked_alive: Vec::new(),
+            root: PaneRoot::default(),
         });
         let root = pane.root_pid;
-        assert_eq!(
+        assert_probe_eq!(
             probe_claude_under(Some(root), vec![CLAUDE, id(7, 7)]).await,
             readable(&[CLAUDE], 0, &[CLAUDE])
         );
@@ -4726,5 +4966,140 @@ mod tests {
             "image-only claude reads outside PaneLook (use PaneLook::claude_pids / \
              claude_present / claude_anchor): {offenders:?}"
         );
+    }
+
+    // ---- one pid's raw registry status (Phase 81) ---------------------------
+
+    /// The raw `status` comes back unfolded: `waiting` stays `waiting`, which
+    /// `classify_from_record` would have read as `Idle`.
+    #[tokio::test]
+    async fn registry_status_is_the_raw_record_status() {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let root = tempfile::tempdir().unwrap();
+        for (status, want) in [("idle", "idle"), ("waiting", "waiting"), ("busy", "busy")] {
+            let body = format!(
+                r#"{{"pid":{NODE},"sessionId":"s","status":"{status}","startedAt":21000}}"#
+            );
+            let dir = config_dir(root.path(), &format!(".claude-{status}"), &[(NODE, body)]);
+            let got = registry_status_with(
+                ProcIdentity {
+                    pid: NODE,
+                    started_at: 20,
+                },
+                move |_| vec![dir],
+                no_kernel,
+                REGISTRY_READ_TIMEOUT,
+                &IN_FLIGHT,
+            )
+            .await;
+            assert_eq!(
+                got,
+                Ok(RegistryRecord {
+                    status: want.to_string(),
+                    session_id: Some("s".to_string()),
+                })
+            );
+        }
+    }
+
+    /// No record, and a record of an earlier holder of the pid, are UNKNOWN —
+    /// never a status.
+    #[tokio::test]
+    async fn registry_status_without_this_process_s_record_is_unknown() {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let root = tempfile::tempdir().unwrap();
+        let empty = config_dir(root.path(), ".claude-empty", &[]);
+        let missing = registry_status_with(
+            ProcIdentity {
+                pid: NODE,
+                started_at: 20,
+            },
+            move |_| vec![empty],
+            no_kernel,
+            REGISTRY_READ_TIMEOUT,
+            &IN_FLIGHT,
+        )
+        .await;
+        assert!(
+            missing
+                .as_ref()
+                .is_err_and(|e| e.contains("no session record")),
+            "{missing:?}"
+        );
+        // Stamped an hour before the process began: an earlier holder's.
+        let stale = config_dir(
+            root.path(),
+            ".claude-stale",
+            &[(NODE, npm_record_stamped(NODE, 20_000 - 3_600_000))],
+        );
+        let reused = registry_status_with(
+            ProcIdentity {
+                pid: NODE,
+                started_at: 20,
+            },
+            move |_| vec![stale],
+            no_kernel,
+            REGISTRY_READ_TIMEOUT,
+            &IN_FLIGHT,
+        )
+        .await;
+        assert!(reused.is_err(), "{reused:?}");
+    }
+
+    /// A read that overruns its budget is UNKNOWN.
+    #[tokio::test]
+    async fn registry_status_read_that_overruns_its_budget_is_unknown() {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let got = registry_status_with(
+            ProcIdentity {
+                pid: NODE,
+                started_at: 20,
+            },
+            |_| {
+                std::thread::sleep(Duration::from_millis(200));
+                Vec::new()
+            },
+            no_kernel,
+            Duration::from_millis(20),
+            &IN_FLIGHT,
+        )
+        .await;
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains("exceeded")),
+            "{got:?}"
+        );
+    }
+
+    /// Every non-`Parsed` reading is an `Err`; `Parsed` hands back its status.
+    #[test]
+    fn status_from_reading_admits_only_a_parsed_record() {
+        use crate::session::claude_activity::RecordEvidence;
+        let parsed = RecordReading::Parsed(RecordEvidence {
+            status: "idle".to_string(),
+            status_updated_at_ms: None,
+            last_message_ms: None,
+            session_id: Some("s".to_string()),
+        });
+        assert_eq!(
+            status_from_reading(1, Some(&parsed)),
+            Ok(RegistryRecord {
+                status: "idle".to_string(),
+                session_id: Some("s".to_string()),
+            })
+        );
+        for reading in [
+            RecordReading::Missing,
+            RecordReading::Unlisted,
+            RecordReading::Unparseable,
+            RecordReading::Ambiguous,
+            RecordReading::PidReused,
+            RecordReading::LateStamp,
+        ] {
+            assert!(
+                status_from_reading(1, Some(&reading)).is_err(),
+                "{reading:?}"
+            );
+        }
+        assert!(status_from_reading(1, None).is_err());
     }
 }

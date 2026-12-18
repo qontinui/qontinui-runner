@@ -69,6 +69,15 @@ pub mod profiles;
 pub mod journey_wire;
 pub mod relay_envelopes;
 pub mod runner_breadcrumb;
+// Inherited listening sockets (`sd_listen_fds(3)`: LISTEN_PID / LISTEN_FDS /
+// LISTEN_FDNAMES), the one `adopt_or_bind` the API listener goes through, and
+// the `/livez` liveness probe that replaces connect-only probes once a socket
+// unit can hold the port of a dead runner. In the LIB because it needs nothing
+// from the bin and a self-managed predecessor's encoding must be read by the
+// same parser (plan
+// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+// Phase 2).
+pub mod listeners;
 pub mod schema_export;
 pub mod tauri_event_payloads;
 
@@ -185,6 +194,11 @@ pub mod util {
     // `util/mod.rs` must NOT declare it (a second declaration is a second,
     // half-blind static).
     pub mod resource_exhaustion;
+    // Key-order-independent JSON canonicalisation. `agent-client-protocol`
+    // (the ACP lane) turns serde_json's `preserve_order` on for the whole build, so a
+    // `serde_json::Map` keeps insertion order; both crates sort through this
+    // one copy (the bin re-exports it).
+    pub mod json_canon;
 }
 
 // The allocation-failure breadcrumb (plan
@@ -320,6 +334,12 @@ pub mod native_executable;
 // LIB crate so both crates' `spawn_blocking` sites share ONE counter.
 pub mod wedge_diagnostics;
 
+// Runtime scheduling-lag probe (plan
+// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+// Phase 0). In the LIB crate so `/health` (bin) and the heartbeats read ONE
+// registry, and so its tests run under `--lib`.
+pub mod runtime_lag;
+
 // Panic supervisor for the long-lived background loops (plan
 // `2026-09-03-coord-row-get-panic-class-closed-by-lint-and-supervisor` Phase
 // 4). In the LIB crate because both crates start loops — `fleet`/`terminal`
@@ -368,6 +388,29 @@ pub mod stop_context;
 #[cfg(test)]
 pub(crate) mod test_env {
     pub(crate) use crate::ambient::test_support::*;
+}
+
+/// Marks this test binary as a test process at load time, before any test
+/// runs, so `auth::AuthManager` never reaches the developer's real OS keychain
+/// (Windows Credential Manager, macOS Keychain, Secret Service) from a unit
+/// test — whether or not the run set `QONTINUI_DISABLE_KEYCHAIN`. The test
+/// below fails if the hook did not run, so a linker that dropped it cannot
+/// silently re-open the keychain. Plan
+/// `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
+#[cfg(test)]
+mod keychain_test_guard {
+    #[ctor::ctor]
+    unsafe fn deny_os_keychain_in_tests() {
+        crate::auth::deny_os_keychain_for_this_test_process();
+    }
+
+    #[test]
+    fn this_test_binary_is_marked_before_any_test_runs() {
+        assert!(
+            crate::auth::os_keychain_denied_for_this_test_process(),
+            "the load-time hook did not run: AuthManager could reach the real OS keychain"
+        );
+    }
 }
 
 // ============================================================================

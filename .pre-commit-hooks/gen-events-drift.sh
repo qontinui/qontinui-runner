@@ -58,8 +58,13 @@
 # attributing it to them is not. So the verdict is split (see
 # `lib/gen-events-attribution.sh`):
 #
-#   pusher-caused — this push's own commits or working tree touch something
-#                   that feeds schemas.json. Hard failure, exactly as before.
+#   pusher-caused — the branch's own commits (measured from its merge-base
+#                   with the default branch: origin/HEAD, else origin/main,
+#                   else the upstream) or its working tree touch something
+#                   that feeds schemas.json. Blocking, unless the per-file
+#                   refinement below clears every drifted file. Under STRICT
+#                   it blocks either way, and the refinement changes only
+#                   the message.
 #   pre-existing  — they touch nothing that feeds it, so the inputs behind the
 #                   diff are already upstream and the drift predates the push.
 #                   Reported in full, as an informational note, and not
@@ -173,7 +178,8 @@ fi
 . "$ATTRIBUTION_LIB"
 
 # The per-file refinement. Same guarded-source shape. A missing copy of this
-# library cannot clear anyone: without it the whole-push verdict stands.
+# library cannot clear anyone: without it the hook refuses outright, before
+# any check runs.
 FILE_ATTRIBUTION_LIB="$SCRIPT_DIR/lib/gen-events-file-attribution.sh"
 if [ ! -f "$FILE_ATTRIBUTION_LIB" ]; then
     fail "ERROR: missing $FILE_ATTRIBUTION_LIB"
@@ -379,6 +385,18 @@ mkdir -p "$SCRATCH_DIR"
 #      so untracked directories are expanded to individual files instead of
 #      being collapsed to one `?? dir/` line.
 cp -R "$BASELINE_DIR" "$SNAP_DIR"
+
+# Seed the scratch dir with what a real regeneration would KEEP in the schemas
+# tree: every file but the `*.d.ts` and `index.ts` that generate_types.sh
+# clears (a hand-kept LICENSE, today). Without it such a file reads as drift
+# that no runner change can clear (finding 68ba35eb). Seeded from the
+# tripwire snapshot, not the live baseline, so a peer edit after the snapshot
+# is the tripwire's to report and never becomes drift on the seeded copy.
+if ! gen_events_seed_kept_files "$SNAP_DIR" "$SCRATCH_DIR"; then
+    cannot_evaluate \
+        "the files $BASELINE_DIR keeps beside the bindings could not be copied into $SCRATCH_DIR" \
+        "check free space and permissions under ${TMPDIR:-/tmp}, then push again"
+fi
 
 SCHEMAS_STATUS_BEFORE=""
 SCHEMAS_STATUS_AVAILABLE=0

@@ -93,6 +93,107 @@ pub struct CliSessionContext {
     pub is_resume: bool,
 }
 
+/// The session a runner stream-json `claude` spawn is launched under: a NEW
+/// session pinned with `--session-id <id>`, or an existing one resumed with
+/// `--resume <id>`. There is no third case — every stream-json spawn
+/// ([`crate::claude_session::ClaudeSession::spawn`] and the inline runner)
+/// carries an id in argv, and so does every one-shot `--print` launch
+/// (`ai_provider/claude_cli.rs`, `commands/command_interpreter.rs`) through
+/// [`one_shot_session_id_args`]: every runner-spawned `claude` carries an id.
+///
+/// With a [`CliSessionContext`] the caller's id is used as given. Without one,
+/// [`cli_session_pin`] mints a fresh v4 uuid ([`mint_cli_session_id`]) rather
+/// than letting the CLI generate its own. The CLI would pick a random id either
+/// way, so nothing about the session changes — except that the id is now in
+/// the process's argv, where the fleet's session census (`session-census.sh`)
+/// reads it. An id-less runner `claude` is identified only through Claude
+/// Code's own `sessions/<pid>.json` record, and a live session can lose that
+/// record mid-life (plan
+/// `2026-11-21-a-live-claude-session-loses-its-sessions-pid-json-record`,
+/// Phase 2; coord finding `69c07716-f7f2-41ec-8f25-3c5e4c47c607`). A row with
+/// no id is attributed to EVERY repo, so one such row makes every primary
+/// checkout look busy.
+///
+/// These spawns are not terminal panes, so no pane pin
+/// (`QONTINUI_PINNED_SESSION_ID`) exists for them: the minted id is the only id
+/// for the process, not a second one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CliPin {
+    /// A new session: `--session-id <id>`.
+    New(String),
+    /// A resumed session: `--resume <id>`.
+    Resume(String),
+}
+
+impl CliPin {
+    /// The `(session_id, resume_id)` fields of a
+    /// [`crate::claude_session::launch_spec::LaunchSpec`] — exactly one is
+    /// `Some`.
+    pub(crate) fn into_spec_ids(self) -> (Option<String>, Option<String>) {
+        match self {
+            CliPin::New(id) => (Some(id), None),
+            CliPin::Resume(id) => (None, Some(id)),
+        }
+    }
+}
+
+/// A fresh session id for a runner-spawned `claude` that has none of its own.
+pub(crate) fn mint_cli_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The [`CliPin`] a stream-json spawn runs under: the caller's context when
+/// there is one, else a freshly minted new session.
+pub(crate) fn cli_session_pin(cli_session_ctx: Option<&CliSessionContext>) -> CliPin {
+    match cli_session_ctx {
+        Some(ctx) if ctx.is_resume => CliPin::Resume(ctx.cli_session_id.clone()),
+        Some(ctx) => CliPin::New(ctx.cli_session_id.clone()),
+        None => CliPin::New(mint_cli_session_id()),
+    }
+}
+
+/// The argv pair a one-shot runner `claude --print` launch carries so its
+/// process is identifiable from argv: `["--session-id", <fresh v4 uuid>]`.
+/// Reuses [`cli_session_pin`] and [`CliPin::into_spec_ids`], so there is ONE
+/// minting rule. A one-shot has no [`CliSessionContext`], so the pin is always
+/// a new session (plan
+/// `2026-11-22-runner-one-shot-claude-spawns-carry-a-session-id-and-the-identity-shims-share-one-token-list`,
+/// Phase 3).
+pub(crate) fn one_shot_session_id_args() -> [String; 2] {
+    match cli_session_pin(None).into_spec_ids() {
+        (Some(id), _) => ["--session-id".to_string(), id],
+        // `cli_session_pin(None)` never resumes; if that ever changes this arm
+        // keeps the pair well-formed (the caller still gets exactly one id).
+        (None, Some(id)) => ["--resume".to_string(), id],
+        (None, None) => unreachable!("a CliPin always carries exactly one id"),
+    }
+}
+
+/// The launch spec every stream-json spawn renders through the shared seam:
+/// bypass permissions, the pin's ONE session flag (`--session-id` or
+/// `--resume`, from [`CliPin::into_spec_ids`]), the model override, and the
+/// caller's verbatim tail. [`crate::claude_session::ClaudeSession::spawn`] and
+/// the inline runner both build their spec here, and `compose_flags` appends
+/// the spec's session flag unless a template session-naming flag it KEPT
+/// already carries the same id — so neither can render a spawn whose argv
+/// carries no id (pinned by
+/// `a_placeholder_outside_a_kept_session_flag_still_gets_the_spec_session_id`).
+pub(crate) fn stream_json_launch_spec(
+    pin: CliPin,
+    model_override: Option<&str>,
+    extra_required: Vec<String>,
+) -> crate::claude_session::launch_spec::LaunchSpec {
+    let (session_id, resume_id) = pin.into_spec_ids();
+    crate::claude_session::launch_spec::LaunchSpec {
+        permission: crate::claude_session::launch_spec::PermissionMode::BypassPermissions,
+        session_id,
+        resume_id,
+        model: model_override.map(str::to_string),
+        extra_required,
+        ..Default::default()
+    }
+}
+
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
 
@@ -298,11 +399,93 @@ fn run_async_inline<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
+/// The inline print-mode child's account config dir, resolved ONCE from the
+/// session ctx through the one resolver.
+///
+/// The inline runner takes no pick of its own: its unit of work is the
+/// workflow, whose pick (`loop_controller`) rides `session_ctx.account` as
+/// `AccountChoice::Picked` — unless rate-limit rotation has since COOLED that
+/// dir, when a fresh pick is taken for this spawn
+/// ([`refresh_cooled_pick`](crate::ai_provider::config::refresh_cooled_pick);
+/// a `Pinned` choice is never re-drawn). With no choice it is the resolver's no-choice arm
+/// (the configured `config_dir`, else nothing) — never the shared
+/// `RESOLVED_CONFIG_DIR`, which a sibling spawn's pick rewrites. The launch
+/// template, the trust pre-accept, federation and the child's
+/// `CLAUDE_CONFIG_DIR` all take this one value.
+///
+/// `Ok(None)` leaves `CLAUDE_CONFIG_DIR` unset, so the child inherits the
+/// ambient default. That is only safe when the ambient default has live
+/// credentials — the same check `agent_runtime::spawn_claude_child` makes —
+/// so with none it is an `Err` naming why, instead of a child that 401s. A
+/// choice whose credentials failed the re-check is logged with its source,
+/// so a fall to the ambient account is never silent.
+pub(crate) fn resolve_inline_config_dir(
+    cli_settings: &crate::settings::ClaudeCliSettings,
+    session_ctx: Option<&AiSessionContext>,
+) -> Result<Option<String>, String> {
+    // Blocking: this whole function runs on the inline runner's sync worker
+    // thread, so the re-pick (settings + cooldown reads) may run here directly.
+    resolve_inline_config_dir_with(
+        cli_settings,
+        session_ctx,
+        crate::ai_provider::pick_best_account,
+        crate::ai_provider::oauth_refresh::default_location_has_valid_credentials,
+    )
+}
+
+/// [`resolve_inline_config_dir`] with the re-pick and the ambient-default
+/// credential check injected, so a test can drive every arm without a real
+/// login or roster.
+fn resolve_inline_config_dir_with(
+    cli_settings: &crate::settings::ClaudeCliSettings,
+    session_ctx: Option<&AiSessionContext>,
+    pick: impl FnOnce() -> Option<String>,
+    default_location_has_valid_credentials: impl FnOnce() -> bool,
+) -> Result<Option<String>, String> {
+    // No caller choice is NOT re-drawn here (`Err(_)`): the inline runner's
+    // no-choice arm is the configured dir, by design.
+    let choice = crate::ai_provider::config::refresh_cooled_pick(
+        session_ctx.and_then(|c| c.account.clone()),
+        pick,
+    )
+    .unwrap_or(None);
+    let choice = choice.as_ref();
+    let (dir, source) = crate::ai_provider::get_effective_config_dir_for(cli_settings, choice);
+    if dir.is_some() {
+        return Ok(dir);
+    }
+    if source == crate::ai_provider::ClaudeConfigDirSource::RejectedNoCredentials {
+        warn!(
+            "inline claude session: account {} has no valid credentials \
+             (config_dir_source={}); falling back to the ambient default account",
+            choice.map_or_else(
+                || format!("{:?} (configured config_dir)", cli_settings.config_dir),
+                |c| format!("{c:?}"),
+            ),
+            source.as_str()
+        );
+    }
+    if !default_location_has_valid_credentials() {
+        let instance = crate::instance::instance_name().unwrap_or_else(|| "primary".to_string());
+        // Marked non-retryable: no back-off makes a login appear, so the
+        // retry wrapper must give up at once rather than re-spawn it.
+        return Err(format!(
+            "{} no authenticated Claude account on this runner — run /login (instance={instance}, config_dir_source={})",
+            crate::orchestrator::retry::NON_RETRYABLE_MARKER,
+            source.as_str()
+        ));
+    }
+    Ok(None)
+}
+
 /// Build the inline runner's `claude` child command, fully env-prepared.
 ///
 /// The env preamble is the crate-standard one for a Claude-CLI spawn seam: the
-/// two inherited-session markers, a fresh trace id, then the credential-value
-/// scrub. The scrub is LAST because nothing between here and
+/// two inherited-session markers, a fresh trace id, the account pin
+/// (`CLAUDE_CONFIG_DIR` = `config_dir`, when one resolved), then the
+/// credential-value scrub. The pin precedes the scrub exactly as in
+/// `ClaudeSession::finalize_child_env`, so a declared model gateway — applied
+/// inside the scrub — still wins over it. The scrub is LAST because nothing between here and
 /// [`run_claude_session_inline`]'s `cmd.spawn()` touches the env — the
 /// federation block in between does I/O only — so the strip is
 /// last-write-wins by construction. See
@@ -315,6 +498,7 @@ pub(crate) fn build_inline_child_command(
     program: &str,
     cli_args: &[String],
     working_dir: &str,
+    config_dir: Option<&str>,
 ) -> std::process::Command {
     // `program` comes from `launch_spec::render_program_and_argv`, which is the
     // one place that decides `cmd.exe` (Windows, for npm's `claude.cmd` shim)
@@ -333,6 +517,12 @@ pub(crate) fn build_inline_child_command(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+
+    // The account pin. Without it the child ran under the runner process's
+    // ambient account whatever any mode picked.
+    if let Some(dir) = config_dir {
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
 
     // Full non-interactive git credential posture — this seam spawns a
     // `claude` that can run `git push`, so without it a credential prompt
@@ -436,24 +626,20 @@ fn run_claude_session_inline(
     }
 
     // CLI session ID for restart survival, fed to the seam as session/resume.
-    // --session-id pins a NEW session; --resume resumes a previous one.
-    let (session_id_pin, resume_id_pin) = match cli_session_ctx {
-        Some(ctx) if ctx.is_resume => {
-            info!(
-                "Resuming Claude CLI session {} for runner session {}",
-                ctx.cli_session_id, session_id
-            );
-            (None, Some(ctx.cli_session_id.clone()))
-        }
-        Some(ctx) => {
-            info!(
-                "Using Claude CLI session ID {} for runner session {}",
-                ctx.cli_session_id, session_id
-            );
-            (Some(ctx.cli_session_id.clone()), None)
-        }
-        None => (None, None),
-    };
+    // --session-id pins a NEW session; --resume resumes a previous one. With
+    // no caller context a fresh id is minted so argv always carries one
+    // (see `CliPin`).
+    let cli_pin = cli_session_pin(cli_session_ctx);
+    match &cli_pin {
+        CliPin::Resume(id) => info!(
+            "Resuming Claude CLI session {} for runner session {}",
+            id, session_id
+        ),
+        CliPin::New(id) => info!(
+            "Using Claude CLI session ID {} for runner session {}",
+            id, session_id
+        ),
+    }
 
     // ── Blueprint tool policy (Phase 3) ───────────────────────────────────
     // Translate the policy into CLI flags (--allowedTools/--disallowedTools)
@@ -508,24 +694,14 @@ fn run_claude_session_inline(
     // everywhere else. The operator's global template + per-account command
     // layer in here; with no operator config the composed tail is
     // byte-identical to the historical argv.
-    let spec = crate::claude_session::launch_spec::LaunchSpec {
-        permission: crate::claude_session::launch_spec::PermissionMode::BypassPermissions,
-        session_id: session_id_pin,
-        resume_id: resume_id_pin,
-        model: model_override.map(|m| m.to_string()),
-        extra_required,
-        ..Default::default()
-    };
-    // ONE account resolution, so the launch template and the trust pre-accept
-    // below name the same account. The resolved dir is a process-global that
-    // every `pick_best_account` rewrites, and under `WeightedRandom` (the
-    // default) each pick is a fresh draw, so two reads could disagree when a
-    // sibling spawn picks in between. (This seam sets no `CLAUDE_CONFIG_DIR`
-    // on the child itself — see plan
-    // `2026-11-05-a-spawn-takes-its-own-account-pick-not-the-shared-resolved-dir`.)
+    let spec = stream_json_launch_spec(cli_pin, model_override, extra_required);
+    // ONE account resolution, so the launch template, the trust pre-accept,
+    // federation and the child's `CLAUDE_CONFIG_DIR` name the same account —
+    // the session ctx's choice (the workflow's own pick), never the shared
+    // resolved dir (`resolve_inline_config_dir`).
     let config_dir = {
         let ai = crate::settings::get_ai_settings();
-        crate::ai_provider::get_effective_config_dir(&ai.claude_cli).0
+        resolve_inline_config_dir(&ai.claude_cli, session_ctx.as_ref())?
     };
     let launch_cfg =
         crate::claude_session::launch_spec::LaunchConfig::from_settings(config_dir.as_deref());
@@ -554,7 +730,8 @@ fn run_claude_session_inline(
         }
     }
 
-    let mut cmd = build_inline_child_command(&program, &cli_args, working_dir);
+    let mut cmd =
+        build_inline_child_command(&program, &cli_args, working_dir, config_dir.as_deref());
 
     // ── Observable-bridge federation: spawn-time pull + watcher ───────
     //
@@ -563,49 +740,46 @@ fn run_claude_session_inline(
     // `session_id`), then run each registered bridge's pull + watcher.
     // All steps short-circuit silently on missing identity / no global
     // bridge — federation is best-effort and never blocks the spawn.
-    let federation_ctx_opt = {
-        let ai_settings = crate::settings::get_ai_settings();
-        match crate::claude_session::federation::build_federation_ctx(
-            session_id,
-            working_dir,
-            &ai_settings.claude_cli,
-            // Phase 8b (B2): thread the session's RECORDED tenant so the
-            // federated pool agrees with the coord record + JWT slot: the
-            // tenant `AiCoordRegistrar` stamped them with, looked up by this
-            // spawn's own id, then by the owning task run's id (a workflow
-            // phase session's id is suffixed; the run is what registered).
-            // Neither registered yet, or no tenant recorded: resolve it as
-            // a registration would, from the workspace and the repo in this
-            // spawn's working directory (plan 2026-09-20 Phase 5). A REFUSED
-            // decision skips federation rather than federating the default.
-            crate::claude_session::coord_register::federation_session_tenant(
-                tauri::Manager::try_state::<
-                    std::sync::Arc<crate::claude_session::coord_register::AiCoordRegistrar>,
-                >(app_handle)
-                .as_deref()
-                .map(|r| &**r),
-                &crate::claude_session::coord_register::federation_session_keys(
-                    session_id,
-                    task_run_id,
-                    session_ctx.as_ref(),
-                ),
-                || {
-                    run_async_inline(crate::session::resolve_new_session_tenant_in(Some(
-                        std::path::Path::new(working_dir),
-                    )))
-                },
+    let federation_ctx_opt = match crate::claude_session::federation::build_federation_ctx(
+        session_id,
+        working_dir,
+        config_dir.as_deref(),
+        // Phase 8b (B2): thread the session's RECORDED tenant so the
+        // federated pool agrees with the coord record + JWT slot: the
+        // tenant `AiCoordRegistrar` stamped them with, looked up by this
+        // spawn's own id, then by the owning task run's id (a workflow
+        // phase session's id is suffixed; the run is what registered).
+        // Neither registered yet, or no tenant recorded: resolve it as
+        // a registration would, from the workspace and the repo in this
+        // spawn's working directory (plan 2026-09-20 Phase 5). A REFUSED
+        // decision skips federation rather than federating the default.
+        crate::claude_session::coord_register::federation_session_tenant(
+            tauri::Manager::try_state::<
+                std::sync::Arc<crate::claude_session::coord_register::AiCoordRegistrar>,
+            >(app_handle)
+            .as_deref()
+            .map(|r| &**r),
+            &crate::claude_session::coord_register::federation_session_keys(
+                session_id,
+                task_run_id,
+                session_ctx.as_ref(),
             ),
-        ) {
-            Ok(ctx) => Some(ctx),
-            Err(reason) => {
-                // warn! already logged inside build_federation_ctx;
-                // proceed locally.
-                debug!(
-                    "federation skipped for session {} ({}); proceeding locally",
-                    session_id, reason
-                );
-                None
-            }
+            || {
+                run_async_inline(crate::session::resolve_new_session_tenant_in(Some(
+                    std::path::Path::new(working_dir),
+                )))
+            },
+        ),
+    ) {
+        Ok(ctx) => Some(ctx),
+        Err(reason) => {
+            // warn! already logged inside build_federation_ctx;
+            // proceed locally.
+            debug!(
+                "federation skipped for session {} ({}); proceeding locally",
+                session_id, reason
+            );
+            None
         }
     };
     let federation_ctx_opt = if let Some(mut ctx) = federation_ctx_opt {
@@ -1721,8 +1895,8 @@ fn run_claude_session_inline(
                                         }
                                     }
                                     "instruction_clarification" | "workflow_step_rewrite" => {
-                                        use crate::workflow_generation::rules;
-                                        use crate::workflow_generation::step_type_knowledge;
+                                        use crate::generation_rules as rules;
+                                        use crate::step_registry::step_type_knowledge;
 
                                         // Check if this fix targets a specific step type
                                         if let Some(step_type) =
@@ -2531,7 +2705,7 @@ pub fn run_claude_session_interactive(
         model_override,
         None, // worktree — promoted later via ClaudeSession::promote_to_worktree
         tool_policy,
-        None, // cli_session_ctx — non-chat spawn; CLI generates its own id
+        None, // cli_session_ctx — non-chat spawn; `cli_session_pin` mints its --session-id
         None, // agent_log_emitter — non-interactive path, no coord agent_logs
     )?;
 
@@ -2830,7 +3004,7 @@ mod spawn_env_tests {
     #[test]
     fn inline_child_command_scrubs_credential_values() {
         let args = vec!["/c".to_string(), "claude".to_string()];
-        let cmd = build_inline_child_command("cmd.exe", &args, ".");
+        let cmd = build_inline_child_command("cmd.exe", &args, ".", None);
 
         crate::terminal::assert_credentials_scrubbed_std(&cmd, "build_inline_child_command");
 
@@ -2858,11 +3032,385 @@ mod spawn_env_tests {
     #[test]
     fn inline_child_command_applies_non_interactive_git_posture() {
         let args = vec!["/c".to_string(), "claude".to_string()];
-        let cmd = build_inline_child_command("cmd.exe", &args, ".");
+        let cmd = build_inline_child_command("cmd.exe", &args, ".", None);
         crate::credential_helper::assert_non_interactive_git_posture_std(
             &cmd,
             "build_inline_child_command",
         );
         crate::terminal::assert_python_utf8_default_std(&cmd, "build_inline_child_command");
+    }
+
+    /// The value the command sets for `name`: `None` when it does not touch
+    /// it, `Some(None)` when it removes it.
+    fn env_value(cmd: &std::process::Command, name: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().to_string()))
+    }
+
+    /// **The inline child runs under the account it was given.** It used to
+    /// set no `CLAUDE_CONFIG_DIR` at all, so it ran under the runner's ambient
+    /// account whatever any mode picked. With no dir it sets none (the
+    /// ambient default, unchanged).
+    #[test]
+    fn inline_child_command_pins_the_given_config_dir() {
+        let _amb = crate::test_env::isolated_ambient();
+        let cmd =
+            build_inline_child_command("cmd.exe", &[], ".", Some("/qontinui-test/inline/acct"));
+        assert_eq!(
+            env_value(&cmd, "CLAUDE_CONFIG_DIR"),
+            Some(Some("/qontinui-test/inline/acct".to_string()))
+        );
+
+        let cmd = build_inline_child_command("cmd.exe", &[], ".", None);
+        assert_eq!(env_value(&cmd, "CLAUDE_CONFIG_DIR"), None);
+    }
+
+    /// A declared model gateway still wins over the account pin: the pin is
+    /// set BEFORE the scrub, and the gateway's child-env plan (applied inside
+    /// the scrub) re-pins `CLAUDE_CONFIG_DIR` to the gateway dir. Here the
+    /// gateway is unresolved (a recorded marker with no declaration), which
+    /// pins it to the unroutable dir — any gateway arm overrides the pin.
+    #[test]
+    fn a_declared_gateway_wins_over_the_inline_account_pin() {
+        let _amb = crate::test_env::isolated_ambient();
+        let g = crate::model_gateway::ModelGatewaySettings {
+            base_url: Some("https://inline-pin-gw.example.com".to_string()),
+            api_key_helper: Some("echo inline-pin-key".to_string()),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap()
+        .unwrap();
+        crate::model_gateway::write_marker_at(&crate::model_gateway::gateway_dir().unwrap(), &g)
+            .unwrap();
+        let plan = crate::model_gateway::live_child_env_plan();
+        let gateway_dir = plan
+            .set
+            .iter()
+            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+            .map(|(_, v)| v.clone())
+            .expect("a gateway child-env plan always pins CLAUDE_CONFIG_DIR");
+        assert_ne!(gateway_dir, "/qontinui-test/inline/acct");
+
+        let cmd =
+            build_inline_child_command("cmd.exe", &[], ".", Some("/qontinui-test/inline/acct"));
+        assert_eq!(
+            env_value(&cmd, "CLAUDE_CONFIG_DIR"),
+            Some(Some(gateway_dir))
+        );
+    }
+}
+
+#[cfg(test)]
+mod cli_session_pin_tests {
+    //! Plan `2026-11-21-a-live-claude-session-loses-its-sessions-pid-json-record`
+    //! Phase 2: every runner-spawned stream-json `claude` carries exactly one
+    //! session id in argv. The argv is rendered through the real launch seam
+    //! and asserted as literal tokens.
+    use super::{cli_session_pin, stream_json_launch_spec, CliPin, CliSessionContext};
+    use crate::claude_session::launch_spec::{render_argv, LaunchConfig};
+
+    /// The argv a stream-json spawn renders for `ctx`, through the same two
+    /// functions both seams call: `cli_session_pin` and
+    /// `stream_json_launch_spec`.
+    fn argv_for(ctx: Option<&CliSessionContext>) -> Vec<String> {
+        let spec = stream_json_launch_spec(
+            cli_session_pin(ctx),
+            None,
+            vec![
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--input-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+            ],
+        );
+        render_argv(&spec, &LaunchConfig::default(), "claude")
+    }
+
+    fn count(argv: &[String], flag: &str) -> usize {
+        argv.iter().filter(|a| a.as_str() == flag).count()
+    }
+
+    fn value_after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+        let i = argv.iter().position(|a| a == flag)?;
+        argv.get(i + 1).map(String::as_str)
+    }
+
+    /// The measured nilan escape: a spawn with no CLI context used to render
+    /// neither flag. Now it carries exactly one `--session-id <uuid>`.
+    #[test]
+    fn a_spawn_without_context_carries_exactly_one_minted_session_id() {
+        let argv = argv_for(None);
+        assert_eq!(count(&argv, "--session-id"), 1, "argv: {argv:?}");
+        assert_eq!(count(&argv, "--resume"), 0, "argv: {argv:?}");
+        let id = value_after(&argv, "--session-id").expect("a value follows --session-id");
+        assert!(
+            uuid::Uuid::parse_str(id).is_ok(),
+            "the minted id must be a uuid, got {id:?}"
+        );
+        // Two spawns never share a minted id.
+        let other = argv_for(None);
+        assert_ne!(value_after(&other, "--session-id"), Some(id));
+    }
+
+    #[test]
+    fn a_new_session_context_rides_session_id_verbatim() {
+        let ctx = CliSessionContext {
+            cli_session_id: "0d476e97-7de4-429b-ad6b-e94b06a79511".to_string(),
+            is_resume: false,
+        };
+        let argv = argv_for(Some(&ctx));
+        assert_eq!(count(&argv, "--session-id"), 1, "argv: {argv:?}");
+        assert_eq!(count(&argv, "--resume"), 0, "argv: {argv:?}");
+        assert_eq!(
+            value_after(&argv, "--session-id"),
+            Some("0d476e97-7de4-429b-ad6b-e94b06a79511")
+        );
+    }
+
+    #[test]
+    fn a_resume_context_rides_resume_and_mints_nothing() {
+        let ctx = CliSessionContext {
+            cli_session_id: "52e88829-c137-421d-893a-b45feac50a00".to_string(),
+            is_resume: true,
+        };
+        let argv = argv_for(Some(&ctx));
+        assert_eq!(count(&argv, "--resume"), 1, "argv: {argv:?}");
+        assert_eq!(count(&argv, "--session-id"), 0, "argv: {argv:?}");
+        assert_eq!(
+            value_after(&argv, "--resume"),
+            Some("52e88829-c137-421d-893a-b45feac50a00")
+        );
+    }
+
+    /// The spec builder carries the pin's one flag and nothing else: `New`
+    /// rides `--session-id`, `Resume` rides `--resume`, never both, never
+    /// neither.
+    #[test]
+    fn stream_json_launch_spec_carries_exactly_the_pins_flag() {
+        let new = stream_json_launch_spec(
+            CliPin::New("7b97f1e8-35c0-4bec-992d-63e5a3dc55d7".to_string()),
+            Some("sonnet"),
+            Vec::new(),
+        );
+        assert_eq!(
+            new.session_id.as_deref(),
+            Some("7b97f1e8-35c0-4bec-992d-63e5a3dc55d7")
+        );
+        assert_eq!(new.resume_id, None);
+        assert_eq!(new.model.as_deref(), Some("sonnet"));
+
+        let resumed = stream_json_launch_spec(
+            CliPin::Resume("52e88829-c137-421d-893a-b45feac50a00".to_string()),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(resumed.session_id, None);
+        assert_eq!(
+            resumed.resume_id.as_deref(),
+            Some("52e88829-c137-421d-893a-b45feac50a00")
+        );
+    }
+
+    /// Both stream-json spawn seams take their pin from `cli_session_pin` AND
+    /// hand that same pin to `stream_json_launch_spec`, building no
+    /// `LaunchSpec` of their own. A seam that computes the pin and then builds
+    /// its own spec — `session_id: None, resume_id: None` — escapes again even
+    /// though it still calls `cli_session_pin`; this reds that seam.
+    #[test]
+    fn both_stream_json_spawn_seams_take_their_pins_from_the_shared_helper() {
+        // Each seam's body: from its `fn` line to the next item at the same
+        // indent (whichever kind of `fn` comes first).
+        fn body_of<'a>(src: &'a str, start: &str, indent: &str) -> &'a str {
+            let from = src
+                .find(start)
+                .unwrap_or_else(|| panic!("seam {start:?} not found"));
+            let body = src.get(from..).expect("`find` returns a char boundary");
+            let rest = body
+                .get(1..)
+                .expect("each seam starts with a one-byte ASCII char");
+            let end = ["pub fn ", "pub(crate) fn ", "fn "]
+                .iter()
+                .filter_map(|kind| rest.find(&format!("\n{indent}{kind}")))
+                .min()
+                .unwrap_or_else(|| panic!("seam {start:?} has no end"));
+            body.get(..end + 1).expect("a newline is a char boundary")
+        }
+        for (name, body) in [
+            (
+                "claude_session/session.rs ClaudeSession::spawn_body",
+                body_of(include_str!("session.rs"), "    fn spawn_body(", "    "),
+            ),
+            (
+                "claude_session/runner.rs run_claude_session_inline",
+                body_of(
+                    include_str!("runner.rs"),
+                    "\nfn run_claude_session_inline(",
+                    "",
+                ),
+            ),
+        ] {
+            assert!(
+                body.contains(&["cli_session_pin", "(cli_session_ctx)"].concat()),
+                "{name} must derive its CLI pin through cli_session_pin"
+            );
+            assert!(
+                body.contains(&["stream_json_launch_spec", "(cli_pin, "].concat()),
+                "{name} must build its spec from that pin through stream_json_launch_spec"
+            );
+            assert!(
+                !body.contains(&["LaunchSpec", " {"].concat()),
+                "{name} must not build a LaunchSpec of its own"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod inline_account_tests {
+    use super::resolve_inline_config_dir_with;
+    use crate::ai_provider::config::test_support::dir_with_live_credentials;
+    use crate::ai_provider::config::ResolvedConfigDirRestore;
+    use crate::ai_provider::{set_resolved_config_dir, AccountChoice};
+    use crate::execution_context::AiSessionContext;
+    use crate::settings::{AccountSelectionMode, ClaudeCliSettings};
+
+    /// The re-pick for a choice that is not cooled: never called.
+    fn no_pick() -> Option<String> {
+        panic!("a live (or absent) choice must not take a re-pick")
+    }
+
+    /// Hermetic guards for every test here: an isolated ambient FIRST (so a
+    /// host gateway marker or roster cannot change the resolver's arm), then
+    /// the fleet pin. Locals drop in reverse order — the pin first, as
+    /// `EnvLockGuard` requires.
+    fn hermetic(
+        mode: AccountSelectionMode,
+    ) -> (
+        crate::mcp::fleet_policy_poller::AccountSelectionPin,
+        qontinui_runner_lib::ambient::test_support::IsolatedAmbient,
+    ) {
+        let ambient = crate::test_env::isolated_ambient();
+        let pin = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(Some(mode));
+        (pin, ambient)
+    }
+
+    fn auto_mode_cli() -> ClaudeCliSettings {
+        ClaudeCliSettings {
+            account_selection_mode: AccountSelectionMode::WeightedRandom,
+            account_selection_pinned: false,
+            config_dir: None,
+            ..Default::default()
+        }
+    }
+
+    /// **The inline runner resolves the workflow's own pick, not the global.**
+    /// A sibling's draw rewrote `RESOLVED_CONFIG_DIR` after the workflow
+    /// picked; the session ctx still carries the workflow's pick and that is
+    /// what the child, the launch template and the trust pre-accept get. With
+    /// no choice the global is not read at all.
+    #[test]
+    fn the_inline_runner_resolves_the_session_ctx_pick_not_the_global() {
+        let _guards = hermetic(AccountSelectionMode::WeightedRandom);
+        let (_mine_guard, mine) = dir_with_live_credentials();
+        let (_sibling_guard, sibling) = dir_with_live_credentials();
+        let _restore = ResolvedConfigDirRestore::capture();
+        set_resolved_config_dir(Some(sibling));
+
+        let mut ctx = AiSessionContext::agentic("task-inline", "Inline", 1);
+        ctx.account = Some(AccountChoice::Picked(mine.clone()));
+        assert_eq!(
+            resolve_inline_config_dir_with(&auto_mode_cli(), Some(&ctx), no_pick, || true),
+            Ok(Some(mine))
+        );
+
+        ctx.account = None;
+        assert_eq!(
+            resolve_inline_config_dir_with(&auto_mode_cli(), Some(&ctx), no_pick, || true),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_inline_config_dir_with(&auto_mode_cli(), None, no_pick, || true),
+            Ok(None)
+        );
+    }
+
+    /// **A pick whose credentials died does not silently become the ambient
+    /// account.** It falls to the ambient default only when that default has
+    /// live credentials (the `spawn_claude_child` check); with none the inline
+    /// spawn refuses with an actionable reason instead of starting a child
+    /// that 401s.
+    #[test]
+    fn a_dead_pick_falls_to_the_ambient_account_only_when_it_is_live() {
+        let _guards = hermetic(AccountSelectionMode::WeightedRandom);
+        let dead = tempfile::tempdir().unwrap();
+        let mut ctx = AiSessionContext::agentic("task-inline-dead", "Inline", 1);
+        ctx.account = Some(AccountChoice::Picked(
+            dead.path().to_string_lossy().to_string(),
+        ));
+
+        assert_eq!(
+            resolve_inline_config_dir_with(&auto_mode_cli(), Some(&ctx), no_pick, || true),
+            Ok(None)
+        );
+        let err = resolve_inline_config_dir_with(&auto_mode_cli(), Some(&ctx), no_pick, || false)
+            .expect_err("no live account anywhere must refuse the spawn");
+        assert!(
+            err.contains("no authenticated Claude account")
+                && err.contains("rejected_no_credentials"),
+            "the refusal names why: {err}"
+        );
+        // ...and is final: the retry wrapper gives up on it at once, even one
+        // whose configured patterns WOULD retry this text — the marker, not a
+        // pattern miss, is what stops it.
+        let mut config = crate::orchestrator::RetryConfig::default();
+        config
+            .retryable_errors
+            .push("no authenticated claude account".to_string());
+        let service = crate::orchestrator::RetryService::new(config);
+        assert!(
+            service.is_retryable_error(&err),
+            "the patterns alone would retry the refusal: {err}"
+        );
+        assert!(
+            matches!(
+                service.should_retry(&err, &crate::orchestrator::RetryState::new()),
+                crate::orchestrator::RetryDecision::GiveUp { .. }
+            ),
+            "the no-account refusal must be non-retryable: {err}"
+        );
+    }
+
+    /// **A workflow pick that rotation has since cooled is re-drawn for the
+    /// inline spawn**, and the re-pick is what the child gets; a cooled
+    /// PIN is the caller's decision and is kept.
+    #[test]
+    fn a_cooled_workflow_pick_is_re_picked_but_a_cooled_pin_is_kept() {
+        let _guards = hermetic(AccountSelectionMode::WeightedRandom);
+        let (_cooled_guard, cooled) = dir_with_live_credentials();
+        let (_fresh_guard, fresh) = dir_with_live_credentials();
+        crate::ai_provider::config::mark_account_rate_limited(&cooled);
+
+        let mut ctx = AiSessionContext::agentic("task-inline-cooled", "Inline", 1);
+        ctx.account = Some(AccountChoice::Picked(cooled.clone()));
+        let fresh_pick = fresh.clone();
+        assert_eq!(
+            resolve_inline_config_dir_with(
+                &auto_mode_cli(),
+                Some(&ctx),
+                move || Some(fresh_pick),
+                || true
+            ),
+            Ok(Some(fresh))
+        );
+
+        ctx.account = Some(AccountChoice::Pinned(cooled.clone()));
+        assert_eq!(
+            resolve_inline_config_dir_with(&auto_mode_cli(), Some(&ctx), no_pick, || true),
+            Ok(Some(cooled.clone()))
+        );
+        crate::ai_provider::config::test_support::clear_cooldown(&cooled);
     }
 }

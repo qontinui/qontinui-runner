@@ -145,6 +145,7 @@ pub fn export_all_schemas() -> Value {
     // inlined as anonymous defs inside ScheduledTask / ScheduledTaskType).
     add!("CatchUpPolicy", qs::CatchUpPolicy);
     add!("McpConnectionRef", qs::McpConnectionRef);
+    add!("CommandOutput", qs::CommandOutput);
     add!("SchedulerSettings", qs::SchedulerSettings);
     add!("SchedulerStatus", qs::SchedulerStatus);
     add!("NextTaskInfo", qs::NextTaskInfo);
@@ -522,6 +523,10 @@ pub fn export_all_schemas() -> Value {
     add!("TerminalInfo", qtm::TerminalInfo);
     add!("TerminalOutputEvent", qtm::TerminalOutputEvent);
     add!("TerminalExitEvent", qtm::TerminalExitEvent);
+    add!("TerminalLayout", qtm::TerminalLayout);
+    add!("TerminalLayoutRunner", qtm::TerminalLayoutRunner);
+    add!("TerminalLayoutPage", qtm::TerminalLayoutPage);
+    add!("TerminalLayoutSession", qtm::TerminalLayoutSession);
 
     // ── runner-local: findings (Tauri `finding_detected` / `finding_resolved`
     // payloads). Distinct from `qontinui_types::verification::Finding`
@@ -614,9 +619,6 @@ pub fn export_all_schemas() -> Value {
     add!("LLMCostSummary", qe::LLMCostSummary);
     add!("CostTrendDataPoint", qe::CostTrendDataPoint);
     add!("CostTrendResponse", qe::CostTrendResponse);
-    add!("HistoricalActionQuery", qe::HistoricalActionQuery);
-    add!("HistoricalActionResult", qe::HistoricalActionResult);
-    add!("PlaybackFrameRequest", qe::PlaybackFrameRequest);
 
     // ── qontinui-types: state_machine (Session 4d) ──
     add!("StandardActionType", qsm::StandardActionType);
@@ -674,11 +676,9 @@ pub fn export_all_schemas() -> Value {
     add!("DomainAssignment", qv::DomainAssignment);
     add!("WorkerStatus", qv::WorkerStatus);
     add!("WorkerInstance", qv::WorkerInstance);
-    add!("WorkerCoordinationMessage", qv::WorkerCoordinationMessage);
     add!("WorkerSignal", qv::WorkerSignal);
     add!("Finding", qv::Finding);
     add!("Confidence", qv::Confidence);
-    add!("ExtendIterationsRequest", qv::ExtendIterationsRequest);
     add!("CriterionOverride", qv::CriterionOverride);
     add!("OverrideCollection", qv::OverrideCollection);
     add!("StageTransition", qv::StageTransition);
@@ -697,7 +697,11 @@ pub fn export_all_schemas() -> Value {
     add!("SpecCheckConfidence", qsc::Confidence);
     add!("StateMatchResult", qsc::StateMatchResult);
     add!("AssertionResult", qsc::AssertionResult);
-    add!("AssertionOutcome", qsc::AssertionOutcome);
+    // Renamed from `AssertionOutcome` (plan
+    // 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass D4) so
+    // the generated `AssertionOutcome` name is the shared three-state enum
+    // registered from `qontinui_types::outcome` below.
+    add!("SpecAssertionVerdict", qsc::SpecAssertionVerdict);
     add!("MatchedElement", qsc::MatchedElement);
     add!("AssertionMiss", qsc::AssertionMiss);
     add!("CandidateMiss", qsc::CandidateMiss);
@@ -974,6 +978,21 @@ pub fn export_all_schemas() -> Value {
         add!("UnmeasuredDimension", qob::UnmeasuredDimension);
         add!("CacheProvenance", qob::CacheProvenance);
     }
+    // ── qontinui-types: outcome (plan
+    // 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass D1-D3).
+    // The shared three-state verdict and its fold. `UnknownCode` keeps its ONE
+    // registration above (vision-core's MIT twin); the two Rust copies are
+    // held to one schema by `outcome_twins_have_identical_schemas` below,
+    // because each `add!` is its own `schema_for!` root and the drift check
+    // compares regenerated bindings with committed ones only. `Verdict` (the
+    // fold's INPUT) has a hand-written schema impl but is not registered: no
+    // binding consumer reads it yet. (3) ──
+    {
+        use qontinui_types::outcome as qout;
+        add!("AssertionOutcome", qout::AssertionOutcome);
+        add!("OutcomeCounts", qout::OutcomeCounts);
+        add!("FoldedOutcome", qout::FoldedOutcome);
+    }
     // ── qontinui-types: page (plan
     // 2026-09-05-every-bounded-read-is-a-page-that-reads-as-a-corpus,
     // qontinui-schemas#186). The bounded-read wire contract every list
@@ -992,7 +1011,12 @@ pub fn export_all_schemas() -> Value {
     // single reference site. (1) ──
     add!("ImageSlotSpec", qis::ImageSlotSpec);
 
-    Value::Object(m)
+    // Sorted recursively: schemars stores a schema as a `serde_json::Value`,
+    // and with `preserve_order` on (pulled in by `agent-client-protocol`)
+    // properties and `$defs` would follow declaration order, rewriting every
+    // generated TS/Python file in qontinui-schemas. Sorting restores the
+    // alphabetical order the checked-in generated types were built from.
+    crate::util::json_canon::sort_keys(Value::Object(m))
 }
 
 #[cfg(test)]
@@ -1109,8 +1133,29 @@ mod tests {
         // - VerificationAgentContext (its only producer, the orchestrator
         // verifier's context builder, went with the types above; coord
         // finding 7c536351) = 619.
-        // The codegen's "Processing N top-level types" line should read 619 here.
-        assert_eq!(obj.len(), 619, "Expected 619 schema entries");
+        // + the 4 terminal-layout types (TerminalLayout, TerminalLayoutRunner,
+        // TerminalLayoutPage, TerminalLayoutSession — the GET /terminal-layout
+        // body, plan
+        // 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days
+        // Phase 1) = 623.
+        // - WorkerCoordinationMessage and ExtendIterationsRequest (no producer
+        // and no consumer; deleted from qontinui-types, plan
+        // 2026-11-09-reflection-reports-only-what-it-judged-and-the-dead-verifier-leaves-no-residue
+        // Phase 9) = 621.
+        // + CommandOutput (the scheduler Command task's output policy,
+        // qontinui-schemas#356) = 622.
+        // - the 3 Historical Playback execution types (HistoricalActionQuery,
+        // HistoricalActionResult, PlaybackFrameRequest — no product reader
+        // or writer; plan
+        // 2026-12-04-historical-playback-schema-deletion-successor Phase 1,
+        // first attempted in qontinui-runner#2802, unmerged) = 619.
+        // + the 3 shared-verdict types (AssertionOutcome, OutcomeCounts,
+        // FoldedOutcome — plan
+        // 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass
+        // Phase 1c; spec-check's `AssertionOutcome` is renamed
+        // `SpecAssertionVerdict`, so it adds none) = 622.
+        // The codegen's "Processing N top-level types" line should read 622 here.
+        assert_eq!(obj.len(), 622, "Expected 622 schema entries");
         // Nothing in the product fills these any more, so registering one
         // again would export a DTO that has no producer.
         for removed in [
@@ -1119,11 +1164,33 @@ mod tests {
             "IterationVerificationResults",
             "TaskCompletionResult",
             "VerificationAgentContext",
+            "WorkerCoordinationMessage",
+            "ExtendIterationsRequest",
+            "HistoricalActionQuery",
+            "HistoricalActionResult",
+            "PlaybackFrameRequest",
         ] {
             assert!(
                 !obj.contains_key(removed),
-                "{removed} was deleted with the orchestrator verifier and must not be exported"
+                "{removed} has no producer and must not be exported"
             );
+        }
+        for layout in [
+            "TerminalLayout",
+            "TerminalLayoutRunner",
+            "TerminalLayoutPage",
+            "TerminalLayoutSession",
+        ] {
+            assert!(obj.contains_key(layout), "Missing {layout} schema");
+        }
+        for verdict in [
+            "SpecAssertionVerdict",
+            "AssertionOutcome",
+            "OutcomeCounts",
+            "FoldedOutcome",
+            "UnknownCode",
+        ] {
+            assert!(obj.contains_key(verdict), "Missing {verdict} schema");
         }
         for recurring in [
             "ManagedBy",
@@ -1204,5 +1271,127 @@ mod tests {
             schema_str.contains("ExecutorEvent") || schema_str.contains("event_type"),
             "AppEvent schema should reference its variants"
         );
+    }
+
+    /// Every object in the export iterates in sorted key order, whatever
+    /// serde_json's `preserve_order` says. The checked-in generated TS/Python
+    /// types in qontinui-schemas are built from this output, so a key order
+    /// that followed field declaration order would rewrite nearly every file.
+    #[test]
+    fn test_export_keys_are_sorted_recursively() {
+        fn assert_sorted(v: &Value, path: &str) {
+            match v {
+                Value::Object(m) => {
+                    let keys: Vec<&String> = m.keys().collect();
+                    let mut sorted = keys.clone();
+                    sorted.sort();
+                    assert_eq!(keys, sorted, "unsorted keys at {path}");
+                    for (k, child) in m {
+                        assert_sorted(child, &format!("{path}/{k}"));
+                    }
+                }
+                Value::Array(a) => {
+                    for (i, child) in a.iter().enumerate() {
+                        assert_sorted(child, &format!("{path}[{i}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_sorted(&export_all_schemas(), "");
+    }
+
+    /// The presence loop in `test_export_all_schemas` only proves each
+    /// verdict key exists, so registering the wrong type under one of those
+    /// names would keep it green. Each entry must BE its type's schema, in
+    /// the form `add!` exports. Mutation: registering another type under a
+    /// verdict name — `qsc::SpecAssertionVerdict` as `AssertionOutcome`,
+    /// `OutcomeCounts` and `FoldedOutcome` swapped, or `qout::AssertionOutcome`
+    /// as `SpecAssertionVerdict` — reds this. Registering vision-core's
+    /// `AssertionOutcome` as `AssertionOutcome` would NOT, and need not:
+    /// `outcome_twins_have_identical_schemas` holds that twin to the same
+    /// schema, so the exported entry would be byte-identical. The same holds
+    /// for `UnknownCode`: registering qontinui-types' AGPL copy in place of
+    /// vision-core's MIT one would not red this either (the twins are held
+    /// schema-identical), and the bindings cannot show which crate's copy is
+    /// registered; a non-twin type under that name does red it.
+    #[test]
+    fn verdict_entries_are_their_own_types_schemas() {
+        use qontinui_types::outcome as qout;
+        use qontinui_types::spec_check::SpecAssertionVerdict;
+        let schemas = export_all_schemas();
+        assert_eq!(
+            schemas["AssertionOutcome"],
+            serde_json::to_value(schema_for!(qout::AssertionOutcome)).unwrap(),
+            "AssertionOutcome is registered as another type"
+        );
+        assert_eq!(
+            schemas["OutcomeCounts"],
+            serde_json::to_value(schema_for!(qout::OutcomeCounts)).unwrap(),
+            "OutcomeCounts is registered as another type"
+        );
+        assert_eq!(
+            schemas["FoldedOutcome"],
+            serde_json::to_value(schema_for!(qout::FoldedOutcome)).unwrap(),
+            "FoldedOutcome is registered as another type"
+        );
+        assert_eq!(
+            schemas["SpecAssertionVerdict"],
+            serde_json::to_value(schema_for!(SpecAssertionVerdict)).unwrap(),
+            "SpecAssertionVerdict is registered as another type"
+        );
+        assert_eq!(
+            schemas["UnknownCode"],
+            serde_json::to_value(schema_for!(qontinui_vision_core::observation::UnknownCode))
+                .unwrap(),
+            "UnknownCode is registered as another type"
+        );
+    }
+
+    /// The two Rust copies of the shared vocabulary — qontinui-types' AGPL
+    /// `outcome` module and vision-core's MIT twin (plan
+    /// 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass D2) —
+    /// must serialize to ONE schema. Only `UnknownCode` from vision-core is
+    /// registered, and qontinui-types' `FoldedOutcome` / `SpecAssertionVerdict`
+    /// reference it by name, so a member present in one copy and not the
+    /// other would generate bindings that silently disagree with half the
+    /// Rust. This is the one crate that links both copies, so the pin lives
+    /// here.
+    #[test]
+    fn outcome_twins_have_identical_schemas() {
+        let types_code =
+            serde_json::to_value(schema_for!(qontinui_types::outcome::UnknownCode)).unwrap();
+        let vision_code =
+            serde_json::to_value(schema_for!(qontinui_vision_core::UnknownCode)).unwrap();
+        assert_eq!(
+            types_code, vision_code,
+            "UnknownCode: qontinui-types and vision-core schemas diverged"
+        );
+
+        let types_outcome =
+            serde_json::to_value(schema_for!(qontinui_types::outcome::AssertionOutcome)).unwrap();
+        let vision_outcome =
+            serde_json::to_value(schema_for!(qontinui_vision_core::AssertionOutcome)).unwrap();
+        assert_eq!(
+            types_outcome, vision_outcome,
+            "AssertionOutcome: qontinui-types and vision-core schemas diverged"
+        );
+    }
+
+    /// The pin above compares two schemas, so it is only as strong as what a
+    /// schema carries: prove a dropped member WOULD change it, without
+    /// editing either crate.
+    #[test]
+    fn unknown_code_schema_names_every_member() {
+        let schema =
+            serde_json::to_value(schema_for!(qontinui_types::outcome::UnknownCode)).unwrap();
+        let text = schema.to_string();
+        for code in qontinui_types::outcome::UnknownCode::ALL {
+            assert!(
+                text.contains(&format!("\"{}\"", code.as_str())),
+                "UnknownCode schema omits {}",
+                code.as_str()
+            );
+        }
     }
 }

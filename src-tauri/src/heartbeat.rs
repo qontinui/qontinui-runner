@@ -25,7 +25,7 @@ struct HeartbeatPayload {
     /// listener's REAL local address (`AppState.api_lan_bound`, set in
     /// `mcp_api::start_server`) — currently always `false` because the
     /// runner API intentionally binds `127.0.0.1` only
-    /// (`mcp_api::try_bind_port`) while `ip` reports the machine's LAN IP.
+    /// (`mcp_api::serve::api_addr`) while `ip` reports the machine's LAN IP.
     /// Consumers (backend fleet registry → mobile) should treat `false` as
     /// "do not dial `ip:port` directly; use a loopback path (adb reverse)
     /// or a proxy". Additive field — backends that don't know it ignore it.
@@ -59,6 +59,17 @@ struct HeartbeatPayload {
     /// relay state rich enough to tell a FLAPPING relay from one that never
     /// connected. See [`HeartbeatRelay`].
     relay: HeartbeatRelay,
+    /// `app-rt` starvation HISTORY (plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 3): `episodes`, `longestEpisodeMs`, `lastEpisodeStartedAt`.
+    ///
+    /// Post-hoc BY CONSTRUCTION: this heartbeat is sent from `app-rt`, so it
+    /// cannot run — and so can never say `starved: true` — while `app-rt` is
+    /// starved. The live value rides the fleet heartbeat on `fleet-hb-rt`.
+    /// `null` = the probe is not registered (UNKNOWN), never zero episodes;
+    /// each inner field is `null` (UNKNOWN) while the probe's watch thread is
+    /// not keeping the episode bookkeeping.
+    app_runtime: Option<qontinui_runner_lib::runtime_lag::AppRuntimeEpisodes>,
 }
 
 /// Snake-case projection of [`crate::crash_dumps::RecentCrash`] for the
@@ -119,6 +130,8 @@ pub(crate) struct HeartbeatUiThread {
     /// "window_getter_unresponsive" | "events_undelivered"`. `ping_not_emitted`
     /// (additive, 2026-10-24) is a non-wedged UNKNOWN: the event pong is stale
     /// but pings were not sent and left unanswered for the whole window.
+    /// `app_runtime_starved` (additive, 2026-10-30) is the same staleness read
+    /// while `app-rt` was starved — see `ui_error::apply_app_runtime_starvation`.
     reason: &'static str,
     /// The Win32 `SendMessageTimeoutW` rung. `null` = could not ask
     /// (non-Windows, or no main-window handle cached yet) — UNKNOWN, not fine.
@@ -438,6 +451,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     pg_reachable,
                     pg_schema_ok,
                     relay_connected,
+                    app_runtime_starved: crate::ui_error::app_runtime_starved_now(),
                     ..Default::default()
                 });
 
@@ -633,6 +647,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     recent_crash: recent_crash_snapshot.clone(),
                     ui_thread: HeartbeatUiThread::new(native_ui, ping_report),
                     relay: relay.clone(),
+                    app_runtime: qontinui_runner_lib::runtime_lag::app_runtime_episodes(),
                 };
 
                 match client.post(&heartbeat_url).json(&payload).send().await {
@@ -690,6 +705,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     // primary's /instances aggregation sees a flapping
                     // secondary and not just a boolean.
                     "relay": relay,
+                    "app_runtime": qontinui_runner_lib::runtime_lag::app_runtime_episodes(),
                 });
 
                 match client.post(&url).json(&body).send().await {
@@ -798,6 +814,7 @@ mod tests {
         }
     }
     use super::*;
+    use crate::mcp_api::test_support::lan_reachable_for_bound_addr;
 
     /// Loopback bind ⇒ heartbeat advertises `lan_reachable: false`, with the
     /// flag DERIVED from a listener's real bound address through the same
@@ -809,7 +826,7 @@ mod tests {
         // Bind exactly like the runner API does today: loopback only.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local_addr");
-        let lan_reachable = crate::mcp_api::lan_reachable_for_bound_addr(&addr);
+        let lan_reachable = lan_reachable_for_bound_addr(&addr);
 
         let payload = HeartbeatPayload {
             hostname: "test-host".to_string(),
@@ -839,6 +856,7 @@ mod tests {
                 no_ping_evidence(),
             ),
             relay: parked_relay(),
+            app_runtime: None,
         };
 
         let json = serde_json::to_value(&payload).expect("payload serializes");
@@ -857,16 +875,16 @@ mod tests {
     #[test]
     fn lan_reachable_derivation_flips_true_for_non_loopback_bind() {
         let unspecified: std::net::SocketAddr = "0.0.0.0:9876".parse().unwrap();
-        assert!(crate::mcp_api::lan_reachable_for_bound_addr(&unspecified));
+        assert!(lan_reachable_for_bound_addr(&unspecified));
 
         let lan: std::net::SocketAddr = "192.168.8.192:9876".parse().unwrap();
-        assert!(crate::mcp_api::lan_reachable_for_bound_addr(&lan));
+        assert!(lan_reachable_for_bound_addr(&lan));
 
         let loopback: std::net::SocketAddr = "127.0.0.1:9876".parse().unwrap();
-        assert!(!crate::mcp_api::lan_reachable_for_bound_addr(&loopback));
+        assert!(!lan_reachable_for_bound_addr(&loopback));
 
         let v6_loopback: std::net::SocketAddr = "[::1]:9876".parse().unwrap();
-        assert!(!crate::mcp_api::lan_reachable_for_bound_addr(&v6_loopback));
+        assert!(!lan_reachable_for_bound_addr(&v6_loopback));
     }
 
     // ---- Phase 5 — provisioning gate applied to derived_status ----
@@ -980,6 +998,7 @@ mod tests {
             recent_crash: None,
             ui_thread: HeartbeatUiThread::new(native, no_ping_evidence()),
             relay: parked_relay(),
+            app_runtime: None,
         };
         let json = serde_json::to_value(&payload).expect("payload serializes");
         let ui_thread = json["ui_thread"]
@@ -1198,6 +1217,7 @@ mod tests {
                 no_ping_evidence(),
             ),
             relay: parked_relay(),
+            app_runtime: None,
         };
 
         let json = serde_json::to_value(&payload).expect("payload serializes");

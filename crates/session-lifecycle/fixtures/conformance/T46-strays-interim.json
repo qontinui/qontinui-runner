@@ -1,0 +1,39 @@
+{
+ "id": "T46",
+ "cell": "strays-interim",
+ "title": "the same 8 strays on the interim host: Report finished_but_pinned",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T46 | the 2026-10-23 census shape of plan `2026-10-23-finished-sessions-stay-busy-…`: claude 21033's 8 self-matching `until ! pgrep -f` loops, 31 h old, under a coord-finished session; the same set beside one real `cargo test` shell; a self-matching loop whose real target still runs | never Close in any cell (G3); the first: `FinishedPinned` → D19b (Continue on build X for an unattended session; Report on the interim host); the second and third: `Delegated` → Observe (D5) | count a proven stray as no child (the first cell then closes over a live process); read the loop whose target still runs as a stray |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D19b",
+    "action": "report",
+    "detection": "FinishedButPinned"
+   }
+  }
+ ],
+ "host": "interim",
+ "readers": {
+  "stray": {
+   "add": "none"
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "CountStrayAsNoChild"
+   ],
+   "why": "the strays counted as no child: the interim host closes over 8 live processes"
+  }
+ ]
+}

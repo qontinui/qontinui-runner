@@ -12,7 +12,7 @@ that turn declarative visual questions into structured answers:
 | Endpoint | What it does |
 |---|---|
 | `POST /ui-bridge/vision/analyze` | Run one of the six analyzers (layout/typography/color/dynamic/elements/image). Returns `verdict` (READ THIS FIRST — see below), `analyzer` (echoed back), `findings: [{kind, severity, analyzer?, region?, detail, elements?, confidence}]`, `imageValues?` (the `image` analyzer's measurements — see below), and the provenance set: `coverage?`, `frame?`, `frameError?`, `evaluatedAt`, `snapshotAttribution`. |
-| `POST /ui-bridge/vision/assert` | Evaluate a list of declarative assertions over the caller-supplied snapshot (plus OCR blocks and the baseline registry). **Only the L1 image assertions read the frame** (see the DSL table) — every other assertion evaluates from the snapshot, and for those the captured frame is reported as provenance but consulted by no verdict. Returns `results: [{passed, outcome, detail?, assertion, confidence}]` — `outcome` is three-way, not pass/fail — plus `allPassed` and the same provenance set. |
+| `POST /ui-bridge/vision/assert` | Evaluate a list of declarative assertions over the caller-supplied snapshot (plus OCR blocks and the baseline registry). **Only the L1 image assertions read the frame** (see the DSL table), and the three timeline assertions read the interaction timeline named by `timelineRef` — every other assertion evaluates from the snapshot, and for those the captured frame is reported as provenance but consulted by no verdict. Returns `results: [{passed, outcome, detail?, assertion, confidence}]` — `outcome` is three-way, not pass/fail — plus `allPassed`, the same provenance set, and `timelineRef` (how the ref resolved) when one was sent. |
 | `POST /ui-bridge/vision/baseline` | Capture a baseline image + register the snapshot's element bboxes under `name`. |
 | `GET  /ui-bridge/vision/baselines` | List registered baselines. |
 
@@ -166,10 +166,11 @@ over a device-sourced frame would be incoherent. Fetch `discover` from the
 device, not the runner:
 
 ```bash
+# envelope-ok: `data` is taken only from a single JSON object that has the key; any other body falls to the UNKNOWN branch below and nothing is posted. The analyze/assert doors below print their reply for a human to read
 # Snapshot AND frame from the same target (the device serves both).
 #
 # ⚠️ DO NOT run this one through the projection script — this is the ONE place
-# in this skill where `| jq '.data'` is correct. The React Native SDK on :8087
+# in this skill where the raw `.data` payload is posted unprojected. The React Native SDK on :8087
 # emits the runner-native vision-core shape ALREADY: `bbox {x,y,w,h}` at top
 # level, `fg_color` / `font_size_px`, and a truthful `interactable`. It is an
 # ElementSnapshot on arrival, by design — see ui-bridge
@@ -180,21 +181,46 @@ device, not the runner:
 # The projector reads the WEB shape (`state.rect`, `state.computedStyles`), so
 # projecting a native payload DROPS every one of those fields — measured: 0
 # with geometry, and every element marked interactable by `inferActions`.
-SNAP=$(curl -sS "http://<device-ip>:8087/ui-bridge/control/discover" | jq '.data')
+#
+# Over `adb forward tcp:8087 tcp:8087`. A phone's LAN IP stops working once the
+# app runs @qontinui/ui-bridge-native 0.11.0: an unsigned off-device caller
+# then gets 401 PAIRING_REQUIRED (PAIRING_UNCONFIGURED with no pairing store)
+# on control/discover unless the app sets allowUnauthenticatedNetwork, and
+# adb forward is admitted only if the app's server adapter passes the socket's
+# remoteAddress (see page-health's note).
+#
+# To drive a 0.11.0 phone over Wi-Fi, pair the runner with it and go through the
+# runner instead of curling the phone: `POST http://127.0.0.1:9876/ui-bridge/devices/{id}/pair`
+# (`{}` over a USB cable, `{"code": "123456"}` from the app's Settings on Wi-Fi,
+# plus `"replace": true` after a revoke; prefer the cable, a Wi-Fi pairing is
+# plain HTTP), then `POST /ui-bridge/devices/{id}/connect` (`authPath` reads
+# `device-signed`), then the runner's `/ui-bridge/sdk/*` routes. See page-health's note.
+#
+# `data` is read only when the body has it: a 401 PAIRING_REQUIRED body (or
+# any body with no `data` key) is UNKNOWN, named by its `code`, never a
+# snapshot. STOP there: an empty or `null` SNAP must not be posted on to the
+# analyzer.
+BODY=$(curl -sS "http://localhost:8087/ui-bridge/control/discover")
+SNAP=$(printf '%s' "$BODY" | jq -cs 'if length == 1 and (.[0] | type) == "object" and (.[0] | has("data")) then .[0].data else empty end' 2>/dev/null)
+if [ -z "$SNAP" ]; then
+  echo "discover: UNKNOWN, no snapshot ($(printf '%s' "$BODY" | jq -rs 'if length == 1 and (.[0] | type) == "object" then (.[0].code // "no data key") else "not one JSON object" end' 2>/dev/null || echo "body is not JSON")); nothing posted" >&2
+elif [ "$SNAP" = null ]; then
+  echo "discover: the body's \`data\` is null; nothing posted" >&2
+else
+  # -sS, not -fsS: an unknown `target` 500s with `unknown vision target '<id>'`
+  # in the RESPONSE BODY, which the paragraph below tells you to read. `-f`
+  # discards the body and prints only curl's own exit-22 line, which cannot
+  # distinguish a typo'd id from an offline device.
+  curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/analyze \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --argjson s "$SNAP" '{analyzer:"layout", snapshot:$s, target:"<device-id>"}')" \
+    | jq '.data.findings[]'
 
-# -sS, not -fsS: an unknown `target` 500s with `unknown vision target '<id>'`
-# in the RESPONSE BODY, which the paragraph below tells you to read. `-f`
-# discards the body and prints only curl's own exit-22 line, which cannot
-# distinguish a typo'd id from an offline device.
-curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/analyze \
-  -H "Content-Type: application/json" \
-  -d "$(jq -nc --argjson s "$SNAP" '{analyzer:"layout", snapshot:$s, target:"<device-id>"}')" \
-  | jq '.data.findings[]'
-
-# assert + baseline take `target` the same way
-curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/assert \
-  -H "Content-Type: application/json" \
-  -d "$(jq -nc --argjson s "$SNAP" '{snapshot:$s, target:"<device-id>", assertions:[{"type":"no_clipping"}]}')"
+  # assert + baseline take `target` the same way
+  curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/assert \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --argjson s "$SNAP" '{snapshot:$s, target:"<device-id>", assertions:[{"type":"no_clipping"}]}')"
+fi
 ```
 
 `target` resolves against a registered physical device → registered app → adb
@@ -361,6 +387,7 @@ Each assertion is a tagged-JSON object:
 | `salience_order` | `{"type":"salience_order","cta_id":"cta-signup"}` — the CTA is the most salient interactive or media element. Reads the frame. |
 | `image_sharpness_at_least` | `{"type":"image_sharpness_at_least","element":"hero","min_sharpness":50}` — variance of the Laplacian at the rendered scale. Reads the frame. |
 | `image_blockiness_within` | `{"type":"image_blockiness_within","element":"hero","max_blockiness":1.5}` — compression blockiness (~1.0 is clean). Reads the frame. |
+| `text_over_image_contrast` | `{"type":"text_over_image_contrast","min_ratio":4.5,"percentile":5}` (`percentile` defaults to 5; 0 gates on the minimum) — every text element laid over an image, measured on real pixels from frame A and its text-hidden twin. FAILS only when even the best case the pixels admit (`percentileRatio`) is below `min_ratio`, PASSES only when even the worst case (`percentileRatioWorstCase`) reaches it, and is `unknown` in between, with a detail naming what widened the bracket. Needs a frame B: see below. |
 | `image_loaded` | `{"type":"image_loaded"}` (or `"element":"hero"`) — the image finished loading and painted. A failed load fails; still loading is `unknown`. Page-wide, an off-screen lazy image has not been asked to load and is left out. |
 | `image_resolution_sufficient` | `{"type":"image_resolution_sufficient","min_effective":1}` — source pixels per device pixel reach `min_effective`. Vectors, CSS backgrounds and `role=img` are left out. An `img` whose `format` names no raster may be a vector, so where it would fail it answers `unknown`. |
 | `image_not_distorted` | `{"type":"image_not_distorted","max_aspect_delta":0.02}` — only `object-fit: fill` can fail. `contain`, `cover`, `none` and `scale-down` hold without reading a size, so a non-uniform `transform` on one goes unseen. The rendered size is the border box after transforms, so under `fill` a transform, padding, a border or a rotation can read as distortion: set `max_aspect_delta` to suit. |
@@ -380,7 +407,8 @@ interaction timeline, not the snapshot or the frame. With none supplied they
 answer `outcome: "unknown"`, and the detail names where one comes from: the UI
 Bridge SDK's `POST /ai/execute-with-diff` records it
 (`ActionDiffResult.timeline`), and the runner's `POST /ui-bridge/vision/assert`
-takes it as `timeline_ref` (a journey edge-observation id).
+takes it as a top-level `timelineRef` (alias `timeline_ref`; a journey
+edge-observation id) — resolution below.
 
 The ten L0 rows above read `Element.media`, plus the box and `visibility_reason`
 to leave out what paints nothing. They need no frame. Ask for media, as the web
@@ -395,6 +423,18 @@ one still loading). For a
 per-image outcome send one assertion per media id, as the example below does.
 Named explicitly, an image the check cannot judge answers `unknown`, not a pass.
 They need a runner that serves these variants.
+
+The three timeline assertions evaluate against the stored timeline of one journey
+edge observation, named by the request's top-level `timelineRef` (its id). The ref
+resolves only within the app the request is about — `target` when one is sent,
+else the runner's own app — so a ref from another app, an unknown id, an
+observation with no stored timeline, a withdrawn or unparseable one, or a ledger
+that cannot be read leaves all three `unknown` with the resolution's own code,
+never a pass. Without a `timelineRef` they are `unknown`.
+The response's `timelineRef` block (`id`, `appId`, `loaded`, `unknown`) says
+which of those happened; its `unknown` field carries the resolution's code
+(`no_observations`, `input_missing`, `stale_input`, `producer_failed` or
+`ledger_schema_absent`).
 
 Every threshold on an image assertion is the CALLER's (a slot spec or the
 visual system); an omitted one answers `outcome: "unknown"`, never a pass.
@@ -416,6 +456,24 @@ unreadable — never silently skipped — when, for example (the full rules are
 An image that paints nothing (zero-area, or reported `hidden` / `no-layout`)
 is left out instead, and CSS backgrounds are left out of the page-wide checks
 with a disclosed count (a slot placeholder marker on one still fails).
+
+### Frame B: what `text_over_image_contrast` reads
+
+Text over an image is read from two frames of one page: frame A as rendered, and
+frame B with every glyph hidden by the SDK's dev control, `control/text-visibility`.
+The glyphs are where the two differ. Without a frame B the assertion, and the image
+analyzer's per-image `textContrast`, answer `unknown{needs_multi_frame_input}`.
+
+| Surface | How frame B gets there |
+|---|---|
+| `/verify-web` | Automatically, per capture, when its inject-cli and pinned analyzer can both do it; `--no-text-hidden` opts out. The verdict's `textHidden` says whether they did and, per capture, why not. |
+| `vision-audit analyze\|assert` | `--frame-text-hidden <png>` beside `--frame` and `--scale-factor`. `--text-hidden-ids <file>`, a JSON array, optionally names the elements the producer hid. |
+| `POST /ui-bridge/vision/analyze\|assert`, the runner's own window | `"captureTextHidden": true` with a `snapshot`: the runner hides, captures and restores inside the request, and `textVisibility` in the response says how that went. |
+| `POST /ui-bridge/vision/analyze\|assert`, a frame you captured | `"textHiddenFrame": {"pngBase64": "…"}` (or `"sha256"`), and optionally `"textHiddenIds"`. Exclusive with `captureTextHidden`. |
+
+Only text the snapshot holds is measured: a text with no row is read by no check.
+Capture frames losslessly: on a noisy capture ordinary text reads `unknown`, by
+design.
 
 ### Example: audit the page for the kinds of bugs Phase 6 was designed to catch
 

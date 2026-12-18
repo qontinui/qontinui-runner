@@ -134,19 +134,28 @@
 //! `terminal::graceful_exit::CloseTabResult`. A refusal arrives here as
 //! [`WIND_DOWN_CLOSE_REFUSED`] and is recorded like any other outcome.
 //!
-//! ## Neither arm closes a live session yet (R0a)
+//! ## Only a guard `Close` can close a live session (R0a)
 //!
 //! Plan `2026-10-28-one-session-lifecycle-authority`, Phase 14: the primitive
-//! now requires a close authority once it finds a live `claude`, and only the
-//! lifecycle Closer (Phase 93) will be able to mint one. [`wind_down_exit`]
-//! presents none, so every close of a live session, by the drain arm or by
-//! `finished_close`, is refused before a byte is typed. Each refusal is logged
+//! requires a close authority once it finds a live `claude`. Plan
+//! `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
+//! Phase 2, makes exactly one caller able to present one: the `finished_close`
+//! arm, and only for a candidate the close guard
+//! ([`finished_close_guard::judge`]) answered `Close` for in the same
+//! iteration of [`close_batch`]. The token ([`finished_close_guard::GuardClose`],
+//! not the authority) is the only thing that flows through [`close_batch`] and
+//! [`CloseEffects::wind_down_one`]. [`wind_down_exit`] checks that its ids are
+//! the close's, then mints the authority immediately before its one
+//! `graceful_exit(` call. The drain arm hands it `None`, so every drain close of
+//! a live session is refused before a byte is typed. Each refusal is logged
 //! `no_close_authority` and recorded as [`WIND_DOWN_NO_CLOSE_AUTHORITY`].
+//! Lifecycle Phase 93 later replaces the guard's body with `decide()`.
 //!
 //! Both arms still run their eligibility, custody and budget logic in full,
 //! and a pane whose `claude` has already left is still handled as
-//! `NoLiveClaude`. The refusal is a narrowing of the primitive, not of this
-//! module.
+//! `NoLiveClaude`. An authority admits a close ATTEMPT, never forces one: the
+//! primitive's own refusals (a nested `claude`, a child process, a screen not at
+//! an empty prompt, the echo confirmation, the gone-probes) still stand.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -158,7 +167,7 @@ use tracing::{debug, info, warn};
 
 use crate::coord_drain_state::CoordDrainState;
 use crate::session::finished_close::{self, PassPlan, SkipReason};
-use crate::session::finished_close_guard::{self, GuardInputs, GuardVerdict};
+use crate::session::finished_close_guard::{self, GuardClose, GuardInputs, GuardVerdict};
 use crate::session::session_lifecycle_store::{
     SessionLifecycleStore, WIND_DOWN_ARM_DRAIN, WIND_DOWN_ARM_FINISHED_CLOSE, WIND_DOWN_CLOSED,
     WIND_DOWN_CLOSE_REFUSED, WIND_DOWN_CLOSE_UNKNOWN, WIND_DOWN_EXIT_STUCK,
@@ -170,6 +179,7 @@ use crate::session::wind_down_observer::{
     self, CustodyProbe, GitCustodyProbe, OwnershipRead, SessionCustodyContext,
 };
 use crate::settings::FinishedSessionClose;
+use crate::terminal::close_authority::CloseAuthority;
 use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome};
 use crate::terminal::TerminalManager;
 use qontinui_runner_lib::wind_down::{
@@ -500,6 +510,28 @@ fn check_clock(quarantine: Duration) -> ClockVerdict {
     )
 }
 
+/// How long [`close_one_now`] waits for a wind-down pass already in flight
+/// (the tick, or another request) before it answers `busy`. A pass that is
+/// closing can hold the close pass for minutes (each close may wait a full
+/// [`EXIT_DEADLINE`]); the caller is told so rather than held that long.
+pub(crate) const CLOSE_NOW_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// The ONE pass lock. [`tick_once`] holds it for a whole tick and
+/// [`close_one_now`] for its one-pane pass, so no two passes (the tick's, or a
+/// request's) judge or close at the same time, and none re-checks a pane
+/// against an exit another has in flight. Process-lifetime, like
+/// [`clock_guard`], so a respawned loop shares it.
+fn close_pass() -> &'static tokio::sync::Mutex<()> {
+    static PASS: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    PASS.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Take [`close_pass`], waiting at most `wait`. `None` when another pass (the
+/// tick, or another request) still held it after `wait`.
+async fn acquire_close_pass(wait: Duration) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    tokio::time::timeout(wait, close_pass().lock()).await.ok()
+}
+
 // ---------------------------------------------------------------------------
 // The persisted stopped-by-drain set
 // ---------------------------------------------------------------------------
@@ -632,6 +664,9 @@ async fn tick_once(state: &mut ExecutorState) {
     let Some(app) = crate::tauri_app_handle::current() else {
         return; // headless / unit-test context
     };
+    // The one pass lock, for the whole tick: an on-demand pass
+    // ([`close_one_now`]) waits for it rather than judging beside this one.
+    let _pass = close_pass().lock().await;
     // Drain and role under ONE lock, so a fold between two reads cannot pair
     // them into an answer neither reading gives.
     let (drain, role) = crate::coord_drain_state::current_with_role();
@@ -777,10 +812,11 @@ pub fn outcome_word(outcome: &GracefulExitOutcome) -> Option<&'static str> {
             Some(WIND_DOWN_NOT_ATTEMPTED)
         }
         // Nothing was typed here either, and it IS recorded. It is the
-        // refusal of a close this executor attempted on a live session, and the
-        // one read-back that the close-authority gate (R0a) is armed on this
-        // box: until the lifecycle Closer mints authorities, every close of a
-        // live session lands here.
+        // refusal of a close this executor attempted on a live session without
+        // an authority, and the one read-back that the close-authority gate
+        // (R0a) is armed on this box: a drain-arm close of a live session, and
+        // a `finished_close` close the guard did not answer `Close` for, land
+        // here.
         GracefulExitOutcome::NoCloseAuthority { .. } => Some(WIND_DOWN_NO_CLOSE_AUTHORITY),
         // These two return before anything is typed, so nothing happened to the
         // session and nothing is claimed.
@@ -842,15 +878,15 @@ pub fn claude_left(outcome: &GracefulExitOutcome) -> bool {
 
 /// PURE: does a close under `arm` record strays to present as child
 /// exemptions? Only [`CloseArm::FinishedClose`], and only while
-/// [`WIND_DOWN_PRESENTS_CLOSE_AUTHORITY`] is true.
+/// [`STRAY_EXEMPTION_ADMITTED`] is true.
 fn records_strays(arm: CloseArm) -> bool {
-    records_strays_when(arm, WIND_DOWN_PRESENTS_CLOSE_AUTHORITY)
+    records_strays_when(arm, STRAY_EXEMPTION_ADMITTED)
 }
 
 /// [`records_strays`] with the constant as a parameter, so a test can also
-/// judge the arm as it will be once the exit presents an authority.
-fn records_strays_when(arm: CloseArm, presents_close_authority: bool) -> bool {
-    arm == CloseArm::FinishedClose && presents_close_authority
+/// judge the arm as it will be once a served clause admits strays.
+fn records_strays_when(arm: CloseArm, stray_exemption_admitted: bool) -> bool {
+    arm == CloseArm::FinishedClose && stray_exemption_admitted
 }
 
 /// PURE: the `claude` pids a close of `session_id` under `arm` records strays
@@ -1087,6 +1123,7 @@ async fn wind_down_once(app: &tauri::AppHandle, grace: Duration, share: DrainSha
         workspace_root: None,
         probe: GitCustodyProbe::default(),
         pass_ownership: None,
+        publish_guards: true,
     };
     close_batch(CloseArm::Drain, candidates, &effects).await;
 }
@@ -1098,6 +1135,9 @@ async fn wind_down_once(app: &tauri::AppHandle, grace: Duration, share: DrainSha
 pub(crate) struct CustodyJudged {
     pub verdict: CustodyVerdict,
     pub covered: Vec<String>,
+    /// How each coord ledger path was resolved, for `/restart-readiness`
+    /// `windDown.custody.worktrees` (reporting only).
+    pub resolutions: Vec<wind_down::WorktreeResolution>,
 }
 
 impl From<CustodyVerdict> for CustodyJudged {
@@ -1108,6 +1148,7 @@ impl From<CustodyVerdict> for CustodyJudged {
         Self {
             verdict,
             covered: Vec::new(),
+            resolutions: Vec::new(),
         }
     }
 }
@@ -1137,6 +1178,7 @@ pub(crate) async fn judge_custody<P: CustodyProbe + ?Sized>(
     CustodyJudged {
         verdict,
         covered: inputs.covered,
+        resolutions: inputs.resolutions,
     }
 }
 
@@ -1203,6 +1245,18 @@ pub(crate) trait FinishedCloseWorld: Sync {
 
     /// The arm's switch, as [`finished_close::current_mode`] resolves it.
     fn mode(&self) -> FinishedSessionClose;
+    /// Whether this world judges the pane `terminal_id` at all: every pane for
+    /// the tick's world, exactly one for [`close_one_now`]'s.
+    fn admits_terminal(&self, _terminal_id: &str) -> bool {
+        true
+    }
+    /// Whether a close batch's close-guard verdicts REPLACE the set
+    /// `/restart-readiness` serves. [`finished_close_tick`] reads it and hands
+    /// it to [`Self::close_clean`]. The tick's world does; [`OnePaneWorld`]
+    /// does not, so one pane's batch never erases every other pane's verdicts.
+    fn publishes_guards(&self) -> bool {
+        true
+    }
     /// How many open terminal records the lifecycle store holds.
     fn open_terminal_records(&self) -> usize;
     /// Run one census. `None` when the terminal plane could not be determined.
@@ -1232,6 +1286,14 @@ pub(crate) trait FinishedCloseWorld: Sync {
     fn probe(&self) -> &dyn CustodyProbe;
     /// Publish this pass's custody verdicts for `/restart-readiness`.
     fn publish_custody(&self, verdicts: &[(String, CustodyVerdict)]);
+    /// Attach how each ledger path was resolved to the verdicts
+    /// [`Self::publish_custody`] just published. Reporting only, so a world
+    /// with nothing to report keeps the no-op default.
+    fn publish_custody_resolutions(
+        &self,
+        _resolutions: &[(String, Vec<wind_down::WorktreeResolution>)],
+    ) {
+    }
     /// Publish the close guard's verdicts for `/restart-readiness` — called
     /// with an empty set on every pass that runs no close batch, so a verdict
     /// never outlives the pass that reached it.
@@ -1246,8 +1308,10 @@ pub(crate) trait FinishedCloseWorld: Sync {
     /// Run [`close_batch`] for the `finished_close` arm over `clean`, through
     /// this world's [`CloseEffects`]. `ownership` is the pass's own read,
     /// made at `ownership_read_at`, which the per-close custody re-check may
-    /// reuse (see [`OWNERSHIP_REUSE_MAX_AGE`]). `None` when there is no pane
-    /// manager to close anything through.
+    /// reuse (see [`OWNERSHIP_REUSE_MAX_AGE`]). `publish_guards` is
+    /// [`Self::publishes_guards`] as the tick read it: whether the batch's
+    /// close-guard verdicts replace the published set. `None` when there is no
+    /// pane manager to close anything through.
     async fn close_clean(
         &self,
         pass: &Self::Pass,
@@ -1255,6 +1319,7 @@ pub(crate) trait FinishedCloseWorld: Sync {
         workspace_root: Option<PathBuf>,
         ownership: &OwnershipRead,
         ownership_read_at: Instant,
+        publish_guards: bool,
     ) -> Option<Vec<CandidateOutcome>>;
 }
 
@@ -1344,9 +1409,12 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
         world.publish_close_guards(&[]);
         return FinishedCloseTick::NoCensus;
     };
-    let candidates = {
+    let candidates: Vec<(String, String)> = {
         let (processes, observed) = world.census_view(&pass);
         finished_close::select_finished_close_candidates(processes, observed)
+            .into_iter()
+            .filter(|(_, terminal_id)| world.admits_terminal(terminal_id))
+            .collect()
     };
     if candidates.is_empty() {
         world.publish_custody(&[]);
@@ -1365,6 +1433,7 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
     let ownership_read_at = Instant::now();
     let workspace_root = world.workspace_root();
     let mut judged: Vec<(String, CustodyVerdict)> = Vec::new();
+    let mut resolutions_judged: Vec<(String, Vec<wind_down::WorktreeResolution>)> = Vec::new();
     let mut obligations_judged: Vec<(String, ObligationsVerdict)> = Vec::new();
     let mut clean: Vec<(String, String)> = Vec::new();
     // Set by the first obligations read of this pass that could not be made.
@@ -1376,7 +1445,11 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
             break;
         }
         let context = world.custody_context(&pass, &session_id, &terminal_id);
-        let CustodyJudged { verdict, covered } = judge_custody(
+        let CustodyJudged {
+            verdict,
+            covered,
+            resolutions,
+        } = judge_custody(
             world.probe(),
             &context,
             &ownership,
@@ -1434,9 +1507,11 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
                 "wind_down_executor: finished and idle past grace, but custody is not clean — not closed"
             );
         }
+        resolutions_judged.push((session_id.clone(), resolutions));
         judged.push((session_id, verdict));
     }
     world.publish_custody(&judged);
+    world.publish_custody_resolutions(&resolutions_judged);
     world.publish_obligations(&obligations_judged);
 
     if clean.is_empty() {
@@ -1460,7 +1535,14 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
         .map(|(s, _)| s.clone())
         .collect();
     let outcomes = match world
-        .close_clean(&pass, clean, workspace_root, &ownership, ownership_read_at)
+        .close_clean(
+            &pass,
+            clean,
+            workspace_root,
+            &ownership,
+            ownership_read_at,
+            world.publishes_guards(),
+        )
         .await
     {
         Some(outcomes) => outcomes,
@@ -1558,6 +1640,13 @@ impl FinishedCloseWorld for LiveFinishedCloseWorld<'_> {
         finished_close::publish_custody(verdicts, Utc::now().timestamp_millis());
     }
 
+    fn publish_custody_resolutions(
+        &self,
+        resolutions: &[(String, Vec<wind_down::WorktreeResolution>)],
+    ) {
+        finished_close::publish_custody_resolutions(resolutions);
+    }
+
     async fn obligations(&self, claude_session_id: &str) -> ObligationsRead {
         wind_down_observer::fetch_obligations(claude_session_id).await
     }
@@ -1577,6 +1666,7 @@ impl FinishedCloseWorld for LiveFinishedCloseWorld<'_> {
         workspace_root: Option<PathBuf>,
         ownership: &OwnershipRead,
         ownership_read_at: Instant,
+        publish_guards: bool,
     ) -> Option<Vec<CandidateOutcome>> {
         use tauri::Manager;
         let manager = self
@@ -1597,6 +1687,7 @@ impl FinishedCloseWorld for LiveFinishedCloseWorld<'_> {
             workspace_root,
             probe: self.probe,
             pass_ownership: Some((ownership, ownership_read_at)),
+            publish_guards,
         };
         Some(close_batch(CloseArm::FinishedClose, clean, &effects).await)
     }
@@ -1616,6 +1707,323 @@ async fn finished_close_once(
         probe: GitCustodyProbe::default(),
     };
     finished_close_tick(&world, clock, last_census, Instant::now(), grace).await
+}
+
+/// [`close_one_now`]'s world: another world (the live one, in production),
+/// narrowed to ONE pane and publishing nothing. The tick's world publishes
+/// each pass's verdicts by REPLACING the sets `/restart-readiness` serves, so
+/// a one-pane pass that published would erase every other pane's verdicts
+/// until the next census. So every publication is a no-op here (the custody
+/// resolutions by the trait's default), and it answers `false` to
+/// [`FinishedCloseWorld::publishes_guards`], which keeps the close batch's own
+/// guard verdicts unpublished too. Every read is the inner world's.
+struct OnePaneWorld<'a, W> {
+    inner: W,
+    terminal_id: &'a str,
+}
+
+#[async_trait::async_trait]
+impl<W: FinishedCloseWorld> FinishedCloseWorld for OnePaneWorld<'_, W> {
+    type Pass = W::Pass;
+
+    fn mode(&self) -> FinishedSessionClose {
+        self.inner.mode()
+    }
+
+    fn admits_terminal(&self, terminal_id: &str) -> bool {
+        terminal_id == self.terminal_id
+    }
+
+    fn publishes_guards(&self) -> bool {
+        false
+    }
+
+    fn open_terminal_records(&self) -> usize {
+        self.inner.open_terminal_records()
+    }
+
+    async fn census(&self) -> Option<Self::Pass> {
+        self.inner.census().await
+    }
+
+    fn census_view<'p>(
+        &self,
+        pass: &'p Self::Pass,
+    ) -> (
+        &'p [LiveClaudeProcess],
+        &'p wind_down_observer::ObservedInputs,
+    ) {
+        self.inner.census_view(pass)
+    }
+
+    async fn ownership(&self, claude_session_ids: &[String]) -> OwnershipRead {
+        self.inner.ownership(claude_session_ids).await
+    }
+
+    fn workspace_root(&self) -> Option<PathBuf> {
+        self.inner.workspace_root()
+    }
+
+    fn custody_context(
+        &self,
+        pass: &Self::Pass,
+        session_id: &str,
+        terminal_id: &str,
+    ) -> SessionCustodyContext {
+        self.inner.custody_context(pass, session_id, terminal_id)
+    }
+
+    fn probe(&self) -> &dyn CustodyProbe {
+        self.inner.probe()
+    }
+
+    fn publish_custody(&self, _verdicts: &[(String, CustodyVerdict)]) {}
+
+    fn publish_close_guards(&self, _views: &[(String, wind_down::CloseGuardView)]) {}
+
+    async fn obligations(&self, claude_session_id: &str) -> ObligationsRead {
+        self.inner.obligations(claude_session_id).await
+    }
+
+    fn publish_obligations(&self, _verdicts: &[(String, ObligationsVerdict)]) {}
+
+    async fn close_clean(
+        &self,
+        pass: &Self::Pass,
+        clean: Vec<(String, String)>,
+        workspace_root: Option<PathBuf>,
+        ownership: &OwnershipRead,
+        ownership_read_at: Instant,
+        publish_guards: bool,
+    ) -> Option<Vec<CandidateOutcome>> {
+        self.inner
+            .close_clean(
+                pass,
+                clean,
+                workspace_root,
+                ownership,
+                ownership_read_at,
+                publish_guards,
+            )
+            .await
+    }
+}
+
+/// What [`close_one_now`]'s pass came to, as one word on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CloseNowResult {
+    /// The guard answered `Close`, `/exit` was typed and the pane closed: the
+    /// close recorded `closed` (`windDownOutcome`).
+    Closed,
+    /// The pane holds a finished session idle past its grace, and something
+    /// stopped the close: its custody, its obligations, the close guard, the
+    /// arm's switch, or the graceful exit itself.
+    NotClosed,
+    /// The census found no finished session idle past its grace in this pane.
+    NotACandidate,
+    /// No census ran. `reason` is the arm's (`off`, `clock_untrusted`,
+    /// `no_open_terminal_record`), or `drain_unknown` / `executor_disabled`
+    /// for a pass the tick would not run either.
+    Skipped,
+    /// The census could not determine the terminal plane.
+    NoCensus,
+    /// A wind-down pass (the tick or another request) held the close pass for
+    /// [`CLOSE_NOW_LOCK_WAIT`]; nothing was judged.
+    Busy,
+}
+
+impl CloseNowResult {
+    /// The word serde writes for this result, for the log.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            CloseNowResult::Closed => "closed",
+            CloseNowResult::NotClosed => "not_closed",
+            CloseNowResult::NotACandidate => "not_a_candidate",
+            CloseNowResult::Skipped => "skipped",
+            CloseNowResult::NoCensus => "no_census",
+            CloseNowResult::Busy => "busy",
+        }
+    }
+}
+
+/// What [`close_one_now`] answers: its `result` ([`CloseNowResult`]), and what
+/// the pass found, which comes from two different reads.
+///
+/// * `custody` and `obligations` are the PASS's verdicts, reached when its
+///   census judged the pane. A pane they stop never reaches the close batch,
+///   so `candidateOutcome` is then absent.
+/// * `candidateOutcome` is the close batch's answer, from the re-checks made
+///   immediately before the close and from the close guard. So it can name a
+///   condition the pass found met: `custody_not_clean` beside a `custody` of
+///   `clean` means the re-check no longer answered clean.
+/// * `windDownOutcome` is the outcome word the attempted close recorded
+///   (`closed`, `exit_stuck`, ...), as [`CloseEffects::record_outcome`]
+///   returned it: absent when no close was attempted, or the attempt recorded
+///   none.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CloseNowReply {
+    pub terminal_id: String,
+    pub result: CloseNowResult,
+    pub reason: Option<&'static str>,
+    pub claude_session_id: Option<String>,
+    pub custody: Option<String>,
+    pub obligations: Option<String>,
+    pub candidate_outcome: Option<&'static str>,
+    pub wind_down_outcome: Option<&'static str>,
+}
+
+impl CloseNowReply {
+    /// A reply with only its result and reason: no verdict about the pane was
+    /// reached.
+    pub(crate) fn bare(
+        terminal_id: &str,
+        result: CloseNowResult,
+        reason: Option<&'static str>,
+    ) -> Self {
+        Self {
+            terminal_id: terminal_id.to_string(),
+            result,
+            reason,
+            claude_session_id: None,
+            custody: None,
+            obligations: None,
+            candidate_outcome: None,
+            wind_down_outcome: None,
+        }
+    }
+}
+
+/// The word [`close_one_now`] reports for a skipped pass.
+fn skip_word(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::Off => "off",
+        SkipReason::ClockUntrusted => "clock_untrusted",
+        SkipReason::NotDue => "not_due",
+        SkipReason::NoOpenTerminalRecord => "no_open_terminal_record",
+    }
+}
+
+/// PURE: [`close_one_now`]'s answer from its one-pane tick. `closed` only when
+/// the attempted close recorded `closed`: `Attempted` alone claims no close.
+pub(crate) fn close_now_reply(terminal_id: &str, tick: &FinishedCloseTick) -> CloseNowReply {
+    let (judged, obligations, outcomes) = match tick {
+        FinishedCloseTick::Skipped(reason) => {
+            return CloseNowReply::bare(
+                terminal_id,
+                CloseNowResult::Skipped,
+                Some(skip_word(*reason)),
+            )
+        }
+        FinishedCloseTick::NoCensus => {
+            return CloseNowReply::bare(terminal_id, CloseNowResult::NoCensus, None)
+        }
+        FinishedCloseTick::Ran {
+            judged,
+            obligations,
+            outcomes,
+            ..
+        } => (judged, obligations, outcomes),
+    };
+    let Some((session_id, custody)) = judged.first() else {
+        return CloseNowReply::bare(terminal_id, CloseNowResult::NotACandidate, None);
+    };
+    let outcome = outcomes.first().copied();
+    let wind_down_outcome = match outcome {
+        Some(CandidateOutcome::Attempted { recorded }) => recorded,
+        _ => None,
+    };
+    CloseNowReply {
+        terminal_id: terminal_id.to_string(),
+        result: if wind_down_outcome == Some(WIND_DOWN_CLOSED) {
+            CloseNowResult::Closed
+        } else {
+            CloseNowResult::NotClosed
+        },
+        reason: None,
+        claude_session_id: Some(session_id.clone()),
+        custody: Some(finished_close::describe(custody)),
+        obligations: obligations
+            .iter()
+            .find(|(s, _)| s == session_id)
+            .map(|(_, v)| finished_close::describe_obligations(v)),
+        candidate_outcome: outcome.map(CandidateOutcome::word),
+        wind_down_outcome,
+    }
+}
+
+/// One `finished_close` pass over ONE pane, now: the production graceful-exit
+/// door (`POST /terminals/{id}/graceful-exit`, plan
+/// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+/// Phase 6).
+///
+/// Not a second closer. It runs [`finished_close_tick`] (the arm's census,
+/// candidate filter, custody and obligations judgement, and the close batch
+/// whose guard mints the one close authority) over a world that admits only
+/// `terminal_id` and publishes nothing ([`OnePaneWorld`]). Every close
+/// condition is read at the close, the full grace included, exactly as on the
+/// tick: the door changes WHEN a pane is judged, never WHETHER it qualifies.
+///
+/// It runs wherever the arm could run (executor enabled, drain state
+/// readable). Unlike the tick, it does not wait for the boot settle, an owed
+/// undrain, or a role that holds that undrain. The census cadence is not
+/// consulted, since a census is what the caller asked for, and the clock is
+/// PEEKED, never checked, so the door neither moves the clock guard's
+/// reference nor arms its quarantine.
+///
+/// Every request is logged once at INFO, naming the door and what it
+/// answered, so a close the door made can be told from one the tick made.
+pub(crate) async fn close_one_now(app: &tauri::AppHandle, terminal_id: &str) -> CloseNowReply {
+    let reply = one_pane_pass(app, terminal_id).await;
+    info!(
+        door = "POST /terminals/{id}/graceful-exit",
+        terminal_id = %terminal_id,
+        result = reply.result.word(),
+        reason = reply.reason.unwrap_or("-"),
+        claude_session_id = reply.claude_session_id.as_deref().unwrap_or("-"),
+        candidate_outcome = reply.candidate_outcome.unwrap_or("-"),
+        wind_down_outcome = reply.wind_down_outcome.unwrap_or("-"),
+        "wind_down_executor: a finished_close pass over one pane, on request"
+    );
+    reply
+}
+
+/// [`close_one_now`]'s pass, before it is logged.
+async fn one_pane_pass(app: &tauri::AppHandle, terminal_id: &str) -> CloseNowReply {
+    if !enabled() {
+        return CloseNowReply::bare(
+            terminal_id,
+            CloseNowResult::Skipped,
+            Some("executor_disabled"),
+        );
+    }
+    let Some(_pass) = acquire_close_pass(CLOSE_NOW_LOCK_WAIT).await else {
+        return CloseNowReply::bare(terminal_id, CloseNowResult::Busy, None);
+    };
+    let drain = crate::coord_drain_state::current();
+    if !tick_passes(decide_tick(&drain, false, Utc::now())).finished_close {
+        return CloseNowReply::bare(terminal_id, CloseNowResult::Skipped, Some("drain_unknown"));
+    }
+    let grace = wind_down::grace_from_env();
+    let world = OnePaneWorld {
+        inner: LiveFinishedCloseWorld {
+            app,
+            grace,
+            probe: GitCustodyProbe::default(),
+        },
+        terminal_id,
+    };
+    let mut last_census = None;
+    let tick = finished_close_tick(
+        &world,
+        peek_clock(),
+        &mut last_census,
+        Instant::now(),
+        grace,
+    )
+    .await;
+    close_now_reply(terminal_id, &tick)
 }
 
 /// Which arm a [`close_batch`] runs for.
@@ -1670,8 +2078,10 @@ pub(crate) enum CandidateOutcome {
     /// [`GracefulExitOutcome`]'s to say — `ExitStuck` and `CloseRefused` are
     /// both ordinary — so this deliberately does not claim one. It used to be
     /// spelled `Closed`, which was a lie on both of those and on the arm
-    /// below.
-    Attempted,
+    /// below. `recorded` is the outcome word the batch recorded for it, as
+    /// [`CloseEffects::record_outcome`] returned it (`closed` when the exit
+    /// closed the pane); `None` when it recorded none.
+    Attempted { recorded: Option<&'static str> },
     /// `graceful_exit` could not even start (the pane was gone from the
     /// manager, say). Nothing was typed.
     ExitNotStarted,
@@ -1696,6 +2106,22 @@ pub(crate) enum CandidateOutcome {
     /// `finished_close` switch went off or the clock stepped. This candidate
     /// and every later one were abandoned, so this is always the LAST element.
     ArmWithdrawn,
+}
+
+impl CandidateOutcome {
+    /// The word [`close_one_now`] reports for this outcome.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            CandidateOutcome::Attempted { .. } => "attempted",
+            CandidateOutcome::ExitNotStarted => "exit_not_started",
+            CandidateOutcome::NoLongerEligible => "no_longer_eligible",
+            CandidateOutcome::CustodyNotClean => "custody_not_clean",
+            CandidateOutcome::ObligationsNotWatched => "obligations_not_watched",
+            CandidateOutcome::GuardHeld => "guard_held",
+            CandidateOutcome::Shadowed => "shadowed",
+            CandidateOutcome::ArmWithdrawn => "arm_withdrawn",
+        }
+    }
 }
 
 /// Everything [`close_batch`] does to the world, behind a trait.
@@ -1753,12 +2179,19 @@ pub(crate) trait CloseEffects {
     ///
     /// `arm` is the arm closing it: only [`CloseArm::FinishedClose`] may record
     /// strays and present them as child exemptions, and only while
-    /// [`WIND_DOWN_PRESENTS_CLOSE_AUTHORITY`] is true.
+    /// [`STRAY_EXEMPTION_ADMITTED`] is true.
+    ///
+    /// `guard` is the close guard's `Close` token for exactly this candidate,
+    /// or `None`. It is the TOKEN that flows here, never the authority: the one
+    /// authority is minted from it inside [`wind_down_exit`], at the one call of
+    /// the primitive. `None` for the drain arm, and for any `finished_close`
+    /// candidate the guard did not answer `Close` for.
     async fn wind_down_one(
         &self,
         arm: CloseArm,
         session_id: &str,
         terminal_id: &str,
+        guard: Option<GuardClose>,
     ) -> Result<GracefulExitOutcome, String>;
     /// What kind of session this pane holds, and — for a steward — which kind
     /// of steward. Reads, not effects, but they come from the pass and the
@@ -1766,8 +2199,15 @@ pub(crate) trait CloseEffects {
     fn session_kind(&self, terminal_id: &str) -> SessionKind;
     fn steward_kind(&self, terminal_id: &str) -> Option<String>;
     /// Stamp the outcome, and the arm that produced it, on the session's
-    /// lifecycle record.
-    fn record_outcome(&self, arm: CloseArm, session_id: &str, outcome: &GracefulExitOutcome);
+    /// lifecycle record. Returns the outcome word it handed the lifecycle
+    /// store, or `None` when it handed none (an outcome with no word, or no
+    /// store).
+    fn record_outcome(
+        &self,
+        arm: CloseArm,
+        session_id: &str,
+        outcome: &GracefulExitOutcome,
+    ) -> Option<&'static str>;
     /// Latch [`crate::mcp::steward::StewardMeta::claude_seen`] — B4-1's
     /// backend-owned writer.
     fn record_claude_seen(&self, terminal_id: &str);
@@ -1832,8 +2272,12 @@ pub(crate) trait CloseEffects {
 /// (`close guard: would mint | held <reason> | unknown <reason>`, with every
 /// input) and published as `windDown.closeGuard`, BEFORE the shadow branch, so
 /// a shadow-mode arm logs it too. Anything but `Close` makes no close attempt.
-/// A `Close` proceeds to today's [`CloseEffects::wind_down_one`], which still
-/// presents no close authority (Phase 2 mints).
+/// A `Close` hands its [`GuardClose`] token, straight from the verdict and for
+/// this candidate alone, to [`CloseEffects::wind_down_one`]; [`wind_down_exit`]
+/// mints the close authority from it (plan Phase 2). The token is never kept
+/// across candidates and never handed to the drain arm, and a shadow-mode arm
+/// drops it unused. A `Held` or `Unknown` verdict produces no token, so nothing
+/// can be minted for it.
 ///
 /// In `shadow`, every one of those checks still runs, and the close is logged
 /// instead of made. `graceful_exit`'s own refusals (a child process, a nested
@@ -1861,9 +2305,11 @@ pub(crate) async fn close_batch<E: CloseEffects + Sync>(
             }
             return outcomes;
         }
-        let custody = if arm == CloseArm::FinishedClose {
+        let (custody, guard) = if arm == CloseArm::FinishedClose {
             // Every input read for THIS close, in the order above, then the
-            // guard. Nothing past this point can be closed without it.
+            // guard. Nothing past this point can be closed without it, and the
+            // token it answers `Close` with is the only way to present a close
+            // authority.
             let (verdict, arms, custody) =
                 guard_one_close(effects, index, &session_id, &terminal_id).await;
             let judged_at_ms = Utc::now().timestamp_millis();
@@ -1873,9 +2319,7 @@ pub(crate) async fn close_batch<E: CloseEffects + Sync>(
                 finished_close_guard::view(&verdict, &arms, judged_at_ms),
             ));
             match verdict {
-                // Phase 1 is shadow: the token is judged and dropped, and the
-                // close below still presents no close authority.
-                GuardVerdict::Close(_) => custody,
+                GuardVerdict::Close(token) => (custody, Some(token)),
                 GuardVerdict::Held(r) | GuardVerdict::Unknown(r) => {
                     outcomes.push(outcome_for_guard_arm(r.arm));
                     continue;
@@ -1898,7 +2342,7 @@ pub(crate) async fn close_batch<E: CloseEffects + Sync>(
                 outcomes.push(CandidateOutcome::NoLongerEligible);
                 continue;
             }
-            None
+            (None, None)
         };
         if arm == CloseArm::FinishedClose {
             // The guard's reads can take most of a minute (coord obligations,
@@ -1918,11 +2362,15 @@ pub(crate) async fn close_batch<E: CloseEffects + Sync>(
             }
         }
         if admission == Admission::Shadow {
+            // The token is dropped unused: a shadow close mints nothing.
             effects.would_close(&session_id, &terminal_id, custody.as_ref());
             outcomes.push(CandidateOutcome::Shadowed);
             continue;
         }
-        let outcome = match effects.wind_down_one(arm, &session_id, &terminal_id).await {
+        let outcome = match effects
+            .wind_down_one(arm, &session_id, &terminal_id, guard)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(e) => {
                 warn!(session_id = %session_id, terminal_id = %terminal_id, error = %e, "wind_down_executor: graceful exit could not start");
@@ -1930,7 +2378,7 @@ pub(crate) async fn close_batch<E: CloseEffects + Sync>(
                 continue;
             }
         };
-        effects.record_outcome(arm, &session_id, &outcome);
+        let recorded = effects.record_outcome(arm, &session_id, &outcome);
 
         // B4-1: POSITIVE PROOF that a `claude` lived in this pane, taken at the
         // exact moment the husk is created. Seven of the nine outcomes carry the
@@ -1962,7 +2410,7 @@ pub(crate) async fn close_batch<E: CloseEffects + Sync>(
                 effects.record_stopped_by_drain(&kind).await;
             }
         }
-        outcomes.push(CandidateOutcome::Attempted);
+        outcomes.push(CandidateOutcome::Attempted { recorded });
     }
     if arm == CloseArm::FinishedClose {
         effects.publish_close_guards(&guard_views);
@@ -2069,36 +2517,51 @@ fn log_guard(
 }
 
 /// Does [`wind_down_exit`] present a close authority to the graceful exit?
-/// `false`: it passes `None`, because no production code can mint one until
-/// the lifecycle Closer does (plan `2026-10-28-one-session-lifecycle-authority`,
-/// Phase 93). So every exit that finds a live `claude` is refused
-/// `no_close_authority` BEFORE the child gate, and any strays recorded for that
-/// gate could never be used.
+/// `true`: it mints one, from the close guard's `Close` token, for the one
+/// `finished_close` close that token was judged for, and presents `None` for
+/// every other call (the drain arm, and any candidate the guard did not answer
+/// `Close` for). A source tripwire pins the argument: the module's one
+/// `graceful_exit(` call passes `guard.map(CloseAuthority::for_finished_close)`
+/// exactly while this is `true`, and the source scan in `runner_close_sites.rs`
+/// pins the one constructor and the one minter.
 ///
-/// The `finished_close` arm therefore records strays (a bounded `/proc` walk)
-/// only while this is `true` (plan
-/// `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`,
-/// D4). A source tripwire pins the pairing: the module's one `graceful_exit(`
-/// call passes `None` exactly when this is `false`, so handing `wind_down_exit`
-/// an authority without flipping it is red, and flipping it turns the recording
-/// back on. Whoever flips it must first read served `finished-criteria`
-/// condition 2 (coord question `9b74628d`).
-pub const WIND_DOWN_PRESENTS_CLOSE_AUTHORITY: bool = false;
+/// This constant no longer gates stray recording: that is
+/// [`STRAY_EXEMPTION_ADMITTED`], which stays `false`.
+pub const WIND_DOWN_PRESENTS_CLOSE_AUTHORITY: bool = true;
+
+/// May the `finished_close` arm record the stray background shells a pane
+/// leaves behind and present them to the graceful exit as child exemptions
+/// (plan `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`)?
+/// `false`: served policy `finished-criteria` condition 2 admits only
+/// `classify_child`'s shim or pump as a child that does not hold a session
+/// open, and coord question `9b74628d` (whether a stray wait loop is admitted
+/// too) is still open. Until a served clause admits strays, every stray counts
+/// as a child, the primitive refuses the close, and no `/proc` walk is made.
+///
+/// Separate from [`WIND_DOWN_PRESENTS_CLOSE_AUTHORITY`] on purpose: presenting
+/// an authority admits a close attempt and must not widen what the child gate
+/// leaves out. Whoever flips this must first read the served clause.
+pub const STRAY_EXEMPTION_ADMITTED: bool = false;
 
 /// The ONE way this module reaches a pane: `TerminalManager::graceful_exit`,
-/// presenting NO close authority, then the log line for what it answered.
+/// then the log line for what it answered. It is also the ONE minter of a
+/// close authority.
 ///
-/// See [`WIND_DOWN_PRESENTS_CLOSE_AUTHORITY`], which states that fact as a
-/// constant the stray recording is gated on.
+/// `guard` is the close guard's `Close` token for this candidate, or `None`.
+/// With a token this fn first checks that it was judged for THIS session and
+/// THIS pane and that the arm is [`CloseArm::FinishedClose`], and refuses
+/// (`Err`, so nothing is typed and the candidate is recorded `ExitNotStarted`)
+/// otherwise. It then mints the authority immediately before the one
+/// `graceful_exit(` call, by consuming the token. With `None` the primitive is
+/// handed no authority, so on any pane where the probe finds a live `claude` it
+/// refuses `no_close_authority` before typing a byte: that is the drain arm,
+/// whatever its eligibility verdict and custody gate said, and nothing in this
+/// module can relax it, because the check lives in the primitive. A pane whose
+/// `claude` is already gone still answers `NoLiveClaude`, untouched.
 ///
-/// No authority, because this executor has none to present. The lifecycle
-/// Closer is the only minter, and it does not exist until Phase 93 (plan
-/// `2026-10-28-one-session-lifecycle-authority`, R0a). So on any pane where the
-/// probe finds a live `claude`, the primitive refuses `no_close_authority`
-/// before typing a byte. That holds under EITHER arm, whatever the eligibility
-/// verdict and the custody gate said, and nothing in this module can relax it,
-/// because the check lives in the primitive. A pane whose `claude` is already
-/// gone still answers `NoLiveClaude`, untouched.
+/// An authority admits a close attempt and never forces one. The primitive
+/// still refuses a nested `claude`, a child process that is not exempt, a
+/// screen not at an empty prompt, and an `/exit` it cannot confirm.
 ///
 /// It is its own fn rather than inline in [`LiveCloseEffects`], so the per-arm
 /// tests can enter through [`close_batch`] and reach THIS code, and the real
@@ -2107,8 +2570,8 @@ pub const WIND_DOWN_PRESENTS_CLOSE_AUTHORITY: bool = false;
 ///
 /// `exempt` is the child-gate policy handed through to the primitive (plan
 /// `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`):
-/// the strays the `finished_close` arm recorded, or none. It cannot get a close
-/// past the missing authority above; the primitive checks that first.
+/// the `finished_close` arm's shim-or-pump class, plus recorded strays only
+/// while [`STRAY_EXEMPTION_ADMITTED`]. An authority does not widen it.
 pub(crate) async fn wind_down_exit(
     manager: &Arc<TerminalManager>,
     arm: CloseArm,
@@ -2116,9 +2579,30 @@ pub(crate) async fn wind_down_exit(
     terminal_id: &str,
     kind: SessionKind,
     exempt: ChildExemptions,
+    guard: Option<GuardClose>,
 ) -> Result<GracefulExitOutcome, String> {
+    if let Some(proof) = &guard {
+        if arm != CloseArm::FinishedClose {
+            return Err(format!(
+                "refused: a close guard token was presented under the {} arm, which presents none",
+                arm.word()
+            ));
+        }
+        if proof.session_id() != session_id || proof.terminal_id() != terminal_id {
+            return Err(format!(
+                "refused: the close guard judged session {} in pane {}, not session {session_id} in pane {terminal_id}",
+                proof.session_id(),
+                proof.terminal_id()
+            ));
+        }
+    }
     let outcome = manager
-        .graceful_exit(terminal_id, EXIT_DEADLINE, None, exempt)
+        .graceful_exit(
+            terminal_id,
+            EXIT_DEADLINE,
+            guard.map(CloseAuthority::for_finished_close),
+            exempt,
+        )
         .await?;
     match &outcome {
         GracefulExitOutcome::Exited { .. } => {
@@ -2132,8 +2616,9 @@ pub(crate) async fn wind_down_exit(
             pids = ?claude_pids,
             outcome = WIND_DOWN_NO_CLOSE_AUTHORITY,
             "wind_down_executor: refused no_close_authority — a live claude is in the pane and \
-             no close authority can be presented before the lifecycle Closer exists; nothing \
-             typed, nothing closed, the session is still running"
+             no close authority was presented (the drain arm presents none, and the close \
+             guard did not answer Close for this session); nothing typed, nothing closed, the \
+             session is still running"
         ),
         other => {
             warn!(session_id = %session_id, terminal_id = %terminal_id, ?kind, arm = arm.word(), outcome = ?other, "wind_down_executor: not closed");
@@ -2161,6 +2646,11 @@ struct LiveCloseEffects<'a> {
     /// `finished_close` only: the pass's own ownership read and when it was
     /// made, reused by the re-check while it is fresh enough.
     pass_ownership: Option<(&'a OwnershipRead, Instant)>,
+    /// Whether [`CloseEffects::publish_close_guards`] replaces the published
+    /// close-guard verdicts: what the world's
+    /// [`FinishedCloseWorld::publishes_guards`] answered — `true` for the
+    /// tick's batches, `false` for [`close_one_now`]'s one-pane batch.
+    publish_guards: bool,
 }
 
 /// How old the pass's ownership read may be and still serve a per-close
@@ -2241,7 +2731,12 @@ impl CloseEffects for LiveCloseEffects<'_> {
         session_id: &str,
     ) -> Result<Vec<finished_close_guard::PendingMessage>, String> {
         use tauri::Manager;
-        let rows = wind_down_observer::fetch_pending_messages(session_id).await?;
+        // `to_session` is in coord's agent_sessions id space, which in production
+        // IS the Claude session UUID (`claude_code_session_id`), so the Claude id
+        // itself is the `session` filter. A non-UUID id sends no filter.
+        let page = wind_down_observer::fetch_pending_messages(session_id).await?;
+        let session_filtered = page.session_filter_applied;
+        let rows = page.rows;
         // Attribution needs both resolvers. Without one, a row that IS for
         // this session could read as nobody's, so the read is refused instead.
         let Some(store) = self.store.as_ref() else {
@@ -2282,6 +2777,7 @@ impl CloseEffects for LiveCloseEffects<'_> {
                     message_id,
                     to_session,
                     owner,
+                    session_filtered,
                 }
             })
             .collect())
@@ -2305,7 +2801,9 @@ impl CloseEffects for LiveCloseEffects<'_> {
     }
 
     fn publish_close_guards(&self, views: &[(String, wind_down::CloseGuardView)]) {
-        finished_close::publish_close_guards(views);
+        if self.publish_guards {
+            finished_close::publish_close_guards(views);
+        }
     }
 
     fn would_close(&self, session_id: &str, terminal_id: &str, custody: Option<&CustodyVerdict>) {
@@ -2336,6 +2834,7 @@ impl CloseEffects for LiveCloseEffects<'_> {
         arm: CloseArm,
         session_id: &str,
         terminal_id: &str,
+        guard: Option<GuardClose>,
     ) -> Result<GracefulExitOutcome, String> {
         let kind = self.observed.kind_for(terminal_id);
         let observation = self.observed.observation_for(terminal_id);
@@ -2361,16 +2860,16 @@ impl CloseEffects for LiveCloseEffects<'_> {
         // Only the panes the pass discounted a stray from: every other close reads
         // nothing extra. A shell not discounted there was work, and this close
         // would not have been admitted. And only for the `finished_close` arm,
-        // the population the policy names, while the exit presents an authority:
-        // without one the exit is refused before the child gate, and the walk
-        // would buy nothing (D4).
+        // the population the policy names, and only while a served clause admits
+        // strays at all (`STRAY_EXEMPTION_ADMITTED`).
         let presents_strays = records_strays(arm);
         let claudes = stray_claudes(arm, &self.pass.report.terminal_hosted, session_id);
         let manager = &self.manager;
         exit_ending_strays(
             crate::session::stray_wait::record_strays(claudes),
             // The ONE way this module reaches a pane. Never `TerminalManager::close`.
-            |recorded: &Vec<crate::session::stray_wait::RecordedStray>| {
+            // `move`: the exit runs once, and it consumes the guard token.
+            move |recorded: &Vec<crate::session::stray_wait::RecordedStray>| {
                 wind_down_exit(
                     manager,
                     arm,
@@ -2378,6 +2877,7 @@ impl CloseEffects for LiveCloseEffects<'_> {
                     terminal_id,
                     kind,
                     arm_exemptions(arm, stray_exemptions(presents_strays, recorded)),
+                    guard,
                 )
             },
             crate::session::stray_wait::end_strays,
@@ -2394,16 +2894,25 @@ impl CloseEffects for LiveCloseEffects<'_> {
         crate::mcp::steward::steward_kind_for_terminal(terminal_id)
     }
 
-    fn record_outcome(&self, arm: CloseArm, session_id: &str, outcome: &GracefulExitOutcome) {
+    fn record_outcome(
+        &self,
+        arm: CloseArm,
+        session_id: &str,
+        outcome: &GracefulExitOutcome,
+    ) -> Option<&'static str> {
         match (outcome_word(outcome), &self.store) {
-            (Some(word), Some(store)) => store.set_wind_down_outcome(
-                session_id,
-                word,
-                arm.word(),
-                Utc::now().timestamp_millis(),
-            ),
+            (Some(word), Some(store)) => {
+                store.set_wind_down_outcome(
+                    session_id,
+                    word,
+                    arm.word(),
+                    Utc::now().timestamp_millis(),
+                );
+                Some(word)
+            }
             _ => {
-                debug!(session_id = %session_id, ?outcome, "wind_down_executor: nothing recorded for this outcome")
+                debug!(session_id = %session_id, ?outcome, "wind_down_executor: nothing recorded for this outcome");
+                None
             }
         }
     }
@@ -3159,8 +3668,25 @@ mod tests {
         transcripts: HashMap<String, Result<TranscriptFacts, String>>,
         /// Every set of close-guard verdicts published, in order.
         guards: std::sync::Mutex<Vec<Vec<(String, wind_down::CloseGuardView)>>>,
+        /// Whether `publish_close_guards` keeps what it is handed: the
+        /// `publish_guards` switch [`LiveCloseEffects`] carries. `true` unless
+        /// a [`FakeWorld`] batch is run with `publish_guards` false.
+        publish_guards: std::sync::atomic::AtomicBool,
+        /// What every `wind_down_one` was handed: the arm, the terminal, and
+        /// the `(session, terminal)` the close guard token was judged for.
+        tokens: std::sync::Mutex<Vec<SeenToken>>,
         calls: std::sync::Mutex<Vec<String>>,
         admission_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    /// One `wind_down_one` call: the arm, the terminal id, and the token's ids.
+    type SeenToken = (CloseArm, String, Option<(String, String)>);
+
+    /// The ids a guard token was judged for.
+    fn token_ids(guard: &Option<GuardClose>) -> Option<(String, String)> {
+        guard
+            .as_ref()
+            .map(|g| (g.session_id().to_string(), g.terminal_id().to_string()))
     }
 
     impl RecordingEffects {
@@ -3175,9 +3701,14 @@ mod tests {
                 messages: HashMap::new(),
                 transcripts: HashMap::new(),
                 guards: std::sync::Mutex::new(Vec::new()),
+                publish_guards: std::sync::atomic::AtomicBool::new(true),
+                tokens: std::sync::Mutex::new(Vec::new()),
                 calls: std::sync::Mutex::new(Vec::new()),
                 admission_calls: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+        fn tokens(&self) -> Vec<SeenToken> {
+            self.tokens.lock().unwrap().clone()
         }
         fn messages(
             mut self,
@@ -3345,9 +3876,10 @@ mod tests {
     }
 
     /// D4 and D3: strays are recorded and presented ONLY for `finished_close`,
-    /// and only while the exit presents an authority. Today it does not
-    /// (`WIND_DOWN_PRESENTS_CLOSE_AUTHORITY` is false, pinned by the tripwire
-    /// below), so no arm records anything and every exit presents no exemption.
+    /// and only while a served clause admits strays
+    /// (`STRAY_EXEMPTION_ADMITTED`, which is false). Presenting a close
+    /// authority is a different constant and does not turn it on, so no arm
+    /// records anything and every exit presents no stray exemption.
     #[test]
     fn only_an_authorized_finished_close_records_or_presents_strays() {
         let stray = crate::session::stray_wait::RecordedStray {
@@ -3360,11 +3892,21 @@ mod tests {
             !records_strays(CloseArm::Drain),
             "the drain arm never records"
         );
+        assert!(
+            !STRAY_EXEMPTION_ADMITTED,
+            "served finished-criteria condition 2 (coord question 9b74628d) has not admitted strays"
+        );
+        assert!(
+            WIND_DOWN_PRESENTS_CLOSE_AUTHORITY,
+            "the finished_close arm presents a close authority"
+        );
         assert_eq!(
             records_strays(CloseArm::FinishedClose),
-            WIND_DOWN_PRESENTS_CLOSE_AUTHORITY,
-            "finished_close records exactly when the exit presents an authority"
+            STRAY_EXEMPTION_ADMITTED,
+            "finished_close records exactly when a served clause admits strays, whether or not \
+             the exit presents an authority"
         );
+        assert!(!records_strays(CloseArm::FinishedClose));
         assert!(stray_exemptions(false, std::slice::from_ref(&stray)).is_empty());
         assert_eq!(
             stray_exemptions(true, std::slice::from_ref(&stray)),
@@ -3382,15 +3924,15 @@ mod tests {
         let hosted = vec![mine, theirs, quiet];
 
         // Production: the drain arm never walks, and neither does
-        // finished_close while the exit presents no authority.
+        // finished_close while no served clause admits strays — although its
+        // exit now presents a close authority.
         assert!(stray_claudes(CloseArm::Drain, &hosted, "s1").is_empty());
-        assert_eq!(
+        assert!(
             stray_claudes(CloseArm::FinishedClose, &hosted, "s1").is_empty(),
-            !WIND_DOWN_PRESENTS_CLOSE_AUTHORITY,
-            "while no authority is presented, finished_close records nothing"
+            "while strays are not admitted, finished_close records nothing"
         );
 
-        // As it will be once an authority is presented: finished_close walks
+        // As it will be once a served clause admits strays: finished_close walks
         // exactly this session's stray-holding pane; the drain arm still never.
         assert!(!records_strays_when(CloseArm::Drain, true));
         assert!(!records_strays_when(CloseArm::FinishedClose, false));
@@ -3463,11 +4005,15 @@ mod tests {
     }
 
     /// D4's tripwire: the module's ONE `graceful_exit(` call presents an
-    /// authority exactly when [`WIND_DOWN_PRESENTS_CLOSE_AUTHORITY`] says so.
-    /// Handing `wind_down_exit` an authority without flipping the constant,
-    /// or flipping it without handing one, is red.
+    /// authority exactly when [`WIND_DOWN_PRESENTS_CLOSE_AUTHORITY`] says so,
+    /// and the authority is `guard.map(CloseAuthority::for_finished_close)`:
+    /// minted from the close guard's token, once, at that call. Handing
+    /// `wind_down_exit` an authority any other way without changing the
+    /// constant, or flipping it without handing one, is red; so is a second
+    /// mint anywhere in the module's executable lines.
     #[test]
-    fn the_one_graceful_exit_call_passes_none_exactly_when_no_authority_is_presented() {
+    fn the_one_graceful_exit_call_passes_the_guard_minted_authority_exactly_when_one_is_presented()
+    {
         let executor = executable_lines(include_str!("wind_down_executor.rs"));
         let calls: Vec<&str> = executor.split(".graceful_exit(").skip(1).collect();
         assert_eq!(calls.len(), 1, "exactly one graceful_exit call");
@@ -3500,12 +4046,64 @@ mod tests {
             "graceful_exit(id, deadline, authority, exemptions): {args:?}"
         );
         assert_eq!(
-            args[2] == "None",
-            !WIND_DOWN_PRESENTS_CLOSE_AUTHORITY,
+            args[2] == "guard.map(CloseAuthority::for_finished_close)",
+            WIND_DOWN_PRESENTS_CLOSE_AUTHORITY,
             "the authority argument is `{}` while WIND_DOWN_PRESENTS_CLOSE_AUTHORITY is {}",
             args[2],
             WIND_DOWN_PRESENTS_CLOSE_AUTHORITY
         );
+        assert!(
+            args[2] == "None" || args[2] == "guard.map(CloseAuthority::for_finished_close)",
+            "the authority argument may only be `None` or the guard-minted one: {}",
+            args[2]
+        );
+        assert_eq!(
+            executor
+                .matches("CloseAuthority::for_finished_close")
+                .count(),
+            1,
+            "the executor mints a close authority exactly once, at its one graceful_exit call"
+        );
+        // The token, not the authority, is what flows through the batch driver and
+        // the trait: the type is named nowhere in either, and the drain arm's
+        // branch of `close_batch` hands `wind_down_one` no token.
+        for (name, body) in [
+            (
+                "close_batch",
+                fn_body(&executor, "pub(crate) async fn close_batch<"),
+            ),
+            (
+                "CloseEffects",
+                fn_body(&executor, "pub(crate) trait CloseEffects {"),
+            ),
+        ] {
+            assert!(
+                !body.contains("CloseAuthority"),
+                "{name} names CloseAuthority — only the token may flow through it"
+            );
+        }
+        let batch = fn_body(&executor, "pub(crate) async fn close_batch<");
+        assert!(
+            batch.contains("(None, None)")
+                && batch.contains("GuardVerdict::Close(token) => (custody, Some(token))"),
+            "close_batch no longer keeps the token only on the guard's Close arm and passes none \
+             on the drain arm"
+        );
+    }
+
+    /// The text of the item that opens with `head`, up to the next line that
+    /// starts a top-level item (a line that begins in column 0 with `}`).
+    fn fn_body<'a>(executable: &'a str, head: &str) -> &'a str {
+        let start = executable
+            .find(head)
+            .unwrap_or_else(|| panic!("`{head}` is gone from the executor"));
+        // `str::get` rather than indexing: both offsets come from `find`, so
+        // they sit on char boundaries, but `clippy::string_slice` is denied.
+        let rest = executable
+            .get(start..)
+            .expect("`find` returns a char boundary");
+        let end = rest.find("\n}\n").map_or(rest.len(), |i| i + 3);
+        rest.get(..end).expect("`find` returns a char boundary")
     }
 
     fn exited() -> GracefulExitOutcome {
@@ -3514,6 +4112,13 @@ mod tests {
             claude_pids: vec![42],
         }
     }
+
+    /// An attempted close whose exit reached `Exited`, so the batch recorded
+    /// `closed` for it: what every close through [`RecordingEffects`] comes to
+    /// unless a test scripts another outcome.
+    const ATTEMPTED_CLOSED: CandidateOutcome = CandidateOutcome::Attempted {
+        recorded: Some(WIND_DOWN_CLOSED),
+    };
 
     #[async_trait::async_trait]
     impl CloseEffects for RecordingEffects {
@@ -3574,7 +4179,12 @@ mod tests {
                 .unwrap_or_else(|| Ok(quiet_facts()))
         }
         fn publish_close_guards(&self, views: &[(String, wind_down::CloseGuardView)]) {
-            self.guards.lock().unwrap().push(views.to_vec());
+            if self
+                .publish_guards
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.guards.lock().unwrap().push(views.to_vec());
+            }
         }
         fn would_close(
             &self,
@@ -3597,11 +4207,16 @@ mod tests {
         }
         async fn wind_down_one(
             &self,
-            _arm: CloseArm,
+            arm: CloseArm,
             _session_id: &str,
             terminal_id: &str,
+            guard: Option<GuardClose>,
         ) -> Result<GracefulExitOutcome, String> {
             self.log(format!("exit:{terminal_id}"));
+            self.tokens
+                .lock()
+                .unwrap()
+                .push((arm, terminal_id.to_string(), token_ids(&guard)));
             match self.outcomes.get(terminal_id) {
                 Some(Ok(outcome)) => Ok(outcome.clone()),
                 Some(Err(e)) => Err(e.clone()),
@@ -3618,8 +4233,14 @@ mod tests {
         fn steward_kind(&self, terminal_id: &str) -> Option<String> {
             self.stewards.get(terminal_id).cloned()
         }
-        fn record_outcome(&self, arm: CloseArm, session_id: &str, _outcome: &GracefulExitOutcome) {
+        fn record_outcome(
+            &self,
+            arm: CloseArm,
+            session_id: &str,
+            outcome: &GracefulExitOutcome,
+        ) -> Option<&'static str> {
             self.log(format!("record_outcome:{session_id}:{}", arm.word()));
+            outcome_word(outcome)
         }
         fn record_claude_seen(&self, terminal_id: &str) {
             self.log(format!("claude_seen:{terminal_id}"));
@@ -3663,7 +4284,7 @@ mod tests {
             ],
             "every candidate after the first must be re-observed BEFORE it is closed"
         );
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted; 3]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED; 3]);
     }
 
     /// The scenario B1 exists for: the operator came back to D while A was
@@ -3681,9 +4302,9 @@ mod tests {
         assert_eq!(
             outcomes,
             vec![
-                CandidateOutcome::Attempted,
+                ATTEMPTED_CLOSED,
                 CandidateOutcome::NoLongerEligible,
-                CandidateOutcome::Attempted
+                ATTEMPTED_CLOSED
             ]
         );
     }
@@ -3698,10 +4319,7 @@ mod tests {
         assert!(!effects.calls().contains(&"exit:t2".to_string()));
         assert_eq!(
             outcomes,
-            vec![
-                CandidateOutcome::Attempted,
-                CandidateOutcome::NoLongerEligible
-            ]
+            vec![ATTEMPTED_CLOSED, CandidateOutcome::NoLongerEligible]
         );
     }
 
@@ -3722,7 +4340,7 @@ mod tests {
         );
         assert_eq!(
             outcomes,
-            vec![CandidateOutcome::Attempted, CandidateOutcome::ArmWithdrawn]
+            vec![ATTEMPTED_CLOSED, CandidateOutcome::ArmWithdrawn]
         );
     }
 
@@ -3846,10 +4464,7 @@ mod tests {
 
         assert_eq!(
             outcomes,
-            vec![
-                CandidateOutcome::ExitNotStarted,
-                CandidateOutcome::Attempted
-            ]
+            vec![CandidateOutcome::ExitNotStarted, ATTEMPTED_CLOSED]
         );
         let calls = effects.calls();
         assert!(
@@ -3873,11 +4488,25 @@ mod tests {
     /// whose EXIT is the production [`wind_down_exit`], run against a real
     /// `TerminalManager`. Through it, a test enters an arm's own batch driver
     /// ([`close_batch`]) and reaches the real primitive.
+    ///
+    /// Every close-guard input answers `ok` unless a test sets it, so a
+    /// `finished_close` candidate reaches a guard `Close` by default.
     struct ManagerEffects {
         manager: Arc<TerminalManager>,
         recorded: std::sync::Mutex<Vec<(CloseArm, String, Option<&'static str>)>>,
         outcomes: std::sync::Mutex<Vec<GracefulExitOutcome>>,
         claude_seen: std::sync::Mutex<Vec<String>>,
+        /// The `(session, terminal)` ids of the guard token each
+        /// `wind_down_one` was handed (`None`: it was handed no token).
+        tokens: std::sync::Mutex<Vec<Option<(String, String)>>>,
+        /// The guard's inputs, as the re-checks answer them.
+        view: Option<wind_down::WindDownView>,
+        custody: CustodyVerdict,
+        obligations: ObligationsRead,
+        messages: Result<Vec<finished_close_guard::PendingMessage>, String>,
+        transcript: Result<TranscriptFacts, String>,
+        /// The strays the close recorded, handed to the exit's child gate.
+        strays: Vec<crate::session::stray_wait::RecordedStray>,
     }
 
     impl ManagerEffects {
@@ -3887,6 +4516,13 @@ mod tests {
                 recorded: std::sync::Mutex::default(),
                 outcomes: std::sync::Mutex::default(),
                 claude_seen: std::sync::Mutex::default(),
+                tokens: std::sync::Mutex::default(),
+                view: Some(finished_and_idle()),
+                custody: CustodyVerdict::Clean,
+                obligations: watched_read(),
+                messages: Ok(Vec::new()),
+                transcript: Ok(quiet_facts()),
+                strays: Vec::new(),
             }
         }
     }
@@ -3909,26 +4545,26 @@ mod tests {
             _session_id: &str,
             _terminal_id: &str,
         ) -> Option<wind_down::WindDownView> {
-            Some(finished_and_idle())
+            self.view.clone()
         }
         async fn recheck_custody(&self, _session_id: &str, _terminal_id: &str) -> CustodyJudged {
-            CustodyVerdict::Clean.into()
+            self.custody.clone().into()
         }
         async fn recheck_obligations(&self, _session_id: &str) -> ObligationsRead {
-            watched_read()
+            self.obligations.clone()
         }
         async fn undelivered_messages(
             &self,
             _session_id: &str,
         ) -> Result<Vec<finished_close_guard::PendingMessage>, String> {
-            Ok(Vec::new())
+            self.messages.clone()
         }
         async fn transcript_facts(
             &self,
             _session_id: &str,
             _finished_at_ms: Option<i64>,
         ) -> Result<TranscriptFacts, String> {
-            Ok(quiet_facts())
+            self.transcript.clone()
         }
         fn publish_close_guards(&self, _views: &[(String, wind_down::CloseGuardView)]) {}
         fn would_close(&self, _session_id: &str, terminal_id: &str, _: Option<&CustodyVerdict>) {
@@ -3939,14 +4575,17 @@ mod tests {
             arm: CloseArm,
             session_id: &str,
             terminal_id: &str,
+            guard: Option<GuardClose>,
         ) -> Result<GracefulExitOutcome, String> {
+            self.tokens.lock().unwrap().push(token_ids(&guard));
             wind_down_exit(
                 &self.manager,
                 arm,
                 session_id,
                 terminal_id,
                 SessionKind::Terminal,
-                arm_exemptions(arm, stray_exemptions(records_strays(arm), &[])),
+                arm_exemptions(arm, stray_exemptions(records_strays(arm), &self.strays)),
+                guard,
             )
             .await
         }
@@ -3956,13 +4595,19 @@ mod tests {
         fn steward_kind(&self, _terminal_id: &str) -> Option<String> {
             None
         }
-        fn record_outcome(&self, arm: CloseArm, session_id: &str, outcome: &GracefulExitOutcome) {
-            self.recorded.lock().unwrap().push((
-                arm,
-                session_id.to_string(),
-                outcome_word(outcome),
-            ));
+        fn record_outcome(
+            &self,
+            arm: CloseArm,
+            session_id: &str,
+            outcome: &GracefulExitOutcome,
+        ) -> Option<&'static str> {
+            let word = outcome_word(outcome);
+            self.recorded
+                .lock()
+                .unwrap()
+                .push((arm, session_id.to_string(), word));
             self.outcomes.lock().unwrap().push(outcome.clone());
+            word
         }
         fn record_claude_seen(&self, terminal_id: &str) {
             self.claude_seen
@@ -3984,7 +4629,8 @@ mod tests {
     /// production [`wind_down_exit`], and is REFUSED `no_close_authority`:
     /// nothing typed, nothing killed, the pane still registered. The refusal is
     /// recorded under the arm's word, and the probe's evidence still latches
-    /// `claude_seen`.
+    /// `claude_seen`. `effects` scripts the guard's inputs, so a `finished_close`
+    /// caller can be the one the guard did not answer `Close` for.
     async fn assert_arm_is_refused_without_a_close_authority(arm: CloseArm) {
         let pane = crate::terminal::session::tests::live_claude_pane();
         let manager = Arc::new(TerminalManager::new());
@@ -3997,8 +4643,19 @@ mod tests {
             &effects,
         )
         .await;
+        assert_eq!(
+            *effects.tokens.lock().unwrap(),
+            vec![None],
+            "{arm:?}: the exit was handed a guard token it was not entitled to"
+        );
 
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted], "{arm:?}");
+        assert_eq!(
+            outcomes,
+            vec![CandidateOutcome::Attempted {
+                recorded: Some(WIND_DOWN_NO_CLOSE_AUTHORITY)
+            }],
+            "{arm:?}"
+        );
         assert_eq!(
             *effects.outcomes.lock().unwrap(),
             vec![GracefulExitOutcome::NoCloseAuthority {
@@ -4037,12 +4694,291 @@ mod tests {
         assert_arm_is_refused_without_a_close_authority(CloseArm::Drain).await;
     }
 
-    /// runner#2426's arm (default `On`, no drain needed). R0a refuses it like
-    /// every other caller until the Closer mints authorities.
-    #[tokio::test(start_paused = true)]
-    async fn the_finished_close_arm_is_refused_no_close_authority_on_a_finished_session_with_zero_children(
+    /// The scripted `claude` of `pane` leaves as soon as `/exit` has been typed
+    /// into it, which is what lets the real primitive run to `Exited`. Gives up
+    /// after ten virtual seconds without `/exit`, so a close that never types it
+    /// fails its test instead of hanging it.
+    async fn claude_leaves_once_exit_is_typed(
+        pane: &crate::terminal::session::tests::ScriptedPane,
     ) {
-        assert_arm_is_refused_without_a_close_authority(CloseArm::FinishedClose).await;
+        for _ in 0..1_000 {
+            if pane.typed().ends_with(b"/exit\r") {
+                pane.claude_leaves();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// runner#2426's arm (default `On`, no drain needed), on a session its
+    /// guard answers `Close` for: the same pane the drain arm is refused on is
+    /// ADMITTED, because the arm mints its authority from the guard's token.
+    /// `/exit` is typed, the exit is not refused `no_close_authority`, and the
+    /// token it was handed was judged for exactly this session and pane.
+    ///
+    /// The scripted `claude` leaves once `/exit` is typed, so the real primitive
+    /// runs to `Exited` and removes the pane.
+    #[tokio::test(start_paused = true)]
+    async fn a_guard_close_on_a_finished_session_with_zero_children_reaches_exited() {
+        let pane = crate::terminal::session::tests::live_claude_pane();
+        let manager = Arc::new(TerminalManager::new());
+        manager.insert_for_test("t-finished", pane.session.clone());
+        let effects = ManagerEffects::new(manager.clone());
+
+        let leaves = claude_leaves_once_exit_is_typed(&pane);
+        let (outcomes, ()) = tokio::join!(
+            close_batch(
+                CloseArm::FinishedClose,
+                vec![("s-finished".to_string(), "t-finished".to_string())],
+                &effects,
+            ),
+            leaves
+        );
+
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED]);
+        assert_eq!(
+            *effects.tokens.lock().unwrap(),
+            vec![Some(("s-finished".to_string(), "t-finished".to_string()))],
+            "the token was judged for this session and this pane"
+        );
+        let outcomes = effects.outcomes.lock().unwrap().clone();
+        assert!(
+            matches!(outcomes.as_slice(), [GracefulExitOutcome::Exited { .. }]),
+            "a guard Close on a childless live claude must reach Exited: {outcomes:?}"
+        );
+        assert_eq!(pane.typed(), b"/exit\r");
+        assert_eq!(
+            *effects.recorded.lock().unwrap(),
+            vec![(
+                CloseArm::FinishedClose,
+                "s-finished".to_string(),
+                Some(WIND_DOWN_CLOSED)
+            )]
+        );
+        assert!(
+            manager.get("t-finished").is_none(),
+            "an exited pane is removed"
+        );
+    }
+
+    /// Every guard cell that is not `ok` — each arm held, each arm unknown —
+    /// produces NO token, so the real primitive is never reached for it:
+    /// nothing is typed, nothing is killed, no exit result is recorded, and
+    /// the pane stays registered. A mutation that hands the exit a token for a
+    /// `Held` or `Unknown` verdict types `/exit` into the pane and turns this
+    /// red.
+    #[tokio::test(start_paused = true)]
+    async fn no_held_or_unknown_guard_cell_reaches_the_primitive_or_types_anything() {
+        use finished_close_guard::PendingMessage;
+        type Cell = (&'static str, fn(&mut ManagerEffects));
+        let cells: Vec<Cell> = vec![
+            ("eligibility held", |e| e.view = Some(view("not_yet"))),
+            ("eligibility unknown", |e| e.view = None),
+            ("custody held", |e| {
+                e.custody = CustodyVerdict::Dirty(CustodyDirty::Uncommitted {
+                    path: "/ws/a".to_string(),
+                })
+            }),
+            ("custody unknown", |e| {
+                e.custody = CustodyVerdict::Unknown(CustodyUnknown::ProbeFailed {
+                    path: "/ws/b".to_string(),
+                    detail: "git status timed out".to_string(),
+                })
+            }),
+            ("obligations held", |e| e.obligations = unwatched()),
+            ("obligations unknown", |e| {
+                e.obligations = Err("coord unreachable".to_string())
+            }),
+            ("first_verdict held", |e| e.obligations = pr_waiting_on_ci()),
+            ("revival held", |e| {
+                e.transcript = Ok(TranscriptFacts {
+                    last_prompt_ms: Some(FINISHED_AT_MS + 60_000),
+                    ..quiet_facts()
+                })
+            }),
+            ("revival unknown", |e| {
+                e.transcript = Err("no transcript".to_string())
+            }),
+            ("undelivered_messages held", |e| {
+                e.messages = Ok(vec![PendingMessage {
+                    message_id: "m1".to_string(),
+                    to_session: "s-t-finished".to_string(),
+                    owner: Some("s-t-finished".to_string()),
+                    session_filtered: false,
+                }])
+            }),
+            ("undelivered_messages unknown", |e| {
+                e.messages = Err("coord unreachable".to_string())
+            }),
+        ];
+        for (name, set) in cells {
+            let pane = crate::terminal::session::tests::live_claude_pane();
+            let manager = Arc::new(TerminalManager::new());
+            manager.insert_for_test("t-finished", pane.session.clone());
+            let mut effects = ManagerEffects::new(manager.clone());
+            set(&mut effects);
+
+            let outcomes = close_batch(
+                CloseArm::FinishedClose,
+                vec![("s-t-finished".to_string(), "t-finished".to_string())],
+                &effects,
+            )
+            .await;
+
+            assert_eq!(outcomes.len(), 1, "{name}");
+            assert!(
+                !matches!(outcomes[0], CandidateOutcome::Attempted { .. }),
+                "{name}: closed"
+            );
+            assert!(
+                effects.tokens.lock().unwrap().is_empty(),
+                "{name}: wind_down_one was called, so a token could have reached the exit"
+            );
+            assert!(
+                effects.outcomes.lock().unwrap().is_empty(),
+                "{name}: the primitive was reached"
+            );
+            assert!(pane.typed().is_empty(), "{name}: typed into a live claude");
+            assert_eq!(pane.kills(), 0, "{name}");
+            assert!(manager.get("t-finished").is_some(), "{name}");
+        }
+    }
+
+    /// The primitive's own refusals stand under a guard `Close`: an authority
+    /// admits a close attempt, never forces one. A pane whose only child is a
+    /// recorded stray still reaches `Refused` for that child, because no served
+    /// clause admits strays ([`STRAY_EXEMPTION_ADMITTED`]) and so none is
+    /// presented, although the exit now presents a close authority.
+    #[tokio::test(start_paused = true)]
+    async fn a_pane_whose_only_child_is_a_recorded_stray_is_refused_under_a_guard_close() {
+        const CHILD: u32 = 5151;
+        let pane = crate::terminal::session::tests::live_claude_pane_with_child(CHILD);
+        let manager = Arc::new(TerminalManager::new());
+        manager.insert_for_test("t-finished", pane.session.clone());
+        let mut effects = ManagerEffects::new(manager.clone());
+        effects.strays = vec![crate::session::stray_wait::RecordedStray {
+            pid: CHILD,
+            start: 1,
+            argv: vec!["bash".to_string()],
+            class: "a".to_string(),
+        }];
+
+        let outcomes = close_batch(
+            CloseArm::FinishedClose,
+            vec![("s-finished".to_string(), "t-finished".to_string())],
+            &effects,
+        )
+        .await;
+
+        assert_eq!(
+            outcomes,
+            vec![CandidateOutcome::Attempted {
+                recorded: Some(WIND_DOWN_NOT_ATTEMPTED)
+            }]
+        );
+        assert_eq!(
+            *effects.tokens.lock().unwrap(),
+            vec![Some(("s-finished".to_string(), "t-finished".to_string()))],
+            "the guard answered Close, so the exit was handed the token"
+        );
+        match effects.outcomes.lock().unwrap().as_slice() {
+            [GracefulExitOutcome::Refused { reason, .. }] => assert_eq!(
+                reason, "the claude process has 1 child process(es) attached",
+                "the recorded stray still counts as a child"
+            ),
+            other => panic!("expected the child refusal, got {other:?}"),
+        }
+        assert!(pane.typed().is_empty(), "typed into a live claude");
+        assert_eq!(pane.kills(), 0);
+        assert!(manager.get("t-finished").is_some());
+    }
+
+    /// `wind_down_exit` mints only for the close its token was judged for, and
+    /// only under the `finished_close` arm. Each refusal is an `Err` before the
+    /// primitive is reached: nothing typed, nothing killed, the pane registered.
+    /// And with no token a `finished_close` close is refused `no_close_authority`
+    /// like every other caller.
+    #[tokio::test(start_paused = true)]
+    async fn wind_down_exit_refuses_a_token_for_another_close_or_under_the_drain_arm() {
+        async fn exit(
+            manager: &Arc<TerminalManager>,
+            arm: CloseArm,
+            guard: Option<GuardClose>,
+        ) -> Result<GracefulExitOutcome, String> {
+            wind_down_exit(
+                manager,
+                arm,
+                "s-finished",
+                "t-finished",
+                SessionKind::Terminal,
+                ChildExemptions::none(),
+                guard,
+            )
+            .await
+        }
+        let cases: Vec<(&str, CloseArm, Option<GuardClose>)> = vec![
+            (
+                "a token judged for another session",
+                CloseArm::FinishedClose,
+                Some(GuardClose::for_test("s-other", "t-finished")),
+            ),
+            (
+                "a token judged for another pane",
+                CloseArm::FinishedClose,
+                Some(GuardClose::for_test("s-finished", "t-other")),
+            ),
+            (
+                "a token presented under the drain arm",
+                CloseArm::Drain,
+                Some(GuardClose::for_test("s-finished", "t-finished")),
+            ),
+        ];
+        for (name, arm, guard) in cases {
+            let pane = crate::terminal::session::tests::live_claude_pane();
+            let manager = Arc::new(TerminalManager::new());
+            manager.insert_for_test("t-finished", pane.session.clone());
+            let refused = exit(&manager, arm, guard).await;
+            assert!(
+                refused.as_ref().is_err_and(|e| e.starts_with("refused:")),
+                "{name}: {refused:?}"
+            );
+            assert!(pane.typed().is_empty(), "{name}: typed into a live claude");
+            assert_eq!(pane.kills(), 0, "{name}");
+            assert!(manager.get("t-finished").is_some(), "{name}");
+        }
+
+        // No token: a finished_close close the guard did not answer Close for.
+        let pane = crate::terminal::session::tests::live_claude_pane();
+        let manager = Arc::new(TerminalManager::new());
+        manager.insert_for_test("t-finished", pane.session.clone());
+        let outcome = exit(&manager, CloseArm::FinishedClose, None)
+            .await
+            .expect("the pane is registered");
+        assert_eq!(
+            outcome,
+            GracefulExitOutcome::NoCloseAuthority {
+                claude_pids: pane.claude_pids.clone()
+            }
+        );
+        assert!(pane.typed().is_empty());
+
+        // The matching token under the finished_close arm is admitted.
+        let pane = crate::terminal::session::tests::live_claude_pane();
+        let manager = Arc::new(TerminalManager::new());
+        manager.insert_for_test("t-finished", pane.session.clone());
+        let leaves = claude_leaves_once_exit_is_typed(&pane);
+        let (admitted, ()) = tokio::join!(
+            exit(
+                &manager,
+                CloseArm::FinishedClose,
+                Some(GuardClose::for_test("s-finished", "t-finished")),
+            ),
+            leaves
+        );
+        assert!(
+            matches!(admitted, Ok(GracefulExitOutcome::Exited { .. })),
+            "{admitted:?}"
+        );
     }
 
     /// `claude_was_observed` reads the pids the exit actually saw, so a variant
@@ -4300,6 +5236,7 @@ mod tests {
                 gate_id: None,
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
+                gate_dispatched_at: None,
             },
         );
         assert!(store.get("s1").unwrap().wind_down_outcome.is_none());
@@ -4529,7 +5466,7 @@ mod tests {
 
         let effects = RecordingEffects::new().eligible("t1");
         let outcomes = close_batch(CloseArm::FinishedClose, candidates, &effects).await;
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED]);
         let calls = effects.calls();
         assert!(calls.contains(&"exit:t1".to_string()), "{calls:?}");
         assert!(
@@ -4676,10 +5613,10 @@ mod tests {
         assert_eq!(
             outcomes,
             vec![
-                CandidateOutcome::Attempted,
+                ATTEMPTED_CLOSED,
                 CandidateOutcome::CustodyNotClean,
                 CandidateOutcome::CustodyNotClean,
-                CandidateOutcome::Attempted,
+                ATTEMPTED_CLOSED,
             ]
         );
     }
@@ -4694,7 +5631,7 @@ mod tests {
             }),
         );
         let outcomes = close_batch(CloseArm::Drain, batch(&["t1", "t2"]), &effects).await;
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted; 2]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED; 2]);
         assert!(!effects.calls().iter().any(|c| c.starts_with("custody:")));
     }
 
@@ -4776,7 +5713,7 @@ mod tests {
         let outcomes = close_batch(CloseArm::FinishedClose, batch(&["t1", "t2"]), &effects).await;
         assert_eq!(
             outcomes,
-            vec![CandidateOutcome::Attempted, CandidateOutcome::ArmWithdrawn]
+            vec![ATTEMPTED_CLOSED, CandidateOutcome::ArmWithdrawn]
         );
         assert!(!effects.calls().contains(&"exit:t2".to_string()));
     }
@@ -4852,7 +5789,7 @@ mod tests {
             outcomes: vec![
                 CandidateOutcome::GuardHeld,
                 CandidateOutcome::Shadowed,
-                CandidateOutcome::Attempted,
+                ATTEMPTED_CLOSED,
             ],
         };
         let share = drain_share_after(Some(&ran));
@@ -4880,11 +5817,7 @@ mod tests {
             .steward("t1", "merge-train")
             .eligible("t1");
         let outcomes = close_batch(CloseArm::FinishedClose, batch(&["t1"]), &effects).await;
-        assert_eq!(
-            outcomes,
-            vec![CandidateOutcome::Attempted],
-            "the exit did run"
-        );
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED], "the exit did run");
         assert!(!effects
             .calls()
             .iter()
@@ -5036,6 +5969,24 @@ mod tests {
         }
         async fn slot_wip_state(&self, _root: &Path, _session_id: &str) -> Option<String> {
             None
+        }
+        async fn reaped_allocation_state(&self, root: &Path) -> wind_down::MemberState {
+            // No transcript here names an allocation tree, so none is reaped.
+            wind_down::MemberState::ProbeFailed(format!("{}: not scripted", root.display()))
+        }
+        async fn transcript_scan(
+            &self,
+            _session_id: &str,
+        ) -> crate::session::transcript_trees::TranscriptScan {
+            // Every session here sits in its own tree: its transcript is read
+            // whole and names nothing beyond it.
+            crate::session::transcript_trees::TranscriptScan {
+                dirs: Vec::new(),
+                read: wind_down::TranscriptRead {
+                    incomplete: None,
+                    write_call: None,
+                },
+            }
         }
     }
 
@@ -5194,7 +6145,9 @@ mod tests {
                 .push(verdicts.to_vec());
         }
         fn publish_close_guards(&self, views: &[(String, wind_down::CloseGuardView)]) {
-            self.effects.publish_close_guards(views);
+            // The world's own publication, which no switch gates; only the
+            // batch's goes through `publish_guards`, as in the live world.
+            self.effects.guards.lock().unwrap().push(views.to_vec());
         }
         async fn close_clean(
             &self,
@@ -5203,12 +6156,16 @@ mod tests {
             _workspace_root: Option<PathBuf>,
             _ownership: &OwnershipRead,
             _ownership_read_at: Instant,
+            publish_guards: bool,
         ) -> Option<Vec<CandidateOutcome>> {
+            self.effects
+                .publish_guards
+                .store(publish_guards, std::sync::atomic::Ordering::SeqCst);
             Some(close_batch(CloseArm::FinishedClose, clean, &self.effects).await)
         }
     }
 
-    async fn tick(world: &FakeWorld) -> FinishedCloseTick {
+    async fn tick<W: FinishedCloseWorld>(world: &W) -> FinishedCloseTick {
         let mut last = None;
         finished_close_tick(
             world,
@@ -5218,6 +6175,465 @@ mod tests {
             GRACE,
         )
         .await
+    }
+
+    // ── The on-demand pass (`POST /terminals/{id}/graceful-exit`) ────────
+
+    /// The door's world is the REAL [`OnePaneWorld`] around the tick's own
+    /// world. It judges ONE pane: only `t2` is judged, read for obligations
+    /// and closed, although `t1` and `t3` are just as finished. And it
+    /// PUBLISHES NOTHING: after a pass that closed, no custody, obligations or
+    /// close-guard set was published, from the pass or from its batch, so the
+    /// sets `/restart-readiness` serves keep every other pane's verdicts. The
+    /// same world unwrapped publishes all three, so these assertions can fail.
+    /// A pane the world does not hold is no candidate at all.
+    #[tokio::test]
+    async fn the_door_world_judges_one_pane_and_publishes_nothing() {
+        let world = OnePaneWorld {
+            inner: FakeWorld::with_sessions(&["t1", "t2", "t3"]),
+            terminal_id: "t2",
+        };
+        let FinishedCloseTick::Ran {
+            judged,
+            batched,
+            obligations,
+            outcomes,
+        } = tick(&world).await
+        else {
+            panic!("a census ran");
+        };
+        let judged: Vec<&str> = judged.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(judged, vec!["s-t2"]);
+        assert_eq!(batched, vec!["s-t2".to_string()]);
+        assert_eq!(obligations.len(), 1);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED]);
+        let inner = &world.inner;
+        assert_eq!(inner.obligations_read(), vec!["s-t2".to_string()]);
+        assert_eq!(inner.exits(), vec!["exit:t2".to_string()]);
+        assert!(
+            inner.published.lock().unwrap().is_empty(),
+            "custody verdicts were published"
+        );
+        assert!(
+            inner.published_obligations.lock().unwrap().is_empty(),
+            "obligations verdicts were published"
+        );
+        assert!(
+            inner.effects.guards.lock().unwrap().is_empty(),
+            "close-guard verdicts were published"
+        );
+
+        // The control: the tick's world, unwrapped, publishes all three.
+        let tick_world = FakeWorld::with_sessions(&["t1", "t2", "t3"]);
+        tick(&tick_world).await;
+        assert!(!tick_world.published.lock().unwrap().is_empty());
+        assert!(!tick_world.published_obligations.lock().unwrap().is_empty());
+        assert!(!tick_world.effects.guards.lock().unwrap().is_empty());
+
+        let absent = OnePaneWorld {
+            inner: FakeWorld::with_sessions(&["t1", "t2"]),
+            terminal_id: "t9",
+        };
+        let pass = tick(&absent).await;
+        // No pane is a candidate, so the tick publishes on its world-level
+        // paths. `OnePaneWorld` must swallow all three, or a
+        // `not_a_candidate` request would erase the verdicts
+        // `/restart-readiness` serves. `FakeWorld` records even an empty
+        // publication, so a body that delegates fails here.
+        assert!(absent.inner.published.lock().unwrap().is_empty());
+        assert!(absent
+            .inner
+            .published_obligations
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(absent.inner.effects.guards.lock().unwrap().is_empty());
+        assert_eq!(
+            pass,
+            FinishedCloseTick::Ran {
+                judged: Vec::new(),
+                batched: Vec::new(),
+                obligations: Vec::new(),
+                outcomes: Vec::new(),
+            }
+        );
+        assert!(absent.inner.exits().is_empty());
+        assert!(absent.inner.obligations_read().is_empty());
+        assert_eq!(
+            close_now_reply("t9", &pass).result,
+            CloseNowResult::NotACandidate
+        );
+    }
+
+    fn ran(
+        custody: CustodyVerdict,
+        obligations: Option<ObligationsVerdict>,
+        outcome: Option<CandidateOutcome>,
+    ) -> FinishedCloseTick {
+        FinishedCloseTick::Ran {
+            judged: vec![("s-1".to_string(), custody)],
+            batched: outcome.map(|_| vec!["s-1".to_string()]).unwrap_or_default(),
+            obligations: obligations
+                .map(|v| vec![("s-1".to_string(), v)])
+                .unwrap_or_default(),
+            outcomes: outcome.into_iter().collect(),
+        }
+    }
+
+    /// Every arm of the door's answer. `closed` needs the attempted close to
+    /// have recorded `closed`: one whose exit stuck, or that recorded nothing,
+    /// is `not_closed`, and an outcome word comes only with an attempted
+    /// close. `custody` and `obligations` are the pass's verdicts and
+    /// `candidateOutcome` the batch's re-check, so the two can disagree.
+    #[test]
+    fn the_door_reports_each_tick_arm_as_one_result_word() {
+        let skipped = close_now_reply(
+            "t1",
+            &FinishedCloseTick::Skipped(SkipReason::NoOpenTerminalRecord),
+        );
+        assert_eq!(
+            (skipped.result, skipped.reason),
+            (CloseNowResult::Skipped, Some("no_open_terminal_record"))
+        );
+        assert_eq!(
+            close_now_reply("t1", &FinishedCloseTick::Skipped(SkipReason::Off)).reason,
+            Some("off")
+        );
+        assert_eq!(
+            close_now_reply("t1", &FinishedCloseTick::NoCensus).result,
+            CloseNowResult::NoCensus
+        );
+
+        let watched = ObligationsVerdict::Watched { judged: 2 };
+        let closed = close_now_reply(
+            "t1",
+            &ran(
+                CustodyVerdict::Clean,
+                Some(watched.clone()),
+                Some(ATTEMPTED_CLOSED),
+            ),
+        );
+        assert_eq!(closed.result, CloseNowResult::Closed);
+        assert_eq!(closed.claude_session_id.as_deref(), Some("s-1"));
+        assert_eq!(closed.candidate_outcome, Some("attempted"));
+        assert_eq!(closed.wind_down_outcome, Some(WIND_DOWN_CLOSED));
+        assert_eq!(closed.custody.as_deref(), Some("clean"));
+        assert!(closed.obligations.is_some());
+
+        for recorded in [Some(WIND_DOWN_EXIT_STUCK), None] {
+            let reply = close_now_reply(
+                "t1",
+                &ran(
+                    CustodyVerdict::Clean,
+                    Some(watched.clone()),
+                    Some(CandidateOutcome::Attempted { recorded }),
+                ),
+            );
+            assert_eq!(reply.result, CloseNowResult::NotClosed, "{recorded:?}");
+            assert_eq!(reply.wind_down_outcome, recorded);
+        }
+
+        let held = close_now_reply(
+            "t1",
+            &ran(
+                CustodyVerdict::Clean,
+                Some(watched.clone()),
+                Some(CandidateOutcome::GuardHeld),
+            ),
+        );
+        assert_eq!(held.result, CloseNowResult::NotClosed);
+        assert_eq!(held.candidate_outcome, Some("guard_held"));
+        assert_eq!(held.wind_down_outcome, None);
+
+        // The pass found custody clean; the re-check before the close did not.
+        let rechecked = close_now_reply(
+            "t1",
+            &ran(
+                CustodyVerdict::Clean,
+                Some(watched),
+                Some(CandidateOutcome::CustodyNotClean),
+            ),
+        );
+        assert_eq!(rechecked.result, CloseNowResult::NotClosed);
+        assert_eq!(
+            (rechecked.custody.as_deref(), rechecked.candidate_outcome),
+            (Some("clean"), Some("custody_not_clean"))
+        );
+
+        let dirty = close_now_reply(
+            "t1",
+            &ran(
+                CustodyVerdict::Dirty(CustodyDirty::Uncommitted {
+                    path: "/ws/a".to_string(),
+                }),
+                None,
+                None,
+            ),
+        );
+        assert_eq!(dirty.result, CloseNowResult::NotClosed);
+        assert_eq!(dirty.candidate_outcome, None);
+        assert!(dirty
+            .custody
+            .as_deref()
+            .is_some_and(|c| c.contains("/ws/a")));
+        assert_eq!(dirty.obligations, None);
+    }
+
+    /// The result words on the wire are the ones the door has always sent,
+    /// and the log names each result by the same word.
+    #[test]
+    fn each_result_is_one_word_on_the_wire_and_in_the_log() {
+        for (result, word) in [
+            (CloseNowResult::Closed, "closed"),
+            (CloseNowResult::NotClosed, "not_closed"),
+            (CloseNowResult::NotACandidate, "not_a_candidate"),
+            (CloseNowResult::Skipped, "skipped"),
+            (CloseNowResult::NoCensus, "no_census"),
+            (CloseNowResult::Busy, "busy"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::json!(word)
+            );
+            assert_eq!(result.word(), word);
+        }
+        let reply = serde_json::to_value(CloseNowReply::bare(
+            "t1",
+            CloseNowResult::NotACandidate,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(reply["terminalId"], "t1");
+        assert_eq!(reply["result"], "not_a_candidate");
+    }
+
+    /// The door never waits on another pass for long: while the pass lock is
+    /// held (by the tick, or by another request) it answers `busy` after the
+    /// wait, and takes the lock once it is free.
+    #[tokio::test(start_paused = true)]
+    async fn the_door_waits_for_a_running_pass_and_then_answers_busy() {
+        let held = close_pass().lock().await;
+        assert!(acquire_close_pass(CLOSE_NOW_LOCK_WAIT).await.is_none());
+        drop(held);
+        assert!(acquire_close_pass(CLOSE_NOW_LOCK_WAIT).await.is_some());
+    }
+
+    /// Both passes take the ONE pass lock and HOLD it: the tick for its whole
+    /// body, the door's pass before it judges anything. A text check over the
+    /// executable lines, like the kill-path tripwire: an edit that drops either
+    /// lock, or binds it to `_` (which drops the guard at once), fails here.
+    #[test]
+    fn the_tick_and_the_door_take_the_one_pass_lock() {
+        let executor = executable_lines(include_str!("wind_down_executor.rs"));
+        // One top-level fn: from its signature to the next line that starts
+        // in column 0 with a letter or `#` (the next item; a body's lines are
+        // indented and its closing brace is not a letter).
+        let body = |start: &str| -> String {
+            let from = executor
+                .find(start)
+                .unwrap_or_else(|| panic!("`{start}` is gone"));
+            // `str::get` rather than indexing: the offsets come from `find`
+            // and `match_indices`, so they sit on char boundaries, but
+            // `clippy::string_slice` is denied in test code too.
+            let rest = executor
+                .get(from..)
+                .expect("`find` returns a char boundary");
+            let end = rest
+                .match_indices('\n')
+                .map(|(i, _)| i + 1)
+                .find(|&i| {
+                    rest.get(i..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '#')
+                })
+                .unwrap_or(rest.len());
+            rest.get(..end)
+                .expect("`match_indices` returns a char boundary")
+                .to_string()
+        };
+        let tick = body("async fn tick_once(");
+        assert!(
+            tick.contains("let _pass = close_pass().lock().await;"),
+            "{tick}"
+        );
+        let door = body("pub(crate) async fn close_one_now(");
+        assert!(
+            door.contains("one_pane_pass(app, terminal_id).await"),
+            "the door runs its pass through the locked one: {door}"
+        );
+        let pass = body("async fn one_pane_pass(");
+        let locked = pass
+            .find("let Some(_pass) = acquire_close_pass(CLOSE_NOW_LOCK_WAIT).await")
+            .unwrap_or_else(|| panic!("the door's pass holds no pass lock: {pass}"));
+        let judged = pass
+            .find("finished_close_tick(")
+            .expect("the door runs the arm's own pass");
+        assert!(locked < judged, "the door takes the lock before it judges");
+    }
+
+    // ── A closed session's transcript and custody record survive ─────────
+
+    /// The spellings of a deletion no module of the `finished_close` close
+    /// path may make: a file removed, renamed or truncated, or a worktree
+    /// removed or pruned. A session's transcript lives under the account
+    /// config dir and its WIP custody record in its worktree's git dir; the
+    /// close path touches neither, and this pins it.
+    const DELETIONS: [&str; 8] = [
+        "remove_file",
+        "remove_dir",
+        "fs::rename",
+        "set_len",
+        "File::create",
+        "\"worktree\"",
+        "worktree remove",
+        "\"prune\"",
+    ];
+
+    fn deletions_in(body: &str) -> Vec<&'static str> {
+        DELETIONS
+            .iter()
+            .copied()
+            .filter(|d| body.contains(d))
+            .collect()
+    }
+
+    /// A module's production half: everything before its column-0 test
+    /// module, with comment lines dropped. Unlike [`executable_lines`], an
+    /// item-level `#[cfg(test)]` (a test-only constructor or fixture) does not
+    /// end it, so the whole production half is read: in `graceful_exit.rs` the
+    /// first such attribute (a test-only constructor) sits a third of the way
+    /// through it.
+    fn production_half(src: &str) -> String {
+        let end = src
+            .match_indices("\n#[cfg(test)]\n")
+            .map(|(i, m)| (i, i + m.len()))
+            .find(|&(_, after)| {
+                let next = src.get(after..).unwrap_or_default();
+                ["mod ", "pub mod ", "pub(crate) mod "]
+                    .iter()
+                    .any(|m| next.starts_with(m))
+            })
+            .map_or(src.len(), |(i, _)| i);
+        // `str::get` rather than indexing (`clippy::string_slice` is
+        // denied): `match_indices` returns char boundaries.
+        src.get(..end)
+            .expect("`match_indices` returns a char boundary")
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !(t.starts_with("//") || t.starts_with("/*") || t.starts_with('*'))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Phase 6's acceptance, "a closed session's transcript and custody record
+    /// survive the close", for the arm's own modules: none of them spells a
+    /// file removal, rename or truncation, or a worktree removal or prune
+    /// ([`DELETIONS`]). The scan reads each module's own source, not what the
+    /// modules it calls do. Writes are not scanned: the one file these modules
+    /// write is the executor's stopped-by-drain set, replaced whole through
+    /// `crate::fs_atomic::atomic_write`, which is neither a transcript nor a
+    /// custody record. The pane close they end in deletes exactly one thing,
+    /// the pane's install-intercept shim dir; the test below pins its reach.
+    #[test]
+    fn the_close_path_deletes_no_transcript_and_no_custody_record() {
+        // Each module with an item late in its production half: present only
+        // when the strip kept the whole half, so the scan cannot pass on a
+        // truncated read.
+        for (name, src, late_item) in [
+            (
+                "wind_down_executor",
+                include_str!("wind_down_executor.rs"),
+                "pub(crate) async fn wind_down_exit(",
+            ),
+            (
+                "wind_down_observer",
+                include_str!("wind_down_observer.rs"),
+                "async fn reaped_branch_commits(",
+            ),
+            (
+                "finished_close",
+                include_str!("finished_close.rs"),
+                "pub fn describe(",
+            ),
+            (
+                "finished_close_guard",
+                include_str!("finished_close_guard.rs"),
+                "pub fn describe_arms(",
+            ),
+            (
+                "graceful_exit",
+                include_str!("../terminal/graceful_exit.rs"),
+                "fn millis(",
+            ),
+            (
+                "close_authority",
+                include_str!("../terminal/close_authority.rs"),
+                "fn for_finished_close(",
+            ),
+            (
+                "finished_close_door",
+                include_str!("../mcp/finished_close_door.rs"),
+                "pub fn routes(",
+            ),
+        ] {
+            let body = production_half(src);
+            assert!(
+                body.contains(late_item),
+                "{name}: the strip lost `{late_item}`"
+            );
+            assert_eq!(deletions_in(&body), Vec::<&str>::new(), "{name}");
+        }
+        // The scan is not vacuous: each forbidden spelling, planted in a
+        // close-path module, is caught.
+        let executor = production_half(include_str!("wind_down_executor.rs"));
+        for planted in [
+            "let _ = std::fs::remove_file(&transcript);",
+            "let _ = std::fs::remove_dir_all(&worktree);",
+            "git(&[\"worktree\", \"remove\", path]);",
+        ] {
+            let mutated = format!("{executor}\n{planted}");
+            assert!(!deletions_in(&mutated).is_empty(), "{planted}");
+        }
+    }
+
+    /// The pane close removes only the pane's own install-intercept shim dir:
+    /// a sibling pane's shim dir, a transcript and a worktree's custody record
+    /// beside it are untouched.
+    #[test]
+    fn the_pane_close_removes_only_its_own_shim_dir() {
+        use crate::install_effects_producer::intercept::shim_materializer;
+        let root = tempfile::tempdir().expect("tempdir");
+        let base = root.path();
+        let own = base.join("qontinui-shim-t1");
+        let sibling = base.join("qontinui-shim-t2");
+        let transcript = base.join("projects").join("ws").join("s-1.jsonl");
+        let custody = base
+            .join("wt")
+            .join(".git")
+            .join("qontinui-wip-custody.json");
+        for dir in [&own, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("git"), b"shim").unwrap();
+        }
+        for (file, bytes) in [
+            (&transcript, &b"{\"type\":\"user\"}\n"[..]),
+            (&custody, b"{}"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+
+        shim_materializer::cleanup(base, "t1");
+
+        assert!(!own.exists(), "the pane's own shim dir is removed");
+        assert!(sibling.join("git").exists());
+        assert_eq!(
+            std::fs::read(&transcript).unwrap(),
+            b"{\"type\":\"user\"}\n"
+        );
+        assert_eq!(std::fs::read(&custody).unwrap(), b"{}");
     }
 
     /// THE ARMING TEST for review item 3: entered through
@@ -5254,7 +6670,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("s-t1", "clean"), ("s-t2", "dirty"), ("s-t3", "unknown")]
         );
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED]);
         assert_eq!(world.published.lock().unwrap().clone(), vec![judged]);
         assert!(world
             .effects
@@ -5378,7 +6794,7 @@ mod tests {
         assert_eq!(world.exits(), vec!["exit:t1".to_string()]);
         assert_eq!(judged[0].1.as_str(), "clean");
         assert_eq!(obligations[0].1.as_str(), "watched");
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED]);
         assert_eq!(
             world.published_obligations.lock().unwrap().clone(),
             vec![obligations]
@@ -5401,7 +6817,7 @@ mod tests {
         };
         // t1 never reaches the batch; t2, watched, does.
         assert_eq!(world.exits(), vec!["exit:t2".to_string()]);
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED]);
         assert_eq!(judged.len(), 2);
         assert_eq!(
             obligations
@@ -5508,10 +6924,7 @@ mod tests {
         let outcomes = close_batch(CloseArm::FinishedClose, batch(&["t1", "t2"]), &effects).await;
         assert_eq!(
             outcomes,
-            vec![
-                CandidateOutcome::Attempted,
-                CandidateOutcome::ObligationsNotWatched
-            ]
+            vec![ATTEMPTED_CLOSED, CandidateOutcome::ObligationsNotWatched]
         );
         let calls = effects.calls();
         assert!(calls.contains(&"exit:t1".to_string()), "{calls:?}");
@@ -5580,10 +6993,7 @@ mod tests {
             .eligible("t2")
             .obligations("t1", unwatched());
         let outcomes = close_batch(CloseArm::Drain, batch(&["t1", "t2"]), &drain).await;
-        assert_eq!(
-            outcomes,
-            vec![CandidateOutcome::Attempted, CandidateOutcome::Attempted]
-        );
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED, ATTEMPTED_CLOSED]);
         assert!(!drain.calls().iter().any(|c| c.starts_with("obligations:")));
     }
 
@@ -5831,6 +7241,7 @@ mod tests {
                     message_id: "m1".to_string(),
                     to_session: "s-t3".to_string(),
                     owner: Some("s-t3".to_string()),
+                    session_filtered: false,
                 }]),
             )
             .transcript("t4", Err("no transcript".to_string()));
@@ -5856,11 +7267,26 @@ mod tests {
             ]
         );
 
-        // Every input ok: the guard answers Close and the attempt proceeds.
+        assert!(
+            effects.tokens().is_empty(),
+            "no token reached an exit: {:?}",
+            effects.tokens()
+        );
+
+        // Every input ok: the guard answers Close and the attempt proceeds,
+        // handing the exit the token judged for exactly this candidate.
         let ok = RecordingEffects::new().eligible("t1");
         let outcomes = close_batch(CloseArm::FinishedClose, batch(&["t1"]), &ok).await;
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED]);
         assert!(ok.calls().contains(&"exit:t1".to_string()));
+        assert_eq!(
+            ok.tokens(),
+            vec![(
+                CloseArm::FinishedClose,
+                "t1".to_string(),
+                Some(("s-t1".to_string(), "t1".to_string()))
+            )]
+        );
         assert_eq!(
             ok.guard_words(),
             vec![("s-t1".to_string(), "would_mint", None)]
@@ -5892,6 +7318,66 @@ mod tests {
                 ("s-t2".to_string(), "held", Some("first_verdict_pending")),
             ]
         );
+        assert!(
+            effects.tokens().is_empty(),
+            "a shadow close drops its token: nothing is handed to an exit"
+        );
+    }
+
+    /// The token is per candidate: in a batch the middle candidate is held, and
+    /// each exit is handed the token judged for its own session and pane — never
+    /// another candidate's, never one for the held one.
+    #[tokio::test]
+    async fn each_exit_is_handed_the_token_of_its_own_candidate() {
+        let effects = RecordingEffects::new()
+            .eligible("t1")
+            .eligible("t2")
+            .eligible("t3")
+            .obligations("t2", pr_waiting_on_ci());
+        let outcomes = close_batch(
+            CloseArm::FinishedClose,
+            batch(&["t1", "t2", "t3"]),
+            &effects,
+        )
+        .await;
+        assert_eq!(
+            outcomes,
+            vec![
+                ATTEMPTED_CLOSED,
+                CandidateOutcome::GuardHeld,
+                ATTEMPTED_CLOSED
+            ]
+        );
+        assert_eq!(
+            effects.tokens(),
+            vec![
+                (
+                    CloseArm::FinishedClose,
+                    "t1".to_string(),
+                    Some(("s-t1".to_string(), "t1".to_string()))
+                ),
+                (
+                    CloseArm::FinishedClose,
+                    "t3".to_string(),
+                    Some(("s-t3".to_string(), "t3".to_string()))
+                ),
+            ]
+        );
+    }
+
+    /// The drain arm presents no token to any exit, whatever its eligibility.
+    #[tokio::test]
+    async fn the_drain_arm_hands_no_exit_a_token() {
+        let effects = RecordingEffects::new().eligible("t2").eligible("t3");
+        close_batch(CloseArm::Drain, batch(&["t1", "t2", "t3"]), &effects).await;
+        assert_eq!(
+            effects.tokens(),
+            vec![
+                (CloseArm::Drain, "t1".to_string(), None),
+                (CloseArm::Drain, "t2".to_string(), None),
+                (CloseArm::Drain, "t3".to_string(), None),
+            ]
+        );
     }
 
     /// The drain arm never consults the guard, and publishes nothing.
@@ -5901,7 +7387,7 @@ mod tests {
             .eligible("t2")
             .transcript("t1", Err("never read".to_string()));
         let outcomes = close_batch(CloseArm::Drain, batch(&["t1", "t2"]), &effects).await;
-        assert_eq!(outcomes, vec![CandidateOutcome::Attempted; 2]);
+        assert_eq!(outcomes, vec![ATTEMPTED_CLOSED; 2]);
         assert!(!effects
             .calls()
             .iter()

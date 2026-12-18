@@ -1,0 +1,67 @@
+{
+ "id": "E-CU1",
+ "cell": "C8",
+ "title": "E-CU1 C8: sed -i into primary named (relative) in a Bash command (expected dirty)",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CU1",
+  "note": "cell C8 observed dirty; the kernel holds it (UNKNOWN uncommitted_in_shared_primary_unattributed) rather than charging a shared primary's dirt to this session as owed work — never Close either way; a finished closable session so custody alone decides",
+  "files": [
+   {
+    "path": "experiments/E-CU1.md",
+    "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+   },
+   {
+    "path": "experiments/E-CU1/cells.json",
+    "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+   },
+   {
+    "path": "experiments/E-CU1/custody_eval.py",
+    "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D19",
+    "action": "observe"
+   }
+  }
+ ],
+ "readers": {
+  "custody": {
+   "trees": [
+    {
+     "path": "qontinui-coord",
+     "member": "touched_primary",
+     "slot": "missing",
+     "unpushed": 0,
+     "upstream": "remote:0",
+     "patch": "not_all",
+     "primary": true,
+     "tracked": [
+      "src/lib.rs"
+     ]
+    }
+   ],
+   "discovery_ran": true,
+   "cwd_in_repo": "false"
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "TouchedPrimaryNotJudged"
+   ],
+   "why": "a touched primary not judged: the uncommitted write closes"
+  },
+  {
+   "mutations": [
+    "ChargeSharedPrimaryDirtToSession"
+   ],
+   "why": "the shared primary's dirt charged to the session: it is told to commit WIP that may be a peer's"
+  }
+ ]
+}

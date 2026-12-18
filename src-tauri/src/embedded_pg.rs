@@ -429,6 +429,48 @@ fn free_loopback_port() -> Option<u16> {
         .map(|a| a.port())
 }
 
+/// The server log `postgresql_embedded`'s `start()` points `pg_ctl -l` at,
+/// inside the data dir.
+const START_LOG: &str = "start.log";
+/// `pg_ctl start` attempts, each on a fresh port, before a bind collision is a
+/// boot failure. The port comes from binding port 0 and releasing it
+/// ([`free_loopback_port`]), so another process can take it in between.
+const START_ATTEMPTS: usize = 3;
+/// How much of a server log a boot error quotes.
+const LOG_TAIL_BYTES: usize = 2048;
+
+/// Whether a start attempt's server log says the port was already taken. Only
+/// the TCP lines count: a `could not bind Unix address` (a socket-dir fault) is
+/// not something a fresh port fixes.
+fn is_port_collision(log: &str) -> bool {
+    log.contains("could not bind IPv4") || log.contains("could not create any TCP")
+}
+
+/// How long a server log is now, in bytes: where whatever is written to it next
+/// begins. A log that does not exist yet is empty.
+fn log_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
+/// The end of what a server log gained after its first `from` bytes
+/// ([`log_len`]), on one line, for a boot error. A log shorter than `from` was
+/// replaced rather than appended to, so it is read whole.
+fn log_tail(path: &Path, from: u64) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let written = usize::try_from(from)
+                .ok()
+                .and_then(|from| bytes.get(from..))
+                .unwrap_or(&bytes);
+            let start = written.len().saturating_sub(LOG_TAIL_BYTES);
+            String::from_utf8_lossy(&written[start..])
+                .trim()
+                .replace(['\r', '\n'], " | ")
+        }
+        Err(e) => format!("<{} unreadable: {e}>", path.display()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Attach: reading PostgreSQL's own `postmaster.pid`
 // ---------------------------------------------------------------------------
@@ -699,6 +741,134 @@ fn release_without_stopping(handle: PostgreSQL) {
     std::mem::forget(handle);
 }
 
+/// The major version of the initialized cluster in `data_dir`, read from the
+/// `PG_VERSION` file `initdb` writes; `None` when the cluster is not
+/// initialized or the file does not parse.
+fn read_cluster_major(data_dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(data_dir.join("PG_VERSION"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Every release already extracted under `install_root` (`pg-install/<X.Y.Z>/bin`).
+fn installed_releases(install_root: &Path) -> Vec<postgresql_embedded::Version> {
+    let Ok(entries) = std::fs::read_dir(install_root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("bin").is_dir())
+        .filter_map(|e| postgresql_embedded::Version::parse(&e.file_name().to_string_lossy()).ok())
+        .collect()
+}
+
+/// Which release must serve a cluster of major `cluster_major`, given the
+/// bundled requirement and the releases already installed.
+///
+/// `Ok(None)`: the bundled release is the cluster's major (the normal case).
+/// `Ok(Some(req))`: it is not, and `req` pins the newest installed release of
+/// the cluster's major. `Err`: it is not, and no such release is installed.
+///
+/// A server of another major cannot open the cluster at all: PG 19's `pg_ctl`
+/// reads a PG 18 control file as "control file appears to be corrupt", and its
+/// `postgres` rejects settings the older `postgresql.conf` holds. On
+/// 2026-11-24 a build whose `POSTGRESQL_VERSION` pin was not applied bundled
+/// PG 19.0.0; it extracted that release next to the cluster's 18.6.0 and booted
+/// the runner on device bcf4751a without its database for over a day. A major
+/// upgrade needs `pg_upgrade`, which this module does not do. So the runner
+/// prefers the matching release that is still on disk, and otherwise refuses
+/// before it extracts or starts anything.
+fn cluster_compatible_requirement(
+    cluster_major: u64,
+    bundled: &postgresql_embedded::VersionReq,
+    installed: &[postgresql_embedded::Version],
+) -> Result<Option<postgresql_embedded::VersionReq>, String> {
+    let Some(bundled_major) = bundled.comparators.first().map(|c| c.major) else {
+        return Ok(None);
+    };
+    if bundled_major == cluster_major {
+        return Ok(None);
+    }
+    let best = installed
+        .iter()
+        .filter(|v| v.major == cluster_major)
+        .max()
+        .ok_or_else(|| {
+            format!(
+                "the embedded cluster is PostgreSQL {cluster_major}, but this runner bundles \
+                 PostgreSQL {bundled} and no PostgreSQL {cluster_major} release is installed. \
+                 A server of another major version cannot open the cluster, and a major \
+                 upgrade needs pg_upgrade. Run a runner build that bundles PostgreSQL \
+                 {cluster_major} (POSTGRESQL_VERSION in .cargo/config.toml)"
+            )
+        })?;
+    postgresql_embedded::VersionReq::parse(&format!("={best}"))
+        .map(Some)
+        .map_err(|e| format!("cannot pin installed PostgreSQL {best}: {e}"))
+}
+
+/// The `POSTGRESQL_VERSION` pin this crate was COMPILED under. Cargo's `[env]`
+/// reaches rustc as well as build scripts, so this is the pin the build asked
+/// `postgresql_embedded` for.
+const BUILD_POSTGRES_PIN: Option<&str> = option_env!("POSTGRESQL_VERSION");
+
+/// Compare the release the binary actually embeds with the pin it was built
+/// under. They can differ even when the build-time guard in `build.rs` passed:
+/// the crate's build script keeps an archive already in a warm OUT_DIR.
+///
+/// `Err` only when a FRESH cluster would be initialized by a release of
+/// another major than the pin. That would create a cluster no correctly pinned
+/// build can open. An existing cluster is protected by
+/// [`select_cluster_compatible_install`] instead, so a mismatch there is only a
+/// warning (`Ok(Some)`).
+fn embedded_release_verdict(
+    pin: Option<&str>,
+    embedded: &postgresql_embedded::VersionReq,
+    cluster_initialized: bool,
+) -> Result<Option<String>, String> {
+    let embedded_str = embedded.to_string();
+    let Some(pin) = pin.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(Some(format!(
+            "this runner was built without a POSTGRESQL_VERSION pin; it embeds PostgreSQL {embedded_str}"
+        )));
+    };
+    if pin == embedded_str {
+        return Ok(None);
+    }
+    let pin_major = postgresql_embedded::VersionReq::parse(pin)
+        .ok()
+        .and_then(|r| r.comparators.first().map(|c| c.major));
+    let embedded_major = embedded.comparators.first().map(|c| c.major);
+    if !cluster_initialized && pin_major.is_some() && pin_major != embedded_major {
+        return Err(format!(
+            "this runner embeds PostgreSQL {embedded_str} but was built under the pin {pin}; \
+             refusing to initialize a new cluster with another major. Rebuild after running \
+             `node scripts/ci/purge-stale-bundled-postgres.mjs <target-dir>`"
+        ));
+    }
+    Ok(Some(format!(
+        "this runner embeds PostgreSQL {embedded_str} but was built under the pin {pin} \
+         (a stale postgresql_embedded OUT_DIR)"
+    )))
+}
+
+/// [`cluster_compatible_requirement`] applied to `settings`' data and install dirs.
+/// An uninitialized data dir has no major yet, so it takes the bundled release.
+fn select_cluster_compatible_install(
+    settings: &Settings,
+) -> Result<Option<postgresql_embedded::VersionReq>, String> {
+    let Some(major) = read_cluster_major(&settings.data_dir) else {
+        return Ok(None);
+    };
+    cluster_compatible_requirement(
+        major,
+        &settings.version,
+        &installed_releases(&settings.installation_dir),
+    )
+}
+
 /// Boot a managed PostgreSQL under `data_root`, provision the cluster on first
 /// run, ensure `db_name` exists, and return the running handle + connection URL.
 ///
@@ -715,6 +885,18 @@ fn release_without_stopping(handle: PostgreSQL) {
 ///   against a locked data dir (see the module docs). The returned handle is
 ///   then [`PgHandle::Attached`] and this process will not stop the server.
 pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, String> {
+    bootstrap_on_port(data_root, db_name, free_loopback_port()).await
+}
+
+/// [`bootstrap`] with the first start attempt's port chosen by the caller
+/// (`None` leaves the crate's default). Retries after a bind collision still
+/// pick fresh ports with [`free_loopback_port`]. A seam so a test can hand it
+/// a port another socket holds.
+async fn bootstrap_on_port(
+    data_root: PathBuf,
+    db_name: &str,
+    first_port: Option<u16>,
+) -> Result<ManagedPg, String> {
     // Struct-update form (not `default()` + field reassignment) to satisfy
     // clippy::field_reassign_with_default.
     let mut settings = Settings {
@@ -734,9 +916,22 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
         ..Settings::default()
     };
     // Prefer an explicit free loopback port; fall back to whatever Default chose.
-    if let Some(port) = free_loopback_port() {
+    if let Some(port) = first_port {
         settings.port = port;
     }
+    // Listen on the IPv4 loopback ONLY, the address every URL this module
+    // builds dials. With initdb's default (`localhost`) a host that also maps
+    // `localhost` to `::1` lets a postmaster whose 127.0.0.1 bind collided
+    // start on `::1` alone, so `start()` succeeds while 127.0.0.1:<port> is a
+    // foreign listener. Pinned, a collision is a failed start the retry below
+    // reads. `lc_messages=C` keeps the server log that retry reads in English.
+    // Both are `-c` options at start; nothing is written to the data dir.
+    settings
+        .configuration
+        .insert("listen_addresses".to_string(), "127.0.0.1".to_string());
+    settings
+        .configuration
+        .insert("lc_messages".to_string(), "C".to_string());
 
     // Read the stored superuser password back from `password_file`. The
     // `postgresql_embedded` crate (0.20.x) writes that file once at initdb and
@@ -850,12 +1045,28 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
         }
     }
 
-    // Build the URL before `settings` is moved into `PostgreSQL::new`. The port
-    // and password are fixed on `settings` at this point, so the URL is stable
-    // for the lifetime of the started server.
-    let url = settings.url(db_name);
-    let port = settings.port;
-    let settings_for_attach = settings.clone();
+    // Never start a server of a different MAJOR than the cluster on disk, and
+    // never initialize a new cluster with a release the build pin did not ask
+    // for. See [`embedded_release_verdict`] and [`select_cluster_compatible_install`].
+    if let Some(warning) = embedded_release_verdict(
+        BUILD_POSTGRES_PIN,
+        &settings.version,
+        read_cluster_major(&settings.data_dir).is_some() || cluster_initialized,
+    )? {
+        tracing::warn!("embedded Postgres: {warning}");
+    }
+    if let Some(req) = select_cluster_compatible_install(&settings)? {
+        tracing::warn!(
+            "embedded Postgres: this binary bundles PostgreSQL {} but the cluster at {} \
+             is major {}; using the already-installed release {req} instead",
+            settings.version,
+            settings.data_dir.display(),
+            read_cluster_major(&settings.data_dir)
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+        );
+        settings.version = req;
+    }
 
     // From here to a successful `start()`, this process owns no running
     // postmaster — so `handle` must never be *dropped*, only released. See
@@ -870,16 +1081,37 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
     // and never stop it at exit, orphaning a `postgres` process. That is
     // strictly better than killing a peer's database, and it self-heals — the
     // next boot attaches to that same cluster instead of fighting it.
-    let mut handle = PostgreSQL::new(settings);
-    if let Err(e) = handle.setup().await {
-        release_without_stopping(handle);
-        return Err(format!("embedded Postgres setup (initdb) failed: {e}"));
-    }
-    if let Err(e) = handle.start().await {
+    //
+    // The port came from binding port 0 and releasing it, so another process
+    // can take it before the postmaster binds it; the postmaster then exits at
+    // once and `pg_ctl` reports `could not start server`. Such a start is
+    // retried on a fresh port, up to [`START_ATTEMPTS`] in all, and ONLY when
+    // the attempt's own server-log lines say the bind failed — any other
+    // failure (a locked data dir, a bad config) is reported on the first try.
+    let start_log = data_dir.join(START_LOG);
+    let mut attempt = 1;
+    let (mut handle, url, port) = loop {
+        // Build the URL before `settings` is moved into `PostgreSQL::new`. The
+        // port and password are fixed on `settings` for this attempt, so the
+        // URL is stable for the lifetime of a server this attempt starts.
+        let url = settings.url(db_name);
+        let port = settings.port;
+        let settings_for_attach = settings.clone();
+
+        let mut handle = PostgreSQL::new(settings.clone());
+        if let Err(e) = handle.setup().await {
+            release_without_stopping(handle);
+            return Err(format!("embedded Postgres setup (initdb) failed: {e}"));
+        }
+        let written_before = log_len(&start_log);
+        let Err(e) = handle.start().await else {
+            break (handle, url, port);
+        };
+        let tail = log_tail(&start_log, written_before);
         // We may simply have lost the boot race: a peer that was `starting`
         // when we probed can be `ready` by now. One final attach attempt —
-        // still bounded, still no loop. Probe first, release unconditionally,
-        // and only then branch.
+        // still bounded. Probe first, release unconditionally, and only then
+        // branch.
         let winner = probe_running_cluster(&data_dir).await;
         release_without_stopping(handle);
         if let Some(port) = winner {
@@ -889,8 +1121,24 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
             );
             return attach_to_running(settings_for_attach, db_name, port).await;
         }
-        return Err(format!("embedded Postgres start failed: {e}"));
-    }
+        if attempt < START_ATTEMPTS && is_port_collision(&tail) {
+            if let Some(fresh) = free_loopback_port() {
+                tracing::warn!(
+                    port,
+                    fresh,
+                    attempt,
+                    "embedded Postgres could not bind its port (another process took it) — \
+                     retrying on a fresh port"
+                );
+                settings.port = fresh;
+                attempt += 1;
+                continue;
+            }
+        }
+        return Err(format!(
+            "embedded Postgres start failed: {e}; server log: {tail}"
+        ));
+    };
 
     // Past this point the server IS running and a peer may already have
     // attached to it (the attach window opens the moment the postmaster reports
@@ -987,6 +1235,11 @@ pub async fn bootstrap(data_root: PathBuf, db_name: &str) -> Result<ManagedPg, S
 /// is read from the file rather than written down here, where it went stale.
 const CANONICAL_SCHEMA: &str = include_str!("../schema.pg.sql.generated");
 
+/// The bundled canonical schema dump, exported for
+/// `database::pg::atlas_managed_provision`, which reads only its
+/// `atlas_managed` objects to create a table an older cluster lacks.
+pub static CANONICAL_SCHEMA_SQL: &str = CANONICAL_SCHEMA;
+
 /// How [`canonical_schema_sql`] renders the dump's `public.vector(N)` columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VectorColumns {
@@ -995,7 +1248,8 @@ enum VectorColumns {
     Bytea,
     /// A server that ships pgvector (an external test server opted into
     /// through the harness's `QONTINUI_TEST_PG_URL`): the dump's own column
-    /// types and indexes, with the extension created first. This is the one
+    /// types and indexes, except the trigram index both renderings drop, with
+    /// the extension created first. This is the one
     /// shape the transform cannot emulate, and the reason that opt-in exists.
     Native,
 }
@@ -1008,25 +1262,173 @@ enum VectorColumns {
 /// extension shipped with Postgres (unlike pgvector); the schema uses
 /// `public.gen_random_bytes()` / `digest()` in column DEFAULTs, which must exist
 /// before the CREATE TABLEs, and the dump does not emit the extension (the
-/// dev/CI Postgres already has it). [`VectorColumns`] decides the rest.
+/// dev/CI Postgres already has it).
+///
+/// Both renderings also drop every `gin_trgm_ops` index ([`is_trigram_index`]),
+/// and create every role the dump's policies and grants name, after the
+/// extensions and before any statement that names it ([`role_bootstrap_sql`]).
+/// [`VectorColumns`] decides the rest.
 fn canonical_schema_sql(vectors: VectorColumns) -> String {
-    let idempotent = CANONICAL_SCHEMA.replace("CREATE SCHEMA ", "CREATE SCHEMA IF NOT EXISTS ");
+    let roles = role_bootstrap_sql(CANONICAL_SCHEMA);
+    let idempotent: String = CANONICAL_SCHEMA
+        .replace("CREATE SCHEMA ", "CREATE SCHEMA IF NOT EXISTS ")
+        .lines()
+        .filter(|l| !is_trigram_index(l))
+        .collect::<Vec<_>>()
+        .join("\n");
     match vectors {
         VectorColumns::Bytea => {
             let body: String = idempotent
                 .replace("public.vector(384)", "bytea")
                 .replace("public.vector(512)", "bytea")
                 .lines()
-                .filter(|l| !l.contains("ivfflat") && !l.contains("public.vector_cosine_ops"))
+                .filter(|l| !is_pgvector_index(l))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n{body}")
+            format!("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n{roles}{body}")
         }
         VectorColumns::Native => format!(
             "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n\
-             CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n{idempotent}"
+             CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n{roles}{idempotent}"
         ),
     }
+}
+
+/// The `DO` blocks that create, idempotently and `NOLOGIN`, every role the
+/// schema names ([`referenced_roles`]), one per line, or nothing when it names
+/// none.
+///
+/// Roles are cluster-wide, so a `pg_dump` never emits them, yet a
+/// `CREATE POLICY … TO <role>` (qontinui-web's coord tenant RLS, for one) fails
+/// the whole single-batch apply on a fresh cluster with `role "…" does not
+/// exist (SQLSTATE 42704)`. A role that already exists is left alone, so a
+/// server whose administrator created it needs no `CREATEROLE`; a concurrent
+/// creator's win (`duplicate_object`) is not an error; and a connecting role
+/// that may not create a missing one fails the apply naming the role and the
+/// statement that would create it, rather than leaving the schema without
+/// its policies.
+fn role_bootstrap_sql(schema: &str) -> String {
+    referenced_roles(schema)
+        .iter()
+        .map(|role| {
+            let ident = sql_ident(role);
+            let literal = sql_literal(role);
+            let advice = sql_literal(&format!("CREATE ROLE {ident} NOLOGIN"));
+            format!(
+                "DO $qontinui_role$ BEGIN \
+                 IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = {literal}) THEN \
+                 CREATE ROLE {ident} NOLOGIN; \
+                 END IF; \
+                 EXCEPTION \
+                 WHEN duplicate_object THEN NULL; \
+                 WHEN insufficient_privilege THEN RAISE EXCEPTION \
+                 'the canonical schema names role %, which this server lacks, and the connecting \
+                 role may not create it (it needs CREATEROLE); create it first: %', {literal}, {advice} \
+                 USING ERRCODE = 'insufficient_privilege'; \
+                 END $qontinui_role$;\n"
+            )
+        })
+        .collect()
+}
+
+/// Every role the schema's statements name as a grantee, policy target or
+/// owner — `CREATE POLICY … TO <role>[, …]`, `GRANT … TO <role>[, …]`,
+/// `REVOKE … FROM <role>[, …]` and `ALTER … OWNER TO <role>` — deduplicated in
+/// first-seen order. The pseudo-roles `PUBLIC`, `CURRENT_USER`,
+/// `SESSION_USER` and `CURRENT_ROLE` are not roles and are left out. Unquoted
+/// names fold to lower case, as PostgreSQL folds them; quoted names are taken
+/// verbatim.
+fn referenced_roles(schema: &str) -> Vec<String> {
+    let mut roles: Vec<String> = Vec::new();
+    for line in schema.lines() {
+        let line = line.trim();
+        let list = if line.starts_with("CREATE POLICY ") {
+            // The role list precedes the policy's expressions, which may hold
+            // anything; cut them off before looking for ` TO `.
+            let head = cut_at_first(line, &[" USING ", " USING(", " WITH CHECK ", ";"]);
+            head.split_once(" TO ").map(|(_, roles)| roles)
+        } else if line.starts_with("GRANT ") {
+            let head = cut_at_first(line, &[" WITH ", " GRANTED BY ", ";"]);
+            head.rsplit_once(" TO ").map(|(_, roles)| roles)
+        } else if line.starts_with("REVOKE ") {
+            let head = cut_at_first(line, &[" GRANTED BY ", " CASCADE", " RESTRICT", ";"]);
+            head.rsplit_once(" FROM ").map(|(_, roles)| roles)
+        } else if line.starts_with("ALTER ") {
+            line.rsplit_once(" OWNER TO ")
+                .map(|(_, owner)| cut_at_first(owner, &[";"]))
+        } else {
+            None
+        };
+        for name in list.into_iter().flat_map(|l| l.split(',')) {
+            if let Some(role) = role_name(name) {
+                if !roles.contains(&role) {
+                    roles.push(role);
+                }
+            }
+        }
+    }
+    roles
+}
+
+/// `s` up to the earliest of `stops`, or all of it.
+fn cut_at_first<'a>(s: &'a str, stops: &[&str]) -> &'a str {
+    let end = stops
+        .iter()
+        .filter_map(|stop| s.find(stop))
+        .min()
+        .unwrap_or(s.len());
+    // `end` is where an ASCII stop begins, so always a char boundary.
+    s.get(..end).unwrap_or(s)
+}
+
+/// One entry of a role list as the role it names, or `None` for a
+/// pseudo-role or an empty entry.
+fn role_name(entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    if let Some(quoted) = entry
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return (!quoted.is_empty()).then(|| quoted.replace("\"\"", "\""));
+    }
+    let folded = entry.to_ascii_lowercase();
+    match folded.as_str() {
+        "" | "public" | "current_user" | "session_user" | "current_role" => None,
+        _ => Some(folded),
+    }
+}
+
+/// `name` as a quoted SQL identifier.
+fn sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// `value` as a SQL string literal.
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// A dump line that builds an index on pgvector's operator classes or access
+/// methods (`ivfflat`, and `hnsw` through `vector_cosine_ops`). Transform 2 of
+/// [`apply_canonical_schema`].
+fn is_pgvector_index(line: &str) -> bool {
+    line.contains("ivfflat") || line.contains("public.vector_cosine_ops")
+}
+
+/// A dump line that builds a `pg_trgm` index — today one,
+/// `ix_work_artifacts_slug_trgm` on `agent.work_artifacts`, which qontinui-web
+/// adds to serve the plan library's substring search over `slug`.
+///
+/// Dropped from BOTH renderings, because nothing in the runner reads it: no
+/// query under `src-tauri/queries/` and no SQL in `src-tauri/src` touches
+/// `agent.work_artifacts`, since the runner reaches the plan library over HTTP.
+/// Keeping it would make every server the schema is applied to carry `pg_trgm`.
+/// The bundled 18.6.0 linux-x86_64 archive does ship it, but no other
+/// platform's archive has been checked, and a missing extension fails the
+/// whole single-batch apply. The dump emits no `CREATE EXTENSION pg_trgm` line,
+/// so this index is the only trigram construct to drop.
+fn is_trigram_index(line: &str) -> bool {
+    line.contains("gin_trgm_ops")
 }
 
 /// Apply the bundled canonical schema to a freshly-created embedded database.
@@ -1047,9 +1449,11 @@ fn canonical_schema_sql(vectors: VectorColumns) -> String {
 ///      catches (they require pgvector and only accelerate similarity queries
 ///      the runner never issues).
 ///
+/// Both renderings also drop the `pg_trgm` indexes ([`is_trigram_index`]).
+///
 /// Applied whenever [`schema_applied`] reports the schema missing (fresh
 /// database, or a prior apply that crashed/rolled back).
-async fn apply_canonical_schema(url: &str) -> Result<(), String> {
+pub(crate) async fn apply_canonical_schema(url: &str) -> Result<(), String> {
     apply_schema_sql(
         url,
         &canonical_schema_sql(VectorColumns::Bytea),
@@ -1226,7 +1630,7 @@ mod tests {
     // ---- Bundled PostgreSQL release pin ----
 
     /// The exact requirement `POSTGRESQL_VERSION = "=X.Y.Z"` declares in
-    /// `src-tauri/.cargo/config.toml`, or `None` when no such line exists.
+    /// the repo-root `.cargo/config.toml`, or `None` when no such line exists.
     fn pinned_postgres_requirement(config_toml: &str) -> Option<&str> {
         config_toml.lines().find_map(|line| {
             let value = line
@@ -1250,8 +1654,8 @@ mod tests {
     /// release the pin no longer names.
     #[test]
     fn bundled_postgres_is_the_pinned_release() {
-        let pin = pinned_postgres_requirement(include_str!("../.cargo/config.toml"))
-            .expect("src-tauri/.cargo/config.toml must pin POSTGRESQL_VERSION = \"=X.Y.Z\"");
+        let pin = pinned_postgres_requirement(include_str!("../../.cargo/config.toml"))
+            .expect("the repo-root .cargo/config.toml must pin POSTGRESQL_VERSION = \"=X.Y.Z\"");
         assert!(
             pin.starts_with('=') && pin.matches('.').count() == 2,
             "POSTGRESQL_VERSION must be an exact `=X.Y.Z` requirement, got {pin:?}"
@@ -1263,6 +1667,104 @@ mod tests {
              POSTGRESQL_VERSION is set in the build environment (it overrides the \
              [env] pin), or a stale postgresql_embedded OUT_DIR survived a pin change: \
              run `node scripts/ci/purge-stale-bundled-postgres.mjs <target-dir>` and rebuild"
+        );
+    }
+
+    fn req(s: &str) -> postgresql_embedded::VersionReq {
+        postgresql_embedded::VersionReq::parse(s).unwrap()
+    }
+
+    fn ver(s: &str) -> postgresql_embedded::Version {
+        postgresql_embedded::Version::parse(s).unwrap()
+    }
+
+    /// The 2026-11-24 bcf4751a shape: the binary bundles 19.0.0, the cluster
+    /// is 18, and 18.6.0 is still extracted beside it. The runner must serve
+    /// the cluster with 18.6.0, never start 19 against it.
+    #[test]
+    fn a_cluster_of_another_major_is_served_by_its_installed_release() {
+        let picked = cluster_compatible_requirement(
+            18,
+            &req("=19.0.0"),
+            &[ver("19.0.0"), ver("18.5.0"), ver("18.6.0")],
+        )
+        .unwrap();
+        assert_eq!(picked, Some(req("=18.6.0")));
+    }
+
+    #[test]
+    fn a_cluster_of_another_major_with_no_matching_release_is_refused() {
+        let err =
+            cluster_compatible_requirement(18, &req("=19.0.0"), &[ver("19.0.0")]).unwrap_err();
+        assert!(err.contains("PostgreSQL 18"), "{err}");
+        assert!(err.contains("pg_upgrade"), "{err}");
+    }
+
+    #[test]
+    fn a_stale_embedded_release_of_another_major_never_initializes_a_cluster() {
+        assert!(embedded_release_verdict(Some("=18.6.0"), &req("=19.0.0"), false).is_err());
+        // An existing cluster is the major guard's job: warn only.
+        assert!(matches!(
+            embedded_release_verdict(Some("=18.6.0"), &req("=19.0.0"), true),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            embedded_release_verdict(Some("=18.6.0"), &req("=18.5.0"), false),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            embedded_release_verdict(None, &req("=19.0.0"), false),
+            Ok(Some(_))
+        ));
+        assert_eq!(
+            embedded_release_verdict(Some("=18.6.0"), &req("=18.6.0"), false),
+            Ok(None)
+        );
+    }
+
+    /// This build's compile-time pin is the one the repo-root config declares.
+    #[test]
+    fn the_compiled_pin_is_the_root_config_pin() {
+        assert_eq!(
+            BUILD_POSTGRES_PIN,
+            pinned_postgres_requirement(include_str!("../../.cargo/config.toml"))
+        );
+    }
+
+    #[test]
+    fn a_cluster_of_the_bundled_major_keeps_the_bundled_release() {
+        assert_eq!(
+            cluster_compatible_requirement(18, &req("=18.6.0"), &[ver("18.5.0")]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_cluster_major_and_installed_releases_are_read_from_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("pg-data");
+        let install = root.path().join("pg-install");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(install.join("18.6.0/bin")).unwrap();
+        std::fs::create_dir_all(install.join("19.0.0/bin")).unwrap();
+        // A dir with no bin/ is a half-extracted release, not an install.
+        std::fs::create_dir_all(install.join("17.0.0")).unwrap();
+        assert_eq!(read_cluster_major(&data), None);
+        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        assert_eq!(read_cluster_major(&data), Some(18));
+        let mut found = installed_releases(&install);
+        found.sort();
+        assert_eq!(found, vec![ver("18.6.0"), ver("19.0.0")]);
+
+        let settings = Settings {
+            installation_dir: install,
+            data_dir: data,
+            version: req("=19.0.0"),
+            ..Settings::default()
+        };
+        assert_eq!(
+            select_cluster_compatible_install(&settings).unwrap(),
+            Some(req("=18.6.0"))
         );
     }
 
@@ -1308,6 +1810,7 @@ mod tests {
             "USING ivfflat",
             "USING hnsw",
             "CREATE EXTENSION IF NOT EXISTS vector",
+            "gin_trgm_ops",
         ] {
             assert!(
                 !sql.contains(pgvector_only),
@@ -1348,10 +1851,130 @@ mod tests {
             sql.matches("public.vector_cosine_ops").count(),
             CANONICAL_SCHEMA.matches("public.vector_cosine_ops").count()
         );
+        assert!(
+            !sql.contains("gin_trgm_ops"),
+            "the native rendering still holds a pg_trgm index, so every external \
+             server would need pg_trgm"
+        );
         assert_eq!(
             create_table_lines(&sql),
             create_table_lines(CANONICAL_SCHEMA)
         );
+    }
+
+    /// Every line either filter drops is a whole single-line `CREATE INDEX`
+    /// statement. A filtered token on one line of a multi-line statement would
+    /// leave a dangling fragment, and one in a `COMMENT` would drop that
+    /// comment without anyone noticing. The test also fails if a filter drops
+    /// nothing, because then it is not filtering anything the dump holds.
+    #[test]
+    fn the_filters_drop_only_whole_create_index_statements() {
+        for (name, filter) in [
+            ("pgvector", is_pgvector_index as fn(&str) -> bool),
+            ("pg_trgm", is_trigram_index),
+        ] {
+            let dropped: Vec<&str> = CANONICAL_SCHEMA.lines().filter(|l| filter(l)).collect();
+            assert!(
+                !dropped.is_empty(),
+                "the {name} filter drops nothing from the dump"
+            );
+            for line in dropped {
+                assert!(
+                    line.starts_with("CREATE INDEX ") && line.ends_with(';'),
+                    "the {name} filter drops a line that is not a whole CREATE INDEX \
+                     statement: {line:?}"
+                );
+            }
+        }
+    }
+
+    // ---- The roles the schema names ----
+
+    const POLICY_LINE: &str = "CREATE POLICY coord_tenant_delete ON coord.findings FOR DELETE \
+         TO coord_tenant_preflight USING ((tenant_id = (NULLIF(current_setting('coord.tenant_id'::text, \
+         true), ''::text))::uuid));";
+
+    /// A policy's target role is read from its `TO` list, and nothing from the
+    /// expression after it.
+    #[test]
+    fn a_policys_role_is_extracted_from_its_to_list() {
+        assert_eq!(
+            referenced_roles(POLICY_LINE),
+            vec!["coord_tenant_preflight"]
+        );
+        assert_eq!(
+            referenced_roles(
+                "CREATE POLICY p ON s.t AS RESTRICTIVE FOR SELECT TO reader, \"Odd \"\"Name\"\"\" \
+                 USING ((a = 1));\nCREATE POLICY q ON s.t TO reader USING (true);"
+            ),
+            vec!["reader".to_string(), "Odd \"Name\"".to_string()]
+        );
+    }
+
+    /// Grants, revokes and owners name roles too.
+    #[test]
+    fn grants_revokes_and_owners_name_roles() {
+        assert_eq!(
+            referenced_roles(
+                "GRANT SELECT ON TABLE s.t TO app_ro WITH GRANT OPTION;\n\
+                 REVOKE ALL ON TABLE s.t FROM app_rw;\n\
+                 ALTER TABLE s.t OWNER TO app_owner;\n\
+                 -- GRANT SELECT ON TABLE s.t TO commented_out;"
+            ),
+            vec!["app_ro", "app_rw", "app_owner"]
+        );
+    }
+
+    /// `PUBLIC` and the current-user pseudo-roles are not roles to create.
+    #[test]
+    fn pseudo_roles_are_excluded() {
+        assert!(referenced_roles(
+            "CREATE POLICY p ON s.t TO PUBLIC USING (true);\n\
+             CREATE POLICY q ON s.t TO public, CURRENT_USER, session_user, CURRENT_ROLE USING (true);\n\
+             GRANT USAGE ON SCHEMA s TO PUBLIC;"
+        )
+        .is_empty());
+    }
+
+    /// A schema naming no role gets no role statement at all.
+    #[test]
+    fn no_roles_means_nothing_is_prepended() {
+        assert_eq!(
+            role_bootstrap_sql("CREATE TABLE s.t (id integer);\nCREATE INDEX i ON s.t (id);"),
+            ""
+        );
+    }
+
+    /// The role's `DO` block comes before the policy that names it, creates it
+    /// only if missing, quotes it, and turns a missing CREATEROLE into an error
+    /// that names the role.
+    #[test]
+    fn the_role_is_created_before_the_policy_that_names_it() {
+        let roles = role_bootstrap_sql(POLICY_LINE);
+        assert_eq!(roles.lines().count(), 1, "one DO block per role: {roles}");
+        assert!(roles.starts_with("DO $qontinui_role$ BEGIN"));
+        assert!(roles.contains("WHERE rolname = 'coord_tenant_preflight'"));
+        assert!(roles.contains("CREATE ROLE \"coord_tenant_preflight\" NOLOGIN;"));
+        assert!(roles.contains("WHEN duplicate_object THEN NULL;"));
+        assert!(roles.contains("needs CREATEROLE"));
+        let sql = format!("{roles}{POLICY_LINE}");
+        assert!(sql.find("CREATE ROLE").unwrap() < sql.find("CREATE POLICY").unwrap());
+
+        // In the real rendering every role the dump names is created after the
+        // extensions and before the dump's first statement.
+        for vectors in [VectorColumns::Bytea, VectorColumns::Native] {
+            let rendered = canonical_schema_sql(vectors);
+            let first_policy = rendered.find("CREATE POLICY ");
+            for role in referenced_roles(CANONICAL_SCHEMA) {
+                let create = rendered
+                    .find(&format!("CREATE ROLE {} NOLOGIN", sql_ident(&role)))
+                    .unwrap_or_else(|| panic!("{vectors:?} rendering never creates {role}"));
+                assert!(create > rendered.find("CREATE EXTENSION").unwrap());
+                if let Some(policy) = first_policy {
+                    assert!(create < policy, "{role} is created after a policy uses it");
+                }
+            }
+        }
     }
 
     // ---- Data-root isolation (manual-test-loop iter 18, item 2) ----
@@ -1842,6 +2465,47 @@ mod tests {
         // Restore the status line so the ordinary stop path sees a normal file.
         let _ = std::fs::write(&pid_path, original);
         stop(peer.handle).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A first start whose port another socket already holds — the window
+    /// between [`free_loopback_port`] releasing a port and the postmaster
+    /// binding it, which a busy test process hits — must retry on a fresh
+    /// port rather than fail the boot.
+    #[tokio::test]
+    async fn boot_whose_port_is_taken_retries_on_a_fresh_port() {
+        let _guard = PG_TEST_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "qr-embedded-pg-test-portretry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root); // clean any prior run
+
+        let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a squatter port");
+        let taken = squatter.local_addr().expect("squatter addr").port();
+
+        let managed = bootstrap_on_port(root.clone(), "qontinui_test5", Some(taken))
+            .await
+            .expect("a boot whose first port is taken must retry on a fresh one");
+        assert_ne!(
+            managed.handle.port(),
+            taken,
+            "the retry must have moved off the taken port"
+        );
+
+        let (client, conn) = connect_test_client(&managed.url).await;
+        let one: i32 = client
+            .query_one("SELECT 1", &[])
+            .await
+            .expect("trivial query on the retried boot")
+            .try_get(0)
+            .expect("SELECT 1");
+        assert_eq!(one, 1);
+        drop(client);
+        let _ = conn.await;
+
+        drop(squatter);
+        stop(managed.handle).await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

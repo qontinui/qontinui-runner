@@ -346,8 +346,9 @@ in the current branch's history with `git merge-base --is-ancestor 879c36bb4 HEA
 >   in that table's order (4, 3, 2, 1, 5, then 6). §5 "Settling case 1" below
 >   says which arm lets this skill write. When it reads arm 2 because
 >   `evidence_gaps` names a stale or never-observed citation, run
->   `coord_work_unit_refresh_citations(<stem>)` once and read again. That door
->   is the write-through read devices are granted for exactly this case. An
+>   `coord_work_unit_refresh_citations(<stem>)` once and read the `delivery` it
+>   returns (§5 "Settling case 1" says when that answer counts). That door is
+>   the write-through read devices are granted for exactly this case. An
 >   agent-minted (bootstrap) credential is refused it. That refusal leaves the
 >   arm-2 read standing as UNKNOWN. It is never a verdict, and never permission
 >   to write.
@@ -399,6 +400,24 @@ Based on the verification, place each plan in one of:
   approach landed). Cite the superseding artifact.
 - **OBSOLETE** — the work is no longer applicable (technology removed,
   feature cancelled, etc.). The body usually says so explicitly.
+
+  A plan whose route-around `History:` line owes work, or names an OPEN PR
+  in any of its `work products:`, `owed for`, `route-around opened as` or
+  `superseded successors:` segments, cannot take either terminal word until
+  status-guard rule 6 releases it.
+  This skill is the ONE executor of rule 6's two exits for these verdicts:
+  **inherit** for a `SUPERSEDED` plan whose superseding plan is non-terminal
+  (every open PR the line names moves to it as `owed for`, and this plan's
+  line names them in `route-around transferred to <stem>: …`), and **close** for `OBSOLETE`, or
+  for `SUPERSEDED` by landed work (a merged PR or a `SHIPPED` plan) with no
+  non-terminal plan to inherit the line, under
+  `git-operations` `an-obsolete-plans-owed-predecessor-is-closed`. Rule 6's
+  discharge and reclassify exits run first, and when a non-terminal inheritor
+  exists, inherit is the only exit and nothing is closed. Every other
+  writer, `/implement-plan` included, only holds and reports
+  `rule-6 exit available: run /verify-plan-status <stem>`. If neither exit
+  completes, write the `— partial` verdict stamp (the PARTIAL form in §5) and
+  report the hold.
 - **IN FLIGHT — guard held** — the plan is stamped `IN PROGRESS` and §5's
   conditional guard refused the overwrite (case 3, a live peer; or the
   unidentified default). This is a **refusal, not a verdict**: you did not
@@ -455,7 +474,7 @@ off-vocabulary statuses. The `<LW>` (lifecycle word) rule:
 - The `IN PROGRESS` guard below is unchanged: a guarded `IN PROGRESS` is never
   overwritten by either form.
 
-For SUPERSEDED / OBSOLETE: cite the replacement or the reason.
+For SUPERSEDED / OBSOLETE: cite the replacement or the reason, and, when the block still owes route-around work, the rule 6 exit you took (the inheritor stem, or the PRs you closed) or the hold you kept.
 
 **A SHIPPED verdict reads the plan's `## Done when` before it is written**
 (roster rule: `.claude/commands/_status-writers.md` → "The `Done when` rule").
@@ -529,7 +548,22 @@ and the body. Before writing your stamp:
    stamped `VETTED` and your verify pass found it still
    not started), include that in **one trailing line inside your
    new block**, prefixed `History:` or `Previously:`. Never as a
-   sibling blockquote.
+   sibling blockquote. The route-around `History:` line that item 4b carries is the one permitted
+   second `History:` line: keep it verbatim beside your trailing line (a
+   takeover trail included), never merged into it.
+4b. **Carry every route-around `History:` line verbatim**, whatever its head
+   (`adopted from …; work products: …; route-around owed`, `[adopted from …;
+   ][work products: …; ]route-around opened as <owner/repo>#P`, `inherited from <source stem>`,
+   `route-around discharged: …` or `route-around transferred to <stem>: …`)
+   and every segment it carries (`work products:`, `owed for`, `superseded successors:`,
+   `inherited from`, `route-around discharged:`, `prior art:`, `gates:`),
+   whatever
+   lifecycle word you write. A plan carries at most one such line: an
+   adopting run takes an inherited line as its own, and rule 6's inherit exit
+   inserts its segments into a line already there, each at its place in the
+   segment order (`/implement-plan` Step 4.5b item 5). It is the case-2c hand-off `/implement-plan`
+   Step 0.5's route-around check reads, so folding history is NOT optional
+   for it: dropping it strands the route-around. It is changed only by `/implement-plan` (its route-around check, and Step 4.5b item 5's transition, which rewrites the head and keeps every other segment, and Step 6), by this skill taking status-guard rule 6's exits (it is their one executor), or retired by status-guard rule 6.
 5. **Carry the `**Area:**`, `Initiative-Item:` and `Depends-On:`
    declarations.** If any block you are replacing (item 2 deletes every
    status-adjacent blockquote, not only the Status one) carries an
@@ -572,8 +606,8 @@ orthogonal finding in the body. Don't leave both.
 | VETTED/DRAFT — partial | some phases shipped, others open (lead word by the `<LW>` rule in §5) |
 | VETTED/DRAFT — not started | zero source evidence of any claim (lead word by the `<LW>` rule in §5) |
 | DRAFT — brainstorm | too vague to verify (## Rules) |
-| SUPERSEDED | a different approach landed; cite the replacement |
-| OBSOLETE | the work no longer applies |
+| SUPERSEDED | a different approach landed; cite the replacement (owed route-around work: rule 6's inherit or close exit first) |
+| OBSOLETE | the work no longer applies (owed route-around work: rule 6's close exit first) |
 
 This skill writes `VETTED` or `DRAFT` only as the carried lifecycle word
 of a partial / not-started verdict (and `DRAFT` for a brainstorm one; the `<LW>` rule in §5) — it never
@@ -599,7 +633,7 @@ the subsection after it is this skill's own disposition.
 > arm table and its evaluation order: `/vet-plan`, "`IN PROGRESS` is
 > CONDITIONALLY overwritable".)* Before this command writes, replaces,
 > downgrades or re-dates a plan's lifecycle stamp, read the stamp already there
-> and apply these five rules.
+> and apply these six rules.
 >
 > 1. **An `IN PROGRESS` stamp is a conditional STOP, not a value to replace.**
 >    It protects a live peer's in-flight work. Read the whole HEADLINE, not only
@@ -610,14 +644,24 @@ the subsection after it is this skill's own disposition.
 > 2. **The discriminator is the SESSION MARKER, not the token.** A marker that
 >    IS your own current session id is a resume: refresh the date and keep the
 >    trail, never take over. A marker that is a different session id is a LIVE
->    PEER unless you can positively verify that session died with zero work
->    products — transcript tail shows death (a death read on THIS device also
+>    PEER unless you can positively verify that session died — transcript
+>    tail shows death (a death read on THIS device also
 >    needs `bash <workspace-root>/qontinui-claude-config/scripts/lib/claude-successor.sh <sid>`
 >    to answer 1, and a 0 or 2 is a STOP; across machines, `/vet-plan`'s "Case
->    2 across machines" decides), its worktrees clean and 0 ahead of
->    `origin/main`, and no PRs and no branches for the plan — **or that it
->    delegated the plan to a hold gate whose continuation you are (the arm
->    table's case 2b)**. Only then adopt it and append your own marker.
+>    2 across machines" decides) — and that either **case 2** holds (its
+>    worktrees clean and 0 ahead of `origin/main` — a worktree that is not
+>    is a STOP that names it and `/adopt-wip` — and no PRs and no branches
+>    for the plan) or **case 2c, adopt by route-around**, holds (PRs or
+>    pushed branches exist, and every case-2c conjunct in `/vet-plan`'s arm
+>    table holds, among them: every open PR and bare pushed branch among them
+>    is that session's, or another session's whose death reads by the same
+>    test (a phase subagent is no exemption; a closed PR is prior art,
+>    whoever wrote it), no `WIP` / `UNPUSHED`
+>    checkout of that session holds work only on disk, and no open gate with
+>    an armed continuation holds the plan beyond conjunct 3's named
+>    exceptions) — **or that it delegated the plan to a hold gate whose
+>    continuation you are (the arm table's case 2b)**. Only then adopt it and
+>    append your own marker.
 > 3. **No marker, or one you cannot positively attribute, is the UNIDENTIFIED
 >    DEFAULT: STOP.** Not an overwrite, and not an adoption. Adoption is the
 >    earned branch; stopping is the fallback.
@@ -630,6 +674,98 @@ the subsection after it is this skill's own disposition.
 >    non-2xx, unparseable or carrying `merged_degraded_reason` leaves the
 >    stamp's meaning unestablished. Fall through to STOP, never to overwrite,
 >    and say the read was inconclusive.
+> 6. **Owed route-around work blocks a terminal word.** While the block
+>    carries a `route-around owed` or `… owed for …` `History:` line, never
+>    write `SHIPPED`, `SUPERSEDED` or `OBSOLETE`: write the non-terminal word
+>    your own rules allow (for `/verify-plan-status`, its `— partial` verdict
+>    stamp), keep the line verbatim, and report it. Two exits, each on evidence, and each
+>    rewrites ONLY the owed token, keeping the line's `adopted from …`,
+>    `prior art:` and `gates:` parts: a predecessor that is MERGED, or CLOSED
+>    after a successor carrying its content merged, is discharged (the token
+>    becomes `route-around discharged: <evidence>` once none is left owed);
+>    one that is CLOSED with no merged successor is reclassified from
+>    `owed for` into `prior art: <owner/repo>#N (closed)` and removed from
+>    `work products:`. Once nothing is left owed, the owed token is replaced
+>    by `route-around discharged: <evidence>` if any predecessor was
+>    discharged, and otherwise deleted; a discharged record that is not the
+>    line's head stands in the slot `/implement-plan` Step 4.5b item 5's one
+>    segment order fixes for it. **The PRs a route-around line names**
+>    are those in its `work products:`, `owed for`, `route-around opened as`
+>    and `superseded successors:` segments, never those in `prior art:` or a
+>    `route-around transferred to …` token. A line that owes nothing still
+>    holds one word: while any PR it names is OPEN, never write `SUPERSEDED`
+>    or `OBSOLETE`, because that open PR can still land the work the word
+>    calls dead. Two more exits release both holds for a plan whose verdict
+>    is `SUPERSEDED` or `OBSOLETE`. `/verify-plan-status` is the ONE writer
+>    that takes them; every other writer, `/implement-plan` included, keeps
+>    the hold and reports `rule-6 exit available: run /verify-plan-status <stem>`.
+>    Before either, run the two exits above over every PR the line names, so
+>    each merged or closed one is recorded as `route-around discharged:` or
+>    `prior art:` before any segment moves. Inherit comes first: when a
+>    non-terminal plan supersedes this one, Inherit is the only exit and
+>    nothing is closed, and if Inherit cannot finish, the hold stands.
+>    - **Inherit** (`SUPERSEDED`, with a non-terminal inheritor). The
+>      superseding plan must be non-terminal, must cite this plan, and must
+>      not be held `IN PROGRESS` by a LIVE or UNKNOWN other session (if it is,
+>      STOP and `coord_send_message` the holder naming the open PRs). Under
+>      `git-operations` `an-obsolete-plans-owed-predecessor-is-closed`, then
+>      re-check, exactly as Close does, that every OPEN PR the line names has
+>      no live owner: a LIVE or UNKNOWN owner on any of them, other than the
+>      session running this exit, means the hold stands, nothing moves, and
+>      the owner is named. Every
+>      OPEN PR the line names moves to it as `owed for`. If it carries no
+>      route-around line, land `History: inherited from <this stem>; owed for
+>      <owner/repo>#N[, …]` on it. If it already carries one, add only the
+>      moved PRs that line names in no segment yet (`work products:`, `owed
+>      for`, `route-around opened as`, `superseded successors:`) (or insert `; owed
+>      for <owner/repo>#N[, …]` right after its head) and, unless the line
+>      already carries it, insert `; inherited from <this stem>` after
+>      any `superseded successors:` segment. Both go before any `route-around
+>      discharged:` segment, `prior art:` and `gates:`, in the one segment
+>      order `/implement-plan` Step 4.5b item 5 fixes; never add a second line.
+>      Land it with `land-plan-stamp.sh --based-on <blob>` and read it back off
+>      `origin/main`. Only then rewrite this plan's line: every segment that
+>      names a moved PR, and the `route-around owed` token, are replaced by one
+>      token, `route-around transferred to <stem>: <owner/repo>#N[, …]`, where
+>      the first of them stood. Every other segment is kept (`adopted from …`,
+>      `inherited from …`, `route-around discharged: …`, `prior art:`,
+>      `gates:`), so the line no longer carries an owed token. If any step
+>      fails, the hold stands. A retry after a failed rewrite of this plan's
+>      line re-runs this exit only against the plan that already carries
+>      `inherited from <this stem>`, and only while that plan still meets
+>      every precondition above; its add step adds only the moved PRs that
+>      line names in no segment yet, so nothing is added twice. Otherwise
+>      the hold stands and is reported as above: while any plan carries
+>      `inherited from <this stem>`, neither Close nor an inherit to a
+>      different plan is taken, because that plan, or a plan it passed them
+>      to, may still owe the moved PRs.
+>    - **Close** (`OBSOLETE`, or `SUPERSEDED` by landed work — a merged PR or a
+>      `SHIPPED` plan — and no non-terminal plan inherits the line). Under `git-operations`
+>      `an-obsolete-plans-owed-predecessor-is-closed`, re-check at close time
+>      that every OPEN PR the line names has no live owner. A LIVE or UNKNOWN
+>      owner on any of them means the hold stands and nothing is closed.
+>      That includes a live adopter's own successor (`route-around opened as
+>      <owner/repo>#P`, owned by the session running this exit or by another
+>      LIVE session): the hold is intended, not stuck, and that adopter closes
+>      or finishes its own PR first.
+>      Otherwise close each with a comment naming the evidence and the death
+>      evidence and saying its branch is left untouched, and leave every
+>      branch untouched. Then dispose of every open gate anchored to a closed
+>      PR or whose predicate names one, `case-2c-close-predecessor` gates and
+>      the `pr_merged` gates they ride included: withdraw each that this
+>      session or a verified-dead author registered; for any other, or one
+>      whose withdraw is refused, cancel its continuation
+>      (`coord_cancel_continuation`); read every one back. The exit above then
+>      moves each closed owed PR into `prior art: <owner/repo>#N (closed)`; a
+>      closed PR in another segment stays as written and no longer holds. If
+>      any step fails before the first close, the hold stands. A close that
+>      is refused leaves that PR open, so the hold stands for it: record a
+>      finding, and still dispose of the gates of the PRs that did close.
+>      Once any PR is closed the hold can no longer be restored, so a gate
+>      that is neither withdrawn nor cancelled is not left silent: record a
+>      finding (`coord_post_finding`) naming its gate ids, and report those
+>      gates in the closeout as unretired, as `/implement-plan` Step 4.5b
+>      item 7 does.
 <!-- status-guard:end -->
 
 `IN PROGRESS` is the only lifecycle token whose overwrite is **load-bearing in
@@ -673,10 +809,11 @@ The cases map onto this skill's verbs:
 |---|---|
 | 0 — the marker **is your own** current session id | **Reachable, and not rare** — the marker names a *session*, not a command, and one session routinely runs `/implement-plan` (which stamps it) and later `/verify-plan-status`, directly or through `/pvi` or `/vet-imp`. There is no peer to protect here: **write the verified state freely**, naming the prior stamp as your own in the `History:` line. Evaluate this row FIRST — it is a positively attributed marker, so it must never fall to the unidentified default, which is defined by the absence of exactly that attribution. |
 | 1 — the work has **landed** (delivery arm 1) | The plan is closed in substance. Write **`SHIPPED`** — a state this skill owns — when your own evidence scan agrees. If it does **not** agree, that disagreement IS the finding (coord's delivery read says landed and your evidence scan does not; on the operator door, a `delivery:` drift subclass): report it and leave the block alone. Never resolve it by writing `NOT STARTED` or `PARTIAL` over the marker. **Deliberate divergence, do not "restore consistency":** `/vet-plan` case 1 says *refuse and route to closeout* because `/vet-plan` writes only `VETTED`. Writing `SHIPPED` here IS that closeout — §5's own closeout paragraph assigns the plan-file terminal status to whoever can write it ("always yours to write"), and `SHIPPED` is this skill's state. Flipping this row to "refuse" would delete the only path by which a landed plan ever gets closed. |
-| 2 — the stamping session is **dead with zero work products** (its transcript tail shows death, **and**, for a death read on this device, no live successor carries its id — `/vet-plan`'s successor void rule: `claude-successor.sh <sid>` answers 1, and a 0 or 2 is case 3 — **and** its worktrees are clean and 0 ahead of `origin/main`, **and** no PRs and no branches exist for the plan) | Free to write the verified state. Name both the prior marker and the death evidence in the `History:` line. |
+| 2 — the stamping session is **dead with zero work products** (its transcript tail shows death, **and**, for a death read on this device, no live successor carries its id — `/vet-plan`'s successor void rule: `claude-successor.sh <sid>` answers 1, and a 0 or 2 is case 3 — **and** its worktrees are clean and 0 ahead of `origin/main` — one that is not is a STOP naming it and `/adopt-wip` — **and** no PRs and no branches exist for the plan) | Free to write the verified state. Name both the prior marker and the death evidence in the `History:` line. |
 | 2b — **gate-delegated**: you are the cleared continuation of the hold gate G that the block's last `Held behind gate <full gate_id> (<predicate>; anchor <work_unit_id>)` line names (every `/vet-plan` case-2b conjunct read; the `anchor` token is parsed from the right) | Free to write the verified state. Name G and the prior marker, REPLACING the `Held behind gate` line with `History: adopted from <prior session id> via consumed hold <G full id>` — never keep it. |
-| 3 — a **live peer** (marker ≠ yours and neither case 2's nor case 2b's checks hold) | **Do not overwrite.** Leave `IN PROGRESS` standing and report the plan as *in flight — not verifiable this pass*. |
-| — **unidentified default**: no marker at all, or one you cannot positively attribute | **Do not overwrite**, exactly as case 3. An absent marker cannot reach case 2, because case 2's probes are keyed on a session id and there is none to probe. |
+| 2c — the stamping session is **dead and left pushed work products**: `/vet-plan`'s case 2c holds in full — every conjunct its arm table lists, read there rather than from a summary here (case 2's death test, PRs or pushed branches, and conjuncts 2-5) | Free to write the verified state, whatever lifecycle word it carries, subject to status-guard rule 6 (no terminal word over an owed line), and its `History:` line in `/vet-plan`'s exact grammar: `History: adopted from <prior sid> (case 2c, <death evidence>); work products: <owner/repo>#N[, …]; route-around owed[; prior art: <owner/repo>#N (closed) | <repo>:<branch>@<sha>[, …]]` (open PRs only after `work products:`; a closed-unmerged PR or a bare branch only after `prior art:`; with no open PR, no `route-around owed`). When the block already carries a route-around `History:` line (whole-list, partial, finished or inherited), write no second line: insert the newly found open PRs into THAT line as `; owed for <owner/repo>#N[, …]` at their slot in the one segment order (`/implement-plan` Step 4.5b item 5; a PR the line already names in any segment is not added again), and record `adopted from <prior sid> (case 2c, <death evidence>)` in the takeover trail line (single-stamp item 4) only. The `route-around owed` token is what `/implement-plan` Step 0.5's route-around check reads, under any lifecycle word. This skill implements nothing: it does not open, park or close any PR, and does not run `/implement-plan`'s "Case 2c route-around duties". |
+| 3 — a **live peer** (marker ≠ yours and neither case 2's, 2b's nor 2c's checks hold) | **Do not overwrite.** Leave `IN PROGRESS` standing and report the plan as *in flight — not verifiable this pass*. |
+| — **unidentified default**: no marker at all, or one you cannot positively attribute | **Do not overwrite**, exactly as case 3. An absent marker cannot reach case 2 or 2c, because their probes are keyed on a session id and there is none to probe. |
 
 **Settling case 1.** Case 1 is settled by the delivery read §3 names,
 `coord_work_unit_list_citations(<stem>).delivery`, for every principal. Read
@@ -692,10 +829,27 @@ sub-case. Arms 4 and 5 say the work has not landed. **None of them is case
 table's other rows (0, 2, 2b, 3 and the default) still decide on their own
 terms. One exception applies before you settle: an arm-2 read whose
 `evidence_gaps` names a stale or never-observed citation gets one
-`coord_work_unit_refresh_citations(<stem>)` and one re-read. The re-read's arm
-is the answer. On a device bound to more than one tenant, `/vet-plan` §0.25's
-per-tenant fold applies too, and a `FOUND` names the tenant that holds the
-delivered unit.
+`coord_work_unit_refresh_citations(<stem>)`, and the `delivery` that call
+returns is the re-read. Read it through the same arm table, and only with
+`refresh.refresh_errors` empty. **A gap-free `delivery` then counts under
+any `refresh.verdict_source`; a gap surviving anything but `refresh_pass` is
+UNKNOWN,** because no live read reached it. A call answered `skipped_cooldown`
+read nothing: wait out `cooldown_remaining_secs` and issue it again, which does
+not count against the once-per-pass limit below.
+
+Do not settle by reading `coord_work_unit_list_citations` after the refresh.
+The refresh pass retires a closed-never-merged citation with a live-read
+marker that coord's own source calls "per-pass and never persisted"
+(`crates/coord/src/work_unit_citation_refresh.rs`, the comment above the
+`reevaluate_one` call; finding `719f100a`), and the list door is a SELECT-only
+read of the persisted rows. A plan whose closed-unmerged
+citation no supersession declaration retires therefore goes on reading arm 2
+there with a `STALE cached row` gap, in the same second the refresh reports
+`shipped: true`, `evidence_complete: true`, `evidence_gaps: []`. Quote both
+reads in the `History:` line.
+
+On a device bound to more than one tenant, `/vet-plan` §0.25's per-tenant fold
+applies too, and a `FOUND` names the tenant that holds the delivered unit.
 
 An operator's `coord_query_delivery` verdict of `delivery:merged_but_unstamped`
 is a **lead, not case 1**. coord documents that drift class as a fact about
@@ -709,7 +863,8 @@ branches, not three**:
 
 - **You already issued the read** (§3 sent you there) — consume it,
   including any refresh and re-read §3 already ran. Do not issue a second
-  read, and run the refresh at most once per plan per pass.
+  read, and run the refresh at most once per plan per pass (a retry after
+  `skipped_cooldown` is not counted).
 - **You have NOT issued one.** Issue it now. This is the ordinary path: §3
   scopes its read to "before deciding a plan or PR has (or hasn't) landed",
   which a sweep may never have reached for this plan.
@@ -735,7 +890,9 @@ citations list names them): the landed one whose body carries a
 `Plan: … delivers: complete` marker. If you cannot identify it, write the line
 without the parenthetical rather than guess: `… phases_remaining [] corroborated by phases_complete_scope
 true (landed complete-scoped citation <repo>#<n>), no NO PHASE ATTRIBUTION
-gap)`. Then a later reader can check the verdict without re-deriving it.
+gap)`. Settled through a refresh, write `case 1: refresh <verdict_source> arm 1`
+instead, because the list door may go on reading arm 2. Then a later reader can
+check the verdict without re-deriving it.
 
 **UNKNOWN lands on the unidentified default (do not overwrite), never on "not
 started"** — `verification-and-evidence` `unknown-must-not-render-as-a-default`.
@@ -834,6 +991,7 @@ Each call prints exactly one verdict line — `LANDED <commit|unchanged> <blob>`
 `PROPOSED <pr-url|branch> <branch>` — and that line is the evidence the stamp is
 published. A non-zero exit means that stamp is **not** published: report it by
 path rather than counting it in the final report's totals.
+A `PROPOSED` stamp that declares supersession (its title ends `(supersedes #…)`, including a suffix you appended from `SUPERSEDES_SUFFIX`, or its body carries the `Supersedes (earlier stamps of this plan by this session)` line) obliges you to park each named predecessor and register its close, per `git-operations` `park-the-predecessor-while-its-successor-is-in-flight`.
 
 If the check fails, the plan directory is a plain folder: the stamped files on disk
 are the record, there is nothing to commit or push, and you must not create a repo to

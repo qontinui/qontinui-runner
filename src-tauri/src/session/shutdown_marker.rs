@@ -280,23 +280,51 @@ pub fn mark_teardown_complete(path: &Path) {
     write_marker(path, true, true);
 }
 
+/// Every marker write in this process holds this lock, so no two writers can
+/// interleave on the one `.json.tmp` path (a lost write, or a torn file the
+/// next boot reads as a crash). It also holds the marker paths this process
+/// has stamped `teardown_complete`. Within one process the marker only moves
+/// forward — running, then clean, then clean with the teardown complete — so a
+/// `mark_clean_shutdown` that lands after another door's
+/// `mark_teardown_complete` (a SIGTERM arriving while a window close's
+/// teardown finishes) is skipped instead of erasing the complete stamp.
+/// `mark_running` begins a process's own record and clears the path's entry.
+static WRITES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Best-effort atomic write. Failures are logged, not propagated — a marker
 /// we fail to persist simply degrades to "treated as unclean next boot",
 /// which is the safe direction.
 fn write_marker(path: &Path, clean: bool, teardown_complete: bool) {
+    let mut completed = WRITES.lock().unwrap_or_else(|p| p.into_inner());
+    let already_complete = completed.iter().any(|p| p == path);
+    if !clean {
+        completed.retain(|p| p != path);
+    } else if already_complete && !teardown_complete {
+        warn!(
+            path = %path.display(),
+            "shutdown_marker: the teardown is already stamped complete — a later clean-shutdown \
+             stamp would erase that, so it is skipped"
+        );
+        return;
+    }
     let marker = ShutdownMarker {
         clean,
         at: chrono::Utc::now().timestamp_millis(),
         teardown_complete,
     };
-    if let Err(e) = write_atomic(path, &marker) {
-        warn!(
+    match write_atomic(path, &marker) {
+        Ok(()) => {
+            if teardown_complete && !already_complete {
+                completed.push(path.to_path_buf());
+            }
+        }
+        Err(e) => warn!(
             error = %e,
             path = %path.display(),
             clean,
             teardown_complete,
             "shutdown_marker: write failed — marker not persisted"
-        );
+        ),
     }
 }
 
@@ -472,6 +500,62 @@ mod tests {
 
         std::fs::write(&path, b"{not valid json").unwrap();
         assert_eq!(describe_on_disk(&path), "absent or corrupt");
+    }
+
+    /// Within one process the marker only moves forward. A clean stamp that
+    /// lands after the teardown was stamped complete (a SIGTERM arriving while
+    /// another door's teardown finishes) must not erase `teardown_complete`;
+    /// the next process's `mark_running` starts a fresh record, whose own
+    /// clean stamp is written as usual.
+    #[test]
+    fn a_late_clean_stamp_never_erases_a_complete_teardown() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("last-shutdown.json");
+
+        mark_running(&path);
+        mark_clean_shutdown(&path);
+        mark_teardown_complete(&path);
+        mark_clean_shutdown(&path);
+        assert!(
+            describe_on_disk(&path).starts_with("clean=true teardown_complete=true at="),
+            "a late clean stamp erased the complete one: {}",
+            describe_on_disk(&path)
+        );
+
+        mark_running(&path);
+        assert!(describe_on_disk(&path).starts_with("clean=false teardown_complete=false at="));
+        mark_clean_shutdown(&path);
+        assert!(describe_on_disk(&path).starts_with("clean=true teardown_complete=false at="));
+    }
+
+    /// Concurrent writers (a signal watcher and another door's teardown) are
+    /// serialised: the marker always parses, ends at the furthest state any
+    /// writer reached, and no temp file is left behind.
+    #[test]
+    fn concurrent_marker_writers_never_tear_or_regress() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("last-shutdown.json");
+        mark_running(&path);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        if i % 2 == 0 {
+                            mark_clean_shutdown(path);
+                        } else {
+                            mark_teardown_complete(path);
+                        }
+                    }
+                });
+            }
+        });
+        let on_disk = describe_on_disk(&path);
+        assert!(
+            on_disk.starts_with("clean=true teardown_complete=true at="),
+            "after every writer finished: {on_disk}"
+        );
+        assert!(!path.with_extension("json.tmp").exists());
     }
 
     /// Replaces `marker_path_namespaces_by_port`, which pinned the OLD

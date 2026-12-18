@@ -36,7 +36,8 @@
 //! 3. looks like a reqwest builder chain (a `.send()` / `.json()` /
 //!    `.bearer_auth()` / … nearby),
 //!
-//! there must be **either** an `attach_device_auth` somewhere in the SAME
+//! there must be **either** an `attach_device_auth` (or the claim-door
+//! `attach_claim_auth`, see [`ROUTED_HELPERS`]) somewhere in the SAME
 //! STATEMENT ([`statement_start`]), **or** a
 //! `coord-auth-exempt(<kind>): <reason>` annotation in the comment block
 //! immediately above that statement ([`annotation_block`]).
@@ -118,6 +119,15 @@ const BUILDER_TOKENS: &[&str] = &[
     ".timeout(",
 ];
 
+/// The helpers that count as ROUTED: both resolve through `auth`'s counted
+/// core (`count_and_resolve_bearer`), so a write through either is inside the
+/// `DATA_PLANE_TOTAL` / `DATA_PLANE_AUTHED` readout. `attach_claim_auth`
+/// (`src/claim_auth.rs`) is the claim-door form: it presents device proof on
+/// every scope (plan `2026-10-15-main-merge-claims-are-takeable-by-any-caller`
+/// Phase 4a), and [`every_claim_write_presents_device_proof`] pins that every
+/// claim writer uses it.
+const ROUTED_HELPERS: &[&str] = &["attach_device_auth", "attach_claim_auth"];
+
 /// The marker an exemption annotation must carry.
 const EXEMPT_MARKER: &str = "coord-auth-exempt(";
 
@@ -168,6 +178,14 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str, usize)] = &[
     // is safe only because every caller is a path where the session definitively
     // did not spawn.
     ("agent_runtime.rs", "capability-token", 1),
+    // `spawn_exited_request`'s agent arm (plan
+    // `2026-10-21-a-silent-red-main-fixer-is-unobservable-and-its-page-has-no-consumer`
+    // Phase 4): the clean-exit report presents the agent's OWN coord JWT, which
+    // coord's reporter check accepts when the JWT's device_id is one of the
+    // allocation's devices (as the launching device is), so the exit row is
+    // recorded verified even where the default binding is not that device.
+    // Its device-token fallback arm is the `session-noop` 7 -> 8 below.
+    ("agent_runtime.rs", "agent-jwt", 1),
     ("agent_token/mod.rs", "agent-jwt", 1),
     ("bin/qontinui_cli.rs", "not-coord", 1),
     // ops lane (plan 2026-10-19 Phase 4): the result POST is authorised by the
@@ -208,7 +226,6 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str, usize)] = &[
     ("mcp/device_jwt_refresher.rs", "bootstrap", 1),
     ("mcp/device_jwt_refresher.rs", "not-coord", 1),
     ("mcp/device_jwt_refresher.rs", "self-refresh", 2),
-    ("mcp/session_compliance.rs", "device-jwt-required", 1),
     ("mcp/session_message_poller.rs", "device-jwt-required", 2),
     // 3 -> 4 on 2026-09-13: the Phase-2 drift-finding POST in
     // `post_coord_mcp_drift_finding` (plan
@@ -248,6 +265,9 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str, usize)] = &[
     // when there is none: coord's ingest 403s any other credential, so the
     // fail-soft defaulting helper (which would send anonymously) is wrong here.
     ("session/census.rs", "device-jwt-required", 1),
+    // finish_net_retire's gate withdraw/continuation-cancel POST (plan
+    // 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net).
+    ("session/finish_net_retire.rs", "device-jwt-required", 1),
     // The session-identity reporter's POST to coord's
     // /coord/session-identity/:device_id (plan
     // `2026-10-19-session-lookup-by-name-shows-claude-account-in-web` Phase 2).
@@ -312,6 +332,14 @@ const CFG_TEST_BRACE_WINDOW: usize = 1;
     reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
 )]
 fn cfg_test_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+    // A whole-file test module — `extract-rust-test-modules.py` moves an inline
+    // `#[cfg(test)] mod tests { .. }` to `foo/tests.rs` and opens it with
+    // `#![cfg(test)]` precisely so source scans like this one can still tell it
+    // is test code. Its first code line is that inner attribute; the whole file
+    // is then one test range.
+    if is_whole_file_test_module(lines) {
+        return vec![(0, lines.len().saturating_sub(1))];
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -369,9 +397,10 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Join `lines[lo..=hi]` with comments removed, so prose can never satisfy a
 /// code-level check. Line comments are dropped whole; a trailing `//` truncates
-/// its line. Truncating at `//` inside a URL literal is harmless here: the only
-/// token looked for is `attach_device_auth`, which in a wrapped call always
-/// precedes the URL.
+/// its line. Truncating at `//` inside a URL literal is harmless for every
+/// token this file looks for — `attach_device_auth`, the `coord-*` annotation
+/// markers, and the `TenantScope::` constructor spellings — because in a
+/// wrapped call each of them precedes the URL.
 fn code_only(lines: &[&str], lo: usize, hi: usize) -> String {
     lines[lo..=hi]
         .iter()
@@ -385,6 +414,40 @@ fn code_only(lines: &[&str], lo: usize, hi: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// True iff the file's first non-comment, non-empty line is `#![cfg(test)]` —
+/// the whole file compiles only under test. Comment-stripped, so prose quoting
+/// the attribute never opens it.
+fn is_whole_file_test_module(lines: &[&str]) -> bool {
+    (0..lines.len())
+        .map(|i| code_only(lines, i, i))
+        .find(|code| !code.trim().is_empty())
+        .is_some_and(|code| code.trim() == "#![cfg(test)]")
+}
+
+#[test]
+fn a_whole_file_test_module_is_one_test_range() {
+    let extracted = [
+        "//! Tests for foo.",
+        "",
+        "#![cfg(test)]",
+        "",
+        "fn t() {",
+        "    client.post(url);",
+        "}",
+    ];
+    assert_eq!(cfg_test_ranges(&extracted), vec![(0, extracted.len() - 1)]);
+    // Prose quoting the attribute, or the attribute anywhere but first, is not one.
+    let quoted = [
+        "// #![cfg(test)] is what the codemod writes",
+        "fn prod() {",
+        "    client.post(url);",
+        "}",
+    ];
+    assert!(!is_whole_file_test_module(&quoted));
+    let late = ["fn prod() {}", "#![cfg(test)]"];
+    assert!(!is_whole_file_test_module(&late));
 }
 
 /// The contiguous comment block immediately above the statement containing the
@@ -544,7 +607,8 @@ fn every_coord_write_is_authenticated_or_annotated() {
             // counts as routed rather than exempt, `EXPECTED_EXEMPTIONS` never
             // changes and the equality below, the main anti-drift device, never
             // fires. That is precisely "a new writer joins the gap silently".
-            if code_only(&lines, stmt_start, i).contains("attach_device_auth") {
+            let stmt = code_only(&lines, stmt_start, i);
+            if ROUTED_HELPERS.iter().any(|h| stmt.contains(h)) {
                 routed += 1;
                 continue;
             }
@@ -874,11 +938,25 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
     // sparse-to-derive-a-terminal-state Phase 4) — POST /agents/{agent_id}/session;
     // coord resolves the tenant from the allocation's own rows (like post_log); route
     // and its reporter_owns_allocation check land in qontinui-coord#2746.
-    ("agent_runtime.rs", "session-noop", 7),
+    // 8th: `spawn_exited_request`'s device-token fallback arm (plan
+    // 2026-10-21-a-silent-red-main-fixer-is-unobservable-and-its-page-has-no-consumer
+    // Phase 4) — POST /agents/{agent_id}/spawn-exited; coord resolves and persists
+    // the tenant from the path agent_id, like its spawn-failed sibling.
+    ("agent_runtime.rs", "session-noop", 8),
+    // The agent-launch replay backstop (plan
+    // 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded
+    // Phase 1.3): `GET /coord/agents/pending-launches` (device: the ledger rows
+    // are keyed by target_device_id and coord answers from the bearer's own
+    // device, with nothing named in the request) and `POST
+    // /coord/agents/launches/{agent_id}/consumed` (session-noop: the path
+    // agent_id is the whole key, as for spawn-complete).
+    ("agent_runtime/pending_launches.rs", "device", 1),
+    ("agent_runtime/pending_launches.rs", "session-noop", 1),
     ("agent_worktree/edit_effect_loop.rs", "session-noop", 1),
     ("claude_session/spawn_preconditions.rs", "device", 1),
     ("claude_session/trust_gate.rs", "device", 1),
     ("commands/ai_settings.rs", "device", 1),
+    ("commands/tenant.rs", "device", 1),
     ("commands/claims.rs", "session-noop", 1),
     // `GET /coord/devices/me/drain` (plan
     // `2026-09-13-drained-runner-never-reaches-idle`): `me` resolves to the
@@ -1036,9 +1114,16 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
 /// artifact-keyed posture as its parent's forwards and the same E3 open
 /// question — web derives `organization_id` from the device principal. So
 /// `work-owed` 8 -> 9.
+///
+/// Plan `2026-10-21-a-silent-red-main-fixer-is-unobservable-and-its-page-has-no-consumer`
+/// Phase 4 added `agent_runtime`'s `spawn-exited` clean-exit report. Its
+/// device-token fallback arm is `session-noop` for the same reason as its
+/// `spawn-failed` sibling: keyed by the path `agent_id`, the tenant resolved
+/// server-side. So `session-noop` 12 -> 13 (main's 12 already counts
+/// `agent_runtime/pending_launches.rs`'s consumed ack).
 const EXPECTED_TENANT_SCOPE_TOTALS: &[(&str, usize)] = &[
-    ("device", 22),
-    ("session-noop", 11),
+    ("device", 24),
+    ("session-noop", 13),
     ("session-owed", 0),
     ("work-owed", 9),
     ("escalated", 1),
@@ -1199,8 +1284,8 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
         "every scanned defaulting call site should have been classified"
     );
     assert_eq!(
-        sites, 43,
-        "expected 43 defaulting call sites — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
+        sites, 47,
+        "expected 47 defaulting call sites (+1 over 46: commands/tenant.rs get_tenant_slugs, the device-scoped tenant-binding read behind /spawn-ai tenant names). Earlier history: 46 — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
          session-scoped ones Phase 5 moved onto the tenant-STATING seam (52 - 12 = 40), plus 1 \
          new work-owed defaulting call site (mcp/plan_library.rs's upstream_get_raw, the \
          body-export forward, which shares upstream_get's qontinui-web base and its \
@@ -1260,12 +1345,414 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
          2026-10-10-small-followups-are-recorded-but-nothing-burns-them-down Phase 4 then \
          added mcp/plan_library/followups.rs's single `forward` (work-owed: the follow-up \
          family's five qontinui-web routes, the same session-less posture as its parent's \
-         forwards): 42 + 1 = 43. \
-         Found {sites}. A change here \
+         forwards): 42 + 1 = 43. Plan \
+         2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded \
+         Phase 1.3 then added agent_runtime/pending_launches.rs's launch-ledger replay pull \
+         (device) and its consumed ack (session-noop): 43 + 2 = 45. Plan \
+         2026-10-21-a-silent-red-main-fixer-is-unobservable-and-its-page-has-no-consumer \
+         Phase 4 then added agent_runtime's spawn_exited_request device-token fallback (POST \
+         /agents/{{agent_id}}/spawn-exited, session-noop, the spawn-failed sibling's posture): \
+         45 to 46. Found {sites}. A change here \
          is fine — it just has \
          to be deliberate. It goes DOWN when a site adopts \
          `attach_device_auth_for(.., TenantScope)`, and UP only when someone adds a new \
          defaulting caller, which is the event this number exists to make visible."
+    );
+}
+
+// ============================================================================
+// A DECLARED tenant may only be one this device can PRESENT.
+//
+// `repo_tenant::scope_from_lookup` closed this for a repo-derived tenant and
+// `TenantScope::for_bound_device_default` for the `machine.json` default: both
+// answer `Owned(t)` only when `auth::device_holds_usable_binding(t)` holds —
+// the exact predicate `select_scoped_bearer_lazy` applies to `Owned`. The same
+// class was still open on the SESSION carrier: `session::stamp_session_tenant`
+// fills `intent.tenant_id` from the spawn input or the device default with no
+// binding check, and that value reached request bodies at ~10 sites. A body
+// could therefore name a tenant while the bearer lookup found no slot for it
+// and the request went out UNAUTHENTICATED — rows injected into a tenant this
+// device cannot present.
+//
+// The fix is one gate (`TenantScope::backed_by`) behind two constructors. This
+// test is what stops a FUTURE site from resolving a body tenant around it: every
+// ungated construction in production code is pinned per file, with the reason it
+// is allowed, so a new one fails until someone writes it down.
+//
+// WHAT IT DOES NOT PROVE, stated so nobody reads more into a green run: it is a
+// lexical census, not a dataflow check. It cannot prove that a scope built by a
+// gated constructor is the same value later handed to `declared_tenant()`, and a
+// site that is listed here for a bearer-only reason is trusted not to grow a
+// body tenant later. It catches the event that actually recurs — a new call site
+// reaching for the ungated constructor — and says nothing stronger.
+// ============================================================================
+
+/// The gated constructors: `Owned` only for a tenant this device can present.
+const GATED_CONSTRUCTORS: &[&str] = &[
+    "TenantScope::for_bound_session(",
+    "TenantScope::for_bound_device_default(",
+];
+
+/// Where the gate is REACHED, per file, excluding `auth.rs`.
+///
+/// Pinned per file rather than asserted as "appears at least once", because
+/// `for_bound_device_default` also occurs INSIDE `auth.rs` (in
+/// `or_device_default_with_count`). A presence-only check therefore stayed green
+/// with both real call sites deleted — the exact vacuity this test exists to
+/// prevent. `auth.rs` is excluded for the same reason it is a special row in the
+/// ungated table: it is the type's own module, and its internal use says nothing
+/// about whether any CALLER is gated.
+const EXPECTED_GATED_SITES: &[(&str, usize)] = &[
+    ("agent_worktree/census.rs", 1),
+    ("agent_worktree/mod.rs", 1),
+    ("fleet.rs", 1),
+    ("fleet/status_report.rs", 1),
+    // The credential-health publish: gated since it declares `tenant_id` on its
+    // body. An unusable default resolves `Unresolved` and the publish still
+    // runs, unauthenticated and declaring nothing, so a dead slot is still
+    // reported (and so re-minted).
+    ("mcp/device_jwt_refresher.rs", 1),
+    ("session/coord_sync.rs", 2),
+    ("session/handoff.rs", 1),
+    ("session/mod.rs", 1),
+    ("session/respawn.rs", 1),
+    ("session_attribution.rs", 1),
+];
+
+/// The ungated spellings. `Owned(` is included deliberately — hand-building the
+/// variant bypasses both constructors, which is the easiest way to reintroduce
+/// the defect without touching either of them.
+const UNGATED_CONSTRUCTORS: &[&str] = &[
+    "TenantScope::for_session(",
+    "TenantScope::for_device_default(",
+    "TenantScope::Owned(",
+];
+
+/// Per-file ungated construction in PRODUCTION code, with the reason each file
+/// is allowed to do it. A hand-reviewed list of EXCEPTIONS, not an inventory of
+/// call sites: it should change whenever an exception does.
+///
+/// The reason column is the point. "Bearer-only" means the request body carries
+/// no tenant field at all, so there is nothing to declare and the D2 degrade
+/// already decides the credential; those are the sites for which gating would
+/// change behaviour without closing anything.
+const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
+    (
+        "auth.rs",
+        5,
+        "the type's OWN module: the two ungated constructors, `backed_by`'s \
+         `Owned` arm, `declared_tenant`'s, and the bearer selector's. Gating the \
+         gate would be circular.",
+    ),
+    (
+        "bin/qontinui_profile.rs",
+        1,
+        "the operator NAMES the tenant on argv, so the CLI asserts it rather \
+         than inferring it, and coord derives the row from the verified \
+         principal either way.",
+    ),
+    (
+        "claude_session/pane_row_owner.rs",
+        1,
+        "a match PATTERN: `tenant_from_scope` maps an already-gated registry \
+         scope onto the pane row's `NewSessionTenant`. It builds no scope.",
+    ),
+    (
+        "commands/fleet_sessions.rs",
+        3,
+        "the fleet-sessions READ: an operator-named tenant `Owned` only after \
+         `validate_spawn_tenant` admits it, the session authority's own answer, \
+         and `scope_tenant`'s match pattern. GET-only; no body declares a tenant.",
+    ),
+    (
+        "commands/session_info.rs",
+        1,
+        "a match PATTERN, not a construction: `project_tenancy` reads a session's \
+         scope into the read-only tenancy report. Nothing it builds reaches a \
+         wire body.",
+    ),
+    (
+        "coord_outside_observer.rs",
+        1,
+        "the outside observer's `/mcp` probe: a `tools/call` of `WORKERS_TOOL` \
+         with empty arguments, whose body carries no tenant; the pinned tenant \
+         only selects the bearer it presents.",
+    ),
+    (
+        "egress.rs",
+        1,
+        "a match PATTERN: `SessionScope::from` converts an already-resolved \
+         scope into the egress verdict's key. It builds no request.",
+    ),
+    (
+        "fleet.rs",
+        1,
+        "`bearer_scope`, the register heartbeat's bearer. KNOWN GAP, not a \
+         bearer-only site: that heartbeat's body DOES declare \
+         `bindings.default_tenant`, with the bearer taken from the same binding \
+         set but not gated by `device_holds_usable_binding` — a dead default \
+         slot sends it unauthenticated under that id. Unchanged from main; \
+         tracked as a follow-up to resolve it through \
+         `for_bound_device_default` (finding on qontinui-runner fleet \
+         heartbeat body tenant).",
+    ),
+    (
+        "looping_agent_coord.rs",
+        1,
+        "the lease-holder LOOKUP: a GET whose tenant is the caller's own \
+         parameter and selects only the bearer. Nothing is declared on a body.",
+    ),
+    (
+        "mcp/policy_tenant.rs",
+        2,
+        "the policy READ: `fetch_target`'s owned arm selects the bearer for a \
+         GET, and `registry_leg` is a match PATTERN over the gated \
+         `session_tenant_scope`. No body carries a tenant.",
+    ),
+    (
+        "mcp/session_repository.rs",
+        1,
+        "a READ whose tenant is the caller's own query parameter, not an \
+         inferred one. Nothing is declared on a wire body.",
+    ),
+    (
+        "repo_detection.rs",
+        3,
+        "the lib->bin `TenantScope` rebadge (a conversion of an already-resolved \
+         scope, not a resolution — its `Owned` arm names the spelling twice on \
+         one line, which is why this scan counts MATCHES), and one register \
+         whose body deliberately carries no tenant field.",
+    ),
+    (
+        "repo_tenant.rs",
+        2,
+        "the repo gate ITSELF: `scope_from_lookup` answers `Owned` only inside \
+         its own `device_is_bound_to` arms — the single owner, and the one \
+         presentable owner among several.",
+    ),
+    (
+        "session/coord_sync.rs",
+        3,
+        "`probe_resume` — bearer-only; its body is `{state, heartbeat}` and \
+         carries no tenant. The module's two body-bearing resolvers \
+         (`record_session_tenant`, `session_tenant_by_id`) are gated. The other \
+         two are match PATTERNS in `gate_create_body_tenant`, which keep a \
+         declaration only when the scope already `Owned` it.",
+    ),
+    (
+        "session/mod.rs",
+        1,
+        "the output pipe's scope — bearer-only; `POST /sessions/:id/output` \
+         carries no tenant field. The registry accessor `tenant_scope_of` is \
+         gated, and it is what every body-declaring consumer reads.",
+    ),
+    (
+        "session_archive/push.rs",
+        1,
+        "qontinui-web derives `organization_id` from the verified bearer and \
+         refuses an unauthenticated request, so an unbacked declaration there is \
+         REJECTED rather than injected — the opposite of coord's body-derived \
+         routes.",
+    ),
+];
+
+#[test]
+fn every_ungated_tenant_scope_construction_is_a_reviewed_exception() {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    files.sort();
+
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("path under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let body = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lines: Vec<&str> = body.lines().collect();
+        let test_ranges = cfg_test_ranges(&lines);
+
+        for i in 0..lines.len() {
+            if test_ranges.iter().any(|(a, b)| i >= *a && i <= *b) {
+                continue;
+            }
+            // Comment-stripped: prose naming a constructor must never score as
+            // a construction, the same rule every other scan in this file uses.
+            // Count MATCHES, not lines: `repo_detection.rs`'s rebadge arm
+            // already puts two `TenantScope::Owned(` on one line, so a
+            // per-line count would hide a second construction appended to an
+            // existing matching line.
+            let code = code_only(&lines, i, i);
+            let hits: usize = UNGATED_CONSTRUCTORS
+                .iter()
+                .map(|m| code.matches(m).count())
+                .sum();
+            if hits > 0 {
+                *found.entry(rel.clone()).or_default() += hits;
+            }
+        }
+    }
+
+    let expected: BTreeMap<&str, usize> = EXPECTED_UNGATED_SITES
+        .iter()
+        .map(|(f, n, _)| (*f, *n))
+        .collect();
+
+    for (file, got) in &found {
+        match expected.get(file.as_str()) {
+            Some(want) => assert_eq!(
+                got, want,
+                "{file}: {got} ungated `TenantScope` construction(s), expected {want}. A NEW one \
+                 must either resolve through a gated constructor \
+                 (`TenantScope::for_bound_session` / `for_bound_device_default`, which answer \
+                 `Owned` only when `auth::device_holds_usable_binding` holds) or be added to \
+                 EXPECTED_UNGATED_SITES with the reason it cannot."
+            ),
+            None => panic!(
+                "{file} constructs a `TenantScope` through an UNGATED constructor ({got} \
+                 site(s)) and is not a reviewed exception.\n\nIf this site puts the tenant \
+                 into a REQUEST BODY, it must resolve through \
+                 `TenantScope::for_bound_session(..)` or \
+                 `TenantScope::for_bound_device_default(..)` — otherwise the body can declare \
+                 a tenant the bearer lookup will not back, and the write goes out \
+                 unauthenticated under that id. If the route carries no tenant field (the \
+                 scope only selects a credential), add a row to EXPECTED_UNGATED_SITES saying \
+                 so."
+            ),
+        }
+    }
+
+    for (file, want, why) in EXPECTED_UNGATED_SITES {
+        let got = found.get(*file).copied().unwrap_or(0);
+        assert_eq!(
+            got, *want,
+            "EXPECTED_UNGATED_SITES says {file} has {want} ungated construction(s) ({why}), \
+             found {got}. If a change legitimately removed one, lower the row in the SAME \
+             commit — an exception list that is not watched is not a list."
+        );
+    }
+
+    let total: usize = found.values().sum();
+    assert_eq!(
+        total, 28,
+        "expected 28 ungated `TenantScope` spellings in production code — 5 in auth.rs \
+         (the type's own module) and 23 reviewed exceptions, every one of them a route whose \
+         body carries no tenant, a caller-named read, a gate's own internals, or a match \
+         pattern over an already-resolved scope. Found \
+         {total}. It goes DOWN when a site adopts a gated \
+         constructor, and UP only when a new ungated resolution ships, which is the event \
+         this number exists to make visible."
+    );
+}
+
+/// The gate must actually be REACHED. Without this, deleting every
+/// `for_bound_*` call would leave the census above green — nothing ungated was
+/// added, so nothing would fail — while the defect was fully reopened.
+#[test]
+fn the_gated_constructors_are_used_in_production_code() {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    files.sort();
+
+    let mut gated_files: BTreeMap<String, usize> = BTreeMap::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("path under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let body = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lines: Vec<&str> = body.lines().collect();
+        let test_ranges = cfg_test_ranges(&lines);
+        for i in 0..lines.len() {
+            if test_ranges.iter().any(|(a, b)| i >= *a && i <= *b) {
+                continue;
+            }
+            // `auth.rs` is the type's own module: its internal
+            // `for_bound_device_default` call says nothing about callers.
+            if rel == "auth.rs" {
+                continue;
+            }
+            let code = code_only(&lines, i, i);
+            let hits: usize = GATED_CONSTRUCTORS
+                .iter()
+                .map(|m| code.matches(m).count())
+                .sum();
+            if hits > 0 {
+                *gated_files.entry(rel.clone()).or_default() += hits;
+            }
+        }
+    }
+
+    let expected: BTreeMap<&str, usize> = EXPECTED_GATED_SITES.iter().copied().collect();
+    for (file, want) in &expected {
+        let got = gated_files.get(*file).copied().unwrap_or(0);
+        assert_eq!(
+            got, *want,
+            "{file} reaches a gated constructor {got} time(s), expected {want}. A site that \
+             stopped being gated puts its session's stamped tenant back on the wire unchecked \
+             — the defect this PR closed. If a site legitimately moved, update \
+             EXPECTED_GATED_SITES in the SAME commit."
+        );
+    }
+    for (file, got) in &gated_files {
+        assert!(
+            expected.contains_key(file.as_str()),
+            "{file} now reaches a gated constructor ({got} time(s)) and is not in \
+             EXPECTED_GATED_SITES — welcome, but add the row so the count is watched"
+        );
+    }
+
+    // The session carrier is the one this closed; its choke point is the
+    // registry accessor every body-declaring consumer reads.
+    assert!(
+        gated_files.contains_key("session/mod.rs"),
+        "session/mod.rs no longer calls a gated constructor — `tenant_scope_of` is the \
+         accessor ~10 body-declaring sites resolve through, so an ungated one there reopens \
+         all of them at once"
+    );
+}
+
+/// The PRODUCTION wiring of the gate, pinned lexically.
+///
+/// `CoordSync::new_for_test` answers "every tenant is presentable", which is
+/// right for the plumbing tests and would be catastrophic as a production
+/// default — and **no test would notice the swap**: the unit tests inject their
+/// own predicate, and the two scans above count only the `for_bound_*`
+/// spellings, which a permissive predicate leaves untouched. The gate would be
+/// reachable, gated, and permanently open. So assert the real predicate is what
+/// the drain path is constructed with.
+#[test]
+fn the_drain_path_wires_the_real_binding_predicate() {
+    let path = src_root().join("session/coord_sync.rs");
+    let body = fs::read_to_string(&path).expect("read session/coord_sync.rs");
+    let lines: Vec<&str> = body.lines().collect();
+    let test_ranges = cfg_test_ranges(&lines);
+
+    let mut wired = 0usize;
+    for i in 0..lines.len() {
+        if test_ranges.iter().any(|(a, b)| i >= *a && i <= *b) {
+            continue;
+        }
+        // `device_holds_usable_binding` is a prefix of the `_cached` spelling,
+        // so either real predicate satisfies this; a test stub does not.
+        if code_only(&lines, i, i)
+            .contains("binding_check: crate::auth::device_holds_usable_binding")
+        {
+            wired += 1;
+        }
+    }
+
+    assert_eq!(
+        wired, 1,
+        "session/coord_sync.rs must wire `binding_check` to the REAL predicate exactly once in \
+         production code (found {wired}). A permissive predicate here — the value \
+         `new_for_test` uses — leaves every test green while the gate never fires: the unit \
+         tests inject their own, and the census scans count constructor spellings, not the \
+         predicate handed to them."
     );
 }
 
@@ -1415,3 +1902,219 @@ fn a_body_that_declares_a_tenant_never_asserts_device_scope() {
 /// contradiction that is not one — a false positive here would be worse than a
 /// miss, because it would train readers to suppress the check.
 const BODY_LOOKBACK: usize = 12;
+
+// ---------------------------------------------------------------------------
+// Claim writes present device proof
+// ---------------------------------------------------------------------------
+//
+// Plan `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a. The
+// general seam's D2 degrade sends an `Unresolved` write UNAUTHENTICATED on a
+// multi-bound device; at coord's claim doors that is the wrong answer, because
+// coord is moving to refuse claim writes that do not prove the device they
+// name. So every runner write to `/claims/{acquire,heartbeat,release,transfer}`
+// goes through `claim_auth::attach_claim_auth`, which presents device proof on
+// every scope. The one reviewed exception presents the default binding's slot
+// through `attach_device_auth` (`TenantScope::Device`), which is device proof
+// by construction.
+
+/// The claim WRITE paths. Reads (`/coord/claims/by-resource`, `/list`) and the
+/// steal door are not claim writes in this sense.
+const CLAIM_WRITE_PATHS: &[&str] = &[
+    "/claims/acquire",
+    "/claims/heartbeat",
+    "/claims/release",
+    "/claims/transfer",
+];
+
+/// Files that write a claim door through `attach_device_auth` (the default
+/// slot) rather than `attach_claim_auth`, with why that is already device
+/// proof. A file joining this list is a review prompt.
+const CLAIM_WRITERS_ON_THE_DEFAULT_SLOT: &[(&str, &str)] = &[(
+    "looping_agent_coord.rs",
+    "the per-machine looping-agent slot lease (slot logic in looping_agent/lease.rs and \
+     holder.rs) writes through attach_device_auth, i.e. TenantScope::Device: the default \
+     binding's slot on every device shape",
+)];
+
+#[test]
+fn every_claim_write_presents_device_proof() {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    files.sort();
+
+    let mut writers: Vec<String> = Vec::new();
+    let mut unrouted: Vec<String> = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("path under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "claim_auth.rs" {
+            continue;
+        }
+        let body = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lines: Vec<&str> = body.lines().collect();
+        let test_ranges = cfg_test_ranges(&lines);
+        let in_test = |i: usize| test_ranges.iter().any(|(a, b)| i >= *a && i <= *b);
+        // A claim write URL is built in production code: a `format!` whose
+        // template puts a claim write path right after a base placeholder
+        // (`"{base}/claims/acquire"`, `"{}/claims/heartbeat"`). Log and error
+        // strings mention the paths too (`"read /claims/acquire body: {e}"`),
+        // which is why the match is on `}/claims/...` and not the bare path.
+        let claim_urls = (0..lines.len())
+            .filter(|&i| {
+                let code = code_only(&lines, i, i);
+                !in_test(i)
+                    && code.contains("format!(")
+                    && CLAIM_WRITE_PATHS
+                        .iter()
+                        .any(|p| code.contains(&format!("}}{p}")))
+            })
+            .count();
+        if claim_urls == 0 {
+            continue;
+        }
+        writers.push(rel.clone());
+        let prod_code: String = (0..lines.len())
+            .filter(|&i| !in_test(i))
+            .map(|i| code_only(&lines, i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let on_default_slot = CLAIM_WRITERS_ON_THE_DEFAULT_SLOT
+            .iter()
+            .any(|(f, _)| *f == rel);
+        // One presenting call per claim URL the file builds: a file that adds a
+        // claim write without the helper falls one short. (Other writes in the
+        // same file -- allocate, session sync -- keep `attach_device_auth_for`.)
+        let helper = if on_default_slot {
+            "attach_device_auth("
+        } else {
+            "attach_claim_auth("
+        };
+        let calls = prod_code.matches(helper).count();
+        if calls < claim_urls {
+            unrouted.push(format!(
+                "{rel}: builds {claim_urls} claim write URL(s), {calls} `{helper}` call(s)"
+            ));
+        }
+    }
+
+    // Vacuity guard: the writers this plan converted must still be found.
+    for must in [
+        "agent_worktree/mod.rs",
+        "agent_runtime.rs",
+        "commands/claims.rs",
+        "session/handoff.rs",
+        "looping_agent_coord.rs",
+    ] {
+        assert!(
+            writers.iter().any(|w| w == must),
+            "claim writer {must} was not found by the scan (found {writers:?}) -- the scan \
+             is broken or the writer moved; this test cannot honestly pass"
+        );
+    }
+    assert!(
+        unrouted.is_empty(),
+        "claim writer file(s) not presenting device proof through \
+         `claim_auth::attach_claim_auth` (or listed in CLAIM_WRITERS_ON_THE_DEFAULT_SLOT and \
+         using `attach_device_auth`):\n  {}\n\nA claim write through \
+         `attach_device_auth_for` goes out UNAUTHENTICATED for an `Unresolved` scope on a \
+         multi-bound device.",
+        unrouted.join("\n  ")
+    );
+}
+
+/// Where a function begins, for [`attach_claim_auth_is_used_only_for_claim_writes`]'s
+/// backward walk: a trimmed code line opening with one of these declares one.
+const FN_STARTS: &[&str] = &[
+    "fn ",
+    "async fn ",
+    "pub fn ",
+    "pub async fn ",
+    "pub(crate) fn ",
+    "pub(crate) async fn ",
+    "pub(super) fn ",
+    "pub(super) async fn ",
+];
+
+/// The converse of [`every_claim_write_presents_device_proof`].
+///
+/// `attach_claim_auth` presents the DEFAULT binding's slot for an `Unresolved`
+/// scope on a multi-bound device, which is right only at coord's claim doors
+/// (the bearer proves the device; the claim's tenant comes from its body and
+/// resource). A non-claim tenant-owned write routed through it would present
+/// that slot where D2 requires sending nothing, and nothing else would notice.
+/// So each call must build its URL, in the same function, from a claim write
+/// path: the nearest URL template (`format!("{base}/...")`) at or above the
+/// call names one.
+#[test]
+fn attach_claim_auth_is_used_only_for_claim_writes() {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    files.sort();
+
+    let mut calls = 0usize;
+    let mut misused: Vec<String> = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("path under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "claim_auth.rs" {
+            continue;
+        }
+        let body = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lines: Vec<&str> = body.lines().collect();
+        let test_ranges = cfg_test_ranges(&lines);
+        let in_test = |i: usize| test_ranges.iter().any(|(a, b)| i >= *a && i <= *b);
+        for i in 0..lines.len() {
+            if in_test(i) || !code_only(&lines, i, i).contains("attach_claim_auth(") {
+                continue;
+            }
+            calls += 1;
+            // The statement may carry its URL inline on the next lines.
+            let from = (i + 3).min(lines.len() - 1);
+            let mut template: Option<String> = None;
+            for j in (0..=from).rev() {
+                let code = code_only(&lines, j, j);
+                if code.contains("format!(") && code.contains("}/") {
+                    template = Some(code.trim().to_string());
+                    break;
+                }
+                let t = code.trim_start();
+                if j < i && FN_STARTS.iter().any(|s| t.starts_with(s)) {
+                    break;
+                }
+            }
+            let ok = template.as_deref().is_some_and(|t| {
+                CLAIM_WRITE_PATHS
+                    .iter()
+                    .any(|p| t.contains(&format!("}}{p}")))
+            });
+            if !ok {
+                misused.push(format!(
+                    "{rel}:{}  nearest URL template in the function: {}",
+                    i + 1,
+                    template.as_deref().unwrap_or("<none>")
+                ));
+            }
+        }
+    }
+
+    assert!(
+        calls >= 7,
+        "only {calls} attach_claim_auth call(s) found (expected at least the 7 claim writes \
+         Phase 4a routed) -- the scan is broken or the writers moved"
+    );
+    assert!(
+        misused.is_empty(),
+        "attach_claim_auth used for a write whose URL is not a claim write path:\n  {}\n\n\
+         It presents the default binding's slot for an Unresolved scope, which only the \
+         claim doors may receive. Use `auth::attach_device_auth_for` for every other write.",
+        misused.join("\n  ")
+    );
+}

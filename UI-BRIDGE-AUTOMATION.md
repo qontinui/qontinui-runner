@@ -123,8 +123,9 @@ curl -X POST http://localhost:9876/ui-bridge/invoke/test_web_integration_connect
     }
   }'
 
-# 4. Custom timeout (e.g. 10s).
-curl -X POST 'http://localhost:9876/ui-bridge/invoke/get_web_integration_status?timeoutMs=10000' \
+# 4. Custom timeout (e.g. 10s). `timeoutMs` bounds the FRONTEND round-trip only;
+#    in-process commands (e.g. get_web_integration_status) ignore it and use their own bound.
+curl -X POST 'http://127.0.0.1:9876/ui-bridge/invoke/get_scripted_output_settings?timeoutMs=10000' \
   -H 'Content-Type: application/json' \
   -d '{"args": {}}'
 ```
@@ -225,7 +226,8 @@ Response shape with `format=text`:
   "data": {
     "data": { "text": "...full scrollback text..." },
     "start_offset": 0,
-    "total_bytes_produced": 12345
+    "total_bytes_produced": 12345,
+    "flow_control_reset": true
   }
 }
 ```
@@ -239,6 +241,12 @@ alias for `/buffer`):
 | `?decoded=true`    | UTF-8 lossy decode, ANSI escape codes left intact (top-level string `data`)      |
 | `?strip_ansi=true` | Implies `decoded=true`; strips CSI/OSC + control bytes (top-level string `data`) |
 | _(none)_           | Base64-encoded raw PTY bytes — byte-fidelity for replays / WS scrollback         |
+
+`?ack=false` combines with any form above: the read skips the pane's
+flow-control reset (`reset_flow_control`) that every read otherwise does, so a
+witness can look without acking. Every shape echoes `"flow_control_reset"`
+(`false` on such a read, `true` on a default one); a reader that sees no echo is
+talking to an older build, which ignores `ack` and resets.
 
 Source: `src-tauri/src/mcp/terminals.rs` (`BufferQuery`,
 `get_buffer_handler`, route registration in `routes()`).

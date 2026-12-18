@@ -399,7 +399,66 @@ Write `(no_agent_door)` after the state, so a reader can tell owed agent work
 from a hand-off that really needs the operator.
 
 **A commit on a pushed branch that is not on `origin/main` by content cannot be
-WATCHED unless a PR carries it.** Whether one does is decided by
+WATCHED unless a PR carries it — or a plan lane holds it released.** The lane
+arm is served `planning-and-scope`
+`a-released-lane-plan-is-watched-by-its-read-back-lane-close-gate` (plan
+`2026-12-12-plans-land-in-lanes-so-one-pr-carries-several-plans`, POLICY_GAP 2;
+`/implement-plan` "Lane mode (`--lane`)" L5). Read the clause live; it governs
+over this summary. A commit this session released into a plan lane is WATCHED,
+and does not hold the session open, only when ALL of these were read back:
+1. `lane.sh status --lane <owner/repo>/<name>` (exit 0, a `STATUS` line)
+   naming the plan in `stems=`, and the lane branch tip on origin containing
+   the plan's commits, identified by their `Plan:` trailers (a close's rebase
+   changes their hashes);
+2. while no lane PR exists, BOTH the batch's lane close gate (a `time_elapsed`
+   gate no later than the batch's close trigger, whose `run_skill`
+   continuation closes the batch) AND its backstop `time_elapsed` gate at the
+   trigger + 2 h, each read back with `armed && will_dispatch` and its gate id
+   in full; once the batch has closed, the lane PR's `pr_merged` gate naming
+   the plan, read back the same way — from then on the ordinary PR rule below
+   governs;
+3. the lane ledger — in the LANE repo on origin, `refs/lanes/<name>/ledger` —
+   carrying this plan's release row (its commit range and review id) AND the
+   batch's `gates` row that `lane.sh record-gates` writes AFTER both gates of
+   item 2 were read back, naming those same gate ids. Gates read back but not
+   recorded (`record-gates` answered `UNKNOWN`, or was never run) are not yet
+   the watch.
+
+A gate other than the batch's own close and backstop gates never satisfies
+item 2, and a gate that cannot be read back is not a watch. A RELEASED lane
+commit that fails only item 3 (both gates read back, `record-gates` still
+`UNKNOWN`) is `IMPEDED (environment)` with the coord finding `/implement-plan`
+L5 item 3 posts. It is never DROPPED and never sent down the fresh-branch path:
+the batch already carries it, and a PR of its own would land it twice. A `lane.sh` verdict
+other than `STATUS` (`UNKNOWN`, a usage exit, an absent script) is not evidence
+either way. Unreleased lane work, a branch with no ledger row, and a lane
+outside the clause's bounds (qontinui/qontinui-coord lanes of that plan only,
+until the clause expires) are NOT covered: such a commit is DROPPED unless the
+PR arm holds.
+
+A commit evicted to `lane-evict/<stem>/…` is out of the lane. An evict ref
+never gets a PR of its own, and is never sent down the fresh-branch path:
+`/implement-plan` L6 replays its commits onto a fresh allocation instead.
+Judge the evict ref as ONE unit:
+- **Carried**: a PR carrying the plan's `Plan: <stem>` marker, whose head is
+  not a `lane/<name>/*` branch, was opened after the evict by the replay run.
+  The lane PR never counts: it lists every stem released into the batch. Judge
+  that PR by the PR arm below.
+  `git patch-id --stable` only corroborates, and a miss there is not a miss.
+  The replay recommits the wip commit's contents and may resolve conflicts,
+  so its patches change.
+- **Replay waiting or running**: WATCHED when `coord_watch_verdict` reads
+  `watched` on any of the plan's `lane-evict <stem> replay*` gates, open or
+  cleared. A cleared gate whose replay run is live reads `watched` too. An
+  open `lane-evict <stem> replay hold` gate is `IMPEDED (environment)`
+  instead, with the finding id L6 posted and the hold's gate id.
+- **A regeneration evict** (`/implement-plan` L6 defines it): RECORDED by the
+  closer's finding, and never replayed. The next close regenerates the
+  inventory, and that regeneration is only correct on top of the lane batch.
+- **Otherwise**: DROPPED. Step 2 registers L2's 60 s replay gate for the plan
+  and reads it back. It never replays the ref inline.
+
+For the PR arm, whether a PR carries the commit is decided by
 `knowledge-base/qontinui-specific/coord-ff-lands.md` → "Pushing to a branch
 whose PR may already have landed":
 - An OPEN PR is necessary but not sufficient (phantom-open).
@@ -651,6 +710,55 @@ per-branch check at the top of this block is what clears it.
 defect in your judgement — the work may have been correctly deferred. The defect
 is that the deferral was not durably captured. Steps 2 and 3 convert them.
 
+### Step 1a-bis — Closing a duplicate this session superseded
+
+**Closing a duplicate this session superseded: the order that never fails the gate** (plan `2026-11-21-a-session-that-closes-its-own-superseded-duplicates-cannot-be-finished` Phase 4; it adds no rule, the served `git-operations` clauses `an-adoption-must-re-anchor-the-gates-watching-what-it-supersedes`, `a-landed-adoption-closes-its-predecessor` and `a-predecessor's-gates-include-those-whose-predicate-names-it` already hold it). A `pr_merged` gate on a PR that closes with no land record goes `failed`, and `coord_withdraw_gate` refuses anything that is not `open`, so closing first leaves a gate nothing can clear. Do it in this order, only after the successor has LANDED:
+
+1. `coord_declare_supersession` {predecessor_repo, predecessor_pr, successor_repo, successor_pr}. Coord verifies server-side that the successor landed AND that the successor's own title or body references the predecessor; a successor that does not cannot be declared, so reference the predecessor in the successor's body first. Its read-back (`live: true`) is the evidence.
+2. On this session's own open `pr_merged` gate for the predecessor: `coord_cancel_continuation` if one is armed, then `coord_withdraw_gate`, and read the gate back (`withdrawn`). Coord's auto gate on every PR is withdrawable by another device in the tenant only through the supersession-discharge arm, which needs step 1's declaration first (cancel its armed continuation before withdrawing). A peer's gate is left to its registrant.
+2b. Before step 3, read the predecessor's card back (`coord_pr_status`) and wait until its `superseded_by` entry carries a content verdict, or coord retires it through patch-id evidence. Coord records that verdict only in a sweep that probes an OPEN predecessor (30 min rest, doubling to 24 h), so declaring and closing within minutes leaves the PR reading `unknown`, not `retired`. If you must close sooner, expect `unknown` until the next sweep.
+3. Only then close the PR. `coord_declare_supersession` says it itself: it does NOT close the predecessor, "closing stays yours, after you move or retire the gates".
+
+A gate already `failed` is not repaired (it cannot be withdrawn or re-pointed): record its discharge as a finding naming the dead `gate_id`. On a coord carrying the Phase 2 change, a closed superseded PR and its failed gate read `retired` when a landed declared successor's content verdict shows the PR's work carried, or when coord has patch-id land evidence for it. On a coord carrying plan `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished` Phase 2, they also read `retired` when a reviewed intent attestation (next block) stands for it. Otherwise they keep reading `not_watched` or `unknown`.
+
+**When the successor carries the duplicate's intent with DIFFERENT content: attest it, after an independent review** (plan `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished` Phase 4). The rule is [policy: `finished-criteria` `a-closed-unmerged-pr-is-finished-when-its-work-is-on-the-default-branch`], item 1's fourth form and item 4. It applies when the duplicate is closed unlanded and its successor LANDED, but no content verdict can read `noop`: its `superseded_by` content verdict was recorded and is not tree `noop`; the duplicate's head conflicts with the default branch under `git merge-tree`; the successor never references the duplicate, so `coord_declare_supersession` refuses; or `content` is null. No sweep fills a null `content` in for a closed or cross-repo duplicate, so measure it yourself: fetch both shas and run `git merge-tree --write-tree <successor merge_commit> <duplicate head_sha>`. Exit 1 with a tree oid on stdout's first line is a conflict. Exit 0 with a tree other than `<merge_commit>^{tree}` means the content differs, and one equal to it means the bytes match. Any other non-zero exit, or a cross-repo pair (no shared history), cannot be measured. Either way proceed, and tell the reviewer what you found. A declaration alone does not retire the failed gate here; the attestation does. Run it only once the successor's `coord_pr_status` reads `land_stamp` `terminal`; until then, register (vi)'s `time_elapsed` gate:
+
+(i) **Probe the door and prove the owner before spending a review.**
+
+   - **Door:** it is served when `tools/list` on your door (or `coord-revive.sh tools` on the runner proxy) lists `coord_attest_intent_carried`, or when `POST https://coord.qontinui.io/coord/pr-intent-attestations` with the body `{}` gets any HTTP answer other than 404, whatever the credential. A 401, 403 or 422 means the route exists; `{}` writes nothing. A transport failure is no answer: probe up to 3 times, then run `/coord-revive`; still no answer ends the attempt (last bullet of (vi)). If neither door serves it, skip the review and go to (vi)'s not-served arm.
+   - **Owner:** in ONE Bash call, set `CTC_TMP` to a private `mktemp -d` directory, source `scripts/lib/coord-tenant-credential.sh`, run `ctc_owner_tenant <predecessor owner/repo> <successor owner/repo>` (one tenant must own both), and print `CTC_TMP`, `CTC_STATE`, `CTC_TENANT` and `CTC_BEARER_SRC`. Later calls use that literal `CTC_TMP` path. On `CTC_STATE=proven` it stages that tenant's bearer at `$CTC_TMP/bearer.hdr`; pass it as `-H @"$CTC_TMP/bearer.hdr"`, never on argv. A `CTC_BEARER_SRC` ending in `mint` or `mint(cached)` is the bootstrap credential coord refuses here: none usable. `refuted` or `unknown` means no single owner is proven (last bullet of (vi)).
+   - **Tenant:** when `CTC_TENANT` is the tenant your door acts in (`coord_query_identity` `tenant_id`), use the MCP tools below. Otherwise run (ii) to (v) under the staged bearer over the HTTP twins: `GET`/`POST https://coord.qontinui.io/coord/agent-findings`, `POST https://coord.qontinui.io/coord/pr-intent-attestations`, and `GET https://coord.qontinui.io/coord/overlord/watch-verdict?gate_id=<id>` (or `?repo=<owner/repo>&pr_number=<n>`). The card's `intent_attestation` is read in the caller's tenant and has no HTTP twin, so this arm never consults it.
+
+(ii) **Reuse a review, or get one. Never attest without one.** A review this procedure posts is a finding titled `intent-review: ...`, and the duplicate PR carries a comment naming it ((iii)). Read the comment first: `gh pr view <n> --repo <predecessor owner/repo> --comments`, then each finding it names by id (`coord_recent_findings {finding_id}`, which serves it past expiry; read any `superseded_by` by id and count it too). Then catch any the comments missed with `coord_recent_findings` over the resource keys `<predecessor owner/repo>#<n>` and `<successor owner/repo>#<n>` with `limit: 100`; a full page is UNKNOWN. Its HTTP twin is `curl -sS -G https://coord.qontinui.io/coord/agent-findings --data-urlencode 'resource_keys=<predecessor owner/repo>#<n>' --data-urlencode 'resource_keys=<successor owner/repo>#<n>' --data-urlencode limit=100 -H @"$CTC_TMP/bearer.hdr"` (encoded, or `#` starts a URL fragment). Count only unsuperseded findings with that title prefix whose body quotes both CURRENT full shas and carries an `independence` triple.
+
+   - If ANY such review answers `not carried` or `cannot tell`, do not attest, whatever else is live, and do not commission another. If the card's `intent_attestation` reads `recorded`, or in the HTTP arm always, run Retraction. The PR stays owed ((vi) says in what state).
+   - Otherwise a `carried` review is reused: go to (iv) with its `finding_id`.
+
+With no such review, spawn a fresh-context reviewer subagent and give it: the duplicate's diff at its CURRENT head (`gh pr diff <n> --repo <predecessor owner/repo>`, checked against the card's `head_sha`); the successor's whole landed change (`gh pr diff <n> --repo <successor owner/repo>`); the default branch; and the merge-tree result above. Do NOT give it this session's reasoning, its own "superseded duplicate" finding, or why the PR was closed [policy: `verification-and-evidence` `independence-is-context-not-credential`]. Ask it one question: does the landed successor carry the duplicate's intent on the default branch? Post its answer as (iii) says, whatever it is; any other answer is handled as the first bullet above says. Only `carried` goes on to (iv).
+
+(iii) **Post the review as a coord finding** (`coord_post_finding`). Title it `intent-review: <predecessor owner/repo>#<n> -> <successor owner/repo>#<n>: <carried | not carried | cannot tell>`, with topic `intent-attestation` and the two resource keys from (ii). Its body must quote BOTH full 40-hex shas the review read (the duplicate's head and the successor's land), then the answer and its reasons, then this session's `independence` triple: `verified` (what the review confirmed), `against` (the two diffs at the two shas, and the default branch) and `context` (how the reviewer's context excluded this session's reasoning). Coord checks for both on every read, so an abbreviated sha contributes nothing. A `not carried` or `cannot tell` answer sets `supersedes` to the `carried` review (ii) counted, else to the card's live attestation's `review_finding_id`. Keep the returned `finding_id`, and leave the durable trace (ii) reads first: `gh pr comment <n> --repo <predecessor owner/repo> --body 'intent-review: <answer> finding=<finding_id>'`, read back with `gh pr view <n> --repo <predecessor owner/repo> --comments`. A trace that does not read back ends the attempt as (vi)'s last bullet says.
+
+(iv) **Write the record.** Re-run (ii)'s read first: a `not carried` or `cannot tell` review that has appeared since stops the write. Then call `coord_attest_intent_carried` {predecessor_repo, predecessor_pr, successor_repo, successor_pr, duplicate_head_sha, successor_land_sha, review_finding_id, independence: {verified, against, context}}. `successor_land_sha` is the successor card's `merge_commit`, exactly. `independence` is the triple in the review's body, copied verbatim. A repeat answers `written: false`, so re-issuing is safe. Its HTTP twin takes the same fields, with (i)'s bearer.
+
+(v) **Read it back** with `coord_watch_verdict` `{item: {repo, pr_number}}` for the duplicate AND `{item: {gate_id}}` for its failed `pr_merged` gate. Only a `retired` gate is the evidence. When no failed `pr_merged` gate watches the duplicate, the evidence is the PR reading `retired` (or `landed`, when a same-repo declaration stands) beside a fresh `coord_pr_status` whose `intent_attestation` reads `recorded` with an entry where `head_current` is true, `successor_land` is `terminal` at the attested sha, and `review` is `resolved` with an empty `missing`. In the HTTP arm the watch-verdict alone decides: the PR `retired` with a `reasons[]` entry `independently attested: successor <repo>#<n> carries this PR's intent (finding <id>)`.
+
+(vi) **Anything but a `retired` read-back is UNKNOWN. The item stays owed; never report it retired.**
+
+   - **Refused** (`retryable: false`, the code in `error`: HTTP 422, or 403 for a `caller_*` code). Fix what the code names, then run (iv) again:
+     - `duplicate_head_mismatch`: go back to (ii) and review the CURRENT head. Never write a new sha into a finding whose review read another head.
+     - `review_finding_unresolvable`: read the finding by id. If `superseded_by` is set, go back to (ii). Re-post only when it is absent from the attesting tenant. `review_finding_missing_sha`: re-post the review quoting both shas it actually read, or go back to (ii) if it read others.
+     - `not_owner`: re-run (i); if coord still refuses, end at the last bullet.
+     - `successor_land_mismatch`: correct `successor_land_sha` to the card's `merge_commit`. With none on the card, end at the last bullet.
+     - `successor_not_landed`, `predecessor_not_closed_unlanded`, `independence_missing`, `independence_blank`, or `invalid_argument` (a missing, malformed or unknown field, which the message names): correct that argument; for a state coord must reach, register (vi)'s `time_elapsed` gate (WATCHED), else end at the last bullet.
+     - `caller_tenant_unresolved`, `caller_device_required` or `caller_presenter_unproven`: use (i)'s owner bearer.
+   - **Scoped out**: a REST 403 whose `code` is `bootstrap_credential_scope`, or over MCP a masked-tool answer (`tool_not_available_to_principal`). Re-issue over the HTTP twin with (i)'s owner bearer. With none, end at the last bullet.
+   - **Retryable** (`retryable: true`, `verification_unavailable`, HTTP 503): nothing was decided. Retry up to 3 times, a minute apart, then end at the last bullet.
+   - **Transport failure** (a timeout, any other 5xx, or the MCP client's "Command failed with no output"): presume the write LOST. Run `/coord-revive`, re-issue over the door it reports LIVE, and read back as in (v).
+   - **Not served**: `-32601` or "unknown tool" means the coord or runner build predates the door. A runner-proxy refusal (`error.data.code` `COORD_MCP_PROXY_METHOD_NOT_ALLOWED`) says nothing about coord: try the HTTP twin. A 404 there means coord predates the door too. That is the `(no_agent_door)` case above, not IMPEDED: the door is that plan's Phase 2 (coord) and Phase 3 (the runner proxy). A finding alone (RECORDED) does not discharge it. Register through `/gate`, in the tenant (i) proved, a read-back gate whose continuation re-runs this block, which makes the unit WATCHED. While the PR that ships the door is open (`gh pr list --repo qontinui/qontinui-coord --search "<plan stem>" --state all`), that is `{"kind":"pr_merged","repo":"qontinui/qontinui-coord","pr_number":<n>}`. Once it has merged or closed, or when the search finds nothing or fails, it is `{"kind":"time_elapsed","duration_secs":21600}`. Either way the continuation is `{"action":"run_skill","skill":"babysit-prs","args":["<predecessor owner/repo>#<n>","<successor owner/repo>#<n>","--attest-intent=<failed gate_id, or none>"]}`, which `/babysit-prs` Step 1 routes straight to this block. Read the gate back by its `gate_id`. With no such gate the unit is DROPPED.
+   - When a refusal you could not fix, a credential you could not stage, a transport failure a re-issue did not settle, or a read-back that is not `retired` ends the attempt, post a finding that names the PR, its failed `gate_id`, the review `finding_id` and what coord answered, verbatim. Classify the unit DROPPED, unless Step 1's IMPEDED evidence rule holds; the finding never makes it RECORDED. A decisive `not carried` or `cannot tell` review leaves owed work too: re-propose the duplicate's remaining intent as a new PR (WATCHED on that PR's read-back `pr_merged` gate), or the unit is DROPPED.
+
+**Retraction.** When a review finds the intent NOT carried while an attestation is live, (iii) posts it superseding the `carried` review, so neither (ii) nor coord's resolver reads that review again. Then call `coord_retract_intent_attestation` {predecessor_repo, predecessor_pr, successor_repo, successor_pr, reason}, with `reason` citing the new finding's id. Its HTTP twin is `POST https://coord.qontinui.io/coord/pr-intent-attestations/retract`, with the same body and (i)'s bearer. Read `coord_watch_verdict` back: the gate (or PR) must leave `retired`, and the item is owed again. Treat any of these as an urgent UNKNOWN: a refused retract (`no_live_attestation` means none was recorded), an unserved one, a transport failure that a re-issue did not settle, or a PR or gate that still reads `retired` afterwards. Post a finding naming the pair and the disproving review's `finding_id`, and never report the item finished.
+
 ### Step 1b — Finish-to-zero conformance
 
 Independently of capture, audit this session against `planning-and-scope`
@@ -711,6 +819,8 @@ Independently of capture, audit this session against `planning-and-scope`
 >
 > Where no census tool is reachable at all, a route negative cannot be
 > settled and is UNVERIFIED.
+> Your deployment's reference documentation names where these tools are
+> installed and how to invoke them.
 >
 > A stamp counts only when the tool EMITTED it on this box; a line you typed,
 > however well-formed, is not evidence. It counts only beside the negative it
@@ -948,6 +1058,40 @@ literal and the code works — which is why review misses it — and filled, the
 field reference vanishes. `/unattended` takes an argument, so this is live.
 Check #18's harness-placeholder guard refuses it, and it refused exactly these
 helpers twice during authoring.
+
+#### Run it — one command, these fences verbatim
+
+Where the fleet config checkout is present, do not retype the two
+fences below into a tool call. Run them through its reap script, which pulls
+them out of this file at run time and executes them unchanged. It keeps no
+copy of its own, and it finds both fences with check #101's own locator, so
+the Enumerate fence it runs is the one #101 lints and runs against a fixture.
+No lint executes the Kill fence; it runs verbatim. It reads this file from
+its own checkout's working tree, so on every run that gets that far (not `--print-fence`) its first line
+names the file and the git blob id it ran. A retyped scan is not this step: a recipe protects only
+the run that pastes it in whole.
+
+```bash
+bash <workspace-root>/qontinui-claude-config/scripts/unattended-process-reap.sh [--kill <pid>:<starttime>]...
+```
+
+A run with no `--kill` enumerates and retains every candidate, which is the
+default. For each candidate that one of the four staleness proofs above
+covers, read its
+artifact first, then run the script again with
+`--kill <pid>:<starttime>` (one per pid). The script never decides that
+anything is stale. If any pair it is given is not a `candidate` row of its own
+fresh enumeration, it signals none of them. It also refuses (UNKNOWN) on
+output that a process's command line could have forged. Its last line is
+`HEADLINE <h>`, where `<h>` is spelled as "Reporting it" below spells it.
+Paste `<h>` verbatim as the Step 4 item. Exit codes: 0 `REAPED` or `NO CANDIDATES`, 1
+`STALE PROCESSES LEFT`, 3 `PROCESS REAP UNKNOWN` (including a fence it could
+not find in this file), and 2 for a usage error. A `--kill` run enumerates
+again, so its counts describe that run.
+
+Where the script is absent (a runner-bundled copy of this command on a device
+with no fleet config checkout), run the two fences below yourself,
+each one whole and unaltered.
 
 #### Enumerate
 
@@ -1580,6 +1724,8 @@ the census trailer is part of the body, or the finding is not posted.
 >
 > Where no census tool is reachable at all, a route negative cannot be
 > settled and is UNVERIFIED.
+> Your deployment's reference documentation names where these tools are
+> installed and how to invoke them.
 >
 > A stamp counts only when the tool EMITTED it on this box; a line you typed,
 > however well-formed, is not evidence. It counts only beside the negative it
@@ -3352,8 +3498,17 @@ lives there, once; do not copy it here. That step's own skip rule covers
 **Best-effort, never blocking.** A tool the serving build does not carry yet
 (the runner proxy's `METHOD_NOT_ALLOWED` until its allowlist names the
 subproject tools, then coord's `unknown tool` error until its build serves
-them), a `schema_migration_pending`, a `caller_session_unproven` or a dead
-transport records its code and moves on to Step 5. None of them changes the
+them), a `schema_migration_pending`, a `caller_session_unproven`, a
+`subproject_is_a_scheduler_bucket` (this session sits in a coord producer's
+standing `scheduled:<label>` bucket, whose note no member may write; coord
+refuses it 422 as well), an `origin_unknown`, a `note_moved` that survived the
+one retry `/finish-session` allows (another closer is writing the same
+subproject), or a dead transport records its code and moves on to Step 5. An
+`if_note_at: UNKNOWN` suffix (a coord predating the precondition) is reported
+beside the written line, never as a failure.
+On the bucket arm the paragraph is still owed to its work: put it in Step 2's
+durable stores (the plan's status block, or a gate with a continuation), as
+`/finish-session` Part A step 4's bucket arm says. None of them changes the
 classification, the work verdict, Step 4.9's verdict or Step 5's gate. Add one
 line to the Step 4 report, after the continuation outcome:
 
@@ -3376,8 +3531,9 @@ the current topics, confirm or add through `coord_subproject_update
 {"topics": [...]}` (ADD only, slugs from this session's `coord_declare_intent`
 `topic_suggestions` first), remove a wrong one through `coord_topic_member
 {"action": "remove", ...}`, record each kept topic's one-line contribution as
-its `note`, and read the membership back. The recipe and its outcome lines
-live there, once. The contribution line projects Step 1's classification
+its `note`, and read the membership back, and send none of it unless the note's
+origin check passed (a bucket or unknown origin skips the topics too). The
+recipe and its outcome lines live there, once. The contribution line projects Step 1's classification
 (what LANDED or is WATCHED for that topic), not a second judgement. The
 subagent rule above covers it: in a subagent, re-tag nothing. Best-effort and
 never blocking, like the note. Add that paragraph's `topics re-tag:` line to
@@ -3427,7 +3583,8 @@ So, per PR this session opened:
 
 - **Pushed, not yet merged** (checks still running or queued on the last push,
   green, queued for land, BEHIND, or UNSTABLE because `main` moved — a
-  textual conflict is the owed case below, not this one)
+  textual conflict and an uncleared agent escalate hit are the owed cases
+  below, not this one)
   → **WATCHED**, once Step 1's evidence holds: a read-back `pr_merged` gate
   (register one if none exists). It never holds the session open.
 - **Red, but not a code error** → also **WATCHED**, not IMPEDED, when EVERY
@@ -3453,10 +3610,43 @@ So, per PR this session opened:
   `mergeable: false` alone decides nothing. When the branch's author session is
   gone, adopt by route-around [policy: `git-operations`
   `abandoned-pr-branch-is-adoptable-by-route-around`].
+- **Agent-clearable escalate hit not yet cleared for the current head** — the
+  PR's `coord_pr_status` `blockers` carry an `escalate-path hits` entry with an
+  `agent:` disposition (read it even when it is "pending behind `<code>`"; do
+  NOT route by `rebase_block_disposition`, which reads `none` here) → owed,
+  **not** watched: no fixer lane acts on it, so no `pr_merged` gate can fire.
+  A current coord never shows the line beside a passing verdict (`none`); an
+  entry still reading "pending behind `none`" is the older build's display
+  defect `/babysit-prs` describes: re-evaluate once (`coord_reevaluate`) and
+  treat the hits as owed only if the fresh code is `escalate-path-matched`. The
+  PR is **clear of the hit** only when the card carries no such entry, or when
+  `~/.qontinui/review-arm/<session-id>.json` holds an `escalate_evidence[]` row
+  for that PR whose `head_sha` equals the card's current `head_sha`, whose
+  `evidence_ref` and `cleared` are non-empty and whose `not_cleared` is empty or
+  absent (`/implement-plan` Step 4.8 writes
+  it). While another tier masks the escalate one, the card keeps listing a hit
+  after its evidence is accepted, so the artifact row, not the card line, is the
+  proof; a head that moved (including
+  coord's own back-merge) voids it. Owed: run `/implement-plan` Step 4.8's
+  submission now (a session that did not run `/implement-plan` follows
+  `/babysit-prs`'s `escalate-path-matched` recipe directly, reads the
+  registry's `code-reviewer` row and takes its arm per `/implement-plan`
+  Step 4.4 item 3's arm table, then takes its independence evidence per
+  `/implement-plan` Step 4.8 item 2's arm-to-independence mapping, and records the
+  receipt through the recorder call `/implement-plan` Step 4.8 item 3 shows, an
+  `escalate_evidence` patch)
+  and the PR is then classified again by these bullets. A refusal that survives
+  the fixes it names is classified by `/implement-plan` Step 4.8 item 4 — `IMPEDED
+  (environment)` or `IMPEDED (operator_reserved)`, each with that cause's evidence
+  from the Step 1 table above — and a PR whose uncleared hits are all
+  `operator:` is `IMPEDED (operator_reserved)`, not WATCHED
+  [policy: `finished-criteria` `an-agent-clearable-escalate-hit-is-owed-not-watched`].
+  With no session id the receipt cannot be kept: the PR stays owed (UNKNOWN,
+  never cleared) and ends DROPPED at close.
 
 **An owed PR is never WATCHED.** A `pr_merged` gate on it does not make it
-WATCHED: on a conflict no land can fire it, and on a code-red head it waits on
-work nobody else owes. An owed PR still unfixed at close is **DROPPED**, and so
+WATCHED: on a conflict or an uncleared escalate hit no land can fire it, and on
+a code-red head it waits on work nobody else owes. An owed PR still unfixed at close is **DROPPED**, and so
 holds the session open through the gate below. Step 2 cannot convert it either:
 no gate, finding, memory or plan discharges an owed PR. Only the fix or the
 rebase does, or an IMPEDED row that meets Step 1's own evidence rules.
@@ -3583,7 +3773,9 @@ hold, which is box-global and has twice been measured pointing at a live peer.
 An unscoped call is refused outright (`harness_session_id_required`); there is no
 device-wide fallback left to reach for, and there must not be — falling back to
 the device-wide pick would mark somebody else's session done and remove it from
-their resume set.
+their resume set. The write takes `claude_code_session_id` and `session_status`,
+not `session_id` / `status`. When the tool's schema is not in your prompt, load
+it first.
 
 **When that scoped write is refused, read WHICH refusal you got.** Since
 `qontinui-coord#2052` there are two strings with two different remedies:
@@ -3604,6 +3796,34 @@ coord half owed, a runner-hosted session does NOT create a row — `/finish-sess
 Part A step 1b's runner-hosted arm is the terminal state. An operator-launched
 session **binds its own row, then re-issues the write** — the same step 1b. Both strings are expanded, with the remedy and
 the terminal state that remains, in the two-failure split at the end of this step.
+
+**Where you read that the session is finished: the work axis, by any of three doors.**
+This is served policy `finished-criteria` `a-finish-is-read-back-from-the-work-axis`;
+`ux-priorities` `a-status-signal-must-observe-the-state-it-names` is why. The
+doors are:
+
+- over HTTP, `GET /coord/sessions/work-status?claude_code_session_ids=<id>`
+  (`statuses[<id>].session_status`);
+- over MCP only, `coord_orient {claude_code_session_id: <your own harness id>,
+  session_only: true}`. Check `your_session.session_status == "finished"`, with
+  `last_progress_at` / `state_started_at` for when it was recorded. A
+  `reason: session_not_active` still carries the row's `session_status`, so a
+  finished session that has since gone stale or closed reads `finished` there;
+- the write's own reply. `coord_report_status` returns `session_outcome
+  {result, reason, session_status, last_progress_at, state_started_at,
+  read_back}`, and its `session_status: "finished"` is sufficient by itself.
+  `result: restamped` (reason `finish_restamped`) is a finish over an
+  already-finished row, not a failure.
+
+Two things are **not** that read:
+
+- `coord_resolve_session`'s `liveness` (and its legacy top-level `status`) is
+  heartbeat state, and a finished session that is still running reads `live`.
+- The runner's `finishSynced` is its local ACK flag. **`false` is not evidence
+  coord is unfinished** (a finish written straight over MCP never moves it), and
+  `true` is not proof coord is finished.
+
+`/finish-session`'s *Read back before you report* spells out each read.
 
 ### What this step is NOT
 
@@ -3719,7 +3939,8 @@ line: branch on `$QONTINUI_RUNNER_CONTEXT` (empty: call
 `coord_bind_self_session` with `create_if_absent: true`, read `unbound_sibling_rows`
 in the answer and name a non-zero value as a possible fork; non-empty: do NOT
 create — the runner binds its own row, as Step 4.9 says — and report the session
-not finished, runner-hosted, own row unbound, unless Step 1 answered `"none"` /
+not finished, runner-hosted, own row unbound (or `runner-hosted, own row not active`
+when the refusal is `session_not_active`), unless Step 1 answered `"none"` /
 `"reason_only"` with `finishSynced: true` to the finish POST itself, where step 1b
 says what to report).
 Never bind a row picked out of
@@ -3754,6 +3975,9 @@ On the runner-hosted arm, where no bind is attempted, the line is instead:
 > finish write was refused `<reason>`, and the runner's own row is not bound to
 > this harness id. No row was created (Step 4.9's rule).
 > Dossier `finish-session-no-safe-rung-for-unregistered-session`.
+> When the refusal was `session_not_active`, the headline reads `runner-hosted, own
+> row not active` and the body says the row exists but is not active (name its
+> `state` as `/finish-session` Step 4 reports it); still no row was created.
 
 A bind that succeeded on the operator-launched arm but reported a non-zero
 `unbound_sibling_rows` is not a terminal state — it is a finished session with a

@@ -15,7 +15,7 @@ qontinui-types = { path = "../../../qontinui-schemas/rust" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1.10"
-# sha2 + hex + serde_jcs are pulled in transitively via qontinui_types::canonical_hash
+# sha2 + hex are pulled in transitively via qontinui_types::canonical_hash
 # (the workspace's single source of truth for content hashing). Removed direct deps
 # to keep the dep graph minimal — see Cargo.lock for the resolved versions.
 regex = "1.10"
@@ -30,17 +30,18 @@ tracing = "0.1"
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.5"
 insta = { version = "1", features = ["json"] }
-# serde_jcs is only used in tests for byte-equality canonicalization (the
-# production code routes through qontinui_types::canonical_hash, which
-# returns a hash rather than canonical bytes — different purpose).
-serde_jcs = "0.1"
 # Plan 06 Step 7: capture tracing output in observability_smoke.rs to verify
 # spec_check.evaluate / evaluate_batch spans round-trip with snapshot_id.
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [features]
-# Plan 06 Step 7: the integration smoke test is gated behind this feature so
-# day-to-day `cargo test` skips it. CI runs `cargo test --features integration`.
+# Plan 06 Step 7: observability_smoke.rs's assertions 2-5 are gated behind
+# this feature so day-to-day `cargo test` skips them (tests/integration.rs and
+# smoke assertion 1 are not gated, and run in the required test job). No CI job
+# passes `--features integration`: the required test job builds this crate's
+# default-feature tests only, so the gated assertions run only by hand, and
+# they are also `#[ignore]`d:
+# `cargo test -p qontinui-spec-check --features integration -- --ignored`.
 integration = []
 
 [[bench]]

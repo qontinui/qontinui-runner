@@ -605,9 +605,44 @@ impl ChunkEmitter {
 struct ChunkPoster {
     dest: Option<(reqwest::Client, String)>,
     device_id: Uuid,
+    /// `machine.json`'s default as read at walk start. NOT a scope: whether
+    /// this device can present it is re-decided on every send
+    /// ([`census_tenant_scope`]), because a walk runs for hours and the cached
+    /// volumes poster for the process's life — a scope frozen at construction
+    /// would keep declaring a tenant after its slot died, or keep declaring
+    /// nothing after the refresher minted one.
     tenant_id: Option<Uuid>,
     posted: u32,
     failed: u32,
+}
+
+/// The scope a census walk declares: the device default (`machine.json`'s
+/// `active_tenant_id`), `Owned` only when this device can present that
+/// tenant's credential.
+///
+/// Ungated, a default naming a tenant with no usable slot was declared in the
+/// body while the bearer lookup found nothing, so the POST went out
+/// unauthenticated under that tenant's id (`/coord/worktree-census/:device_id`
+/// is on coord's anonymous-mutating census). The same rule `fleet.rs`'s
+/// pull-decision and `repo_tenant` already apply, through the same gated
+/// constructor (plan
+/// `2026-09-10-session-and-device-default-body-tenants-bypass-the-usable-binding-gate`).
+fn census_tenant_scope(
+    tenant_id: Option<Uuid>,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> crate::auth::TenantScope {
+    crate::auth::TenantScope::for_bound_device_default(tenant_id, device_is_bound_to)
+}
+
+/// Decide a census body's scope at send time and make the body agree with it:
+/// the declared `tenant_id` is exactly what the returned scope presents.
+fn scope_census_body(
+    mut body: WorktreeCensusReq,
+    device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+) -> (WorktreeCensusReq, crate::auth::TenantScope) {
+    let scope = census_tenant_scope(body.tenant_id, device_is_bound_to);
+    body.tenant_id = scope.declared_tenant();
+    (body, scope)
 }
 
 impl ChunkPoster {
@@ -691,14 +726,28 @@ impl ChunkPoster {
             return;
         }
         let volumes = chunk.volumes.unwrap_or_default();
-        let body = WorktreeCensusReq {
+        let body = self.body(volumes, chunk.rows, None);
+        self.send(body, true).await;
+    }
+
+    /// The raw census body this poster sends: it carries `machine.json`'s
+    /// default as `tenant_id`, which [`ChunkPoster::send`] then gates through
+    /// [`scope_census_body`] (rewritten to the presentable value, or dropped).
+    /// Leaving it `None` here would make every send `TenantScope::Device` and
+    /// present the DEFAULT binding for this machine's tenant.
+    fn body(
+        &self,
+        volumes: Vec<VolumeReport>,
+        worktrees: Vec<WorktreeCensus>,
+        cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
+    ) -> WorktreeCensusReq {
+        WorktreeCensusReq {
             device_id: self.device_id,
             tenant_id: self.tenant_id,
             volumes,
-            worktrees: chunk.rows,
-            cargo_locks: None,
-        };
-        self.send(body, true).await;
+            worktrees,
+            cargo_locks,
+        }
     }
 
     /// POST a **volumes-only** body (`worktrees: []`) — the decoupled
@@ -727,13 +776,7 @@ impl ChunkPoster {
         if volumes.is_empty() {
             return;
         }
-        let body = WorktreeCensusReq {
-            device_id: self.device_id,
-            tenant_id: self.tenant_id,
-            volumes,
-            worktrees: Vec::new(),
-            cargo_locks,
-        };
+        let body = self.body(volumes, Vec::new(), cargo_locks);
         self.send(body, false).await;
     }
 
@@ -744,25 +787,22 @@ impl ChunkPoster {
         let Some((client, url)) = &self.dest else {
             return;
         };
-        // Tenant-scoped: the census row this POST carries declares
-        // `tenant_id`, so the bearer must come from THAT binding's slot and
-        // not the device default. `attach_device_auth_for` degrades to
-        // unauthenticated on a slot miss rather than presenting another
-        // tenant's credential (`auth::select_device_bearer`), so the worst
-        // case is the pre-existing anonymous send — never a cross-tenant
-        // attribution, which would be worse than the status quo.
+        let (body, scope) = scope_census_body(body, &crate::auth::device_holds_usable_binding);
+        // Tenant-scoped: when the body declares `tenant_id` the scope is
+        // `Owned` and the bearer comes from THAT binding's slot. An unbacked
+        // default declares nothing and is `Unbacked`: it presents no
+        // credential at all, never the default binding's.
         //
-        // `for_device_default`: `self.tenant_id` is `resolve_tenant_id()`, i.e.
-        // `machine.json::active_tenant_id`. A machine that names no default is
-        // `Unpinned`, not `Unresolvable` (the same split
-        // `session::tenant_pin::TenantPin` draws), so its absence must NOT arm
-        // the D2 degrade — the census is this device's own view of itself.
-        match crate::auth::attach_device_auth_for(
-            client.post(url).json(&body),
-            crate::auth::TenantScope::for_device_default(self.tenant_id),
-        )
-        .send()
-        .await
+        // `scope` is [`census_tenant_scope`], decided for THIS send:
+        // `machine.json`'s default, `Owned` only when this device can present
+        // it, and the body's `tenant_id` rewritten from the same value. A
+        // machine that names no default is `Device`, not `Unresolved` (the
+        // same split `session::tenant_pin::TenantPin` draws), so its absence
+        // must NOT arm the D2 degrade — the census is this device's own view
+        // of itself.
+        match crate::auth::attach_device_auth_for(client.post(url).json(&body), scope)
+            .send()
+            .await
         {
             Ok(resp) if resp.status().is_success() => {
                 self.posted += 1;
@@ -1048,14 +1088,30 @@ pub struct WorktreeCensus {
     pub nm_present: bool,
     pub nm_is_junction: bool,
     /// Real (non-junction) bytes of `node_modules`. 0 when junctioned or
-    /// absent.
+    /// absent. APPARENT size: a file hardlinked from the pnpm store counts in
+    /// full here though removing the tree frees none of it.
     pub nm_bytes: u64,
+    /// The bytes removing `node_modules` frees: each inode once, and an inode
+    /// still linked from outside the tree (the pnpm content-addressed store)
+    /// not at all. `Some(0)` when junctioned or absent. `None` = UNKNOWN —
+    /// off unix (no link count in the directory record), or the tree could
+    /// not be read in full.
+    /// Additive on the wire: coord's `WorktreeItem` ignores unknown keys, and
+    /// any coord adoption must be `#[serde(default)]` reading a missing value
+    /// as UNKNOWN. Plan
+    /// `2026-11-22-worktree-census-counts-hardlinked-pnpm-store-bytes-as-reclaimable`.
+    pub nm_exclusive_bytes: Option<u64>,
 
     pub target_present: bool,
     pub target_is_junction: bool,
     /// Real (non-junction) bytes of the build `target` dir. 0 when
-    /// junctioned or absent.
+    /// junctioned or absent. APPARENT size: an in-tree hardlink pair (a cargo
+    /// uplift) counts twice.
     pub target_bytes: u64,
+    /// The bytes removing the build `target` dir frees, measured as
+    /// [`nm_exclusive_bytes`](Self::nm_exclusive_bytes) is: an in-tree
+    /// hardlink pair counts once. Same `Some(0)` / `None` reading.
+    pub target_exclusive_bytes: Option<u64>,
 
     /// Run-provenance (plan `2026-08-16-plan-corpus-authority-and-run-
     /// provenance`, Phase 1): the **effective** cargo target directory this
@@ -1083,10 +1139,49 @@ pub struct WorktreeCensus {
     /// the wire.
     pub build_slot: Option<String>,
 
+    /// [`build_target_dir`](Self::build_target_dir) with every symlink and
+    /// junction in its existing prefix resolved ([`resolved_volume_path`]):
+    /// the path the build's bytes actually land under, from which coord
+    /// derives the volume to CHARGE a build to. `build_target_dir` itself
+    /// stays unresolved — it is the identity other consumers compare against.
+    ///
+    /// `None` when `build_target_dir` is `None`, or when no ancestor of it
+    /// could be canonicalised — NOT OBSERVED, never "on the root volume".
+    /// Persisted as `build_target_volume_path TEXT NULL` on the three coord
+    /// census tables (web migration `wtcensus_volpath_01_resolved_volume_paths`).
+    /// Always serialized, like `build_target_dir`; an old coord ignores it.
+    pub build_target_volume_path: Option<String>,
+
+    /// [`path`](Self::path) resolved the same way: the path this checkout's
+    /// bytes actually live under (a symlinked `agent-worktrees/<id>` resolves
+    /// to its target, e.g. under `/data`). `path` itself stays unresolved.
+    /// `None` = NOT OBSERVED. Persisted as `worktree_volume_path TEXT NULL`.
+    pub worktree_volume_path: Option<String>,
+
     /// RFC3339 mtime of the worktree dir itself, `None` if unreadable.
     pub last_access_mtime: Option<String>,
-    /// Sum of the non-junction real bytes attributable to this worktree
-    /// (`nm_bytes + target_bytes`). A junctioned dir contributes 0.
+    /// RFC3339 birth time of the worktree dir ([`super::reclaim::dir_birth_time`]:
+    /// mtime of the `.git` gitlink file, falling back to `created()`); `None`
+    /// if unreadable. Coord echoes it on a remove so the runner can refuse a
+    /// directory re-created at the same path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir_created_at: Option<String>,
+    /// The bytes the operator gets back by removing this worktree's
+    /// `node_modules` and `target`: per dir, its EXCLUSIVE bytes where
+    /// measured ([`nm_exclusive_bytes`](Self::nm_exclusive_bytes),
+    /// [`target_exclusive_bytes`](Self::target_exclusive_bytes)), else its
+    /// apparent bytes (`nm_bytes` / `target_bytes`) where exclusivity is
+    /// `None` (off unix, or a walk that could not read every sub-directory).
+    /// An apparent fallback still counts store-hardlinked bytes in full, so it
+    /// can OVERSTATE what removal frees. A junctioned dir contributes 0. A pnpm tree
+    /// hardlinked from the store therefore contributes only its unshared
+    /// bytes, not its apparent size. Each dir is measured on its own, so an
+    /// inode linked from BOTH `node_modules` and `target`, or from several
+    /// worktrees once the store copy is pruned, counts 0 in each: summed
+    /// across rows whose exclusivity was measured, this is a lower bound on
+    /// what removing them all frees. A runner predating the exclusive fields
+    /// sent the apparent figure here; a row carrying `nm_exclusive_bytes` (even
+    /// as `null`) is from a runner that computes it this way.
     pub attributable_bytes: u64,
 
     /// G2 "work landed" — whether this worktree's HEAD is already
@@ -1114,6 +1209,13 @@ pub struct WorktreeCensus {
     /// OFF — the passive prove-out feed for arming reclaim.
     /// `Some(_)` is the live probe result; old runners omit the field and
     /// coord reads NULL (honest unknown).
+    ///
+    /// The census reports [`super::reclaim::probe_building_for_census`], the
+    /// lock-only half. On Linux that is a confirmed `.cargo-lock` flock holder
+    /// building this worktree (its cwd, moved by `-C` / `--manifest-path`);
+    /// `None` when `/proc/locks` could not be read or a build process could not
+    /// be attributed. When it is `Some(true)`, `build_target_dir` names the
+    /// target root that build locks.
     pub building: Option<bool>,
 
     /// Ξ_Worktree Phase 7.3 — canonical-checkout state, the input coord
@@ -1406,14 +1508,16 @@ pub(crate) fn remove_link(path: &Path) -> std::io::Result<()> {
 }
 
 /// Measure one candidate dir (`node_modules` / `target`):
-/// `(present, is_junction, bytes)`. A junction reports
-/// `(true, true, 0)` and is never walked.
-fn measure_dir(dir: &Path) -> (bool, bool, u64) {
+/// `(present, is_junction, bytes, exclusive_bytes)`. `bytes` is the apparent
+/// size; `exclusive_bytes` is what removing the dir frees, `None` when
+/// UNKNOWN (off unix, or the tree could not be read). A junction reports
+/// `(true, true, 0, Some(0))` and is never walked.
+fn measure_dir(dir: &Path) -> (bool, bool, u64, Option<u64>) {
     if !dir.exists() {
-        return (false, false, 0);
+        return (false, false, 0, Some(0));
     }
     if is_junction(dir) {
-        return (true, true, 0);
+        return (true, true, 0, Some(0));
     }
     // `present` and `is_junction` above are read live every time (one stat
     // each), so a removal or a junction swap shows at once; only the byte total
@@ -1421,10 +1525,26 @@ fn measure_dir(dir: &Path) -> (bool, bool, u64) {
     // census walk is now paced from its end and would otherwise size the same
     // trees several times as often as before (plan
     // `2026-10-24-runner-git-probes-spawn-40-processes-per-second-and-fetch-into-empty-dirs` Phase 3).
-    let bytes = super::census_size_memo::bytes_or_measure(dir, || {
-        super::orphan_target_reaper::measure_dir_size(dir).map(|m| m.bytes)
-    });
-    (true, false, bytes)
+    // An unreadable tree reads 0 apparent bytes, as before, and UNKNOWN
+    // exclusivity — never a fabricated `Some(0)`.
+    let (bytes, exclusive) = super::census_size_memo::size_or_measure(dir, || {
+        super::orphan_target_reaper::measure_dir_size(dir).map(|m| (m.bytes, m.exclusive_bytes))
+    })
+    .unwrap_or((0, None));
+    (true, false, bytes, exclusive)
+}
+
+/// [`WorktreeCensus::attributable_bytes`]: per dir, the exclusive bytes where
+/// measured, else the apparent bytes.
+fn reclaimable_footprint(
+    nm_bytes: u64,
+    nm_exclusive_bytes: Option<u64>,
+    target_bytes: u64,
+    target_exclusive_bytes: Option<u64>,
+) -> u64 {
+    nm_exclusive_bytes
+        .unwrap_or(nm_bytes)
+        .saturating_add(target_exclusive_bytes.unwrap_or(target_bytes))
 }
 
 /// [`is_junction`]'s test applied to metadata already in hand — a directory
@@ -1491,6 +1611,11 @@ pub(super) fn target_dir_for(worktree: &Path) -> PathBuf {
 pub(crate) struct BuildTarget {
     pub dir: Option<String>,
     pub slot: Option<String>,
+    /// [`dir`](Self::dir) with every symlink and junction in its existing
+    /// prefix resolved ([`resolved_volume_path`]) — the path the build's bytes
+    /// actually land under. `None` whenever `dir` is, or when no ancestor of
+    /// it could be canonicalised.
+    pub volume_path: Option<String>,
 }
 
 /// The directory a `cargo` invocation for this worktree runs FROM, which is
@@ -1694,7 +1819,12 @@ fn build_slot_for(target_dir: &Path) -> Option<String> {
 ///    ([`cargo_config_target_dir`], which explains why the walk stops there)
 ///    — the channel through which a repo is pinned to a pool slot.
 /// 3. The in-tree dir [`target_dir_for`] already measures for `target_bytes`,
-///    so the two fields describe the SAME directory in the common case.
+///    so the two fields describe the SAME directory in the common case. A
+///    row whose build is OBSERVED in a shared target ([`observed_build_target`])
+///    is the exception: `build_target_dir` names that target while
+///    `target_bytes` still measures `<wt>/target`, deliberately — coord prices
+///    a dedicated target from `target_bytes` and decides shared vs dedicated
+///    from `build_target_dir`.
 ///
 /// Both halves are `None` when the worktree is not a cargo project, and the
 /// dir is `None` when resolution somehow yields a non-absolute path — a
@@ -1703,14 +1833,24 @@ fn build_slot_for(target_dir: &Path) -> Option<String> {
 ///
 /// **Scope caveat, deliberately disclosed:** tier 1 reads the CENSUS
 /// PROCESS's environment, not the environment of the shell that actually ran
-/// the build in that worktree — no such per-worktree record exists on disk
-/// (`cargo-guard.sh` sets `CARGO_TARGET_DIR` per invocation and leaves no
-/// trace). Tiers 2 and 3 are genuinely per-worktree. In the normal fleet
+/// the build in that worktree — no per-worktree record of the env var exists
+/// on disk (`cargo-guard.sh` sets `CARGO_TARGET_DIR` per invocation). It does
+/// leave a RUN record, `<git-dir>/cargo-verify-last.json` (`finished_at: null`
+/// while a run is in flight), which the reclaim executor reads as its
+/// shared-target G6 signal (`reclaim::shared_build_active_for`); that records
+/// that a run is live, not which target dir it used, so it does not feed this
+/// resolution. Tiers 2 and 3 are genuinely per-worktree. In the normal fleet
 /// configuration the runner is not launched with `CARGO_TARGET_DIR` set, so
 /// tier 1 is absent and the value is per-worktree throughout; if an operator
 /// DOES export it before launching the runner, every row on that device will
 /// report that one dir, which is honest about what the process can observe
 /// but is machine-scoped rather than worktree-scoped.
+///
+/// This is the PREDICTED dir. On Linux, a row whose build is observed in
+/// flight reports the target root that build locks instead
+/// ([`observed_build_target`]), because a wrapper build in a linked worktree
+/// (cargo-guard, cargo-verify) sets its own `CARGO_TARGET_DIR` to the
+/// primary's shared target and leaves no trace this prediction can read.
 pub(crate) fn resolve_build_target(worktree: &Path, env_target_dir: Option<&str>) -> BuildTarget {
     let Some(invocation_dir) = cargo_invocation_dir_for(worktree) else {
         // Not a cargo project — there is no build target to attribute.
@@ -1731,6 +1871,40 @@ pub(crate) fn resolve_build_target(worktree: &Path, env_target_dir: Option<&str>
     BuildTarget {
         dir: Some(normalize_path_str(&dir)),
         slot: build_slot_for(&dir),
+        volume_path: resolved_volume_path(&dir),
+    }
+}
+
+/// `path` resolved through its nearest EXISTING ancestor
+/// ([`crate::util::existing_ancestor::resolve_through_existing_ancestor`]),
+/// in the census's forward-slashed form with a Windows verbatim prefix
+/// stripped ([`comparable_path`]) — the path coord derives a VOLUME from.
+///
+/// This is the deliberate counterpart of [`lexical_normalize`]: the IDENTITY
+/// fields (`path`, `build_target_dir`) stay unresolved because other consumers
+/// compare against them, while this one answers "which disk do the bytes land
+/// on". On a box where `agent-worktrees/<id>` is a symlink into
+/// `/data/qontinui/agent-worktrees/<id>`, the unresolved path prefix-matches
+/// `/` while the bytes are on `/data` (plan
+/// `2026-11-22-coord-charges-a-build-in-a-symlinked-agent-worktree-to-root`).
+/// The target dir may not exist yet, hence the nearest-existing-ancestor walk
+/// rather than `canonicalize`. `None` = NOT OBSERVED (no ancestor exists, it
+/// could not be canonicalised, or a component is a symlink that cannot be
+/// followed, e.g. a dangling one); coord then falls back to the unresolved path.
+pub(crate) fn resolved_volume_path(path: &Path) -> Option<String> {
+    crate::util::existing_ancestor::resolve_through_existing_ancestor(path)
+        .ok()
+        .map(|resolved| comparable_path(&resolved))
+}
+
+/// The `(build_target_dir, build_slot, volume_path)` of a target root an in-flight build
+/// was OBSERVED to lock (Linux, [`super::reclaim::probe_building_for_census`]).
+/// It overrides [`resolve_build_target`]'s prediction for that row.
+fn observed_build_target(target_root: &Path) -> BuildTarget {
+    BuildTarget {
+        dir: Some(normalize_path_str(target_root)),
+        slot: build_slot_for(target_root),
+        volume_path: resolved_volume_path(target_root),
     }
 }
 
@@ -2394,6 +2568,20 @@ fn compute_canonical_base_divergence(canonical: &Path) -> Option<String> {
 
 /// Build the census row for a single worktree dir.
 fn capture_worktree(repo: &str, worktree: &Path) -> WorktreeCensus {
+    // Run provenance: WHICH dir this worktree's builds write to, and whether
+    // that dir is a shared pool slot. Filesystem-only + cheap (a couple of
+    // `is_file` probes plus at most one small TOML parse) — no git spawn.
+    capture_worktree_with_build_target(repo, worktree, resolve_build_target_live(worktree))
+}
+
+/// [`capture_worktree`] with the build target already resolved, so a test can
+/// drive the whole row builder without the live `CARGO_TARGET_DIR` (which a
+/// `cargo-guard.sh` test run sets for itself) leaking into the row.
+fn capture_worktree_with_build_target(
+    repo: &str,
+    worktree: &Path,
+    build_target: BuildTarget,
+) -> WorktreeCensus {
     let branch =
         git_capture(worktree, &["symbolic-ref", "--short", "HEAD"]).filter(|s| !s.is_empty());
     let head_sha = git_capture(worktree, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty());
@@ -2466,13 +2654,33 @@ fn capture_worktree(repo: &str, worktree: &Path) -> WorktreeCensus {
     let is_dirty = dirty_verdict.as_conservative_bool();
     let is_dirty_known = dirty_verdict.is_known();
 
-    let (nm_present, nm_is_junction, nm_bytes) = measure_dir(&worktree.join("node_modules"));
-    let (target_present, target_is_junction, target_bytes) = measure_dir(&target_dir_for(worktree));
+    let (nm_present, nm_is_junction, nm_bytes, nm_exclusive_bytes) =
+        measure_dir(&worktree.join("node_modules"));
+    let (target_present, target_is_junction, target_bytes, target_exclusive_bytes) =
+        measure_dir(&target_dir_for(worktree));
+
+    // G6 shadow-mode: held-cargo-lock-only build probe for the FLEET census
+    // (NOT the reclaim executor's `probe_building`, which also counts recent
+    // file activity — editor saves / git ops are not builds and over-reported
+    // coord's build-concurrency gauge). Phase 2 of
+    // `plans/2026-06-08-coord-build-slot-budget-saturation-fix.md`. On Linux it
+    // OBSERVES the build: a confirmed `.cargo-lock` holder running in this
+    // worktree, and the target root it locks.
+    let census_build = super::reclaim::probe_building_for_census(worktree);
+    let building = census_build.building;
 
     // Run provenance: WHICH dir this worktree's builds write to, and whether
-    // that dir is a shared pool slot. Filesystem-only + cheap (a couple of
-    // `is_file` probes plus at most one small TOML parse) — no git spawn.
-    let build_target = resolve_build_target_live(worktree);
+    // that dir is a shared pool slot. An observed in-flight build reports the
+    // target it actually locks (plan
+    // `2026-11-19-coord-prices-every-building-linux-agent-worktree-as-a-dedicated-target`
+    // D1): a wrapper build in a linked worktree locks the primary's shared
+    // target, and coord prices a `build_target_dir` inside the worktree as a
+    // whole dedicated target. Otherwise the predicted dir the caller resolved
+    // ([`capture_worktree`]).
+    let build_target = match census_build.target_dir.as_deref() {
+        Some(observed) => observed_build_target(observed),
+        None => build_target,
+    };
 
     // WIP custody (Phase 3). Two bounded FILE READS on the hit path, ONE on
     // the miss path, and no subprocess at any point — `$GIT_DIR` comes from
@@ -2490,18 +2698,18 @@ fn capture_worktree(repo: &str, worktree: &Path) -> WorktreeCensus {
         .and_then(|m| m.modified().ok())
         .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
 
-    let attributable_bytes = nm_bytes.saturating_add(target_bytes);
+    let dir_created_at = super::reclaim::dir_birth_time(worktree).map(|t| t.to_rfc3339());
+
+    let attributable_bytes = reclaimable_footprint(
+        nm_bytes,
+        nm_exclusive_bytes,
+        target_bytes,
+        target_exclusive_bytes,
+    );
 
     // G2: ancestry/patch-id "landed in the repo's trunk" — local git only,
     // None when undeterminable (unresolvable trunk, git failure).
     let landed_in_main = compute_landed_in_main(worktree);
-
-    // G6 shadow-mode: held-cargo-lock-only build probe for the FLEET census
-    // (NOT the reclaim executor's `probe_building`, which also counts recent
-    // file activity — editor saves / git ops are not builds and over-reported
-    // coord's build-concurrency gauge). Phase 2 of
-    // `plans/2026-06-08-coord-build-slot-budget-saturation-fix.md`.
-    let building = Some(super::reclaim::probe_building_for_census(worktree));
 
     // Ξ_Worktree P7.3 — canonical-checkout state (per-REPO, not per-worktree;
     // it's fine that every worktree row of a repo carries the same values —
@@ -2526,12 +2734,17 @@ fn capture_worktree(repo: &str, worktree: &Path) -> WorktreeCensus {
         nm_present,
         nm_is_junction,
         nm_bytes,
+        nm_exclusive_bytes,
         target_present,
         target_is_junction,
         target_bytes,
+        target_exclusive_bytes,
         build_target_dir: build_target.dir,
         build_slot: build_target.slot,
+        build_target_volume_path: build_target.volume_path,
+        worktree_volume_path: resolved_volume_path(worktree),
         last_access_mtime,
+        dir_created_at,
         attributable_bytes,
         landed_in_main,
         building,
@@ -2875,13 +3088,37 @@ fn volume_holding<'a>(volumes: &'a [VolumeReport], path: &Path) -> Option<&'a Vo
 }
 
 /// `path` in the separator-normalized form [`volume_key`] produces, with a
-/// Windows verbatim prefix (`\\?\`) dropped so a canonicalized path still
-/// compares against the plain drive-letter key.
+/// Windows verbatim prefix dropped so a canonicalized path still compares
+/// against the plain key ([`strip_verbatim_prefix`]).
 fn comparable_path(path: &Path) -> String {
-    let normalized = normalize_path_str(path);
+    strip_verbatim_prefix(&normalize_path_str(path))
+}
+
+/// Drop a Windows verbatim prefix from an already forward-slashed path.
+///
+/// `canonicalize` on Windows yields `\\?\D:\...` for a drive path and
+/// `\\?\UNC\srv\share\...` for a UNC share. (What it yields for a mapped
+/// network drive is unverified here.)
+/// Forward-slashed, those are `//?/D:/...` -> `D:/...`, and `//?/UNC/srv/share/...`
+/// -> `//srv/share/...` — the proper UNC form, which is how [`volume_key`]
+/// spells a share's mount. Stripping only `//?/` from the UNC form would leave
+/// `UNC/srv/share/...`, a relative-looking string that matches no volume key
+/// and that coord would still prefer over the lexical path. The `UNC` marker
+/// is matched case-insensitively, as Windows treats it.
+fn strip_verbatim_prefix(normalized: &str) -> String {
+    const VERBATIM_UNC: &str = "//?/UNC/";
+    let split = (
+        normalized.get(..VERBATIM_UNC.len()),
+        normalized.get(VERBATIM_UNC.len()..),
+    );
+    if let (Some(head), Some(rest)) = split {
+        if head.eq_ignore_ascii_case(VERBATIM_UNC) {
+            return format!("//{rest}");
+        }
+    }
     match normalized.strip_prefix("//?/") {
         Some(rest) => rest.to_string(),
-        None => normalized,
+        None => normalized.to_string(),
     }
 }
 
@@ -3029,12 +3266,22 @@ fn essential_paths() -> Vec<PathBuf> {
 /// effective cargo target dir (`build_target_dir`). A `CARGO_TARGET_DIR` on a
 /// removable volume makes that volume the runner's even when no worktree is on
 /// it.
+///
+/// Each row contributes its symlink-RESOLVED path when the census observed one
+/// (`worktree_volume_path` / `build_target_volume_path`), because that is the
+/// volume the bytes are on; the unresolved path is the fallback.
 fn in_use_paths(root: Option<PathBuf>, snapshot: Option<&WorktreeCensusReq>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = root.into_iter().collect();
     if let Some(req) = snapshot {
         for w in &req.worktrees {
-            paths.push(PathBuf::from(&w.path));
-            if let Some(dir) = &w.build_target_dir {
+            paths.push(PathBuf::from(
+                w.worktree_volume_path.as_ref().unwrap_or(&w.path),
+            ));
+            if let Some(dir) = w
+                .build_target_volume_path
+                .as_ref()
+                .or(w.build_target_dir.as_ref())
+            {
                 paths.push(PathBuf::from(dir));
             }
         }
@@ -3723,6 +3970,98 @@ async fn census_cycle<F, Fut>(
 mod tests {
     use super::*;
 
+    /// The body a poster actually builds carries the machine's tenant into
+    /// the gate, so a presentable default is declared AND presented (never
+    /// `Device`, which would present the default binding instead), and an
+    /// unpresentable one is `Unbacked`. Drives [`ChunkPoster::body`], the
+    /// builder both `post` and `post_volumes` use.
+    #[test]
+    fn chunk_poster_body_feeds_the_machine_tenant_into_the_gate() {
+        use crate::auth::TenantScope;
+        let t = Uuid::from_u128(0xC0FFEE);
+        let poster = ChunkPoster {
+            dest: None,
+            device_id: Uuid::from_u128(1),
+            tenant_id: Some(t),
+            posted: 0,
+            failed: 0,
+        };
+        let (body, scope) =
+            scope_census_body(poster.body(Vec::new(), Vec::new(), None), &|x| *x == t);
+        assert_eq!(scope, TenantScope::Owned(t));
+        assert_eq!(body.tenant_id, Some(t));
+
+        let (body, scope) =
+            scope_census_body(poster.body(Vec::new(), Vec::new(), None), &|_| false);
+        assert_eq!(scope, TenantScope::Unbacked(t));
+        assert_eq!(body.tenant_id, None);
+    }
+
+    /// A census body declares the device default only when this device can
+    /// present it: an unbacked default declares nothing (and presents no
+    /// tenant slot), a backed one declares itself, and a machine naming no
+    /// default stays `Device` (no D2 degrade).
+    #[test]
+    fn census_declares_the_device_default_only_when_it_is_presentable() {
+        use crate::auth::TenantScope;
+        let t = Uuid::from_u128(0xC0FFEE);
+
+        let unbacked = census_tenant_scope(Some(t), &|_| false);
+        assert_eq!(unbacked, TenantScope::Unbacked(t));
+        assert_eq!(unbacked.declared_tenant(), None);
+
+        let backed = census_tenant_scope(Some(t), &|x| *x == t);
+        assert_eq!(backed, TenantScope::Owned(t));
+        assert_eq!(backed.declared_tenant(), Some(t));
+
+        assert_eq!(census_tenant_scope(None, &|_| false), TenantScope::Device);
+    }
+
+    /// The census body's declared tenant is rewritten from the SAME scope the
+    /// send presents, decided per send: an unbacked default is stripped from
+    /// the body, a backed one kept, and the presentability check is consulted
+    /// on every call (so a slot that dies or appears mid-walk is seen).
+    #[test]
+    fn census_body_tenant_and_bearer_come_from_one_per_send_scope() {
+        use crate::auth::TenantScope;
+        use std::cell::Cell;
+        let t = Uuid::from_u128(0xC0FFEE);
+        let body = || WorktreeCensusReq {
+            device_id: Uuid::from_u128(1),
+            tenant_id: Some(t),
+            volumes: Vec::new(),
+            worktrees: Vec::new(),
+            cargo_locks: None,
+        };
+        let live = Cell::new(true);
+        let calls = Cell::new(0u32);
+        let check = |x: &Uuid| {
+            calls.set(calls.get() + 1);
+            live.get() && *x == t
+        };
+
+        let (b, scope) = scope_census_body(body(), &check);
+        assert_eq!(scope, TenantScope::Owned(t));
+        assert_eq!(b.tenant_id, Some(t));
+
+        live.set(false);
+        let (b, scope) = scope_census_body(body(), &check);
+        assert_eq!(scope, TenantScope::Unbacked(t));
+        assert_eq!(b.tenant_id, None);
+        assert_eq!(calls.get(), 2, "presentability must be re-read per send");
+
+        // No default: `Device`, and the body stays tenant-less.
+        let (b, scope) = scope_census_body(
+            WorktreeCensusReq {
+                tenant_id: None,
+                ..body()
+            },
+            &check,
+        );
+        assert_eq!(scope, TenantScope::Device);
+        assert_eq!(b.tenant_id, None);
+    }
+
     /// Phase 3 (plan 2026-09-23-…-ungated): at a CRITICAL verdict the periodic
     /// census tick never starts the walk — zero `git` spawns — across any
     /// number of ticks, and says so exactly once. Once the reading recovers it
@@ -4284,14 +4623,25 @@ mod tests {",
         assert!(!is_junction(dir.path()));
     }
 
+    /// The exclusive bytes a hardlink-free tree of `n` bytes measures: all of
+    /// them on unix, UNKNOWN elsewhere.
+    fn ex(n: u64) -> Option<u64> {
+        if cfg!(unix) {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn missing_dir_measures_as_absent() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("node_modules");
-        let (present, is_junction, bytes) = measure_dir(&missing);
+        let (present, is_junction, bytes, exclusive) = measure_dir(&missing);
         assert!(!present);
         assert!(!is_junction);
         assert_eq!(bytes, 0);
+        assert_eq!(exclusive, Some(0), "an absent dir frees nothing, known");
     }
 
     #[test]
@@ -4301,10 +4651,12 @@ mod tests {",
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(dir.path().join("a.bin"), vec![0u8; 100]).unwrap();
         std::fs::write(sub.join("b.bin"), vec![0u8; 250]).unwrap();
-        let total = super::super::orphan_target_reaper::measure_dir_size(dir.path())
-            .unwrap()
-            .bytes;
-        assert_eq!(total, 350, "should sum nested real files");
+        let m = super::super::orphan_target_reaper::measure_dir_size(dir.path()).unwrap();
+        assert_eq!(m.bytes, 350, "should sum nested real files");
+        #[cfg(unix)]
+        assert_eq!(m.exclusive_bytes, Some(350), "no hardlinks: all exclusive");
+        #[cfg(not(unix))]
+        assert_eq!(m.exclusive_bytes, None);
     }
 
     #[test]
@@ -4315,9 +4667,9 @@ mod tests {",
         let nm = dir.path().join("node_modules");
         std::fs::create_dir(&nm).unwrap();
         std::fs::write(nm.join("pkg.json"), vec![0u8; 42]).unwrap();
-        assert_eq!(measure_dir(&nm), (true, false, 42));
+        assert_eq!(measure_dir(&nm), (true, false, 42, ex(42)));
         std::fs::remove_dir_all(&nm).unwrap();
-        assert_eq!(measure_dir(&nm), (false, false, 0));
+        assert_eq!(measure_dir(&nm), (false, false, 0, Some(0)));
     }
 
     #[test]
@@ -4329,12 +4681,12 @@ mod tests {",
         let t = dir.path().join("target");
         std::fs::create_dir(&t).unwrap();
         std::fs::write(t.join("old.bin"), vec![0u8; 42]).unwrap();
-        assert_eq!(measure_dir(&t), (true, false, 42));
+        assert_eq!(measure_dir(&t), (true, false, 42, ex(42)));
         std::fs::remove_dir_all(&t).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         std::fs::create_dir(&t).unwrap();
         std::fs::write(t.join("new.bin"), vec![0u8; 9]).unwrap();
-        assert_eq!(measure_dir(&t), (true, false, 9));
+        assert_eq!(measure_dir(&t), (true, false, 9, ex(9)));
     }
 
     #[cfg(windows)]
@@ -4344,7 +4696,7 @@ mod tests {",
         let nm = dir.path().join("node_modules");
         std::fs::create_dir(&nm).unwrap();
         std::fs::write(nm.join("pkg.json"), vec![0u8; 42]).unwrap();
-        assert_eq!(measure_dir(&nm), (true, false, 42));
+        assert_eq!(measure_dir(&nm), (true, false, 42, ex(42)));
         std::fs::remove_dir_all(&nm).unwrap();
         let elsewhere = dir.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
@@ -4362,7 +4714,7 @@ mod tests {",
         }
         assert_eq!(
             measure_dir(&nm),
-            (true, true, 0),
+            (true, true, 0, Some(0)),
             "the junction is read live"
         );
     }
@@ -4373,10 +4725,11 @@ mod tests {",
         let nm = dir.path().join("node_modules");
         std::fs::create_dir(&nm).unwrap();
         std::fs::write(nm.join("pkg.json"), vec![0u8; 42]).unwrap();
-        let (present, is_junction, bytes) = measure_dir(&nm);
+        let (present, is_junction, bytes, exclusive) = measure_dir(&nm);
         assert!(present);
         assert!(!is_junction);
         assert_eq!(bytes, 42);
+        assert_eq!(exclusive, ex(42));
     }
 
     #[test]
@@ -4457,6 +4810,176 @@ mod tests {",
         std::fs::create_dir_all(dir.path().join("src-tauri")).unwrap();
         std::fs::write(dir.path().join("src-tauri").join("Cargo.toml"), "[package]").unwrap();
         dir
+    }
+
+    // --- symlink-resolved volume paths (plan
+    // `2026-11-22-coord-charges-a-build-in-a-symlinked-agent-worktree-to-root`).
+
+    /// A symlinked worktree dir resolves to its TARGET's path, while the
+    /// identity field stays the unresolved link path.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_worktree_resolves_to_the_link_targets_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("data").join("agent-worktrees").join("01a");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("agent-worktrees-01a");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canon_real = std::fs::canonicalize(&real).unwrap();
+
+        assert_eq!(
+            resolved_volume_path(&link).as_deref(),
+            Some(comparable_path(&canon_real).as_str())
+        );
+        assert_ne!(resolved_volume_path(&link), Some(normalize_path_str(&link)));
+    }
+
+    /// The census case the plan is about: a cargo worktree reached through a
+    /// symlinked parent, whose in-tree `target/` does NOT exist yet. The
+    /// target resolves through its nearest existing ancestor (the repo dir,
+    /// under the link) to the link target's volume, and `dir` stays
+    /// unresolved.
+    #[cfg(unix)]
+    #[test]
+    fn a_not_yet_built_target_under_a_symlinked_parent_resolves_through_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_id = tmp.path().join("data").join("01a");
+        let real_repo = real_id.join("qontinui-runner");
+        std::fs::create_dir_all(real_repo.join("src-tauri")).unwrap();
+        std::fs::write(real_repo.join("src-tauri").join("Cargo.toml"), "[package]").unwrap();
+        let link_id = tmp.path().join("agent-worktrees").join("01a");
+        std::fs::create_dir_all(link_id.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_id, &link_id).unwrap();
+        let worktree = link_id.join("qontinui-runner");
+
+        let bt = resolve_build_target(&worktree, None);
+        let unresolved_target = lexical_normalize(&target_dir_for(&worktree));
+        assert!(!unresolved_target.exists(), "the target must not exist yet");
+        assert_eq!(
+            bt.dir.as_deref(),
+            Some(normalize_path_str(&unresolved_target).as_str())
+        );
+
+        let canon_repo = std::fs::canonicalize(&real_repo).unwrap();
+        let rel = unresolved_target.strip_prefix(&worktree).unwrap();
+        let expect = comparable_path(&canon_repo.join(rel));
+        assert_eq!(bt.volume_path.as_deref(), Some(expect.as_str()));
+        let canon_data = comparable_path(&std::fs::canonicalize(tmp.path().join("data")).unwrap());
+        assert!(
+            bt.volume_path.as_deref().unwrap().starts_with(&canon_data),
+            "{:?} is not under the link target {canon_data}",
+            bt.volume_path
+        );
+    }
+
+    /// A plain (non-symlinked) dir is unchanged, modulo canonicalisation of
+    /// the temp root itself (macOS `/var` -> `/private/var`).
+    #[test]
+    fn a_plain_dir_resolves_to_itself() {
+        let wt = tauri_worktree();
+        let canon = std::fs::canonicalize(wt.path()).unwrap();
+        assert_eq!(
+            resolved_volume_path(wt.path()).as_deref(),
+            Some(comparable_path(&canon).as_str())
+        );
+        let bt = resolve_build_target(wt.path(), None);
+        let rel = lexical_normalize(&target_dir_for(wt.path()));
+        let rel = rel.strip_prefix(wt.path()).unwrap();
+        assert_eq!(
+            bt.volume_path.as_deref(),
+            Some(comparable_path(&canon.join(rel)).as_str())
+        );
+    }
+
+    /// No build target, no resolved build-target path.
+    #[test]
+    fn a_non_cargo_worktree_has_no_build_target_volume_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_build_target(dir.path(), None),
+            BuildTarget::default()
+        );
+    }
+
+    /// ARMING test for the plan: the production row builder
+    /// ([`capture_worktree_with_build_target`], which `capture_worktree` calls
+    /// with the live `CARGO_TARGET_DIR`) run on a cargo worktree reached
+    /// through a symlinked `agent-worktrees/<id>`. BOTH volume fields must land
+    /// under the symlink TARGET, while the identity fields (`path`,
+    /// `build_target_dir`) stay spelled through the link.
+    #[cfg(unix)]
+    #[test]
+    fn capture_worktree_on_a_symlinked_worktree_reports_both_volume_paths_under_the_link_target() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        let real_id = tmp.path().join("data").join("01a");
+        let real_repo = real_id.join("qontinui-runner");
+        std::fs::create_dir_all(real_repo.join("src-tauri")).unwrap();
+        std::fs::write(real_repo.join("src-tauri").join("Cargo.toml"), "[package]").unwrap();
+        let link_id = tmp.path().join("agent-worktrees").join("01a");
+        std::fs::create_dir_all(link_id.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_id, &link_id).unwrap();
+        let worktree = link_id.join("qontinui-runner");
+
+        let row = capture_worktree_with_build_target(
+            "qontinui-runner",
+            &worktree,
+            resolve_build_target(&worktree, None),
+        );
+
+        let canon_data = comparable_path(&std::fs::canonicalize(tmp.path().join("data")).unwrap());
+        let link_prefix = normalize_path_str(&link_id);
+
+        // Identity fields: unresolved, through the link.
+        assert_eq!(row.path, normalize_path_str(&worktree));
+        let target_dir = row
+            .build_target_dir
+            .as_deref()
+            .expect("a cargo worktree has a target");
+        assert!(
+            target_dir.starts_with(&link_prefix),
+            "{target_dir} not via the link"
+        );
+
+        // Volume fields: resolved, under the link target.
+        let wt_vol = row
+            .worktree_volume_path
+            .as_deref()
+            .expect("worktree volume observed");
+        assert_eq!(
+            wt_vol,
+            comparable_path(&std::fs::canonicalize(&real_repo).unwrap())
+        );
+        assert!(
+            wt_vol.starts_with(&canon_data),
+            "{wt_vol} not under {canon_data}"
+        );
+        let bt_vol = row
+            .build_target_volume_path
+            .as_deref()
+            .expect("build target volume observed");
+        assert!(
+            bt_vol.starts_with(&canon_data),
+            "{bt_vol} not under {canon_data}"
+        );
+        assert!(
+            !bt_vol.starts_with(&link_prefix),
+            "{bt_vol} still via the link"
+        );
+    }
+
+    /// A10 at the census: a worktree reached through a DANGLING symlink has no
+    /// observed volume path — coord falls back to the lexical path rather than
+    /// being handed the link's parent joined with the link's name as
+    /// "resolved".
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlinked_worktree_has_no_volume_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("agent-worktrees-01a");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &link).unwrap();
+        assert_eq!(resolved_volume_path(&link), None);
+        assert_eq!(resolved_volume_path(&link.join("qontinui-runner")), None);
     }
 
     /// Rule 1 — an ABSOLUTE `CARGO_TARGET_DIR` wins over everything, and a
@@ -5409,6 +5932,25 @@ mod tests {",
         );
     }
 
+    /// A row's symlink-RESOLVED paths, when observed, are what put a volume
+    /// in use: the bytes are on the link target's volume, not the link's.
+    #[test]
+    fn in_use_paths_prefers_the_resolved_volume_paths() {
+        let mut resolved = row_building_into("/home/w/a", Some("/home/w/a/target"));
+        resolved.worktree_volume_path = Some("/data/w/a".to_string());
+        resolved.build_target_volume_path = Some("/data/w/a/target".to_string());
+        let snapshot = snapshot_of(vec![resolved, row_building_into("/home/w/b", Some("/t/b"))]);
+        assert_eq!(
+            in_use_paths(None, Some(snapshot.req.as_ref())),
+            vec![
+                PathBuf::from("/data/w/a"),
+                PathBuf::from("/data/w/a/target"),
+                PathBuf::from("/home/w/b"),
+                PathBuf::from("/t/b"),
+            ]
+        );
+    }
+
     /// W2: the publisher probe hands on the root, the snapshot's rows and
     /// build dirs, and the caller's external mount, once a removable volume is
     /// under a floor.
@@ -5688,6 +6230,33 @@ mod tests {",
             "E:/scratch",
             "a canonicalized (verbatim) path compares against the plain key"
         );
+    }
+
+    /// A2: a verbatim UNC path (a share, as
+    /// `canonicalize` returns it on Windows) becomes the proper `//srv/share`
+    /// form, never the relative-looking `UNC/srv/share`. Pure string
+    /// transform, so it runs on any OS.
+    #[test]
+    fn a_verbatim_unc_path_becomes_a_proper_unc_path() {
+        assert_eq!(
+            strip_verbatim_prefix("//?/UNC/srv/share/agent-worktrees/01a"),
+            "//srv/share/agent-worktrees/01a"
+        );
+        assert_eq!(strip_verbatim_prefix("//?/unc/srv/share"), "//srv/share");
+        assert_eq!(strip_verbatim_prefix("//?/E:/scratch"), "E:/scratch");
+        assert_eq!(strip_verbatim_prefix("//srv/share/x"), "//srv/share/x");
+        assert_eq!(strip_verbatim_prefix("/home/x"), "/home/x");
+        // The backslashed spelling, through the full comparable form.
+        assert_eq!(
+            comparable_path(Path::new(r"\\?\UNC\srv\share\wt")),
+            "//srv/share/wt"
+        );
+        // And it is held by the share's volume key, as `volume_key` spells it.
+        let key = volume_key(Path::new(r"\\srv\share"));
+        assert!(volume_key_holds(
+            &key,
+            &comparable_path(Path::new(r"\\?\UNC\srv\share\wt"))
+        ));
     }
 
     /// `removable` flows from the mount reading into the report, and rides the
@@ -6152,6 +6721,90 @@ mod tests {",
         // (The dropped root-mtime-recency heuristic is what over-reported the
         // fleet `count_building` gauge — see this plan's Phase 2.)
         assert_eq!(row.building, Some(false));
+    }
+
+    /// The census reuses one build snapshot for 10 s; a fresh reading
+    /// replaces it (an older one never does), so a test makes the reading it
+    /// asserts on current — the production path, not a test twin.
+    #[cfg(target_os = "linux")]
+    fn refresh_build_snapshot() {
+        let _ = super::super::cargo_locks::build_snapshot(Duration::ZERO);
+    }
+
+    /// A linked worktree (`.git` FILE, a `Cargo.toml`) and a `.cargo-lock`
+    /// in its own `target` (`in_tree`) or the primary's shared `target-agent`.
+    /// Returns `(worktree, target root, lock file)`.
+    #[cfg(target_os = "linux")]
+    fn linux_build_fixture(tmp: &Path, in_tree: bool) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::fs::canonicalize(tmp).unwrap();
+        let wt = base
+            .join("agent-worktrees")
+            .join("a1")
+            .join("qontinui-runner");
+        std::fs::create_dir_all(wt.join("src-tauri")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /nonexistent/admin/dir\n").unwrap();
+        std::fs::write(wt.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let target = if in_tree {
+            wt.join("target")
+        } else {
+            base.join("qontinui-runner").join("target-agent")
+        };
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        let lock = target.join("debug").join(".cargo-lock");
+        std::fs::write(&lock, b"").unwrap();
+        (wt, target, lock)
+    }
+
+    /// (a) A wrapper build in a linked worktree locks the PRIMARY's shared
+    /// `target-agent`. The census row must say the worktree is building and
+    /// that its build lands in `target-agent` — before this, Linux rows were
+    /// never `building` and always reported the lexical `<wt>/target`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_wrapper_build_is_reported_building_in_the_shared_target_it_locks() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, target, lock) = linux_build_fixture(tmp.path(), false);
+
+        let fake = super::super::cargo_locks::tests::spawn_fake_build(&lock, &wt.join("src-tauri"));
+        refresh_build_snapshot();
+        let row = capture_worktree("qontinui-runner", &wt);
+        drop(fake);
+        refresh_build_snapshot();
+
+        assert_eq!(row.building, Some(true), "{row:?}");
+        assert_eq!(
+            row.build_target_dir.as_deref(),
+            Some(normalize_path_str(&target).as_str())
+        );
+        assert_eq!(row.build_slot, None);
+
+        // Released → idle again, and the row falls back to the predicted dir.
+        let idle = capture_worktree("qontinui-runner", &wt);
+        assert_eq!(idle.building, Some(false));
+        assert_eq!(idle.build_target_dir, resolve_build_target_live(&wt).dir);
+        assert_ne!(idle.build_target_dir, row.build_target_dir);
+    }
+
+    /// (b) A genuine in-tree build keeps `<wt>/target` (priced dedicated).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_in_tree_build_is_reported_building_in_its_own_target() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, target, lock) = linux_build_fixture(tmp.path(), true);
+
+        let fake = super::super::cargo_locks::tests::spawn_fake_build(&lock, &wt);
+        refresh_build_snapshot();
+        let row = capture_worktree("qontinui-runner", &wt);
+        drop(fake);
+        refresh_build_snapshot();
+
+        assert_eq!(row.building, Some(true), "{row:?}");
+        assert_eq!(
+            row.build_target_dir.as_deref(),
+            Some(normalize_path_str(&target).as_str())
+        );
     }
 
     const LANDED_TARGET_ENV: &str = "QONTINUI_TEST_LANDED_TARGET";
@@ -6641,12 +7294,17 @@ mod tests {",
             nm_present: false,
             nm_is_junction: false,
             nm_bytes: 0,
-            target_present: false,
+            nm_exclusive_bytes: Some(0),
+            target_present: bytes > 0,
             target_is_junction: false,
-            target_bytes: 0,
+            target_bytes: bytes,
+            target_exclusive_bytes: Some(bytes),
             build_target_dir: None,
             build_slot: None,
+            build_target_volume_path: None,
+            worktree_volume_path: None,
             last_access_mtime: None,
+            dir_created_at: None,
             attributable_bytes: bytes,
             landed_in_main: None,
             building: None,
@@ -6891,6 +7549,79 @@ mod tests {",
         assert_eq!(row.nm_bytes, 10);
         assert_eq!(row.target_bytes, 20);
         assert_eq!(row.attributable_bytes, 30);
+    }
+
+    /// An own `node_modules` holding a file hardlinked from outside it (a pnpm
+    /// tree imported from the store): the file counts in `nm_bytes`, the
+    /// apparent size, and not in `attributable_bytes`, since removing the
+    /// worktree frees none of it. Plan
+    /// `2026-11-22-worktree-census-counts-hardlinked-pnpm-store-bytes-as-reclaimable`.
+    #[cfg(unix)]
+    #[test]
+    fn attributable_bytes_exclude_a_store_hardlinked_node_modules_file() {
+        let _amb = crate::test_env::isolated_ambient();
+        let store = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nm = dir.path().join("node_modules");
+        std::fs::create_dir(&nm).unwrap();
+        let stored = store.path().join("pkg.js");
+        std::fs::write(&stored, vec![0u8; 5000]).unwrap();
+        std::fs::hard_link(&stored, nm.join("pkg.js")).unwrap();
+        std::fs::write(nm.join("own.json"), vec![0u8; 12]).unwrap();
+        let row = capture_worktree("qontinui-web", dir.path());
+        assert_eq!(row.nm_bytes, 5012, "apparent size counts the store file");
+        assert_eq!(row.nm_exclusive_bytes, Some(12));
+        assert_eq!(
+            row.attributable_bytes, 12,
+            "only the unshared bytes are reclaimable"
+        );
+    }
+
+    /// The same property, entered the way the census population is: the
+    /// workspace walk (`enumerate_worktrees_with`) that `spawn_census`'s feed
+    /// runs, over a canonical `qontinui-*` checkout whose own `node_modules`
+    /// is hardlinked to a store outside it.
+    #[cfg(unix)]
+    #[test]
+    fn the_census_walk_reports_store_hardlinked_node_modules_as_unreclaimable() {
+        let _amb = crate::test_env::isolated_ambient();
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("qontinui-web");
+        std::fs::create_dir(&repo).unwrap();
+        // A real (empty) repo, so git's discovery stops here instead of
+        // walking up into whatever repo TMPDIR may sit inside.
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("git runs");
+        assert!(init.success(), "git init succeeds");
+        let nm = repo.join("node_modules");
+        std::fs::create_dir(&nm).unwrap();
+        let stored = store.path().join("pkg.js");
+        std::fs::write(&stored, vec![0u8; 5000]).unwrap();
+        std::fs::hard_link(&stored, nm.join("pkg.js")).unwrap();
+        std::fs::write(nm.join("own.json"), vec![0u8; 12]).unwrap();
+
+        let mut rows = Vec::new();
+        enumerate_worktrees_with(root.path(), &mut |row| rows.push(row));
+        let row = rows
+            .iter()
+            .find(|r| std::fs::canonicalize(&r.path).ok() == std::fs::canonicalize(&repo).ok())
+            .expect("the canonical checkout is reported");
+        assert_eq!(row.nm_bytes, 5012, "apparent size counts the store file");
+        assert_eq!(
+            row.attributable_bytes, 12,
+            "the walk reports only the unshared bytes as reclaimable"
+        );
+    }
+
+    #[test]
+    fn reclaimable_footprint_falls_back_to_apparent_where_exclusivity_is_unknown() {
+        assert_eq!(reclaimable_footprint(10, None, 20, None), 30);
+        assert_eq!(reclaimable_footprint(10, Some(1), 20, None), 21);
+        assert_eq!(reclaimable_footprint(10, Some(1), 20, Some(2)), 3);
     }
 
     // ── CRITICAL-2 regression: a wedged git must not publish "clean" ────────

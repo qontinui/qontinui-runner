@@ -205,7 +205,7 @@
 #
 # Usage:  session-census.sh [--json] [--quiet] [--self-pid PID[,PID...]]
 #                           [--active-minutes N] [--cpu-sample-seconds N]
-#                           [--cpu-floor-pct N]
+#                           [--cpu-floor-pct N] [--deadline-s SECS]
 #   --json       one JSON object on stdout (the contract machine-quiesce-check.sh
 #                reads): {as_of, host, os, source, self:{resolved, starts, pids,
 #                agent_pids}, total, runner_spawned, external, restart_kills,
@@ -220,7 +220,24 @@
 #                ROOT -- see build_attribution() and build_fd_sessions(); null
 #                otherwise),
 #                ancestry, account, cwd, idle_min, session_id,
-#                argv_session_id (a claude row's `--session-id`; else null),
+#                argv_session_id (a claude row's `--session-id`, else the
+#                uuid its `--resume`/`-r` names -- see argv_session_ids();
+#                else null),
+#                wrapper_of / via_wrapper (claude rows, present only when set:
+#                a Windows identity-shim wrapper -- a claude.exe whose first
+#                command-line token is a path under a `qontinui-identity-*`
+#                directory with EXACTLY ONE direct non-wrapper claude child --
+#                gets wrapper_of=<child pid> and takes its session_id and
+#                argv_session_id FROM the child; the child gets
+#                via_wrapper=<wrapper pid>. A wrapper with zero or several
+#                claude children, or a claude.exe outside qontinui-identity-*,
+#                is left unmarked. activity.counts excludes wrapper rows. When
+#                the child's id is unreadable and the wrapper's own argv names
+#                one, the child takes it (session_id_source wrapper_argv).
+#                Only the per-launch %TEMP% `qontinui-identity-*` leaf is
+#                recognised: the runner's persistent identity-shim dir and
+#                `qontinui-shim-*` dirs are NOT, so such pairs stay unmarked
+#                and keep blocking every repo, as before),
 #                activity, activity_evidence}], activity:{status (ok |
 #                not_observable_on_this_os), counts:{working, idle, stale,
 #                unknown} over non-self agents, active_minutes,
@@ -233,7 +250,9 @@
 #                of not_a_service]}, ide_checks_ignored:{count, pids,
 #                processes:[{pid, ppid, name, age_s, launched_by, ancestry}]},
 #                service_table:{status (ok | unreadable |
-#                not_applicable), count, error}}. `total`/`external`/`runner_spawned` EXCLUDE
+#                not_applicable), count, error}, complete (true | false),
+#                cut (null, or "<step>: <n> of <m> processes" -- see
+#                --deadline-s)}. `total`/`external`/`runner_spawned` EXCLUDE
 #                self; `builds` excludes self and IDE checks; `self.pids` is the walked chain up to the nearest agent
 #                plus every descendant of that agent.
 #   --quiet      print nothing; the exit code is the answer.
@@ -242,12 +261,30 @@
 #   --cpu-sample-seconds N  the one shared CPU window (5; 0 = no sample, so a
 #                           busy/shell session with no recent message is `unknown`)
 #   --cpu-floor-pct N       CPU above N% of one core over the window is working (10)
+#   --deadline-s SECS       bound THIS run to SECS seconds of real clock from its
+#                           own start (env SESSION_CENSUS_DEADLINE_S; the flag
+#                           wins). The grammar machine-quiesce-check.sh's run
+#                           deadline reads: 1-9 digits, an optional fraction, at
+#                           least 1 ms; anything else is exit 2. The census then
+#                           checks the deadline between processes in the
+#                           attribution pass, before each session-record and
+#                           transcript read, and before the CPU window -- which it
+#                           never waits out past the deadline. On expiry it stops
+#                           reading and emits the rows it already has, with
+#                           `complete: false` and `cut` naming the step
+#                           (`attribution`, `activity` or `cpu window`) and how
+#                           far it got; an agent row it did not read reads
+#                           `unknown`. Exit is then 1 when those rows already hold
+#                           a runner-hosted session (a live session found is a
+#                           fact), else 3 -- never 0. Every run that was not cut
+#                           says `complete: true`. Plan
+#                           2026-11-21-quiesce-check-whole-run-bound, D4.
 #
 # Fixture inputs (tests; no live system needed):
 #   SESSION_CENSUS_OS        linux | macos | windows   (default: uname)
 #   SESSION_CENSUS_PS_FILE   canned process table in that OS's source format
 #   SESSION_CENSUS_SELF_PID  self-walk start pid(s), in the table's pid space
-#   SESSION_CENSUS_PROC      a /proc root for the Linux environ/cwd reads
+#   SESSION_CENSUS_PROC      a /proc root for the Linux environ/cwd/cmdline reads
 #   SESSION_CENSUS_NOW       epoch seconds used as "now"
 #   SESSION_CENSUS_REGISTRY_DIRS  colon-separated session-record dirs (a fixture
 #                            run reads none unless this is set)
@@ -259,10 +296,32 @@
 #         1 = runner-hosted agent sessions are live (a restart kills them)
 #         2 = the census itself could not run
 #         3 = none confirmed, but a runner-descended `node` has an unreadable
-#             command line and may be one -- UNKNOWN, never 0
+#             command line and may be one -- UNKNOWN, never 0; or (with a
+#             deadline) the run was cut before it confirmed one
 set -u
 
+# The run's start on the REAL clock in ms (never SESSION_CENSUS_NOW, which
+# fixtures pin), the anchor --deadline-s counts from: bash 5's EPOCHREALTIME,
+# else GNU date's %N, else whole seconds (stock macOS bash 3.2).
+_qsc_ms() {
+  local t="${EPOCHREALTIME:-}"
+  if [ -n "$t" ]; then t="${t/[.,]/}"; _MS=$(( 10#$t / 1000 )); return 0; fi
+  t="$(date +%s%N 2>/dev/null)"
+  case "$t" in ''|*[!0-9]*) _MS=$(( $(date +%s) * 1000 )) ;; *) _MS=$(( t / 1000000 )) ;; esac
+}
+_qsc_ms; QSC_START_MS="$_MS"
+# _qsc_dec_ms <value> sets _DMS: the deadline grammar machine-quiesce-check.sh's
+# _qmqc_dec_ms reads, so both scripts accept exactly the same values.
+_qsc_dec_ms() {
+  _DMS=""
+  [[ ${1:-} =~ ^([0-9]{1,9})(\.([0-9]+))?$ ]] || return 1
+  local f="${BASH_REMATCH[3]}000"
+  _DMS=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${f:0:3} ))
+  [ "$_DMS" -ge 1 ]
+}
+
 JSON=0; QUIET=0; SELF_PID_ARG=""
+DEADLINE_ARG="${SESSION_CENSUS_DEADLINE_S:-}"; DEADLINE_SRC=SESSION_CENSUS_DEADLINE_S
 ACTIVE_MINUTES=30; CPU_SAMPLE_S=5; CPU_FLOOR_PCT=10
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -271,6 +330,9 @@ while [ $# -gt 0 ]; do
     --self-pid)
       shift; [ $# -gt 0 ] || { echo "session-census: --self-pid needs a pid" >&2; exit 2; }
       SELF_PID_ARG="$1" ;;
+    --deadline-s)
+      shift; [ $# -gt 0 ] || { echo "session-census: --deadline-s needs a number of seconds" >&2; exit 2; }
+      DEADLINE_ARG="$1"; DEADLINE_SRC=--deadline-s ;;
     --active-minutes|--cpu-sample-seconds|--cpu-floor-pct)
       _f="$1"; shift
       case "${1:-}" in ''|*[!0-9]*) echo "session-census: $_f needs a non-negative integer" >&2; exit 2 ;; esac
@@ -284,6 +346,12 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# The deadline as an absolute real-clock instant (epoch ms), or empty: unbounded.
+QSC_DEADLINE_AT_MS=""
+if [ -n "$DEADLINE_ARG" ]; then
+  _qsc_dec_ms "$DEADLINE_ARG" || { echo "session-census: $DEADLINE_SRC needs seconds (1-9 digits, an optional fraction, at least 0.001), got '$DEADLINE_ARG'" >&2; exit 2; }
+  QSC_DEADLINE_AT_MS=$(( QSC_START_MS + _DMS ))
+fi
 
 # A Windows `python3` is usually the Microsoft Store stub, which exits non-zero
 # without running anything -- so every candidate is RUN, not just located.
@@ -691,8 +759,165 @@ SCRATCH_SID_RE = re.compile(
 
 # `claude --session-id <uuid>` (how the runner spawns a session): a third
 # source for the id when the process has no record and no scratchpad fd.
+# Read as TOKENS where a cmdline exists (session_id_of_tokens, below), exactly
+# as the resume source is, so a prompt whose text names `--session-id <uuid>`
+# is not an id. ARGV_SID_RE is the flattened-text fallback for a pid with no
+# readable cmdline: there a Windows command line may quote the flag, the
+# value, or the pair as one token (`--session-id "<uuid>"`,
+# `"--session-id=<uuid>"`), and the optional `"`s accept each of those.
 ARGV_SID_RE = re.compile(
-    r"(?:^|\s)--session-id[\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)")
+    r'(?:^|\s)"?--session-id"?[\s=]+"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?(?:\s|$)')
+
+# `claude --resume <uuid>` / `--resume=<uuid>` / `-r <uuid>` (how a session is
+# resumed, the runner's own resume door included): a FOURTH source, after the
+# record, the scratchpad fd and `--session-id`. Plan 2026-11-20-session-census-
+# ignores-resume-argv-so-a-resumed-runner-session-blocks-every-repo, Phase 1:
+# on nilan 2026-11-20, 29 of 29 live processes carrying `--resume <uuid>` had a
+# record whose sessionId EQUALS that uuid, so the resumed id is the live id
+# (coord finding a681bb81-8ff7-43a9-84fd-217a0a153836).
+# The rules are the fleet session roster's `argv_session` rules, uuid-only:
+# `--fork-session` ANYWHERE yields nothing (a fork takes a NEW id), a bare
+# `--resume` (the picker, or followed by the next flag) yields nothing, and a
+# value that is not a uuid yields nothing. The first resume flag decides.
+# TOKENS, not text (as the fleet successor probe does, coord finding 49b104c5): a
+# prompt whose TEXT carries `--resume <uuid>` is not a resume. So on Linux the
+# argv is <proc root>/<pid>/cmdline split on NUL; the flattened-text regex
+# below is used ONLY when no cmdline can be read for that pid (a ps fixture
+# with no cmdline file, macOS, Windows), where the text is all there is.
+# When the PROGRAM is node, both paths start AFTER the first
+# `.../claude-code/cli.js` token, so a node option before the script
+# (`node -r preload.js .../cli.js --resume <uuid>`; node's own `-r` is
+# --require) is never read as claude's `-r`. A native `claude` starts at 0, so
+# a prompt that merely NAMES cli.js cannot move the scan past a real --resume.
+# Both paths strip surrounding quotes from the value before the uuid match, and
+# the text path also accepts a quoted flag token (`"--resume=<uuid>"`,
+# `"--resume" "<uuid>"`), since a Windows command line quotes its arguments.
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+RESUME_FLAGS = ("--resume", "-r")
+RESUME_TEXT_RE = re.compile(
+    r'(?:^|\s)"?(?:--resume"?[\s=]+|-r"?\s+)(\S+)')
+# Loosened exactly as RESUME_TEXT_RE is, so a quoted `"--fork-session"` still
+# cancels a quoted `"--resume=<uuid>"` on the same line. The closing `"` it
+# accepts also matches a quoted PROMPT that ends in `--fork-session`, which
+# then cancels the resume: that errs toward no id, never a wrong one, and is
+# one more case of the text fallback's prompt-reads-as-argv limit above.
+FORK_TEXT_RE = re.compile(r'(?:^|\s)"?--fork-session(?:[\s="]|$)')
+CLI_JS_RE = re.compile(r"claude-code/cli\.m?js[\"']?$", re.IGNORECASE)
+CLI_JS_TEXT_RE = re.compile(r"claude-code/cli\.m?js[\"']?(?=\s|$)", re.IGNORECASE)
+
+
+def unquote(v):
+    """`"<uuid>"` / `'<uuid>'` -> `<uuid>`; anything else unchanged."""
+    return v.strip("\"'")
+
+
+SCRIPT_HOSTS = {"node"}
+
+
+def program_is_script_host(prog):
+    """True when the argv[0] / first command-line token names node (classify() reads node-hosted claude only)."""
+    return norm_name(basename(prog or "")) in SCRIPT_HOSTS
+
+
+def text_program(cmd):
+    """The program token of a flattened command line, honouring a leading
+    double-quoted path (`"C:\\Program Files\\nodejs\\node.exe" ...`). An
+    UNQUOTED path with a space is cut at the space, so it is not read as node
+    and the scan starts at 0 (the pre-gate behaviour); Windows launchers quote
+    such paths."""
+    cmd = (cmd or "").lstrip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        return cmd[1:end] if end > 0 else cmd[1:]
+    return cmd.split(None, 1)[0] if cmd else ""
+
+
+def claude_args_start(argv):
+    """Index of the first argument claude itself parses: just after the first
+    `.../claude-code/cli.js` token when node runs the script, else 0."""
+    if not argv or not program_is_script_host(argv[0]):
+        return 0
+    for i, arg in enumerate(argv):
+        if CLI_JS_RE.search(arg.replace("\\", "/")):
+            return i + 1
+    return 0
+
+
+def resume_sid_of_tokens(argv):
+    """The session id a claude argv RESUMES, or None (the rules above)."""
+    if "--fork-session" in argv or any(a.startswith("--fork-session=") for a in argv):
+        return None
+    start = claude_args_start(argv)
+    for i in range(start, len(argv)):
+        arg = argv[i]
+        for flag in RESUME_FLAGS:
+            if flag.startswith("--") and arg.startswith(flag + "="):
+                v = arg.split("=", 1)[1]
+            elif arg == flag:
+                # `--resume --model x` is the picker followed by the next flag.
+                # The roster parser skips a `-`-led next token explicitly; here
+                # the uuid fullmatch below already refuses one, so no branch.
+                v = argv[i + 1] if i + 1 < len(argv) else ""
+            else:
+                continue
+            v = unquote(v)
+            return v if UUID_RE.fullmatch(v) else None
+    return None
+
+
+def session_id_of_tokens(argv):
+    """The `--session-id <uuid>` / `--session-id=<uuid>` a claude argv
+    carries, or None. Same start and quote rules as resume_sid_of_tokens."""
+    start = claude_args_start(argv)
+    for i in range(start, len(argv)):
+        arg = argv[i]
+        if arg.startswith("--session-id="):
+            v = arg.split("=", 1)[1]
+        elif arg == "--session-id":
+            v = argv[i + 1] if i + 1 < len(argv) else ""
+        else:
+            continue
+        v = unquote(v)
+        return v if UUID_RE.fullmatch(v) else None
+    return None
+
+
+def resume_sid_of_text(cmd):
+    """The flattened-text fallback, for a pid with no readable cmdline."""
+    if FORK_TEXT_RE.search(cmd):
+        return None
+    cli = (CLI_JS_TEXT_RE.search(cmd.replace("\\", "/"))
+           if program_is_script_host(text_program(cmd)) else None)
+    m = RESUME_TEXT_RE.search(cmd, cli.end() if cli else 0)
+    if not m:
+        return None
+    v = unquote(m.group(1))
+    return v if UUID_RE.fullmatch(v) else None
+
+
+def linux_cmdline(pid):
+    """<proc root>/<pid>/cmdline as NUL-split tokens; None when unreadable or
+    empty (a zombie's is empty), so the caller falls back to the text."""
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    toks = [t.decode("utf-8", "replace") for t in raw.split(b"\0")]
+    while toks and toks[-1] == "":
+        toks.pop()
+    return toks or None
+
+
+def argv_session_ids(pid, cmd):
+    """(the `--session-id` id, the `--resume` id) a claude argv carries. The
+    cmdline is read ONCE, so both sources judge the same argv; with no
+    readable cmdline both fall back to the flattened text."""
+    toks = linux_cmdline(pid) if os_name == "linux" else None
+    if toks is not None:
+        return session_id_of_tokens(toks), resume_sid_of_tokens(toks)
+    m = ARGV_SID_RE.search(cmd or "")
+    return (m.group(1) if m else None), resume_sid_of_text(cmd or "")
 
 
 def linux_fd_session_id(pid):
@@ -769,6 +994,28 @@ ACTIVE_MINUTES = int(os.environ.get("QSC_ACTIVE_MINUTES") or 30)
 CPU_SAMPLE_S = int(os.environ.get("QSC_CPU_SAMPLE_S") or 0)
 CPU_FLOOR_PCT = int(os.environ.get("QSC_CPU_FLOOR_PCT") or 10)
 CPU_FLOOR_S = CPU_SAMPLE_S * CPU_FLOOR_PCT / 100.0
+# --deadline-s as an absolute real-clock instant (time.time(), never `now`,
+# which fixtures pin), or None: unbounded. CUT names the first step the
+# deadline stopped, "<step>: <n> of <m> processes"; None means complete.
+_dl = os.environ.get("QSC_DEADLINE_AT_MS") or ""
+DEADLINE = int(_dl) / 1000.0 if _dl.isdigit() else None
+CUT = None
+
+
+def deadline_left():
+    """Seconds of real clock left before --deadline-s (inf when unbounded)."""
+    return float("inf") if DEADLINE is None else DEADLINE - time.time()
+
+
+def unread_row(r, ev, rsid=None):
+    """An agent row the deadline stopped before its record or transcript read:
+    `unknown`, never idle, and still carrying whatever session id it has."""
+    r["activity"] = "unknown"
+    ev["reason"] = "not read: the census deadline was reached (%s)" % CUT
+    for src, v in (("record", rsid), ("scratchpad_fd", r["_fd_sid"]), ("argv", r["_argv_sid"])):
+        if v:
+            r["session_id"], ev["session_id_source"] = v, src
+            break
 REGISTRY_STATUS = os.environ.get("QSC_REGISTRY_STATUS") or "ok"
 REGISTRY_DIRS = [d for d in (os.environ.get("QSC_REGISTRY_DIRS") or "").splitlines() if d.strip()]
 CANDIDATE_STATUSES = {"busy", "shell"}
@@ -1079,10 +1326,14 @@ def build_attribution(p, anc):
 
 
 rows = []
-for p in sorted(procs.values(), key=lambda x: x["pid"]):
+# The deadline is checked BETWEEN processes, around the row builder: each row
+# reads /proc (environ, cwd, fd targets) and a cut keeps every row already built.
+_attrib = [p for p in sorted(procs.values(), key=lambda x: x["pid"]) if p["kind"] is not None]
+for _i, p in enumerate(_attrib):
+    if deadline_left() <= 0:
+        CUT = "attribution: %d of %d processes" % (_i, len(_attrib))
+        break
     kind = p["kind"]
-    if kind is None:
-        continue
     anc = ancestors(p)
     env =linux_env(p["pid"]) if os_name == "linux" and kind in AGENTS else {}
     in_self_tree = p["pid"] in self_pids
@@ -1120,8 +1371,7 @@ for p in sorted(procs.values(), key=lambda x: x["pid"]):
             break
     acct = env.get("CLAUDE_CONFIG_DIR") if env else None
     fd_sid = linux_fd_session_id(p["pid"]) if os_name == "linux" and kind == "claude" else None
-    m = ARGV_SID_RE.search(p["cmd"] or "") if kind == "claude" else None
-    argv_sid = m.group(1) if m else None
+    argv_sid, resume_sid = argv_session_ids(p["pid"], p["cmd"]) if kind == "claude" else (None, None)
     rows.append({
         "pid": p["pid"],
         "ppid": p["ppid"],
@@ -1138,15 +1388,17 @@ for p in sorted(procs.values(), key=lambda x: x["pid"]):
         "cwd": linux_cwd(p["pid"]) if os_name == "linux" and kind in AGENTS else None,
         "idle_min": linux_idle_min(fd_sid, acct) if os_name == "linux" and kind == "claude" else None,
         "session_id": None,
-        # `--session-id <uuid>` off a claude row's own command line, exported so
-        # a consumer can match a build's fd_session_id against it (D2); null on
-        # every other kind.
-        "argv_session_id": argv_sid,
+        # The id a claude row's own command line names -- `--session-id <uuid>`,
+        # else the `--resume <uuid>` it resumes -- exported so a consumer can
+        # match a build's fd_session_id against it (D2; reap-orphan-builds.sh
+        # agent_row_sids); null on every other kind.
+        "argv_session_id": argv_sid or resume_sid,
         "activity": None,
         "activity_evidence": None,
         "_acct": acct,
         "_fd_sid": fd_sid,
         "_argv_sid": argv_sid,
+        "_resume_sid": resume_sid,
         "_created": p["created"],
     })
 
@@ -1157,6 +1409,8 @@ activity_status = "ok" if os_name == "linux" else "not_observable_on_this_os"
 t0_stat = proc_stat_table(proc_root) if os_name == "linux" else None
 t0_clock = time.time()
 pending = []
+_readers = [r for r in rows if r["kind"] == "claude" and os_name == "linux"]
+_k = 0  # readers reached so far, for the cut's "<n> of <m>"
 for r in rows:
     if r["kind"] not in AGENTS:
         continue
@@ -1171,6 +1425,19 @@ for r in rows:
         r["activity"] = "unknown"
         ev["reason"] = ("the activity axis is Linux-only: the record's pid binding and the CPU arm read /proc, "
                         "which %s does not have" % os_name)
+        # The record and the scratchpad fd are Linux-only, but the command line
+        # is not: assign the argv-derived id here so a non-Linux claude row is
+        # not id-less. Same relative order as the Linux loop below.
+        for src, v in (("argv", r["_argv_sid"]), ("argv_resume", r["_resume_sid"])):
+            if v:
+                r["session_id"], ev["session_id_source"] = v, src
+                break
+        continue
+    _k += 1
+    if CUT is None and deadline_left() <= 0:
+        CUT = "activity: %d of %d processes" % (_k - 1, len(_readers))
+    if CUT is not None:
+        unread_row(r, ev)
         continue
     start = t0_stat.get(r["pid"], (None, None, None))[2] if t0_stat else None
     rec, _path, why = find_record(r["pid"], r["_acct"], start, r["_created"])
@@ -1188,6 +1455,10 @@ for r in rows:
         msg_age, msg_observed, sub_age = None, False, None
         if rsid:
             tp = transcript_path(os.path.dirname(os.path.dirname(_path)), rec.get("cwd"), rsid)
+            if tp and deadline_left() <= 0:
+                CUT = "activity: %d of %d processes" % (_k - 1, len(_readers))
+                unread_row(r, ev, rsid)
+                continue
             if tp:
                 ts, complete = last_message_epoch(tp)
                 # A session waiting on its own background subagents talks in
@@ -1200,6 +1471,9 @@ for r in rows:
                 except OSError:
                     subs = []
                 for sf in subs:
+                    if deadline_left() <= 0:
+                        CUT = "activity: %d of %d processes" % (_k - 1, len(_readers))
+                        break
                     try:
                         if os.stat(sf).st_mtime < now - ACTIVE_MINUTES * 60:
                             continue
@@ -1210,6 +1484,9 @@ for r in rows:
                         ts = sts
                     if sts is not None and (sub_age is None or now - sts < sub_age):
                         sub_age = max(0, int(now - sts))
+                if CUT is not None:
+                    unread_row(r, ev, rsid)
+                    continue
                 if ts is not None:
                     msg_age, msg_observed = max(0, int(now - ts)), True
                 elif complete:
@@ -1220,7 +1497,8 @@ for r in rows:
     else:
         rsid = None
         r["_rec"], r["_why"], r["_msg"] = None, why, (None, False, None)
-    for src, v in (("record", rsid), ("scratchpad_fd", r["_fd_sid"]), ("argv", r["_argv_sid"])):
+    for src, v in (("record", rsid), ("scratchpad_fd", r["_fd_sid"]), ("argv", r["_argv_sid"]),
+                   ("argv_resume", r["_resume_sid"])):
         if v:
             r["session_id"], ev["session_id_source"] = v, src
             break
@@ -1235,15 +1513,24 @@ for r in rows:
 # idle/waiting for the cross-check (a background build under an idle session).
 need_cpu = any(r["_rec"] is not None for r in pending)
 t1_stat = None
-if pending and t0_stat is not None and CPU_SAMPLE_S > 0 and need_cpu:
+# Under --deadline-s the window is never waited out past the deadline: a window
+# that does not fit is not taken at all (a shortened one would understate CPU
+# against a floor sized for the full window), so every row it would have
+# decided keeps cpu_delta null -- `unknown` where the CPU arm was needed.
+if pending and t0_stat is not None and CPU_SAMPLE_S > 0 and need_cpu and CUT is None:
     after = os.environ.get("SESSION_CENSUS_PROC_AFTER")
     if after:
         t1_stat = proc_stat_table(after)
     else:
         rest = CPU_SAMPLE_S - (time.time() - t0_clock)
-        if rest > 0:
-            time.sleep(rest)
-        t1_stat = proc_stat_table(proc_root)
+        _left = deadline_left()
+        if max(rest, 0) >= _left:
+            CUT = "cpu window: 0 of %d processes (the %d s window did not fit in the %.1f s left)" % (
+                len(pending), CPU_SAMPLE_S, max(_left, 0.0))
+        else:
+            if rest > 0:
+                time.sleep(rest)
+            t1_stat = proc_stat_table(proc_root)
 for r in pending:
     ev = r["activity_evidence"]
     cpu = None
@@ -1261,6 +1548,54 @@ for r in pending:
     ev["cpu_delta"] = cpu
     msg_age, msg_observed, sub_age = r["_msg"]
     r["activity"], ev["reason"] = classify_activity(r["_rec"], r["_why"], msg_age, msg_observed, cpu, sub_age)
+
+# ---- identity-shim wrapper attribution --------------------------------------
+# The runner launches a pane's claude through a shim wrapper: a `claude.exe`
+# whose own command line's FIRST TOKEN is a path under a `qontinui-identity-*`
+# directory (the leaf install-claude-accounts.sh matches). The real claude is
+# its direct child. A wrapper is marked ONLY when the path matches AND it has
+# EXACTLY ONE direct non-wrapper claude child; otherwise it is left unmarked so
+# the ambiguity stays visible. The child is the identity, never the reverse.
+IDENTITY_LEAF_RE = re.compile(r"^qontinui-identity-[^/]+$", re.I)
+
+
+def first_token_path(cmd):
+    """The command line's first token with quotes honoured, or ''."""
+    c = (cmd or "").lstrip()
+    if c.startswith('"'):
+        end = c.find('"', 1)
+        return c[1:end] if end > 0 else c[1:]
+    return c.split(None, 1)[0] if c else ""
+
+
+def is_identity_wrapper_path(cmd):
+    tok = first_token_path(cmd).replace("\\", "/")
+    parts = tok.split("/")
+    return len(parts) >= 2 and bool(IDENTITY_LEAF_RE.match(parts[-2]))
+
+
+claude_rows = [r for r in rows if r["kind"] == "claude"]
+wrapper_pids = {r["pid"] for r in claude_rows if is_identity_wrapper_path(procs[r["pid"]]["cmd"])}
+for w in claude_rows:
+    if w["pid"] not in wrapper_pids:
+        continue
+    kids = [c for c in claude_rows if c["ppid"] == w["pid"] and c["pid"] not in wrapper_pids]
+    if len(kids) != 1:
+        continue
+    c = kids[0]
+    w["wrapper_of"] = c["pid"]
+    c["via_wrapper"] = w["pid"]
+    if c["session_id"] is None and w["session_id"] is not None:
+        # The shim passes its own argv on (`@rest`), so a wrapper can name the id
+        # its child's unreadable command line would have: the child takes it.
+        c["session_id"] = w["session_id"]
+        if c["activity_evidence"] is not None:
+            c["activity_evidence"]["session_id_source"] = "wrapper_argv"
+    w["session_id"] = c["session_id"]
+    w["argv_session_id"] = c["argv_session_id"] or w["argv_session_id"]
+    if w["activity_evidence"] is not None and c["activity_evidence"] is not None:
+        w["activity_evidence"]["session_id_source"] = c["activity_evidence"].get("session_id_source")
+
 for r in rows:
     for k in [k for k in r if k.startswith("_")]:
         del r[k]
@@ -1385,7 +1720,7 @@ builds_n = sum(1 for r in rows if r["kind"] == "build" and r["origin"] != "self"
 runners_n = sum(1 for r in rows if r["kind"] == "runner")
 act_counts = {k: 0 for k in ("working", "idle", "stale", "unknown")}
 for r in agents:
-    if r["origin"] != "self":
+    if r["origin"] != "self" and r.get("wrapper_of") is None:
         act_counts[r["activity"]] += 1
 
 doc = {
@@ -1417,15 +1752,22 @@ doc = {
     "service_table": ({"status": "ok", "count": svc_count, "error": None} if svc_by_pid is not None else
                       {"status": "unreadable", "count": None, "error": svc_error} if os_name == "windows" else
                       {"status": "not_applicable", "count": None, "error": None}),
+    # False only when --deadline-s stopped the run; `cut` then says where.
+    "complete": CUT is None,
+    "cut": CUT,
 }
 unreadable_runner = any(u["runner_descended"] for u in unreadable)
-rc = 1 if runner_n else (3 if unreadable_runner else 0)
+# A cut run is never 0: the rows it read may hold a runner-hosted session (a
+# fact, so 1), and the rows it did not read may too (so 3, never "none").
+rc = 1 if runner_n else (3 if unreadable_runner or CUT is not None else 0)
 
 if mode == "json":
     print(json.dumps(doc))
 elif mode == "text":
     print("SESSION CENSUS  %s  host=%s  os=%s" % (doc["as_of"], doc["host"], os_name))
     print("  source: %s (NOT the runner -- see this script's header)" % source)
+    if CUT is not None:
+        print("  CUT by --deadline-s: %s -- the rows below are the ones read before it" % CUT)
     print("  self: %s" % (", ".join("%d" % x for x in sorted(self_agent_pids)) or
                           ("resolved, no agent on the chain" if self_pids else "UNRESOLVED -- no start pid was found in the table")))
     print()
@@ -1467,6 +1809,8 @@ elif mode == "text":
         print("\n  Win32_Service table UNREADABLE (%s): no session-0 node can be proven a service" % svc_error)
     if runner_n:
         verdict = "a runner restart would kill %d live session(s). Check them first." % runner_n
+    elif CUT is not None:
+        verdict = "UNKNOWN -- no runner-hosted session in the rows read, but the run was cut (%s)." % CUT
     elif unreadable_runner:
         verdict = "UNKNOWN -- no confirmed runner-hosted session, but a runner-descended node could not be read."
     else:
@@ -1476,7 +1820,7 @@ sys.exit(rc)
 PYEOF
 
 QSC_REGISTRY_DIRS="$REGISTRY_DIRS" QSC_REGISTRY_STATUS="$REGISTRY_STATUS" \
-QSC_ACTIVE_MINUTES="$ACTIVE_MINUTES" QSC_CPU_SAMPLE_S="$CPU_SAMPLE_S" QSC_CPU_FLOOR_PCT="$CPU_FLOOR_PCT" \
+QSC_DEADLINE_AT_MS="$QSC_DEADLINE_AT_MS" QSC_ACTIVE_MINUTES="$ACTIVE_MINUTES" QSC_CPU_SAMPLE_S="$CPU_SAMPLE_S" QSC_CPU_FLOOR_PCT="$CPU_FLOOR_PCT" \
 "$PY" "$(native "$WORK/census.py")" "$OS" "$(native "$RAW")" "$SELF_STARTS" \
   "${SESSION_CENSUS_PROC:-/proc}" "$MODE" "$SOURCE"
 exit $?

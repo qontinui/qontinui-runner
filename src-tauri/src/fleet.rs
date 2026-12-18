@@ -7,10 +7,12 @@
 //!    (already minted by `qontinui_profile device init`).
 //! 2. Detects local resources (cpu_cores, memory_gb, disk_total_gb)
 //!    via `sysinfo`.
-//! 3. Derives the agent-side budget with [`derive_max_agents`] — the minimum
-//!    of a session-memory term and a CPU term, a mirror of coord's
-//!    `fleet::derive_agent_capacity` (coord stores its own derivation on
-//!    ingest, so this number is advisory).
+//! 3. Reads what this host's CI may take ([`CiReservation`]). The runner
+//!    publishes the hardware and that reservation, never an agent count of its
+//!    own: coord derives the legacy agent cap from them on ingest, and the
+//!    capacity model sizes sessions from them (plan
+//!    `2026-11-05-one-free-resource-model-places-sessions-builds-and-ci`
+//!    Phase 12 deleted the runner's mirror of coord's formula).
 //! 4. POSTs the budget columns it OWNS — not `role`, which the supervisor
 //!    owns; see [`DeviceBudgetRequest`] — to
 //!    `POST /coord/devices/{device_id}/budget` via coord HTTP. Phase 3
@@ -53,6 +55,13 @@ use crate::database::pg::PgDb;
 /// Appended in [`host_capabilities`].
 pub(crate) mod imagegen_probe;
 
+/// The `device:android` token, derived from the `usb.adb_scanner` worker's last
+/// pass: advertised only while that pass is fresh and saw a device in state
+/// `device` (plan
+/// `2026-12-09-a-phone-bound-verification-is-dispatched-to-boxes-with-no-android-device`,
+/// Phase 1). Appended in [`host_capabilities`].
+pub(crate) mod android_device_probe;
+
 /// The `cred` family's regional half: fetches coord's probe catalogue, treats it
 /// as untrusted input, and runs what may run through the family's probe machinery
 /// (plan `2026-10-09-coord-knows-which-box-holds-which-credential`, Phase 3).
@@ -69,6 +78,14 @@ pub use heartbeat_loop::spawn_heartbeat;
 /// shared-machine-state ownership gate instead of restating it — see the
 /// module docs.
 pub(crate) mod resource_sample;
+
+/// The DYNAMIC per-GPU axes (utilisation, VRAM in use, power, temperature) on
+/// [`resource_sample`]'s host lane, plus the per-process VRAM map the workload
+/// census takes (plan
+/// `2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware`,
+/// Decision 3). Runs `nvidia-smi` through [`computer`]'s GPU runner; a host
+/// with no NVIDIA tooling says `not_supported`, never 0.
+pub(crate) mod gpu_sample;
 
 /// TCP socket-state census for one port, split by which side owns the fd
 /// (plan `2026-08-31-devops-runner-9876-accept-path-starved-by-close-wait-sockets`,
@@ -101,6 +118,27 @@ pub(crate) mod computer;
 /// D1). Consumed by [`resource_sample`]'s host lane; never spawns a child.
 pub(crate) mod top_consumers;
 
+/// The one door a runner report takes to `coord.device_status.details`:
+/// primary-only, a connected coord only, the paired device bearer, and never
+/// a `null` (plan `2026-11-27-devops-runner-database-degraded-is-invisible-to-coord`
+/// D2). Every NEW publisher of a coord runner-report key posts through it. The
+/// one exception is the older `coord_credential` publisher
+/// (`mcp/device_jwt_refresher.rs` `publish_coord_credential_status`), which
+/// posts on its own, ungated by the primary guard.
+pub(crate) mod status_report;
+
+/// The `runner_database` report: `/health`'s database block, published to
+/// coord every 60 s from the primary, so a runner running without its database
+/// is visible off the box (same plan, D1/D2).
+pub(crate) mod database_report;
+
+/// Workload class census — which closed class of workload the CPU and memory
+/// on each lane is spent on (plan
+/// `2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware`,
+/// Phase 2). Consumed by [`resource_sample`]'s host and `wsl` lanes; argv,
+/// environment and cwd are never read — see its module docs.
+pub(crate) mod workload_census;
+
 /// §3.2 declared role. Mirrors `qontinui-coord::fleet::MachineRole`.
 /// The runner publishes itself as `Agent`; the supervisor publishes
 /// as `Build`. Dev workstations collapse both onto one machine_id
@@ -128,50 +166,9 @@ pub struct Resources {
     pub disk_total_gb: u64,
 }
 
-// Per-session cost model — a MIRROR of qontinui-coord `crates/coord/src/fleet.rs`
-// (plan `2026-11-04-worktree-cap-charges-4gb-per-allocation-so-a-503gb-box-caps-at-124`).
-// coord is the authority: its budget ingest replaces the `max_concurrent_agents`
-// this runner publishes with coord's own derivation from the same publish's
-// `memory_gb` / `cpu_cores`, so a drift here changes only this runner's own log
-// line and `last_budget.json`, never a cap. The worked-example test below is the
-// same table coord pins; keep the two in step.
-
-/// MiB of RAM one interactive agent session is charged.
-const SESSION_COST_MEM_MIB: u32 = 512;
-/// Milli-cores one interactive session is charged.
-const SESSION_COST_CPU_MILLI: u32 = 200;
-/// GiB no session may eat into (OS, runner, proxies).
-const OS_RESERVE_GIB: u32 = 8;
-/// GiB one build slot is charged.
-const BUILD_MEM_GIB: u32 = 4;
-/// The derivation never answers below this.
-const MIN_DEVICE_AGENTS: u32 = 3;
-
-/// `min(memory_gb / 4, cpu_cores / 4)` — coord's `derive_max_builds`.
-fn derive_max_builds(memory_gb: u32, cpu_cores: u32) -> u32 {
-    (memory_gb / BUILD_MEM_GIB).min(cpu_cores / 4)
-}
-
-/// How many concurrent agent sessions this machine can carry:
-/// `max(MIN_DEVICE_AGENTS, min(mem_term, cpu_term))`, where
-/// `mem_term = (memory_gb − 8 − builds × 4 − ci_reserved_gib) / 0.5 GiB` and
-/// `cpu_term = (cpu_cores − max(2, ceil(cores / 10))) / 0.2`.
-pub fn derive_max_agents(memory_gb: u32, cpu_cores: u32, ci_reserved_gib: u32) -> u32 {
-    let build_reserve = derive_max_builds(memory_gb, cpu_cores).saturating_mul(BUILD_MEM_GIB);
-    let session_mem_gib = memory_gb
-        .saturating_sub(OS_RESERVE_GIB)
-        .saturating_sub(build_reserve)
-        .saturating_sub(ci_reserved_gib);
-    let mem_term = u64::from(session_mem_gib) * 1024 / u64::from(SESSION_COST_MEM_MIB);
-    let session_cores = cpu_cores.saturating_sub(cpu_cores.div_ceil(10).max(2));
-    let cpu_term = u64::from(session_cores) * 1000 / u64::from(SESSION_COST_CPU_MILLI);
-    let derived = mem_term.min(cpu_term).min(u64::from(u32::MAX)) as u32;
-    derived.max(MIN_DEVICE_AGENTS)
-}
-
 /// GiB one CI job slot is charged off Linux, where no cgroup bound can be read:
 /// the 16 GB size of the hosted runner the CI jobs are written for (coord's
-/// `fleet_placement::C1_SLOT_MEM_GIB`).
+/// `fleet_placement::costs::C1_SLOT_MEM_GIB` seed).
 const CI_JOB_MEM_GIB: u32 = 16;
 
 /// What this host's cgroup tree says CI may take.
@@ -763,7 +760,7 @@ fn last_budget_cache_path() -> Option<PathBuf> {
 /// | `role` | supervisor (publishes `build`) | **absent — see below** |
 /// | `max_concurrent_builds` | supervisor | **absent — see the capacity split below** |
 /// | `max_concurrent_ci_jobs` | runner | always sent |
-/// | `max_concurrent_agents` | runner | always sent |
+/// | `max_concurrent_agents` | runner | omitted for the Agent role (coord derives it); an explicit `0` for the Build role |
 /// | `cpu_cores`, `memory_gb`, `disk_*` | neither — they describe the BOX | always sent by both |
 ///
 /// Scoped to THIS payload. `ci_runner_labels` is also supervisor-owned but
@@ -798,8 +795,9 @@ fn last_budget_cache_path() -> Option<PathBuf> {
 /// So the runner stops asserting `role` into the shared row. It is DELETED
 /// rather than made `Option`-always-`None`, because a field with one reachable
 /// value is dead weight that a future edit can silently re-arm. The local
-/// [`MachineRole`] argument stays — it still drives `derive_max_agents` — it
-/// simply no longer reaches the wire. Nothing in coord selects devices by
+/// [`MachineRole`] argument stays — it still decides whether the publish
+/// asserts `max_concurrent_agents = 0` (Build) or leaves the count to coord
+/// (Agent) — it simply no longer reaches the wire. Nothing in coord selects devices by
 /// `role = 'agent'` (verified against `qontinui-coord` `ca46b12d`: the only
 /// role predicates are `build_dispatcher`'s two `= 'build'` sites, and
 /// `FLEET_COLUMNS` renders a NULL role as `'unknown'` for display), so the
@@ -831,7 +829,14 @@ struct DeviceBudgetRequest {
     memory_gb: i32,
     disk_total_gb: i64,
     disk_reserved_gb: i64,
-    max_concurrent_agents: i32,
+    /// `Some(0)` for the Build role ("no agents here"); OMITTED for the Agent
+    /// role. coord derives the stored agent count from this publish's
+    /// `memory_gb`, `cpu_cores` and `ci_reserved_gib` whether or not a count is
+    /// sent, so the runner keeps no copy of coord's formula (plan
+    /// `2026-11-05-one-free-resource-model-places-sessions-builds-and-ci`
+    /// Phase 12; coord's half is `fleet::stored_max_concurrent_agents`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    max_concurrent_agents: Option<i32>,
     /// GiB of host memory this host's CI may take ([`published_ci_reserved_gib`]).
     /// coord derives the stored `max_concurrent_agents` from it, and OMITTED
     /// (an unbounded CI slice) means "unknown": coord then keeps its last
@@ -988,7 +993,8 @@ fn write_last_budget_cache(body: &DeviceBudgetRequest, device_id: &str) {
 /// that struct's ordering constraint — it has NOT landed yet). **It will not
 /// retire this guard.** COALESCE only protects a column a publisher
 /// OMITS; a secondary still sends real values for every column it believes it
-/// owns (`cpu_cores`, `max_concurrent_agents`, and — if `ci_node` is
+/// owns (`cpu_cores`, the `ci_reserved_gib` coord derives `max_concurrent_agents`
+/// from, and — if `ci_node` is
 /// enabled in its own instance settings — `max_concurrent_builds` too). The
 /// two defences are complementary: omission says "not my column", the guard
 /// says "not my row".
@@ -1045,6 +1051,15 @@ fn write_last_budget_cache(body: &DeviceBudgetRequest, device_id: &str) {
 ///   checkouts (the same governed set the census walks), so every instance on
 ///   the box observes identical drift and a secondary can only duplicate an
 ///   alarm already attributed to the machine.
+/// * the **runner reports** sent through [`status_report`]: the
+///   `POST /coord/status` keys that coord turns into alerts
+///   (`runner_database`, once coord Phase 2 lists it). A secondary's report
+///   would raise or clear an alert on the primary's device, so a secondary
+///   omits the key. It never posts a `null`, which coord reads as a
+///   deletion. NOT gated yet: `coord_credential`, also a
+///   runner-report key coord alerts on. Its publisher
+///   (`mcp/device_jwt_refresher.rs` `publish_coord_credential_status`)
+///   predates [`status_report`] and consults no guard.
 ///
 /// Deliberately ONE predicate rather than one per writer. The lesson of the
 /// outage it fixes is that a rule keyed in a single place gets missed by the
@@ -1079,7 +1094,8 @@ pub(crate) fn machine_state_publish_allowed(owns_shared_root_state: bool) -> boo
 /// own it stays silent, because under `COALESCE($n, column)` a value on the
 /// wire overwrites and a `0` is a write of zero — the 2026-07-28 mechanism.
 ///
-/// `role` is consumed here (it decides the agent cap) but deliberately never
+/// `role` is consumed here (Build asserts `max_concurrent_agents = 0`, Agent
+/// leaves the count to coord) but deliberately never
 /// reaches the payload — see [`DeviceBudgetRequest`] for why the supervisor
 /// owns that column.
 ///
@@ -1117,14 +1133,11 @@ fn build_budget_request(
         disk_total_gb: resources.disk_total_gb.min(i64::MAX as u64) as i64,
         disk_reserved_gb: disk_reserved_gb.min(i64::MAX as u64) as i64,
         max_concurrent_agents: match role {
-            // Advisory: coord stores its own derivation (and keeps its last
-            // stored value when `ci_reserved_gib` is omitted).
-            MachineRole::Agent => derive_max_agents(
-                resources.memory_gb,
-                resources.cpu_cores,
-                ci_reserved_gib.unwrap_or(0),
-            ) as i32,
-            MachineRole::Build => 0,
+            // coord derives the count from the sizes and `ci_reserved_gib`
+            // (and keeps its last stored value when the reservation is
+            // omitted), so the Agent role sends none.
+            MachineRole::Agent => None,
+            MachineRole::Build => Some(0),
         },
         ci_reserved_gib,
         // `ci.max_concurrent_builds` is the RUNNER-LOCAL settings key
@@ -1143,8 +1156,8 @@ fn build_budget_request(
 }
 
 /// Publish this runner's owned budget columns to `coord.devices` via `POST
-/// /coord/devices/{device_id}/budget`. The `role` argument shapes the agent
-/// cap but is NOT published — see [`DeviceBudgetRequest`].
+/// /coord/devices/{device_id}/budget`. The `role` argument decides whether
+/// the publish asserts `max_concurrent_agents = 0` but is NOT published — see [`DeviceBudgetRequest`].
 ///
 /// Best-effort: failures log a warning and return Ok(()) so they don't break
 /// startup.
@@ -1198,6 +1211,7 @@ async fn publish_budget_with(
                 "fleet::publish_budget: ~/.qontinui/machine.json missing — \
                  run `qontinui_profile device init` to register identity. Skipping budget publish."
             );
+            note_ci_jobs_unpublishable();
             return Ok(());
         }
     };
@@ -1208,6 +1222,7 @@ async fn publish_budget_with(
             warn!(
                 "fleet::publish_budget: machine.json device_id is not a valid UUID ({e}). Skipping."
             );
+            note_ci_jobs_unpublishable();
             return Ok(());
         }
     };
@@ -1246,6 +1261,7 @@ async fn publish_budget_with(
             warn!(
                 "fleet::publish_budget: active profile has no coord_url; skipping budget publish (cache written)"
             );
+            note_ci_jobs_unpublishable();
             return Ok(());
         }
     };
@@ -1270,8 +1286,20 @@ async fn publish_budget_with(
                 body.cpu_cores,
                 body.memory_gb,
                 body.disk_total_gb,
-                body.max_concurrent_agents,
+                body.max_concurrent_agents
+                    .map_or_else(|| "(coord derives)".to_string(), |n| n.to_string()),
                 body.max_concurrent_ci_jobs
+            );
+            Ok(())
+        }
+        // A one-attempt change publish fails again on every sample tick until
+        // coord takes it (its value stays unrecorded), so it logs at debug:
+        // warning per tick would flood the log while coord is down. The
+        // retried boot publish and the periodic re-assert keep the warning.
+        Err(e) if delivery == BudgetDelivery::Once => {
+            tracing::debug!(
+                "fleet::publish_budget: one-attempt change publish failed ({e}); \
+                 next sample tick retries, payload cached at ~/.qontinui/last_budget.json"
             );
             Ok(())
         }
@@ -1310,11 +1338,29 @@ fn budget_republish_secs() -> u64 {
 }
 
 /// The `max_concurrent_ci_jobs` the last SUCCESSFUL budget publish carried;
-/// `-1` = none yet in this process.
-static ADVERTISED_CI_JOBS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// [`CI_JOBS_NEVER_PUBLISHED`] = none yet in this process,
+/// [`CI_JOBS_UNPUBLISHABLE`] = none, because a publish found nothing to
+/// publish to.
+static ADVERTISED_CI_JOBS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(CI_JOBS_NEVER_PUBLISHED);
+const CI_JOBS_NEVER_PUBLISHED: i64 = -1;
+const CI_JOBS_UNPUBLISHABLE: i64 = -2;
 
 fn record_advertised_ci_jobs(jobs: i32) {
     ADVERTISED_CI_JOBS.store(i64::from(jobs), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A publish returned without POSTing (no device identity, no coord base):
+/// mark "never published" as unpublishable, so [`ci_jobs_publish_owed`] does
+/// not re-run a publish that has nowhere to go on every sample tick. A value a
+/// successful publish recorded is left alone.
+fn note_ci_jobs_unpublishable() {
+    let _ = ADVERTISED_CI_JOBS.compare_exchange(
+        CI_JOBS_NEVER_PUBLISHED,
+        CI_JOBS_UNPUBLISHABLE,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// Has the CI node's capacity moved off what the last successful budget
@@ -1332,7 +1378,28 @@ fn advertised_ci_jobs_changed() -> bool {
         0
     };
     let advertised = ADVERTISED_CI_JOBS.load(std::sync::atomic::Ordering::Relaxed);
-    advertised >= 0 && advertised != i64::from(now.min(i32::MAX as u32))
+    ci_jobs_publish_owed(advertised, now, ci.enabled)
+}
+
+/// Is a CI-capacity publish owed, given what the last successful publish
+/// advertised ([`ADVERTISED_CI_JOBS`]), the capacity `now`, and whether the
+/// node is enabled? A changed capacity is owed. So is an enabled node's
+/// capacity that NO publish has carried yet: a failed boot publish leaves
+/// nothing recorded, and without this its CI capacity waited a full budget
+/// period for the re-assert (review round 5 on qontinui-runner#2921). A
+/// disabled node with nothing recorded owes nothing here, and neither does a
+/// box with nowhere to publish to: the periodic re-assert covers both. If the
+/// boot publish is still on its retry ladder, the tick's one attempt overlaps
+/// it, and should the older boot body land last, the recorded value differs
+/// from `now` and the next tick corrects it. PURE.
+fn ci_jobs_publish_owed(advertised: i64, now: u32, ci_enabled: bool) -> bool {
+    if advertised == CI_JOBS_NEVER_PUBLISHED {
+        return ci_enabled;
+    }
+    if advertised < 0 {
+        return false;
+    }
+    advertised != i64::from(now.min(i32::MAX as u32))
 }
 
 /// Periodically re-assert this device's budget, so a clobbered or stale
@@ -1398,7 +1465,9 @@ fn advertised_ci_jobs_changed() -> bool {
 /// [`advertised_ci_jobs_changed`]), the budget is published on that tick with
 /// ONE attempt ([`BudgetDelivery::Once`]), so a failing budget route costs a
 /// tick at most one request timeout and never the retry ladder; a failure
-/// leaves the advertised value unrecorded, so the next tick tries again.
+/// leaves the advertised value unrecorded, so the next tick tries again. An
+/// enabled CI node whose boot publish failed counts as changed too
+/// ([`ci_jobs_publish_owed`]), so its capacity reaches coord on the next tick.
 pub fn spawn_budget_republisher(role: MachineRole) {
     if !machine_state_publish_allowed(crate::instance::owns_shared_root_state()) {
         info!(
@@ -1433,12 +1502,17 @@ pub fn spawn_budget_republisher(role: MachineRole) {
             // same gated loop — no timer or gate of its own. Rebuilt per
             // supervised run; its durable state lives on disk.
             let mut reporter = computer::Reporter::new();
+            // Pressure stops are NOT delivered here: they are per-instance, so
+            // `pressure_stop::spawn_flusher` runs on every instance, ungated.
             loop {
                 tokio::time::sleep(resource_sample::jittered_sleep(sample_secs)).await;
                 hb.tick();
 
                 // Observation lane: best-effort, never retried, never fatal.
-                resource_sample::publish_once().await;
+                // A kill tick adds at most 3 s + 5 s here: the reporter waits
+                // out its journal lookahead, then reads under a 5 s deadline
+                // (`slice_oom::collect_from`).
+                let _ = resource_sample::publish_once().await;
                 reporter.tick().await;
 
                 // The CI node sizes its concurrency from coord's capacity
@@ -1571,6 +1645,173 @@ fn capture_telemetry_snapshot() -> (u64, u64, Option<chrono::DateTime<chrono::Ut
             (preview, crop, last)
         }
         None => (0, 0, None),
+    }
+}
+
+// =============================================================================
+// Renderer-memory telemetry (plan
+// `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`, Phase 3.1).
+//
+// Exactly the `CAPTURE_TELEMETRY` shape above, and for exactly the same reason:
+// the producer (`crate::renderer_watchdog`, spawned from the Tauri `setup`
+// hook) and the publisher (`ApiState` construction inside
+// `mcp_api::start_server`, spawned from that same hook) appear in either order,
+// and the 30s device heartbeat runs on its own OS thread that predates both. So
+// the handles are `Arc`s the watchdog owns, cloned into a process-global
+// `OnceLock` here and read per-tick.
+// =============================================================================
+
+/// Process-global clones of the renderer-memory watchdog's telemetry handles,
+/// published by [`publish_renderer_memory_handles`] when `ApiState` is
+/// constructed. `None` until then (early boot, or a unit test that never builds
+/// the MCP state) — the heartbeat then reports an honest zero baseline, which
+/// coord's `NOT NULL DEFAULT 0` columns make observable as "nothing sampled
+/// yet", never as "the renderer shrank to zero".
+static RENDERER_MEMORY: std::sync::OnceLock<RendererMemoryHandles> = std::sync::OnceLock::new();
+
+/// Read-only clones of the renderer-memory watchdog's live handles. Shares the
+/// `Arc`s the watchdog stores each sample into, so the heartbeat always reports
+/// the most recent sample rather than a copy taken at publish time.
+///
+/// The field set is the watchdog's, not this module's — the value is built by
+/// [`crate::renderer_watchdog::heartbeat_handles`], which owns the underlying
+/// state.
+#[derive(Clone)]
+pub struct RendererMemoryHandles {
+    /// Total WebView2 working set — the whole `msedgewebview2.exe` descendant
+    /// subtree, and NOT this process — as of the watchdog's most recent sample.
+    /// The runner's own working set is [`Self::own_process_bytes`]; it is
+    /// deliberately outside this total, because a reload cannot reclaim it and a
+    /// detector that counted it was measuring the wrong quantity.
+    pub latest_ws_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Cumulative completed self-heals (a reload or recreate the recovery
+    /// ladder actually verified) since this process started.
+    pub reload_total: Arc<std::sync::atomic::AtomicU64>,
+    /// Latched when the reload budget is spent and memory is still breaching —
+    /// "a leak the reload can't outrun" (plan §6 Q3/Q7).
+    pub storming: Arc<std::sync::atomic::AtomicBool>,
+    /// The most recent per-process breakdown. Pids, a coarse process kind, byte
+    /// counts and a first-seen stamp — **no path, no command line, no window
+    /// title** (plan §6 Q6: no content on the wire).
+    pub processes: Arc<Mutex<Vec<crate::renderer_watchdog::ProcessSample>>>,
+    /// Unix ms at which the values above were last published from a READABLE
+    /// sample; 0 before the first one. Three bare numbers with no age cannot
+    /// distinguish a watchdog that died an hour ago from a live one reading a
+    /// healthy plateau — the same reason `last_capture_fallback_at` exists.
+    pub sampled_at_unix_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The runner's own working set at that sample. DIAGNOSTIC: reported so an
+    /// operator can see the quantity `latest_ws_bytes` excludes, never summed
+    /// into it.
+    pub own_process_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// How many WebView2 descendants the last sample could NOT read. A partial
+    /// sample understates `latest_ws_bytes`, so the count travels with it rather
+    /// than being dropped on the floor.
+    pub unreadable_processes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Publish the renderer-memory handles for the device heartbeat to read. Called
+/// once from `ApiState` construction (`mcp_api::start_server`), beside
+/// [`publish_capture_telemetry_handles`]. Idempotent: the first set of live
+/// handles wins, exactly as for the capture pair.
+pub fn publish_renderer_memory_handles(handles: RendererMemoryHandles) {
+    let _ = RENDERER_MEMORY.set(handles);
+}
+
+/// One heartbeat tick's worth of renderer-memory telemetry.
+///
+/// A struct rather than the tuple this used to be: the plan's own §3.2 records
+/// what a run of same-typed positional values costs (21 positional parameters on
+/// coord's `register_device`, six `Option<i64>`/`Option<bool>` in a row, where a
+/// transposition compiles silently and writes one device's memory into another
+/// column). Two `u64`s and an `Option<u64>` here are the same hazard in
+/// miniature.
+#[derive(Debug, Clone, PartialEq)]
+struct RendererMemorySample {
+    /// Total WebView2 subtree working set. NOT including the runner itself.
+    total_ws_bytes: u64,
+    reload_total: u64,
+    storming: bool,
+    processes: Vec<crate::renderer_watchdog::ProcessSample>,
+    /// When the three above were last sampled. `None` = never — UNKNOWN, spelled
+    /// as an absence rather than as an epoch.
+    sampled_at_unix_ms: Option<u64>,
+    /// The runner's own working set, diagnostic only.
+    own_process_bytes: u64,
+    /// Descendants the sample could not read — the amount by which
+    /// `total_ws_bytes` may understate reality.
+    unreadable_processes: u64,
+}
+
+/// Snapshot the current renderer-memory telemetry for one heartbeat tick.
+///
+/// All zero/false/empty/`None` before the handles are published, and equally
+/// before the watchdog's first sample lands. That zero is a BASELINE, not a
+/// measurement — the same posture as [`capture_telemetry_snapshot`], and the
+/// reason the watchdog itself treats an unreadable sample as UNKNOWN and neither
+/// publishes it nor pushes it into the detector ring. `sampled_at_unix_ms` is
+/// what lets a reader tell the two apart.
+fn renderer_memory_snapshot() -> RendererMemorySample {
+    renderer_memory_snapshot_from(RENDERER_MEMORY.get())
+}
+
+/// Pure half of [`renderer_memory_snapshot`], so BOTH arms — published handles
+/// and the pre-publish baseline — are testable deterministically. A test that
+/// could observe only whichever arm the process happened to be in would start
+/// passing for the wrong reason the first time anything else published handles.
+fn renderer_memory_snapshot_from(handles: Option<&RendererMemoryHandles>) -> RendererMemorySample {
+    use std::sync::atomic::Ordering;
+    match handles {
+        Some(h) => {
+            // Owned by the heal path rather than by a sample, so they are read
+            // outside the group below: a fresh reload count beside the sample
+            // before it is correct, not torn.
+            let reloads = h.reload_total.load(Ordering::Relaxed);
+            let storming = h.storming.load(Ordering::Relaxed);
+            // The five SAMPLE fields are read as a GROUP, under the same lock
+            // `renderer_watchdog::publish_sample` writes them under, so the
+            // total, the breakdown, the own-WS figure, the unreadable count and
+            // the stamp all come from ONE sample or none. Read as bare atomics
+            // beside a separately-locked vector, a heartbeat landing mid-publish
+            // could pair a new total with the PREVIOUS breakdown — a
+            // `renderer_memory_bytes` that does not reconcile with
+            // `renderer_processes`, which is an invariant this payload promises.
+            //
+            // A poisoned lock must not cost the whole heartbeat: `into_inner`,
+            // exactly as the writer does.
+            let (processes, bytes, own_process_bytes, unreadable_processes, stamp) = {
+                let g = match h.processes.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                (
+                    g.clone(),
+                    h.latest_ws_bytes.load(Ordering::Relaxed),
+                    h.own_process_bytes.load(Ordering::Relaxed),
+                    h.unreadable_processes.load(Ordering::Relaxed),
+                    h.sampled_at_unix_ms.load(Ordering::Relaxed),
+                )
+            };
+            RendererMemorySample {
+                total_ws_bytes: bytes,
+                reload_total: reloads,
+                storming,
+                processes,
+                // 0 is "never sampled", and it is reported as an absence rather
+                // than as 1970.
+                sampled_at_unix_ms: (stamp > 0).then_some(stamp),
+                own_process_bytes,
+                unreadable_processes,
+            }
+        }
+        None => RendererMemorySample {
+            total_ws_bytes: 0,
+            reload_total: 0,
+            storming: false,
+            processes: Vec::new(),
+            sampled_at_unix_ms: None,
+            own_process_bytes: 0,
+            unreadable_processes: 0,
+        },
     }
 }
 
@@ -1916,9 +2157,19 @@ fn slow_host_probes() -> SlowHostProbes {
 /// [`heartbeat_capabilities`] only, so a caller asking for host facts (tests
 /// among them) can never start a live `gh` / `aws` probe.
 ///
-/// The image probe is an HTTP request on a cache miss, so this function
-/// BLOCKS: the heartbeat assembles its capability base
-/// ([`heartbeat_device_capabilities`], which reaches this) on the blocking pool.
+/// Plus `gpu:cuda` / `gpu:vram:<GiB>` when a CUDA-capable NVIDIA GPU is
+/// measured (plan `2026-09-30-the-fleet-machine-is-not-a-first-class-coord-entity-and-coord-has-no-resource-model`,
+/// amendment 2026-10-01 item 4), from the same cached reading the computer
+/// reporter publishes as `coord.computers.gpus`. While that reading is
+/// UNKNOWN the tokens keep the last known one for one more reading period
+/// (so a single slow `nvidia-smi` does not withdraw `gpu:cuda`), but never
+/// while an `nvidia-smi` is wedged; with nothing known, nothing is
+/// advertised.
+///
+/// The image probe is an HTTP request and the GPU probe a bounded
+/// `nvidia-smi` run on a cache miss, so this function BLOCKS: the heartbeat
+/// assembles its capability base ([`heartbeat_device_capabilities`], which
+/// reaches this) on the blocking pool.
 fn host_capabilities() -> Vec<String> {
     let mut caps = assemble_host_capabilities(
         current_os_label(),
@@ -1927,7 +2178,52 @@ fn host_capabilities() -> Vec<String> {
         host_mem_total_bytes(),
     );
     caps.extend(imagegen_probe::capability_tokens());
+    caps.extend(android_device_probe::capability_tokens());
+    caps.extend(computer::gpu::capability_tokens(
+        computer::gpu::host_gpus_for_capabilities().as_deref(),
+    ));
+    caps.extend(acp_agent_capabilities(
+        &crate::settings::get_ai_settings().acp_agents,
+        |program| crate::acp_session::resolve_program(program).is_some(),
+    ));
     caps
+}
+
+/// Prefix of the ACP-agent capability token: one `acp:<id>` per `acp_agents`
+/// entry this runner can actually launch.
+///
+/// The spelling is frozen like [`WEBVIEW_RUNTIME_CAPABILITY`]: coord derives
+/// `required_capabilities += ["acp:<id>"]` from a continuation's
+/// `harness: {"acp": "<id>"}` and places it only on a device advertising that
+/// token, so a respelling silently un-places every ACP continuation, with
+/// nothing red on either side.
+pub const ACP_AGENT_CAPABILITY_PREFIX: &str = "acp:";
+
+/// `acp:<id>` for every `acp_agents` entry whose program `launchable` accepts
+/// (plan `2026-11-13-acp-client-lane-for-acp-native-clis`, Design decision 3).
+///
+/// Pure over the settings map and the probe, like [`build_host_capabilities`];
+/// kept out of that function only because it takes the whole map and the probe,
+/// which would change twelve unrelated call sites. An id that cannot be spelled
+/// as a capability token (empty, or carrying whitespace, `:` or a comma) is
+/// never advertised — it could not be asked for either, since coord splits
+/// `key:value` — and an entry whose program does not resolve is not advertised:
+/// a device that cannot launch the agent must not be placed work for it.
+fn acp_agent_capabilities(
+    agents: &std::collections::BTreeMap<String, crate::settings::AcpAgentSettings>,
+    launchable: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|(id, cfg)| {
+            !id.is_empty()
+                && !id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == ':' || c == ',' || c.is_control())
+                && launchable(&cfg.program)
+        })
+        .map(|(id, _)| format!("{ACP_AGENT_CAPABILITY_PREFIX}{id}"))
+        .collect()
 }
 
 /// [`host_capabilities`] minus the image probe, from the probes' results:
@@ -2457,7 +2753,7 @@ const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 /// Split a `PATHEXT` value into its non-empty extensions, falling back to
 /// [`DEFAULT_PATHEXT`] when the value is absent or filters down to nothing.
-fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+pub(crate) fn parse_pathext(raw: Option<&str>) -> Vec<String> {
     let split = |v: &str| -> Vec<String> {
         v.split(';')
             .map(str::trim)
@@ -2482,7 +2778,7 @@ fn parse_pathext(raw: Option<&str>) -> Vec<String> {
 /// `gh.exe` (a Git Bash / MSYS shell script, a stray download) cannot be
 /// spawned by `CreateProcess`, so resolving to it would turn an installed tool
 /// into a spawn failure.
-fn resolve_in_dirs(
+pub(crate) fn resolve_in_dirs(
     name: &str,
     dirs: impl IntoIterator<Item = PathBuf>,
     pathext: Option<&[String]>,
@@ -3637,6 +3933,162 @@ struct HeartbeatPayload {
     /// block coord refuses is dropped without failing the register.
     #[serde(skip_serializing_if = "Option::is_none")]
     github_user_budget: Option<crate::github_budget::UserBudgetReport>,
+    /// Is `app-rt` starved RIGHT NOW (`runtime_lag::app_runtime_starved()`)?
+    /// Plan
+    /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
+    /// Phase 3: this heartbeat runs on `fleet-hb-rt`, a runtime of its own, so
+    /// it is the one off-box path that can carry `true` WHILE `app-rt` is
+    /// starved (the relay heartbeat runs on `app-rt` and carries only the
+    /// post-hoc history). Omitted when UNKNOWN (probe not registered, or
+    /// `app-rt` never ticked). Additive: coord's `DeviceRegisterRequest`
+    /// ignores a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_runtime_starved: Option<bool>,
+    /// Renderer-memory telemetry (plan
+    /// `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`, Phase 3.1) —
+    /// total WebView2 working set at the watchdog's most recent sample: the
+    /// whole `msedgewebview2.exe` descendant subtree, and **not** the runner's
+    /// own process, which rides beside it as `renderer_own_process_bytes`.
+    /// Coord-side `coord.devices.renderer_memory_bytes`, one of the
+    /// three columns qontinui-web #786 shipped (plan §3.3).
+    ///
+    /// **Always serialized, including 0**, like `capture_preview_count`: a
+    /// device that has not sampled yet reports an honest baseline rather than
+    /// an omitted field, and coord's COALESCE ingest tolerates absence so an
+    /// older coord simply ignores it. A 0 here means "nothing sampled" (the
+    /// kill-switch is set, or a non-Windows box with no WebView2 process
+    /// model), never "the renderer shrank to zero".
+    renderer_memory_bytes: u64,
+    /// Cumulative completed self-heals — a reload or recreate the recovery
+    /// ladder actually VERIFIED — since this process started. Coord-side
+    /// `coord.devices.renderer_reload_total` (plan §6 Q7). Monotonic within a
+    /// process lifetime and reset by a restart, which is why coord persists the
+    /// reported value rather than accumulating it.
+    renderer_reload_total: u64,
+    /// The watchdog's storm latch: the reload budget is spent and memory is
+    /// still breaching, i.e. a leak a reload cannot outrun (plan §6 Q3/Q7).
+    /// Coord-side `coord.devices.renderer_reload_storming`.
+    ///
+    /// **Always serialized, including `false`** — deliberately, and for the
+    /// same reason `capabilities` is: coord upserts with COALESCE, so an
+    /// omitted field PRESERVES the stored value. A storm flag that could only
+    /// ever be set and never cleared would leave a device alarming forever
+    /// after one bad hour.
+    renderer_reload_storming: bool,
+    /// The per-process breakdown behind `renderer_memory_bytes` (plan §1.1 and
+    /// §3.1's third bullet): `{pid, kind, workingSetBytes, firstSeenUnixMs}`
+    /// per WebView2 process, largest first.
+    ///
+    /// **Rides as JSON on a field coord has no column for**, on purpose — §3.1
+    /// leaves the carrier to implementation time and §3.2 adds no column for
+    /// it, so minting one here would fork the schema ahead of the migration
+    /// that owns it. Coord's `DeviceRegisterRequest` has no
+    /// `deny_unknown_fields`, so today's coord ignores this field. It is sent
+    /// because the split was the ENTIRE diagnostic value of the plan's §0b
+    /// measurement — one renderer grew to 382 MB while its sibling shrank — and
+    /// a single summed `u64` cannot express that.
+    ///
+    /// Content-free by construction (§6 Q6): pids, a coarse `--type=`-derived
+    /// kind, byte counts and a first-seen stamp. No path, no command line, no
+    /// window title, no URL. Omitted when empty, so a device with no sample
+    /// adds nothing to the wire.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    renderer_processes: Vec<crate::renderer_watchdog::ProcessSample>,
+    /// When `renderer_memory_bytes` and its two siblings were last sampled from
+    /// a READABLE snapshot, in unix ms. **Omitted when the watchdog has never
+    /// published one** — never 0, because an epoch would read as a measurement
+    /// taken in 1970.
+    ///
+    /// Without it the three scalars have no age, so a watchdog that died an hour
+    /// ago is indistinguishable from a live one reading a healthy plateau — and
+    /// since coord ingests those columns with COALESCE, the last reported value
+    /// persists indefinitely on the device row. Same rationale as
+    /// `last_capture_fallback_at`.
+    ///
+    /// **Wire side only — nothing ages it, and nothing stores it.** This is a
+    /// TOP-LEVEL field of this payload, not nested under `capabilities`, and
+    /// coord today has neither a field nor a column for it (§3.2 adds none).
+    /// Coord's heartbeat schema carries no `deny_unknown_fields`, so the key is
+    /// accepted and silently DROPPED: no wire hazard, and no persistence either.
+    /// This doc used to say it "rides as diagnostic JSON like
+    /// `renderer_processes`", which reads as "is kept somewhere" — it is not.
+    /// Ageing a device row by this stamp is an unbuilt coord-side follow-up. The
+    /// same is true of `renderer_processes`, `renderer_own_process_bytes` and
+    /// `renderer_unreadable_processes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renderer_sampled_at_unix_ms: Option<u64>,
+    /// The runner's OWN process working set at that sample.
+    ///
+    /// DIAGNOSTIC, and deliberately **not** part of `renderer_memory_bytes`: a
+    /// reload cannot reclaim the runner's heap, so including it ate the
+    /// watchdog's ceiling budget and polluted its slope series. It is reported
+    /// because an operator diagnosing a device wants both numbers — and because
+    /// `renderer_memory_bytes` now reconciles exactly with the sum of
+    /// `renderer_processes`, which it did not while this was folded in.
+    ///
+    /// Omitted at 0 (never sampled). No coord column; diagnostic JSON.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    renderer_own_process_bytes: u64,
+    /// How many WebView2 processes the last sample enumerated but could not
+    /// read.
+    ///
+    /// `renderer_memory_bytes` understates reality by whatever those processes
+    /// held, and a refused `OpenProcess` on the RENDERER understates it by the
+    /// one number that matters — a MISSED detection rather than a false alarm.
+    /// So the count rides beside the total instead of being `continue`d over:
+    /// the Phase 4 twin alarms on that total, and an alarm computed from a
+    /// partial sample with nothing saying it was partial is the silent-failure
+    /// shape this plan exists to remove.
+    ///
+    /// Omitted at 0, which is the ordinary case — a complete sample.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    renderer_unreadable_processes: u64,
+}
+
+/// `skip_serializing_if` for a diagnostic byte count whose zero means "never
+/// sampled" rather than "measured zero".
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// A test-only zero payload, so the pre-existing wire-shape tests can pin the
+/// ONE field each is about and fall through for the rest.
+///
+/// `#[cfg(test)]` on purpose, and not a `#[derive(Default)]`: a defaulted
+/// heartbeat carries `device_id`/`tenant_id` of `Uuid::nil()`, which coord
+/// answers with `400 tenant_id_required`. Making that constructible in
+/// production would turn a compile error — "you forgot a field" — into a
+/// runtime 400 nobody reads. In tests it is exactly right: each test states the
+/// field it is about and nothing else, so adding a wire field is a one-site
+/// change instead of a ten-site one.
+#[cfg(test)]
+impl Default for HeartbeatPayload {
+    fn default() -> Self {
+        Self {
+            device_id: uuid::Uuid::nil(),
+            hostname: String::new(),
+            claude_code_available: false,
+            tenant_id: uuid::Uuid::nil(),
+            tenant_ids: Vec::new(),
+            capture_preview_count: 0,
+            monitor_crop_count: 0,
+            last_capture_fallback_at: None,
+            capabilities: Vec::new(),
+            ci_runner_labels: Vec::new(),
+            git_sha: None,
+            main_sha: None,
+            commits_behind: None,
+            github_user_budget: None,
+            app_runtime_starved: None,
+            renderer_memory_bytes: 0,
+            renderer_reload_total: 0,
+            renderer_reload_storming: false,
+            renderer_processes: Vec::new(),
+            renderer_sampled_at_unix_ms: None,
+            renderer_own_process_bytes: 0,
+            renderer_unreadable_processes: 0,
+        }
+    }
 }
 
 /// Suppress serializing the field when it's the default. Keeps the
@@ -3860,6 +4312,13 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
     let (capture_preview_count, monitor_crop_count, last_capture_fallback_at) =
         capture_telemetry_snapshot();
 
+    // Renderer-memory telemetry (plan
+    // 2026-06-09-runner-renderer-memory-watchdog-and-twin-slo, Phase 3.1).
+    // Three typed fields for the three columns §3.3 already shipped, plus the
+    // per-process breakdown as JSON — kept SEPARATE from the three so the
+    // columns stay scalar and the diagnostic split stays a diagnostic.
+    let renderer = renderer_memory_snapshot();
+
     // Capability advertisement. Settings are read per-tick the same way other
     // heartbeat inputs are resolved (fresh each tick, no restart needed to opt
     // in/out); the probes behind both sets are cached for `HOST_PROBE_TTL`
@@ -3881,11 +4340,12 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
     //     turned CI-node mode off is unreachable by any CI filter.
     let ci = crate::settings::get_ci_node_settings();
     // The host probes block (a `docker version` fork, and on a cache miss a
-    // bounded `GET /v1/models` of the image upstream), so the capability base
-    // is assembled on the blocking pool rather than on this async task's
-    // worker. A join failure (a panicking probe) still advertises the CI tokens,
-    // the OS fact (the one host token that needs no probe) and the credential
-    // family from its non-blocking cache: `heartbeat_join_failure_capabilities`.
+    // bounded `GET /v1/models` of the image upstream or a bounded `nvidia-smi`
+    // run), so the capability base is assembled on the blocking pool rather
+    // than on this async task's worker. A join failure (a panicking probe)
+    // still advertises the CI tokens, the OS fact (the one host token that
+    // needs no probe) and the credential family from its non-blocking cache:
+    // `heartbeat_join_failure_capabilities`.
     let (ci_enabled, repo_allowlist) = (ci.enabled, ci.repo_allowlist.clone());
     let mut capabilities =
         spawn_blocking_tracked(move || heartbeat_device_capabilities(ci_enabled, &repo_allowlist))
@@ -3941,7 +4401,15 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
         git_sha,
         main_sha,
         commits_behind,
+        renderer_memory_bytes: renderer.total_ws_bytes,
+        renderer_reload_total: renderer.reload_total,
+        renderer_reload_storming: renderer.storming,
+        renderer_processes: renderer.processes,
+        renderer_sampled_at_unix_ms: renderer.sampled_at_unix_ms,
+        renderer_own_process_bytes: renderer.own_process_bytes,
+        renderer_unreadable_processes: renderer.unreadable_processes,
         github_user_budget: crate::github_budget::user_budget_report(),
+        app_runtime_starved: qontinui_runner_lib::runtime_lag::app_runtime_starved(),
     };
     let url = format!("{base}/coord/devices/register");
 
@@ -4352,14 +4820,20 @@ const MAX_DIRTY_FILES_REPORTED: usize = 50;
 /// `.claude/commands/*`, so they report the nested path individually and the
 /// exclude applies; a scratch fixture does not, and must commit a placeholder
 /// under the parent to reproduce the real shape (see the roster test).
+///
+/// The three coord-mcp names are `coord_mcp`'s own constants, not retyped
+/// literals: `coord_mcp` writes those files and also excludes them where it
+/// writes them (`provision_exclude::exclude_workdir_artifacts`, for the repos
+/// and linked worktrees this publisher-cycle heal never reaches), so the two
+/// rosters cannot drift apart.
 const MANAGED_REPO_EXCLUDES: &[&str] = &[
-    ".mcp.json",
+    crate::coord_mcp::MCP_JSON_FILE,
     "agent-worktrees/",
     ".agent-worktrees/",
-    ".coord-mcp-status",
+    crate::coord_mcp::COORD_MCP_STATUS_FILE,
     // The breadcrumb's atomic-replace temp file (`coord_mcp::replace_breadcrumb`),
     // which a crash between its write and its rename would leave behind.
-    ".coord-mcp-status.tmp-*",
+    crate::coord_mcp::COORD_MCP_STATUS_TMP_GLOB,
     ".claude/worktrees/",
 ];
 
@@ -4392,6 +4866,16 @@ pub(crate) fn read_info_exclude(path: &std::path::Path) -> Result<String, String
 /// Header line bracketing the runner-managed block in a repo's
 /// `.git/info/exclude` — lets the operator see who added the entries.
 const MANAGED_EXCLUDE_MARKER: &str = "# qontinui-runner: machine-local artifacts (auto-excluded)";
+
+/// The tree publisher's per-checkout credential repair, run on every managed
+/// checkout before its fetch: removes `qontinui-git-credential` helpers in the
+/// checkout's SHARED git config whose binary or token file no longer exists
+/// (a stopped temp runner, a crash), so the fetch does not fail on them.
+/// Returns how many were removed; the removal itself, and its one info line
+/// per repair, is [`crate::credential_helper::repair_dead_shared_helpers`].
+fn repair_dead_credential_helpers(repo_path: &std::path::Path) -> usize {
+    crate::credential_helper::repair_dead_shared_helpers(repo_path)
+}
 
 /// Idempotently ensure `<repo>/.git/info/exclude` ignores the runner's
 /// machine-local artifacts ([`MANAGED_REPO_EXCLUDES`]). `.git/info/exclude` is
@@ -5736,6 +6220,13 @@ fn behind_default_compare_branch<'a>(branch: &str, default_branch: &'a str) -> O
     Some(default_branch)
 }
 
+/// True when `path` is the root of a git checkout: it carries its own `.git`,
+/// a directory (a primary) or a file (a linked worktree). A directory without
+/// one is NOT a checkout even when git would resolve it to an enclosing repo.
+fn is_checkout_root(path: &std::path::Path) -> bool {
+    path.join(".git").exists()
+}
+
 /// Capture the state of a single primary git tree at `repo_path`. Returns
 /// `None` when the directory isn't a git repo (no `.git/` dir). All
 /// `git` calls use `process_helpers::no_window("git")` so they go through the operator's
@@ -5745,8 +6236,7 @@ fn behind_default_compare_branch<'a>(branch: &str, default_branch: &'a str) -> O
     reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
 )]
 fn capture_tree(repo_path: &std::path::Path) -> Option<TreeStatePayload> {
-    let dot_git = repo_path.join(".git");
-    if !dot_git.exists() {
+    if !is_checkout_root(repo_path) {
         return None;
     }
 
@@ -7007,6 +7497,27 @@ pub async fn publish_tree_state() -> Result<(), String> {
         if !path.is_dir() {
             continue;
         }
+        // Only a checkout ROOT is a tree. A `qontinui-*` directory with no
+        // `.git` of its own (e.g. `qontinui-worktrees/`, a folder of agent
+        // worktrees) must be skipped BEFORE the fetch and the restore sweep
+        // below: git resolves it upward to whatever repository encloses the
+        // workspace, so the fetch wrote that repository's FETCH_HEAD every
+        // cycle and logged a WARN (measured on merytshost 2026-11-25, ~270
+        // times in one day; plan 2026-10-28-one-session-lifecycle-authority
+        // Phase 2, finding 369745f0). capture_tree already refused such a
+        // directory, but only after both had run.
+        if !is_checkout_root(&path) {
+            continue;
+        }
+
+        // Remove a dead runner's `qontinui-git-credential` helper from the
+        // checkout's SHARED config BEFORE the fetch below: while it is there,
+        // every fetch in every worktree of the repo prints
+        // `qontinui-git-credential: not found`. Steady path for a primary
+        // checkout (`.git` a directory) is one file read; a linked-worktree
+        // root costs one `git rev-parse` child.
+        let repair_path = path.clone();
+        let _ = spawn_blocking_tracked(move || repair_dead_credential_helpers(&repair_path)).await;
 
         // capture_tree shells out to ~7 synchronous git subprocesses per
         // repo — multi-second on big or index-locked worktrees, and this
@@ -8063,7 +8574,7 @@ mod tests {
     /// above the writers — so splitting on the attribute alone would silently
     /// truncate the scan to a prefix containing no call sites at all, and the
     /// pin would then pass or fail for reasons unrelated to the guard.
-    fn prod_part(src: &'static str) -> &'static str {
+    fn prod_part(src: &str) -> &str {
         src.split_once(
             "
 #[cfg(test)]
@@ -8101,11 +8612,13 @@ mod tests {",
         const GUARD: &str =
             "machine_state_publish_allowed(crate::instance::owns_shared_root_state())";
 
-        // (module, source, minimum guarded call sites, what they are)
+        // (module under src/, minimum guarded call sites, what they are). Each
+        // module is read at run time, as `every_phase4_entry_point_is_classified`
+        // reads its own, so a tree that lacks one fails THIS pin by name
+        // instead of failing the whole test build.
         let modules = [
             (
                 "fleet.rs",
-                include_str!("fleet.rs"),
                 5,
                 "the boot budget publish, the republisher, the heartbeat, and the tree \
                  publisher at BOTH its spawn and its write (`publish_tree_state`, which is \
@@ -8113,7 +8626,6 @@ mod tests {",
             ),
             (
                 "agent_worktree/census.rs",
-                include_str!("agent_worktree/census.rs"),
                 1,
                 "`runs_machine_census`, the module's one spelling of the rule. Its call \
                  sites — the periodic walk spawn, `ChunkPoster::resolve_dest` (the POST \
@@ -8123,23 +8635,37 @@ mod tests {",
             ),
             (
                 "agent_worktree/fs_backstop.rs",
-                include_str!("agent_worktree/fs_backstop.rs"),
                 1,
                 "the canonical-drift tick, which scans the shared canonical checkouts and \
                  POSTs device-keyed",
             ),
             (
                 "main.rs",
-                include_str!("main.rs"),
                 1,
                 "the plan adapter's `ScanReportGate`, handed to `spawn_if_configured` — the \
                  scan-root reading is one web row per device, so a secondary's report would \
                  flip the machine's row (the lib crate cannot call the guard itself)",
             ),
+            (
+                "fleet/database_report.rs",
+                2,
+                "the `runner_database` publisher's spawn and EVERY tick (`publish_once`): a \
+                 temp runner shares the primary's device_id, so its report would raise or \
+                 clear a database alert on the primary's device",
+            ),
+            (
+                "fleet/status_report.rs",
+                1,
+                "`post_runner_report`, the one door every runner-report key leaves through \
+                 (`POST /coord/status`)",
+            ),
         ];
 
-        for (name, src, want, what) in modules {
-            let found = squeezed(prod_part(src)).matches(GUARD).count();
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (name, want, what) in modules {
+            let src = std::fs::read_to_string(src_root.join(name))
+                .unwrap_or_else(|e| panic!("{name}: cannot read the module ({e})"));
+            let found = squeezed(prod_part(&src)).matches(GUARD).count();
             assert!(
                 found >= want,
                 "{name}: expected at least {want} guarded call site(s) — {what} — but found \
@@ -8244,6 +8770,9 @@ mod tests {",
             repo_allowlist: Vec::new(),
             min_free_disk_gb: 50,
             canonical_converge: false,
+            last_directive_id: None,
+            last_directive_requested_at: None,
+            local_edited_at: None,
         }
     }
 
@@ -8305,12 +8834,18 @@ mod tests {",
             "a disabled ci_node OWNS its CI slot count and must assert zero, \
              not omit it — omission would leave a stale non-zero standing: {json}"
         );
-        // The columns the runner DOES own must still be on the wire, or the
-        // fix inverts into the mirror-image outage.
+        // The agent count is coord's derivation from the sizes and the CI
+        // reservation below, so the Agent role sends none: an omitted field is
+        // what lets coord derive it, and a non-zero number here would be a
+        // second copy of coord's formula.
+        assert!(
+            json.get("max_concurrent_agents").is_none(),
+            "the Agent role leaves the agent count to coord: {json}"
+        );
         assert_eq!(
-            json.get("max_concurrent_agents").and_then(|v| v.as_i64()),
-            Some(derive_max_agents(32, 8, 0) as i64),
-            "the runner owns the agent cap and must keep publishing it"
+            json.get("ci_reserved_gib").and_then(|v| v.as_i64()),
+            Some(0),
+            "the CI reservation coord derives the agent count from must stay on the wire: {json}"
         );
         // Machine-resource fields describe the BOX, not this process — both
         // publishers mean the same thing by them, so there is nothing to
@@ -8356,6 +8891,21 @@ mod tests {",
                      {:?} into it is what hides this box from build_dispatcher: {json}",
                     role
                 );
+                // The agent count is now optional on the wire: the Agent role
+                // leaves it to coord's derivation, the Build role must still
+                // assert an explicit 0, or coord would derive a non-zero agent
+                // cap for a build box.
+                match role {
+                    MachineRole::Agent => assert!(
+                        json.get("max_concurrent_agents").is_none(),
+                        "the Agent role leaves max_concurrent_agents to coord: {json}"
+                    ),
+                    MachineRole::Build => assert_eq!(
+                        json.get("max_concurrent_agents"),
+                        Some(&serde_json::json!(0)),
+                        "the Build role must publish an explicit 0: {json}"
+                    ),
+                }
             }
         }
     }
@@ -8390,6 +8940,21 @@ mod tests {",
             "an enabled ci_node configured to 0 is an OPINION of zero and must \
              reach the wire — omission would make capacity un-withdrawable"
         );
+    }
+
+    /// Review round 5 on qontinui-runner#2921: a failed boot publish records
+    /// nothing (`-1`), and an ENABLED node then owes its capacity on the next
+    /// tick instead of waiting a budget period; a disabled one does not.
+    #[test]
+    fn a_failed_boot_publish_is_owed_on_the_next_tick_for_an_enabled_node() {
+        assert!(ci_jobs_publish_owed(CI_JOBS_NEVER_PUBLISHED, 4, true));
+        assert!(!ci_jobs_publish_owed(CI_JOBS_NEVER_PUBLISHED, 0, false));
+        // Nowhere to publish to: not re-run every tick.
+        assert!(!ci_jobs_publish_owed(CI_JOBS_UNPUBLISHABLE, 4, true));
+        assert!(!ci_jobs_publish_owed(4, 4, true));
+        assert!(ci_jobs_publish_owed(4, 5, true));
+        assert!(ci_jobs_publish_owed(4, 0, false), "disabling is a change");
+        assert!(!ci_jobs_publish_owed(i64::from(i32::MAX), u32::MAX, true));
     }
 
     /// Plan `2026-09-22-ci-capacity-is-hand-typed-...` Phase 2: an enabled
@@ -8833,25 +9398,6 @@ mod tests {",
         UNKNOWN_TENANT_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The same worked-example table coord's `fleet.rs` pins
-    /// (`derive_agent_capacity_matches_plan_examples`).
-    #[test]
-    fn derive_max_agents_examples() {
-        for (name, mem, cores, ci, want) in [
-            ("nawa", 503, 128, 327, 80),
-            ("nilan", 503, 128, 231, 272),
-            ("merytshost", 368, 48, 200, 215),
-            ("64 GB desktop, 16 threads, no CI", 64, 16, 0, 70),
-            ("monster", 31, 8, 0, 30),
-            ("MSI", 31, 16, 0, 14),
-            ("16 GB laptop, 8 threads", 16, 8, 0, 3),
-            ("nomad", 15, 8, 0, 3),
-            ("empty", 0, 0, 0, 3),
-        ] {
-            assert_eq!(derive_max_agents(mem, cores, ci), want, "{name}");
-        }
-    }
-
     /// A cgroup v2 fixture. An empty `high` / `max` string leaves that file
     /// ABSENT, so a slice missing one (or both) bound files can be built.
     fn cgroup_fixture(slices: &[(&str, &str, &str)]) -> tempfile::TempDir {
@@ -8978,10 +9524,9 @@ mod tests {",
         assert_eq!(idle["max_concurrent_ci_jobs"].as_i64(), Some(12));
         // 48c/368 GiB's static partition is 12 slots: 12 × 16 GiB either way.
         assert_eq!(busy["ci_reserved_gib"].as_i64(), Some(192));
-        assert_eq!(busy["ci_reserved_gib"], idle["ci_reserved_gib"]);
         assert_eq!(
-            busy["max_concurrent_agents"], idle["max_concurrent_agents"],
-            "the agent cap must not move with the model's answer"
+            busy["ci_reserved_gib"], idle["ci_reserved_gib"],
+            "the reservation coord derives the agent cap from must not move with the model's answer"
         );
     }
 
@@ -9055,7 +9600,7 @@ mod tests {",
         };
         let known = mk(CiReservation::Bounded(327));
         assert_eq!(known["ci_reserved_gib"].as_i64(), Some(327));
-        assert_eq!(known["max_concurrent_agents"].as_i64(), Some(80));
+        assert!(known.get("max_concurrent_agents").is_none());
         assert!(mk(CiReservation::Unbounded)
             .get("ci_reserved_gib")
             .is_none());
@@ -9117,8 +9662,18 @@ mod tests {",
     /// per host so we only assert the function returns a `bool`. This
     /// also exercises the cache-fill path (first call) + cache-hit path
     /// (second call) without spawning twice.
+    ///
+    /// Runs inside an [`crate::test_env::IsolatedAmbient`]: an npm-installed
+    /// `claude` is a `node` image, so its `--version` child is a JS-runtime
+    /// candidate to the registry read behind `PaneLook::take_fresh`, which
+    /// sweeps that pid's inherited `CLAUDE_CONFIG_DIR`
+    /// (`session::npm_claude_fixture`). `PATH` is untouched, so the sandbox
+    /// changes which `claude` the probe finds only for a launcher that
+    /// resolves its target through `HOME` (a version-manager shim) — and this
+    /// test asserts cache stability, not the answer.
     #[test]
     fn claude_code_probe_smoke() {
+        let _ambient = crate::test_env::isolated_ambient();
         // Clear any inherited cache state from earlier tests in the
         // same process.
         if let Ok(mut g) = CLAUDE_PROBE_CACHE.lock() {
@@ -9156,6 +9711,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9184,6 +9741,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let absent = serde_json::to_value(payload(None)).unwrap();
         assert!(
@@ -9236,6 +9795,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9267,6 +9828,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9296,6 +9859,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9331,6 +9896,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9367,6 +9934,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body0 = serde_json::to_value(&p0).unwrap();
         assert!(
@@ -9442,6 +10011,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9483,6 +10054,8 @@ mod tests {",
             main_sha: Some("dc7aa9c5aaaabbbbccccddddeeeeffff00001111".into()),
             commits_behind: Some(4),
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -9534,6 +10107,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(&p).unwrap();
         assert!(
@@ -9705,6 +10280,8 @@ mod tests {",
             main_sha: None,
             commits_behind: None,
             github_user_budget: None,
+            app_runtime_starved: None,
+            ..Default::default()
         }
     }
 
@@ -10354,8 +10931,14 @@ mod tests {",
                 && heartbeat.iter().any(|c| c == CRED_GH_CAPABILITY),
             "anti-vacuity: heartbeat_capabilities must carry the seeded cred family, got {heartbeat:?}"
         );
-        let first = host_capabilities();
-        let second = host_capabilities();
+        // `gpu:*` tokens are excluded: the GPU reading is a shared,
+        // single-flight cache another test may be filling concurrently, so
+        // two calls can legitimately straddle its first measurement.
+        let non_gpu = |v: Vec<String>| -> Vec<String> {
+            v.into_iter().filter(|c| !c.starts_with("gpu:")).collect()
+        };
+        let first = non_gpu(host_capabilities());
+        let second = non_gpu(host_capabilities());
         assert!(
             !first
                 .iter()
@@ -10442,6 +11025,8 @@ mod tests {",
             "heartbeat_capabilities",
             "host_capabilities",
             "capability_tokens",
+            "host_gpus_for_capabilities",
+            "host_gpus_cached",
             "slow_host_probes",
             "claude_code_probe",
         ] {
@@ -11598,12 +12183,41 @@ Add-Content -LiteralPath $Out -Value $lines
         }
     }
 
+    /// `device:android` rides the heartbeat's host set exactly when the adb
+    /// scanner's last pass counts a reachable device (plan
+    /// `2026-12-09-a-phone-bound-verification-is-dispatched-to-boxes-with-no-android-device`,
+    /// Phase 1). The snapshot is forced on this test's thread, so this pins the
+    /// WIRING, independent of whether a phone is attached to this host.
+    #[test]
+    fn host_capabilities_append_the_android_device_probe() {
+        let token = android_device_probe::ANDROID_DEVICE_CAPABILITY;
+        android_device_probe::force_ready_for_test(Some(1));
+        let with = host_capabilities();
+        android_device_probe::force_ready_for_test(Some(0));
+        let without = host_capabilities();
+        android_device_probe::force_ready_for_test(None);
+        assert!(
+            with.iter().any(|c| c == token),
+            "a reachable device must advertise {token}, got {with:?}"
+        );
+        assert!(
+            !without.iter().any(|c| c == token),
+            "no reachable device must advertise nothing, got {without:?}"
+        );
+        for ci in [false, true] {
+            assert!(build_device_capabilities(ci, &[], &with)
+                .iter()
+                .any(|c| c == token));
+        }
+    }
+
     /// The heartbeat runs the host probes on the blocking pool, never inline
     /// on its async worker: `host_capabilities` blocks on a cache miss (a
-    /// `docker version` fork, the image probe's HTTP request), and the
-    /// heartbeat reaches it through `heartbeat_device_capabilities`. A source
-    /// contract, because a blocking call inline in an async fn compiles and
-    /// passes every behavioural test while it stalls a runtime worker.
+    /// `docker version` fork, the image probe's HTTP request, a bounded
+    /// `nvidia-smi` run), and the heartbeat reaches it through
+    /// `heartbeat_device_capabilities`. A source contract, because a blocking
+    /// call inline in an async fn compiles and passes every behavioural test
+    /// while it stalls a runtime worker.
     ///
     /// Only the PRODUCTION half of the file is scanned (cut at the test module
     /// header, via `prod_part`), so the string literals in this test can never
@@ -11613,8 +12227,9 @@ Add-Content -LiteralPath $Out -Value $lines
     /// `spawn_blocking_tracked(move || heartbeat_device_capabilities(..))`.
     /// With that call cut out, the rest must not call
     /// `heartbeat_device_capabilities`, `heartbeat_capabilities`,
-    /// `host_capabilities`, or the two blocking probes those wrap,
-    /// `slow_host_probes` and the image probe's `capability_tokens`. A name
+    /// `host_capabilities`, or the blocking probes those wrap,
+    /// `slow_host_probes`, the image probe's `capability_tokens` and the GPU
+    /// probe's `host_gpus_for_capabilities` / `host_gpus_cached`. A name
     /// counts as a call only where it is not the tail of a longer identifier
     /// ([`calls_fn`]), so the heartbeat's own `skill_capability_tokens(...)`
     /// is not mistaken for the image probe, while `imagegen_probe::capability_tokens(`
@@ -11649,6 +12264,8 @@ Add-Content -LiteralPath $Out -Value $lines
             "heartbeat_capabilities",
             "host_capabilities",
             "capability_tokens",
+            "host_gpus_for_capabilities",
+            "host_gpus_cached",
             "slow_host_probes",
             "claude_code_probe",
         ] {
@@ -13072,6 +13689,236 @@ Add-Content -LiteralPath $Out -Value $lines
             "no state dir and no ~/.qontinui is None, which the caller warns about"
         );
     }
+
+    // ── renderer-memory heartbeat seam (plan
+    //    2026-06-09-runner-renderer-memory-watchdog-and-twin-slo, Phase 3.1) ──
+
+    use crate::renderer_watchdog::{ProcessSample, WebViewProcessKind};
+
+    fn renderer_handles(
+        bytes: u64,
+        reloads: u64,
+        storming: bool,
+        processes: Vec<ProcessSample>,
+    ) -> RendererMemoryHandles {
+        RendererMemoryHandles {
+            latest_ws_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
+            reload_total: Arc::new(std::sync::atomic::AtomicU64::new(reloads)),
+            storming: Arc::new(std::sync::atomic::AtomicBool::new(storming)),
+            processes: Arc::new(Mutex::new(processes)),
+            sampled_at_unix_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            own_process_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            unreadable_processes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// One heartbeat payload, serialized — because the wire is what both the
+    /// coord columns and the privacy posture are actually about.
+    fn renderer_payload(
+        bytes: u64,
+        reloads: u64,
+        storming: bool,
+        processes: Vec<ProcessSample>,
+    ) -> serde_json::Value {
+        let payload = HeartbeatPayload {
+            hostname: "test-box".to_string(),
+            renderer_memory_bytes: bytes,
+            renderer_reload_total: reloads,
+            renderer_reload_storming: storming,
+            renderer_processes: processes,
+            ..Default::default()
+        };
+        serde_json::to_value(&payload).expect("the heartbeat payload serializes")
+    }
+
+    #[test]
+    fn the_heartbeat_payload_carries_the_three_renderer_columns() {
+        // These three are the three columns qontinui-web #786 shipped on
+        // `coord.devices`. Two shipped columns with no writer is a worse end
+        // state than none, which is why the plan threads all three rather than
+        // the single memory field its §3 prose originally named.
+        let json = renderer_payload(788 * 1024 * 1024, 3, true, vec![]);
+        assert_eq!(json["renderer_memory_bytes"], 788u64 * 1024 * 1024);
+        assert_eq!(json["renderer_reload_total"], 3);
+        assert_eq!(json["renderer_reload_storming"], true);
+    }
+
+    #[test]
+    fn the_renderer_fields_are_sent_even_at_their_zero_baseline() {
+        // coord upserts these with COALESCE, so an OMITTED field PRESERVES the
+        // stored value. A storm flag that could only ever be set would leave a
+        // device alarming forever after one bad hour, and an omitted zero would
+        // freeze a stale byte count on a runner whose watchdog is off.
+        let json = renderer_payload(0, 0, false, vec![]);
+        let obj = json.as_object().expect("an object");
+        assert!(obj.contains_key("renderer_memory_bytes"));
+        assert!(obj.contains_key("renderer_reload_total"));
+        assert!(obj.contains_key("renderer_reload_storming"));
+        assert_eq!(json["renderer_memory_bytes"], 0);
+        assert_eq!(json["renderer_reload_storming"], false);
+        // The breakdown, by contrast, has no column and is omitted when empty.
+        assert!(!obj.contains_key("renderer_processes"));
+    }
+
+    #[test]
+    fn renderer_memory_reads_an_honest_zero_before_the_first_sample() {
+        // Before `ApiState` publishes the handles — and equally before the
+        // watchdog's first sample lands — the heartbeat reports a BASELINE, not
+        // a measurement. It must not invent a value and must not panic.
+        let s = renderer_memory_snapshot_from(None);
+        assert_eq!(s.total_ws_bytes, 0);
+        assert_eq!(s.reload_total, 0);
+        assert!(!s.storming);
+        assert!(s.processes.is_empty());
+        assert_eq!(s.own_process_bytes, 0);
+        assert_eq!(
+            s.sampled_at_unix_ms, None,
+            "never sampled is an ABSENCE, not an epoch — a 0 here would serialize \
+             as a measurement taken in 1970"
+        );
+    }
+
+    #[test]
+    fn the_sample_stamp_is_what_separates_unknown_from_a_healthy_plateau() {
+        // Three bare numbers with no age cannot distinguish a watchdog that died
+        // an hour ago from a live one reading a flat, healthy renderer — and
+        // coord COALESCEs these columns, so the last reported value persists on
+        // the device row indefinitely.
+        let handles = renderer_handles(1_560_551_424, 0, false, vec![]);
+        assert_eq!(
+            renderer_memory_snapshot_from(Some(&handles)).sampled_at_unix_ms,
+            None,
+            "handles published but nothing sampled yet is still UNKNOWN"
+        );
+        handles
+            .sampled_at_unix_ms
+            .store(1_758_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        handles
+            .own_process_bytes
+            .store(548_798_464, std::sync::atomic::Ordering::Relaxed);
+        let s = renderer_memory_snapshot_from(Some(&handles));
+        assert_eq!(s.sampled_at_unix_ms, Some(1_758_000_000_000));
+        assert_eq!(s.own_process_bytes, 548_798_464);
+        // And the two are DIFFERENT quantities: the runner's own working set is
+        // not inside the WebView2 total.
+        assert_eq!(s.total_ws_bytes, 1_560_551_424);
+    }
+
+    #[test]
+    fn the_own_process_working_set_rides_beside_the_total_and_not_inside_it() {
+        // Measured on the operator box 2026-09-25: own 523 MiB, WebView2 subtree
+        // 1 488 MiB. The old detector summed them into 2 012 MiB and checked
+        // THAT against a 1.5 GB ceiling, so a third of the budget went to memory
+        // no reload can reclaim. Both numbers are reported; only the subtree is
+        // the total.
+        let payload = HeartbeatPayload {
+            hostname: "test-box".to_string(),
+            renderer_memory_bytes: 1_560_551_424,
+            renderer_own_process_bytes: 548_798_464,
+            renderer_sampled_at_unix_ms: Some(1_758_000_000_000),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&payload).expect("serializes");
+        assert_eq!(json["renderer_memory_bytes"], 1_560_551_424u64);
+        assert_eq!(json["renderer_own_process_bytes"], 548_798_464u64);
+        assert_eq!(json["renderer_sampled_at_unix_ms"], 1_758_000_000_000u64);
+        // Both diagnostics are omitted at their never-sampled value rather than
+        // sent as a zero that reads like a measurement.
+        let bare = serde_json::to_value(HeartbeatPayload {
+            hostname: "test-box".to_string(),
+            ..Default::default()
+        })
+        .expect("serializes");
+        let obj = bare.as_object().expect("an object");
+        assert!(!obj.contains_key("renderer_own_process_bytes"));
+        assert!(!obj.contains_key("renderer_sampled_at_unix_ms"));
+        assert!(
+            !obj.contains_key("renderer_unreadable_processes"),
+            "a complete sample says nothing, so the field's PRESENCE is the signal"
+        );
+    }
+
+    #[test]
+    fn a_partial_sample_says_so_on_the_wire() {
+        // A per-descendant read failure used to be silently `continue`d, so a
+        // partial sample reported as a full one — and a refused `OpenProcess` on
+        // the renderer UNDERSTATES memory, which is a missed detection rather
+        // than a false alarm. Phase 4's twin alarms on `renderer_memory_bytes`,
+        // so the partiality has to travel with it.
+        let handles = renderer_handles(200 * 1024 * 1024, 0, false, vec![]);
+        handles
+            .unreadable_processes
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        let s = renderer_memory_snapshot_from(Some(&handles));
+        assert_eq!(s.unreadable_processes, 2);
+
+        let json = serde_json::to_value(HeartbeatPayload {
+            hostname: "test-box".to_string(),
+            renderer_memory_bytes: s.total_ws_bytes,
+            renderer_unreadable_processes: s.unreadable_processes,
+            ..Default::default()
+        })
+        .expect("serializes");
+        assert_eq!(json["renderer_unreadable_processes"], 2);
+    }
+
+    #[test]
+    fn renderer_memory_reads_through_the_published_handles() {
+        // The point of sharing `Arc`s rather than values: the snapshot sees
+        // what the watchdog stored AFTER publication, not a copy frozen at it.
+        let handles = renderer_handles(1_000, 2, true, vec![]);
+        let s = renderer_memory_snapshot_from(Some(&handles));
+        assert_eq!(
+            (s.total_ws_bytes, s.reload_total, s.storming),
+            (1_000, 2, true)
+        );
+        assert!(s.processes.is_empty());
+
+        handles
+            .latest_ws_bytes
+            .store(2_000, std::sync::atomic::Ordering::Relaxed);
+        handles
+            .storming
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let s = renderer_memory_snapshot_from(Some(&handles));
+        assert_eq!((s.total_ws_bytes, s.storming), (2_000, false));
+    }
+
+    #[test]
+    fn the_renderer_breakdown_round_trips_without_content() {
+        // Plan §6 Q6: pids, a coarse kind, byte counts and a first-seen stamp
+        // ride the wire — no path, no command line, no window title, no URL.
+        // Pinned on the PAYLOAD and not only on `ProcessSample`, because the
+        // wire is what the privacy posture is about.
+        let sample = ProcessSample {
+            pid: 19492,
+            kind: WebViewProcessKind::Renderer,
+            working_set_bytes: 382 * 1024 * 1024,
+            first_seen_unix_ms: 1_758_000_000_000,
+        };
+        let handles = renderer_handles(788 * 1024 * 1024, 0, false, vec![sample.clone()]);
+        let s = renderer_memory_snapshot_from(Some(&handles));
+        assert_eq!(s.processes, vec![sample.clone()]);
+
+        let json = renderer_payload(s.total_ws_bytes, 0, false, s.processes);
+        let arr = json["renderer_processes"]
+            .as_array()
+            .expect("the breakdown is an array");
+        assert_eq!(arr.len(), 1);
+        let mut keys: Vec<&str> = arr[0]
+            .as_object()
+            .expect("each entry is an object")
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["firstSeenUnixMs", "kind", "pid", "workingSetBytes"]);
+        assert_eq!(arr[0]["kind"], "renderer");
+        assert_eq!(arr[0]["pid"], 19492);
+        // The total stays SEPARATE from the breakdown: three scalar columns,
+        // and the split as diagnostic JSON beside them.
+        assert_eq!(json["renderer_memory_bytes"], 788u64 * 1024 * 1024);
+    }
 }
 
 /// Plan `2026-09-29-vanished-paired-user-json-leaves-a-live-jwt-with-no-coord-credential`,
@@ -13338,5 +14185,288 @@ mod binding_set_resolution_tests {
             None,
             "the legacy slot is empty: Device would send the heartbeat anonymously"
         );
+    }
+}
+
+#[cfg(test)]
+mod checkout_root_tests {
+    #[test]
+    fn is_checkout_root_requires_the_directorys_own_dot_git() {
+        let base = tempfile::tempdir().expect("tempdir");
+        // Pins the predicate only (not the walk's ordering): an ancestor's .git
+        // must NOT make a child directory a checkout root.
+        std::fs::create_dir(base.path().join(".git")).unwrap();
+        let folder = base.path().join("qontinui-worktrees");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(
+            !super::is_checkout_root(&folder),
+            "a folder inside a repo is not a checkout root"
+        );
+        assert!(super::capture_tree(&folder).is_none());
+
+        let primary = base.path().join("qontinui-primary");
+        std::fs::create_dir_all(primary.join(".git")).unwrap();
+        assert!(
+            super::is_checkout_root(&primary),
+            "a .git directory marks a primary"
+        );
+
+        let linked = base.path().join("qontinui-linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../.git/worktrees/x").unwrap();
+        assert!(
+            super::is_checkout_root(&linked),
+            "a .git file marks a linked worktree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod acp_agent_capability_tests {
+    use super::*;
+    use crate::settings::AcpAgentSettings;
+    use std::collections::BTreeMap;
+
+    fn agent(program: &str) -> AcpAgentSettings {
+        AcpAgentSettings {
+            program: program.to_string(),
+            args: vec!["--acp".to_string()],
+            env_account_var: None,
+        }
+    }
+
+    #[test]
+    fn a_token_is_advertised_only_for_a_program_that_resolves() {
+        let agents = BTreeMap::from([
+            ("gemini".to_string(), agent("gemini")),
+            ("opencode".to_string(), agent("opencode-not-installed")),
+        ]);
+        let caps = acp_agent_capabilities(&agents, |p| p == "gemini");
+        assert_eq!(caps, vec!["acp:gemini".to_string()]);
+        // Anti-vacuity: with everything resolvable, both appear.
+        let all = acp_agent_capabilities(&agents, |_| true);
+        assert_eq!(
+            all,
+            vec!["acp:gemini".to_string(), "acp:opencode".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_acp_agents_advertises_nothing() {
+        assert!(acp_agent_capabilities(&BTreeMap::new(), |_| true).is_empty());
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_a_capability_token_is_never_advertised() {
+        let agents = BTreeMap::from([
+            ("has space".to_string(), agent("x")),
+            ("has:colon".to_string(), agent("x")),
+            ("a,b".to_string(), agent("x")),
+            (String::new(), agent("x")),
+            ("fine-1.0_x".to_string(), agent("x")),
+        ]);
+        assert_eq!(
+            acp_agent_capabilities(&agents, |_| true),
+            vec!["acp:fine-1.0_x".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_prefix_spelling_is_frozen() {
+        // Coord derives `required_capabilities` from the continuation's
+        // `harness` using this exact prefix.
+        assert_eq!(ACP_AGENT_CAPABILITY_PREFIX, "acp:");
+    }
+}
+
+#[cfg(test)]
+mod dead_credential_helper_repair_tests {
+    //! Plan 2026-11-26-runner-credential-helper-written-to-the-shared-repo-config-clobbers-parallel-worktree-sessions
+    //! D2: the tree publisher repairs dead qontinui helpers in a managed
+    //! checkout's SHARED config. Every test enters through
+    //! [`super::repair_dead_credential_helpers`], the function the publish
+    //! cycle calls before its fetch.
+
+    use std::path::{Path, PathBuf};
+
+    fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git")
+    }
+
+    fn shared_values(repo: &Path, key: &str) -> Vec<String> {
+        let out = git(repo, &["config", "--local", "--get-all", key]);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn add_shared(repo: &Path, key: &str, value: &str) {
+        assert!(git(repo, &["config", "--local", "--add", key, value])
+            .status
+            .success());
+    }
+
+    fn value(binary: &Path, token: &Path) -> String {
+        format!(
+            "{} --config {}",
+            binary.to_string_lossy().replace('\\', "/"),
+            token.to_string_lossy().replace('\\', "/")
+        )
+    }
+
+    /// A primary checkout plus a dir holding a LIVE helper binary and token.
+    fn fixture() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf) {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(git(repo.path(), &["init", "-q"]).status.success());
+        let files = tempfile::tempdir().unwrap();
+        let binary = files.path().join("qontinui-git-credential");
+        std::fs::write(&binary, "").unwrap();
+        let token = files.path().join("qontinui-git-cred-live.json");
+        std::fs::write(&token, "{}").unwrap();
+        (repo, files, binary, token)
+    }
+
+    #[test]
+    fn publish_cycle_repair_removes_dead_binary_and_dead_token_helpers_and_keeps_a_live_one() {
+        let (repo, files, live_binary, live_token) = fixture();
+        let gone = files.path().join("stopped-temp-runner");
+        let dead_binary = value(
+            &gone.join("qontinui-git-credential"),
+            &files.path().join("qontinui-git-cred-dead-binary.json"),
+        );
+        std::fs::write(
+            files.path().join("qontinui-git-cred-dead-binary.json"),
+            "{}",
+        )
+        .unwrap();
+        let dead_token = value(
+            &live_binary,
+            &files.path().join("qontinui-git-cred-dead-token.json"),
+        );
+        let dead_scoped = value(
+            &gone.join("qontinui-git-credential"),
+            &files.path().join("qontinui-git-cred-dead-scoped.json"),
+        );
+        let live = value(&live_binary, &live_token);
+        add_shared(repo.path(), "credential.helper", &dead_binary);
+        add_shared(repo.path(), "credential.helper", &dead_token);
+        add_shared(repo.path(), "credential.helper", &live);
+        add_shared(repo.path(), "credential.useHttpPath", "true");
+        let scoped = "credential.https://coord.example.helper";
+        add_shared(repo.path(), scoped, &dead_scoped);
+        add_shared(
+            repo.path(),
+            "credential.https://coord.example.useHttpPath",
+            "true",
+        );
+
+        let repaired = super::repair_dead_credential_helpers(repo.path());
+
+        assert_eq!(
+            repaired, 3,
+            "dead binary, dead token and dead scoped helper"
+        );
+        assert_eq!(shared_values(repo.path(), "credential.helper"), vec![live]);
+        assert_eq!(
+            shared_values(repo.path(), "credential.useHttpPath"),
+            vec!["true".to_string()],
+            "the live helper still needs useHttpPath"
+        );
+        assert!(shared_values(repo.path(), scoped).is_empty());
+        assert!(
+            shared_values(repo.path(), "credential.https://coord.example.useHttpPath").is_empty(),
+            "no qontinui helper is left under the scope, so its useHttpPath goes too"
+        );
+        // Steady state: nothing left to repair.
+        assert_eq!(super::repair_dead_credential_helpers(repo.path()), 0);
+    }
+
+    #[test]
+    fn publish_cycle_repair_clears_use_http_path_once_no_qontinui_helper_is_left() {
+        let (repo, files, _live_binary, _live_token) = fixture();
+        let dead = value(
+            &files.path().join("gone").join("qontinui-git-credential"),
+            &files.path().join("qontinui-git-cred-gone.json"),
+        );
+        add_shared(repo.path(), "credential.helper", "manager");
+        add_shared(repo.path(), "credential.helper", &dead);
+        add_shared(repo.path(), "credential.useHttpPath", "true");
+
+        assert_eq!(super::repair_dead_credential_helpers(repo.path()), 1);
+
+        assert_eq!(
+            shared_values(repo.path(), "credential.helper"),
+            vec!["manager".to_string()],
+            "a helper that is not ours is never touched"
+        );
+        assert!(shared_values(repo.path(), "credential.useHttpPath").is_empty());
+    }
+
+    /// Only an ABSOLUTE binary path that does not exist is dead. A quoted live
+    /// path, a bare (PATH-resolved) name and a `!` shell form cannot be judged
+    /// as dead and are kept; a quoted absolute path that is gone is removed.
+    #[test]
+    fn publish_cycle_repair_keeps_helpers_it_cannot_judge_and_unquotes_paths() {
+        let (repo, files, live_binary, live_token) = fixture();
+        let token = |name: &str| {
+            let p = files.path().join(name);
+            std::fs::write(&p, "{}").unwrap();
+            p.to_string_lossy().replace('\\', "/")
+        };
+        let quoted_live = format!(
+            "\"{}\" --config {}",
+            live_binary.to_string_lossy().replace('\\', "/"),
+            live_token.to_string_lossy().replace('\\', "/")
+        );
+        let bare = format!(
+            "qontinui-git-credential --config {}",
+            token("qontinui-git-cred-bare.json")
+        );
+        let bang = "!/nonexistent-qontinui-bang/qontinui-git-credential --config \
+                    /nonexistent-qontinui-bang/qontinui-git-cred-bang.json"
+            .to_string();
+        let quoted_dead = format!(
+            "\"{}\" --config {}",
+            files
+                .path()
+                .join("gone dir")
+                .join("qontinui-git-credential")
+                .to_string_lossy()
+                .replace('\\', "/"),
+            token("qontinui-git-cred-quoted-dead.json")
+        );
+        for v in [&quoted_live, &bare, &bang, &quoted_dead] {
+            add_shared(repo.path(), "credential.helper", v);
+        }
+
+        assert_eq!(super::repair_dead_credential_helpers(repo.path()), 1);
+
+        assert_eq!(
+            shared_values(repo.path(), "credential.helper"),
+            vec![quoted_live, bare, bang],
+            "only the quoted absolute path that is gone may be removed"
+        );
+    }
+
+    #[test]
+    fn publish_cycle_repair_is_a_no_op_without_a_qontinui_helper_or_a_repo() {
+        let (repo, _files, _b, _t) = fixture();
+        add_shared(repo.path(), "credential.helper", "manager");
+        let before = std::fs::read(repo.path().join(".git").join("config")).unwrap();
+
+        assert_eq!(super::repair_dead_credential_helpers(repo.path()), 0);
+        assert_eq!(
+            std::fs::read(repo.path().join(".git").join("config")).unwrap(),
+            before
+        );
+
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert_eq!(super::repair_dead_credential_helpers(not_a_repo.path()), 0);
     }
 }

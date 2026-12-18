@@ -27,6 +27,17 @@
 //! inserts a row that is ABSENT, so a runner whose registry already holds a
 //! Merge Shepherd row keeps the operator's choice; an operator turns it off
 //! with the `looping_agent_set_enabled` command.
+//!
+//! The built-in Overlord is seeded the other way round: `enabled=false` /
+//! `desired_state=stopped` (plan
+//! `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+//! Phase 3). It acts on other sessions, so it starts only when it is ARMED:
+//! by coord's armed `overlord` rule, or by an operator's explicit local enable
+//! (`looping_agent_set_enabled`), and either way only on the instance that
+//! wins the `overlord` role slot: the primary, or a secondary started with
+//! `QONTINUI_LOOPING_AGENT_ALLOW_SECONDARY=1`. Arming waits on the plan's attribution
+//! exit bar (§ Gates, the 2026-12-13 amendment). The same absent-only seed
+//! applies.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +48,12 @@ use tracing::warn;
 
 /// Registry id of the built-in Merge Shepherd (Phase 1's single agent).
 pub const MERGE_SHEPHERD_ID: &str = "merge-shepherd";
+
+/// Registry id of the built-in Overlord, the looping session supervisor (plan
+/// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+/// Phase 3). Also its `playbook_ref`, so it names its coord
+/// `agent_playbook/overlord` document.
+pub const OVERLORD_ID: &str = "overlord";
 
 /// Whether the supervisor should be keeping this agent's tab alive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,9 +96,9 @@ impl Default for LifecyclePolicy {
     }
 }
 
-/// One looping-agent definition — the (future) web-authored record. Phase 1
-/// hard-codes a single built-in instance (the Merge Shepherd) seeded from
-/// [`builtin_merge_shepherd`].
+/// One looping-agent definition — the (future) web-authored record. The
+/// built-in instances are hard-coded and seeded from [`builtin_merge_shepherd`]
+/// and [`builtin_overlord`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoopingAgentDef {
@@ -123,8 +140,9 @@ pub struct LoopingAgentRuntime {
     /// The pinned `--session-id` of the current (or last) spawn — the key
     /// into the session lifecycle store for restart re-attach.
     pub claude_session_id: Option<String>,
-    /// Cycles run since the last FRESH spawn (spawn itself counts as cycle 1;
-    /// each nudge increments). Compared against
+    /// Cycles run since the last FRESH spawn: the spawn's own cycle counts once
+    /// its first transcript turn is observed (`first_turn_seen_at_ms`), and
+    /// each nudge increments. Compared against
     /// [`LifecyclePolicy::relaunch_every_cycles`].
     pub cycles_since_relaunch: u32,
     /// Unix millis of the last fresh spawn/relaunch.
@@ -133,6 +151,13 @@ pub struct LoopingAgentRuntime {
     pub last_cycle_started_at_ms: Option<i64>,
     /// Total fresh relaunches over this agent's lifetime (observability).
     pub relaunch_count: u32,
+    /// Unix millis when the CURRENT spawn's transcript was first observed —
+    /// the first turn Claude Code actually ran. `None` until then, and cleared
+    /// on every spawn/relaunch. No cycle is counted before it, so a launch that
+    /// hangs (on the trust prompt, say) never reads as progress (plan
+    /// `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+    /// D6).
+    pub first_turn_seen_at_ms: Option<i64>,
 }
 
 /// One persisted registry row.
@@ -161,6 +186,35 @@ pub fn builtin_merge_shepherd(journal_path: String) -> LoopingAgentDef {
         lifecycle_policy: LifecyclePolicy::default(),
         enabled: true,
         desired_state: DesiredState::Running,
+    }
+}
+
+/// The built-in Overlord definition (bundled fallback playbook in
+/// `overlord-playbook.md`, see `playbook.rs`). Seeded DISABLED and STOPPED:
+/// it acts on other sessions, so only an arming may start it: coord's armed
+/// `overlord` rule, or an operator's explicit local enable (see module doc).
+/// `journal_path` is caller-supplied for the same reason as
+/// [`builtin_merge_shepherd`]'s.
+pub fn builtin_overlord(journal_path: String) -> LoopingAgentDef {
+    LoopingAgentDef {
+        id: OVERLORD_ID.to_string(),
+        name: "Overlord".to_string(),
+        playbook_ref: OVERLORD_ID.to_string(),
+        // Minimum spacing of cycle starts; a cycle that runs long starts the
+        // next one later. A stop becomes visible 30 minutes after the session's
+        // last turn ended (the plan's grace period), and the next overlord cycle
+        // reaches it when fewer than six stops are queued ahead of it (it is
+        // among the cycle's first six, the playbook's per-cycle cap). That is
+        // the "within one tick of the stop" Phase 3's recall clause measures,
+        // where a tick is one overlord cycle, not the supervisor's 5 s tick;
+        // the six-per-cycle cap is the clause's recall risk.
+        cadence_secs: 600,
+        // Not repo-scoped: its scope is this device's sessions.
+        repos: Vec::new(),
+        journal_path,
+        lifecycle_policy: LifecyclePolicy::default(),
+        enabled: false,
+        desired_state: DesiredState::Stopped,
     }
 }
 
@@ -194,15 +248,27 @@ impl LoopingAgentRegistry {
     /// row was inserted. NEVER overwrites an existing row (operator edits —
     /// enabled state, cadence — survive upgrades).
     pub fn seed_merge_shepherd(&self, journal_path: String) -> bool {
+        self.seed_builtin(builtin_merge_shepherd(journal_path))
+    }
+
+    /// Seed the built-in Overlord iff absent, DISABLED and STOPPED. Returns
+    /// `true` when the row was inserted. Same never-overwrite rule as
+    /// [`Self::seed_merge_shepherd`].
+    pub fn seed_overlord(&self, journal_path: String) -> bool {
+        self.seed_builtin(builtin_overlord(journal_path))
+    }
+
+    /// Insert `def` under its id iff no row holds that id.
+    fn seed_builtin(&self, def: LoopingAgentDef) -> bool {
         let snapshot = {
             let mut m = self.lock();
-            if m.contains_key(MERGE_SHEPHERD_ID) {
+            if m.contains_key(&def.id) {
                 return false;
             }
             m.insert(
-                MERGE_SHEPHERD_ID.to_string(),
+                def.id.clone(),
                 LoopingAgentRecord {
-                    def: builtin_merge_shepherd(journal_path),
+                    def,
                     runtime: LoopingAgentRuntime::default(),
                 },
             );
@@ -361,6 +427,51 @@ mod tests {
     }
 
     #[test]
+    fn the_overlord_seeds_disabled_and_stopped() {
+        let dir = tempdir().unwrap();
+        let reg = LoopingAgentRegistry::open(dir.path().join("r.json")).unwrap();
+
+        assert!(reg.seed_overlord("C:/o/journal.jsonl".to_string()));
+        let rec = reg.get(OVERLORD_ID).expect("seeded");
+        // It acts on other sessions: it seeds stopped, and only an arming
+        // (coord's rule or an operator's local enable) starts it.
+        assert!(!rec.def.enabled, "the overlord must seed disabled");
+        assert_eq!(rec.def.desired_state, DesiredState::Stopped);
+        assert_eq!(rec.def.playbook_ref, OVERLORD_ID);
+        assert_eq!(rec.def.journal_path, "C:/o/journal.jsonl");
+        assert!(rec.def.repos.is_empty());
+        assert_eq!(rec.runtime, LoopingAgentRuntime::default());
+
+        // Idempotent, and independent of the shepherd's row.
+        assert!(!reg.seed_overlord("C:/other.jsonl".to_string()));
+        assert!(reg.seed_merge_shepherd("C:/j.jsonl".to_string()));
+        let ids: Vec<String> = reg.list().into_iter().map(|r| r.def.id).collect();
+        assert_eq!(
+            ids,
+            vec![MERGE_SHEPHERD_ID.to_string(), OVERLORD_ID.to_string()]
+        );
+        assert!(!reg.get(OVERLORD_ID).unwrap().def.enabled);
+        assert!(reg.get(MERGE_SHEPHERD_ID).unwrap().def.enabled);
+    }
+
+    #[test]
+    fn an_operator_enabled_overlord_survives_a_reseed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("r.json");
+        {
+            let reg = LoopingAgentRegistry::open(&path).unwrap();
+            reg.seed_overlord("C:/o.jsonl".to_string());
+            reg.set_enabled(OVERLORD_ID, true).unwrap();
+        }
+        // "Upgrade + reboot": the seed must not put the operator's switch back.
+        let reg = LoopingAgentRegistry::open(&path).unwrap();
+        assert!(!reg.seed_overlord("C:/o.jsonl".to_string()));
+        let rec = reg.get(OVERLORD_ID).unwrap();
+        assert!(rec.def.enabled);
+        assert_eq!(rec.def.desired_state, DesiredState::Running);
+    }
+
+    #[test]
     fn seed_never_clobbers_operator_edits_across_boots() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("looping-agents.json");
@@ -473,6 +584,7 @@ mod tests {
                 last_spawn_at_ms: Some(1),
                 last_cycle_started_at_ms: Some(2),
                 relaunch_count: 1,
+                first_turn_seen_at_ms: Some(3),
             },
         };
         let json = serde_json::to_string(&rec).unwrap();

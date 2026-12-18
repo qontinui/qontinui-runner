@@ -1,0 +1,71 @@
+{
+ "id": "T35",
+ "cell": "two-declines",
+ "title": "a loop ended by two declines (the keepalive's own tick declines): 0 armed after the end",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T35 | a loop ended by two declines, and a loop ended by `ScheduleWakeup{stop:true}` (S8) | 0 armed after the end; no `stalled` over a `Finished` declaration | drop the keepalive budget |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "keepalive_flag": "true",
+   "emit": [
+    "selfcont"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": -31,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": -30,
+     "loop": true
+    },
+    {
+     "r": "wakeup_fired",
+     "at": -10
+    },
+    {
+     "r": "open",
+     "at": -10,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": -9.5,
+     "loop": true
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "NoKeepaliveBudget"
+   ],
+   "why": "no keepalive budget: the keepalive's own declining tick re-arms one"
+  }
+ ]
+}

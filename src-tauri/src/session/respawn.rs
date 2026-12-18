@@ -42,9 +42,9 @@
 //! 2. **The account pin, resolved through the shipped seam** —
 //!    [`crate::agent_runtime::resolve_spawn_account`] →
 //!    [`crate::ai_provider::resolve_requested_account`]. **NOT**
-//!    `pick_best_account`, which is a side-effect-only rotation helper
-//!    (returns `()`, no-ops unless `account_selection_mode == LeastUsage`, and
-//!    every call site discards it). 🔒 An unresolvable pin **FAILS the
+//!    `pick_best_account`, which is the runner's own rotation (what it
+//!    returns is a pick, never a pin, and it publishes nothing in `Manual`
+//!    mode). 🔒 An unresolvable pin **FAILS the
 //!    respawn**; it never degrades to rotation and never lands the session on
 //!    a different account, because a pinned account silently ignored is
 //!    indistinguishable from one honoured
@@ -94,6 +94,7 @@ use base64::Engine;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::coord_sync::drain_body;
 use super::handoff::HandoffError;
 use super::session_lifecycle_store::SessionLifecycleStore;
 use super::SessionRegistry;
@@ -216,6 +217,12 @@ pub enum RespawnError {
     /// coord row stays pending and the next push/catch-up retries it.
     #[error("deferred by the coord device drain: {0}")]
     DeferredByDrain(String),
+    /// The unattended spawn gate deferred this respawn (the machine reads WARN
+    /// or CRITICAL, or another unattended spawn holds the pace slot). Not a
+    /// failure: the durable coord row stays pending and the next catch-up
+    /// retries it.
+    #[error("deferred by the unattended spawn gate: {0}")]
+    DeferredByMachineLoad(String),
     #[error(transparent)]
     Coord(#[from] HandoffError),
 }
@@ -527,6 +534,16 @@ async fn materialize_logged(
                  materialized), so the respawn must be re-issued"
             );
         }
+        // A deferral by the unattended spawn gate is not a refusal: the machine
+        // is loaded (or busy) and the pending row replays on the next catch-up.
+        Err(e @ RespawnError::DeferredByMachineLoad(_)) => {
+            tracing::info!(
+                source = %respawn.source_session_id,
+                error = %e,
+                "session respawn deferred by the unattended spawn gate — nothing was launched; \
+                 the durable coord row replays on the next catch-up"
+            );
+        }
         Err(e) => {
             tracing::warn!(
                 source = %respawn.source_session_id,
@@ -552,9 +569,21 @@ async fn materialize_logged(
 ///   another account with a warning.
 /// - no pin (`null`, or blank — which names no account at all, so the shipped
 ///   seam reads it as absence rather than a wrong name) → this runner's own
-///   resolved default, i.e. today's rotation, untouched. When even that is
-///   absent we still refuse rather than guess a directory.
+///   rotation: a FRESH pick for this respawn, resolved through the one
+///   per-spawn resolver as `AccountChoice::Picked` (so it is credential-checked
+///   too). It used to read the raw shared `RESOLVED_CONFIG_DIR` — no draw, no
+///   credential check, and whichever sibling picked last. When nothing
+///   resolves we still refuse rather than guess a directory.
 fn resolve_target_config_dir(account: Option<&str>) -> Result<String, RespawnError> {
+    resolve_target_config_dir_with(account, crate::ai_provider::pick_best_account)
+}
+
+/// [`resolve_target_config_dir`] with the no-pin arm's pick injected, so a test
+/// can race a sibling's draw against it. `pick` is not called for a pin.
+fn resolve_target_config_dir_with(
+    account: Option<&str>,
+    pick: impl FnOnce() -> Option<String>,
+) -> Result<String, RespawnError> {
     let pinned = crate::agent_runtime::resolve_spawn_account(account)
         .map_err(|e| RespawnError::AccountPin(format!("{e:#}")))?;
     match pinned {
@@ -575,7 +604,13 @@ fn resolve_target_config_dir(account: Option<&str>) -> Result<String, RespawnErr
             );
             Ok(acct.config_dir)
         }
-        None => crate::ai_provider::get_resolved_config_dir().ok_or(RespawnError::NoAccount),
+        None => crate::ai_provider::resolve_spawn_account_choice(
+            &crate::settings::get_ai_settings().claude_cli,
+            None,
+            pick,
+        )
+        .dir
+        .ok_or(RespawnError::NoAccount),
     }
 }
 
@@ -798,6 +833,7 @@ async fn fetch_transcript_tier(
             session = %session_id,
             "session respawn: transcript fetch rejected"
         );
+        drain_body(resp).await;
         return Vec::new();
     }
     let body: serde_json::Value = match resp.json().await {
@@ -872,6 +908,17 @@ async fn materialize(
     {
         return Err(RespawnError::DeferredByDrain(reason));
     }
+    //    The unattended spawn gate's load-only pre-check (plan 2026-10-28-runner-
+    //    spawn-bursts-overwhelm-the-box, D1): on a loaded machine the gate below
+    //    would only defer, so defer now — before the coord fetch and the transcript
+    //    copy, and claiming no slot. The pending row replays on the next catch-up.
+    if let Err(loaded) = crate::unattended_spawn_gate::load_precheck(
+        crate::coord_drain_state::SpawnOrigin::Respawn,
+        "respawned session",
+        &format!("respawn:{}", respawn.source_session_id),
+    ) {
+        return Err(RespawnError::DeferredByMachineLoad(loaded.reason));
+    }
 
     // 1. The id being resumed. An explicit null is UNKNOWN — refuse.
     let claude_session_id = respawn
@@ -886,7 +933,14 @@ async fn materialize(
             .map_err(RespawnError::InFlight)?;
 
     // 2. 🔒 The pin. Fails loud; never degrades to rotation.
-    let config_dir = resolve_target_config_dir(respawn.account.as_deref())?;
+    // Blocking (settings, cooldown and credential reads, and the no-pin pick):
+    // off the async worker.
+    let account = respawn.account.clone();
+    let config_dir = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        resolve_target_config_dir(account.as_deref())
+    })
+    .await
+    .map_err(|e| RespawnError::AccountPin(format!("account resolution did not complete: {e}")))??;
 
     // 3. The source bundle — cwd, intent, held claims.
     let state = super::handoff::fetch_state(http, coord_url, respawn.source_session_id).await?;
@@ -951,13 +1005,43 @@ async fn materialize(
     //    attempt that refuses at step 1–4 would let three failed reconnects
     //    lock a legitimate respawn out for 24 hours. Only a respawn that
     //    actually launches spends the budget.
+    //
+    //    The unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-
+    //    the-box, D1) comes first, so a deferral spends no budget slot. This runs
+    //    INLINE on the handoff receiver's `/ws` read loop, so it never HOLDS — a
+    //    hold would stop the socket being read. It waits inline at most one pace
+    //    slot (bounded, and what lets several pending respawns in one catch-up pass
+    //    drain at one per spacing) and otherwise defers, as the drain arm above
+    //    does: the pending row replays on the next catch-up tick, and the key keeps
+    //    its place in the gate's queue for that retry.
+    //
+    //    The drain is NOT read again after the gate. A respawn carries a lineage
+    //    coord already admitted (its durable respawn row), and such work runs
+    //    through coord's drain (round-3 review B1): the drain arm at the top is
+    //    this door's dispatch filter, and the gate waits at most one pace slot.
+    let released = match crate::unattended_spawn_gate::admit_or_defer(
+        crate::coord_drain_state::SpawnOrigin::Respawn,
+        "respawned session",
+        &format!("respawn:{}", respawn.source_session_id),
+        crate::unattended_spawn_gate::UNATTENDED_SPAWN_SPACING,
+    )
+    .await
+    {
+        Ok(released) => released,
+        Err(loaded) => return Err(RespawnError::DeferredByMachineLoad(loaded.reason)),
+    };
     let now_ms = chrono::Utc::now().timestamp_millis();
     if !crate::terminal::account_migration::migration_cap_permits(&claude_session_id, now_ms) {
+        // Refused after the gate released: give the slot back, so the next
+        // unattended spawn is not paced behind a PTY that never opened.
+        released.refund();
         return Err(RespawnError::CapReached {
             session: claude_session_id,
             cap: crate::terminal::account_migration::MIGRATION_CAP,
         });
     }
+    // Every early return from here to the respawn gives the slot back.
+    let cap_slot = crate::terminal::account_migration::CapSlot::new(&claude_session_id, now_ms);
 
     // 6. The resume, through the shared seam, pinned via capture_hint.config_dir
     //    — and stamping `parent_session_id` so the child is one link in the
@@ -1021,6 +1105,7 @@ async fn materialize(
     //     closed and the respawn reported failed through the receiver's error
     //     path. The coord row does NOT stay pending: see step 6 and
     //     `RespawnError::Died`.
+    let cap_stamp = cap_slot.launch();
     let outcome = crate::terminal::respawn_liveness::confirm_respawn(
         &mut effects,
         lifecycle_store,
@@ -1028,7 +1113,22 @@ async fn materialize(
         crate::terminal::respawn_liveness::MAX_RESPAWN_ATTEMPTS,
     )
     .await;
-    let terminal_id = proven_terminal(respawn.source_session_id, outcome)?;
+    // No pane ever opened (a seam refusal — the CRITICAL one after a
+    // `hold_deadline` release among the causes): give the gate's slot back, so
+    // the next unattended spawn is not paced behind it. A pane that opened and
+    // died keeps the slot; its spawn happened.
+    if matches!(
+        outcome,
+        crate::terminal::respawn_liveness::RespawnOutcome::NotSpawned(_)
+    ) {
+        released.refund();
+    }
+    let terminal_id = settle_respawn(
+        respawn.source_session_id,
+        &claude_session_id,
+        cap_stamp,
+        outcome,
+    )?;
 
     // 7. Re-acquire held claims under this device — idempotent by
     //    resource_key, best-effort, exactly as the handoff receiver does.
@@ -1043,7 +1143,12 @@ async fn materialize(
             coord_url,
             claim,
             device_id,
-            crate::auth::TenantScope::for_session(child_intent.tenant_id),
+            // GATED, exactly as the handoff receiver is: the tenant reaches the
+            // `/claims/acquire` body, so it must be one this device can present.
+            crate::auth::TenantScope::for_bound_session(
+                child_intent.tenant_id,
+                &crate::auth::device_holds_usable_binding,
+            ),
         )
         .await
         {
@@ -1077,6 +1182,31 @@ async fn materialize(
     Ok(terminal_id)
 }
 
+/// The receiver's answer to a respawn it took a cap slot for at `cap_stamp`:
+/// the slot goes back when no CLI launched (plan
+/// `2026-11-10-migration-holds-for-missing-claude-cli` D4 — the first spawn
+/// failed after the cap was taken, or every attempt was a launch failure),
+/// through the one shared refund helper; then [`proven_terminal`].
+fn settle_respawn(
+    source: Uuid,
+    claude_session_id: &str,
+    cap_stamp: i64,
+    outcome: crate::terminal::respawn_liveness::RespawnOutcome,
+) -> Result<String, RespawnError> {
+    if crate::terminal::account_migration::refund_cap_if_never_launched(
+        claude_session_id,
+        cap_stamp,
+        &outcome,
+    ) {
+        tracing::info!(
+            source = %source,
+            session = %claude_session_id,
+            "session respawn: the resumed CLI never launched — the cap slot was given back"
+        );
+    }
+    proven_terminal(source, outcome)
+}
+
 /// Pure: the terminal a respawn may go on with (claims, prompt), or the error
 /// the receiver reports. A death is [`RespawnError::Died`] — never success —
 /// so step 7 never re-acquires claims for a dead respawn.
@@ -1098,7 +1228,7 @@ fn proven_terminal(
             );
             Ok(terminal_id)
         }
-        RespawnOutcome::NotSpawned(e) => Err(RespawnError::Spawn(e)),
+        RespawnOutcome::NotSpawned(e) => Err(RespawnError::Spawn(e.to_string())),
         // An old-pane close is a migration's only (no old pane here).
         RespawnOutcome::ClosedByUser { .. } | RespawnOutcome::OldPaneClosed { .. } => {
             Err(RespawnError::ClosedByUser)
@@ -1111,6 +1241,7 @@ fn proven_terminal(
             exit_code,
             attempts,
             retry_spawn_error,
+            ..
         } => Err(RespawnError::Died(RespawnOutcome::died_detail(
             exit_code,
             attempts,
@@ -1147,17 +1278,22 @@ impl crate::terminal::respawn_liveness::RespawnEffects for ReceiverRespawn<'_> {
         self.claude_session_id
     }
 
-    async fn spawn_next(&mut self) -> Result<String, String> {
+    async fn spawn_next(
+        &mut self,
+        _spawned: &[String],
+    ) -> Result<
+        crate::terminal::respawn_launch::SpawnedPane,
+        crate::terminal::respawn_launch::SpawnNextError,
+    > {
         // The async pre-step: the ABSOLUTE binary, retried, never bare — the
         // one resolved before the cap check for the first spawn.
         let claude_bin = match self.first_bin.take() {
             Some(bin) => bin,
-            None => {
-                crate::claude_cli_spawn::resolve_resume_claude_bin(
-                    &crate::claude_cli_spawn::RETRY_DELAYS,
-                )
-                .await?
-            }
+            None => crate::claude_cli_spawn::resolve_resume_claude_bin(
+                &crate::claude_cli_spawn::RETRY_DELAYS,
+            )
+            .await
+            .map_err(crate::terminal::respawn_launch::SpawnNextError::Spawn)?,
         };
         // Whose policy body the respawn's system-prompt file carries: the
         // tenant a session in its working dir resolves to, awaited HERE because
@@ -1202,7 +1338,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for ReceiverRespawn<'_> {
                 policy_tenant,
             },
         )
-        .map(|(terminal_id, _coord_id)| terminal_id)
+        .map_err(crate::terminal::respawn_launch::SpawnNextError::Spawn)
     }
 
     async fn await_liveness(
@@ -1302,6 +1438,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -1651,6 +1788,33 @@ mod tests {
         }
     }
 
+    /// **A respawn with no pin draws, and holds its draw.** It used to return
+    /// the raw shared `RESOLVED_CONFIG_DIR` — whichever sibling picked last,
+    /// with no credential check. Now it takes a fresh pick of its own and
+    /// resolves it through the one resolver, so a sibling's draw landing in
+    /// the global between the pick and the resolution does not move it.
+    #[test]
+    fn an_unpinned_respawn_takes_its_own_pick_not_the_global() {
+        let _amb = crate::test_env::isolated_ambient();
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(Some(
+            crate::settings::AccountSelectionMode::WeightedRandom,
+        ));
+        let (_mine_guard, mine) =
+            crate::ai_provider::config::test_support::dir_with_live_credentials();
+        let (_sibling_guard, sibling) =
+            crate::ai_provider::config::test_support::dir_with_live_credentials();
+        let _restore = crate::ai_provider::config::ResolvedConfigDirRestore::capture();
+
+        let drawn = mine.clone();
+        let dir = super::resolve_target_config_dir_with(None, move || {
+            crate::ai_provider::set_resolved_config_dir(Some(drawn.clone()));
+            crate::ai_provider::set_resolved_config_dir(Some(sibling));
+            Some(drawn)
+        })
+        .unwrap();
+        assert_eq!(dir, mine);
+    }
+
     // -----------------------------------------------------------------------
     // The do-not-close-the-source divergence
     // -----------------------------------------------------------------------
@@ -1716,6 +1880,68 @@ mod tests {
     // Transcript materialization helpers
     // -----------------------------------------------------------------------
 
+    /// Plan `2026-11-10-migration-holds-for-missing-claude-cli` Phase 5: a
+    /// received respawn whose CLI never launched gives its cap slot back
+    /// (literal `cap_left`); one whose CLI launched and then died keeps it.
+    #[test]
+    fn a_received_respawn_that_never_launched_returns_its_cap_slot() {
+        use crate::terminal::account_migration::{
+            migration_cap_left, migration_cap_permits, MIGRATION_CAP,
+        };
+        use crate::terminal::respawn_launch::FirstSpawnError;
+        use crate::terminal::respawn_liveness::RespawnOutcome;
+        let died = |all_launch_failures| RespawnOutcome::Died {
+            exit_code: Some(1),
+            attempts: 3,
+            retry_spawn_error: None,
+            all_launch_failures,
+        };
+        let stamp = 1_790_000_000_000i64;
+        for (i, (outcome, cap_left)) in [
+            (died(true), MIGRATION_CAP),
+            (
+                RespawnOutcome::NotSpawned(FirstSpawnError::Spawn("exec failed".into())),
+                MIGRATION_CAP,
+            ),
+            (died(false), MIGRATION_CAP - 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sid = format!("cap-refund-receiver-{i}");
+            assert!(
+                migration_cap_permits(&sid, stamp),
+                "the receiver takes a slot"
+            );
+            assert!(settle_respawn(Uuid::nil(), &sid, stamp, outcome).is_err());
+            assert_eq!(migration_cap_left(&sid, stamp + 10), cap_left, "case {i}");
+        }
+    }
+
+    /// Review A9: a slot the receiver took is given back when it never
+    /// reaches the respawn (an early `?` — no app handle, no managed state),
+    /// and kept once handed on to the respawn.
+    #[test]
+    fn a_cap_slot_dropped_before_the_respawn_is_given_back() {
+        use crate::terminal::account_migration::{
+            migration_cap_left, migration_cap_permits, CapSlot, MIGRATION_CAP,
+        };
+        let stamp = 1_791_000_000_000i64;
+        let early = "cap-slot-receiver-early-exit";
+        assert!(migration_cap_permits(early, stamp));
+        let exit_early = || -> Result<(), RespawnError> {
+            let _slot = CapSlot::new(early, stamp);
+            Err(RespawnError::NoAppHandle)
+        };
+        assert!(exit_early().is_err());
+        assert_eq!(migration_cap_left(early, stamp + 10), MIGRATION_CAP);
+
+        let launched = "cap-slot-receiver-launched";
+        assert!(migration_cap_permits(launched, stamp));
+        assert_eq!(CapSlot::new(launched, stamp).launch(), stamp);
+        assert_eq!(migration_cap_left(launched, stamp + 10), MIGRATION_CAP - 1);
+    }
+
     /// The receiver reports a respawn whose every attempt died as a failure —
     /// never success — and says it is not retried (review finding 2: coord's
     /// materialized-child filter counts the dead attempts).
@@ -1728,6 +1954,7 @@ mod tests {
                 exit_code: Some(127),
                 attempts: 3,
                 retry_spawn_error: None,
+                all_launch_failures: false,
             },
         )
         .unwrap_err();
@@ -1747,6 +1974,7 @@ mod tests {
                 exit_code: Some(127),
                 attempts: 3,
                 retry_spawn_error: Some("claude not found".into()),
+                all_launch_failures: false,
             },
         )
         .unwrap_err()
@@ -1758,7 +1986,12 @@ mod tests {
             "{msg}"
         );
         assert!(matches!(
-            proven_terminal(Uuid::nil(), RespawnOutcome::NotSpawned("x".into())),
+            proven_terminal(
+                Uuid::nil(),
+                RespawnOutcome::NotSpawned(
+                    crate::terminal::respawn_launch::FirstSpawnError::Spawn("x".into())
+                )
+            ),
             Err(RespawnError::Spawn(_))
         ));
         // A running-but-unpainted pane holds the session: reported Ok, so the
@@ -2212,5 +2445,73 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// #3053: `materialize` waits out a runner-owned CLI install before its
+    /// step-0 drain check and every step after it. A respawn with no Claude
+    /// session id would otherwise be refused at step 1 at once (or deferred at
+    /// step 0 by a drain); with the global in-progress flag held it is still
+    /// pending, and once the install "ends" it returns that refusal. Deleting
+    /// the `await_cli_update_quiescent().await` line at the top of
+    /// [`materialize`] makes the first assertion fail.
+    #[tokio::test]
+    async fn materialize_waits_out_a_running_cli_install_before_step_zero() {
+        let fx = crate::commands::terminal::coord_wiring::test_support::registry();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap(),
+        );
+        let http = reqwest::Client::new();
+        let pending = PendingRespawn {
+            source_session_id: Uuid::new_v4(),
+            target_device_id: Uuid::new_v4(),
+            tenant_id: None,
+            session_kind: None,
+            source_device_id: None,
+            source_state: Some("closed".to_string()),
+            claude_code_session_id: None,
+            account: None,
+            initial_prompt: None,
+        };
+
+        let mut install = crate::claude_cli_update::hold_global_flag_for_test();
+        let run = materialize(&fx.registry, &store, &http, "http://127.0.0.1:1", &pending);
+        tokio::pin!(run);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut run)
+                .await
+                .is_err(),
+            "materialize ran its steps while a runner CLI install was running"
+        );
+        install.release();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(30), &mut run)
+            .await
+            .expect("materialize completes once the install ends");
+        assert!(
+            matches!(
+                res,
+                Err(RespawnError::NoClaudeSession(_)) | Err(RespawnError::DeferredByDrain(_))
+            ),
+            "{res:?}"
+        );
+    }
+}
+
+/// The transcript fetch reads a rejection's body to the end (lifecycle plan
+/// Phase 85) — fails if that drain is removed.
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use crate::session::drain_probe::DrainProbe;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transcript_fetch_rejection_reads_the_body() {
+        let _amb = crate::test_env::isolated_ambient();
+        let probe = DrainProbe::spawn(500).await;
+        let bytes =
+            fetch_transcript_tier(&reqwest::Client::new(), &probe.base, Uuid::new_v4(), "warm")
+                .await;
+        assert!(bytes.is_empty());
+        probe.assert_all_drained().await;
     }
 }

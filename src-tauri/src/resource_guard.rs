@@ -598,9 +598,11 @@ static AT_REST_WINDOW: Mutex<Option<AtRestWindow>> = Mutex::new(None);
 /// ## Where this does NOT run, stated rather than discovered
 ///
 /// That publish path is gated: `fleet::spawn_budget_republisher` returns early
-/// on a SECONDARY instance, and `resource_sample::publish_once` returns before
-/// `collect()` when `~/.qontinui/machine.json` is absent, when no coord base is
-/// configured, or when no device JWT resolves. On any such machine no sample is
+/// on a SECONDARY instance (pressure stops are NOT on that path — every
+/// instance delivers its own queue from `pressure_stop::spawn_flusher`), and
+/// `resource_sample::publish_once` returns before `collect()` when
+/// `~/.qontinui/machine.json` is absent, when no coord base is configured, or
+/// when no device JWT resolves. On any such machine no sample is
 /// ever recorded, the baseline stays `None` and the shift stays **zero** — i.e.
 /// exactly the shipped 256 / 400. The inertness therefore fails toward today's
 /// behaviour and never toward a permissive one, but it IS inertness: a box that
@@ -2852,7 +2854,56 @@ pub(crate) fn admit_spawn(
     resource_override: bool,
     app: Option<&AppHandle>,
 ) -> Result<(), String> {
-    match probe_for_spawn() {
+    admit_spawn_observed(what, resource_override, app).map_err(|refusal| refusal.message)
+}
+
+/// An un-overridden CRITICAL refusal from [`admit_spawn_observed`]: the exact
+/// text [`admit_spawn`] returns, beside the observation that produced it.
+///
+/// The observation travels with the text so an unattended caller can classify
+/// the refusal STRUCTURALLY — which lane, what reading, against what limit —
+/// instead of parsing the operator-facing sentence back apart (plan
+/// `2026-09-30-a-gate-continuation-is-claimed-before-the-resource-guard-and-the-claude-cli-check`, D5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CriticalRefusal {
+    /// [`CRITICAL_REFUSAL_PREFIX`]-tagged, byte-identical to [`admit_spawn`]'s.
+    pub(crate) message: String,
+    pub(crate) observation: GateObservation,
+}
+
+/// [`admit_spawn`] with the refusal kept typed. Same verdict, same notices,
+/// same log lines — `admit_spawn` is this function with the observation
+/// dropped.
+pub(crate) fn admit_spawn_observed(
+    what: &str,
+    resource_override: bool,
+    app: Option<&AppHandle>,
+) -> Result<(), CriticalRefusal> {
+    admit_verdict_observed(probe_for_spawn(), what, resource_override, app)
+}
+
+/// [`admit_spawn`]'s ladder over a verdict already taken, refusal as text —
+/// the seam with the probe factored out, so `unattended_spawn_gate`'s tests
+/// can show that a spawn its hold deadline released still meets this ladder
+/// unchanged.
+#[cfg(test)]
+pub(crate) fn admit_verdict(
+    verdict: SpawnGate,
+    what: &str,
+    resource_override: bool,
+    app: Option<&AppHandle>,
+) -> Result<(), String> {
+    admit_verdict_observed(verdict, what, resource_override, app).map_err(|refusal| refusal.message)
+}
+
+/// [`admit_spawn_observed`]'s ladder over a verdict already taken.
+pub(crate) fn admit_verdict_observed(
+    verdict: SpawnGate,
+    what: &str,
+    resource_override: bool,
+    app: Option<&AppHandle>,
+) -> Result<(), CriticalRefusal> {
+    match verdict {
         SpawnGate::Proceed => Ok(()),
         SpawnGate::Warn(observation) => {
             let message = format!(
@@ -2896,7 +2947,17 @@ pub(crate) fn admit_spawn(
                 what = %what,
                 "resource_guard: refusing to spawn past the session critical limit"
             );
-            Err(critical_refusal(what, &observation))
+            crate::pressure_stop::record_observation(
+                crate::pressure_stop::StopKind::RefusedSpawn,
+                "critical",
+                crate::pressure_stop::WhatClass::from_spawn_noun(what),
+                &observation,
+                serde_json::Value::Null,
+            );
+            Err(CriticalRefusal {
+                message: critical_refusal(what, &observation),
+                observation,
+            })
         }
     }
 }
@@ -2954,6 +3015,13 @@ pub(crate) fn precheck_spawn(what: &str, resource_override: bool) -> Result<(), 
                 what = %what,
                 "resource_guard: refusing a {what} before its worktree/claim acquisition \
                  (pre-check; the spawn seam would refuse it too)"
+            );
+            crate::pressure_stop::record_observation(
+                crate::pressure_stop::StopKind::RefusedSpawn,
+                "critical",
+                crate::pressure_stop::WhatClass::from_spawn_noun(what),
+                &observation,
+                serde_json::Value::Null,
             );
             Err(critical_refusal(what, &observation))
         }

@@ -1,0 +1,73 @@
+{
+ "id": "T28",
+ "cell": "subagent-finish",
+ "title": "a foreground subagent ran /finish-session; the parent idles: never Close (W = Unknown(declaration_unverified))",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T28 | a foreground subagent runs `/finish-session` while the parent's turn continues, then the parent idles (S2) | never Close (`W = Unknown(declaration_unverified)`) | read W from coord's row alone |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D0",
+    "action": "observe",
+    "axes": {
+     "work": "declaration_unverified"
+    }
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "emit": [
+    "work",
+    "revived"
+   ],
+   "finish": {
+    "coord": "finished",
+    "since": -40,
+    "local_finish_at": -40
+   },
+   "records": [
+    {
+     "r": "open",
+     "at": -50,
+     "origin": "human"
+    },
+    {
+     "r": "declare",
+     "at": -41,
+     "tool": "finish_session",
+     "sub": true
+    },
+    {
+     "r": "turn_end",
+     "at": -35
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "ReadWFromCoordRowAlone"
+   ],
+   "why": "W read from coord's row alone: the unverified finish closes the session"
+  }
+ ]
+}

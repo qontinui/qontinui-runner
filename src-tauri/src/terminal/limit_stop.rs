@@ -23,17 +23,11 @@
 //! Interim arm: plan `2026-10-28-one-session-lifecycle-authority` Phase 99 (the
 //! Migrator) is to carry this classifier into its `decide()`.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until plan 2026-11-05 Phase 2 splits handle_usage_limit_hint"
-    )
-)]
-
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -63,6 +57,11 @@ pub(crate) struct LimitStop {
     pub resets_at_ms: Option<i64>,
     /// `quotaLimits.rateLimitType` (`seven_day`, `five_hour`, …), as written.
     pub rate_limit_type: Option<String>,
+    /// The error entry's own `timestamp` (RFC 3339), in milliseconds since
+    /// the epoch: when the session stopped. `None` when absent or unparseable.
+    /// A caller compares it with a later account migration, whose carried
+    /// transcript still ends at this stop.
+    pub stopped_at_ms: Option<i64>,
 }
 
 /// What the transcript says about a usage-limit stop.
@@ -92,12 +91,76 @@ pub(crate) fn transcript_limit_stop(path: &Path) -> LimitStopRead {
     read_limit_stop(path).0
 }
 
+/// Is a "continuing automatically" usage-limit countdown ARMED on the session
+/// whose transcript is at `path`? Plan `2026-10-28-one-session-lifecycle-authority`
+/// Phase 81, by E-LM1's rule (Phase 8): the session is parked on a countdown
+/// when its last conversational entry is a usage-limit stop
+/// ([`LimitStopRead::Stopped`]), AND when a `<local-command-stdout>` notice
+/// saying Claude Code "will continue automatically" sits below the last
+/// conversational entry even though that entry is not a main-chain error — a
+/// countdown notice with no main-chain error is a park too (finding
+/// `adae09b3`'s class).
+///
+/// A stop is armed only until its own reset: once `now_ms` is past the stop's
+/// `quotaLimits.resetsAt` plus [`super::limit_reset::LIMIT_RESET_MARGIN_MS`]
+/// (the CLI's clock and ours need not agree to the second) the countdown has
+/// fired or was abandoned, and the stop alone no longer arms anything. A stop
+/// that records no reset time cannot be timed, so it is UNKNOWN (`Err`), and
+/// a notice with no stop above it is armed (its reset is prose in the notice,
+/// "at Nov 3, 9pm", not a time this reads).
+///
+/// **Accepted liveness cost.** The operator can cancel the countdown with Esc,
+/// which writes nothing to the transcript. A pane cancelled that way still
+/// reads armed here until the stop's reset passes (or, for a notice with no
+/// stop, until the next conversational entry). Refusing a paste into it for
+/// that long is the fail-closed direction: deferring a message is
+/// recoverable, pasting into a countdown that then fires is a second prompt.
+///
+/// `Err` is UNKNOWN: the transcript could not be read or parsed where the
+/// decision is made, or a stop carries no reset time. A caller that pastes
+/// into the pane must refuse on it. Same bounded read as
+/// [`transcript_limit_stop`].
+pub(crate) fn transcript_countdown_armed(path: &Path, now_ms: i64) -> Result<bool, String> {
+    let (read, notice, _) = read_limit_state(path);
+    countdown_from(read, notice, now_ms)
+}
+
+/// [`transcript_countdown_armed`]'s decision over one read. Pure.
+fn countdown_from(
+    read: LimitStopRead,
+    countdown_notice: bool,
+    now_ms: i64,
+) -> Result<bool, String> {
+    match read {
+        LimitStopRead::Stopped(stop) => match stop.resets_at_ms {
+            Some(resets_at) => {
+                Ok(now_ms <= resets_at.saturating_add(super::limit_reset::LIMIT_RESET_MARGIN_MS))
+            }
+            None => Err(format!(
+                "usage-limit stop {} records no reset time, so whether its countdown is still \
+                 armed is unknown",
+                stop.entry_uuid
+            )),
+        },
+        LimitStopRead::NotStopped => Ok(countdown_notice),
+        LimitStopRead::Unreadable(why) => Err(why),
+    }
+}
+
 fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
+    let (read, _, span) = read_limit_state(path);
+    (read, span)
+}
+
+/// The usage-limit read, whether a countdown notice sat below the deciding
+/// entry, and the span decided on.
+fn read_limit_state(path: &Path) -> (LimitStopRead, bool, ReadSpan) {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
             return (
                 LimitStopRead::Unreadable(format!("cannot open transcript: {e}")),
+                false,
                 ReadSpan::Whole,
             )
         }
@@ -107,6 +170,7 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
         Err(e) => {
             return (
                 LimitStopRead::Unreadable(format!("cannot stat transcript: {e}")),
+                false,
                 ReadSpan::Whole,
             )
         }
@@ -125,14 +189,17 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
                     .position(|&b| b == b'\n')
                     .map_or(bytes.len(), |i| i + 1);
                 match decide(&bytes[start..]) {
-                    Decision::Decided(read) => return (read, ReadSpan::Tail(window)),
+                    Decision::Decided(read, notice) => {
+                        return (read, notice, ReadSpan::Tail(window))
+                    }
                     // No conversational entry in this window: widen it.
-                    Decision::NoConversation => {}
+                    Decision::NoConversation(_) => {}
                 }
             }
             Err(e) => {
                 return (
                     LimitStopRead::Unreadable(format!("cannot read transcript tail: {e}")),
+                    false,
                     ReadSpan::Tail(window),
                 )
             }
@@ -144,6 +211,7 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
         Err(e) => {
             return (
                 LimitStopRead::Unreadable(format!("cannot read transcript: {e}")),
+                false,
                 ReadSpan::Whole,
             )
         }
@@ -151,16 +219,17 @@ fn read_limit_stop(path: &Path) -> (LimitStopRead, ReadSpan) {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return (
             LimitStopRead::Unreadable("transcript is empty".to_string()),
+            false,
             ReadSpan::Whole,
         );
     }
-    let read = match decide(&bytes) {
-        Decision::Decided(read) => read,
+    let (read, notice) = match decide(&bytes) {
+        Decision::Decided(read, notice) => (read, notice),
         // Every line parsed and none is a conversational entry: the session
         // never exchanged a turn, so it did not stop at a limit.
-        Decision::NoConversation => LimitStopRead::NotStopped,
+        Decision::NoConversation(notice) => (LimitStopRead::NotStopped, notice),
     };
-    (read, ReadSpan::Whole)
+    (read, notice, ReadSpan::Whole)
 }
 
 /// Bytes `offset..end` of `file`. Bounded at the `end` measured once, so a
@@ -175,9 +244,31 @@ fn read_span(file: &mut File, offset: u64, end: u64) -> std::io::Result<Vec<u8>>
 }
 
 enum Decision {
-    Decided(LimitStopRead),
-    NoConversation,
+    /// The read, and whether a countdown notice
+    /// ([`is_countdown_notice`]) sat below the deciding entry.
+    Decided(LimitStopRead, bool),
+    /// No conversational entry; whether a countdown notice was passed over.
+    NoConversation(bool),
 }
+
+/// A local command's output announcing the usage-limit countdown: "Claude
+/// Code will continue automatically at …".
+///
+/// Anchored on the CLI's own phrasing as measured (nilan, session `b9e123f1`;
+/// `RATE_LIMIT_OPTIONS_TAIL` in the tests): the output OPENS with
+/// [`COUNTDOWN_NOTICE`]. Prose that merely mentions continuing automatically
+/// anywhere else in a local command's output is not the notice.
+fn is_countdown_notice(entry: &Value) -> bool {
+    entry
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .and_then(|c| c.trim_start().strip_prefix("<local-command-stdout>"))
+        .is_some_and(|out| out.trim_start().starts_with(COUNTDOWN_NOTICE))
+}
+
+/// How the CLI's countdown notice begins, verbatim.
+const COUNTDOWN_NOTICE: &str = "Claude Code will continue automatically at ";
 
 /// Walk `bytes` from the end and decide on the last conversational entry.
 fn decide(bytes: &[u8]) -> Decision {
@@ -191,14 +282,20 @@ fn decide(bytes: &[u8]) -> Decision {
     // `<command-name>` entry that ran it is passed over too (see
     // [`local_command_part`]).
     let mut in_local_command = false;
+    // Set once a countdown notice has been passed over below the deciding
+    // entry.
+    let mut countdown_notice = false;
     for (from_end, raw) in bytes.split(|&b| b == b'\n').rev().enumerate() {
         let line = match std::str::from_utf8(raw) {
             Ok(l) => l.trim(),
             Err(e) => {
-                return Decision::Decided(LimitStopRead::Unreadable(format!(
-                    "transcript line {} from the end is not UTF-8: {e}",
-                    from_end + 1
-                )))
+                return Decision::Decided(
+                    LimitStopRead::Unreadable(format!(
+                        "transcript line {} from the end is not UTF-8: {e}",
+                        from_end + 1
+                    )),
+                    countdown_notice,
+                )
             }
         };
         if line.is_empty() {
@@ -209,10 +306,13 @@ fn decide(bytes: &[u8]) -> Decision {
             // A line that does not parse may be the entry that decides (a
             // truncated final write, a corrupt record): that is UNKNOWN.
             Err(e) => {
-                return Decision::Decided(LimitStopRead::Unreadable(format!(
-                    "transcript line {} from the end does not parse: {e}",
-                    from_end + 1
-                )))
+                return Decision::Decided(
+                    LimitStopRead::Unreadable(format!(
+                        "transcript line {} from the end does not parse: {e}",
+                        from_end + 1
+                    )),
+                    countdown_notice,
+                )
             }
         };
         if !is_conversational(&entry) {
@@ -221,6 +321,7 @@ fn decide(bytes: &[u8]) -> Decision {
         match local_command_part(&entry) {
             Some(LocalCommandPart::Output) => {
                 in_local_command = true;
+                countdown_notice |= is_countdown_notice(&entry);
                 continue;
             }
             Some(LocalCommandPart::Caveat) => continue,
@@ -230,9 +331,9 @@ fn decide(bytes: &[u8]) -> Decision {
             }
             Some(LocalCommandPart::Invocation) | None => {}
         }
-        return Decision::Decided(classify(&entry));
+        return Decision::Decided(classify(&entry), countdown_notice);
     }
-    Decision::NoConversation
+    Decision::NoConversation(countdown_notice)
 }
 
 /// The pieces of a LOCAL slash command the CLI records as main-thread `user`
@@ -308,11 +409,139 @@ fn classify(entry: &Value) -> LimitStopRead {
         .and_then(|q| q.get("rateLimitType"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let stopped_at_ms = entry
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.timestamp_millis());
     LimitStopRead::Stopped(LimitStop {
         entry_uuid: entry_uuid.to_string(),
         resets_at_ms,
         rate_limit_type,
+        stopped_at_ms,
     })
+}
+
+// ── The park list (plan 2026-11-05 Phase 2) ──────────────────────────────────
+//
+// A session that stopped at a usage limit and cannot be continued or migrated
+// yet is PARKED here until a due time, and the scan loop re-hands it to
+// `account_migration::handle_usage_limit_hint` once that time has passed
+// (Phase 3 drains it). In memory only, on purpose: it is not durable state. A
+// restart loses it, and the next process re-derives a park from each
+// transcript that still ends at its stop. What a restart does lose is the
+// in-memory migration stamp the handler reads (`LAST_MIGRATED`), so a migrated
+// session whose continue nudge never landed is decided from its carried stop
+// again: parked until the OLD account's reset rather than continued at once.
+
+/// One parked session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Park {
+    pub terminal_id: String,
+    pub claude_session_id: String,
+    /// When the session is due to be handed back to the handler, in
+    /// milliseconds since the epoch.
+    pub due_at_ms: i64,
+}
+
+/// The parks, keyed by terminal: one pane has one pending re-entry.
+#[derive(Debug, Default)]
+pub(crate) struct ParkList {
+    by_terminal: HashMap<String, Park>,
+    /// The reason last REPORTED for each terminal's park. Kept when a due park
+    /// is taken, so a pane re-parked for the same reason on every re-entry
+    /// (a probe that keeps failing) reports once, not each time.
+    reported: HashMap<String, &'static str>,
+}
+
+impl ParkList {
+    /// Park `terminal_id` until `due_at_ms`. A second park of the same
+    /// terminal replaces the first: the newest decision about a pane is the
+    /// one that holds.
+    /// Returns whether the park is worth reporting: the terminal was last
+    /// reported under another reason, or never.
+    pub(crate) fn park(
+        &mut self,
+        terminal_id: &str,
+        claude_session_id: &str,
+        due_at_ms: i64,
+        reason: &'static str,
+    ) -> bool {
+        self.by_terminal.insert(
+            terminal_id.to_string(),
+            Park {
+                terminal_id: terminal_id.to_string(),
+                claude_session_id: claude_session_id.to_string(),
+                due_at_ms,
+            },
+        );
+        self.reported.insert(terminal_id.to_string(), reason) != Some(reason)
+    }
+
+    /// Remove and return every park due at `now_ms`, oldest due first.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "drained by the scan loop in plan 2026-11-05 Phase 3"
+        )
+    )]
+    pub(crate) fn take_due(&mut self, now_ms: i64) -> Vec<Park> {
+        let due: Vec<String> = self
+            .by_terminal
+            .iter()
+            .filter(|(_, p)| p.due_at_ms <= now_ms)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut taken: Vec<Park> = due
+            .iter()
+            .filter_map(|id| self.by_terminal.remove(id))
+            .collect();
+        taken.sort_by(|a, b| {
+            a.due_at_ms
+                .cmp(&b.due_at_ms)
+                .then_with(|| a.terminal_id.cmp(&b.terminal_id))
+        });
+        taken
+    }
+
+    /// Drop `terminal_id`'s pending park and its reported reason: its stop
+    /// was answered (a continue reached the pane, or the session was already
+    /// working), so a due re-entry would only re-read a session no longer
+    /// stopped, and a later stop's park is news again.
+    pub(crate) fn forget(&mut self, terminal_id: &str) {
+        self.by_terminal.remove(terminal_id);
+        self.reported.remove(terminal_id);
+    }
+
+    /// The park on `terminal_id`, if any.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by plan 2026-11-05 Phase 3 and by tests")
+    )]
+    pub(crate) fn get(&self, terminal_id: &str) -> Option<&Park> {
+        self.by_terminal.get(terminal_id)
+    }
+}
+
+/// The process's park list.
+static PARKS: Mutex<Option<ParkList>> = Mutex::new(None);
+
+/// Run `f` on the process's park list.
+pub(crate) fn with_parks<T>(f: impl FnOnce(&mut ParkList) -> T) -> T {
+    let mut guard = PARKS.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(ParkList::default))
+}
+
+/// Park `terminal_id` until `due_at_ms` on the process's park list; whether
+/// to report it ([`ParkList::park`]).
+pub(crate) fn park(
+    terminal_id: &str,
+    claude_session_id: &str,
+    due_at_ms: i64,
+    reason: &'static str,
+) -> bool {
+    with_parks(|parks| parks.park(terminal_id, claude_session_id, due_at_ms, reason))
 }
 
 #[cfg(test)]
@@ -367,6 +596,8 @@ mod tests {
                 entry_uuid: SEVEN_DAY_UUID.to_string(),
                 resets_at_ms: Some(SEVEN_DAY_RESETS_AT_MS),
                 rate_limit_type: Some("seven_day".to_string()),
+                // 2026-11-02T16:29:41Z, the error entry's own timestamp.
+                stopped_at_ms: Some(1_793_636_981_000),
             })
         );
         // The fixture really does end in non-conversational lines: the last
@@ -384,6 +615,8 @@ mod tests {
                 // 2026-11-02T21:00:00Z
                 resets_at_ms: Some(1_793_653_200_000),
                 rate_limit_type: Some("five_hour".to_string()),
+                // 2026-11-02T18:37:12Z
+                stopped_at_ms: Some(1_793_644_632_000),
             })
         );
     }
@@ -439,6 +672,8 @@ mod tests {
                 entry_uuid: SEVEN_DAY_UUID.to_string(),
                 resets_at_ms: Some(SEVEN_DAY_RESETS_AT_MS),
                 rate_limit_type: Some("seven_day".to_string()),
+                // 2026-11-02T16:29:41Z, the error entry's own timestamp.
+                stopped_at_ms: Some(1_793_636_981_000),
             })
         );
     }
@@ -533,8 +768,22 @@ mod tests {
                 entry_uuid: SEVEN_DAY_UUID.to_string(),
                 resets_at_ms: None,
                 rate_limit_type: None,
+                stopped_at_ms: Some(1_793_636_981_000),
             })
         );
+    }
+
+    #[test]
+    fn a_stop_with_no_timestamp_has_no_stop_time() {
+        let mut entry = seven_day_error_entry();
+        entry.as_object_mut().unwrap().remove("timestamp");
+        assert!(matches!(
+            read(&format!("{entry}\n")),
+            LimitStopRead::Stopped(LimitStop {
+                stopped_at_ms: None,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -712,5 +961,160 @@ mod tests {
         let (read, span) = read_limit_stop(f.path());
         assert_eq!(span, ReadSpan::Whole);
         assert!(matches!(read, LimitStopRead::Stopped(ref s) if s.entry_uuid == SEVEN_DAY_UUID));
+    }
+
+    // ── The park list (plan 2026-11-05 Phase 2) ──────────────────────────────
+
+    #[test]
+    fn a_park_is_due_at_its_time_and_not_before() {
+        let mut parks = ParkList::default();
+        parks.park("t1", "s1", 1_000, "not-yet-reset");
+        assert!(parks.take_due(999).is_empty());
+        assert_eq!(
+            parks.take_due(1_000),
+            vec![Park {
+                terminal_id: "t1".to_string(),
+                claude_session_id: "s1".to_string(),
+                due_at_ms: 1_000,
+            }]
+        );
+        assert!(parks.get("t1").is_none());
+    }
+
+    #[test]
+    fn due_parks_come_out_oldest_first_and_a_repark_replaces() {
+        let mut parks = ParkList::default();
+        parks.park("t2", "s2", 2_000, "not-yet-reset");
+        parks.park("t1", "s1", 3_000, "not-yet-reset");
+        parks.park("t1", "s1", 1_000, "not-yet-reset");
+        parks.park("t3", "s3", 9_000, "not-yet-reset");
+        let due: Vec<(String, i64)> = parks
+            .take_due(5_000)
+            .into_iter()
+            .map(|p| (p.terminal_id, p.due_at_ms))
+            .collect();
+        assert_eq!(
+            due,
+            vec![("t1".to_string(), 1_000), ("t2".to_string(), 2_000)]
+        );
+        assert_eq!(parks.get("t3").map(|p| p.due_at_ms), Some(9_000));
+    }
+
+    #[test]
+    fn a_park_reports_once_per_reason_even_across_a_drain() {
+        let mut parks = ParkList::default();
+        assert!(parks.park("t1", "s1", 1_000, "probe-unknown"));
+        assert!(!parks.park("t1", "s1", 2_000, "probe-unknown"));
+        // Taken by the re-entry and parked again for the same reason: quiet.
+        assert_eq!(parks.take_due(5_000).len(), 1);
+        assert!(!parks.park("t1", "s1", 6_000, "probe-unknown"));
+        // A new reason is reported.
+        assert!(parks.park("t1", "s1", 7_000, "not-yet-reset"));
+        assert!(parks.park("t2", "s2", 7_000, "not-yet-reset"));
+        // Once its stop is answered, the pane's park and reason are gone.
+        parks.forget("t1");
+        assert!(parks.get("t1").is_none());
+        assert!(parks.park("t1", "s1", 9_000, "not-yet-reset"));
+    }
+
+    // ---- the armed countdown (lifecycle plan Phase 81) ---------------------
+
+    /// An hour before the seven-day fixture's reset.
+    const BEFORE_RESET_MS: i64 = SEVEN_DAY_RESETS_AT_MS - 3_600_000;
+
+    fn countdown(body: &str) -> Result<bool, String> {
+        countdown_at(body, BEFORE_RESET_MS)
+    }
+
+    fn countdown_at(body: &str, now_ms: i64) -> Result<bool, String> {
+        let f = write_transcript(body.as_bytes());
+        transcript_countdown_armed(f.path(), now_ms)
+    }
+
+    /// A stop is armed until its reset (plus the margin) and not after it —
+    /// the mutation partner: the same transcript, only the clock moved.
+    #[test]
+    fn a_stop_past_its_reset_is_not_armed() {
+        let margin = super::super::limit_reset::LIMIT_RESET_MARGIN_MS;
+        assert_eq!(
+            countdown_at(SEVEN_DAY_STOP, SEVEN_DAY_RESETS_AT_MS + margin),
+            Ok(true)
+        );
+        assert_eq!(
+            countdown_at(SEVEN_DAY_STOP, SEVEN_DAY_RESETS_AT_MS + margin + 1),
+            Ok(false)
+        );
+    }
+
+    /// A stop that records no reset time cannot be timed: UNKNOWN.
+    #[test]
+    fn a_stop_without_a_reset_time_is_an_unknown_countdown() {
+        let error_line = SEVEN_DAY_STOP
+            .lines()
+            .find(|l| l.contains("usage_limit_reached"))
+            .unwrap();
+        let mut entry: Value = serde_json::from_str(error_line).unwrap();
+        entry.as_object_mut().unwrap().remove("quotaLimits");
+        assert!(countdown(&format!("{entry}\n")).is_err());
+    }
+
+    /// Only output that OPENS with the CLI's notice is the notice: the same
+    /// words later in a local command's output are not. Mutation partner for a
+    /// bare `contains("continue automatically")`.
+    #[test]
+    fn only_the_cli_s_own_notice_phrasing_arms_a_countdown() {
+        let reply = assistant_text("eeeeeeee-0000-4000-8000-000000000005", "Done.");
+        let tail = RATE_LIMIT_OPTIONS_TAIL.replace(
+            "<local-command-stdout>Claude Code will continue automatically at",
+            "<local-command-stdout>Model set. It will not continue automatically at",
+        );
+        assert_ne!(tail, RATE_LIMIT_OPTIONS_TAIL);
+        assert_eq!(countdown(&format!("{reply}\n{tail}")), Ok(false));
+        assert_eq!(
+            countdown(&format!("{reply}\n{RATE_LIMIT_OPTIONS_TAIL}")),
+            Ok(true)
+        );
+    }
+
+    /// A stop is armed, parked on its menu or not; the same stop answered by
+    /// a prompt is not (the mutation partner: one more line flips it).
+    #[test]
+    fn a_limit_stop_arms_the_countdown_and_a_later_prompt_disarms_it() {
+        assert_eq!(
+            countdown(&format!("{SEVEN_DAY_STOP}{RATE_LIMIT_OPTIONS_TAIL}")),
+            Ok(true)
+        );
+        assert_eq!(countdown(SEVEN_DAY_STOP), Ok(true));
+        let user = serde_json::json!({
+            "isSidechain": false, "type": "user", "uuid": "u-1",
+            "message": {"role": "user", "content": "continue"}
+        });
+        assert_eq!(
+            countdown(&format!(
+                "{SEVEN_DAY_STOP}{RATE_LIMIT_OPTIONS_TAIL}{user}\n"
+            )),
+            Ok(false)
+        );
+    }
+
+    /// E-LM1: a countdown notice with NO main-chain error above it (the error
+    /// was a subagent's, or never written) is still an armed countdown.
+    /// Mutation partner: the same transcript without the notice is not armed.
+    #[test]
+    fn a_countdown_notice_with_no_main_chain_error_is_armed() {
+        let reply = assistant_text("dddddddd-0000-4000-8000-000000000004", "Working on it.");
+        assert_eq!(
+            countdown(&format!("{reply}\n{RATE_LIMIT_OPTIONS_TAIL}")),
+            Ok(true)
+        );
+        assert_eq!(countdown(&format!("{reply}\n")), Ok(false));
+    }
+
+    /// A transcript that cannot be read is UNKNOWN, never "not armed".
+    #[test]
+    fn an_unreadable_transcript_is_an_unknown_countdown() {
+        assert!(countdown("").is_err());
+        assert!(countdown("{\"type\":\"assistant\",").is_err());
+        assert!(transcript_countdown_armed(Path::new("/no/such/transcript.jsonl"), 0).is_err());
     }
 }

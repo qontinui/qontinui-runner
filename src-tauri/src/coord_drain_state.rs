@@ -304,15 +304,32 @@ impl From<Option<DispatchRole>> for RoleReading {
     }
 }
 
-/// Why the drain deferred a spawn: coord said `drained`, or the state is
-/// unknown. `Unknown` (code `drain_unreadable`) covers an unknown dispatch
-/// role as well as an unknown drain, exactly as coord's own
-/// `LaneState::Unknown` composes a failed role read and a failed drain read
-/// into one answer; the reason text says which. Carried on the deferral itself so every surface reporting it (a
-/// 409 body, a continuation stamp) names the class the DECISION saw, never a
-/// later re-read that may already have moved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeferClass {
+/// Declares [`DeferClass`] and [`DeferClass::ALL`] from ONE list of variants,
+/// so a class cannot be added without being in `ALL`, the list
+/// [`DeferClass::from_code`] searches.
+macro_rules! defer_classes {
+    ($($(#[$attr:meta])* $variant:ident),+ $(,)?) => {
+        /// Why the drain deferred a spawn: coord said `drained`, or the state is
+        /// unknown. `Unknown` (code `drain_unreadable`) covers an unknown dispatch
+        /// role as well as an unknown drain, exactly as coord's own
+        /// `LaneState::Unknown` composes a failed role read and a failed drain read
+        /// into one answer; the reason text says which. Carried on the deferral itself so every surface reporting it (a
+        /// 409 body, a continuation stamp) names the class the DECISION saw, never a
+        /// later re-read that may already have moved.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum DeferClass {
+            $($(#[$attr])* $variant),+
+        }
+
+        impl DeferClass {
+            /// Every class, in declaration order.
+            pub const ALL: [DeferClass; [$(DeferClass::$variant),+].len()] =
+                [$(DeferClass::$variant),+];
+        }
+    };
+}
+
+defer_classes! {
     Drained,
     Unknown,
     /// The device's dispatch role closes the agent lane (`bench` / `ci_node`).
@@ -320,6 +337,16 @@ pub enum DeferClass {
 }
 
 impl DeferClass {
+    /// The class whose [`Self::code`] is `code` — the reading a caller of a
+    /// spawn door needs to tell the door's drain-gate deferral (a 409 whose
+    /// body carries this code) from any other refusal.
+    // Its first non-test caller is the spec flywheel's execute path, which
+    // lands in the PR stacked on this one.
+    #[allow(dead_code)]
+    pub fn from_code(code: &str) -> Option<DeferClass> {
+        Self::ALL.into_iter().find(|class| class.code() == code)
+    }
+
     /// The refusal code, matching coord's own 409 vocabulary (contract C5).
     pub fn code(self) -> &'static str {
         match self {
@@ -1854,9 +1881,17 @@ fn release_slot() -> &'static Mutex<Option<tokio::time::Instant>> {
 
 /// PURE: the slot a release claims, given the previously claimed one.
 ///
-/// `now` when nothing is queued ahead; otherwise `spacing + jitter` past the
-/// last claimed slot. Monotone by construction: a caller that claims LATER
-/// never gets an earlier slot.
+/// `spacing + jitter` past the last claimed slot, or `now` when that is already
+/// behind us. Monotone by construction: a caller that claims LATER never gets
+/// an earlier slot.
+///
+/// The spacing is a MINIMUM between two claims, as [`RELEASE_SPACING`] says,
+/// including a claim that arrives just after the previous slot has passed.
+/// Until plan `2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap`
+/// (Phase 2) this returned `now` for ANY past slot, so two claims 1 s apart
+/// with nothing queued both started at once. `unattended_spawn_gate` paces on
+/// this same function and its burst fixture (19 requests within 17 s) is what
+/// exposed it.
 ///
 /// That orders releases by CLAIM order, which is mutex-acquisition order after
 /// `tx.send_replace` wakes every waiter at once — scheduler order, not the
@@ -1869,8 +1904,8 @@ pub fn next_release_slot(
     jitter: Duration,
 ) -> tokio::time::Instant {
     match last {
-        Some(last) if last >= now => last + spacing + jitter,
-        _ => now,
+        Some(last) => now.max(last + spacing + jitter),
+        None => now,
     }
 }
 
@@ -2207,6 +2242,25 @@ pub fn coord_drain_state_get() -> CoordDrainSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal body's code reads back as the class that wrote it, for every
+    /// class, and no two classes share a code. `ALL` is declared from the same
+    /// variant list as the enum (`defer_classes!`), so a new class is in it by
+    /// construction; this pins that `from_code` and `code` agree on every one.
+    #[test]
+    fn every_defer_class_round_trips_through_its_code() {
+        let codes: std::collections::HashSet<&str> =
+            DeferClass::ALL.iter().map(|class| class.code()).collect();
+        assert_eq!(
+            codes.len(),
+            DeferClass::ALL.len(),
+            "two classes share a code"
+        );
+        for class in DeferClass::ALL {
+            assert_eq!(DeferClass::from_code(class.code()), Some(class));
+        }
+        assert_eq!(DeferClass::from_code("device_busy"), None);
+    }
 
     fn t0() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-09-14T10:00:00Z")
@@ -3075,6 +3129,14 @@ mod tests {
         // A stale slot (already past) does not hold anything back.
         let later = t0 + Duration::from_secs(60);
         assert_eq!(next_release_slot(later, Some(t0), spacing, jitter), later);
+        // …but one that passed LESS than a spacing ago still does: a claim 1 s
+        // after a release waits out the rest of the spacing (plan 2026-10-28
+        // Phase 2 — this returned `t0 + 1 s` before).
+        let one_s_later = t0 + Duration::from_secs(1);
+        assert_eq!(
+            next_release_slot(one_s_later, Some(t0), spacing, jitter),
+            t0 + spacing + jitter
+        );
     }
 
     // -- Dispatch role ------------------------------------------------------

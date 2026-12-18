@@ -61,6 +61,36 @@ describe("TerminalInstance's Ctrl+V branch", () => {
   // green while the double paste came back.
   it("gates the manual paste on claimPasteChord", () => {
     const src = readFileSync(resolve(__dirname, "TerminalInstance.tsx"), "utf8");
-    expect(src).toMatch(/if \(claimPasteChord\(event\)\) \{\s*readClipboard\(\)/);
+    expect(src).toMatch(
+      /if \(claimPasteChord\(event\)\) \{(?:\s*\/\/[^\n]*)*\s*const verdict = takeSourceVerdict\("keyboard"\);\s*readClipboard\(\)/,
+    );
+  });
+
+  // Both pastes read the clipboard before they write, and a gesture can land
+  // during that await. Each takes its source verdict first, while its own
+  // gesture is still being handled, so the later gesture cannot decide who
+  // pasted (`terminalWrite.ts`). This pins that order for the right-click
+  // paste too, the one branch no test can drive under `environment: "node"`.
+  it("takes the source verdict before either paste reads the clipboard", () => {
+    const src = readFileSync(resolve(__dirname, "TerminalInstance.tsx"), "utf8");
+    const reads = src.match(
+      /const verdict = takeSourceVerdict\("keyboard"\);\s*readClipboard\(\)/g,
+    );
+    expect(reads).toHaveLength(2);
+    expect(src.match(/readClipboard\(\)/g)).toHaveLength(2);
+  });
+
+  // ...and each paste writes with that verdict. A word in its place would be
+  // judged when the clipboard read resolves, by whatever gesture came last.
+  it("writes each paste with the verdict it took", () => {
+    const src = readFileSync(resolve(__dirname, "TerminalInstance.tsx"), "utf8");
+    const pastes = src
+      .split(/const verdict = takeSourceVerdict\("keyboard"\);\s*readClipboard\(\)/)
+      .slice(1)
+      .map((tail) => tail.slice(0, tail.indexOf('invoke("terminal_write"') + 200));
+    expect(pastes).toHaveLength(2);
+    for (const paste of pastes) {
+      expect(paste).toMatch(/terminalWriteArgs\(terminalId, bytes, verdict\)/);
+    }
   });
 });

@@ -94,7 +94,8 @@ pub const PROMPT_MARKER: char = '❯';
 /// 1. NO processing-indicator text anywhere on screen
 ///    ([`PROCESSING_INDICATORS`]).
 /// 2. NO spinner glyph on screen ([`SPINNER_GLYPHS`], `·` excepted), save on
-///    the static completed-turn line ([`is_completed_turn_line`]).
+///    the static completed-turn line ([`is_completed_turn_line`]) and the
+///    static `/loop` fire marker ([`is_scheduled_task_line`]).
 /// 3. A prompt row containing [`PROMPT_MARKER`] (`❯`) is visible; the
 ///    bottom-most such row is the input box.
 /// 4. The cursor sits AT OR BELOW the prompt row (in the input area), not up
@@ -122,7 +123,7 @@ pub fn idle_veto(lines: &[String], cursor_row: u16) -> Option<String> {
     // (2) spinner glyphs (excluding bare `·`) ⇒ busy — except on the static
     // completed-turn line Claude Code leaves under a finished turn.
     for (row, line) in lines.iter().enumerate() {
-        if is_completed_turn_line(line) {
+        if is_completed_turn_line(line) || is_scheduled_task_line(line) {
             continue;
         }
         if let Some(ch) = line
@@ -259,6 +260,34 @@ pub fn is_completed_turn_line(line: &str) -> bool {
     }
     saw_duration
 }
+
+/// The static marker Claude Code paints in the transcript each time a `/loop`
+/// (scheduled) task fires: `✻ Running scheduled task (Nov 28 7:51am)`. It is
+/// transcript, not a live spinner — it stays painted, unchanged, under every
+/// later turn — yet it carries the spinner glyph AND a parenthesis, so
+/// [`is_completed_turn_line`] rejects it and the glyph veto read every `/loop`
+/// pane as busy forever (manual-test-loop iter 3: coord pushes to a `/loop`
+/// session never landed, `pty_never_idle`).
+///
+/// Matched narrowly over the whole trimmed row by [`SCHEDULED_TASK_LINE`]:
+/// a non-middot spinner glyph, the literal `Running scheduled task`, and a
+/// parenthesised date + clock and nothing else — so no live spinner
+/// (`✻ Thinking… (12s · esc to interrupt)`: an ellipsis, a `·`, a counter)
+/// can match.
+pub fn is_scheduled_task_line(line: &str) -> bool {
+    let trimmed = line.trim().trim_matches('│').trim();
+    SCHEDULED_TASK_LINE.is_match(trimmed)
+}
+
+/// `<glyph> Running scheduled task (<date words> <h:mm>[am|pm])`, anchored
+/// at both ends. Date words are letters or digits, each optionally ending in
+/// `,` (`Nov 28`, `Tuesday`, `Oct 28, 2026`); the clock is required.
+static SCHEDULED_TASK_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^[✻✶✳✽✢∗]\s*Running scheduled task \((?:(?:\p{L}+|\d+),? )+\d{1,2}:\d{2}(?:\s?[AaPp][Mm])?\)$",
+    )
+    .expect("SCHEDULED_TASK_LINE is a valid regex")
+});
 
 /// `9m`, `42s`, `1h`, `1d`, or several glued together (`2m39s`).
 fn is_duration_token(w: &str) -> bool {
@@ -635,6 +664,95 @@ mod tests {
             1
         ));
         assert!(!snapshot_looks_idle(&lines(&["✻ Worked for", "❯ "]), 1));
+    }
+
+    /// The settled screen of the `/loop` peer session message-b (manual-test-
+    /// loop iter 3), read from the primary runner's terminal buffer on
+    /// 2026-11-28. Every fire leaves a static `✻ Running scheduled task (…)`
+    /// row; before this fix its glyph vetoed idle forever and the coord push
+    /// was gated `pty_never_idle`.
+    #[test]
+    fn a_loop_session_screen_with_scheduled_task_rows_reads_idle() {
+        let grid = lines(&[
+            "● The inbox is empty and nothing was pushed into my pane, the fourth empty",
+            "  poll since the iter 3 reply.",
+            "",
+            "✻ Churned for 11s · done 7:42 AM",
+            "",
+            "✻ Running scheduled task (Nov 28 7:46am)",
+            "",
+            "  Called coord-mcp ",
+            "",
+            "● The inbox is empty and nothing was pushed into my pane, the fifth empty ",
+            "  poll since the iter 3 reply.",
+            "",
+            "✻ Baked for 12s · done 7:46 AM",
+            "",
+            "✻ Running scheduled task (Nov 28 7:51am)",
+            "",
+            "  Called coord-mcp ",
+            "",
+            "● The inbox is empty and nothing was pushed into my pane, the sixth empty ",
+            "  poll since the iter 3 reply.",
+            "",
+            "✻ Sautéed for 10s · done 7:51 AM",
+            "",
+            "────────────────────────────────────────────────────────────── message-b ─",
+            "❯ ",
+            "──────────────────────────────────────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ]);
+        assert_eq!(idle_veto(&grid, 24), None);
+
+        for marker in [
+            "✻ Running scheduled task (Nov 28 7:27am)",
+            "✻ Running scheduled task (Nov 28 3:15am)",
+            "  ✶ Running scheduled task (Tuesday 9:26 PM)",
+            "✻Running scheduled task (Oct 28, 2026 18:02)",
+            "│ ✻ Running scheduled task (Nov 28 7:51am) │",
+        ] {
+            assert!(is_scheduled_task_line(marker), "marker: {marker:?}");
+            assert_eq!(idle_veto(&lines(&[marker, "❯ "]), 1), None, "{marker:?}");
+        }
+    }
+
+    /// The scheduled-task exemption is anchored: a live spinner — including
+    /// one painted while a scheduled task runs — still vetoes idle.
+    #[test]
+    fn scheduled_task_exemption_does_not_hide_a_live_spinner() {
+        for busy in [
+            "✻ Thinking… (12s · esc to interrupt)",
+            "✢ Blanching… (7s · ↓ 72 tokens)",
+            "✻ Running scheduled task… (3s)",
+            "✻ Running scheduled task (Nov 28 7:51am) · Blanching…",
+            "✻ Running scheduled task (Nov 28 7:51am)✢ Blanching…",
+            "✻ Running scheduled task (12s · esc to interrupt)",
+            "✻ Running scheduled task (3s)",
+            "✻ Running scheduled task",
+            "✻ Running scheduled tasks (Nov 28 7:51am)",
+            "· Running scheduled task (Nov 28 7:51am) ✻",
+            "x ✻ Running scheduled task (Nov 28 7:51am)",
+        ] {
+            assert!(!is_scheduled_task_line(busy), "not a marker: {busy:?}");
+        }
+        for busy in [
+            "✻ Thinking… (12s · esc to interrupt)",
+            "✢ Blanching… (7s · ↓ 72 tokens)",
+            "✻ Running scheduled task (3s)",
+            "✻ Running scheduled task (Nov 28 7:51am)✢ Blanching…",
+        ] {
+            assert!(idle_veto(&lines(&[busy, "❯ "]), 1).is_some(), "{busy:?}");
+        }
+        // A marker row does not hide a live spinner on the next row.
+        let grid = lines(&[
+            "✻ Running scheduled task (Nov 28 7:51am)",
+            "",
+            "✶ Pondering… (3s)",
+            "❯ ",
+        ]);
+        assert!(idle_veto(&grid, 3)
+            .unwrap()
+            .starts_with("spinner glyph `✶` on row 2"));
     }
 
     #[test]

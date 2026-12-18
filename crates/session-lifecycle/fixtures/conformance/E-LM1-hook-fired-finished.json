@@ -1,0 +1,55 @@
+{
+ "id": "E-LM1",
+ "cell": "hook-fired-finished",
+ "title": "hook arm on a FINISHED session: `fired` at the reset opens Claude Code's auto-continued turn: no Close at Fired + 6 s",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-LM1",
+  "note": "§3.5 hook arm: `fired` -> the park ends and Claude Code continues itself (architecture §2.3 Parked -> Working); clearing the park alone left A at the StopFailure's idle clock, 40 min old",
+  "files": [
+   {
+    "path": "experiments/E-LM1.md",
+    "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+   },
+   {
+    "path": "experiments/E-LM1/elm1_replay.py",
+    "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D0",
+    "action": "observe"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "stop_failure",
+   "at": -40,
+   "parked": {
+    "p": "limit",
+    "limit_type": "five_hour",
+    "resets_at": -0.1,
+    "account": "a",
+    "armed": true
+   }
+  },
+  {
+   "ev": "quota_notice",
+   "at": -0.1,
+   "notice": "fired"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "FiredOpensNoTurn"
+   ],
+   "why": "the park cleared with no turn opened: the finished session closes during its auto-continued turn"
+  }
+ ]
+}

@@ -34,9 +34,9 @@ use super::phases::{AgenticExecutor, CompletionExecutor, SetupExecutor, Verifica
 use super::resume::{ResumeManager, ResumePoint};
 use super::states::UnifiedWorkflowState;
 use super::types::{
-    get_parent_task_id, step_execution_to_record, AgenticOutcome, LoopConfig, LoopResult,
-    PhaseResult, SweepResult,
+    step_execution_to_record, AgenticOutcome, LoopConfig, LoopResult, PhaseResult, SweepResult,
 };
+use crate::step_executor::get_parent_task_id;
 use crate::str_utils::truncate_str;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -264,12 +264,21 @@ impl LoopController {
         // =====================================================================
         // PICK BEST CLAUDE ACCOUNT for this workflow run
         // =====================================================================
-        // Pin the account with the most-available cooldown state (first
+        // Pick the account with the most-available cooldown state (first
         // non-cooled, else closest-to-expiry). Runs once per workflow so
         // warm-provider prompt-cache locality is preserved across the
-        // workflow's many AI calls. No-op unless multi-account least-usage
-        // mode is enabled in settings.
-        let _ = spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
+        // workflow's many AI calls. The pick IS the workflow's account: it is
+        // propagated below to every phase executor (as the task run id is) and
+        // rides each AI session context as `AccountChoice::Picked`, so the
+        // children run under it rather than under whatever a sibling spawn
+        // last wrote to the shared resolved dir. `None` (Manual mode, a
+        // declared gateway, no credential-valid account) leaves each spawn to
+        // the resolver's no-choice arm.
+        let account = spawn_blocking_tracked(crate::ai_provider::pick_best_account)
+            .await
+            .ok()
+            .flatten()
+            .map(crate::ai_provider::AccountChoice::Picked);
 
         // =====================================================================
         // PROPAGATE TASK RUN ID to phase executors
@@ -283,6 +292,24 @@ impl LoopController {
         }
         self.completion_executor
             .set_task_run_id(config.execution_id.clone());
+
+        // =====================================================================
+        // PROPAGATE THE WORKFLOW'S ACCOUNT PICK to phase executors
+        // =====================================================================
+        self.setup_executor.set_account(account.clone());
+        if let Some(ve) = Arc::get_mut(&mut self.verification_executor) {
+            ve.set_account(account.clone());
+        } else {
+            warn!("verification executor is shared; the workflow's account pick is not propagated to it");
+        }
+        if let Some(ae) = Arc::get_mut(&mut self.agentic_executor) {
+            ae.set_account(account.clone());
+        } else {
+            warn!(
+                "agentic executor is shared; the workflow's account pick is not propagated to it"
+            );
+        }
+        self.completion_executor.set_account(account);
 
         // =====================================================================
         // PROPAGATE PATH SCOPE POLICY to phase executors
@@ -659,7 +686,7 @@ impl LoopController {
 
             if has_any_steps {
                 info!("Normalizing single-phase workflow into stages");
-                let single_stage = super::StageConfig {
+                let single_stage = crate::step_executor::StageConfig {
                     id: format!("{}-phase-1", config.workflow_id),
                     name: config.workflow_name.clone(),
                     index: 0,
@@ -3407,11 +3434,7 @@ pub use super::startup_resume::WorkflowResult;
 // Internal re-exports for use within this crate
 pub(crate) use super::startup_resume::evaluate_stage_condition;
 
-// Step conversion utilities extracted to step_conversion module
-pub use super::step_conversion::{
-    convert_all_json_steps_with_phase, convert_json_steps_with_phase,
-    extract_prompt_steps_with_phase, substitute_step_vars,
-};
+use crate::step_executor::step_conversion::substitute_step_vars;
 
 /// Persist a `PhaseResult` to PG, emit it to the frontend via Tauri, and —
 /// when server-mode web-backend integration is configured — fire-and-forget

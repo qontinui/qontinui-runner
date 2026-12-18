@@ -6,7 +6,7 @@
 //!
 //! `machine.json::active_tenant_id` is the **default for NEW sessions and
 //! for device-level surfaces** (heartbeat, census, backstop, maintenance,
-//! doctor, flag-poll) — NOT "the only tenant this device serves". A device
+//! doctor) — NOT "the only tenant this device serves". A device
 //! holds N concurrent tenant bindings (`paired_user.json` v2 +
 //! `coord.tenant_devices`); each session records its own tenant at
 //! creation (spawn input, else this default).
@@ -15,11 +15,10 @@
 //! PINNED at creation keeps its tenant, but one frozen UNPINNED (the normal
 //! single-tenant shape, and a restored/adopted nonce with no recorded tenant)
 //! re-reads the machine pin on every request (`coord_mcp::decide_session_tenant`
-//! rows 2-4), so an unpinned -> pinned switch moves running sessions too. The
-//! dual-write gate follows a switch within one flag-poll interval, because its
-//! poll re-reads the pin each tick. Only the coord-mcp nonce restore and the
-//! boot-time on-disk nonce adoption read the pin once at startup, so they see
-//! a switch only at the next runner start. [`PIN_SURFACES`] is the
+//! rows 2-4), so an unpinned -> pinned switch moves running sessions too.
+//! Only the coord-mcp nonce restore and the boot-time on-disk nonce
+//! adoption read the pin once at startup, so they see a switch only at the
+//! next runner start. [`PIN_SURFACES`] is the
 //! per-consumer table; `PUT /tenant/active` reports it with a live count.
 //!
 //! The frontend [`TenantContext`] reads the active tenant id (per machine)
@@ -250,7 +249,7 @@ pub(crate) struct PinSurface {
 ///
 /// Partly guarded by `commands::tenant::tests::every_pin_reader_is_classified`,
 /// which scans `src-tauri/src` (inline test modules excluded) for each DIRECT
-/// call or path reference to `resolve_tenant_pin`, `resolve_active_tenant_id`,
+/// call or path reference to `resolve_tenant_pin`,
 /// `active_tenant_uuid`, `active_tenant_id_str` and `machine_pin_tenant`, and
 /// requires the enclosing function to be named here or in
 /// [`PIN_READER_EXCLUSIONS`].
@@ -274,14 +273,19 @@ pub(crate) const PIN_SURFACES: &[PinSurface] = &[
         timing: PinTiming::Live,
         readers: &[
             "session/mod.rs::resolve_new_session_tenant",
-            "session/mod.rs::resolve_new_session_tenant_in",
-            "session/mod.rs::resolve_new_session_tenant_settled_in",
+            "session/mod.rs::resolve_new_session_tenant_answer_in",
+            "session/mod.rs::resolve_new_session_tenant_answer_declaration_first_in",
         ],
         detail: "the tenant a NEW session is recorded under, read at its creation \
                  (also reached through claude_session/coord_register.rs, which calls this \
-                 resolver per registration; the `_in` form, for a session whose spawn \
-                 directory is known, reads the pin only after the workspace and repo tiers \
-                 named no tenant)",
+                 resolver per registration, and commands/terminal/coord_wiring.rs, which \
+                 decides a terminal's row tenant per create on a multi-bound device). The \
+                 direct readers are the machine-pin form, `_answer_in`, which, for a \
+                 session whose spawn directory is known, reads the pin only after the \
+                 workspace and repo tiers named no tenant, and the terminal path's \
+                 `_answer_declaration_first_in`, which reads it for the authority order \
+                 a present declaration decides; `_in` and `_settled_in` are \
+                 projections of `_answer_in` and read nothing themselves",
     },
     PinSurface {
         surface: "transcript_autobind_mint",
@@ -386,14 +390,6 @@ pub(crate) const PIN_SURFACES: &[PinSurface] = &[
                  fleet-policy poll (≤ 45 s)",
     },
     PinSurface {
-        surface: "session_coordination_dual_write_gate",
-        timing: PinTiming::Live,
-        readers: &["session/coord_sync.rs::run_flag_poll_loop"],
-        detail: "the flag poll re-reads the pin each tick, so a switch takes effect within about \
-                 one QONTINUI_SESSION_FLAG_POLL_SECS interval (default 60s), plus at most one \
-                 fetch already in flight for the previous tenant",
-    },
-    PinSurface {
         surface: "coord_mcp_nonce_restore",
         timing: PinTiming::NextStart,
         readers: &["coord_mcp.rs::restore_proxy_nonces_from"],
@@ -416,10 +412,6 @@ pub(crate) const PIN_READER_EXCLUSIONS: &[(&str, &str)] = &[
     (
         "ambient.rs::active_tenant_uuid",
         "the accessor itself; classified at its callers",
-    ),
-    (
-        "session/dual_write.rs::resolve_active_tenant_id",
-        "a delegate to resolve_tenant_pin; every caller is scanned and classified",
     ),
     (
         "coord_doctor.rs::read_active_tenant_id_from_machine_json",
@@ -736,6 +728,123 @@ pub fn set_active_tenant(tenant_id: String) -> Result<CommandResponse, String> {
     })
 }
 
+/// Slugs of this device's bound tenants, read from coord's identity door.
+///
+/// `/spawn-ai --tenant <name>` accepts a unique substring of a tenant's slug,
+/// and the slug is not on the local wire (`paired_user.json` holds ids only), so
+/// it takes ONE coord round-trip. That is why this is its own command and not a
+/// field of [`ActiveTenantView`]: that view is built offline on purpose.
+///
+/// Answers `[{tenant_id, slug}]`. A failed read is an `Err`, never an empty
+/// list: empty would read as "no tenant has a name", and the frontend must say
+/// UNKNOWN instead.
+#[tauri::command]
+pub async fn get_tenant_slugs() -> Result<CommandResponse, String> {
+    let (base, _src) = qontinui_runner_lib::profiles::coord_base_with_source();
+    let url = format!("{}/mcp", base.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("tenant slugs: build http client: {e}"))?;
+    // coord-tenant-scope(device): `coord_query_identity` lists THIS machine's tenant bindings -- a device property, with no session and no artifact in scope.
+    let rb = crate::auth::attach_device_auth(client.post(&url));
+    let resp = rb
+        .header("Accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "coord_query_identity", "arguments": {}}
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("tenant slugs: POST /mcp coord_query_identity: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "tenant slugs: POST /mcp coord_query_identity answered HTTP {status}"
+        ));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("tenant slugs: unreadable identity answer: {e}"))?;
+    let slugs = parse_identity_slugs(&body)?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(serde_json::to_value(slugs).map_err(|e| e.to_string())?),
+    })
+}
+
+/// One bound tenant's coord slug.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct TenantSlug {
+    pub tenant_id: String,
+    pub slug: String,
+}
+
+/// Pull `device_tenant_bindings.tenant_ids[].{tenant_id, tenant_slug}` out of a
+/// JSON-RPC `tools/call` answer. A binding with no usable slug is omitted (its
+/// tenant then simply cannot be addressed by name); a `null` binding list is an
+/// `Err`, because coord is saying it could not read the bindings.
+pub(crate) fn parse_identity_slugs(body: &serde_json::Value) -> Result<Vec<TenantSlug>, String> {
+    if let Some(err) = body.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("no message");
+        return Err(format!(
+            "tenant slugs: coord answered a JSON-RPC error: {msg}"
+        ));
+    }
+    let result = body
+        .get("result")
+        .ok_or_else(|| "tenant slugs: identity answer has no result".to_string())?;
+    if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        let msg = result
+            .pointer("/content/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("no message");
+        return Err(format!(
+            "tenant slugs: coord answered an error result: {msg}"
+        ));
+    }
+    let parsed: serde_json::Value;
+    let ident = match result.get("structuredContent").filter(|v| v.is_object()) {
+        Some(s) => s,
+        None => {
+            let text = result
+                .pointer("/content/0/text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "tenant slugs: identity answer carries no content".to_string())?;
+            parsed = serde_json::from_str(text)
+                .map_err(|e| format!("tenant slugs: identity content is not JSON: {e}"))?;
+            &parsed
+        }
+    };
+    let list = ident
+        .pointer("/device_tenant_bindings/tenant_ids")
+        .ok_or_else(|| "tenant slugs: identity answer has no device_tenant_bindings".to_string())?
+        .as_array()
+        .ok_or_else(|| {
+            "tenant slugs: device_tenant_bindings.tenant_ids is null (coord could not read the bindings)"
+                .to_string()
+        })?;
+    Ok(list
+        .iter()
+        .filter_map(|b| {
+            let id = b.get("tenant_id")?.as_str()?.trim();
+            let slug = b.get("tenant_slug")?.as_str()?.trim();
+            if uuid::Uuid::parse_str(id).is_err() || slug.is_empty() {
+                return None;
+            }
+            Some(TenantSlug {
+                tenant_id: id.to_ascii_lowercase(),
+                slug: slug.to_string(),
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,7 +869,6 @@ mod tests {
     #[test]
     fn candidate_credentials_tell_live_expired_and_absent_apart() {
         let _amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         let dir = tempdir().unwrap();
         let am = crate::auth::AuthManager::with_storage(
             crate::secure_storage::SecureStorage::with_path(dir.path().join("creds.enc")).unwrap(),
@@ -1125,7 +1233,6 @@ mod tests {
     /// The pin-reading spellings the guard looks for.
     const PIN_READER_TOKENS: &[&str] = &[
         "resolve_tenant_pin",
-        "resolve_active_tenant_id",
         "active_tenant_uuid",
         "active_tenant_id_str",
         "machine_pin_tenant",
@@ -1356,8 +1463,8 @@ mod tests {
             "resolve_tenant_pin"
         ));
         assert!(uses_token(
-            ".or_else(crate::x::resolve_active_tenant_id)",
-            "resolve_active_tenant_id"
+            ".or_else(crate::x::resolve_tenant_pin)",
+            "resolve_tenant_pin"
         ));
         assert!(uses_token("doc.active_tenant_uuid()", "active_tenant_uuid"));
         assert!(!uses_token(
@@ -1374,8 +1481,8 @@ mod tests {
         ));
         assert!(!uses_token("resolve_tenant_pins()", "resolve_tenant_pin"));
         assert!(!uses_token(
-            r#"        "session/dual_write.rs::resolve_active_tenant_id","#,
-            "resolve_active_tenant_id"
+            r#"        "ambient.rs::active_tenant_uuid","#,
+            "active_tenant_uuid"
         ));
         assert_eq!(
             fn_name_on("    pub(crate) async fn foo_bar(x: u8) {").as_deref(),
@@ -1425,5 +1532,50 @@ mod tests {
             test_mod_skip_end(&["#[cfg(test)]", "fn helper() {}"], 0),
             None
         );
+    }
+    #[test]
+    fn identity_slugs_are_read_from_the_text_content_and_unusable_bindings_dropped() {
+        let inner = serde_json::json!({"device_tenant_bindings": {"tenant_ids": [
+            {"tenant_id": "ce1ec20c-9cf1-427a-857d-81d6449cc6e4", "tenant_slug": "bauhaus-b2b"},
+            {"tenant_id": "c231d9da-0ca8-4fe4-bd81-0e3d6c20339a", "tenant_slug": ""},
+            {"tenant_id": "not-a-uuid", "tenant_slug": "x"},
+        ]}});
+        let body = serde_json::json!({"result": {"content": [{"text": inner.to_string()}]}});
+        let got = parse_identity_slugs(&body).unwrap();
+        assert_eq!(
+            got,
+            vec![TenantSlug {
+                tenant_id: "ce1ec20c-9cf1-427a-857d-81d6449cc6e4".into(),
+                slug: "bauhaus-b2b".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn identity_slugs_null_binding_list_is_an_error_not_an_empty_list() {
+        let body = serde_json::json!({"result": {"structuredContent":
+            {"device_tenant_bindings": {"tenant_ids": null}}}});
+        assert!(parse_identity_slugs(&body).is_err());
+    }
+
+    #[test]
+    fn identity_slugs_a_jsonrpc_error_keeps_coords_message() {
+        let body = serde_json::json!({"error": {"code": -32001, "message": "unauthorized"}});
+        assert!(parse_identity_slugs(&body)
+            .unwrap_err()
+            .contains("unauthorized"));
+        let body = serde_json::json!({"result": {"isError": true, "content": [{"text": "boom"}]}});
+        assert!(parse_identity_slugs(&body).unwrap_err().contains("boom"));
+    }
+
+    #[test]
+    fn identity_slugs_structured_content_wins_and_ids_are_lowercased() {
+        let body = serde_json::json!({"result": {
+            "structuredContent": {"device_tenant_bindings": {"tenant_ids": [
+                {"tenant_id": "CE1EC20C-9CF1-427A-857D-81D6449CC6E4", "tenant_slug": "bauhaus-b2b"}]}},
+            "content": [{"text": "{\"device_tenant_bindings\": {\"tenant_ids\": []}}"}]}});
+        let got = parse_identity_slugs(&body).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tenant_id, "ce1ec20c-9cf1-427a-857d-81d6449cc6e4");
     }
 }

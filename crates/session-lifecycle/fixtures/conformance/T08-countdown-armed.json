@@ -1,0 +1,64 @@
+{
+ "id": "T08",
+ "cell": "countdown-armed",
+ "title": "ended with a countdown armed (C14): Observe, never Close; G4 and G5 each hold it",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T8 | the 13 ended-with-countdown-armed sessions (C14) | Observe; never Close | drop G4/G5 |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D8",
+    "action": "observe"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "stop_failure",
+   "at": -2,
+   "parked": {
+    "p": "limit",
+    "limit_type": "five_hour",
+    "resets_at": 30,
+    "account": "a",
+    "armed": true
+   }
+  },
+  {
+   "ev": "selfcont",
+   "at": -1,
+   "entries": [
+    {
+     "s": "auto_continue",
+     "resets_at": 30
+    }
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "DropG4",
+    "DropG5"
+   ],
+   "why": "with S and P unread the armed session closes"
+  }
+ ],
+ "holds_under": [
+  [
+   "DropG4"
+  ],
+  [
+   "DropG5"
+  ]
+ ]
+}

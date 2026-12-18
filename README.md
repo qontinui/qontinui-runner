@@ -4,63 +4,23 @@
 ![License](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
-Desktop application for running [Qontinui](https://github.com/qontinui/qontinui) GUI automation projects.
+The machine-local floor of the [Qontinui](https://github.com/qontinui/qontinui) software factory.
 
-Built with Tauri (Rust) + React (TypeScript) for a native, performant desktop experience.
+Qontinui is a **software factory**: AI agents develop software autonomously and in parallel against a **digital twin of the software-development process** (served by coord), built on a mathematical model of that process (observation space, transitions, effects, verification credibility; formalised in [qontinui-research](https://github.com/qontinui/qontinui-research)) and governed by served policy, gates and evidence. The project *started* as model-based GUI automation ([Spinak 2025, "Model-Based GUI Automation"](https://link.springer.com/article/10.1007/s10270-025-01319-9), SoSyM); that is its origin, not its focus.
 
-## Features
+The runner is the desktop application (Tauri/Rust backend + React/TypeScript frontend) that runs on each machine in the factory. It hosts the AI agent sessions that write the software and connects the machine to coord and [qontinui-web](https://github.com/qontinui/qontinui-web).
 
-- Execute automation configurations locally
-- Real-time execution monitoring
-- Load and manage JSON configurations
-- Cross-platform support (Windows, macOS, Linux)
+## What the runner does
 
-### Agentic Features
+- **Hosts agent sessions** - terminal-hosted AI agent sessions (Claude Code and others), with the session briefing and served fleet policy injected at spawn (`src-tauri/src/terminal/`)
+- **Coord MCP proxy** - a loopback proxy so sessions can reach coord's `coord_*` MCP tools with a per-session credential (`src-tauri/src/coord_mcp/`); see [Which tenant a session acts as](#which-tenant-a-session-acts-as-and-what-to-do-when-it-is-refused) below
+- **Plan adapter** - scans the plans directory into coord work units and syncs plan bodies to qontinui-web's plan library (`src-tauri/src/plan_workunit_adapter/`)
+- **Local HTTP API** - health, `/restart-readiness`, UI Bridge and runner routes on `127.0.0.1:9876` (`src-tauri/src/mcp_api.rs`)
+- **Wrappers** - installable tool wrappers exposed to agent sessions as MCP tools (see [Wrappers](#wrappers))
+- **Workflow execution** - runs JSON workflow configurations (including the GUI-automation workflows the project originated from) locally, with real-time monitoring and a Python executor bridge (`python-bridge/`)
+- Cross-platform: Windows, macOS, Linux
 
-Qontinui Runner includes advanced agentic capabilities for robust AI-assisted automation:
-
-| Feature                                                           | Description                                                   |
-| ----------------------------------------------------------------- | ------------------------------------------------------------- |
-| [Memory Compression](docs/features/memory-compression.md)         | Prevents context overflow by compressing historical data      |
-| [Retry with Feedback](docs/features/retry-feedback.md)            | Recovers from transient failures with error context injection |
-| [Task Routing](docs/features/task-routing.md)                     | Routes tasks to appropriate AI models by complexity           |
-| [Context Propagation](docs/features/context-propagation.md)       | Passes data between execution steps with expression syntax    |
-| [Lifecycle Hooks](docs/features/lifecycle-hooks.md)               | Triggers custom actions at execution milestones               |
-| [Accessibility Explorer](docs/features/accessibility-explorer.md) | Captures and interacts with accessibility trees               |
-
-See [Agentic Features Overview](docs/features/agentic-features.md) for details.
-
-### Developer Tools
-
-Advanced features for workflow design, debugging, and optimization:
-
-| Feature                                          | Description                                                    |
-| ------------------------------------------------ | -------------------------------------------------------------- |
-| [Learning Dashboard](docs/LEARNING_DASHBOARD.md) | Track AI learning patterns, strategy performance, and insights |
-| [Flow Designer](docs/FLOW_DESIGNER.md)           | Visual editor for deterministic, step-by-step workflows        |
-| [Checkpoint Browser](docs/CHECKPOINT_BROWSER.md) | Time-travel debugging with replay functionality                |
-
-See [Features Overview](docs/FEATURES.md) for details and [API Reference](docs/API_REFERENCE.md) for complete API documentation.
-
-### AWAS Integration
-
-AWAS (AI Web Action Standard) enables AI-driven web automation through standardized action manifests:
-
-| Feature                                       | Description                                                                     |
-| --------------------------------------------- | ------------------------------------------------------------------------------- |
-| [AWAS Builder](docs/features/awas-builder.md) | Discover, configure, and test AWAS actions                                      |
-| AWAS Steps                                    | Five step types for workflows (discover, execute, check support, list, extract) |
-| Manifest Discovery                            | Automatic detection of `/.well-known/ai-actions.json`                           |
-| Action Execution                              | Execute AWAS actions with typed parameters                                      |
-
-**Benefits over vision-based automation:**
-
-- 10-100x faster execution
-- No visual template maintenance
-- Structured input/output validation
-- Clear action documentation
-
-See the [AWAS Builder Guide](docs/features/awas-builder.md) for usage details.
+Onboarding a fresh runner to coord is a checklist run by `coord doctor`: see [docs/runner-onboarding.md](docs/runner-onboarding.md). Capability and config references: [docs/runner-capabilities.md](docs/runner-capabilities.md), [docs/runner-config-layers.md](docs/runner-config-layers.md).
 
 ## Installation
 
@@ -126,7 +86,7 @@ npm install
 npm run tauri dev
 ```
 
-**Note**: WSL cannot perform GUI automation as it's headless. Use native Windows.
+**Note**: WSL is headless and cannot run GUI-automation workflows. Use native Windows for those.
 
 #### macOS
 
@@ -176,23 +136,15 @@ npm run tauri dev
 
 3. **Load Configuration**
    - Click "Load Config"
-   - Select your automation JSON file
+   - Select your workflow JSON file
 
 4. **Execute**
-   - Click "Start" to run your automation
+   - Click "Start" to run your workflow
    - Monitor progress in real-time
 
-## Execution Mode
+## Workflow Execution Mode (GUI-automation origin)
 
-**Qontinui Runner performs REAL GUI automation only.**
-
-- ✅ Executes actual mouse clicks, keyboard input, and screen interactions
-- ✅ Performs real image recognition using OpenCV template matching
-- ✅ Requires active display (not headless/SSH environments)
-- ✅ Suitable for production automation workflows
-- ✅ Multi-monitor support for targeting specific displays
-
-**For testing and configuration validation**, use [qontinui-web](https://qontinui.com)'s mock execution mode (launching Feb 2026), which simulates automation logic in your browser without requiring a GUI environment.
+The runner can still execute GUI-automation workflows; this is the legacy capability the project grew out of, and the automation engine itself lives in [qontinui](https://github.com/qontinui/qontinui). Workflow execution performs real mouse/keyboard input and screen interaction, so it needs an active display (not headless/SSH). For validating a configuration without a GUI environment, use [qontinui-web](https://github.com/qontinui/qontinui-web)'s mock execution.
 
 ## Project Structure
 
@@ -285,7 +237,7 @@ starts with an empty tool list and logs the failure to stderr.
 
 ## Configuration Format
 
-Qontinui Runner uses JSON configurations created by qontinui-web or written manually:
+Qontinui Runner uses JSON workflow configurations created by qontinui-web or written manually:
 
 ```json
 {
@@ -478,7 +430,7 @@ reading it really is only yours.
 
 - Install dependencies: `sudo apt install libwebkit2gtk-4.1-dev`
 
-**GUI automation not working**
+**Workflow GUI execution not working**
 
 - Ensure you're running on a display (not SSH/headless)
 - Check permissions for input control
@@ -495,14 +447,16 @@ Licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-
 
 ## Related Projects
 
-- **[qontinui](https://github.com/qontinui/qontinui)** - Core automation library (Python)
+- **[qontinui-coord](https://github.com/qontinui/qontinui-coord)** - the digital twin of the development process and the factory's merge authority
+- **[qontinui-web](https://github.com/qontinui/qontinui-web)** - operator console for coord, plan library, memory API, and the workflow editor
+- **[qontinui-research](https://github.com/qontinui/qontinui-research)** - the mathematical model behind the factory
+- **[qontinui](https://github.com/qontinui/qontinui)** - core GUI-automation library (Python); the only repo whose purpose is GUI automation
 - **[multistate](https://github.com/qontinui/multistate)** - State machine library | [Docs](https://qontinui.github.io/multistate/)
-- **[qontinui-web](https://qontinui.com)** - Web-based visual builder (launching Feb 2026)
 - **[Brobot](https://github.com/jspinak/brobot)** - Original Java implementation
 
 ## Research
 
-Based on [Model-based GUI Automation](https://link.springer.com/article/10.1007/s10270-025-01319-9) published in Springer SoSyM (October 2025).
+The project's origin is [Model-based GUI Automation](https://link.springer.com/article/10.1007/s10270-025-01319-9), Springer SoSyM (October 2025). Its extension to software development is developed in [qontinui-research](https://github.com/qontinui/qontinui-research).
 
 ## Built With
 
@@ -510,4 +464,4 @@ Based on [Model-based GUI Automation](https://link.springer.com/article/10.1007/
 - [React](https://reactjs.org/) - UI framework
 - [Rust](https://www.rust-lang.org/) - Backend
 - [TypeScript](https://www.typescriptlang.org/) - Frontend
-- [Qontinui](https://github.com/qontinui/qontinui) - Automation engine (Python)
+- [Qontinui](https://github.com/qontinui/qontinui) - GUI-automation engine used by workflow execution (Python)

@@ -1,0 +1,28 @@
+{
+ "id": "T23",
+ "cell": "permit-holders",
+ "title": "the 72 continuation permit holders (CAP-2) replayed: Close count = a LITERAL from E-SW1's hand labels",
+ "source": {
+  "kind": "measured",
+  "sessions": [],
+  "row": "| T23 | the 72 continuation permit holders (CAP-2), replayed | Close count = a LITERAL pinned from the E-SW1 reviewer's independent hand labels of the same reads (never recomputed by the code under test); no holder with an open own-diff red closes | drop any one guard → the count must rise |",
+  "facts": {
+   "holders": 72
+  },
+  "files": [
+   {
+    "path": "fixtures/cap2/allsess.json",
+    "sha256": "e183084f97db5e2b2af887f4cb612536f89a31fcf149faeac62820447a410f77"
+   },
+   {
+    "path": "fixtures/cap2/holders72.json",
+    "sha256": "1cc48b5767e4a269ee7894a63df0b3b0fbff0f21db2154695093c7a4236fe559"
+   },
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "ignore": "literal pinned by E-SW1 (Phase 49)"
+}

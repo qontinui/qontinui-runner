@@ -20,6 +20,64 @@ use uuid::Uuid;
 /// Service name used for keychain entries (legacy)
 const SERVICE_NAME: &str = "com.qontinui.runner";
 
+/// Prefix of the per-instance keychain service name every test-only
+/// constructor uses. [`TestKeychainEntries`] refuses to delete anything else.
+#[cfg(test)]
+pub(crate) const TEST_KEYCHAIN_SERVICE_PREFIX: &str = "com.qontinui.runner.test.";
+
+/// Removes, on drop, every OS-keychain entry a
+/// [`AuthManager::with_storage_force_keychain`] instance can write
+/// (`access_token`, `refresh_token`, `device_id` under its test service name),
+/// so the one test path that reaches the real keychain leaves nothing behind —
+/// including when the test panics. Holds a clone of the manager; `AuthManager`
+/// is `Clone` and the clone shares the service name.
+///
+/// Refuses (panics) on a service name outside [`TEST_KEYCHAIN_SERVICE_PREFIX`],
+/// so it can never be pointed at the production `com.qontinui.runner` entries.
+/// Each delete is bounded by [`keyring_call_bounded`]; if the keychain hung
+/// earlier in the run, the circuit breaker makes the deletes no-ops and the
+/// entries stay — a hung backend cannot be cleaned through, only reported.
+#[cfg(test)]
+pub(crate) struct TestKeychainEntries {
+    manager: AuthManager,
+}
+
+#[cfg(test)]
+impl TestKeychainEntries {
+    pub(crate) fn new(manager: &AuthManager) -> Self {
+        assert!(
+            manager
+                .service_name
+                .starts_with(TEST_KEYCHAIN_SERVICE_PREFIX),
+            "TestKeychainEntries only deletes test entries, not {:?}",
+            manager.service_name
+        );
+        Self {
+            manager: manager.clone(),
+        }
+    }
+
+    /// Deletes the three entries now. Missing entries are not an error.
+    pub(crate) fn delete(&self) {
+        let service_name = self.manager.service_name.clone();
+        let _ = keyring_call_bounded("delete_test_entries", move || {
+            for key in ["access_token", "refresh_token", "device_id"] {
+                if let Ok(entry) = Entry::new(&service_name, key) {
+                    let _ = entry.delete_credential();
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestKeychainEntries {
+    fn drop(&mut self) {
+        self.delete();
+    }
+}
+
 /// The minted token's own `tenant_id` claim (decoded, unverified — see
 /// [`jwt_tenant_claim`]) disagreed with the tenant a caller asked coord to
 /// mint for. Returned (wrapped in `anyhow::Error`) by
@@ -284,13 +342,58 @@ impl SlotDescriptor {
 /// in CI bypasses the dialog cleanly.
 ///
 /// This is the pure env-var check. [`AuthManager::keychain_enabled`] is the
-/// call site every method actually uses — it additionally consults a
-/// test-only per-instance override (see
-/// [`AuthManager::with_storage_force_keychain`]) so a regression test can
-/// exercise the real keychain path even when the whole test binary runs
-/// under `QONTINUI_DISABLE_KEYCHAIN=1` (CI's default — `ci_node/manifest.rs`).
+/// call site every method actually uses. Ahead of this check it consults the
+/// test-process marker ([`deny_os_keychain_for_this_test_process`]), so a
+/// test binary never reaches the OS keychain whatever this variable says. The
+/// one way past the marker is the test-only per-instance override
+/// ([`AuthManager::with_storage_force_keychain`]).
 fn keychain_enabled_env() -> bool {
     std::env::var_os("QONTINUI_DISABLE_KEYCHAIN").is_none()
+}
+
+/// Set once, at load time, in the runner's two unit-test binaries (the lib's
+/// and the runner bin's — each crate root carries the hook, and the bin's
+/// marks the linked lib's copy too); never set in a shipped runner.
+/// Integration tests (`tests/*.rs`) and the auxiliary `src/bin/*` test binaries
+/// carry no hook; none of them reaches the keychain today, and
+/// `tests/keychain_call_sites_are_enumerated.rs` keeps new keychain call sites
+/// from appearing unnoticed. While it is set, [`AuthManager::keychain_enabled`]
+/// answers `false` for every instance not built by
+/// [`AuthManager::with_storage_force_keychain`], and
+/// `instance_env::os_keychain_allowed` — the gate every other keychain store
+/// names — answers `false` too.
+///
+/// Why a process marker and not `#[cfg(test)]` or `QONTINUI_DISABLE_KEYCHAIN`:
+/// - The env var protected only the runs that set it. CI sets it; a local
+///   `cargo test` did not, and the test-only constructors below then wrote a
+///   fresh `com.qontinui.runner.test.<uuid>` entry into the developer's real
+///   credential store on every run (745 of them on one box, 2026-10-05), while
+///   tests built with [`AuthManager::new`] read — and could overwrite — the
+///   operator's live `com.qontinui.runner` token.
+/// - `#[cfg(test)]` reaches only the crate under test. The runner bin's unit
+///   tests link this module through the lib once the bin stops compiling its
+///   own copy (`main.rs` `mod auth;`), and that lib is built without
+///   `cfg(test)`. A marker set from each crate root's `#[cfg(test)]` ctor
+///   works either way.
+///
+/// Plan `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
+static OS_KEYCHAIN_DENIED_FOR_TEST_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as a test binary, so neither [`AuthManager`] nor any
+/// store behind `instance_env::os_keychain_allowed` reaches the OS keychain
+/// from it. Called only from the `#[cfg(test)]` load-time hooks in
+/// `lib.rs` and `main.rs`; a shipped runner never calls it.
+#[doc(hidden)]
+pub fn deny_os_keychain_for_this_test_process() {
+    OS_KEYCHAIN_DENIED_FOR_TEST_PROCESS.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`deny_os_keychain_for_this_test_process`] has run in this process.
+/// Each crate root asserts it in a unit test, so a load-time hook the linker
+/// dropped fails loudly instead of silently re-opening the keychain.
+#[doc(hidden)]
+pub fn os_keychain_denied_for_this_test_process() -> bool {
+    OS_KEYCHAIN_DENIED_FOR_TEST_PROCESS.load(Ordering::SeqCst)
 }
 
 /// How long a synchronous `keyring::Entry` call may run before we give up on
@@ -415,8 +518,9 @@ pub struct AuthManager {
     /// (and, in tests, to exercise the no-machine.json fallback).
     machine_file: Option<std::path::PathBuf>,
     /// Test-only override that forces [`Self::keychain_enabled`] to `true`
-    /// regardless of `QONTINUI_DISABLE_KEYCHAIN`. Compiled only under
-    /// `#[cfg(test)]` so it cannot affect a release binary. See
+    /// regardless of `QONTINUI_DISABLE_KEYCHAIN` and of the test-process
+    /// marker. It is the ONLY way a test reaches the OS keychain. Compiled only
+    /// under `#[cfg(test)]` so it cannot affect a release binary. See
     /// [`Self::with_storage_force_keychain`] for why this exists.
     #[cfg(test)]
     force_keychain_enabled: bool,
@@ -447,17 +551,29 @@ impl AuthManager {
     }
 
     /// Instance-level "is the keychain enabled?" check consulted by every
-    /// keychain call site in this module. Delegates to
-    /// [`keychain_enabled_env`] except under test, where
-    /// [`Self::force_keychain_enabled`] can override it — see
-    /// [`Self::with_storage_force_keychain`].
+    /// keychain call site in this module. In order:
+    /// 1. a [`Self::with_storage_force_keychain`] instance (tests only) is
+    ///    enabled — the one explicit opt-in;
+    /// 2. a [`Self::with_storage_no_keychain`] instance (tests only) is
+    ///    disabled;
+    /// 3. in a test binary ([`os_keychain_denied_for_this_test_process`]) every
+    ///    other instance is disabled, whatever the environment says;
+    /// 4. otherwise [`keychain_enabled_env`] decides.
     fn keychain_enabled(&self) -> bool {
         #[cfg(test)]
         if self.force_keychain_enabled {
+            debug_assert!(
+                self.service_name.starts_with(TEST_KEYCHAIN_SERVICE_PREFIX),
+                "a force-keychain AuthManager must use a test service name, never {:?}",
+                self.service_name
+            );
             return true;
         }
         #[cfg(test)]
         if self.force_keychain_disabled {
+            return false;
+        }
+        if os_keychain_denied_for_this_test_process() {
             return false;
         }
         keychain_enabled_env()
@@ -485,7 +601,7 @@ impl AuthManager {
     pub fn with_storage(secure_storage: SecureStorage) -> Self {
         Self {
             secure_storage,
-            service_name: format!("com.qontinui.runner.test.{}", uuid::Uuid::now_v7()),
+            service_name: format!("{TEST_KEYCHAIN_SERVICE_PREFIX}{}", uuid::Uuid::now_v7()),
             machine_file: None,
             force_keychain_enabled: false,
             force_keychain_disabled: false,
@@ -508,16 +624,18 @@ impl AuthManager {
 
     /// As [`Self::with_storage`], but [`Self::keychain_enabled`] always
     /// returns `true` for this instance, regardless of
-    /// `QONTINUI_DISABLE_KEYCHAIN`.
+    /// `QONTINUI_DISABLE_KEYCHAIN` and of the test-process marker — the only
+    /// constructor that reaches the real OS keychain from a test. A caller must
+    /// remove what it writes ([`TestKeychainEntries`]); nothing else ever will.
     ///
     /// Exists for exactly one caller: the pair-code hang regression test
     /// (`pair::pair_code_hang_regression_tests`, plan
-    /// `2026-08-29-qontinui-profile-device-pair-never-exits` Phase 4). CI
-    /// runs the whole test binary with `QONTINUI_DISABLE_KEYCHAIN=1`
-    /// (`ci_node/manifest.rs`) so existing tests never touch the real OS
-    /// keychain — but that same env var would silently skip the keychain
-    /// write path the regression test exists to exercise, making it pass
-    /// vacuously on both the fixed and unfixed tree. An instance-level
+    /// `2026-08-29-qontinui-profile-device-pair-never-exits` Phase 4). Every
+    /// other instance in a test binary is refused the keychain by the
+    /// test-process marker (and CI also sets `QONTINUI_DISABLE_KEYCHAIN=1`),
+    /// which would silently skip the keychain write path the regression test
+    /// exists to exercise, making it pass vacuously on both the fixed and
+    /// unfixed tree. An instance-level
     /// override sidesteps this without mutating process-global env (which
     /// would race every other test reading `QONTINUI_DISABLE_KEYCHAIN` in
     /// parallel) and without touching any non-test code path.
@@ -525,7 +643,7 @@ impl AuthManager {
     pub fn with_storage_force_keychain(secure_storage: SecureStorage) -> Self {
         Self {
             secure_storage,
-            service_name: format!("com.qontinui.runner.test.{}", uuid::Uuid::now_v7()),
+            service_name: format!("{TEST_KEYCHAIN_SERVICE_PREFIX}{}", uuid::Uuid::now_v7()),
             machine_file: None,
             force_keychain_enabled: true,
             force_keychain_disabled: false,
@@ -542,7 +660,7 @@ impl AuthManager {
     ) -> Self {
         Self {
             secure_storage,
-            service_name: format!("com.qontinui.runner.test.{}", uuid::Uuid::now_v7()),
+            service_name: format!("{TEST_KEYCHAIN_SERVICE_PREFIX}{}", uuid::Uuid::now_v7()),
             machine_file: Some(machine_file),
             force_keychain_enabled: false,
             force_keychain_disabled: false,
@@ -684,7 +802,9 @@ impl AuthManager {
     /// blocking frame that hung `qontinui_profile device pair` forever).
     fn store_tokens_in_keychain(&self, access_token: &str, refresh_token: &str) -> Result<()> {
         if !self.keychain_enabled() {
-            debug!("keychain disabled via QONTINUI_DISABLE_KEYCHAIN, skipping store");
+            debug!(
+                "keychain disabled (QONTINUI_DISABLE_KEYCHAIN, or a test process), skipping store"
+            );
             return Ok(());
         }
         let service_name = self.service_name.clone();
@@ -815,7 +935,7 @@ impl AuthManager {
     fn get_access_token_from_keychain(&self) -> Result<String> {
         if !self.keychain_enabled() {
             return Err(anyhow::anyhow!(
-                "keychain disabled via QONTINUI_DISABLE_KEYCHAIN"
+                "keychain disabled (QONTINUI_DISABLE_KEYCHAIN, or a test process)"
             ));
         }
         let service_name = self.service_name.clone();
@@ -869,7 +989,7 @@ impl AuthManager {
     fn get_refresh_token_from_keychain(&self) -> Result<String> {
         if !self.keychain_enabled() {
             return Err(anyhow::anyhow!(
-                "keychain disabled via QONTINUI_DISABLE_KEYCHAIN"
+                "keychain disabled (QONTINUI_DISABLE_KEYCHAIN, or a test process)"
             ));
         }
         let service_name = self.service_name.clone();
@@ -2341,6 +2461,30 @@ impl HeldDeviceTenants {
         Ok(held)
     }
 
+    /// Every tenant a READABLE route positively holds — the slot tenants, plus
+    /// the default binding when the legacy slot is its credential — beside why
+    /// [`Self::set`] could not complete, if it could not. The positive half is
+    /// [`Self::set`]'s own composition read route by route, so a tenant in it
+    /// is held (as [`Self::holds`] would answer `true`) even while another
+    /// route is unreadable. A tenant outside it is "not held" only when the
+    /// second half is `None`: AT LEAST AS STRICT as [`Self::holds`], never
+    /// looser (an unreadable legacy slot leaves every outside tenant unknown,
+    /// where `holds` would answer `false` for one the default binding cannot
+    /// be). Plan `2026-11-29-a-session-acts-in-the-tenant-each-operation-belongs-to`
+    /// Phase 6: the ceiling a routed coord answer is judged against.
+    pub(crate) fn positively_held(
+        &self,
+    ) -> (std::collections::BTreeSet<Uuid>, Option<HeldTenantsUnknown>) {
+        let mut held: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+        if let Ok(slots) = &self.slots {
+            held.extend(slots.iter().copied());
+        }
+        if let (BindingTenantRead::Bound(d), Ok(true)) = (self.default_binding, &self.legacy_slot) {
+            held.insert(d);
+        }
+        (held, self.set().err())
+    }
+
     /// Does this runner hold a credential for `tenant`? A positive read on
     /// either route answers `true` even when the other route is unreadable;
     /// `false` requires every route that could hold it to have been read.
@@ -2365,23 +2509,60 @@ impl HeldDeviceTenants {
     }
 }
 
-/// The device's DEFAULT binding tenant, read from `paired_user.json`
-/// (v2 `default_tenant_id`, legacy `tenant_id` fallback). Kept as a local
-/// minimal reader because `auth` compiles into BOTH the lib and bin crates
-/// while `pair` (the canonical v2-aware reader) is lib-only — same
-/// documented duplication pattern as the census/backstop `machine.json`
-/// readers. `None` on any failure (unpaired runner).
+/// The device's DEFAULT binding tenant: `paired_user.json` first (the probe
+/// below), then the cached device token's own `tenant_id` claim. `None` when
+/// neither answers (a genuinely unpaired runner).
 ///
 /// Callers that DESTROY something on the strength of this answer must use
 /// [`default_binding_tenant_probe`] instead — `None` here is ambiguous.
+///
+/// **The second rung is load-bearing since [`TenantScope::Unbacked`] exists.**
+/// `select_device_bearer` reaches the legacy `access_token` slot for a NAMED
+/// tenant only when that tenant equals this value, so a device whose
+/// `paired_user.json` is absent, unreadable or tenant-less resolved `None`
+/// here — and `device_holds_usable_binding` was then false for *every* tenant
+/// including the device's own. Before the gate that cost nothing (the scope was
+/// `Unresolved`, and the single-bound arm presented the legacy slot anyway);
+/// with the gate it would demote that device's own writes to `Unbacked`, i.e.
+/// unauthenticated, on a box that was working. Sessions would then fail to
+/// register at all, because a 4xx on `POST /sessions` is Ack-dropped.
+///
+/// So it falls back exactly as `fleet::resolve_binding_set`'s documented
+/// Branch 2 does — that file may legitimately be missing, and the device token
+/// itself carries the claim. This keeps the gate's failure direction symmetric
+/// with [`device_binding_count`], whose own doc records the same priority:
+/// an unreadable binding state must not degrade live writes on a healthy
+/// machine.
 pub(crate) fn default_binding_tenant() -> Option<Uuid> {
     match default_binding_tenant_probe() {
         BindingTenantRead::Bound(t) => Some(t),
-        BindingTenantRead::Unbound | BindingTenantRead::Unknown => None,
+        BindingTenantRead::Unbound | BindingTenantRead::Unknown => {
+            default_binding_tenant_from_slot_claim()
+        }
     }
 }
 
-/// [`default_binding_tenant`] without the collapse.
+/// [`default_binding_tenant`] for a caller that RECORDS a tenant (session
+/// stamping) rather than selects a credential: the slot-claim rung applies only
+/// when `paired_user.json` is measurably absent or tenant-less
+/// ([`BindingTenantRead::Unbound`]). An UNREADABLE file
+/// ([`BindingTenantRead::Unknown`]) fails closed to `None`: on a multi-bound
+/// device the legacy slot holds whatever tenant was last written there, and
+/// stamping a session with it would file the session under a tenant nobody
+/// chose. The credential path keeps the wider rung, for the reason given on
+/// [`default_binding_tenant`].
+pub(crate) fn default_binding_tenant_for_stamping() -> Option<Uuid> {
+    match default_binding_tenant_probe() {
+        BindingTenantRead::Bound(t) => Some(t),
+        BindingTenantRead::Unbound => default_binding_tenant_from_slot_claim(),
+        BindingTenantRead::Unknown => None,
+    }
+}
+
+/// Rung 1 of [`default_binding_tenant`] — `paired_user.json` alone (v2
+/// `default_tenant_id`, legacy `tenant_id`) — without the collapse and without
+/// the slot-claim rung, so a caller that destroys something can tell a measured
+/// absence from a failed read.
 pub(crate) fn default_binding_tenant_probe() -> BindingTenantRead {
     let base = qontinui_runner_lib::instance_env::secure_storage_dir();
     // No storage dir resolvable at all — a machine that cannot say where its
@@ -2496,6 +2677,16 @@ pub(crate) fn default_binding_tenant_in(base: &std::path::Path) -> BindingTenant
             Err(_) => BindingTenantRead::Unknown,
         },
     }
+}
+
+/// Rung 2 — the tenant the device's OWN stored token claims.
+///
+/// Reuses [`jwt_tenant_claim`], the decoder this module already had for exactly
+/// this question ("which LOCAL slot does this credential belong in"); a second
+/// copy would be one more thing to keep in step.
+fn default_binding_tenant_from_slot_claim() -> Option<Uuid> {
+    let token = AuthManager::new().get_access_token().ok()?;
+    jwt_tenant_claim(&token)
 }
 
 /// How many tenant bindings this device holds, per `paired_user.json`.
@@ -2652,6 +2843,7 @@ pub(crate) fn binding_count_from_value(value: &serde_json::Value) -> usize {
 /// | [`TenantScope::Owned`] | the owning tenant is known | that binding's `device_jwt:<t>` slot |
 /// | [`TenantScope::Device`] | the bearer carries no tenancy on this route | the default binding's slot |
 /// | [`TenantScope::Unresolved`] | the row has an owner the caller could not resolve | the default slot on a single-bound device; **nothing** on a multi-bound one |
+/// | [`TenantScope::Unbacked`] | the owner is KNOWN and this device cannot present it | **nothing**, on either device shape |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TenantScope {
     /// The owning tenant is known. Present THAT binding's slot, and never
@@ -2679,6 +2871,28 @@ pub enum TenantScope {
     /// Distinct from [`TenantScope::Device`] precisely so the degrade below can
     /// fire without touching the callers for which the default is right.
     Unresolved,
+    /// The owning tenant is KNOWN to be `t`, and this device holds no usable
+    /// credential for it ([`device_holds_usable_binding`] is false).
+    ///
+    /// Distinct from [`TenantScope::Unresolved`], and the distinction is the
+    /// whole point: `Unresolved` means *"I could not work out who owns this"*,
+    /// so D2's degrade may fall back to the default binding on a single-bound
+    /// device — the default IS the only tenant there, so it is the right
+    /// answer. Here the owner is positively known and is NOT the default, so
+    /// presenting the default binding's credential would file `t`'s row under
+    /// another tenant: a cross-tenant PRESENTATION, one level over from the
+    /// cross-tenant DECLARATION [`Self::backed_by`] exists to stop.
+    ///
+    /// So this variant declares nothing ([`Self::declared_tenant`]) **and**
+    /// presents nothing ([`select_scoped_bearer_lazy`]). The write goes out
+    /// unauthenticated and coord refuses or resolves it server-side, which is
+    /// what an `Owned(t)` whose slot was missing already did before this type
+    /// existed. The paths that used to answer `Unresolved` for a known-foreign
+    /// owner (`repo_tenant`'s owner map, a gated machine-pin fallback) DO
+    /// change: on a single-bound device they used to present the default slot
+    /// and now present nothing. That is the intended narrowing, not a
+    /// regression for a row the default tenant does not own.
+    Unbacked(Uuid),
 }
 
 impl TenantScope {
@@ -2700,7 +2914,7 @@ impl TenantScope {
 
     /// Classify a tenant read from the DEVICE's own default binding
     /// (`machine.json::active_tenant_id` via
-    /// `crate::session::dual_write::resolve_active_tenant_id` /
+    /// `crate::session::tenant_pin::resolve_tenant_pin().pinned()` /
     /// `fleet::resolve_tenant_id`).
     ///
     /// Absence is [`TenantScope::Device`], not `Unresolved`: the machine
@@ -2723,15 +2937,61 @@ impl TenantScope {
     /// declared body tenant that the bearer lookup cannot back, and the write
     /// would go out unauthenticated under that id. That is the cross-tenant
     /// defect `repo_tenant` closes, reached through the device default instead
-    /// of the repo registry. An unbacked default is `Unresolved`: declare nothing.
+    /// of the repo registry. An unbacked default is [`TenantScope::Unbacked`]:
+    /// declare nothing, and present nothing either.
     pub fn for_bound_device_default(
         tenant: Option<Uuid>,
         device_is_bound_to: &dyn Fn(&Uuid) -> bool,
     ) -> Self {
-        match tenant {
-            Some(t) if device_is_bound_to(&t) => TenantScope::Owned(t),
-            Some(_) => TenantScope::Unresolved,
-            None => TenantScope::Device,
+        Self::for_device_default(tenant).backed_by(device_is_bound_to)
+    }
+
+    /// [`Self::for_session`] for a site that DECLARES the tenant in a request
+    /// body: `Owned` only when this device can present that tenant's credential
+    /// ([`device_holds_usable_binding`]).
+    ///
+    /// The same rule as [`Self::for_bound_device_default`], one carrier over.
+    /// `session::stamp_session_tenant` fills a session's `intent.tenant_id`
+    /// from the spawn input or the `machine.json` default with no binding
+    /// check, and that value reaches request bodies at ~10 sites (the claim
+    /// verbs, allocate, the fs-observation and verify pushes, the handoff /
+    /// respawn re-acquires, the coord-sync create body and its commit-report
+    /// header). Nothing checked that a usable credential backed it, so a
+    /// declared tenant could go out on an UNAUTHENTICATED request — rows
+    /// injected into a tenant this device cannot present, which is exactly the
+    /// defect `repo_tenant` closes for a repo-derived tenant.
+    ///
+    /// `None` stays [`TenantScope::Unresolved`] for [`Self::for_session`]'s
+    /// reason: a session-owned row always HAS an owner, so absence is a
+    /// resolution FAILURE and never [`TenantScope::Device`].
+    pub fn for_bound_session(
+        tenant: Option<Uuid>,
+        device_is_bound_to: &dyn Fn(&Uuid) -> bool,
+    ) -> Self {
+        Self::for_session(tenant).backed_by(device_is_bound_to)
+    }
+
+    /// Demote an `Owned(t)` this device cannot present to
+    /// [`TenantScope::Unbacked`], so a body can never declare a tenant the
+    /// bearer lookup will not back — and so the bearer path presents nothing
+    /// rather than falling back to the default binding.
+    ///
+    /// The ONE place this gate is spelled — both gated constructors go through
+    /// it, so the session carrier and the device-default carrier cannot drift
+    /// apart. `Device` and `Unresolved` pass through untouched: neither
+    /// declares a tenant ([`Self::declared_tenant`]), so neither has anything
+    /// to gate.
+    ///
+    /// The predicate is injected rather than read here so every arm is
+    /// hermetically testable without touching `paired_user.json` — the same
+    /// seam [`Self::or_device_default_with_count`] uses.
+    pub(crate) fn backed_by(self, device_is_bound_to: &dyn Fn(&Uuid) -> bool) -> Self {
+        match self {
+            // NOT `Unresolved`: the owner is positively known here, and
+            // `Unresolved` would let D2's single-bound arm present the DEFAULT
+            // binding for `t`'s row. See [`TenantScope::Unbacked`].
+            TenantScope::Owned(t) if !device_is_bound_to(&t) => TenantScope::Unbacked(t),
+            other => other,
         }
     }
 
@@ -2746,7 +3006,9 @@ impl TenantScope {
     pub fn declared_tenant(self) -> Option<Uuid> {
         match self {
             TenantScope::Owned(t) => Some(t),
-            TenantScope::Device | TenantScope::Unresolved => None,
+            // `Unbacked` knows the owner and deliberately does not say it: a
+            // declared tenant the bearer cannot back is the injected-row defect.
+            TenantScope::Device | TenantScope::Unresolved | TenantScope::Unbacked(_) => None,
         }
     }
 
@@ -2802,6 +3064,7 @@ impl TenantScope {
 /// | `Owned(t)` | `t`'s slot | `t`'s slot |
 /// | `Device` | default slot | default slot |
 /// | `Unresolved` | default slot — **unchanged** | **unauthenticated** |
+/// | `Unbacked(t)` | **unauthenticated** | **unauthenticated** |
 ///
 /// The `Unresolved` row is the whole rule. A blanket *"unresolvable → send
 /// nothing"* would regress every correctly-configured single-tenant machine,
@@ -2833,6 +3096,83 @@ pub fn device_holds_usable_binding(tenant: &Uuid) -> bool {
     select_device_bearer(&AuthManager::new(), Some(tenant), default_binding_tenant()).is_some()
 }
 
+/// How long a [`device_holds_usable_binding_cached`] answer is reused.
+///
+/// Short on purpose, and the two directions are NOT symmetric.
+///
+/// A cached `false` only over-degrades: it keeps declaring nothing for a few
+/// seconds after the refresher re-minted the slot. A cached `true` is the
+/// direction that matters — inside the window the DECLARATION (this memo) and
+/// the BEARER (resolved live by `select_device_bearer`, which tests validity
+/// rather than presence) can disagree, so a slot that expires mid-walk yields a
+/// body declaring `t` on an unauthenticated request. That is the defect this
+/// gate exists to close, reachable for at most one TTL. The residual is
+/// accepted here rather than hidden: the alternative is deriving the
+/// declaration from the bearer that was actually attached, which is the right
+/// shape and a larger refactor of `attach_device_auth_for`'s contract.
+const BINDING_CACHE_TTL: Duration = Duration::from_secs(5);
+
+type BindingCache = std::collections::HashMap<Uuid, (bool, std::time::Instant)>;
+
+static BINDING_CACHE: std::sync::Mutex<Option<BindingCache>> = std::sync::Mutex::new(None);
+
+/// [`device_holds_usable_binding`] with a few-seconds memo, for the sites that
+/// ask once per OUTBOX RECORD or once per census chunk.
+///
+/// The uncached call is not cheap: `AuthManager::new()` builds a
+/// `SecureStorage`, which `create_dir_all`s, sweeps stale temp files (a
+/// directory scan) and then decrypts the store. Paying that per record — on top
+/// of the resolution `attach_device_auth_for` already pays — turns a drain tick
+/// into N filesystem passes.
+///
+/// Fails toward the UNCACHED call on a poisoned lock: a memo is an
+/// optimisation, never the authority on whether a credential exists.
+pub fn device_holds_usable_binding_cached(tenant: &Uuid) -> bool {
+    let now = std::time::Instant::now();
+    let Ok(mut guard) = BINDING_CACHE.lock() else {
+        return device_holds_usable_binding(tenant);
+    };
+    let cache = guard.get_or_insert_with(BindingCache::new);
+    if let Some((hit, at)) = cache.get(tenant) {
+        if now.duration_since(*at) < BINDING_CACHE_TTL {
+            return *hit;
+        }
+    }
+    // Do not hold the lock across the store read — another tenant's lookup
+    // would block behind this one's decrypt.
+    drop(guard);
+    let fresh = device_holds_usable_binding(tenant);
+    if let Ok(mut guard) = BINDING_CACHE.lock() {
+        guard
+            .get_or_insert_with(BindingCache::new)
+            .insert(*tenant, (fresh, now));
+    }
+    fresh
+}
+
+/// One warning per unbacked owning tenant, per process — the
+/// [`TenantScope::Unbacked`] counterpart of
+/// [`warn_once_unresolved_on_multi_bound`]. Without it the safest outcome (send
+/// nothing) is also the quietest, and a permanently unbound spawn tenant looks
+/// identical to a healthy single-tenant box.
+fn warn_once_unbacked_owner(tenant: &Uuid) {
+    static WARNED: std::sync::Mutex<Option<std::collections::BTreeSet<Uuid>>> =
+        std::sync::Mutex::new(None);
+    let Ok(mut guard) = WARNED.lock() else { return };
+    if guard
+        .get_or_insert_with(std::collections::BTreeSet::new)
+        .insert(*tenant)
+    {
+        warn!(
+            "coord data-plane: row names tenant {tenant}, which this device holds no usable \
+             credential for right now — sending UNAUTHENTICATED and declaring no tenant rather \
+             than presenting another tenant's slot. If {tenant} is this device's own tenant its \
+             slot has expired and the refresher will re-mint it; otherwise pair this runner for \
+             that tenant."
+        );
+    }
+}
+
 /// [`select_scoped_bearer`] with the binding count read on demand.
 ///
 /// Only the `Unresolved` arm consults it, and reading it costs a
@@ -2862,6 +3202,14 @@ pub(crate) fn select_scoped_bearer_lazy_result(
     match scope {
         TenantScope::Owned(t) => select_device_bearer_result(am, Some(&t), default_tenant),
         TenantScope::Device => select_device_bearer_result(am, None, default_tenant),
+        // The owner is known and unpresentable: send NOTHING rather than
+        // another tenant's credential. Deliberately not routed through the
+        // `Unresolved` arm below, whose single-bound fallback would present the
+        // default binding for this row — see [`TenantScope::Unbacked`].
+        TenantScope::Unbacked(t) => {
+            warn_once_unbacked_owner(&t);
+            Err(NoCredential::Unbacked { tenant: t })
+        }
         TenantScope::Unresolved => {
             let count = binding_count();
             if count > 1 {
@@ -2974,6 +3322,10 @@ pub enum NoCredential {
     /// binding: [`select_scoped_bearer_lazy`] refuses BEFORE reading any
     /// slot, so no slot state was measured. Not an absence — a refusal.
     UnresolvedOnMultiBound { bindings: usize },
+    /// [`TenantScope::Unbacked`]: the owner is KNOWN and this device holds no
+    /// credential it may present for it, so the resolver presents nothing
+    /// rather than another tenant's token. A refusal, not an absence.
+    Unbacked { tenant: Uuid },
 }
 
 impl std::fmt::Display for NoCredential {
@@ -2998,6 +3350,12 @@ impl std::fmt::Display for NoCredential {
                 f,
                 "no slot read at all — the scope named no tenant on a device holding \
                  {bindings} bindings, so the resolver refused rather than guess"
+            ),
+            NoCredential::Unbacked { tenant } => write!(
+                f,
+                "no slot read at all — the owner {tenant} is known and this device \
+                 cannot present it, so the resolver sends nothing rather than another \
+                 tenant's credential"
             ),
         }
     }
@@ -3106,8 +3464,9 @@ pub fn attach_device_auth(rb: reqwest::RequestBuilder) -> reqwest::RequestBuilde
 /// the second is a cross-tenant write on every route where coord derives
 /// ownership from the verified bearer (`ident.require_tenant()`, which has no
 /// fallback). A caller can no longer spell that ambiguity: it states
-/// [`TenantScope::Device`], [`TenantScope::Owned`] or [`TenantScope::Unresolved`],
-/// and the D2 degrade in [`select_scoped_bearer`] does the rest.
+/// [`TenantScope::Device`], [`TenantScope::Owned`], [`TenantScope::Unresolved`]
+/// or [`TenantScope::Unbacked`], and the D2 degrade in
+/// [`select_scoped_bearer`] does the rest.
 ///
 /// Slot-miss posture is [`device_bearer_for`]'s and is unchanged: never another
 /// tenant's credential — degrade to unauthenticated.
@@ -3160,13 +3519,18 @@ pub fn attach_device_auth_blocking(
 ///
 /// The transport-independent core of [`attach_device_auth_for`] and
 /// [`attach_device_auth_blocking`]. Returns `None` when no credential is held
-/// (unpaired runner, non-default tenant slot miss) or when the D2 degrade
-/// fired (an `Unresolved` scope on a multi-bound device) — the caller then
-/// sends the request unauthenticated, which coord still accepts.
+/// (unpaired runner, non-default tenant slot miss), when the D2 degrade fired
+/// (an `Unresolved` scope on a multi-bound device), or when the scope is
+/// [`TenantScope::Unbacked`] — a KNOWN owner this device cannot present, which
+/// yields no bearer on either device shape. The caller then sends the request
+/// unauthenticated, which coord still accepts.
 ///
 /// The returned token is only ever moved into a request header; it must never
 /// reach a log line or a process argument.
-fn count_and_resolve_bearer(scope: TenantScope) -> Option<String> {
+///
+/// `pub(crate)` so `claim_auth::attach_claim_auth` resolves claim writes
+/// through this same counted core rather than a second, uncounted resolver.
+pub(crate) fn count_and_resolve_bearer(scope: TenantScope) -> Option<String> {
     let total = DATA_PLANE_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let bearer = device_bearer_scoped(scope);
     if bearer.is_some() {
@@ -3386,6 +3750,56 @@ mod tests {
         let _ = fs::remove_file(&storage_path);
         let storage = SecureStorage::with_path(storage_path).unwrap();
         AuthManager::with_storage(storage)
+    }
+
+    /// The structural guard: in a test binary, no `AuthManager` reaches the OS
+    /// keychain unless it was built by `with_storage_force_keychain` — even
+    /// with `QONTINUI_DISABLE_KEYCHAIN` UNSET, which is the state of every
+    /// local `cargo test` run. On a tree without the guard the first
+    /// `keychain_enabled()` assertion is true and this fails; that is the
+    /// leak of 745 `com.qontinui.runner.test.*` entries measured 2026-10-05.
+    /// Plan `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
+    #[test]
+    fn a_test_build_never_reaches_the_keychain_without_the_force_constructor() {
+        // Holds the env lock and restores QONTINUI_DISABLE_KEYCHAIN on drop;
+        // also points the secure-storage dir at a tempdir for `new()`.
+        let _amb = crate::test_env::isolated_ambient();
+        std::env::remove_var("QONTINUI_DISABLE_KEYCHAIN");
+        assert!(
+            keychain_enabled_env(),
+            "precondition: with the variable unset the environment alone would enable the keychain"
+        );
+        assert!(os_keychain_denied_for_this_test_process());
+
+        let plain = create_test_auth_manager("never_reaches_keychain_plain");
+        assert!(
+            !plain.keychain_enabled(),
+            "with_storage must not reach the keychain"
+        );
+        assert!(
+            !AuthManager::new().keychain_enabled(),
+            "new() must not reach the keychain from a test binary"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let forced = AuthManager::with_storage_force_keychain(
+            SecureStorage::with_path(dir.path().join("forced.enc")).unwrap(),
+        );
+        assert!(
+            forced.keychain_enabled(),
+            "the explicit opt-in still reaches it"
+        );
+
+        // Behaviour, not only the predicate: the file store still round-trips
+        // and the keychain read refuses instead of calling keyring.
+        plain
+            .store_tokens("access-never-in-keychain", "refresh-never-in-keychain")
+            .unwrap();
+        assert_eq!(
+            plain.get_access_token().unwrap(),
+            "access-never-in-keychain"
+        );
+        let err = plain.get_access_token_from_keychain().unwrap_err();
+        assert!(err.to_string().contains("keychain disabled"), "{err}");
     }
 
     /// As [`create_test_auth_manager`], but with an explicit `machine.json`
@@ -3998,7 +4412,6 @@ mod bearer_selection_tests {
     #[test]
     fn credential_state_agrees_with_select_device_bearer_on_every_slot_state() {
         let amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         let expired = jwt_for("expired", chrono::Utc::now().timestamp() - 3600);
         let slot_cases: Vec<(&str, Option<String>)> = vec![
             ("usable", Some(live_jwt("slot"))),
@@ -4273,6 +4686,67 @@ mod bearer_selection_tests {
         assert_eq!(slotted.holds(a), Ok(true));
     }
 
+    /// `positively_held` is `set`'s composition read route by route: what a
+    /// readable route holds is held even when another route is unreadable,
+    /// and the unreadable route is named rather than read as an empty set.
+    #[test]
+    fn positively_held_keeps_each_readable_route_and_names_the_unreadable_one() {
+        let mgr = create_test_auth_manager("positively_held_routes");
+        let (a, b, c) = (tenant(0x71), tenant(0x72), tenant(0x73));
+        store_legacy_only(&mgr, &a);
+        let full = HeldDeviceTenants {
+            slots: Ok(vec![b]),
+            ..HeldDeviceTenants::read_with(&mgr, BindingTenantRead::Bound(a))
+        };
+        let (held, unread) = full.positively_held();
+        assert_eq!(held, [a, b].into_iter().collect());
+        assert_eq!(unread, None);
+        assert_eq!(
+            Ok(held),
+            full.set(),
+            "agrees with set() when every route reads"
+        );
+        assert!(!full.positively_held().0.contains(&c));
+
+        // An unreadable slot store keeps the legacy route's tenant and names
+        // the store; an unreadable legacy slot keeps the slots and names it.
+        let no_store = HeldDeviceTenants {
+            slots: Err("locked".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            no_store.positively_held(),
+            (
+                [a].into_iter().collect(),
+                Some(HeldTenantsUnknown::SlotStore("locked".into()))
+            )
+        );
+        let no_legacy = HeldDeviceTenants {
+            legacy_slot: Err("io".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            no_legacy.positively_held(),
+            (
+                [b].into_iter().collect(),
+                Some(HeldTenantsUnknown::LegacySlot("io".into()))
+            )
+        );
+        // An unknown default binding: the slots are still held, the binding
+        // is named.
+        let unknown_default = HeldDeviceTenants {
+            default_binding: BindingTenantRead::Unknown,
+            ..full
+        };
+        assert_eq!(
+            unknown_default.positively_held(),
+            (
+                [b].into_iter().collect(),
+                Some(HeldTenantsUnknown::DefaultBinding)
+            )
+        );
+    }
+
     /// Re-review P2. A CLAIMLESS legacy token is served for the default binding
     /// on a single-binding device whose slot store holds nothing for it, and
     /// refused on a two-binding device; a claim naming another tenant is refused
@@ -4532,8 +5006,6 @@ mod bearer_selection_tests {
     #[test]
     fn select_device_bearer_refuses_a_claimless_token_on_an_unmeasurable_binding_file() {
         let amb = crate::test_env::isolated_ambient();
-        // See the note in the W1 test above: never the real OS keychain.
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         let a = tenant(0xC6);
         let mgr = AuthManager::new();
         let claimless = live_jwt("claimless");
@@ -4592,14 +5064,6 @@ mod bearer_selection_tests {
     #[test]
     fn device_bearer_scoped_degrades_on_a_devices_own_two_binding_file() {
         let amb = crate::test_env::isolated_ambient();
-        // NEVER the real OS credential store. AuthManager::new() keys the
-        // keychain on the fixed real SERVICE_NAME, and store_tokens writes it
-        // unless this is set; isolated_ambient captures the variable but does
-        // not set it, so on a paired Windows box this test would overwrite the
-        // runner's own keychain backup — the documented recovery when the .enc
-        // store will not decrypt. Safe here: the fixture holds env_lock and has
-        // already captured this key for restore.
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         let a = tenant(0xC5);
         let am = AuthManager::new();
         let jwt = live_jwt("default-binding");
@@ -4905,19 +5369,178 @@ mod bearer_selection_tests {
         assert_eq!(TenantScope::Owned(t).declared_tenant(), Some(t));
         assert_eq!(TenantScope::Device.declared_tenant(), None);
         assert_eq!(TenantScope::Unresolved.declared_tenant(), None);
+        assert_eq!(
+            TenantScope::Unbacked(t).declared_tenant(),
+            None,
+            "an unbacked owner is known internally and must never be declared on the wire"
+        );
     }
 
-    /// THE TENANT-POLICY POLL'S SITUATION, as measured on the operator box on
-    /// 2026-09-17: a device bound to several tenants, whose legacy
-    /// `access_token` slot holds the DEFAULT binding's JWT, polling
-    /// `/tenant-policy?tenant_id=<a NON-default tenant>`.
+    /// The reason `Unbacked` is not just `Unresolved`: on a SINGLE-bound device
+    /// `Unresolved` falls back to the default binding's slot, which for a row
+    /// whose owner is known to be someone else is a cross-tenant presentation.
+    /// `Unbacked` presents nothing on both device shapes.
+    #[test]
+    fn unbacked_presents_nothing_where_unresolved_would_present_the_default() {
+        let mgr = create_test_auth_manager("scope_unbacked_presents_nothing");
+        let default_tenant = tenant(0xF1);
+        let other = tenant(0xF2);
+        let default_jwt = live_jwt("default.jwt");
+        mgr.store_tokens(&default_jwt, "").unwrap();
+
+        // Single-bound: this is the arm that used to leak.
+        assert!(
+            select_scoped_bearer(&mgr, TenantScope::Unresolved, Some(default_tenant), 1).is_some(),
+            "control: `Unresolved` on a single-bound device still presents the default slot"
+        );
+        assert_eq!(
+            select_scoped_bearer(&mgr, TenantScope::Unbacked(other), Some(default_tenant), 1),
+            None,
+            "a row owned by `other` must NOT be sent under the default binding's credential"
+        );
+        // Multi-bound: both refuse, for different reasons.
+        assert_eq!(
+            select_scoped_bearer(&mgr, TenantScope::Unbacked(other), Some(default_tenant), 2),
+            None
+        );
+    }
+
+    // ---- the GATE: a declared tenant must be one this device can present ---
+    //
+    // `backed_by` is the single spelling of the rule, and both gated
+    // constructors route through it. The sites that use them write the tenant
+    // into a request body, so an `Owned(t)` with no usable slot would put a
+    // declared tenant on an UNAUTHENTICATED request — rows injected into a
+    // tenant this device cannot present.
+
+    /// The session carrier: bound stays `Owned`, unbacked degrades, and absence
+    /// keeps `for_session`'s meaning rather than becoming `Device`.
+    #[test]
+    fn for_bound_session_is_owned_only_for_a_presentable_tenant() {
+        let bound = tenant(0xE1);
+        let unbound = tenant(0xE2);
+        let holds = |t: &Uuid| *t == bound;
+
+        assert_eq!(
+            TenantScope::for_bound_session(Some(bound), &holds),
+            TenantScope::Owned(bound)
+        );
+        assert_eq!(
+            TenantScope::for_bound_session(Some(unbound), &holds),
+            TenantScope::Unbacked(unbound),
+            "an unbacked session tenant must not reach a body — and must keep naming its \
+             owner internally, so the bearer arm can refuse rather than fall back to the default"
+        );
+        assert_eq!(
+            TenantScope::for_bound_session(Some(unbound), &holds).declared_tenant(),
+            None
+        );
+        assert_eq!(
+            TenantScope::for_bound_session(None, &holds),
+            TenantScope::Unresolved,
+            "absence is still a resolution FAILURE for a session-owned row, never `Device`"
+        );
+    }
+
+    /// The gate is the SAME predicate for both carriers — the property that
+    /// keeps the session path and the device-default path from drifting apart.
+    /// Only the `None` arm may differ, because only absence means different
+    /// things on the two carriers.
+    #[test]
+    fn both_gated_constructors_share_one_gate_and_differ_only_on_absence() {
+        let unbound = tenant(0xE3);
+        let never = |_: &Uuid| false;
+        let always = |_: &Uuid| true;
+
+        assert_eq!(
+            TenantScope::for_bound_session(Some(unbound), &never),
+            TenantScope::for_bound_device_default(Some(unbound), &never),
+            "an unbacked PRESENT tenant degrades identically on both carriers"
+        );
+        assert_eq!(
+            TenantScope::for_bound_session(Some(unbound), &always),
+            TenantScope::for_bound_device_default(Some(unbound), &always),
+        );
+        assert_ne!(
+            TenantScope::for_bound_session(None, &always),
+            TenantScope::for_bound_device_default(None, &always),
+            "absence must keep meaning what each ungated constructor says it means"
+        );
+    }
+
+    /// `backed_by` touches `Owned` and nothing else: neither `Device` nor
+    /// `Unresolved` declares a tenant, so neither has anything to gate — and a
+    /// gate that rewrote `Device` would re-collapse the two absences.
+    #[test]
+    fn backed_by_gates_owned_and_passes_the_other_two_through() {
+        let t = tenant(0xE4);
+        let never = |_: &Uuid| false;
+
+        assert_eq!(
+            TenantScope::Owned(t).backed_by(&never),
+            TenantScope::Unbacked(t)
+        );
+        assert_eq!(TenantScope::Device.backed_by(&never), TenantScope::Device);
+        assert_eq!(
+            TenantScope::Unresolved.backed_by(&never),
+            TenantScope::Unresolved
+        );
+        assert_eq!(
+            TenantScope::Owned(t).backed_by(&|_| true),
+            TenantScope::Owned(t)
+        );
+    }
+
+    /// A legacy-paired device — `paired_user.json` absent, unreadable or
+    /// tenant-less — must still resolve its OWN tenant from the token it holds.
+    ///
+    /// This is what stops the `Unbacked` gate degrading such a box's writes to
+    /// unauthenticated: without the claim rung, `default_binding_tenant()` is
+    /// `None`, so `select_device_bearer` never reaches the legacy slot for a
+    /// named tenant and `device_holds_usable_binding` answers false for every
+    /// tenant, the device's own included.
+    #[test]
+    fn the_slot_claim_rung_reads_the_device_tokens_own_tenant() {
+        let t = tenant(0xF7);
+        // `jwt_with_tenant` is this module's own helper for exactly this shape,
+        // and `jwt_tenant_claim` is the decoder rung 2 reuses — no second copy.
+        let live = chrono::Utc::now().timestamp() + 3 * 60 * 60;
+        assert_eq!(jwt_tenant_claim(&jwt_with_tenant(&t, live)), Some(t));
+
+        // A token with no such claim, a non-JWT, and an empty string are all
+        // "no answer" — never a guess.
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+        let no_claim = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"x"}"#);
+        assert_eq!(
+            jwt_tenant_claim(&format!("{header}.{no_claim}.sig")),
+            None,
+            "a token that names no tenant must not resolve one"
+        );
+        assert_eq!(jwt_tenant_claim("not.a.jwt"), None);
+        assert_eq!(jwt_tenant_claim(""), None);
+
+        // And the rung cannot manufacture a binding from a DEAD credential:
+        // the claim still reads, but the bearer path rejects the token, so the
+        // gate stays closed. That asymmetry is what keeps the fallback from
+        // being a way around `slot_jwt_is_usable`.
+        let expired = jwt_with_tenant(&t, chrono::Utc::now().timestamp() - 60 * 60);
+        assert_eq!(jwt_tenant_claim(&expired), Some(t));
+        assert!(
+            !slot_jwt_is_usable(&expired),
+            "an expired token yields a claim but never a usable slot"
+        );
+    }
+
+    /// A tenant-STATING read on a multi-bound device — first measured on the
+    /// operator box on 2026-09-17 for the (since deleted) tenant-policy poll,
+    /// and still the situation of every `coord_get_for(.., Owned(t))` caller
+    /// (`commands/fleet_sessions.rs`, `mcp/continuation_verdict.rs`): the
+    /// legacy `access_token` slot holds the DEFAULT binding's JWT while the
+    /// request names a NON-default tenant.
     ///
     /// `Device` — what the defaulting `coord_get` wrapper asserts — hands back
     /// the default binding's credential, so the request names one tenant and
-    /// carries another's. Coord's `sessions::get_tenant_policy` requires those
-    /// to be EQUAL, so it answers `403 auth_required` — the same body an
-    /// unauthenticated caller gets, which is why the runner read it for months
-    /// as "not paired yet" and advised a pairing flow it cannot reach.
+    /// carries another's; a route that requires those to be EQUAL refuses it.
     ///
     /// `Owned(queried)` is the fix, and this pins BOTH of its arms: the hit
     /// presents the queried tenant's own slot, and the MISS presents NOTHING
@@ -4929,8 +5552,8 @@ mod bearer_selection_tests {
     /// `2026-09-17-device-holds-one-credential-slot-so-a-session-cannot-work-a-bound-tenant`
     /// P3.
     #[test]
-    fn the_tenant_policy_polls_scope_diverges_from_the_default_slot() {
-        let mgr = create_test_auth_manager("scope_tenant_policy_poll");
+    fn an_owned_scope_diverges_from_the_default_slot() {
+        let mgr = create_test_auth_manager("scope_owned_vs_default");
         let default_tenant = tenant(0xD1);
         let default_jwt = live_jwt("default.binding.jwt");
         mgr.store_tokens(&default_jwt, "").unwrap();
@@ -4948,7 +5571,7 @@ mod bearer_selection_tests {
             "TenantScope::Device presents the legacy/default slot regardless of the query"
         );
 
-        // The poll's scope: the credential for the tenant being asked about.
+        // The owned scope: the credential for the tenant being asked about.
         assert_eq!(
             select_scoped_bearer(&mgr, TenantScope::Owned(held), Some(default_tenant), 3)
                 .as_deref(),
@@ -5007,9 +5630,13 @@ mod bearer_selection_tests {
 
     // ---- `or_device_default` — D2's rule applied to a DECLARED tenant ------
     //
-    // Phase 6. The only caller is a site that already puts the device default
-    // on the wire (`fs_backstop`'s `CanonicalDriftRequest.tenant_id`), so the
-    // question these cover is not "which slot" but "what does the row say".
+    // Phase 6. Every caller is a site that already puts the device default on
+    // the wire — `fs_backstop`'s `CanonicalDriftRequest.tenant_id`, and (since
+    // the session-tenant gate) `coord_sync`'s `commit_report` header and its
+    // `POST /sessions` create body — so the question these cover is not "which
+    // slot" but "what does the row say". The two coord_sync callers are on a
+    // session-create path, where coord freezes the declared tenant for the
+    // session's life; that is why the `false` predicate arms below matter.
 
     #[test]
     fn or_device_default_never_declares_a_default_this_device_cannot_present() {
@@ -5017,9 +5644,11 @@ mod bearer_selection_tests {
         let s = TenantScope::Unresolved.or_device_default_with_count(Some(a), 1, &|_| false);
         assert_eq!(
             s,
-            TenantScope::Unresolved,
-            "a machine.json default with no usable slot must not become a declared \
-             body tenant the bearer cannot back"
+            TenantScope::Unbacked(a),
+            "a machine.json default with no usable slot must not become a declared body \
+             tenant the bearer cannot back — and `Unbacked` is strictly stronger than the \
+             `Unresolved` this once returned: it also stops the single-bound arm presenting \
+             the default slot for a row whose owner is known to be someone else"
         );
         assert_eq!(s.declared_tenant(), None);
     }
@@ -5205,10 +5834,6 @@ mod bearer_selection_tests {
         // ambient pins it to a device stating ONE binding, the shape where the
         // legacy fallback is admissible at all.
         let amb = crate::test_env::isolated_ambient();
-        // NEVER the real OS credential store: `store_tokens` writes the
-        // keychain unless this is set, and `isolated_ambient` captures the key
-        // for restore without setting it.
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         let expired = jwt_for("expired", chrono::Utc::now().timestamp() - 3600);
         let slot_cases: Vec<(&str, Option<String>)> = vec![
             ("usable", Some(live_jwt("slot"))),

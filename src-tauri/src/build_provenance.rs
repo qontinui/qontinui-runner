@@ -93,16 +93,28 @@ fn lifecycle_line_from(profile_dir: &str, opt_level: &str, debug_assertions: boo
     )
 }
 
-fn provenance_from(
-    git_sha: &str,
-    git_dirty: &str,
-    tree_hash: &str,
-    rust_src_hash: &str,
-    frontend_src_hash: &str,
-    halves_agree: &str,
-    build_id: &str,
-    build: Value,
-) -> Value {
+/// The raw stamps behind a `/health` `provenance` block, named so the six
+/// same-typed strings cannot be passed in the wrong order.
+struct Stamps<'a> {
+    git_sha: &'a str,
+    git_dirty: &'a str,
+    tree_hash: &'a str,
+    rust_src_hash: &'a str,
+    frontend_src_hash: &'a str,
+    halves_agree: &'a str,
+    build_id: &'a str,
+}
+
+fn provenance_from(stamps: Stamps<'_>, build: Value) -> Value {
+    let Stamps {
+        git_sha,
+        git_dirty,
+        tree_hash,
+        rust_src_hash,
+        frontend_src_hash,
+        halves_agree,
+        build_id,
+    } = stamps;
     json!({
         "gitSha": git_sha,
         // gitDirty, treeHash and rustSrcHash are as of the LAST build-script
@@ -154,15 +166,40 @@ pub fn lifecycle_line() -> String {
 /// The `/health` `provenance` block for THIS binary.
 pub fn health_json() -> Value {
     provenance_from(
-        env!("QONTINUI_GIT_SHA"),
-        env!("QONTINUI_GIT_DIRTY"),
-        env!("QONTINUI_TREE_HASH"),
-        env!("QONTINUI_RUST_SRC_HASH"),
-        env!("QONTINUI_FRONTEND_SRC_HASH"),
-        env!("QONTINUI_HALVES_AGREE"),
-        env!("RUNNER_BUILD_ID"),
+        Stamps {
+            git_sha: env!("QONTINUI_GIT_SHA"),
+            git_dirty: env!("QONTINUI_GIT_DIRTY"),
+            tree_hash: env!("QONTINUI_TREE_HASH"),
+            rust_src_hash: env!("QONTINUI_RUST_SRC_HASH"),
+            frontend_src_hash: env!("QONTINUI_FRONTEND_SRC_HASH"),
+            halves_agree: env!("QONTINUI_HALVES_AGREE"),
+            build_id: env!("RUNNER_BUILD_ID"),
+        },
         build_json(),
     )
+}
+
+/// The `qontinui-runner --provenance` object: this binary's own identity,
+/// read from the same compile-time stamps `/health` serves, so a caller that
+/// runs a CANDIDATE binary learns what that binary was built from without
+/// trusting any sidecar next to it (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+/// D3.1: "the binary cannot lie about itself").
+///
+/// `gitDirty` is three-valued exactly as on `/health`: `null` means the build
+/// script could not measure it, which an upgrade preflight reads as UNKNOWN,
+/// never as clean.
+pub fn self_provenance_json() -> Value {
+    self_provenance_from(&health_json(), build_profile_json())
+}
+
+fn self_provenance_from(health: &Value, build_profile: Value) -> Value {
+    json!({
+        "gitSha": health["gitSha"].clone(),
+        "gitDirty": health["gitDirty"].clone(),
+        "buildId": health["buildId"].clone(),
+        "buildProfile": build_profile,
+    })
 }
 
 #[cfg(test)]
@@ -170,15 +207,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn self_provenance_carries_the_health_identity_and_keeps_unknown_dirty_null() {
+        let health = provenance_from(
+            Stamps {
+                git_sha: "abc123def456",
+                git_dirty: "unknown",
+                tree_hash: "t",
+                rust_src_hash: "r",
+                frontend_src_hash: "f",
+                halves_agree: "true",
+                build_id: "abc123def-1",
+            },
+            build_from("release-checked", "3", true),
+        );
+        let p = self_provenance_from(&health, Value::String("release-checked".into()));
+        assert_eq!(p["gitSha"], "abc123def456");
+        assert_eq!(p["gitDirty"], Value::Null);
+        assert_eq!(p["buildId"], "abc123def-1");
+        assert_eq!(p["buildProfile"], "release-checked");
+        assert_eq!(p.as_object().map(|o| o.len()), Some(4));
+        // The live binary's own object carries the same four keys.
+        let live = self_provenance_json();
+        for k in ["gitSha", "gitDirty", "buildId", "buildProfile"] {
+            assert!(live.get(k).is_some(), "missing {k}");
+        }
+    }
+
+    #[test]
     fn unknown_stamps_surface_as_null_never_as_agree_or_clean() {
         let p = provenance_from(
-            "abc",
-            "unknown",
-            "unknown",
-            "unknown",
-            "unknown",
-            "unknown",
-            "unstamped-abc",
+            Stamps {
+                git_sha: "abc",
+                git_dirty: "unknown",
+                tree_hash: "unknown",
+                rust_src_hash: "unknown",
+                frontend_src_hash: "unknown",
+                halves_agree: "unknown",
+                build_id: "unstamped-abc",
+            },
             build_from("unknown", "unknown", false),
         );
         assert_eq!(p["gitDirty"], Value::Null);
@@ -192,13 +258,15 @@ mod tests {
     #[test]
     fn measured_stamps_pass_through() {
         let p = provenance_from(
-            "abc",
-            "true",
-            "t1",
-            "r1",
-            "f1",
-            "false",
-            "abc-1",
+            Stamps {
+                git_sha: "abc",
+                git_dirty: "true",
+                tree_hash: "t1",
+                rust_src_hash: "r1",
+                frontend_src_hash: "f1",
+                halves_agree: "false",
+                build_id: "abc-1",
+            },
             build_from("debug", "0", true),
         );
         assert_eq!(p["build"]["profile"], "debug");

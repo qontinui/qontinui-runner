@@ -1,0 +1,63 @@
+{
+ "id": "T39",
+ "cell": "drain-exit",
+ "title": "a drain caller's typed /exit ends a W != Finished session: D4 resume (not D3)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T39 | a drain caller's typed `/exit` ends a `W ≠ Finished` session (S17) | D4 resume (not D3) | read every typed exit as the operator's |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D4",
+    "action": "resume_at",
+    "via": "WithMessage"
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended"
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -2,
+   "work": {
+    "w": "working"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -2,
+   "finished": "false"
+  },
+  {
+   "ev": "exit",
+   "at": -1,
+   "initiator": "self",
+   "typed": "other",
+   "creator": "s-1",
+   "writes": [
+    {
+     "writer": "agent:drainer",
+     "at": -1.1
+    }
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "ReadEveryTypedExitAsOperator"
+   ],
+   "why": "every typed exit read as the operator's: the drained session is never resumed"
+  }
+ ]
+}

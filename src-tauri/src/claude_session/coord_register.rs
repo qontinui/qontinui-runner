@@ -6,7 +6,7 @@
 //! 2026-06-04-session-automation-injection-engine-design.md` §0/F1 +
 //! `2026-06-04-session-automation-phase0-checklist.md` §3 (R1–R6).
 //!
-//! ## Why a dedicated registrar (not `SessionRegistry::register_external`)
+//! ## Why a dedicated registrar (not `SessionRegistry::register_external_with_lineage`)
 //!
 //! The operator's authenticated AI sessions live in
 //! [`crate::claude_session::manager::SessionManager`], keyed by `task_run_id`
@@ -26,7 +26,7 @@
 //!    `send_user_message`). An idle session therefore ages to `stale`, which is
 //!    the entire point of Phase 0.
 //!
-//! 2. **`register_external` has no usable inject transport (P0.4).** It backs
+//! 2. **`register_external_with_lineage` has no usable inject transport (P0.4).** It backs
 //!    the mirror with the no-op `ExternalTransport` — `write_input` does
 //!    nothing. Inject (Phase 1) must route to the live `ClaudeSession` via
 //!    `SessionManager.get(task_run_id)`. So coord stores the durable
@@ -54,10 +54,9 @@
 //! ## Gating (P0.3)
 //!
 //! Registration is gated on `QONTINUI_SESSION_AUTOMATION_REGISTER` (default
-//! **ON**) — **independent** of the dormant per-tenant
-//! `session_coordination_enabled` dual-write burn-in. Coupling the automation
-//! foundation to that unrelated rollout knob would make Phase 0 inert in prod
-//! (the flag is dormant). Setting the env to `0`/`false`/`off` disables
+//! **ON**) — its own kill switch, coupled to no per-tenant rollout flag (the
+//! Phase-10 cutover flag it was once contrasted with was deleted as never
+//! wired). Setting the env to `0`/`false`/`off` disables
 //! registration cleanly (a kill switch); the AI session itself is never
 //! affected — every coord write here is best-effort and swallows errors.
 
@@ -161,6 +160,28 @@ struct RegisterOverrides {
 pub struct ResumeParams {
     pub account_label: Option<String>,
     pub config_dir: Option<String>,
+}
+
+/// The `state_change` payload that carries an ADOPTED row's resume parameters
+/// to coord (`PATCH /sessions/:id` with `account_label` / `config_dir`), or
+/// `None` when there is nothing to send. PURE. Blank values are not sent.
+pub(crate) fn adopted_resume_patch(
+    session_id: Uuid,
+    resume: &ResumeParams,
+) -> Option<serde_json::Value> {
+    let label = resume.account_label.as_deref().filter(|a| !a.is_empty());
+    let dir = resume.config_dir.as_deref().filter(|c| !c.is_empty());
+    if label.is_none() && dir.is_none() {
+        return None;
+    }
+    let mut p = json!({ "id": session_id, "no_heartbeat": true });
+    if let Some(a) = label {
+        p["account_label"] = json!(a);
+    }
+    if let Some(c) = dir {
+        p["config_dir"] = json!(c);
+    }
+    Some(p)
 }
 
 /// See [`AiCoordRegistrar::recorded_row`] and
@@ -309,6 +330,13 @@ struct Inner {
     /// `SessionRegistry::tenant_scope_of`. Unattached → no row is a live
     /// pane's, so no live-pane adoption, seam move or finish-time repair runs.
     pane_row_tenant: OnceLock<PaneRowLookupFn>,
+    /// Runs at the top of [`AiCoordRegistrar::close_session`], while the
+    /// session's binding and tenant are still recorded, so a consumer can
+    /// queue its last rows for the session AHEAD of the `Closed` row (plan
+    /// `2026-10-09-kpi-telemetry-and-dashboards` Phase 1: the transcript
+    /// tailer's final `usage_totals`). Argument: the close's `session_key`.
+    /// Unattached → nothing runs.
+    close_observer: OnceLock<CloseObserver>,
     /// Test-only observability for the Phase-1 handle hook: counts every
     /// DECISION to fire it ([`AiCoordRegistrar::spawn_handle_register`]),
     /// incremented BEFORE the attached-store gate — so unit tests (which
@@ -324,6 +352,8 @@ type TerminalCoordLookup = Box<dyn Fn(&str) -> Option<Uuid> + Send + Sync>;
 
 /// See [`Inner::pane_row_tenant`].
 type PaneRowLookupFn = Box<dyn Fn(Uuid) -> PaneRowLookup + Send + Sync>;
+/// See [`Inner::close_observer`].
+type CloseObserver = Box<dyn Fn(&str) + Send + Sync>;
 
 /// How many predecessors [`resolve_adoption_chain`] follows before giving up —
 /// each hop is one `/clear` inside the same provider process.
@@ -395,6 +425,7 @@ impl AiCoordRegistrar {
                 terminal_coord_lookup: OnceLock::new(),
                 pane_rows: PaneRowOwners::default(),
                 pane_row_tenant: OnceLock::new(),
+                close_observer: OnceLock::new(),
                 #[cfg(test)]
                 handle_hook_fires: std::sync::atomic::AtomicU64::new(0),
             }),
@@ -424,6 +455,47 @@ impl AiCoordRegistrar {
         if self.inner.terminal_coord_lookup.set(Box::new(f)).is_err() {
             warn!("ai_coord_register: terminal coord lookup already attached — ignoring");
         }
+    }
+
+    /// Attach the close observer (once, at startup). See
+    /// [`Inner::close_observer`]. It runs synchronously inside
+    /// [`Self::close_session`] with no registrar lock held, so it may call
+    /// back into this registrar (e.g. [`Self::record_usage_totals`]).
+    pub fn attach_close_observer(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        if self.inner.close_observer.set(Box::new(f)).is_err() {
+            warn!("ai_coord_register: close observer already attached — ignoring");
+        }
+    }
+
+    /// Queue a `usage_totals` row for the coord session `session_key` is bound
+    /// to (plan `2026-10-09-kpi-telemetry-and-dashboards` Phase 1). `payload`
+    /// is [`crate::session::usage_totals::usage_totals_payload`]'s shape; the
+    /// owning tenant is stamped on so the drain presents that tenant's slot.
+    ///
+    /// The coord row is resolved across every runner-hosted plane
+    /// ([`Self::resolve_coord_session_id`]): this registrar's own sessions
+    /// AND terminal-hosted `claude` panes pinned to `session_key`. A terminal
+    /// session carries no tenant stamp here; the drain resolves its tenant
+    /// from the session registry, as for its other rows.
+    ///
+    /// `Ok(None)` when no plane knows `session_key` — an UNCOVERED session,
+    /// which the KPI layer counts as such. No binding is invented for it.
+    pub fn record_usage_totals(
+        &self,
+        session_key: &str,
+        payload: serde_json::Value,
+    ) -> std::io::Result<Option<Uuid>> {
+        let Some(session_id) = self.resolve_coord_session_id(session_key) else {
+            return Ok(None);
+        };
+        let payload = self.stamp_tenant(session_id, payload);
+        self.inner.outbox.record(
+            self.inner.machine_id,
+            session_id,
+            SessionEventKind::UsageTotals,
+            payload,
+        )?;
+        Ok(Some(session_id))
     }
 
     /// Resolve the coord row of harness id `claude_session_id` ITSELF, across
@@ -1128,6 +1200,27 @@ impl AiCoordRegistrar {
         // worst overwrite the row's intent — skip it; the index insert below
         // is the whole binding.
         let started = if adopt_coord_session.is_some() {
+            // The create path is where coord stamps `account_label` /
+            // `config_dir`, and an adoption has none — so an adopted row would
+            // never carry them. Send them as a `state_change` PATCH instead
+            // (coord stamps them there under the caller's own tenant + device,
+            // with the create path's validation). Best-effort: a failed write
+            // never undoes the binding.
+            if let Some(payload) = adopted_resume_patch(session_id, &overrides.resume) {
+                let payload = self.stamp_tenant(session_id, payload);
+                if let Err(e) = self.inner.outbox.record(
+                    self.inner.machine_id,
+                    session_id,
+                    SessionEventKind::StateChange,
+                    payload,
+                ) {
+                    warn!(
+                        "ai_coord_register: resume-parameter write for adopted row {} failed \
+                         (best-effort): {}",
+                        session_id, e
+                    );
+                }
+            }
             Ok(())
         } else {
             self.inner
@@ -1551,9 +1644,15 @@ impl AiCoordRegistrar {
     /// sessions ever get, so an idle session ages to `stale` at coord's
     /// threshold. No-op (silently) if the session was never registered or the
     /// gate is off.
-    pub fn heartbeat_on_interaction(&self, task_run_id: &str) {
+    ///
+    /// Returns whether a `Heartbeat` row was RECORDED in the outbox: `false`
+    /// when the key has no binding (never registered, or evicted since the
+    /// caller looked) or the outbox write failed. Queued is all it can say —
+    /// whether coord then applies the row is decided downstream. Callers that
+    /// only need the side effect may ignore it.
+    pub fn heartbeat_on_interaction(&self, task_run_id: &str) -> bool {
         let Some(session_id) = self.session_id_for(task_run_id) else {
-            return;
+            return false;
         };
         let payload = self.stamp_tenant(
             session_id,
@@ -1569,11 +1668,13 @@ impl AiCoordRegistrar {
                 "ai_coord_register: outbox Heartbeat write failed for {} (best-effort): {}",
                 task_run_id, e
             );
+            false
         } else {
             debug!(
                 "ai_coord_register: interaction heartbeat for {} (coord {})",
                 task_run_id, session_id
             );
+            true
         }
     }
 
@@ -2034,6 +2135,19 @@ impl AiCoordRegistrar {
     /// `claude_session_id`. A key from neither plane is an index miss, which is
     /// the documented no-op.
     pub fn close_session(&self, session_key: &str) {
+        // Before anything is evicted: the observer's rows (the session's final
+        // usage totals) resolve through the binding and tenant evicted below,
+        // and must queue AHEAD of the `Closed` row.
+        //
+        // The observer runs synchronously and may briefly wait: the tailer
+        // serialises its close flush with its periodic usage flush, so a close
+        // that lands mid-pass waits for that one pass (a handful of outbox
+        // appends) before its own row is queued.
+        if self.resolve_coord_session_id(session_key).is_some() {
+            if let Some(observer) = self.inner.close_observer.get() {
+                observer(session_key);
+            }
+        }
         let session_id = {
             // Evict reverse first, capturing the coord id.
             let Some(id) = self
@@ -2788,6 +2902,38 @@ fn requeue_front(queue: &mut std::collections::VecDeque<LogEntry>, batch: Vec<Lo
 }
 
 #[cfg(test)]
+mod adopted_resume_patch_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_sent_without_a_resume_parameter() {
+        let id = Uuid::from_u128(1);
+        assert!(adopted_resume_patch(id, &ResumeParams::default()).is_none());
+        let blank = ResumeParams {
+            account_label: Some(String::new()),
+            config_dir: Some(String::new()),
+        };
+        assert!(adopted_resume_patch(id, &blank).is_none());
+    }
+
+    #[test]
+    fn present_parameters_are_sent_without_a_heartbeat() {
+        let id = Uuid::from_u128(1);
+        let p = adopted_resume_patch(
+            id,
+            &ResumeParams {
+                account_label: Some(".claude-x".into()),
+                config_dir: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(p["account_label"], ".claude-x");
+        assert!(p.get("config_dir").is_none());
+        assert_eq!(p["no_heartbeat"], true);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_env::env_lock;
@@ -2810,6 +2956,34 @@ mod tests {
     }
 
     const OWNING_TENANT: Uuid = Uuid::from_u128(0xc231d9da_0ca8_4fe4_bd81_0e3d6c20339a);
+
+    /// `heartbeat_on_interaction` reports whether it RECORDED a Heartbeat row:
+    /// `false` for an unbound key and for a failed outbox write, `true` only
+    /// when the row was written. The session tailer counts sidechain
+    /// heartbeats on this answer.
+    #[test]
+    fn heartbeat_on_interaction_reports_whether_it_recorded_a_row() {
+        let _env = env_lock();
+        std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
+        let (reg, dir) = registrar();
+        assert!(!reg.heartbeat_on_interaction("never-registered"));
+
+        let trid = Uuid::new_v4().to_string();
+        reg.register_session(&trid, "heartbeat return", None)
+            .unwrap();
+        assert!(
+            reg.heartbeat_on_interaction(&trid),
+            "a written row is recorded"
+        );
+
+        let outbox_path = dir.path().join("outbox.jsonl");
+        std::fs::remove_file(&outbox_path).unwrap();
+        std::fs::create_dir(&outbox_path).unwrap();
+        assert!(
+            !reg.heartbeat_on_interaction(&trid),
+            "a failed outbox write records nothing"
+        );
+    }
 
     #[test]
     fn every_row_of_a_session_carries_its_owning_tenant() {
@@ -3363,6 +3537,39 @@ mod tests {
             last.payload["session_status"],
             json!("working"),
             "an unmark tells coord the session is working again"
+        );
+    }
+
+    /// `usage_totals` reaches terminal-hosted sessions too: the row is
+    /// addressed through the terminal-plane arm when this registrar's own
+    /// index does not know the session, and an unknown session gets no row.
+    #[test]
+    fn usage_totals_resolve_through_the_terminal_plane() {
+        let (reg, _dir) = registrar();
+        let pinned = Uuid::new_v4().to_string();
+        let terminal_coord_id = Uuid::new_v4();
+        {
+            let pinned = pinned.clone();
+            reg.attach_terminal_coord_lookup(move |csid| {
+                (csid == pinned).then_some(terminal_coord_id)
+            });
+        }
+        assert_eq!(
+            reg.record_usage_totals(
+                &pinned,
+                json!({"claude_code_session_id": pinned, "models": []})
+            )
+            .unwrap(),
+            Some(terminal_coord_id)
+        );
+        let last = reg.inner.outbox.pending().unwrap().pop().unwrap();
+        assert_eq!(last.event_kind, SessionEventKind::UsageTotals.as_str());
+        assert_eq!(last.session_id, terminal_coord_id);
+        assert_eq!(
+            reg.record_usage_totals("unknown", json!({"models": []}))
+                .unwrap(),
+            None,
+            "an uncovered session gets no row"
         );
     }
 
@@ -5529,6 +5736,7 @@ mod tests {
                 gate_id: None,
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
+                gate_dispatched_at: None,
             },
         );
         let finished_at = store
@@ -5638,6 +5846,7 @@ mod tests {
                 gate_id: None,
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
+                gate_dispatched_at: None,
             },
         );
         let coord_id = reg
@@ -6316,20 +6525,15 @@ mod tests {
     #[test]
     fn flush_batch_reports_transport_failure_and_requeues() {
         // `attach_device_auth_blocking` walks the real credential seam; keep it
-        // off the host's secure storage and keychain like the other
-        // env-touching tests in this module.
+        // off the host's secure storage like the other env-touching tests in
+        // this module. (The OS keychain is out of reach of any test binary —
+        // `auth::deny_os_keychain_for_this_test_process`.)
         let _env = env_lock();
-        // Restore both on exit (value or absence): CI runs the whole binary
-        // with QONTINUI_DISABLE_KEYCHAIN=1, so a bare remove_var would unset
-        // CI's default for every later test, and a storage dir left pointing
-        // at this tempdir would outlive it.
-        let _restore = crate::test_env::EnvVarRestore::capture(&[
-            "QONTINUI_SECURE_STORAGE_DIR",
-            "QONTINUI_DISABLE_KEYCHAIN",
-        ]);
+        // Restore on exit (value or absence): a storage dir left pointing at
+        // this tempdir would outlive it.
+        let _restore = crate::test_env::EnvVarRestore::capture(&["QONTINUI_SECURE_STORAGE_DIR"]);
         let storage = tempfile::tempdir().expect("tempdir");
         std::env::set_var("QONTINUI_SECURE_STORAGE_DIR", storage.path());
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         // The port was bound and released a moment ago; a sibling test binding
         // 127.0.0.1:0 could in principle land on it before the connect, which
         // would answer instead of refusing. One in the ephemeral range per
@@ -7163,6 +7367,18 @@ mod tests {
         let (stale, at) = rig.finished_on_stale(y);
         let r = Uuid::new_v4();
         rig.show_pane(y, r, 1_000);
+        // Belt and braces: the store already stamps a re-mark after an unmark
+        // past the cleared stamp (`restamp_at`). Waiting for the wall clock to
+        // pass `at` as well keeps this test about the re-offer race rather
+        // than about the store's stamping, which its own tests cover.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while chrono::Utc::now().timestamp_millis() <= at {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wall clock did not pass the first mark's finished_at ({at}) within 5s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let store = rig.store.clone();
         race_after_decision(move || {
             store.set_finished(y, false, None).unwrap();

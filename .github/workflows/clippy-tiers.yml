@@ -52,8 +52,11 @@ jobs:
   # `--all-targets` compiles #[cfg(test)] modules too, surfacing warn-tier rot
   # loudly once a day
   # (and on-demand via workflow_dispatch) without gating any PR. It is allowed to
-  # fail on its own to make rot visible; it is NOT a required check and blocks
-  # nothing. Runs on schedule/manual only.
+  # fail on its own to make rot visible. It is NOT REQUIRED BY GITHUB, but that
+  # is not what keeps it from holding a PR: coord's CI rollup is red on ANY red
+  # check on a PR head, required or not (see `clippy-diff` below). On a pull
+  # request this job's `if:` skips it, and coord counts a `skipped` row as
+  # passing; it never runs on a merge candidate.
   clippy-nightly-unscoped:
     name: Clippy nightly (unscoped, all-targets)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -204,10 +207,14 @@ jobs:
   # lint added in #[cfg(test)] code gets no annotation here (ci.yml's
   # `clippy-windows` prints it without blocking, and fails on deny-tier ones).
   #
-  # ADVISORY / NOT A REQUIRED CHECK — do NOT add to required-status-checks or
-  # branch protection. Promote to required only after burn-in (plan Phase 2).
-  # Being non-required guarantees it cannot wedge the coord merge train even if
-  # reviewdog misbehaves.
+  # NOT REQUIRED BY GITHUB; COORD STILL HOLDS ON IT. Do NOT add it to
+  # required-status-checks or branch protection; promote it to required only
+  # after burn-in (plan Phase 2). Being non-required does NOT keep it from
+  # wedging the coord merge train: any red check on a PR head, required or not,
+  # makes coord's CI rollup red, so coord will not admit the PR until this check
+  # passes, or until an operator attests coord's advisory-CI override for that
+  # head. A reviewdog setup failure holds a PR exactly as a lint finding does
+  # (the retried failure classes below record one that parked #3025 ~45 h).
   #
   # NOT LIVE-VERIFIED at authoring time: reviewdog's clippy errorformat +
   # diff_context behavior on this Tauri crate — treat the first live PR run as
@@ -223,7 +230,7 @@ jobs:
       checks: write
 
     # Every step before the `clippy` (reviewdog) step needs an `id`, a matching
-    # `O_*` env entry and a `pick` line in the final "Declare a setup death"
+    # `O_*` env entry and a `row` line in the final "Declare a setup death"
     # step -- a setup step without them fails silently (no annotation).
     steps:
       - name: Checkout
@@ -268,11 +275,41 @@ jobs:
       # `check-runs/<id>`, wording checked against v0.21.2 (the version
       # qontinui-coord's ci.yml pins). Re-check that wording, and
       # complete-orphaned-check-runs.sh's markers, on any bump.
+      #
+      # Fetched by version AND sha256 rather than through
+      # reviewdog/action-setup, which checks only the checksums.txt fetched from the
+      # same release as the asset -- no digest pinned in this repo
+      # (plan 2026-12-07-ci-scanners-and-host-sccache-pins-move-under-the-fetch-pin-manifest,
+      # Phase 2). The sha256 is the release asset's own digest; on a bump take
+      # the new one from that release's checksums.txt, never from a copy. The
+      # asset is Linux x86_64 only (this job runs on ubuntu-22.04), so any
+      # other host fails here -- a setup death the step below declares --
+      # rather than running a wrong binary. The step keeps its id: the
+      # setup-death step reads steps.setup_reviewdog.outcome.
       - name: Setup reviewdog
         id: setup_reviewdog
-        uses: reviewdog/action-setup@d8a7baabd7f3e8544ee4dbde3ee41d0011c3a93f # v1
-        with:
-          reviewdog_version: v0.21.2
+        env:
+          REVIEWDOG_VERSION: "0.21.2"
+          REVIEWDOG_SHA256: "30413aa3c7443e9c3c157fe5766cad40e3bb39a32e210ee69b710a8d5c4b8e51"
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="$(uname -s)/$(uname -m)"
+          if [[ "$host" != "Linux/x86_64" ]]; then
+            echo "::error title=reviewdog not installed::host is ${host}, but the pinned reviewdog asset is Linux_x86_64 only"
+            exit 1
+          fi
+          dir="${RUNNER_TEMP}/reviewdog-bin"
+          tgz="${dir}/reviewdog.tar.gz"
+          url="https://github.com/reviewdog/reviewdog/releases/download/v${REVIEWDOG_VERSION}/reviewdog_${REVIEWDOG_VERSION}_Linux_x86_64.tar.gz"
+          rm -rf -- "$dir"
+          mkdir -p -- "$dir"
+          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 60 --retry 5 --retry-delay 5 --retry-max-time 120 --retry-all-errors -o "$tgz" "$url"
+          printf '%s  %s\n' "$REVIEWDOG_SHA256" "$tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$dir" reviewdog
+          rm -f -- "$tgz"
+          "${dir}/reviewdog" -version
+          echo "$dir" >> "$GITHUB_PATH"
 
       # Bounded against a job-time apt hang — see the rationale on the same
       # step in .github/workflows/ci.yml.
@@ -345,37 +382,75 @@ jobs:
 
       - name: Clippy diff-scoped via reviewdog
         id: clippy
-        # Capture clippy JSON to a file first so cargo's non-zero exit (a deny
-        # lint) does NOT abort the step under `set -eo pipefail` before
+        # Capture clippy's diagnostics to a file first so cargo's non-zero exit
+        # (a deny lint) does NOT abort the step under `set -eo pipefail` before
         # reviewdog runs — reviewdog owns the pass/fail decision here, scoped to
         # the diff. `-filter-mode=diff_context` = fail only on findings on
         # changed lines; `-fail-on-error=true` makes those diff findings fail
         # THIS (advisory, non-required) check only.
         #
-        # reviewdog's exit 1 is ALSO what it returns when it fails to create or
-        # post its check run, and GitHub has answered the PATCH of a run created
-        # seconds earlier with `404 Not Found` (job 135103311891 of run
-        # 44389597385 on qontinui-runner#3025, coord finding
-        # 2f3d3b96-7bd6-420e-aff3-f20d29544b74; c58cd00f-7651-4dde-bd3d-d69fcc59f291
-        # on qontinui-coord#4159). That red parked #3025 ~45 h exactly as a
-        # lint finding would. So reviewdog runs through `rso_run_retrying`,
-        # which re-runs it from the same clippy-report.json (no recompile) when
-        # an attempt fails AND its stderr says it did not finish its run (the
-        # completion step's own markers), at most twice, 5 s then 10 s apart.
-        # A findings exit has no such line and is never retried. Whenever a
-        # retry happens, a `retry outcome:` notice in this job's annotations
-        # says whether it recovered (the measure of whether retrying helps
-        # against GitHub's lag at all). When every
-        # attempt still fails to post, the job stays red -- reviewdog's last
-        # rc -- and says, in the `(not a verdict on this PR)` phrase coord's
-        # repair classifier (author_feedback.rs is_no_verdict_annotation)
-        # matches, that this red is GitHub's, not the diff's.
+        # The capture is `--message-format=short` on cargo's STDERR, because
+        # `-f=clippy` is reviewdog's errorformat `%f:%l:%c: %m`
+        # (reviewdog/errorformat fmts/rust.go), the short format's shape,
+        # anchored at the line start. Until 2026-11-22 this step fed it
+        # `--message-format=json` on stdout, no line of which has that shape,
+        # so reviewdog parsed ZERO diagnostics on every PR and this lint
+        # inspected nothing (plan
+        # 2026-11-22-reviewdog-diff-and-parse-infra-exits-read-as-lint-findings,
+        # Phase 0). `-q` keeps cargo's progress lines out of the capture;
+        # its `generated N warnings` summaries match no errorformat line and
+        # are skipped. Nothing else in this job reads the capture, so clippy
+        # runs once, in the format reviewdog reads. The format alone is not
+        # enough: cargo's paths are WORKSPACE-root-relative (src-tauri/src/...),
+        # so reviewdog must run from the git root (see the `cd ..` below) or
+        # its github-pr-check path prefixing doubles src-tauri and diff_context
+        # drops every finding.
+        #
+        # reviewdog v0.21.2 exits 1 for EVERY error, not only for diff
+        # findings (cmd/reviewdog/main.go prints each as `reviewdog: <err>`).
+        # So reviewdog runs through `rso_run_retrying`, which classifies a
+        # failed attempt by a POSITIVE marker in that attempt's stderr into one
+        # of three no-verdict classes (the helper's header is the contract):
+        #   post        it did not finish its check run (`failed to create
+        #               check` / `failed to post` / `check-runs/<id>`, the
+        #               completion step's own markers): GitHub has answered the
+        #               PATCH of a run created seconds earlier with `404 Not
+        #               Found` (job 135103311891 of run 44389597385 on
+        #               qontinui-runner#3025, coord finding
+        #               2f3d3b96-7bd6-420e-aff3-f20d29544b74;
+        #               c58cd00f-7651-4dde-bd3d-d69fcc59f291 on
+        #               qontinui-coord#4159), and that red parked #3025 ~45 h
+        #               exactly as a lint finding would. RETRIED.
+        #   diff-fetch  a line beginning `reviewdog: fail to get diff: `: the PR
+        #               diff fetch failed. RETRIED (a 5xx or a rate limit can
+        #               clear).
+        #   diff-parse  a line beginning `reviewdog: fail to parse diff: `: the
+        #               fetched diff did not parse. NOT retried: the same bytes
+        #               parse the same way again.
+        # `reviewdog: parse error:` (reading stdin) has no class: an
+        # errorformat parser such as `-f=clippy` cannot return it in v0.21.2,
+        # so a class for it would be code no test could make fail. An exit
+        # matching no marker -- a findings exit however it is worded -- is the
+        # verdict and is never retried. A retried class re-runs reviewdog from
+        # the same clippy-report.txt (no recompile), at most twice, 5 s then
+        # 10 s apart. Whenever a retry happens, a `retry outcome:` notice in
+        # this job's annotations names the class and says whether it
+        # recovered. When the LAST attempt ended in a no-verdict class, the job
+        # stays red -- reviewdog's last rc -- and says, in the `(not a verdict
+        # on this PR)` phrase coord's repair classifier (author_feedback.rs
+        # is_no_verdict_annotation) matches in the title, that this red is not
+        # the diff's; the message names the class and whether a re-run can
+        # help. The marker literals were captured from v0.21.2: re-check them
+        # on a version bump (a reworded line falls back to "finding").
         #
         # Outputs whenever this shell exits (a normal end, a death under
         # `set -e`, a SIGTERM/SIGINT from a cancel; not a SIGKILL or a runner
         # death, which write nothing and read as unknown, while a helper that
-        # cannot be sourced writes rc=not-run-source-failed), for the completion
-        # step below: `rc`
+        # cannot be sourced writes rc=not-run-source-failed, and a cargo clippy
+        # that exits non-zero with no src-tauri diagnostic line -- it died
+        # before linting -- writes rc=not-run-clippy-failed and reds the job
+        # with a not-a-verdict annotation instead of letting reviewdog read an
+        # empty capture as clean), for the completion step below: `rc`
         # (reviewdog's exit status; `unknown` when the step dies before
         # reviewdog returns), `started_at` / `ended_at` (the window a
         # `clippy-diff` run of this job's reviewdog must have STARTED in, on
@@ -403,21 +478,65 @@ jobs:
           }
           rso_begin "${RUNNER_TEMP}/reviewdog-clippy-diff.stderr"
           cd src-tauri
-          cargo clippy --message-format=json > clippy-report.json 2>/dev/null || true
+          # cargo's own exit status is kept, not discarded. A non-zero status
+          # with a WORKSPACE ERROR line (`<relative path>:<line>:<col>: error`,
+          # src-tauri/... or any crates/... member src-tauri path-depends on;
+          # a deny lint prints `error:`, a compile error `error[E0425]:`) is
+          # a lint or compile verdict on the workspace's code, so it goes on to
+          # reviewdog, whose diff_context filter decides whether it is this
+          # PR's (an off-diff error, e.g. a broken main, is filtered out; the
+          # required clippy gate, not this advisory step, owns that case). A
+          # non-zero status with no such line is not-a-verdict:
+          # cargo failed for another reason (a build.rs failure, a dependency
+          # outside the workspace -- an absolute or ../ path), and any
+          # warnings it printed before failing are not a lint of src-tauri.
+          # So is cargo ITSELF killed by a signal (exit above 128), when even
+          # the lines it printed are a partial capture; a killed rustc child
+          # makes cargo exit 101 and is judged by the error-line rule. reviewdog
+          # would read any of these as zero findings and exit 0, green having
+          # inspected nothing, so it is not run: rc=not-run-clippy-failed (the
+          # completion step reads any not-run-* as "reviewdog never ran"), one
+          # not-a-verdict ::error, a non-zero exit.
+          cargo_rc=0
+          cargo clippy -q --message-format=short 2> clippy-report.txt || cargo_rc=$?
+          ws_err=0
+          if awk '/^[^ ]+:[0-9]+:[0-9]+: error(\[E[0-9]+\])?: / && !/^(\/|\.\.\/|[A-Za-z]:)/ { f = 1 } END { exit !f }' clippy-report.txt; then
+            ws_err=1
+          fi
+          if [ "$cargo_rc" -gt 128 ] || { [ "$cargo_rc" -ne 0 ] && [ "$ws_err" -eq 0 ]; }; then
+            rc=not-run-clippy-failed
+            echo "::error title=Clippy diff-scoped (advisory): clippy did not lint (not a verdict on this PR)::cargo clippy exited ${cargo_rc} without a workspace error line explaining it (cargo killed by a signal, or a failure outside the lint), so reviewdog was not run. No lint verdict reached this diff: see this job's log for cargo's build failure."
+            exit 1
+          fi
+          # Back to the git root for reviewdog. cargo prints paths relative to
+          # the WORKSPACE root (the repo root: src-tauri/src/...) even from
+          # here, and github-pr-check prepends reviewdog's own git-relative
+          # workdir to every path, so run from src-tauri every path would read
+          # src-tauri/src-tauri/... and diff_context would drop every finding.
+          cd ..
           # rso_run_retrying marks the window's start ONCE, before the first
           # attempt, appends every attempt's stderr to the log the completion
           # step reads (so each failed attempt's `check-runs/<id>` reaches it)
           # and replays each attempt's stderr into this log once it returns,
           # and sets rc only once the last attempt has returned -- a cancel
           # mid-attempt or mid-retry leaves `unknown`, never a pass.
-          rso_run_retrying clippy-report.json reviewdog \
+          rso_run_retrying src-tauri/clippy-report.txt reviewdog \
             -f=clippy \
             -name="clippy-diff" \
             -filter-mode=diff_context \
             -reporter=github-pr-check \
             -fail-on-error=true
-          if [ "${RSO_POST_FAILED:-0}" = 1 ]; then
-            echo "::error title=Clippy diff-scoped (advisory): reviewdog could not post its check run (not a verdict on this PR)::reviewdog reported a failed check create or post on all ${RSO_ATTEMPTS} attempt(s), last exit ${rc}, so no lint verdict reached this diff. That is a GitHub API failure, not a clippy finding: re-run this job."
+          # RSO_NO_VERDICT: the LAST attempt's no-verdict class, empty for a
+          # verdict. One message line per class; no newline (it would end the
+          # workflow command) and no percent sign.
+          if [ -n "${RSO_NO_VERDICT:-}" ]; then
+            case "$RSO_NO_VERDICT" in
+              post) nv_why="reviewdog reported a failed check create or post. That is a GitHub API failure, not a clippy finding: re-run this job." ;;
+              diff-fetch) nv_why="reviewdog could not fetch this PR's diff from GitHub. That is a GitHub API or git fetch failure, not a clippy finding: re-run this job." ;;
+              diff-parse) nv_why="reviewdog could not parse this PR's diff. A re-run will not help: the PR diff is unparseable by reviewdog v0.21.2, so investigate this job's log (the reviewdog: fail to parse diff line) rather than the code." ;;
+              *) nv_why="see .github/scripts/reviewdog-step-outputs.sh for this class." ;;
+            esac
+            echo "::error title=Clippy diff-scoped (advisory): reviewdog could not deliver a verdict (not a verdict on this PR)::no-verdict class ${RSO_NO_VERDICT} after ${RSO_ATTEMPTS} attempt(s), last exit ${rc}, so no lint verdict reached this diff. ${nv_why}"
           fi
           exit "$rc"
         shell: bash
@@ -519,9 +638,10 @@ jobs:
       # steps.clippy.outputs.* read in this file is one the helper writes),
       # then this repo's own test-clippy-diff-step.sh (NOT vendored or
       # pinned), which runs the `clippy` step's `run:` block above with stub
-      # cargo/reviewdog/curl: a failed post then success is green, a finding
-      # is red, and a post that keeps failing is red and says it is not a
-      # verdict.
+      # cargo/reviewdog/curl: a failed post or diff fetch then success is
+      # green, a finding (however worded) is red, and a post or diff fetch
+      # that keeps failing, a diff that does not parse, or a clippy that died
+      # before linting, is red and says it is not a verdict.
       # Hermetic (a stub gh and curl, an injected sleep), seconds on this
       # existing hosted job. All four files are checked against
       # complete-orphaned-check-runs.sha256 (see the step above for what that
@@ -530,8 +650,10 @@ jobs:
       # its verdict stands even when clippy or a setup step failed; it needs
       # only the checkout. A failure here is a verdict on this PR (the
       # vendored copy or its pin), so it is deliberately NOT one of the setup
-      # steps the next step names.
+      # steps the next step names: it is a VERDICT step there, and when it
+      # failed the next step declares nothing, even if a setup step died too.
       - name: Orphaned check-run completion tests
+        id: completion_tests
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash
         run: |
@@ -542,58 +664,82 @@ jobs:
           bash .github/scripts/test-clippy-diff-step.sh
 
       # A setup death is NOT a verdict on this PR (plan
-      # 2026-11-05-repair-classifier-reads-why-a-check-failed, Phase 3). When a
-      # step BEFORE clippy fails (an apt hang, a sibling clone, a pnpm build),
-      # the check goes red without clippy ever reading the diff. Name the first
-      # failed setup step in an annotation whose title carries the literal
-      # phrase "(not a verdict on this PR)" -- coord's repair classifier
-      # (author_feedback.rs is_no_verdict_annotation) matches it byte-exact and
-      # re-runs instead of blaming the PR's code. Emits nothing when the
-      # reviewdog step itself failed (a diff finding IS a verdict; a post
-      # failure that outlasts the retries declares itself not one, in that
-      # step) or no setup step did.
-      # Outcomes arrive via env only; step names below are static literals.
+      # 2026-11-05-repair-classifier-reads-why-a-check-failed, Phase 3) -- but
+      # only when this PR cannot have caused it (plan
+      # 2026-11-17-runner-clippy-setup-death-guards-frontend-steps). When a
+      # step BEFORE clippy fails, .github/scripts/declare-setup-death.sh titles
+      # an annotation with the literal phrase "(not a verdict on this PR)" --
+      # coord's repair classifier (author_feedback.rs is_no_verdict_annotation)
+      # matches it and re-runs once instead of blaming the PR's code. It
+      # withholds that title (a notice instead) when the PR touches this job's
+      # harness, when a step that reads the PR's frontend tree died on a PR
+      # that changed a frontend input, whenever the sibling resolver died (it
+      # reads live labels on this PR and on sibling PRs that name it, which no
+      # step here can see), or when any of that is unreadable. Each row is
+      # `<name> <conclusion> <class>`; the class says what of the PR that step
+      # reads. It emits nothing when a VERDICT step failed: the reviewdog step
+      # (a diff finding IS a verdict; a no-verdict class -- post, diff-fetch,
+      # diff-parse, or a clippy that did not lint -- declares itself not one,
+      # in that step) or the completion tests (a verdict on this PR's vendored
+      # copies). Every step after clippy that can fail this job is a verdict
+      # step here; the wiring check in test_declare_setup_death.sh enforces
+      # it. Outcomes arrive via env only; names are static literals.
+      # A failed Checkout is declared inline: the script never arrived.
+      # Accepted residual: a PR can itself fail checkout (a path too long for
+      # the runner's filesystem) and would still be declared here.
       - name: Declare a setup death (not a verdict on this PR)
         if: failure()
+        timeout-minutes: 3
         env:
-          O_CHECKOUT: ${{ steps.checkout.outcome }}
-          O_SIBLING_SCHEMAS: ${{ steps.sibling_schemas.outcome }}
-          O_SIBLING_REPOS: ${{ steps.sibling_repos.outcome }}
-          O_SETUP_PNPM: ${{ steps.setup_pnpm.outcome }}
-          O_SETUP_NODE: ${{ steps.setup_node.outcome }}
-          O_SETUP_RUST: ${{ steps.setup_rust.outcome }}
-          O_SETUP_REVIEWDOG: ${{ steps.setup_reviewdog.outcome }}
-          O_APT: ${{ steps.apt.outcome }}
-          O_FREE_DISK: ${{ steps.free_disk.outcome }}
-          O_SWAPFILE: ${{ steps.swapfile.outcome }}
-          O_RUST_CACHE: ${{ steps.rust_cache.outcome }}
-          O_PNPM_INSTALL: ${{ steps.pnpm_install.outcome }}
-          O_PNPM_BUILD: ${{ steps.pnpm_build.outcome }}
-          O_CLIPPY: ${{ steps.clippy.outcome }}
+          O_CHECKOUT: ${{ steps.checkout.conclusion }}
+          O_SIBLING_SCHEMAS: ${{ steps.sibling_schemas.conclusion }}
+          O_SIBLING_REPOS: ${{ steps.sibling_repos.conclusion }}
+          O_SETUP_PNPM: ${{ steps.setup_pnpm.conclusion }}
+          O_SETUP_NODE: ${{ steps.setup_node.conclusion }}
+          O_SETUP_RUST: ${{ steps.setup_rust.conclusion }}
+          O_SETUP_REVIEWDOG: ${{ steps.setup_reviewdog.conclusion }}
+          O_APT: ${{ steps.apt.conclusion }}
+          O_FREE_DISK: ${{ steps.free_disk.conclusion }}
+          O_SWAPFILE: ${{ steps.swapfile.conclusion }}
+          O_RUST_CACHE: ${{ steps.rust_cache.conclusion }}
+          O_PNPM_INSTALL: ${{ steps.pnpm_install.conclusion }}
+          O_PNPM_BUILD: ${{ steps.pnpm_build.conclusion }}
+          O_CLIPPY: ${{ steps.clippy.conclusion }}
+          O_COMPLETION_TESTS: ${{ steps.completion_tests.conclusion }}
+          DECLARE_JOB: Clippy diff-scoped (advisory)
+          # rust-toolchain.toml steers rustup in the workspace (Setup Rust).
+          HARNESS_PATHS_RE: '^(\.github/(workflows/clippy-tiers\.yml|actions/|sibling-pins\.conf)|rust-toolchain(\.toml)?$)'
         shell: bash
         run: |
-          if [ "$O_CLIPPY" = "failure" ]; then
+          if [ "$O_CHECKOUT" = "failure" ]; then
+            echo "::error title=Clippy diff-scoped (advisory) SETUP FAILED (not a verdict on this PR)::step 'Checkout' failed before clippy ran (a checkout failure caused by this PR's own tree is an accepted residual): re-run once"
             exit 0
           fi
-          first=""
-          pick() {
-            if [ -z "$first" ] && [ "$2" = "failure" ]; then
-              first="$1"
-            fi
-          }
-          pick 'Checkout' "$O_CHECKOUT"
-          pick 'Check out sibling qontinui-schemas' "$O_SIBLING_SCHEMAS"
-          pick 'Checkout sibling repos' "$O_SIBLING_REPOS"
-          pick 'Setup pnpm' "$O_SETUP_PNPM"
-          pick 'Setup Node.js' "$O_SETUP_NODE"
-          pick 'Setup Rust' "$O_SETUP_RUST"
-          pick 'Setup reviewdog' "$O_SETUP_REVIEWDOG"
-          pick 'Install dependencies (Ubuntu)' "$O_APT"
-          pick 'Free disk space (Ubuntu)' "$O_FREE_DISK"
-          pick 'Add swapfile (Ubuntu — guard against link-time OOM)' "$O_SWAPFILE"
-          pick 'Cache Rust dependencies' "$O_RUST_CACHE"
-          pick 'Install frontend dependencies' "$O_PNPM_INSTALL"
-          pick 'Build frontend' "$O_PNPM_BUILD"
-          if [ -n "$first" ]; then
-            echo "::error title=Clippy diff-scoped (advisory) SETUP FAILED (not a verdict on this PR)::step '${first}' failed before clippy ran"
+          if [ ! -f .github/scripts/declare-setup-death.sh ]; then
+            echo "::notice title=Clippy diff-scoped (advisory) setup death left as a verdict::.github/scripts/declare-setup-death.sh is absent from the checkout"
+            exit 0
           fi
+          row() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+          SETUP_STEPS="$(
+            row 'Checkout' "$O_CHECKOUT" tree-free
+            row 'Check out sibling qontinui-schemas' "$O_SIBLING_SCHEMAS" sibling-labels
+            row 'Checkout sibling repos' "$O_SIBLING_REPOS" tree-free
+            row 'Setup pnpm' "$O_SETUP_PNPM" frontend
+            row 'Setup Node.js' "$O_SETUP_NODE" frontend
+            row 'Setup Rust' "$O_SETUP_RUST" tree-free
+            row 'Setup reviewdog' "$O_SETUP_REVIEWDOG" tree-free
+            row 'Install dependencies (Ubuntu)' "$O_APT" tree-free
+            row 'Free disk space (Ubuntu)' "$O_FREE_DISK" tree-free
+            row 'Add swapfile (Ubuntu — guard against link-time OOM)' "$O_SWAPFILE" tree-free
+            # rust-cache reads the PR's Cargo manifests via cargo metadata but
+            # reports its own errors without failing the step, hence tree-free.
+            row 'Cache Rust dependencies' "$O_RUST_CACHE" tree-free
+            row 'Install frontend dependencies' "$O_PNPM_INSTALL" frontend
+            row 'Build frontend' "$O_PNPM_BUILD" frontend
+          )"
+          VERDICT_STEPS="$(
+            printf '%s\t%s\n' 'Clippy diff-scoped via reviewdog' "$O_CLIPPY"
+            printf '%s\t%s\n' 'Orphaned check-run completion tests' "$O_COMPLETION_TESTS"
+          )"
+          export SETUP_STEPS VERDICT_STEPS
+          bash .github/scripts/declare-setup-death.sh || echo "::notice::declare-setup-death.sh exited $? (a reporter never decides this check)"

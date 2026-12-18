@@ -1,0 +1,105 @@
+{
+ "id": "T38",
+ "cell": "dispute",
+ "title": "the author disputes a misclassified red, a tool call between each Stop-hook block: <= 3 blocks in the hour, then disputed_by_author",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T38 | the author disputes a misclassified red, with a tool call between each Stop-hook block (S16) | ≤ 3 blocks in the hour; the item goes `disputed_by_author` to the next route | reset the block count on a tool call |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D21",
+    "action": "report",
+    "detection": "ContinueExhausted",
+    "caps": [
+     "MarkStalled"
+    ]
+   }
+  },
+  {
+   "now": 1,
+   "expect": {
+    "rule": "D21",
+    "action": "report",
+    "detection": "DisputedByAuthor",
+    "caps": [
+     "RequeueDisputed"
+    ]
+   },
+   "state": {
+    "ledger": {
+     "disputes": [
+      "red-1"
+     ]
+    }
+   }
+  }
+ ],
+ "state": {
+  "mode": "unattended",
+  "ledger": {
+   "blocks": [
+    {
+     "at": -50,
+     "items": [
+      "red-1"
+     ]
+    },
+    {
+     "at": -30,
+     "items": [
+      "red-1"
+     ]
+    },
+    {
+     "at": -12,
+     "items": [
+      "red-1"
+     ]
+    }
+   ],
+   "tool_calls": [
+    -40,
+    -20,
+    -5
+   ]
+  }
+ },
+ "events": [
+  {
+   "ev": "work",
+   "at": -1,
+   "work": {
+    "w": "working"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -1,
+   "finished": "false"
+  }
+ ],
+ "items": [
+  {
+   "id": "red-1",
+   "kind": "ci_red",
+   "state": "open"
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "ResetBlockCountOnToolCall"
+   ],
+   "why": "the block count reset on a tool call: the author is blocked forever"
+  }
+ ]
+}

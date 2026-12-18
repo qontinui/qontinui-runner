@@ -1,0 +1,91 @@
+name: paste arm retirement
+
+# Says when the session-message poller's legacy paste arm has outlived its
+# retirement date (2027-03-31) without a recorded decision to keep it: the arm
+# still exists in src-tauri/src/mcp/session_message_poller.rs and the
+# `PASTE_ARM_KEPT_BY` marker beside it is `None`. Plan
+# 2026-10-28-one-session-lifecycle-authority Phase 81.
+# scripts/ci-paste-arm-retirement.mjs upserts one issue for it.
+#
+# THE NIGHTLY GATES NOTHING, deliberately, for the reason audit-ignore-review.yml
+# gives: a check on a date reds with no change in the tree, and would red every
+# open PR at once. A red nightly means only that the check is blind (the marker
+# line is missing or malformed): see the script's exit codes.
+#
+# The unit tests can red a PR, but only one that edits this tool or the poller,
+# and never because of the date. The Rust unit test
+# `paste_arm_kept_by_is_none_or_a_decision_record` reds a malformed marker too.
+#
+# Trigger posture follows audit-ignore-review.yml: a daily schedule, a dispatch
+# with `dry_run`, and a path-filtered pull_request arm for the unit tests. One
+# job reports: it installs nothing, so the `issues: write` token shares a job
+# with no third-party code.
+
+on:
+  schedule:
+    # Daily, 07:11 UTC: off the hour, clear of audit-ignore-review's 06:43.
+    - cron: "11 7 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the plan without creating, editing or closing the issue"
+        type: boolean
+        default: false
+  pull_request:
+    branches: [main]
+    paths:
+      - scripts/ci-paste-arm-retirement.mjs
+      - scripts/__tests__/ci-paste-arm-retirement.test.mjs
+      - .github/workflows/paste-arm-retirement.yml
+      - src-tauri/src/mcp/session_message_poller.rs
+
+permissions:
+  contents: read
+
+# PR-SCOPED SUPERSESSION: the same one-expression group as audit-ignore-review.yml.
+concurrency:
+  group: ${{ (github.event_name == 'pull_request' && github.run_attempt == 1) && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}-{2}', github.workflow, github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
+jobs:
+  unit-tests:
+    name: Paste-arm retirement unit tests
+    if: github.event_name == 'pull_request'
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_PASTE_ARM_RETIREMENT || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      # No install step: the script and its tests import only Node built-ins.
+      - name: Run unit tests
+        run: |
+          node --version
+          node --test scripts/__tests__/ci-paste-arm-retirement.test.mjs
+
+  report:
+    name: Upsert the retirement issue
+    if: github.event_name != 'pull_request'
+    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_PASTE_ARM_RETIREMENT || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    # A schedule and a dispatch that overlap would otherwise both create the issue.
+    concurrency:
+      group: paste-arm-retirement-report
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Read the poller and upsert the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$REPO")
+          if [ "${DRY_RUN:-false}" = "true" ]; then args+=(--dry-run); fi
+          node scripts/ci-paste-arm-retirement.mjs "${args[@]}"

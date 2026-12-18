@@ -716,6 +716,31 @@ const G3_FRESHNESS_NO_SHIM: &str =
      MATERIALIZES it (this report refuses to), so a real child's PATH would carry one extra \
      leading entry — unless that materialize fails, which the seam handles fail-open";
 
+/// The sentence G3's freshness line ends with: which toolchain dirs a real
+/// child's base PATH appends after the runner's own entries, and where the
+/// login-shell read stands (plan
+/// `2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path`, Phase 1).
+/// The dirs are in this capture's PATH only when the identity shim is
+/// materialized (the composed path); otherwise a real child adds them.
+fn g3_toolchain_freshness(
+    appended: &[std::path::PathBuf],
+    shell_read: crate::terminal::child_path::LoginShellRead,
+) -> String {
+    let dirs = if appended.is_empty() {
+        "none (each is already on the runner's PATH, or absent)".to_string()
+    } else {
+        appended
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        ". Toolchain dirs a hosted child's PATH appends after the runner's own entries: {dirs} \
+         (login-shell read: {shell_read:?})"
+    )
+}
+
 /// Build the throwaway `CommandBuilder` that G3 reads, by CALLING the
 /// production spawn seam's own extracted env functions in the production order.
 ///
@@ -851,6 +876,14 @@ fn seam_reports(fp: &EnvFingerprinter, config_dir: Option<&str>) -> Vec<SeamEnvR
     let mut ai_child = std::process::Command::new("claude");
     crate::ai_provider::process::prepare_ai_child_env(&mut ai_child);
 
+    // A bare `claude` with no arguments holds none of the characters the
+    // builder refuses, so this builds; were it ever refused, the bare command
+    // below reports a seam that clears nothing (which the seam test reddens)
+    // rather than panicking inside the report.
+    let scorer = crate::ai_provider::claude_cli::build_scorer_command("claude", config_dir)
+        // console-ok: fallback built only to fingerprint the env, never spawned.
+        .unwrap_or_else(|_| std::process::Command::new("claude"));
+
     vec![
         pty_seam(fp, config_dir),
         tokio_seam(
@@ -875,7 +908,7 @@ fn seam_reports(fp: &EnvFingerprinter, config_dir: Option<&str>) -> Vec<SeamEnvR
             // program is chosen per-platform by
             // `launch_spec::render_program_and_argv`; do not read this literal as
             // the report asserting what gets spawned.
-            &crate::claude_session::runner::build_inline_child_command("cmd.exe", &[], "."),
+            &crate::claude_session::runner::build_inline_child_command("cmd.exe", &[], ".", None),
         ),
         std_seam(
             fp,
@@ -887,13 +920,14 @@ fn seam_reports(fp: &EnvFingerprinter, config_dir: Option<&str>) -> Vec<SeamEnvR
             fp,
             "ai_provider::claude_cli::build_scorer_command",
             "scrub_credential_env_std",
-            &crate::ai_provider::claude_cli::build_scorer_command("claude", config_dir),
+            &scorer,
         ),
         tokio_seam(
             fp,
             "orchestration_loop::fix_agent::build_fix_agent_command",
             "scrub_credential_env_tokio",
             &crate::orchestration_loop::fix_agent::build_fix_agent_command(
+                "(config-report probe)",
                 "(config-report probe)",
                 "(config-report probe)",
             ),
@@ -1011,7 +1045,7 @@ pub(crate) fn env_generations_section(
     };
 
     let (pty, identity_shim) = pty_child_command(config_dir);
-    let g3 = EnvGeneration::capture(
+    let mut g3 = EnvGeneration::capture(
         &fp,
         EnvGenerationSpec {
             id: "G3",
@@ -1029,6 +1063,10 @@ pub(crate) fn env_generations_section(
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect::<Vec<_>>(),
     );
+    g3.freshness.push_str(&g3_toolchain_freshness(
+        &crate::terminal::child_path::appended_toolchain_dirs(),
+        crate::terminal::child_path::login_shell_read_state(),
+    ));
 
     let divergence = diff_generations(
         &g1,
@@ -1914,6 +1952,23 @@ pub fn config_report_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g3_toolchain_freshness_names_the_appended_dirs_and_the_read_state() {
+        use crate::terminal::child_path::LoginShellRead;
+        let line = g3_toolchain_freshness(
+            &[
+                std::path::PathBuf::from("/h/.cargo/bin"),
+                std::path::PathBuf::from("/h/.local/bin"),
+            ],
+            LoginShellRead::Answered,
+        );
+        assert!(line.contains("/h/.cargo/bin, /h/.local/bin"), "{line}");
+        assert!(line.contains("login-shell read: Answered"), "{line}");
+        let none = g3_toolchain_freshness(&[], LoginShellRead::Pending);
+        assert!(none.contains(": none ("), "{none}");
+        assert!(none.contains("login-shell read: Pending"), "{none}");
+    }
     use qontinui_runner_lib::config_report::LayerSpec;
 
     fn fixed_stamp() -> DateTime<Utc> {
@@ -2423,6 +2478,14 @@ mod tests {
             ),
             (
                 (
+                    Some("C:/claude/acct-e".to_string()),
+                    ClaudeConfigDirSource::PickedForThisSpawn,
+                ),
+                "C:/claude/acct-e",
+                "picked_for_this_spawn",
+            ),
+            (
+                (
                     Some("C:/q/model-gateway/claude-config".to_string()),
                     ClaudeConfigDirSource::ModelGateway,
                 ),
@@ -2504,7 +2567,11 @@ mod tests {
         }
 
         // Layer 11 — always KNOWN from the runner app: "no account" is a
-        // reading, not an unreadable layer.
+        // reading, not an unreadable layer. `picked_for_this_spawn` is
+        // deliberately NOT allowed: the report resolves through
+        // `get_effective_config_dir`, which carries no spawn's `AccountChoice`,
+        // so that arm here would mean the report claimed a per-spawn pick it
+        // never had.
         match &report
             .row("claude_config_dir")
             .expect("row present")
@@ -4113,10 +4180,18 @@ mod tests {
                  it is the whole answer to \"why does a pane resolve `claude` to the shim?\": \
                  {names:?}"
             );
-            assert_eq!(g3.freshness, G3_FRESHNESS_WITH_SHIM);
+            assert!(
+                g3.freshness.starts_with(G3_FRESHNESS_WITH_SHIM),
+                "{}",
+                g3.freshness
+            );
             assert!(g3.freshness.contains("SHIM-PREPENDED"), "{}", g3.freshness);
         } else {
-            assert_eq!(g3.freshness, G3_FRESHNESS_NO_SHIM);
+            assert!(
+                g3.freshness.starts_with(G3_FRESHNESS_NO_SHIM),
+                "{}",
+                g3.freshness
+            );
             assert!(
                 g3.freshness.contains("UN-SHIMMED"),
                 "an un-shimmed capture must say so rather than letting the reader assume the \
@@ -4124,6 +4199,14 @@ mod tests {
                 g3.freshness
             );
         }
+        // Either way the line names the toolchain dirs a real child appends.
+        assert!(
+            g3.freshness.contains(
+                "Toolchain dirs a hosted child's PATH appends after the runner's own entries: "
+            ),
+            "{}",
+            g3.freshness
+        );
 
         // …and the bounded claim. Each of these is a seam step this report
         // refuses to reproduce because reproducing it WRITES.

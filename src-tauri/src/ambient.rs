@@ -107,11 +107,12 @@ pub const QONTINUI_HOME_ENV: &str = "QONTINUI_HOME";
 ///   is absent, on unix and Windows respectively.
 /// - `QONTINUI_ROOT` / `QONTINUI_WORKSPACE_ROOT` — workspace discovery.
 /// - `QONTINUI_PLANS_DIR` — the plan corpus authoring directory.
-/// - `QONTINUI_DISABLE_KEYCHAIN` — flips the credential store to a file
-///   backend. Captured and restored, but NOT set or removed by the fixture:
-///   CI sets it to `1` on purpose (the test step in `.github/workflows/ci.yml`),
-///   and removing it would re-arm the macOS keychain hang for every fixture
-///   test that does not set it again.
+/// - `QONTINUI_DISABLE_KEYCHAIN` is captured and restored but NOT steered: a
+///   unit-test binary never reaches the OS keychain whatever it says, because
+///   the load-time marker `auth::deny_os_keychain_for_this_test_process` (a
+///   `#[cfg(test)]` ctor in `lib.rs` and `main.rs`) shuts both
+///   `AuthManager::keychain_enabled` and `instance_env::os_keychain_allowed`.
+///   Plan `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
 /// - `DATABASE_URL` — set on a developer box and in DB-gated CI, unset
 ///   elsewhere.
 /// - `CLAUDE_CONFIG_DIR` — the Claude account in force on this box. A runner
@@ -176,6 +177,8 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_CENSUS_CHUNK_ROWS",
     "QONTINUI_CENSUS_CHUNK_SECS",
     "QONTINUI_CENSUS_POST_TIMEOUT_SECS",
+    // Read through `terminal::child_path::SHELL_READ_ENV`.
+    "QONTINUI_CHILD_PATH_SHELL_READ",
     // Read through `ci_node::cgroup::CGROUP_ROOT_ENV`, by `ci_node` and by the
     // slice telemetry's CPU attribution (`fleet::slice_telemetry::cpu`).
     "QONTINUI_CI_CGROUP_ROOT",
@@ -229,6 +232,7 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_INSTALL_OVERRIDE",
     "QONTINUI_INSTANCE_NAME",
     "QONTINUI_INSTANCE_ROOT",
+    "QONTINUI_LOOPING_AGENT_ALLOW_SECONDARY",
     "QONTINUI_LOOPING_AGENT_TICK_MS",
     "QONTINUI_MACHINE_ID",
     "QONTINUI_MAINTENANCE_INTERVAL_SECS",
@@ -261,6 +265,7 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_PUSHER_PUSH_TIMEOUT_SECS",
     "QONTINUI_PYTHON_PATH",
     "QONTINUI_REAP_RESTART",
+    "QONTINUI_REPORT_ACCESS_FACTS",
     "QONTINUI_RESTATE_ADMIN_PORT",
     "QONTINUI_RESTATE_EXTERNAL_ADMIN_URL",
     "QONTINUI_RESTATE_EXTERNAL_INGRESS_URL",
@@ -280,6 +285,7 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_RUNNER_ROLE",
     "QONTINUI_RUNNER_TIER",
     "QONTINUI_RUNNER_TOKEN",
+    "QONTINUI_SCRATCH_ROOT",
     "QONTINUI_SCRIPTED_OUTPUT",
     "QONTINUI_SECURE_STORAGE_DIR",
     "QONTINUI_SERVER_MODE",
@@ -311,6 +317,8 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_UI_BRIDGE_LLM_RECOVERY",
     "QONTINUI_UI_BRIDGE_MULTI_WINDOW",
     "QONTINUI_UI_BRIDGE_VIEW_CONTROL",
+    "QONTINUI_UNATTENDED_HOLD_DEADLINE_SECS",
+    "QONTINUI_UNATTENDED_SPAWN_SPACING_MS",
     "QONTINUI_VISION_FORCE_CAPTURE_FAIL",
     "QONTINUI_VISION_OCR_ENDPOINT",
     "QONTINUI_VISION_OCR_MODEL",
@@ -327,7 +335,10 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_WORKTREE_EMPTY_SESSION_MIN_AGE_SECS",
     "QONTINUI_WORKTREE_PRUNE_INTERVAL_SECS",
     "QONTINUI_WORKTREE_RECLAIM_ACTIVITY_WINDOW_SECS",
+    "QONTINUI_WORKTREE_RECLAIM_BUILD_LOCK_STALE_SECS",
+    "QONTINUI_WORKTREE_RECLAIM_BUILD_RECORD_MAX_SECS",
     "QONTINUI_WORKTREE_RECLAIM_INTERVAL_SECS",
+    "QONTINUI_WORKTREE_RECLAIM_PULL_TIMEOUT_SECS",
     "QONTINUI_WORKTREE_ROOT",
     "QONTINUI_WORLD_STATE_VERIFIER",
     "QONTINUI_WORLD_STATE_VERIFIER_ENDPOINT",
@@ -2408,11 +2419,14 @@ mod tests {
         ),
         (
             "commands/ai_settings.rs",
-            3,
-            "`default_claude_config_dir`: Claude Code's own `~/.claude` (the user's Claude login), \
-             plus the two `probe_account_usage` reads of the account identity in \
-             `~/.claude.json` (`account_hash_for`) — Claude Code's own file, reported, never \
-             runner state",
+            1,
+            "`default_claude_config_dir`: Claude Code's own `~/.claude` (the user's Claude login)",
+        ),
+        (
+            "ai_provider/usage_probe.rs",
+            2,
+            "the two `probe_account_usage` reads of the account identity in `~/.claude.json` \
+             (`account_hash_for`) — Claude Code's own file, reported, never runner state",
         ),
         (
             "claude_session/workspace_trust.rs",
@@ -2424,6 +2438,13 @@ mod tests {
             "claude_session/spawn_preconditions.rs",
             1,
             "the ambient Claude config (`~/.claude.json`) a child with no account reads",
+        ),
+        (
+            "terminal/transcript.rs",
+            1,
+            "`ambient_claude_config_dir`: the `~/.claude` a `claude` child with no \
+             `CLAUDE_CONFIG_DIR` inherits (Claude Code's own default account home), \
+             which a resume compares its transcript's account against — never runner state",
         ),
         (
             "claude_cli_update.rs",
@@ -2482,6 +2503,13 @@ mod tests {
             "commands/mobile.rs",
             1,
             "the user's Android SDK install (`~/Android/Sdk`)",
+        ),
+        (
+            "mcp/adb_helper.rs",
+            1,
+            "`resolve_adb_binary`: the user's Android SDK installs (`~/Android/Sdk`, \
+             `~/.local/android-build/sdk`) searched read-only for `platform-tools/adb` — \
+             the user's SDK, not runner state",
         ),
         (
             "terminal/session.rs",

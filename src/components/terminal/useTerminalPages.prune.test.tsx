@@ -18,22 +18,23 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { invokeMock, listeners, windowLabel } = vi.hoisted(() => ({
-  invokeMock: vi.fn(),
-  listeners: new Map<string, () => void>(),
-  windowLabel: { current: "main" },
-}));
-vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({ label: windowLabel.current }),
-}));
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+vi.mock("@tauri-apps/api/window", async () =>
+  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule);
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn((event: string, cb: () => void) => {
-    listeners.set(event, cb);
-    return Promise.resolve(() => {});
-  }),
-}));
+// The roster-saved broadcast (`terminalPagesSync`) is recorded but not delivered
+// here (`bus.deliverEmits = false`); the cross-window resync has its own tests
+// (`useTerminalPages.resync.test.tsx`).
+vi.mock("@tauri-apps/api/event", async () =>
+  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule);
 
+import { bus, fireLast, resetBus, windowLabel } from "@/lib/__test-helpers__/tauri-window-bus";
+import {
+  failWritesTo,
+  mountHookWindow,
+  settle,
+  unmountAllWindows,
+} from "@/lib/__test-helpers__/mount-window";
 import { instanceStorage } from "@/lib/instance-storage";
 import { setPageBindings } from "@/lib/pageBindings";
 import { __resetPerfCapsForTest } from "@/lib/perfCaps";
@@ -136,7 +137,8 @@ beforeEach(() => {
   localStorage.clear();
   setPageBindings({});
   __resetPerfCapsForTest();
-  listeners.clear();
+  resetBus();
+  bus.deliverEmits = false;
   terminalListCalls = 0;
   sessionListCalls = 0;
   lastCmd = "";
@@ -154,6 +156,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  unmountAllWindows();
   act(() => root.unmount());
   container.remove();
   localStorage.clear();
@@ -162,13 +165,6 @@ afterEach(() => {
 });
 
 type Hook = ReturnType<typeof useTerminalPages>;
-
-/** Let every awaited invoke in the reconcile + prune pass resolve. */
-async function settle() {
-  for (let i = 0; i < 5; i++) {
-    await act(() => new Promise((r) => setTimeout(r, 0)));
-  }
-}
 
 async function mount(): Promise<() => Hook> {
   let latest: Hook | null = null;
@@ -185,7 +181,7 @@ async function mount(): Promise<() => Hook> {
 
 /** Fire a debounced reconcile the way a `terminal-exit` does, and let it run. */
 async function terminalExit() {
-  await act(async () => listeners.get("terminal-exit")!());
+  await act(async () => fireLast("terminal-exit"));
   await act(() => new Promise((r) => setTimeout(r, 450)));
   await settle();
 }
@@ -196,21 +192,6 @@ const populatedNames = (pages: TerminalPageConfig[]) =>
 
 const persisted = () => instanceStorage.getJSON<TerminalPageConfig[]>(PAGES_STORAGE_KEY, []);
 
-/** Whether raw `localStorage` key `raw` is instance key `key` (bare, or `<key>:<port>`). */
-const isKey = (raw: string, key: string) => raw === key || raw.startsWith(`${key}:`);
-
-/** Make `localStorage.setItem` throw a full-storage error for instance key `key`. */
-function failWritesTo(key: string) {
-  const realSetItem = Storage.prototype.setItem;
-  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
-    this: Storage,
-    raw: string,
-    value: string,
-  ) {
-    if (isKey(raw, key)) throw new DOMException("storage is full", "QuotaExceededError");
-    realSetItem.call(this, raw, value);
-  });
-}
 const ids = (pages: TerminalPageConfig[]) => pages.map((p) => p.id);
 const names = (pages: TerminalPageConfig[]) => pages.map((p) => p.name);
 
@@ -300,30 +281,7 @@ describe("Undo", () => {
 
 describe("a pop-out window opened before the repair", () => {
   /** Mount the hook as an unpinned pop-out (`term-2`), in its own root. */
-  async function mountPopOut(): Promise<{ hook: () => Hook; unmount: () => void }> {
-    const popContainer = document.createElement("div");
-    document.body.appendChild(popContainer);
-    const popRoot = createRoot(popContainer);
-    let latest: Hook | null = null;
-    function PopOut() {
-      latest = useTerminalPages();
-      return null;
-    }
-    windowLabel.current = "term-2";
-    try {
-      await act(async () => popRoot.render(createElement(PopOut)));
-      await settle();
-    } finally {
-      windowLabel.current = "main";
-    }
-    return {
-      hook: () => latest!,
-      unmount: () => {
-        act(() => popRoot.unmount());
-        popContainer.remove();
-      },
-    };
-  }
+  const mountPopOut = () => mountHookWindow(useTerminalPages, "term-2");
 
   it("does not write the repaired duplicate names back", async () => {
     backend.perf = { prune_empty_auto_pages: false };

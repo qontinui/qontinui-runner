@@ -1,0 +1,95 @@
+{
+ "id": "E-LM1",
+ "cell": "reset-passed",
+ "title": "a countdown whose reset passed by more than 10 min with no fire reads withdrawn",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-LM1",
+  "note": "§3.1: Limit{withdrawn:reset_passed_unfired} 4 / 8 / 2 cases",
+  "files": [
+   {
+    "path": "experiments/E-LM1.md",
+    "sha256": "f8b6949fc32097c31bda3e354e447998e2aa46d35a66a014bba70966457c7c77"
+   },
+   {
+    "path": "experiments/E-LM1/elm1_replay.py",
+    "sha256": "9065861e535e114daf7f18e6af1241bd1d875c6af9d6aef5391a27965402a687"
+   },
+   {
+    "path": "experiments/E-LM1/results/merytshost_now_no-reset-rule.json",
+    "sha256": "1615ec10c553b3860acfcc9540cedc9c1d88ebf72c8de908f10c62dbfaf4607d"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D10",
+    "action": "resume_at",
+    "axes": {
+     "parked": "Withdrawn"
+    }
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "work",
+   "at": -50,
+   "work": {
+    "w": "undeclared"
+   }
+  },
+  {
+   "ev": "coord_row",
+   "at": -50,
+   "finished": "false"
+  }
+ ],
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -600
+   ],
+   "emit": [
+    "parked"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": -50,
+     "origin": "human"
+    },
+    {
+     "r": "quota",
+     "at": -40,
+     "resets_at": -15,
+     "limit_type": "five_hour",
+     "account": "a"
+    },
+    {
+     "r": "notice",
+     "at": -39.9,
+     "resets_at": -15
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "NoResetRule"
+   ],
+   "why": "no-reset-rule: 8 / 2 withdrawn read armed"
+  }
+ ],
+ "state": {
+  "mode": "unknown"
+ },
+ "dials": {
+  "budgets": []
+ }
+}

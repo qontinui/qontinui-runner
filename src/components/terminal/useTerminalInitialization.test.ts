@@ -48,12 +48,19 @@ import {
   reconnectedTabFor,
   decideDrainSkipDisposition,
   applyDrainSkip,
+  drainColdResume,
   holdNeedsAccountIfNotLive,
   applyNeedsAccountNote,
   type NeedsAccountRecord,
 } from "./useTerminalInitialization";
 import type { TerminalSessionRecord } from "./types";
 import type { SessionOpenArgs } from "./sessionRecordArgs";
+import {
+  claimResume,
+  clearResumesInFlight,
+  isResumeInFlight,
+  RESUME_IN_FLIGHT_GRACE_MS,
+} from "./resumeGate";
 
 /** The default Claude home the account rule is judged against. */
 const HOME = "/home/u/.claude";
@@ -303,33 +310,52 @@ describe("recordBelongsToRestore (orphan-page adoption)", () => {
   });
 });
 
-// Phase 3 (mount-hydration lift): the convergence backstop must run once PER
-// PAGEID, not once per mount. The single TerminalPage instance now persists
-// across terminal-page switches (the session provider was lifted above it), so
-// the guard is keyed by pageId.
-describe("claimInitForPage (once-per-pageId guard)", () => {
+// Phase 3 (mount-hydration lift): the convergence backstop must run once per
+// page SCOPE, not once per TerminalPage mount. The single TerminalPage instance
+// persists across terminal-page switches (the session provider was lifted above
+// it), so the guard is keyed by pageId plus the page scope's mount.
+describe("claimInitForPage (once-per-page-scope guard)", () => {
+  // A page scope's identity, as the hook passes it: that scope's own
+  // `setInitialized`, stable for one mount and new on a remount.
+  const scopeA = () => {};
+  const scopeB = () => {};
+
   it("runs init the first time a page is seen", () => {
-    const seen = new Set<string>();
-    expect(claimInitForPage(seen, "default")).toBe(true);
+    const seen = new Map<string, unknown>();
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(true);
   });
 
   it("does NOT re-run init for a page already initialized", () => {
-    const seen = new Set<string>();
-    expect(claimInitForPage(seen, "default")).toBe(true);
-    expect(claimInitForPage(seen, "default")).toBe(false);
-    expect(claimInitForPage(seen, "default")).toBe(false);
+    const seen = new Map<string, unknown>();
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(true);
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(false);
+    expect(claimInitForPage(seen, "default", scopeA)).toBe(false);
   });
 
   it("runs init independently for each pageId (page switch ⇒ new page inits once)", () => {
-    const seen = new Set<string>();
+    const seen = new Map<string, unknown>();
     // First visit to page A initializes it.
-    expect(claimInitForPage(seen, "page-a")).toBe(true);
+    expect(claimInitForPage(seen, "page-a", scopeA)).toBe(true);
     // Switch to page B (no remount) — B initializes once.
-    expect(claimInitForPage(seen, "page-b")).toBe(true);
+    expect(claimInitForPage(seen, "page-b", scopeB)).toBe(true);
     // Switching back to A does NOT re-init (state survived the switch).
-    expect(claimInitForPage(seen, "page-a")).toBe(false);
+    expect(claimInitForPage(seen, "page-a", scopeA)).toBe(false);
     // ...and B is likewise already converged.
-    expect(claimInitForPage(seen, "page-b")).toBe(false);
+    expect(claimInitForPage(seen, "page-b", scopeB)).toBe(false);
+  });
+
+  it("re-runs init when a reused page id comes back with a NEW scope", () => {
+    // `post-merge-1` was viewed, then emptied and pruned (its scope
+    // unmounted); the next post-merge spawn re-minted the same id, and its new
+    // scope starts at `initialized = false`. Keyed by page id alone, this claim
+    // returned false and the page sat on "Loading terminals..." for good.
+    const seen = new Map<string, unknown>();
+    const firstLife = () => {};
+    const secondLife = () => {};
+    expect(claimInitForPage(seen, "post-merge-1", firstLife)).toBe(true);
+    expect(claimInitForPage(seen, "post-merge-1", secondLife)).toBe(true);
+    // ...and the new scope, once initialized, is again claimed exactly once.
+    expect(claimInitForPage(seen, "post-merge-1", secondLife)).toBe(false);
   });
 });
 
@@ -763,6 +789,38 @@ describe("classifyRestoreAction — needs-account (no silent default account)", 
 });
 
 describe("resolveRestoreAccount", () => {
+  it("a recorded default home that does not exist falls through to the transcript holder", () => {
+    // home = null is what the backend answers for a retired default home.
+    expect(
+      resolveRestoreAccount(
+        {
+          configDir: "/a/.claude",
+          transcriptConfigDirCount: 1,
+          transcriptConfigDir: "/a/.claude-gmail",
+          transcriptConfigDirIsDefault: false,
+        },
+        null,
+      ),
+    ).toEqual({ kind: "resolved", recordDir: "/a/.claude-gmail", typedDir: "/a/.claude-gmail" });
+    expect(
+      resolveRestoreAccount({ configDir: "/a/.claude", transcriptConfigDirCount: 0 }, null),
+    ).toEqual({ kind: "unknown", reason: "no-transcript-holder" });
+    expect(
+      resolveRestoreAccount({ configDir: "/a/.claude", transcriptConfigDirCount: 2 }, null),
+    ).toEqual({ kind: "unknown", reason: "ambiguous-transcript" });
+    expect(
+      resolveRestoreAccount(
+        {
+          configDir: "/a/.claude",
+          transcriptConfigDirCount: 1,
+          transcriptConfigDir: "/a/.claude",
+          transcriptConfigDirIsDefault: true,
+        },
+        null,
+      ),
+    ).toEqual({ kind: "resolved", recordDir: "/a/.claude", typedDir: undefined });
+  });
+
   it("takes the recorded dir first", () => {
     expect(
       resolveRestoreAccount({ configDir: "/a/.claude-x", transcriptConfigDirCount: 2 }, HOME),
@@ -824,9 +882,10 @@ describe("resolveRestoreAccount", () => {
   });
 
   it("with the default home unreadable, a dir that may be it is needs-account, never typed", () => {
+    // No transcript evidence either: still needs-account, never typed on a guess.
     expect(resolveRestoreAccount({ configDir: "/home/u/.claude" }, null)).toEqual({
       kind: "unknown",
-      reason: "default-home-unknown",
+      reason: "transcript-unprobed",
     });
     // Any other account is still typed as itself.
     expect(resolveRestoreAccount({ configDir: "/home/u/.claude-x" }, null)).toEqual({
@@ -1020,10 +1079,14 @@ describe("buildResumeCmd (gate continuation identity)", () => {
   const GATE = "7252781b-c49c-4a83-bdc2-4fec9c3dcd91";
   const DEVICE = "eb2155ed-0000-4000-8000-000000000001";
 
+  // Pin the host the way the backend-rendered block above does: `isWindows`
+  // reads `navigator.platform`, which in Node reports the real host.
   beforeEach(() => {
     mockInvoke.mockReset();
     mockInvoke.mockResolvedValue({ success: true, message: null, data: { command: "R" } });
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
   });
+  afterEach(() => vi.unstubAllGlobals());
 
   it("asks the backend to re-inject the gate identity when both halves are present", async () => {
     await buildResumeCmd("sess-1", undefined, "summary", undefined, {
@@ -1150,6 +1213,98 @@ describe("applyDrainSkip (item 1 — the wiring, not just the decision)", () => 
       },
     });
     expect(seen).toContain("terminal_session_clear_restore_pending");
+  });
+});
+
+/**
+ * The boot drain's typed resume holds the id's in-flight claim (review r2
+ * finding 3): in the seconds after the drain types `--resume`, before the
+ * restored claude writes its registry file, a click would otherwise read the id
+ * as free and start a second writer.
+ */
+describe("drainColdResume — the drain's typed resume under the in-flight claim", () => {
+  const SID = "sess-drain-1";
+
+  beforeEach(() => clearResumesInFlight());
+  afterEach(() => vi.useRealTimers());
+
+  function drain(over: Partial<Parameters<typeof drainColdResume>[0]> = {}) {
+    const updateTab = vi.fn();
+    const invokeFn = vi.fn(async (_cmd: string, _args?: Record<string, unknown>) => undefined);
+    const type = vi.fn(async (): Promise<unknown> => "verified");
+    const readLiveIds = vi.fn(async (): Promise<ReadonlySet<string> | null> => new Set<string>());
+    const params = {
+      tabId: "tab-restored",
+      claudeSessionId: SID,
+      zoneIndex: 2,
+      readLiveIds,
+      updateTab,
+      type,
+      invokeFn,
+      ...over,
+    };
+    return { params, updateTab, invokeFn, type, readLiveIds };
+  }
+
+  it("a held claim is not proof of life: no read, no type, the retryable skip-unknown disposition", async () => {
+    // The other resume holding the claim may still be waiting on a dialog the
+    // operator cancels, so the drain must leave a Retry — never skip-alive's
+    // permanent "fresh conversation" (restoreTerminalOnly) rebind.
+    const held = claimResume(SID)!;
+    const { params, updateTab, invokeFn, type, readLiveIds } = drain();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(drainColdResume(params)).resolves.toBe("skip-unknown");
+    expect(readLiveIds).not.toHaveBeenCalled();
+    expect(type).not.toHaveBeenCalled();
+    expect(updateTab).toHaveBeenCalledWith("tab-restored", {
+      isReconnecting: false,
+      resumeFailed: true,
+    });
+    expect(updateTab).not.toHaveBeenCalledWith(
+      "tab-restored",
+      expect.objectContaining({ restoreTerminalOnly: true }),
+    );
+    expect(invokeFn.mock.calls.map(([cmd]) => cmd)).toEqual([
+      "terminal_session_rebind_terminal",
+      "terminal_session_clear_restore_pending",
+    ]);
+    held.release();
+    vi.mocked(console.warn).mockRestore();
+  });
+
+  it("respawn types once, holding the claim while typing and for the grace after, then releases it", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const type = vi.fn(() => new Promise<unknown>((r) => (finish = () => r("verified"))));
+    const { params, updateTab, readLiveIds } = drain({ type });
+    await expect(drainColdResume(params)).resolves.toBe("respawn");
+    expect(readLiveIds).toHaveBeenCalledTimes(1);
+    expect(type).toHaveBeenCalledTimes(1);
+    expect(updateTab).not.toHaveBeenCalled();
+    // A click while the restored claude starts finds the id in flight.
+    expect(claimResume(SID)).toBeNull();
+
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(RESUME_IN_FLIGHT_GRACE_MS - 1);
+    expect(isResumeInFlight(SID)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(isResumeInFlight(SID)).toBe(false);
+  });
+
+  it("a live or unreadable registry at drain time skips, and releases the claim at once", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const cases: Array<[ReadonlySet<string> | null, "skip-alive" | "skip-unknown"]> = [
+      [new Set([SID]), "skip-alive"],
+      [null, "skip-unknown"],
+    ];
+    for (const [ids, expected] of cases) {
+      const { params, type } = drain({ readLiveIds: async () => ids });
+      await expect(drainColdResume(params)).resolves.toBe(expected);
+      expect(type).not.toHaveBeenCalled();
+      expect(isResumeInFlight(SID)).toBe(false);
+    }
+    vi.mocked(console.warn).mockRestore();
   });
 });
 
@@ -1319,7 +1474,9 @@ describe("recheckRefusedAfterSweep — sessions refused as live before the sweep
       cmd === "terminal_claude_session_list_live" ? partialLiveRead : settledSweep,
     );
     await expect(recheckRefusedAfterSweep(["hidden"])).resolves.toEqual([]);
-    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live");
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live", {
+      withHolders: false,
+    });
   });
 
   it("resumes nothing when the sweep never settles", async () => {
@@ -1443,7 +1600,9 @@ describe("onHolderSessionReleased — a deferred holder died before adoption", (
     expect(schedule).not.toHaveBeenCalled();
     // The registry WAS read: the refusal came from the strict oracle seeing a
     // partial read, not from a read that never happened.
-    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live");
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live", {
+      withHolders: false,
+    });
   });
 });
 
@@ -1531,6 +1690,31 @@ describe("restore re-runs — one run per page, one cold resume per session (rev
     expect(guard.tryClaim("sess-1")).toBe(false);
     guard.release("sess-1");
     expect(guard.tryClaim("sess-1")).toBe(true);
+  });
+});
+
+describe("RestoreRerunQueue.forget — a re-minted page id restores in full", () => {
+  it("drops the dead scope's restored mark and pending recheck ids", () => {
+    const queue = new RestoreRerunQueue();
+    // Life 1: a full restore completed, then a late recheck owed two ids.
+    expect(queue.begin("post-merge-1")).toBeUndefined();
+    expect(queue.finish("post-merge-1", "restored")).toBeNull();
+    expect(queue.schedule("post-merge-1", ["s1", "s2"])).toBe(true);
+    expect(queue.owes("post-merge-1")).toBe(true);
+    // The scope unmounted and the id was re-minted: the new scope's run is
+    // its FIRST restore, in full, not a recheck of the old life's ids.
+    queue.forget("post-merge-1");
+    expect(queue.owes("post-merge-1")).toBe(false);
+    expect(queue.restoredOnce("post-merge-1")).toBe(false);
+    expect(queue.begin("post-merge-1")).toBeUndefined();
+  });
+
+  it("leaves other pages alone", () => {
+    const queue = new RestoreRerunQueue();
+    queue.begin("page-a");
+    queue.finish("page-a", "restored");
+    queue.forget("post-merge-1");
+    expect(queue.restoredOnce("page-a")).toBe(true);
   });
 });
 

@@ -117,10 +117,75 @@ pub fn replay_target(payload: &JsonValue) -> Option<(Uuid, JsonValue)> {
     Some((agent_id, JsonValue::Object(body)))
 }
 
+/// Withdraw every still-undelivered spooled `spawn-failed` report for
+/// `agent_id`, returning how many were withdrawn.
+///
+/// Called when the agent's launch is ADMITTED (plan
+/// `2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded`
+/// Phase 1.3, review finding A2): with the pending-launches replay a launch can
+/// be refused once (say a `deferred_load:` deferral whose report was spooled)
+/// and then admitted by a later delivery. Replaying the old refusal after that
+/// would tell coord a running agent never started. The withdrawn rows are
+/// marked delivered (acked) — they are superseded, not lost. A row the drain
+/// already has in flight can still land and close the ledger row as refused;
+/// coord's rule that `refused_at` is stamped only while `consumed_at` is unset
+/// protects a launch whose `consumed` coord has already recorded, not this one.
+/// The launch task narrows the window by releasing a refused launch only after
+/// its report is delivered or spooled, so a later admission finds a spooled
+/// report here rather than one in flight.
+pub fn withdraw_spawn_failed(spool: &CloseoutSpool, agent_id: Uuid) -> std::io::Result<usize> {
+    let lane = spawn_report_lane(agent_id);
+    let kind = SessionEventKind::SpawnFailedReport.as_str();
+    let keys: Vec<(Uuid, i64)> = spool
+        .outbox()
+        .pending()?
+        .into_iter()
+        .filter(|r| r.session_id == lane && r.event_kind == kind)
+        .map(|r| (r.session_id, r.seq))
+        .collect();
+    spool.outbox().ack(&keys)?;
+    Ok(keys.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::local_store::OutboxWriter;
+
+    /// Admission withdraws THIS agent's spooled refusals and no one else's:
+    /// two reports for `admitted` and one for `other` are spooled, and after
+    /// the withdraw only `other`'s is still pending — also through a fresh
+    /// writer over the same file, so a restart does not resurrect them.
+    ///
+    /// Mutation: skip the withdraw (both of `admitted`'s rows stay pending),
+    /// or filter on another lane (`other`'s row is withdrawn instead).
+    #[test]
+    fn admission_withdraws_only_the_admitted_agents_spooled_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = spool_in(dir.path());
+        let (admitted, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let body = json!({"reason": "deferred_load:memory:warn", "restarts_attempted": 0});
+        spool_spawn_failed(&spool, admitted, &body).unwrap();
+        spool_spawn_failed(&spool, other, &body).unwrap();
+        spool_spawn_failed(&spool, admitted, &body).unwrap();
+
+        assert_eq!(withdraw_spawn_failed(&spool, admitted).unwrap(), 2);
+        let lanes = |s: &CloseoutSpool| -> Vec<Uuid> {
+            s.outbox()
+                .pending()
+                .unwrap()
+                .iter()
+                .map(|r| r.session_id)
+                .collect()
+        };
+        assert_eq!(lanes(&spool), vec![spawn_report_lane(other)]);
+        drop(spool);
+        assert_eq!(lanes(&spool_in(dir.path())), vec![spawn_report_lane(other)]);
+        assert_eq!(
+            withdraw_spawn_failed(&spool_in(dir.path()), admitted).unwrap(),
+            0
+        );
+    }
     use serde_json::json;
     use std::sync::Arc;
 

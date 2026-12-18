@@ -23,6 +23,7 @@ pub mod agent_worktrees;
 pub mod ai_generation;
 pub mod ai_network_probe;
 pub mod ai_session;
+mod ai_session_media;
 pub mod ai_wait_for;
 pub mod api_requests;
 pub mod api_spec_verify;
@@ -60,14 +61,21 @@ pub mod debug_graceful_exit;
 /// module docs for why the gate is load-bearing.
 #[cfg(debug_assertions)]
 pub mod debug_wedge;
+/// Debug-profile wire hold on a remote tab's source (plan
+/// `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`
+/// Phase 2). Present in every dev-profile runner; see the module docs.
+#[cfg(debug_assertions)]
+pub mod debug_wire_hold;
 pub mod decision_trail_api;
 pub mod development_intelligence;
 pub mod device_jwt_refresher;
 pub mod discovery;
+pub mod wrapper_manifest;
 // `GET /disk/reclaimable` — the runner-local disk-reclaim preview (INV-D1:
 // answers with a build in flight, never gated on the deletion gates).
 pub mod disk_reclaim;
 pub mod dom_capture;
+pub mod element_state_projection;
 pub mod entity_profiles_api;
 pub mod envelope;
 #[cfg(debug_assertions)]
@@ -78,6 +86,7 @@ pub mod extraction;
 pub mod file_browser;
 pub mod file_registry;
 pub mod findings_api;
+pub mod finished_close_door; // POST /terminals/{id}/graceful-exit — an on-demand pass of the wind-down executor's finished_close arm over one pane (plan 2026-10-01 overlord Phase 6)
 pub mod fleet_capacity_api;
 pub mod fleet_policy_poller;
 pub mod generation_rules_api;
@@ -102,10 +111,12 @@ pub mod mcp_servers;
 pub mod memory_consolidation_api;
 pub mod meta_optimizer_api;
 pub mod misc;
+pub mod model_gateway_read;
 pub mod models;
 pub mod monitors;
 pub mod observations_api;
 pub mod online_learning_api;
+pub mod operator_touches; // GET /operator-touches/idle-at-prompt — the idle_at_prompt touch keys this runner emitted (plan 2026-10-01 overlord Phase 4)
 pub mod orchestration_loop_api;
 pub mod orchestration_report;
 pub mod orchestration_run_api;
@@ -132,6 +143,7 @@ pub mod queue;
 pub mod rag;
 pub mod recordings;
 pub mod reflection_api;
+pub mod refusal_envelope;
 pub mod relay_binding; // UI Bridge relay registrant principal binding (plan 2026-09-17-ui-bridge-relay-registration-is-unauthenticated)
 pub mod relay_path_policy; // The closed allowlist of local API paths `backend_relay`'s `http_request` arm may reach (review round 2 finding 1; inverted to an allowlist in round 4)
 pub mod relay_routable;
@@ -177,6 +189,7 @@ pub mod step_type_metadata_api;
 pub mod steward;
 pub mod streaming;
 pub mod subagent_api;
+pub mod task_run_full_state;
 pub mod task_run_inspection;
 pub mod task_run_queries;
 pub mod task_run_structured_output;
@@ -185,6 +198,7 @@ pub mod task_runs;
 pub mod task_supervisor;
 pub mod tauri_proxy;
 pub mod tenant; // GET/PUT /tenant/active — headless door to the device tenant pin
+pub mod terminal_layout; // GET /terminal-layout — per-tab session snapshot, relayed as a read (plan 2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days)
 pub mod terminals;
 pub mod testing;
 // Phase 5.1 of the UI Bridge discoverability/effectiveness plan:
@@ -195,7 +209,6 @@ pub mod testing;
 #[cfg(any(debug_assertions, feature = "test-fixtures"))]
 pub mod test_fixtures;
 pub mod token_analytics;
-pub mod trace_verification;
 pub mod transport;
 pub mod triggers;
 pub mod tunnel_api;

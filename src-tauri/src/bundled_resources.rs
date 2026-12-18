@@ -118,9 +118,18 @@ pub fn resolve(relative: &Path) -> Option<PathBuf> {
 /// yields `None` (the latter with the rejected probe already logged), never a
 /// guess and never the process's cwd.
 pub fn dev_checkout(relative: &Path) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok();
     let root = crate::workspace_paths::workspace_root();
-    dev_checkout_in(exe.as_deref(), root.as_deref(), relative)
+    dev_checkout_under(root.as_deref(), relative)
+}
+
+/// [`dev_checkout`] with the workspace root supplied by the caller instead of
+/// read through [`crate::workspace_paths::workspace_root`]. The exe-relative
+/// rung is unchanged. A caller that must not reach the settings door (a live
+/// test resolving the code-semantics helper) passes
+/// [`crate::workspace_paths::workspace_root_readonly`]'s answer.
+pub(crate) fn dev_checkout_under(root: Option<&Path>, relative: &Path) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    dev_checkout_in(exe.as_deref(), root, relative)
 }
 
 /// Pure core of [`dev_checkout`] with both anchors injected, so the rung

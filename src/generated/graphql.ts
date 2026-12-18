@@ -880,6 +880,21 @@ export const UiBridgeErrorCode = {
    * consistent envelope on both pre-IPC and post-recovery rejection.
    */
   ActionNotSupported: "ACTION_NOT_SUPPORTED",
+  /**
+   * The frontend refused the action before running it — ui-bridge's
+   * canonical `UB-ACTION-REJECTED`, today a root-width mutation asked for
+   * while another runs synchronously. The request was well formed and the
+   * page is in a conflicting state, hence 409.
+   */
+  ActionRejected: "ACTION_REJECTED",
+  /**
+   * The frontend gave up waiting for a condition before it could act —
+   * ui-bridge's canonical `UB-ACTION-TIMEOUT`, today the root-width lock a
+   * responsive capture or a viewport constraint waits on (`budgetMs`) while
+   * another capture holds it. Nothing was changed; the wait is retryable,
+   * which is why the inner-failure status is 503, not 400.
+   */
+  ActionTimeout: "ACTION_TIMEOUT",
   AssertionFailed: "ASSERTION_FAILED",
   CircuitBreakerOpen: "CIRCUIT_BREAKER_OPEN",
   ConcurrencyLimitReached: "CONCURRENCY_LIMIT_REACHED",
@@ -926,6 +941,11 @@ export const UiBridgeErrorCode = {
    * callers can self-correct without parsing prose. Loop iter-2 item 3 —
    * mirrors the `tab/activate` -> `knownTabs` and the action-name gate's
    * envelope shape.
+   *
+   * Also what a request answers when a step it depends on has not run:
+   * ui-bridge's `NO_BASELINE` (`design/evaluate/diff` before
+   * `design/evaluate/baseline`) reads back as this code, at 400 with
+   * `fix_request`, since the caller fixes it by running the missing step.
    */
   InvalidState: "INVALID_STATE",
   /**
@@ -948,6 +968,13 @@ export const UiBridgeErrorCode = {
    * LLM fallback.
    */
   MissingParam: "MISSING_PARAM",
+  /**
+   * The element is registered but has no DOM node to read — ui-bridge's
+   * shared design runtime (`DesignRequestError`, code `NO_DOM_REFERENCE`)
+   * refuses to answer design data for it rather than reading nothing. The
+   * registry is out of step with the page, so the remedy is to resnapshot.
+   */
+  NoDomReference: "NO_DOM_REFERENCE",
   /** `pasteText`'s `text` was not a string. */
   PasteTextInvalid: "PASTE_TEXT_INVALID",
   /** `getScrollback`'s `maxLines` was not a positive integer. */
@@ -955,14 +982,14 @@ export const UiBridgeErrorCode = {
   /**
    * `sendKeys`' `keys` payload was not translatable to a PTY sequence.
    * Caller-payload error: the identical request will fail identically, so
-   * the recovery hint is [`RecoveryHint::FixRequest`].
+   * the next action is `fix_request`.
    */
   SendKeysInvalid: "SEND_KEYS_INVALID",
   /**
    * A view-only action (`focus` / `blur`) was asked of a pane with no
    * mounted terminal view. NOT a payload error — the request is well
    * formed and the remedy is to bring the pane on screen, which is why it
-   * carries [`RecoveryHint::ScrollIntoView`] rather than `FixRequest`.
+   * carries `scroll_into_view` rather than `fix_request`.
    */
   TerminalNoMountedView: "TERMINAL_NO_MOUNTED_VIEW",
   Timeout: "TIMEOUT",
@@ -981,7 +1008,7 @@ export const UiBridgeErrorCode = {
 } as const;
 
 export type UiBridgeErrorCode = (typeof UiBridgeErrorCode)[keyof typeof UiBridgeErrorCode];
-/** Structured error detail with recovery hint. */
+/** Structured error detail with its typed next action. */
 export type UiBridgeErrorDetail = {
   /** Machine-readable error code. */
   code: UiBridgeErrorCode;
@@ -990,10 +1017,18 @@ export type UiBridgeErrorDetail = {
   /** Human-readable error message. */
   message: Scalars["String"]["output"];
   /**
-   * Suggested recovery action, in the serde wire spelling of `RecoveryHint`
-   * (e.g. `"RESNAPSHOT"`, or `{"RETRY_AFTER_MS":1000}` for a data-carrying hint).
+   * What the caller does next: the shared refusal vocabulary's
+   * `NextActionKind` in its snake_case wire spelling (`"resnapshot"`,
+   * `"retry_later"`, `"fix_request"`, `"none_terminal"`, …) — the same
+   * value an HTTP caller reads at `error_detail.recovery.kind`.
    */
   recovery?: Maybe<Scalars["String"]["output"]>;
+  /**
+   * For `recovery: "retry_later"`: the earliest useful retry, in whole
+   * seconds (rounded up, so never 0 for a sub-second delay). Absent when no
+   * delay is known.
+   */
+  recoveryRetryAfterS?: Maybe<Scalars["Int"]["output"]>;
 };
 
 /** Real-time health status of the UI Bridge relay. */

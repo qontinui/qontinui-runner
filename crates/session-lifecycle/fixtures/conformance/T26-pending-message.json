@@ -1,0 +1,45 @@
+{
+ "id": "T26",
+ "cell": "pending-message",
+ "title": "a pending coord message addressed to the session: not closable (G4)",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T26 | a session with a pending coord message addressed to it | not closable (G4) | ignore pending messages |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D13",
+    "action": "observe",
+    "observe": "Scheduled"
+   }
+  }
+ ],
+ "events": [
+  {
+   "ev": "selfcont",
+   "at": -1,
+   "entries": [
+    {
+     "s": "pending_message",
+     "msg_id": "m-1"
+    }
+   ]
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "IgnorePendingMessages"
+   ],
+   "why": "the pending message ignored: closes with a message on its way"
+  }
+ ]
+}

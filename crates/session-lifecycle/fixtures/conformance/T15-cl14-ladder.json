@@ -1,0 +1,1204 @@
+{
+ "id": "T15",
+ "cell": "cl14-ladder",
+ "title": "the 38 coord-finished sessions of 17:4xZ replayed: the ladder's end point, a pinned literal",
+ "source": {
+  "kind": "measured",
+  "sessions": [
+   "048f3a8e",
+   "1b7c2a38",
+   "20cfe43d",
+   "26196b93",
+   "2b289558",
+   "2f4707f5",
+   "36683718",
+   "375a50a7",
+   "3762b127",
+   "460934fe",
+   "46d5fc0b",
+   "4c908130",
+   "4d0470ce",
+   "4e7f7531",
+   "5b262516",
+   "63817cc8",
+   "695a9cb0",
+   "6a224a8c",
+   "6adcab5b",
+   "6b4b3e0a",
+   "7e2cdb0d",
+   "81f45df1",
+   "88f8ceae",
+   "8f869894",
+   "b165b863",
+   "b190ba60",
+   "b42b52d8",
+   "b51d52bf",
+   "beb09bc4",
+   "bfd3c61e",
+   "cc2ff6d6",
+   "d20c0c3b",
+   "dce7cc39",
+   "df4c66e0",
+   "e4785124",
+   "e99bf451",
+   "efacfa99",
+   "f116bbce"
+  ],
+  "row": "| T15 | the 38 coord-finished sessions of 17:4xZ (CL-14), 28 root-cwd, replayed with the root repository moved aside | the verified ladder's end point: ~29 pass G1-G7 with the fixes, **≤ 26** after G2 — a ceiling, because the measured 26 excluded `isMeta` records (`cond4.py`), so peer, own-child and cron-fired revivals were not counted; P13 recomputes it under §2.1's R and pins the result as a literal; the 3 sessions whose transcripts show git mutations of primaries (`b190ba60`, `b165b863`, `e99bf451`) are judged on those primaries | judge root sessions by attribution alone; exclude `isMeta` records from R |",
+  "facts": {
+   "r_reread": "22 of the 38 main transcripts re-read on 2026-12-01 with isMeta records INCLUDED (census cutoff 2026-10-28T17:50Z); 0 peer, scheduled or isMeta post-finish records in any of them; the other 16 are past transcript retention and keep the CL-14 reading (r_read: cl14_ismeta_excluded)",
+   "touched_primaries": "b190ba60, b165b863, e99bf451 carry a touched primary whose state the distillation did not record (unread: true): the kernel reads it Unknown",
+   "ceiling": "kernel 21 <= 26: every session §2.1's R holds (460934fe, e99bf451, 2f4707f5, 6b4b3e0a, b165b863) is already held by G7 or G3, so kernel_conditions == kernel; 8 of the 21 closes rest on a carried CL-14 R reading"
+  },
+  "files": [
+   {
+    "path": "fixtures/cl14/cond3_verdicts.json",
+    "sha256": "2a5931859b3ac1820c538dd010f464551385686141fd18be06878df184cdea1a"
+   },
+   {
+    "path": "fixtures/cl14/finished39.json",
+    "sha256": "08a5a90733e8ed95a3aecf7d37ccbb8f87a6dcb9b7b48626134ca215cda7c746"
+   },
+   {
+    "path": "fixtures/cl14/sw38_sessions.json",
+    "sha256": "9fbf6738c6d359e35366cd9c2070e4b3a1f4ad2e9146f363bb9d3e8cba821149"
+   },
+   {
+    "path": "fixtures/cl14/ws38.json",
+    "sha256": "a264e6e9ae2995481096b5ad16fd82b214debcb9a40c37d4b9f5311e6755df56"
+   },
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "ladder": {
+  "expect": {
+   "as_is": 0,
+   "primitive_fixed": 1,
+   "record_not_grid": 1,
+   "measured_p3": 29,
+   "kernel_conditions": 21,
+   "kernel": 21
+  },
+  "kernel_closes": [
+   "cc2ff6d6",
+   "4c908130",
+   "5b262516",
+   "63817cc8",
+   "46d5fc0b",
+   "81f45df1",
+   "4e7f7531",
+   "8f869894",
+   "20cfe43d",
+   "b51d52bf",
+   "4d0470ce",
+   "2b289558",
+   "dce7cc39",
+   "6a224a8c",
+   "1b7c2a38",
+   "df4c66e0",
+   "88f8ceae",
+   "e4785124",
+   "26196b93",
+   "36683718",
+   "375a50a7"
+  ],
+  "carried_r_reads": 8,
+  "r_holds": [
+   "460934fe",
+   "e99bf451",
+   "6b4b3e0a",
+   "2f4707f5",
+   "b165b863"
+  ],
+  "sessions": [
+   {
+    "id": "f116bbce",
+    "cwd": "worktree",
+    "coord_row": "closed",
+    "wind_down": "live_children",
+    "record": "shell",
+    "work_child": true,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "true",
+    "trees": [
+     {
+      "path": "f116bbce/t0",
+      "member": "cwd",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "f116bbce/t1",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "f116bbce/t2",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "f116bbce/t3",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     }
+    ],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "460934fe",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "dirty_patch_equivalent",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "460934fe/t1",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 1,
+      "upstream": "gone",
+      "patch": "all"
+     },
+     {
+      "path": "460934fe/t2",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "460934fe/t3",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 1,
+      "upstream": "gone",
+      "patch": "all"
+     },
+     {
+      "path": "460934fe/t4",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     },
+     {
+      "origin": "task_notification",
+      "compact": false,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "beb09bc4",
+    "cwd": "deleted",
+    "coord_row": "closed",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "unknown",
+    "primitive_refused": false,
+    "cwd_probe_failed": true,
+    "cwd_in_repo": "unknown",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "bfd3c61e",
+    "cwd": "deleted",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "unknown",
+    "primitive_refused": false,
+    "cwd_probe_failed": true,
+    "cwd_in_repo": "unknown",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "cc2ff6d6",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "048f3a8e",
+    "cwd": "worktree",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "true",
+    "trees": [
+     {
+      "path": "048f3a8e/t0",
+      "member": "cwd",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "048f3a8e/t1",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "048f3a8e/t2",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "048f3a8e/t3",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     }
+    ],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "4c908130",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "3762b127",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "3762b127/t1",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "3762b127/t2",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "3762b127/t3",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "b42b52d8",
+    "cwd": "deleted",
+    "coord_row": "closed",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "unknown",
+    "primitive_refused": false,
+    "cwd_probe_failed": true,
+    "cwd_in_repo": "unknown",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "5b262516",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "63817cc8",
+    "cwd": "worktree",
+    "coord_row": "active",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "clean",
+    "physical": "clean",
+    "primitive_refused": true,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "true",
+    "trees": [
+     {
+      "path": "63817cc8/t0",
+      "member": "cwd",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "63817cc8/t1",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "e99bf451",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "e99bf451/primary",
+      "member": "touched_primary",
+      "primary": true,
+      "unread": true,
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "task_notification",
+      "compact": false,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "46d5fc0b",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "81f45df1",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "4e7f7531",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "8f869894",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "20cfe43d",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "b51d52bf",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "4d0470ce",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "2b289558",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "dce7cc39",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "6a224a8c",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "1b7c2a38",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "7e2cdb0d",
+    "cwd": "deleted",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "unknown",
+    "primitive_refused": false,
+    "cwd_probe_failed": true,
+    "cwd_in_repo": "unknown",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "df4c66e0",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "6b4b3e0a",
+    "cwd": "deleted",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "unknown",
+    "primitive_refused": false,
+    "cwd_probe_failed": true,
+    "cwd_in_repo": "unknown",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "task_notification",
+      "compact": false,
+      "count": 2
+     }
+    ]
+   },
+   {
+    "id": "88f8ceae",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "e4785124",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "26196b93",
+    "cwd": "root",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "b190ba60",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "b190ba60/primary",
+      "member": "touched_primary",
+      "primary": true,
+      "unread": true,
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "d20c0c3b",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "d20c0c3b/t1",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "d20c0c3b/t2",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "695a9cb0",
+    "cwd": "deleted",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "unknown",
+    "primitive_refused": false,
+    "cwd_probe_failed": true,
+    "cwd_in_repo": "unknown",
+    "trees": [],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": []
+   },
+   {
+    "id": "2f4707f5",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "2f4707f5/t1",
+      "member": "attributed",
+      "exists": false,
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "2f4707f5/t2",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     }
+    ],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     },
+     {
+      "origin": "task_notification",
+      "compact": false,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "6adcab5b",
+    "cwd": "deleted",
+    "coord_row": "closed",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "ownership_unreadable",
+    "physical": "unknown",
+    "primitive_refused": false,
+    "cwd_probe_failed": true,
+    "cwd_in_repo": "unknown",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "36683718",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "36683718/t1",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     }
+    ],
+    "r_read": "reread",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "efacfa99",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "live_children",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "efacfa99/t1",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "efacfa99/t2",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "375a50a7",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "idle",
+    "work_child": false,
+    "s0": "shared_checkout",
+    "physical": "clean",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [],
+    "r_read": "reread",
+    "post_finish": []
+   },
+   {
+    "id": "b165b863",
+    "cwd": "root",
+    "coord_row": "active",
+    "wind_down": "grid_busy",
+    "record": "shell",
+    "work_child": true,
+    "s0": "shared_checkout",
+    "physical": "dirty",
+    "primitive_refused": false,
+    "cwd_probe_failed": false,
+    "cwd_in_repo": "false",
+    "trees": [
+     {
+      "path": "b165b863/t1",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t2",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t3",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 4,
+      "upstream": "none",
+      "patch": "not_all"
+     },
+     {
+      "path": "b165b863/t4",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t5",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t6",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t7",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t8",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t9",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t10",
+      "member": "attributed",
+      "slot": "clean",
+      "unpushed": 0,
+      "upstream": "remote:0",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t11",
+      "member": "attributed",
+      "slot": "captured",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all",
+      "tracked": [
+       "f0",
+       "f1",
+       "f2",
+       "f3",
+       "f4",
+       "f5",
+       "f6",
+       "f7",
+       "f8",
+       "f9",
+       "f10",
+       "f11"
+      ]
+     },
+     {
+      "path": "b165b863/t12",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 31,
+      "upstream": "none",
+      "patch": "not_all"
+     },
+     {
+      "path": "b165b863/t13",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/t14",
+      "member": "attributed",
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     },
+     {
+      "path": "b165b863/primary",
+      "member": "touched_primary",
+      "primary": true,
+      "unread": true,
+      "slot": "missing",
+      "unpushed": 0,
+      "upstream": "none",
+      "patch": "all"
+     }
+    ],
+    "r_read": "cl14_ismeta_excluded",
+    "post_finish": [
+     {
+      "origin": "human",
+      "compact": true,
+      "count": 2
+     },
+     {
+      "origin": "human",
+      "compact": false,
+      "count": 2
+     },
+     {
+      "origin": "task_notification",
+      "compact": false,
+      "count": 119
+     }
+    ]
+   }
+  ]
+ },
+ "widening": {
+  "reviewed_against": "architecture §4.2 item 1 (no cwd repository once the root .git is moved aside), §3.3 G7 and §2.1 R; finished-criteria cond. 3",
+  "evidence": "E-CU1 C2/C5/C6 and T11 applied to the measured 38: the root-cwd sessions with an empty or patch-landed touched set close at 0.2.0 and held at 0.1.0"
+ },
+ "partners": [
+  {
+   "mutations": [
+    "DropG7"
+   ],
+   "why": "custody not gating: the deleted-cwd, missing-slot and undistilled-primary sessions close (21 -> 32)"
+  },
+  {
+   "mutations": [
+    "EmptyTouchedSetUnknown"
+   ],
+   "why": "the 0.1.0 rule: an empty touched set reads Unknown, so the root-cwd sessions never close (21 -> 2)"
+  },
+  {
+   "mutations": [
+    "TouchedPrimaryNotJudged"
+   ],
+   "why": "the three primaries the transcripts show mutated go unjudged: b190ba60 closes (21 -> 22)"
+  }
+ ]
+}

@@ -23,7 +23,7 @@ pub mod proptest_strategies;
 pub use evaluator::{
     evaluate, evaluate_batch, evaluate_with_identity, evaluate_with_identity_and_validation,
 };
-pub use fetch::{wrap_snapshot, SnapshotFetchError};
+pub use fetch::{snapshot_telemetry_hash_with, wrap_snapshot, SnapshotFetchError};
 pub use policy::apply_policy;
 pub use result_migration::deserialize_result_with_migration;
 pub use snapshot::IndexedSnapshot;
@@ -34,11 +34,13 @@ pub use snapshot::IndexedSnapshot;
 pub use qontinui_types::ir::{
     IrAssertion, IrAssertionTarget, IrElementCriteria, IrPageSpec, IrState,
 };
+/// The shared code an `SpecAssertionVerdict::Unknown` carries.
+pub use qontinui_types::outcome::UnknownCode;
 pub use qontinui_types::spec_check::{
-    AssertionMiss, AssertionOutcome, AssertionResult, AssertionScope, AssertionSeverityCounts,
-    BridgeFingerprint, CandidateMiss, ClassificationStatus, Confidence, ConjunctEvaluation,
-    ConjunctRule, FieldDiff, MatchOutcome, MatchedElement, MissReason, PolicyConjunct,
-    PolicyEvaluation, PolicyStatus, RecommendedState, SpecCheckPolicy, SpecCheckResult,
-    SpecCheckStepConfig, SpecCheckSummary, SpecValidation, StateMatchResult, ThresholdConfig,
+    AssertionMiss, AssertionResult, AssertionScope, AssertionSeverityCounts, BridgeFingerprint,
+    CandidateMiss, ClassificationStatus, Confidence, ConjunctEvaluation, ConjunctRule, FieldDiff,
+    MatchOutcome, MatchedElement, MissReason, PolicyConjunct, PolicyEvaluation, PolicyStatus,
+    RecommendedState, SpecAssertionVerdict, SpecCheckPolicy, SpecCheckResult, SpecCheckStepConfig,
+    SpecCheckSummary, SpecValidation, StateMatchResult, ThresholdConfig,
 };
 pub use qontinui_types::ui_bridge::{UIBridgeElement, UIBridgeSnapshot};

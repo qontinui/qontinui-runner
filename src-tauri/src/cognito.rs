@@ -194,9 +194,13 @@ pub(crate) struct CognitoCallbackQuery {
 // PKCE login (browser + loopback) — blocking.
 // ============================================================================
 
+/// How a sign-in's error starts when [`bind_loopback_reuseaddr`] fails (its
+/// socket, `SO_REUSEADDR`, bind or listen step). The tests match on it.
+const LOOPBACK_BIND_FAILED: &str = "could not bind loopback callback";
+
 /// Bind the loopback callback port with `SO_REUSEADDR` so a lingering
 /// `TIME_WAIT` socket from a just-completed sign-in never blocks a fresh
-/// rebind on Windows (`os error 10048`). Mirrors `mcp_api::try_bind_port`.
+/// rebind on Windows (`os error 10048`). Mirrors `listeners::bind_reuseaddr`.
 fn bind_loopback_reuseaddr(port: u16) -> std::io::Result<std::net::TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
@@ -435,7 +439,7 @@ fn await_authorization_code(
     // blocks a fresh rebind with `os error 10048`.
     let std_listener = bind_loopback_reuseaddr(port).map_err(|e| {
         format!(
-            "could not bind loopback callback on 127.0.0.1:{port} ({e}). \
+            "{LOOPBACK_BIND_FAILED} on 127.0.0.1:{port} ({e}). \
              Another sign-in may be in progress, or another app is holding the port. \
              Close it and try again."
         )
@@ -1025,13 +1029,22 @@ mod tests {
     }
 
     /// Wait (bounded) until the pending slot holds `url` with its launch error.
-    fn wait_for_pending(url: &str) -> PendingSignIn {
+    /// Returns `None` if the attempt thread ended first (e.g. its bind lost a
+    /// race for the port to an unrelated process) so the caller can retry, or
+    /// fail with the attempt's own error.
+    fn wait_for_pending_or_exit(
+        url: &str,
+        attempt: &std::thread::JoinHandle<Result<String, String>>,
+    ) -> Option<PendingSignIn> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(p) = pending_sign_in() {
                 if p.authorize_url == url && p.browser_launch_error.is_some() {
-                    return p;
+                    return Some(p);
                 }
+            }
+            if attempt.is_finished() {
+                return None;
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1042,15 +1055,48 @@ mod tests {
         }
     }
 
+    /// Start an attempt on a free port and wait for it to register. The port
+    /// from `free_port` is released before the attempt binds it, so another
+    /// process can take it in between; that attempt fails at the loopback
+    /// callback's bind/listen and is retried on a fresh port instead of failing
+    /// the test. Both pending sign-in tests register through here; an attempt
+    /// that ends early for any other reason panics with the attempt's own
+    /// error. That error also covers a failed socket() or setsockopt (EMFILE,
+    /// say), which a fresh port does not fix, so the last one is in the final
+    /// panic.
+    fn start_registered_attempt(
+        url: &'static str,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<Result<String, String>>,
+        PendingSignIn,
+    ) {
+        let mut last_err = String::new();
+        for _ in 0..5 {
+            let port = free_port();
+            let attempt = start_attempt(port, url);
+            if let Some(pending) = wait_for_pending_or_exit(url, &attempt) {
+                return (port, attempt, pending);
+            }
+            let result = attempt.join().expect("attempt thread");
+            let err = result.expect_err("an attempt with no browser cannot succeed");
+            assert!(
+                err.contains(LOOPBACK_BIND_FAILED),
+                "attempt ended before registering, and not at the loopback callback's \
+                 bind/listen: {err}"
+            );
+            last_err = err;
+        }
+        panic!("no attempt for {url} registered after 5 ports; the last failed with: {last_err}");
+    }
+
     #[test]
     fn a_failed_browser_launch_surfaces_the_authorize_url_and_cancel_frees_the_port() {
         let _guard = PENDING_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let port = free_port();
-        let attempt = start_attempt(port, "https://auth.example/authorize?attempt=one");
-
-        let pending = wait_for_pending("https://auth.example/authorize?attempt=one");
+        let (port, attempt, pending) =
+            start_registered_attempt("https://auth.example/authorize?attempt=one");
         assert_eq!(pending.callback_port, port);
         assert_eq!(
             pending.browser_launch_error.as_deref(),
@@ -1082,18 +1128,30 @@ mod tests {
         let _guard = PENDING_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let port = free_port();
-        let first = start_attempt(port, "https://auth.example/authorize?attempt=first");
-        wait_for_pending("https://auth.example/authorize?attempt=first");
+        let (port, first, _) =
+            start_registered_attempt("https://auth.example/authorize?attempt=first");
 
         // The 2026-11-15 shape: a retry inside the first attempt's window.
         // Before P1.2 it failed with `Address already in use`.
+        //
+        // This rebind of the SAME port is not covered by the bind-race retry:
+        // an unrelated `bind(0)` can take the port in the window after the
+        // first attempt releases it. It stays uncovered on purpose, because a
+        // second-attempt bind failure is exactly what a supersede regression
+        // looks like, and a retry here would hide it.
         let second = start_attempt(port, "https://auth.example/authorize?attempt=second");
         assert_eq!(
             first.join().expect("first thread"),
             Err(SIGN_IN_SUPERSEDED.to_string())
         );
-        let second_pending = wait_for_pending("https://auth.example/authorize?attempt=second");
+        let Some(second_pending) =
+            wait_for_pending_or_exit("https://auth.example/authorize?attempt=second", &second)
+        else {
+            panic!(
+                "second attempt ended before registering: {:?}",
+                second.join()
+            );
+        };
 
         assert!(cancel_pending_sign_in(second_pending.attempt_id));
         assert_eq!(

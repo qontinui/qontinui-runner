@@ -70,6 +70,7 @@ const PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/ui-bridge/control/elements", "elements"),
     ("POST", "/shell-commands/{id}/run", "shell_run"),
     ("POST", "/settings/ai/api-key", "ai_api_key"),
+    ("GET", "/terminal-layout", "terminal_layout"),
 ];
 
 fn harness_with(policy: &str, guard_env: Option<&str>, origins_env: Option<&str>) -> Harness {
@@ -1557,6 +1558,31 @@ fn resume_door_is_a_credential_door_and_on_no_allowlist() {
     ));
 }
 
+/// The upgrade verb (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+/// D3.7): `POST /runner/upgrade` swaps the build and exits the runner, and
+/// `GET /runner/upgrade/preflight` runs the named candidate's binaries. Both
+/// are credential doors on no browser allowlist; an agent (NonBrowser) reaches
+/// them.
+#[test]
+fn runner_upgrade_routes_are_credential_doors_and_on_no_allowlist() {
+    for (m, p) in [
+        ("POST", "/runner/upgrade"),
+        ("GET", "/runner/upgrade/preflight"),
+    ] {
+        assert!(is_credential_door(m, p), "{m} {p}");
+        for list in [TRUSTED_ROUTES, FOREIGN_ROUTES, REVIEWED_NOT_DOOR] {
+            assert!(!list.contains(&(m, p)), "{m} {p}");
+        }
+        assert!(!route_allowed(OriginClass::Trusted, m, p), "{m} {p}");
+        assert!(!route_allowed(OriginClass::Foreign, m, p), "{m} {p}");
+        assert!(route_allowed(OriginClass::NonBrowser, m, p), "{m} {p}");
+    }
+    let registered = crate::mcp::relay_path_policy::tests::registered_routes();
+    assert!(registered.contains(&("POST".to_string(), "/runner/upgrade".to_string())));
+    assert!(registered.contains(&("GET".to_string(), "/runner/upgrade/preflight".to_string())));
+}
+
 /// Vet V4 of plan
 /// `2026-10-10-a-session-cannot-declare-the-sibling-it-will-edit-so-the-store-override-hides-its-edits`:
 /// the mid-session edit-sibling route writes under a caller-named path, so it
@@ -1572,6 +1598,71 @@ fn the_edit_sibling_route_is_a_registered_door() {
         "POST".to_string(),
         "/agent-worktrees/edit-sibling".to_string()
     )));
+}
+
+/// `GET /terminal-layout` is a credential door (plan
+/// `2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days`):
+/// it serves terminal titles, session ids, accounts and the device id, and no
+/// browser page needs any of it. Its one caller, qontinui-web's
+/// saved-session-lists capture, arrives over the backend relay shaped as
+/// below: loopback `Host`, the relay's marker header, and no `Origin` or
+/// `Sec-Fetch-*` (both relay hops strip them). That classifies NonBrowser and
+/// is admitted. Every browser origin is refused, the Trusted qontinui-web dev
+/// frontend included, and it is refused under the `off` route policy too: the
+/// door check comes before the policy. The handler counts zero calls for
+/// every refused request.
+#[tokio::test]
+async fn the_terminal_layout_door_admits_the_relayed_read_and_refuses_every_browser() {
+    assert!(is_credential_door("GET", "/terminal-layout"));
+    for policy in ["off", "enforce-doors", "enforce"] {
+        let h = harness(policy);
+        let relayed = req(
+            "GET",
+            "/terminal-layout",
+            &[
+                ("host", &host(&h)),
+                (
+                    crate::mcp::relay_path_policy::RELAYED_REQUEST_HEADER,
+                    crate::mcp::relay_path_policy::RELAYED_REQUEST_HEADER_VALUE,
+                ),
+            ],
+            "",
+        );
+        let (status, _, body) = send(&h, relayed).await;
+        assert_eq!(status, StatusCode::OK, "{policy}: the relayed read: {body}");
+        assert_eq!(h.calls.get("terminal_layout"), 1, "{policy}");
+
+        for origin in [WEB, EVIL, "chrome-extension://abcdefghijklmnop"] {
+            let (status, _, body) = send(
+                &h,
+                req(
+                    "GET",
+                    "/terminal-layout",
+                    &[("host", &host(&h)), ("origin", origin)],
+                    "",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{policy} {origin}: {body}");
+        }
+        // A browser that sends no Origin but cross-site Fetch Metadata.
+        let (status, _, body) = send(
+            &h,
+            req(
+                "GET",
+                "/terminal-layout",
+                &[("host", &host(&h)), ("sec-fetch-site", "cross-site")],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{policy} cross-site: {body}");
+        assert_eq!(
+            h.calls.get("terminal_layout"),
+            1,
+            "{policy}: no browser request reached the handler"
+        );
+    }
 }
 
 /// Grace tripwire: every graced route is a door and a registered route, and
@@ -1836,6 +1927,9 @@ const REVIEWED_NOT_DOOR: &[(&str, &str)] = &[
     ("POST", "/ui-bridge/design/evaluate/baseline"),
     ("GET", "/ui-bridge/design/evaluate/contexts"),
     ("POST", "/ui-bridge/design/evaluate/diff"),
+    // Reads computed styles of the registered elements and diffs them against
+    // declared tokens; relays to the webview, mutates nothing.
+    ("POST", "/ui-bridge/design/tokens/drift"),
     ("GET", "/ui-bridge/diagnostics/readiness"),
     // Not a runner route: a stand-in PHONE's pairing route in
     // `device_pairing_door_tests`, which the runner calls and never serves. The
@@ -1846,6 +1940,7 @@ const REVIEWED_NOT_DOOR: &[(&str, &str)] = &[
     ("POST", "/ui-bridge/sdk/design/evaluate/baseline"),
     ("GET", "/ui-bridge/sdk/design/evaluate/contexts"),
     ("POST", "/ui-bridge/sdk/design/evaluate/diff"),
+    ("POST", "/ui-bridge/sdk/design/tokens/drift"),
     ("GET", "/ui-bridge/sdk/transition/{id}/can-execute"),
 ];
 
@@ -1977,6 +2072,21 @@ async fn tunnel_host_admitted_only_while_tunnel_up() {
 fn loopback_laundering_routes_are_doors() {
     assert!(is_credential_door("POST", "/api-request/test"));
     assert!(is_credential_door("POST", "/ui-bridge/ai/network-probe"));
+}
+
+/// The debug pane-driving doors sit outside `/terminals/*` (their first
+/// segment is `__debug`), so each needs its own entry — pinned so a rename of
+/// either route cannot silently hand it to a Foreign origin.
+#[test]
+fn debug_terminal_routes_are_doors() {
+    assert!(is_credential_door(
+        "POST",
+        "/__debug/terminals/{id}/graceful-exit"
+    ));
+    assert!(is_credential_door(
+        "POST",
+        "/__debug/terminals/{id}/wire-hold"
+    ));
 }
 
 #[test]
@@ -2211,6 +2321,39 @@ async fn a_foreign_origin_cannot_read_a_session_stop_reason() {
         let got = router
             .clone()
             .oneshot(req("GET", "/sessions/x/stop-reason", &headers, ""))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(got, want, "origin {origin:?}");
+    }
+}
+
+/// `GET /model-gateway` (`mcp::model_gateway_read`) is a door, through the
+/// guard LAYER: under the default `enforce-doors` policy a Foreign or a web
+/// origin is refused before the handler runs — not admitted as a shadow
+/// refusal with its origin echoed — while qontinui-studio's local CLI, which
+/// sends no `Origin`, reaches it.
+#[tokio::test]
+async fn a_browser_origin_cannot_read_the_model_gateway_state() {
+    const ROUTE: &str = "/model-gateway";
+    async fn reached() -> StatusCode {
+        StatusCode::OK
+    }
+    let h = harness("enforce-doors");
+    let router = apply(Router::new().route(ROUTE, get(reached)), h.guard.clone());
+    let host = host(&h);
+    for (origin, want) in [
+        (Some(EVIL), StatusCode::FORBIDDEN),
+        (Some(WEB), StatusCode::FORBIDDEN),
+        (None, StatusCode::OK),
+    ] {
+        let mut headers = vec![("host", host.as_str())];
+        if let Some(o) = origin {
+            headers.push(("origin", o));
+        }
+        let got = router
+            .clone()
+            .oneshot(req("GET", ROUTE, &headers, ""))
             .await
             .unwrap()
             .status();

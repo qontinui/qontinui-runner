@@ -1,0 +1,45 @@
+{
+ "id": "T17",
+ "cell": "traceless-compaction",
+ "title": "a traceless idle compaction at +53.8 min (.claude-sales): the idle clock is the last turn end, the grace restarts after it",
+ "source": {
+  "kind": "synthetic",
+  "row": "| T17 | the 10 `.claude-sales` traceless resets at +53.8 min | the idle clock is the last turn end; the grace window restarts after the compaction | use `statusUpdatedAt` (grace never completes) |",
+  "files": [
+   {
+    "path": "design/final-architecture-v2.md",
+    "sha256": "e8a27e177698e311b8a75aecee2c287731193ee95fe0b1e867fa99bf1a5358cc"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "host": "interim",
+ "state": {
+  "mode": "attended"
+ },
+ "readers": {
+  "registry": {
+   "status": "idle",
+   "status_updated_at": -15.4,
+   "turn": "ended",
+   "turn_end": -70,
+   "last_compact_end": -15.4
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "IdleClockFromStatusUpdatedAt"
+   ],
+   "why": "statusUpdatedAt as the idle clock: an attended session never reaches I6's 60 min"
+  }
+ ]
+}

@@ -1,0 +1,75 @@
+{
+ "id": "E-CU1",
+ "cell": "C6",
+ "title": "E-CU1 C6 / C6-ctl: an unpushed plumbing commit into a primary the transcript names (Dirty); the same tree, not named (Clean)",
+ "source": {
+  "kind": "experiment",
+  "experiment": "E-CU1",
+  "note": "cells C6 and C6-ctl: the touched set, not the tree, is what finds C6",
+  "files": [
+   {
+    "path": "experiments/E-CU1.md",
+    "sha256": "896d1f8433bdffd88d6fa7ab0697e6f516902467d97a12bbb8c6569ddf9b3352"
+   },
+   {
+    "path": "experiments/E-CU1/cells.json",
+    "sha256": "a931cc996d64cfe8c43ce2a4acd88d2eb999a28606e20bfae9a5f2c3cf84bc5c"
+   },
+   {
+    "path": "experiments/E-CU1/custody_eval.py",
+    "sha256": "7031e16f17e7e48e97a318e7c50c6a36af8fe448ffef8a4eb4896b73705769f1"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 0,
+   "expect": {
+    "rule": "D18",
+    "action": "continue",
+    "message": "DirtyTree"
+   },
+   "readers": {
+    "custody": {
+     "trees": [
+      {
+       "path": "qontinui-dev-notes",
+       "member": "touched_primary",
+       "slot": "missing",
+       "unpushed": 1,
+       "upstream": "remote:1",
+       "patch": "not_all",
+       "primary": true
+      }
+     ],
+     "cwd_in_repo": "false"
+    }
+   }
+  },
+  {
+   "now": 1,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   },
+   "readers": {
+    "custody": {
+     "trees": [],
+     "cwd_in_repo": "false"
+    }
+   }
+  }
+ ],
+ "partners": [
+  {
+   "mutations": [
+    "TouchedPrimaryNotJudged"
+   ],
+   "why": "a touched primary not judged: C6's unpushed commit closes"
+  }
+ ],
+ "widening": {
+  "reviewed_against": "architecture §4.2 item 1 (no cwd repository once the root .git is moved aside) and §3.3 G7; finished-criteria cond. 3",
+  "evidence": "E-CU1 C6-ctl (the same tree state, not named by the transcript: Clean)"
+ }
+}
