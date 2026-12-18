@@ -3336,13 +3336,9 @@ jobs:
       # expired in`). The `after` step runs `if: always()`, because the failed
       # runs are the ones whose load matters, and it carries vitest's outcome
       # so a notice after a lint or build failure (vitest skipped) reads as
-      # such. The script's fixture tests run first, gating: the notice's
-      # absent-never-zero contract is checked on the lane that emits it.
-      - name: Test the CPU-notice script
-        timeout-minutes: 1
-        shell: bash
-        run: bash scripts/tests/test_frontend_tests_cpu.sh
-
+      # such. The script's fixture tests run LAST, gating: the notice's
+      # absent-never-zero contract is checked on the lane that emits it, and
+      # a fault in that evidence can never keep vitest from running.
       - name: Record CPU pressure (before vitest)
         continue-on-error: true
         shell: bash
@@ -3358,6 +3354,11 @@ jobs:
         continue-on-error: true
         shell: bash
         run: bash scripts/ci/frontend-tests-cpu.sh after "${{ steps.vitest.outcome }}"
+
+      - name: Test the CPU-notice script
+        timeout-minutes: 1
+        shell: bash
+        run: bash scripts/tests/test_frontend_tests_cpu.sh
 
   # Phase 3 / F2 — debug test-fixtures seam gate.
   #

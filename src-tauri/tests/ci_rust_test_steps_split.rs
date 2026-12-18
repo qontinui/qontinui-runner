@@ -2558,6 +2558,11 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         selftest.get("continue-on-error").is_none() && selftest.get("if").is_none(),
         "`{NOTICE_SELFTEST}` must gate"
     );
+    assert!(
+        position(&fe_steps, NOTICE_SELFTEST) > position(&fe_steps, "Run frontend unit tests"),
+        "`{NOTICE_SELFTEST}` must run after vitest: a fault in the CPU evidence must never \
+         keep the frontend check itself from running"
+    );
 
     // The CPU notices: one immediately before vitest, one immediately after
     // it that runs `if: always()`, both unable to fail the job.
