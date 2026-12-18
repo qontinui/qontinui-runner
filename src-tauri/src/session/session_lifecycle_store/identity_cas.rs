@@ -225,6 +225,7 @@ mod tests {
     /// An open record for `sid` on `terminal_id` under `config_dir`.
     fn rec(sid: &str, terminal_id: &str, config_dir: Option<&str>) -> TerminalSessionRecord {
         TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: sid.to_string(),
             config_dir: config_dir.map(str::to_string),
             working_dir: Some("/repo".to_string()),
@@ -462,5 +463,95 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Re-key the fresh pin `rk-pin` on `term-live` over the session's record
+    /// `rk-sess` left open on `term-dead`, and return the record as moved.
+    fn rekey_over_dead_pane(store: &SessionLifecycleStore) -> TerminalSessionRecord {
+        let out = store.rekey_identity_over_dead_pane_if_unchanged(
+            "rk-pin",
+            "rk-sess",
+            "term-live",
+            Some(DIR_A),
+            "term-dead",
+            &dir_update(DIR_B),
+            7,
+        );
+        assert!(matches!(out, RekeyOutcome::Rekeyed(_)), "{out:?}");
+        store.get("rk-sess").unwrap()
+    }
+
+    /// Review A1 on #3707: the relaunch flags were derived from the session's
+    /// first launch, which only the record on the dead pane saw, and the
+    /// re-key carries them. Left at the fresh pin's `None`, the live pane's
+    /// next hook report (not a `startup`) would close the slot with a refusal,
+    /// and as the first write wins, every later relaunch would drop the flags.
+    #[test]
+    fn a_rekey_over_a_dead_panes_record_keeps_its_relaunch_flags() {
+        use crate::session::resume_argv::ResumeFlags;
+        let (_d, store) = open_store();
+        let mut pinned = rec("rk-pin", "term-live", Some(DIR_A));
+        pinned.confirmed_at = None;
+        store.record_open(pinned);
+        store.record_open(rec("rk-sess", "term-dead", Some(DIR_A)));
+        let flags = ResumeFlags::Replay {
+            flags: vec!["--verbose".to_string()],
+        };
+        assert_eq!(
+            store.set_resume_flags("rk-sess", "term-dead", Some("startup"), flags.clone()),
+            ResumeFlagsWrite::Written
+        );
+
+        let moved = rekey_over_dead_pane(&store);
+        assert_eq!(moved.terminal_id, "term-live");
+        assert_eq!(moved.resume_flags, Some(flags.clone()));
+        // The live pane's next report finds the slot already filled.
+        assert_eq!(
+            store.set_resume_flags(
+                "rk-sess",
+                "term-live",
+                Some("resume"),
+                ResumeFlags::Replay { flags: Vec::new() }
+            ),
+            ResumeFlagsWrite::AlreadySet
+        );
+        assert_eq!(store.get("rk-sess").unwrap().resume_flags, Some(flags));
+    }
+
+    /// Review A2 on #3707: the gate's dispatch episode travels WITH the gate.
+    /// Adopting the occupant's gate adopts its episode, and replaces an
+    /// episode the fresh pin carried for another gate, even with `None`.
+    #[test]
+    fn a_rekey_over_a_dead_panes_record_keeps_its_gates_dispatch_episode() {
+        const GATE: &str = "0f6b6b2e-8a52-4a4f-9a51-6a3c4c0d7a11";
+        const EPISODE: &str = "2026-12-14T10:00:00.000000Z";
+
+        // The occupant's gate comes with the episode it was claimed under.
+        let (_d, store) = open_store();
+        let mut pinned = rec("rk-pin", "term-live", Some(DIR_A));
+        pinned.confirmed_at = None;
+        store.record_open(pinned);
+        let mut stale = rec("rk-sess", "term-dead", Some(DIR_A));
+        stale.gate_id = Some(GATE.to_string());
+        stale.gate_dispatched_at = Some(EPISODE.to_string());
+        store.record_open(stale);
+        let moved = rekey_over_dead_pane(&store);
+        assert_eq!(moved.gate_id.as_deref(), Some(GATE));
+        assert_eq!(moved.gate_dispatched_at.as_deref(), Some(EPISODE));
+
+        // A pin bound to another gate under another episode: the occupant's
+        // gate replaces both, its unknown episode included.
+        let (_d2, store) = open_store();
+        let mut pinned = rec("rk-pin", "term-live", Some(DIR_A));
+        pinned.confirmed_at = None;
+        pinned.gate_id = Some("7a2d4c1e-3b5f-4e6a-8c9d-0e1f2a3b4c5d".to_string());
+        pinned.gate_dispatched_at = Some("2026-12-01T00:00:00.000000Z".to_string());
+        store.record_open(pinned);
+        let mut stale = rec("rk-sess", "term-dead", Some(DIR_A));
+        stale.gate_id = Some(GATE.to_string());
+        store.record_open(stale);
+        let moved = rekey_over_dead_pane(&store);
+        assert_eq!(moved.gate_id.as_deref(), Some(GATE));
+        assert_eq!(moved.gate_dispatched_at, None);
     }
 }

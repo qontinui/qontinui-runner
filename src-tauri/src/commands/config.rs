@@ -753,6 +753,9 @@ fn gateway_launch_dir(
 /// `QONTINUI_GATE_ID` / `QONTINUI_GATE_DEVICE_ID`, so the session can still
 /// report its own work outcome (plan 2026-10-03 D3). Both or neither — coord
 /// accepts neither half alone — and only as well-formed UUIDs.
+///
+/// `resume_args` are the persisted launch's replayable flags (see
+/// [`replayable_resume_args`]); absent or empty types the default resume.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn build_ai_resume_command(
@@ -763,6 +766,7 @@ pub fn build_ai_resume_command(
     full_resume: bool,
     gate_id: Option<String>,
     gate_device_id: Option<String>,
+    resume_args: Option<Vec<String>>,
 ) -> Result<CommandResponse, String> {
     if let Some(refusal) = crate::model_gateway::spawn_refusal() {
         return Err(refusal);
@@ -777,6 +781,7 @@ pub fn build_ai_resume_command(
         is_windows,
         full_resume,
         &settings::get_claude_session_permission(),
+        resume_args.as_deref().unwrap_or_default(),
     )?;
     let (gate_prefix, gate_suffix) =
         resume_gate_env(gate_id.as_deref(), gate_device_id.as_deref(), is_windows);
@@ -831,6 +836,77 @@ pub(crate) fn resume_gate_env(
     }
 }
 
+/// The persisted launch's flags a resume replays (plan
+/// `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`, Phase 6
+/// / D11), split into the `extra_required` tail and the replayed permission
+/// mode.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReplayedResume {
+    /// Every replayed flag except `--permission-mode`.
+    pub(crate) flags: Vec<String>,
+    /// The replayed `--permission-mode` value, when the launch named one.
+    pub(crate) permission_mode: Option<String>,
+}
+
+/// Re-derive [`ReplayedResume`] from the flags a caller offers.
+///
+/// The args come over IPC, so they are put through the SAME replay rules the
+/// runner derived them with ([`crate::session::resume_argv::replay_args`]):
+/// only allowlisted flags survive (a `--settings`, `--mcp-config` or
+/// `--plugin-dir` is dropped with its value), every token must be shell-inert,
+/// and any refusal refuses the WHOLE replay — never escaped.
+pub(crate) fn replayable_resume_args(
+    resume_args: &[String],
+    session_id: &str,
+) -> Result<ReplayedResume, String> {
+    if resume_args.is_empty() {
+        return Ok(ReplayedResume::default());
+    }
+    let replay =
+        crate::session::resume_argv::replay_args(resume_args, session_id, None).map_err(|why| {
+            format!("refusing to resume: the replayed launch flags are refused ({why})")
+        })?;
+    let mut out = ReplayedResume::default();
+    let mut args = replay.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--permission-mode" {
+            out.permission_mode = args.next();
+        } else if let Some(mode) = arg.strip_prefix("--permission-mode=") {
+            out.permission_mode = Some(mode.to_string());
+        } else {
+            out.flags.push(arg);
+        }
+    }
+    Ok(out)
+}
+
+/// The rendered resume with the launch's own permission mode in place of the
+/// site default — only under the site-default posture, where the default is
+/// `bypassPermissions` and every replayable mode
+/// ([`crate::session::resume_argv::PERMISSION_MODES`]) is at most as
+/// permissive. Under the operator's allow-list posture the allow-list wins and
+/// the replayed mode is dropped.
+fn apply_replayed_permission_mode(
+    body: String,
+    mode: Option<&str>,
+    posture: &crate::claude_session::launch_spec::SessionPermissionSetting,
+) -> Result<String, String> {
+    use crate::claude_session::launch_spec::SessionPermissionSetting;
+    let Some(mode) = mode.filter(|m| *m != "bypassPermissions") else {
+        return Ok(body);
+    };
+    if !matches!(posture, SessionPermissionSetting::SiteDefault) {
+        return Ok(body);
+    }
+    const SITE_DEFAULT: &str = "--permission-mode bypassPermissions";
+    if body.matches(SITE_DEFAULT).count() != 1 {
+        return Err(
+            "refusing to resume: the replayed permission mode could not be applied".to_string(),
+        );
+    }
+    Ok(body.replacen(SITE_DEFAULT, &format!("--permission-mode {mode}"), 1))
+}
+
 /// Pure core of [`build_ai_resume_command`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_ai_resume_command(
@@ -842,6 +918,7 @@ pub(crate) fn render_ai_resume_command(
     is_windows: bool,
     full_resume: bool,
     posture: &crate::claude_session::launch_spec::SessionPermissionSetting,
+    resume_args: &[String],
 ) -> Result<String, String> {
     use crate::claude_session::launch_spec::{
         render_pty_command, LaunchConfig, LaunchSpec, PermissionMode,
@@ -882,10 +959,12 @@ pub(crate) fn render_ai_resume_command(
     if let Some(dir) = config_dir {
         crate::claude_session::launch_spec::check_shell_safe_path(dir)?;
     }
+    let replayed = replayable_resume_args(resume_args, session_id)?;
     let spec = LaunchSpec {
         config_dir: config_dir.map(str::to_string),
         permission: PermissionMode::BypassPermissions,
         resume_id: Some(session_id.to_string()),
+        extra_required: replayed.flags,
         ..Default::default()
     };
     let cfg = LaunchConfig {
@@ -893,7 +972,11 @@ pub(crate) fn render_ai_resume_command(
         account_command: None,
         session_permission: posture.clone(),
     };
-    let body = render_pty_command(&spec, &cfg, is_windows);
+    let body = apply_replayed_permission_mode(
+        render_pty_command(&spec, &cfg, is_windows),
+        replayed.permission_mode.as_deref(),
+        posture,
+    )?;
     let mut prefix = if gateway_declared {
         // Clear vendor env the pane's shell may hold (review N2).
         crate::model_gateway::env_scrub_prefix(is_windows)
@@ -952,6 +1035,64 @@ mod resume_render_tests {
 
     const SID: &str = "230feb99-2dd7-42d7-92bc-6d36c1883089";
 
+    /// Phase 6: a persisted launch's allowlisted flags ride the resume; its
+    /// restrictive permission mode replaces the site default (never under the
+    /// operator's allow-list); a non-allowlisted flag is dropped; a non-inert
+    /// token refuses the whole replay.
+    #[test]
+    fn replayed_launch_args_ride_the_resume_under_the_rendered_posture() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let render = |a: &[String], posture: &SessionPermissionSetting| {
+            render_ai_resume_command(SID, "claude", None, false, None, false, false, posture, a)
+        };
+        let site = SessionPermissionSetting::default();
+
+        let cmd = render(
+            &args(&[
+                "--model",
+                "opus",
+                "--permission-mode",
+                "plan",
+                "--add-dir",
+                "/srv/x",
+            ]),
+            &site,
+        )
+        .expect("renders");
+        assert!(cmd.contains(&format!("--resume {SID}")), "{cmd}");
+        assert!(cmd.contains("--model opus"), "{cmd}");
+        assert!(cmd.contains("--add-dir /srv/x"), "{cmd}");
+        assert!(
+            cmd.contains("--permission-mode plan"),
+            "the launch's stricter mode wins: {cmd}"
+        );
+        assert!(!cmd.contains("bypassPermissions"), "{cmd}");
+        assert_eq!(cmd.matches("--permission-mode").count(), 1, "{cmd}");
+
+        // Under the operator's allow-list the allow-list wins.
+        let allow = SessionPermissionSetting::AllowList {
+            tools: vec!["Read".to_string()],
+        };
+        let cmd = render(&args(&["--permission-mode", "plan"]), &allow).expect("renders");
+        assert!(cmd.contains("--permission-mode dontAsk"), "{cmd}");
+        assert!(!cmd.contains("plan"), "{cmd}");
+
+        // A flag outside the replay allowlist never reaches the command.
+        let cmd = render(
+            &args(&["--settings", "/tmp/x.json", "--model", "opus"]),
+            &site,
+        )
+        .expect("renders");
+        assert!(
+            !cmd.contains("--settings") && !cmd.contains("/tmp/x.json"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("--model opus"), "{cmd}");
+
+        // A non-inert token refuses the whole replay.
+        assert!(render(&args(&["--add-dir", "/srv/my project"]), &site).is_err());
+    }
+
     /// The non-gateway, bypass case types exactly what the frontend used to.
     #[test]
     fn default_resume_matches_the_historical_typed_command() {
@@ -964,6 +1105,7 @@ mod resume_render_tests {
             false,
             true,
             &SessionPermissionSetting::SiteDefault,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -984,6 +1126,7 @@ mod resume_render_tests {
             false,
             false,
             &Default::default(),
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -1005,6 +1148,7 @@ mod resume_render_tests {
             false,
             false,
             &Default::default(),
+            &[],
         )
         .unwrap();
         // After the vendor-env scrub prefix (review N2), the gateway dir.
@@ -1021,8 +1165,9 @@ mod resume_render_tests {
         let posture = SessionPermissionSetting::AllowList {
             tools: vec!["Read".to_string()],
         };
-        let cmd = render_ai_resume_command(SID, "claude", None, false, None, true, true, &posture)
-            .unwrap();
+        let cmd =
+            render_ai_resume_command(SID, "claude", None, false, None, true, true, &posture, &[])
+                .unwrap();
         assert!(
             cmd.starts_with("$env:CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=\"999999999\"; "),
             "{cmd}"
@@ -1049,6 +1194,7 @@ mod resume_render_tests {
             false,
             true,
             &Default::default(),
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("gateway"), "{err}");
@@ -1067,6 +1213,7 @@ mod resume_render_tests {
             false,
             false,
             &Default::default(),
+            &[],
         )
         .unwrap();
         assert!(posix.starts_with("env -u ANTHROPIC_API_KEY "), "{posix}");
@@ -1080,6 +1227,7 @@ mod resume_render_tests {
             true,
             false,
             &Default::default(),
+            &[],
         )
         .unwrap();
         assert!(
@@ -1096,6 +1244,7 @@ mod resume_render_tests {
             false,
             false,
             &Default::default(),
+            &[],
         )
         .unwrap();
         assert!(!plain.contains("env -u"));
@@ -1114,6 +1263,7 @@ mod resume_render_tests {
             false,
             false,
             &Default::default(),
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("gemini"), "{err}");
@@ -1130,11 +1280,13 @@ mod resume_render_tests {
             None,
             false,
             true,
-            &p
+            &p,
+            &[],
         )
         .is_err());
         assert!(
-            render_ai_resume_command("", "claude", None, false, None, false, true, &p).is_err()
+            render_ai_resume_command("", "claude", None, false, None, false, true, &p, &[],)
+                .is_err()
         );
         for dir in [
             "/x\"; evil",
@@ -1146,8 +1298,18 @@ mod resume_render_tests {
             "C:\\claude\\",
         ] {
             assert!(
-                render_ai_resume_command(SID, "claude", Some(dir), false, None, false, true, &p)
-                    .is_err(),
+                render_ai_resume_command(
+                    SID,
+                    "claude",
+                    Some(dir),
+                    false,
+                    None,
+                    false,
+                    true,
+                    &p,
+                    &[],
+                )
+                .is_err(),
                 "{dir}"
             );
         }
