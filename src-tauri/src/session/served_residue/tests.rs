@@ -35,8 +35,24 @@ fn write(path: &Path, bytes: &[u8]) {
 
 fn init(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "--quiet", "-b", "main"]);
+    // `--template=` keeps the box's `init.templateDir` out: a template's
+    // `info/exclude` would otherwise be copied into every fixture repo.
+    git(dir, &["init", "--quiet", "--template=", "-b", "main"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
+    // Keep the box's excludes file out too. Git reads `core.excludesFile`,
+    // which defaults to `$XDG_CONFIG_HOME/git/ignore` or
+    // `~/.config/git/ignore`. A box that ignores
+    // `**/.claude/settings.local.json` there hid the file
+    // `untracked_file_outside_the_corpus_is_uncommitted` writes, so that test
+    // failed on that box alone. A repo-local value wins over the default and
+    // over a global setting, and git reads a file that does not exist as
+    // empty. Command-scope config (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`)
+    // still outranks it; nothing on a box sets those for a test run.
+    let no_excludes = dir.join(".git").join("no-excludes");
+    git(
+        dir,
+        &["config", "core.excludesFile", no_excludes.to_str().unwrap()],
+    );
 }
 
 const SKILL_BODY: &str = "---\nname: demo\ndescription: d\n---\n# Demo\n";
@@ -264,7 +280,7 @@ fn edited_copy_hidden_by_an_exclude_is_uncommitted() {
     let exclude = fx.primary.join(".git/info/exclude");
     let mut ex = std::fs::read_to_string(&exclude).unwrap_or_default();
     ex.push_str("/.claude/skills/demo/helper.sh\n");
-    // `info/` exists only when git's init template made it.
+    // The fixture's repos have no `info/`; `write` creates it.
     write(&exclude, ex.as_bytes());
     std::fs::write(
         fx.tree.join(".claude/skills/demo/helper.sh"),
@@ -342,6 +358,71 @@ fn untracked_file_outside_the_corpus_is_uncommitted() {
     fx.provision();
     write(&fx.tree.join(".claude/settings.local.json"), b"{}\n");
     assert!(fx.judge().uncommitted.is_some());
+}
+
+/// A global or default excludes file does not reach the fixture's repos. One
+/// operator box's `~/.config/git/ignore` (git's default excludes file) hides
+/// `.claude/settings.local.json`; here a global `core.excludesFile` set
+/// through `GIT_CONFIG_GLOBAL` stands in for it, and the file stays visible
+/// in a fixture tree. A plain repo with the same global config is the control:
+/// it must hide the file, or the lever did not take and the test proves
+/// nothing.
+#[test]
+fn a_global_excludes_file_does_not_reach_the_fixture() {
+    let fx = Fixture::new(&[]);
+    let box_home = fx.primary.parent().unwrap().join("box-home");
+    let ignore = box_home.join("ignore");
+    write(&ignore, b"**/.claude/settings.local.json\n");
+    let gitconfig = box_home.join("gitconfig");
+    // `git config --file` quotes and escapes the path, which a hand-written
+    // value would not.
+    let mut set = crate::process_helpers::no_window("git");
+    set.arg("config")
+        .arg("--file")
+        .arg(&gitconfig)
+        .arg("core.excludesFile")
+        .arg(&ignore);
+    let out = crate::process_helpers::output_with_timeout(set, Duration::from_secs(60))
+        .expect("git runs within 60 s");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let status = |dir: &Path| -> String {
+        let mut cmd = crate::process_helpers::no_window("git");
+        cmd.arg("-C")
+            .arg(dir)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .env("GIT_CONFIG_GLOBAL", &gitconfig);
+        let out = crate::process_helpers::output_with_timeout(cmd, Duration::from_secs(60))
+            .expect("git runs within 60 s");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // The control: a repo without the fixture's local value.
+    let plain = box_home.join("control");
+    std::fs::create_dir_all(&plain).unwrap();
+    git(&plain, &["init", "--quiet", "--template=", "-b", "main"]);
+    write(&plain.join(".claude/settings.local.json"), b"{}\n");
+    let control = status(&plain);
+    assert!(
+        !control.contains(".claude/settings.local.json"),
+        "the global excludes file did not take, so this test proves nothing: {control:?}"
+    );
+
+    write(&fx.tree.join(".claude/settings.local.json"), b"{}\n");
+    let seen = status(&fx.tree);
+    assert!(
+        seen.contains(".claude/settings.local.json"),
+        "a global excludes file hid the fixture's file: {seen:?}"
+    );
 }
 
 /// An agent def matching no reference, at a path no provisioner ever held.
