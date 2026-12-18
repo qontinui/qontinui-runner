@@ -2487,6 +2487,102 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         "`Typecheck frontend code` ran the `tsc` that `pnpm run build` already runs in \
          the same job; it must not come back"
     );
+
+    // 4. Bounds and CPU evidence (plan
+    //    `2026-12-12-runner-light-lane-vitest-job-times-out-and-reddens-whole-candidates`
+    //    Phase 2, D4). Every step that runs pnpm carries its own literal
+    //    `timeout-minutes`, so an overrun fails naming that step; the job cap
+    //    contains their sum plus the measured overhead, so an overrun is never
+    //    a job-level `cancelled` first.
+    let pnpm_steps: Vec<&serde_yaml::Value> = fe_steps
+        .iter()
+        .filter(|s| {
+            s.get("run")
+                .and_then(|r| r.as_str())
+                .is_some_and(|r| r.lines().any(|l| l.trim_start().starts_with("pnpm ")))
+        })
+        .collect();
+    assert!(
+        pnpm_steps.len() > OWNED.len(),
+        "`frontend-tests` must run pnpm in the install step and the four owned steps; \
+         found {} pnpm steps",
+        pnpm_steps.len()
+    );
+    let step_bounds: u64 = pnpm_steps
+        .iter()
+        .map(|s| {
+            let name = step_name(s).unwrap_or("<unnamed>");
+            timeout_minutes(s, name)
+        })
+        .sum();
+    // Job minus its five pnpm steps: max 49 s over the 329 jobs measured
+    // 2026-12-12..18, rounded up. Plus one minute for the two CPU-notice
+    // steps, whose reads are bounded inside the step rather than by a step
+    // `timeout-minutes` (see below).
+    const FRONTEND_MEASURED_OVERHEAD_MAX_MINUTES: u64 = 1;
+    const CPU_NOTICE_ALLOWANCE_MINUTES: u64 = 1;
+    let floor = step_bounds + FRONTEND_MEASURED_OVERHEAD_MAX_MINUTES + CPU_NOTICE_ALLOWANCE_MINUTES;
+    let job_cap = job
+        .get("timeout-minutes")
+        .and_then(|v| v.as_u64())
+        .expect("`frontend-tests` must carry an integer job-level `timeout-minutes`");
+    assert!(
+        job_cap >= floor,
+        "`frontend-tests` timeout-minutes ({job_cap}) must be >= the pnpm step bounds \
+         ({step_bounds}) + measured overhead ({FRONTEND_MEASURED_OVERHEAD_MAX_MINUTES}) + \
+         the CPU-notice allowance ({CPU_NOTICE_ALLOWANCE_MINUTES}) = {floor}: a smaller cap \
+         cancels the job before a step bound can name the step that overran"
+    );
+
+    // The CPU notices: one immediately before vitest, one immediately after
+    // it that runs `if: always()`, both unable to fail the job.
+    const NOTICE_BEFORE: &str = "Record CPU pressure (before vitest)";
+    const NOTICE_AFTER: &str = "Record CPU pressure (after vitest)";
+    const VITEST: &str = "Run frontend unit tests";
+    let vitest_at = position(&fe_steps, VITEST);
+    assert_eq!(
+        position(&fe_steps, NOTICE_BEFORE) + 1,
+        vitest_at,
+        "`{NOTICE_BEFORE}` must directly precede `{VITEST}`"
+    );
+    assert_eq!(
+        position(&fe_steps, NOTICE_AFTER),
+        vitest_at + 1,
+        "`{NOTICE_AFTER}` must directly follow `{VITEST}`"
+    );
+    for (name, phase) in [(NOTICE_BEFORE, "before"), (NOTICE_AFTER, "after")] {
+        let step = find_step(&fe_steps, name);
+        assert_eq!(
+            step.get("continue-on-error").and_then(|v| v.as_bool()),
+            Some(true),
+            "`{name}` must carry `continue-on-error: true`: CPU evidence may never fail the job"
+        );
+        assert!(
+            step.get("timeout-minutes").is_none(),
+            "`{name}` must carry no step `timeout-minutes`: paired with `continue-on-error` \
+             it is the combination ci.yml leaves unreconciled (it may cancel the JOB); the \
+             script bounds each read with `timeout` instead"
+        );
+        assert_eq!(
+            command_lines(step, name).trim(),
+            format!("bash scripts/ci/frontend-tests-cpu.sh {phase}"),
+            "`{name}` must run the CPU-notice script for its phase"
+        );
+    }
+    assert_eq!(
+        find_step(&fe_steps, NOTICE_AFTER)
+            .get("if")
+            .and_then(|v| v.as_str()),
+        Some("always()"),
+        "`{NOTICE_AFTER}` must run `if: always()`: a failed vitest is the run whose load matters"
+    );
+    let script = std::fs::read_to_string(repo_root().join("scripts/ci/frontend-tests-cpu.sh"))
+        .expect("scripts/ci/frontend-tests-cpu.sh exists");
+    assert!(
+        script.contains("::notice title=frontend-tests-cpu::")
+            && script.trim_end().ends_with("exit 0"),
+        "the CPU-notice script must emit `::notice title=frontend-tests-cpu::` and end `exit 0`"
+    );
 }
 
 /// Plan `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
