@@ -20,7 +20,7 @@
 //! cargo test -p qontinui-backend-generator --test runtime_phase3 -- --ignored
 //! ```
 //!
-//! Ports: app on 8012, postgres on 55434 (distinct from the Phase-2 test's 8011/55433).
+//! Ports: app on 8012, postgres on 55434 (distinct from the Phase-2 test's 8014/55433).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

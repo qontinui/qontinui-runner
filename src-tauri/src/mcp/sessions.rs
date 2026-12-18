@@ -188,7 +188,7 @@ fn spawned_session_context(
     pinned_config_dir: Option<String>,
 ) -> AiSessionContext {
     let mut session_ctx = AiSessionContext::for_session(task_run_id, task_name);
-    session_ctx.pinned_config_dir = pinned_config_dir;
+    session_ctx.account = pinned_config_dir.map(crate::ai_provider::AccountChoice::Pinned);
     session_ctx
 }
 
@@ -2288,7 +2288,21 @@ async fn operator_touch_notification(
     }
     let payload: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    let outcome = crate::terminal::operator_touch_watch::on_notification_signal(&id, &payload);
+    // The emit fsyncs the outbox and rewrites the open-touch store (plan
+    // 2026-10-05-operator-touch-close-path Phase 3), so it runs off the async
+    // worker. A failed join is fail-open like every other step here.
+    let key = id.clone();
+    let outcome = spawn_blocking_tracked(move || {
+        crate::terminal::operator_touch_watch::on_notification_signal(&key, &payload)
+    })
+    .await
+    .unwrap_or_else(
+        |e| crate::terminal::operator_touch_watch::NotificationOutcome {
+            recorded: false,
+            kind: None,
+            reason: format!("notification handler task failed: {e}"),
+        },
+    );
     Json(serde_json::json!({
         "recorded": outcome.recorded,
         "kind": outcome.kind,
@@ -2525,10 +2539,16 @@ mod tests {
         assert_eq!(ctx.session_id, trid);
         assert_eq!(ctx.task_run_id(), trid);
         assert!(ctx.to_json().get("phase").is_none());
-        assert_eq!(ctx.pinned_config_dir, None);
+        assert_eq!(ctx.account, None);
 
         let pinned = spawned_session_context(trid, "x", Some("/cfg/acct".to_string()));
-        assert_eq!(pinned.pinned_config_dir.as_deref(), Some("/cfg/acct"));
+        assert_eq!(
+            pinned
+                .account
+                .as_ref()
+                .and_then(crate::ai_provider::AccountChoice::pin),
+            Some("/cfg/acct")
+        );
         assert_eq!(pinned.session_name, "x");
     }
 

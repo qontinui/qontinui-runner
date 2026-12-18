@@ -8,62 +8,27 @@
  * is actually exercised.
  */
 
-import { StrictMode, act, createElement, startTransition } from "react";
+import { act, startTransition } from "react";
 import { flushSync } from "react-dom";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-type Listener = (event: { event: string; payload: unknown }) => void;
-
-const { bus, windowLabel } = vi.hoisted(() => ({
-  bus: {
-    /** A LIST of listeners per event: every window registers one. */
-    listeners: new Map<string, Listener[]>(),
-    /** Every event emitted, in order. */
-    emitted: [] as Array<{ event: string; payload: unknown }>,
-    /** While set, `listen` registrations of this event wait for `release`. */
-    deferEvent: null as string | null,
-    release: [] as Array<() => void>,
-    /** While true, emits queue in `held` instead of dispatching. */
-    hold: false,
-    held: [] as Array<{ event: string; payload: unknown }>,
-  },
-  windowLabel: { current: "main" },
-}));
-
-function dispatch(event: string, payload: unknown) {
-  for (const cb of [...(bus.listeners.get(event) ?? [])]) cb({ event, payload });
-}
-
-vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({ label: windowLabel.current }),
-}));
+vi.mock("@tauri-apps/api/window", async () =>
+  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule);
 vi.mock("@tauri-apps/api/core", () => ({
   // Every backend read fails: reconcile is best-effort and adds nothing.
   invoke: vi.fn(() => Promise.reject(new Error("no backend in test"))),
 }));
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (event: string, cb: Listener) => {
-    if (bus.deferEvent === event) await new Promise<void>((r) => bus.release.push(r));
-    const list = bus.listeners.get(event) ?? [];
-    list.push(cb);
-    bus.listeners.set(event, list);
-    return () => {
-      const cur = bus.listeners.get(event) ?? [];
-      bus.listeners.set(
-        event,
-        cur.filter((c) => c !== cb),
-      );
-    };
-  }),
-  emit: vi.fn((event: string, payload: unknown) => {
-    bus.emitted.push({ event, payload });
-    if (bus.hold) bus.held.push({ event, payload });
-    else dispatch(event, payload);
-    return Promise.resolve();
-  }),
-}));
+vi.mock("@tauri-apps/api/event", async () =>
+  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule);
 
+import { bus, dispatch, resetBus } from "@/lib/__test-helpers__/tauri-window-bus";
+import {
+  failWritesTo,
+  mountHookWindow,
+  settle,
+  unmountAllWindows,
+  type MountedWindow,
+} from "@/lib/__test-helpers__/mount-window";
 import { instanceStorage } from "@/lib/instance-storage";
 import { setPageBindings } from "@/lib/pageBindings";
 import {
@@ -87,14 +52,6 @@ import {
 
 type Hook = ReturnType<typeof useTerminalPages>;
 
-interface MountedWindow {
-  hook: () => Hook;
-  renders: () => number;
-  unmount: () => void;
-}
-
-const mounted: MountedWindow[] = [];
-
 const ROSTER: TerminalPageConfig[] = [
   { id: "p1", name: "Alpha", createdAt: 1, origin: "operator" },
   { id: "p2", name: "Beta", createdAt: 2, origin: "operator" },
@@ -106,72 +63,9 @@ const names = (pages: TerminalPageConfig[]) => pages.map((p) => p.name);
 const ids = (pages: TerminalPageConfig[]) => pages.map((p) => p.id);
 const savedEvents = () => bus.emitted.filter((e) => e.event === TERMINAL_PAGES_SAVED_EVENT);
 
-/** Let every awaited promise in the mount (listen, reconcile) resolve. */
-async function settle() {
-  for (let i = 0; i < 5; i++) {
-    await act(() => new Promise((r) => setTimeout(r, 0)));
-  }
-}
-
-/**
- * Mount the hook as the window `label`, in its own root (the `mountPopOut`
- * pattern of `useTerminalPages.prune.test.tsx`, generalized to any label and
- * to a page-pinned pop-out via `?page=<id>`).
- */
-async function mountWindow(
-  label: string,
-  pinnedPage?: string,
-  strict = false,
-): Promise<MountedWindow> {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  let latest: Hook | null = null;
-  let renders = 0;
-  function Win() {
-    renders++;
-    latest = useTerminalPages();
-    return null;
-  }
-  const prevUrl = window.location.href;
-  windowLabel.current = label;
-  if (pinnedPage) window.history.replaceState({}, "", `?page=${pinnedPage}`);
-  try {
-    await act(async () =>
-      root.render(
-        strict ? createElement(StrictMode, null, createElement(Win)) : createElement(Win),
-      ),
-    );
-    await settle();
-  } finally {
-    windowLabel.current = "main";
-    if (pinnedPage) window.history.replaceState({}, "", prevUrl);
-  }
-  const win: MountedWindow = {
-    hook: () => latest!,
-    renders: () => renders,
-    unmount: () => {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-  mounted.push(win);
-  return win;
-}
-
-/** Make `localStorage.setItem` throw a full-storage error for instance key `key`. */
-function failWritesTo(key: string) {
-  const realSetItem = Storage.prototype.setItem;
-  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
-    this: Storage,
-    raw: string,
-    value: string,
-  ) {
-    if (raw === key || raw.startsWith(`${key}:`)) {
-      throw new DOMException("storage is full", "QuotaExceededError");
-    }
-    realSetItem.call(this, raw, value);
-  });
+/** Mount the hook as window `label`, optionally pinned to a page (`?page=<id>`). */
+function mountWindow(label: string, pinnedPage?: string, strict = false): Promise<MountedWindow<Hook>> {
+  return mountHookWindow(useTerminalPages, label, { pinnedPage, strict });
 }
 
 /** Deliver an event that ANOTHER window (`source`) sent, as Tauri would. */
@@ -183,13 +77,7 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   setPageBindings({});
-  bus.listeners.clear();
-  bus.emitted.length = 0;
-  bus.held.length = 0;
-  bus.hold = false;
-  bus.deferEvent = null;
-  bus.release.length = 0;
-  windowLabel.current = "main";
+  resetBus();
   resetResyncLogForTest();
   instanceStorage.setJSON(PAGES_STORAGE_KEY, ROSTER);
   instanceStorage.setItem("qontinui-terminal-active-page", "p1");
@@ -197,7 +85,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
-  for (const w of mounted.splice(0)) w.unmount();
+  unmountAllWindows();
   localStorage.clear();
   vi.restoreAllMocks();
 });
@@ -440,7 +328,6 @@ describe("the receiver's branches", () => {
     receiveFrom("term-2", rosterDigest([ROSTER[0]]));
     expect(vi.getTimerCount()).toBeGreaterThan(0);
     main.unmount();
-    mounted.splice(mounted.indexOf(main), 1);
     expect(vi.getTimerCount()).toBe(0);
     vi.useRealTimers();
   });
@@ -927,8 +814,7 @@ describe("the delayed final re-read after the retry budget", () => {
     expect(vi.getTimerCount()).toBe(1);
     const renders = main.renders();
     main.unmount();
-    mounted.splice(mounted.indexOf(main), 1);
-    expect(vi.getTimerCount()).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
     instanceStorage.setJSON(PAGES_STORAGE_KEY, THEIRS);
     act(() => void vi.advanceTimersByTime(2 * ROSTER_RESYNC_FINAL_REREAD_MS));
     vi.useRealTimers();

@@ -386,6 +386,18 @@ mkdir -p "$SCRATCH_DIR"
 #      being collapsed to one `?? dir/` line.
 cp -R "$BASELINE_DIR" "$SNAP_DIR"
 
+# Seed the scratch dir with what a real regeneration would KEEP in the schemas
+# tree: every file but the `*.d.ts` and `index.ts` that generate_types.sh
+# clears (a hand-kept LICENSE, today). Without it such a file reads as drift
+# that no runner change can clear (finding 68ba35eb). Seeded from the
+# tripwire snapshot, not the live baseline, so a peer edit after the snapshot
+# is the tripwire's to report and never becomes drift on the seeded copy.
+if ! gen_events_seed_kept_files "$SNAP_DIR" "$SCRATCH_DIR"; then
+    cannot_evaluate \
+        "the files $BASELINE_DIR keeps beside the bindings could not be copied into $SCRATCH_DIR" \
+        "check free space and permissions under ${TMPDIR:-/tmp}, then push again"
+fi
+
 SCHEMAS_STATUS_BEFORE=""
 SCHEMAS_STATUS_AVAILABLE=0
 if SCHEMAS_STATUS_BEFORE="$(git -C "$SCHEMAS_DIR" status --porcelain -uall 2>/dev/null)"; then

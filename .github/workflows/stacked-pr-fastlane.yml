@@ -369,9 +369,10 @@ jobs:
     needs: scope
     if: needs.scope.outputs.frontend == 'true'
     runs-on: ubuntu-latest
-    # ci.yml's `frontend-tests` observes p50 1-2 min against a 15-min cap; three
-    # steps instead of one still lands well inside 10, and 10 keeps the lane's
-    # ceiling arithmetic honest.
+    # ci.yml's `frontend-tests` (lint, fixture, build, vitest on the light
+    # lane) measured job p50 249 s / p99 446 s over 2026-12-12..18, against
+    # its own 35-min cap; these three steps on a hosted VM still land well
+    # inside 10, and 10 keeps the lane's ceiling arithmetic honest.
     timeout-minutes: 10
 
     steps:

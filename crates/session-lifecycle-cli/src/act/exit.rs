@@ -7,7 +7,8 @@
 //! 0. **Admit**: I1 admits `close` for this build and cell, and the composer
 //!    reads `Clear` ([`admit_exit`] builds the only proof [`typed_exit`]
 //!    accepts).
-//! 1. **Journal, then lease**: the intent is fsynced to the journal BEFORE the
+//! 1. **Lock, journal, then lease**: the per-pane lock
+//!    ([`super::pane_lock`]) is taken and held to the release; the intent is fsynced to the journal BEFORE the
 //!    lease is asked for, so a host killed at any later point leaves a record
 //!    of what it was about to do. A refused lease ends the operation; the
 //!    intent stays journaled.
@@ -30,8 +31,9 @@
 use serde::Serialize;
 use serde_json::json;
 
-use super::doors::{Claude, Identity, Lease, PaneDoors};
+use super::doors::{Claude, Grant, Identity, Lease, PaneDoors};
 use super::journal::{Journal, JournalError};
+use super::pane_lock::PaneLock;
 use crate::build_id::Admission;
 use crate::runner::check_terminal_id;
 use crate::witness::classify::State;
@@ -54,7 +56,7 @@ pub struct ExitAdmitted {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refused {
-    /// `i1`, `composer`, `input`, `journal`, `lease` or `reread`.
+    /// `i1`, `composer`, `input`, `lock`, `journal`, `lease` or `reread`.
     pub by: String,
     pub reason: String,
 }
@@ -137,6 +139,12 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
     pub fn typed_exit(&self, admitted: ExitAdmitted, op_id: &str) -> Outcome {
         let t = admitted.terminal_id.as_str();
 
+        // The per-pane lock spans the journal intent to the release: no
+        // other actuator of this host acts on the pane meanwhile.
+        let _lock = match PaneLock::acquire(self.journal.dir(), t) {
+            Ok(l) => l,
+            Err(r) => return Outcome::Refused(refused("lock", r.reason)),
+        };
         // Step 1: journal, THEN lease.
         if let Err(e) = self.log("exit.intent", op_id, t, json!({})) {
             return Outcome::Refused(jerr(e));
@@ -153,12 +161,12 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
                 return Outcome::Refused(refused("lease", r.reason));
             }
         };
-        let out = self.steps(t, op_id);
+        let out = self.steps(&grant, t, op_id);
         self.lease.release(grant);
         out
     }
 
-    fn steps(&self, t: &str, op_id: &str) -> Outcome {
+    fn steps(&self, grant: &Grant, t: &str, op_id: &str) -> Outcome {
         // Step 2: the same-instant re-read, before the first byte.
         let Claude::Running(id) = self.doors.claude(t) else {
             let _ = self.log(
@@ -195,12 +203,25 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
             return Outcome::Refused(refused("reread", "the pane's claude changed between reads"));
         }
 
+        // The grant must still cover this pane: one past its `expires_at`
+        // (or for another pane) refuses here, before the first byte.
+        if let Err(e) = grant.covers(t, self.doors.now_unix()) {
+            let why = e.to_string();
+            let _ = self.log(
+                "exit.refused",
+                op_id,
+                t,
+                json!({"by": "lease", "reason": why}),
+            );
+            return Outcome::Refused(refused("lease", why));
+        }
+
         // Step 3: type `/exit`, journaled BEFORE the write so a kill during
         // it leaves a record, and WITHOUT the CR.
         if let Err(e) = self.log("exit.typed", op_id, t, json!({"identity": id})) {
             return Outcome::Refused(jerr(e));
         }
-        if let Err(e) = self.doors.write(t, EXIT_TEXT) {
+        if let Err(e) = self.doors.write(grant, t, EXIT_TEXT) {
             // The write may have landed before the failure surfaced.
             return self.fail(op_id, t, 3, format!("write /exit: {e}"), false, true);
         }
@@ -231,13 +252,13 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
                 true,
             );
         }
-        if let Err(e) = self.doors.write(t, CR) {
+        if let Err(e) = self.doors.write(grant, t, CR) {
             // The door may have delivered before the failure surfaced.
             return self.fail(op_id, t, 4, format!("write CR: {e}"), true, true);
         }
 
         // Step 5: read-backs, then the residual shell.
-        self.read_backs(t, op_id)
+        self.read_backs(grant, t, op_id)
     }
 
     /// Step 3's echo read: up to `ECHO_POLLS` reads until one confirms.
@@ -258,7 +279,7 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
         (0..2).all(|_| self.doors.read_pane(t).reading.state == State::Clear)
     }
 
-    fn read_backs(&self, t: &str, op_id: &str) -> Outcome {
+    fn read_backs(&self, grant: &Grant, t: &str, op_id: &str) -> Outcome {
         let mut gone = false;
         for i in 0..GONE_POLLS {
             match self.doors.claude(t) {
@@ -293,7 +314,7 @@ impl<D: PaneDoors, L: Lease> ExitRun<'_, D, L> {
         };
         let mut shell_deleted = false;
         if listed {
-            if let Err(e) = self.doors.delete(t) {
+            if let Err(e) = self.doors.delete(grant, t) {
                 return self.fail(
                     op_id,
                     t,
@@ -441,6 +462,65 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_or_foreign_grant_refuses_before_any_byte() {
+        use crate::act::doors::fake::{Foreign, GrantingUntil};
+        // the pane's clock reads 1_000: a grant expiring at 1_000 covers nothing
+        let p = Pane::new(Composer::Clear);
+        let j = journal("expired");
+        let out = ExitRun {
+            doors: &p,
+            lease: &GrantingUntil(1_000),
+            journal: &j,
+        }
+        .typed_exit(admit(&p), "op1");
+        match out {
+            Outcome::Refused(r) => {
+                assert_eq!(r.by, "lease");
+                assert!(r.reason.contains("expired"), "{}", r.reason);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(p.written().is_empty(), "no byte reached the pane");
+
+        let p = Pane::new(Composer::Clear);
+        let j = journal("foreign");
+        let out = ExitRun {
+            doors: &p,
+            lease: &Foreign,
+            journal: &j,
+        }
+        .typed_exit(admit(&p), "op1");
+        match out {
+            Outcome::Refused(r) => {
+                assert_eq!(r.by, "lease");
+                assert!(r.reason.contains("some-other-pane"), "{}", r.reason);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(p.written().is_empty(), "no byte reached the pane");
+    }
+
+    #[test]
+    fn a_pane_another_actuator_holds_is_refused_before_the_intent() {
+        let p = Pane::new(Composer::Clear);
+        let j = journal("locked");
+        let held = crate::act::pane_lock::PaneLock::acquire(j.dir(), T).expect("first holder");
+        let out = ExitRun {
+            doors: &p,
+            lease: &Granting,
+            journal: &j,
+        }
+        .typed_exit(admit(&p), "op1");
+        match out {
+            Outcome::Refused(r) => assert_eq!(r.by, "lock"),
+            o => panic!("{o:?}"),
+        }
+        assert!(p.written().is_empty());
+        assert!(kinds(&j).is_empty(), "nothing was journaled");
+        drop(held);
+    }
+
+    #[test]
     fn a_held_lease_refuses_with_nothing_written() {
         let p = Pane::new(Composer::Clear);
         let j = journal("held");
@@ -525,13 +605,22 @@ mod tests {
             fn read_pane(&self, t: &str) -> crate::witness::PaneReading {
                 self.0.read_pane(t)
             }
-            fn write(&self, t: &str, b: &[u8]) -> Result<(), crate::runner::DoorError> {
+            fn write(
+                &self,
+                g: &crate::act::doors::Grant,
+                t: &str,
+                b: &[u8],
+            ) -> Result<(), crate::runner::DoorError> {
+                g.covers(t, self.now_unix())?;
                 self.0.writes.borrow_mut().push(b.to_vec());
-                let _ = t;
                 Ok(())
             }
-            fn delete(&self, t: &str) -> Result<(), crate::runner::DoorError> {
-                self.0.delete(t)
+            fn delete(
+                &self,
+                g: &crate::act::doors::Grant,
+                t: &str,
+            ) -> Result<(), crate::runner::DoorError> {
+                self.0.delete(g, t)
             }
             fn listed(&self, t: &str) -> Result<bool, crate::runner::DoorError> {
                 self.0.listed(t)
@@ -569,7 +658,7 @@ mod tests {
         impl Lease for Probe<'_> {
             fn acquire(
                 &self,
-                _t: &str,
+                t: &str,
                 op: &str,
             ) -> Result<crate::act::doors::Grant, crate::act::doors::Refusal> {
                 *self.1.borrow_mut() = self
@@ -580,7 +669,7 @@ mod tests {
                     .into_iter()
                     .map(|e| e.kind)
                     .collect();
-                Ok(crate::act::doors::Grant { token: op.into() })
+                Ok(crate::act::doors::Grant::new(op, t, i64::MAX))
             }
             fn release(&self, _g: crate::act::doors::Grant) {}
         }
