@@ -306,7 +306,11 @@ Enumerate what this session actually did. Sources, in order of trustworthiness:
      `git -C <tree> log --no-walk --format='%H %ae %cI %(trailers:key=Session-Id,valueonly)' <sha>...`.
      A non-empty answer is **not yet found**: coord rebase-lands and reaps the
      remote branch, so a landed branch's original commits are on no remote.
-     Settle it with
+     A commit Step 5's commit-message route calls superseded (its item 5,
+     once the PR's branch on the remote holds the commit the route built)
+     is not unpushed either: leave it out, and an answer left empty is
+     clean.
+     Settle the rest with
      `bash <workspace-root>/qontinui-claude-config/scripts/classify-branch-state.sh <tree>`:
      exit 0 clean, 3 UNKNOWN, 1 / 2 escalate. Escalate through the patch-id
      rule below the table ("Escalate every patch-id `UNLANDED` to a per-file
@@ -3583,7 +3587,8 @@ So, per PR this session opened:
 
 - **Pushed, not yet merged** (checks still running or queued on the last push,
   green, queued for land, BEHIND, or UNSTABLE because `main` moved — a
-  textual conflict and an uncleared agent escalate hit are the owed cases
+  textual conflict, an uncleared agent escalate hit and a PR for other work
+  that the "Opened for other work" bullet makes owed are the owed cases
   below, not this one)
   → **WATCHED**, once Step 1's evidence holds: a read-back `pr_merged` gate
   (register one if none exists). It never holds the session open.
@@ -3643,20 +3648,303 @@ So, per PR this session opened:
   [policy: `finished-criteria` `an-agent-clearable-escalate-hit-is-owed-not-watched`].
   With no session id the receipt cannot be kept: the PR stays owed (UNKNOWN,
   never cleared) and ends DROPPED at close.
+- **Opened for other work, yet naming this work unit** — a PR that does not
+  implement this work unit, but holds a line coord cites the work unit from
+  (in its body, or, until the PR lands or closes, in a commit message) or is
+  listed by the work unit's `coord_work_unit_list_citations` → owed until
+  each such line and citation is undone by its route below
+  [policy: `plan-discipline`]; no served clause names this duty yet
+  (POLICY_GAP `9926fe1b`). The PR is then classified again by these
+  bullets, where a line or citation already undone no longer names the
+  work unit. A PR the listing serves with
+  `document_citation: true` is not owed: coord does not count it as
+  delivery, and its `Plan:` line, as on the PR that lands this plan's
+  stamped document, is how coord indexes it. A `null` there is unknown, not
+  `false`, and coord counts such a PR as delivery (once it lands, with an
+  evidence gap naming it): run `coord_citations_reenrich` and read the
+  listing again.
+  While it stays `null` the PR is owed, unless `gh api --paginate` on
+  `pulls/<n>/files` lists at least one file and each is a `.md` file
+  directly in a directory named `plans`, which is coord's own test for a
+  plan document: that PR keeps its line, and its row records the `null` as
+  UNKNOWN. A `commit_message` or `legacy_backfill` citation does not make
+  the PR owed: the missing door that would remove it is its own unit, which
+  Step 1's `(no_agent_door)` rule classifies, as its route says. Nor does a
+  `pr_body` citation the listing serves with `merged: false` and
+  `closed_unmerged: true`, when the `delivery` that
+  `coord_work_unit_refresh_citations` returns names the PR in no
+  `evidence_gaps` entry: coord has retired it, so it neither blocks nor
+  counts as delivery, and a body line on that closed PR needs nothing
+  either. Read that on the refresh's answer, not the listing's: the
+  listing never reads live, so it can keep naming such a citation in a
+  `STALE cached row` entry however often the refresh runs. Take
+  `closed_unmerged` from a listing read after the refresh, not before
+  it: a listing read before it can still show `true` for a PR reopened
+  since, while a refresh that reads the PR live names it in no entry.
+  While an entry in the refresh's answer names the PR, or its
+  `refresh.refresh_errors` is not empty (some rows behind the answer are
+  then the cached ones), this exception does not apply, and the PR takes
+  the body route, which works on a closed PR. The refresh's live read can
+  clear a `STALE cached row` or `NEVER OBSERVED` entry from its own
+  answer, but not an `UNPROBED CONTENT-LAND` one: coord raises that for
+  such a PR while the work unit has not shipped, even after a live
+  re-read, and its text says no door runs the probe that would settle it.
 
 **An owed PR is never WATCHED.** A `pr_merged` gate on it does not make it
-WATCHED: on a conflict or an uncleared escalate hit no land can fire it, and on
-a code-red head it waits on work nobody else owes. An owed PR still unfixed at close is **DROPPED**, and so
-holds the session open through the gate below. Step 2 cannot convert it either:
-no gate, finding, memory or plan discharges an owed PR. Only the fix or the
-rebase does, or an IMPEDED row that meets Step 1's own evidence rules.
+WATCHED: on a conflict or an uncleared escalate hit no land can fire it, on a
+code-red head it waits on work nobody else owes, and on a PR for other work
+that names this work unit the land it waits for is itself the harm. An owed PR
+still unfixed at close is **DROPPED**, and so holds the session open through
+the gate below. Step 2 cannot convert it either: no gate, finding, memory or
+plan discharges an owed PR. Only the fix or the rebase does, or the route below
+that undoes a naming line or citation, or an IMPEDED row that meets Step 1's
+own evidence rules.
 
 A plan whose PRs are all pushed but unmerged is **not** stamped SHIPPED by this
 session. The plan stays IN PROGRESS; coord's land plus the work-unit citations
 derive `shipped` [policy: `plan-discipline`]. What this session still owes is a
-citation on its work unit for every PR it opened, so that derivation can happen
-[policy: `finished-criteria` `finishing-is-a-handoff-not-an-abandonment`]. A
-missing citation is a DROPPED unit until it is recorded.
+citation on its work unit for every PR it opened that implements the work unit
+[policy: `plan-discipline`], so that derivation can happen
+[policy: `finished-criteria` `finishing-is-a-handoff-not-an-abandonment`];
+that clause does not yet limit its "every PR" to the PRs that implement the
+work unit (POLICY_GAP `c8b16c73`). A missing citation is a DROPPED unit
+until it is recorded.
+
+A PR this session opened for other work, such as a fix to a command document it
+found on the way, is not cited on this work unit (a PR that implements another
+work unit is cited on that one), and leaving it uncited is not a missing
+citation: `plan-discipline`'s Closeout asks for every PR that implemented the
+plan. coord cites a work unit from any line that begins, after leading
+whitespace and in any case, with `Plan:`, `Work-Unit:` or `Unit:`. It takes
+the next word, strips quotes, backticks and parentheses from its ends,
+everything up to its last `/` and a trailing `.md`, and lowercases it. After
+`Work-Unit:` or `Unit:` the result must equal the work unit's slug. After
+`Plan:` coord keeps only its leading date and the hyphen-joined letters and
+digits after it, so a `Plan:` line whose next word is the slug followed by
+`.`, `,`, `_v2` or `.md` cites the work unit, while one with `-more` added
+cites another. It cites from the PR's body once its webhook sees the line,
+and from a commit message once a webhook reports the PR merged. coord counts
+a PR so cited as delivery unless it has seen the PR's changed files and
+every one is a plan document, so a cited incidental PR holds `shipped` false
+while it is open, and once it lands coord can derive `shipped` for a work
+unit whose own work never landed. So for each such PR the closeout reads its
+body (`gh api` on `pulls/<n>`), its commit messages (`gh api --paginate` on
+`pulls/<n>/commits`) and the work unit's `coord_work_unit_list_citations`,
+and undoes what it finds:
+
+- a line in the body: build the new body from the live one by deleting only
+  the lines coord cites this work unit from, diff the two, and publish the
+  new body through the body-edit door of `/implement-plan` Step 4.5's
+  Re-review rule. Add `--allow-shrink` only when that door refuses and the
+  diff shows that only those lines went: the flag lifts the door's size and
+  `Coord-*` checks as well as its `Plan:` check. coord keeps a `pr_body`
+  citation, holding `shipped` false, until the PR lands, when it deletes it,
+  or closes unlanded, when it retires it (still listed, no longer blocking).
+  It records the drop in `retracted_citations`, from the `edited` webhook:
+  `state: pending` until the land (an unlanded close leaves it so), and
+  `applied` once the PR has landed. So just before the edit, record the
+  PR's `updated_at` (`gh api` on `pulls/<n>`) in the PR's row, and after
+  the edit read the citations again, a minute apart for up to ten minutes,
+  until coord has had that webhook. The line and its citation are undone
+  once the door's read-back shows the body without the line and
+  `retracted_citations` holds a row for the PR, `pending` or `applied`,
+  whose `body_updated_at` is later than that recorded `updated_at`; an
+  older row, or one `withdrawn`, `superseded` or `ambiguous`, does not
+  count. When the listing before the edit served no `pr_body` citation for
+  the PR, the read-back alone settles it. A `null` `retracted_citations`,
+  or no such row by the last read, is UNKNOWN: the PR stays owed, and its
+  row records that last read. A `pr_body` citation the listing still
+  serves after its line left the body some other way (before the
+  closeout, or after an earlier run's last read) is undone once
+  `retracted_citations` holds a `pending` or `applied` row for the PR:
+  coord turns a `pending` row `withdrawn` when the line comes back. With
+  no such row, the PR stays owed, and its row records the read: coord
+  re-derives an open PR's body on the PR's next `pull_request` webhook.
+  A closed PR may get none until its body changes again, so it stays
+  owed until such a row comes, or until the `closed_unmerged` exception
+  in the "Opened for other work" bullet applies to it, its reads made as
+  that bullet says: coord raises no `UNPROBED CONTENT-LAND` entry for it
+  once the work unit ships. The session may change the body itself,
+  through the same body-edit door, for instance by adding a line saying
+  that the citing line was removed. The edit must change the body: one
+  that leaves it as it was may bring no webhook. After it, read the
+  citations again, a minute apart for up to ten minutes, as above.
+- a line in a commit message, until the PR lands or closes (item 5's landed
+  check says when it has, since coord can leave a landed PR open): rebuild
+  the PR's branch as one commit without the line
+  [policy: `git-operations` `own-artifact-lifecycle`] (POLICY_GAP `dffe7036`
+  asks that clause to name this rebuild). The push moves the head, so
+  `/implement-plan` Step 4.5's Re-review rule applies, with its landed check
+  before the push as well as after it, and so does the paragraph just above
+  that rule, which runs the repository's pre-push stage when the checkout
+  does not. Until item 7 below is done, the PR stays owed. The route does not
+  hold the PR off the merge train meanwhile. A land can come first, as it can
+  before the route starts. When a webhook reports that land merged, coord
+  cites the work unit from the commit message, and the last bullet below
+  classifies that `commit_message` citation. A land GitHub reads as closed,
+  as it reads a coord land that rewrote the PR's commits, leaves no such
+  citation, and the PR is classified again by these bullets. A hold would
+  narrow that window without closing it, and one left behind by a session
+  that dies mid-route would keep the PR's own change from landing until it is
+  released.
+  1. Work in the session's own worktree for the PR, allocated first when it
+     has none. When the allocation fails, the route does not run: the PR
+     stays owed, and its row records what the allocator printed. Hand back
+     each ledger row the allocator says exists or is live, with
+     `--done --branch <allocated branch>`, adding `--abandon` where its
+     message does. A failed `git worktree add` leaves its row live and says
+     nothing of it: hand that row back with `--abandon` as well, unless the
+     allocator printed that the branch is NOT this call's own. Then hand
+     back nothing on that branch, whatever else it printed, and never hand
+     back a row the allocator reports as a stale allocation: either may be
+     another session's. The allocated branch is the one the allocator
+     printed; when it printed none, nothing can be handed back. The PR's
+     row records what each hand-back printed, or why none was made.
+     Four things must hold before anything else:
+     `git symbolic-ref -q --short HEAD` names a branch, which you record;
+     `git status --porcelain` prints nothing; no other worktree has
+     `<branch>`, the PR's branch, checked out
+     (`git worktree list --porcelain`); and no open PR has `<branch>` as its
+     base (`gh pr list --base <branch>`). When one does not hold, or its
+     command fails, the route does not run: the PR stays owed, and its row
+     names that check and what it printed.
+  2. Fetch the base branch and the PR's branch, each with a full refspec (a
+     bare fetch can leave a ref stale), and read the head that
+     `gh pr view <n> --json headRefOid` names. A push between the fetch and
+     that read leaves it naming a head the checkout lacks, so check that the
+     checkout holds it (`git cat-file -e <that headRefOid>^{commit}`). When a
+     fetch, that read or that check fails, or a later command in this item
+     fails by exiting other than with an answer this item or item 6 names,
+     stop there, with nothing moved: the outcome is UNKNOWN, the PR stays
+     owed, and its row records the failure. When a local `<branch>` exists,
+     `git rev-list <that headRefOid>..<branch> --not --remotes` must print
+     nothing but commits item 5 calls superseded. Any other commit it prints
+     is unpushed, and the route waits until Step 2 has carried it. Step 2
+     never carries a commit on a branch Step 1 does not read, as `<branch>`
+     is when it is neither HEAD nor the branch the allocation reserved: while
+     such a commit is there, the PR stays owed, and its row names the commit.
+     Then, when that head is the commit the PR's row records an earlier run
+     built (item 5), or descends from it (item 6; when
+     `git cat-file -e <the built commit>` exits 1, the checkout lacks that
+     commit, so that head, which the checkout holds, does not descend from
+     it), and `git log --format=%B <the fetched base>..<that headRefOid>`
+     prints no such line, that run's push took and left nothing to fold: go
+     on at item 6. Otherwise item 3 folds every commit from `<merge base>`,
+     which is `git merge-base <that headRefOid> <the fetched base>`, to that
+     head into one commit this session authors. So each of them must be this
+     session's, by Step 1's owner rule, or a merge whose second parent the
+     fetched base holds;
+     `git log --format='%H %P %(trailers:key=Session-Id,valueonly)'` over
+     `<merge base>..<that headRefOid>` lists them. Folding any other commit
+     would put this session's name on work that may not be its own, so while
+     one is there the route does not run: the PR stays owed, and its row
+     names the commit and any `Session-Id:` it carries.
+  3. Check out that head, detached; it may hold a commit only the remote has,
+     such as coord's back-merge. Then `git reset --soft` to `<merge base>`,
+     and `git commit -F <file>`, with `<file>` in a private `mktemp -d`
+     directory outside the worktree. `<file>` opens with a
+     `<type>: <summary>` subject for the PR's change. Then come the folded
+     commits' messages, oldest first and merges left out
+     (`git log --reverse --no-merges --format=%B` over item 2's range),
+     without the line and without their `Session-Id:`, `Session-Name:`,
+     `Co-Authored-By:` and `Claude-Session:` lines, in any case and after any
+     leading whitespace. It ends with the trailers every commit keeps
+     [policy: `git-operations` `commit-trailers-are-the-harness-s`], so each
+     of those four lines appears only there. The fleet's `prepare-commit-msg`
+     hook adds `Session-Id:`, and `Session-Name:` when the session has a
+     name, only to a message that holds no well-formed `Session-Id: <uuid>`
+     line. Step 1 reads a commit's owner from the trailer block at the
+     message's end. coord reads it from the first line anywhere in the
+     message that, trimmed, starts with `session-id:` in any case and carries
+     a valid uuid, so a folded line in another case, or indented, which does
+     not stop the hook, would name another author to coord. Neither command
+     opens an editor. When a hook refuses the commit, item 3 fails. A hook
+     that reads the message needs a `<file>` it accepts the next time the
+     route runs. One that reads the staged files has read the PR's own
+     change, since `git reset --soft` left the head's tree staged over
+     `<merge base>`, so its fix goes onto the PR first, through the Re-review
+     rule.
+  4. `git rev-parse HEAD^{tree}` must print what
+     `git rev-parse <that headRefOid>^{tree}` prints.
+  5. Record in the PR's row the head item 2 read, as the old head, and the
+     commit item 3 built, as a full sha (`git rev-parse HEAD`), since item 2
+     reads an exit of 1 from `git cat-file -e` on it as a commit the checkout
+     lacks, and git answers so only for a full sha: an abbreviation of a
+     missing commit exits 128. Once the PR's branch on the remote holds the
+     built commit, the old head, and each commit it reaches that no remote
+     branch holds, is superseded rather than unpushed: Step 1's
+     unpushed-commits check leaves it out, and Step 2 does not carry it.
+     Then, when the checkout does not run the repository's pre-push stage,
+     run it as the paragraph named above says; when it is red, push nothing.
+     Then run the landed check, last, so that a land during the stage is
+     seen before the push: when it says the PR still carries a push, push
+     `HEAD` to the PR's branch with
+     `--force-with-lease=<branch>:<that headRefOid>`; when it says
+     otherwise, or cannot say, push nothing. A push can take and
+     still exit non-zero, so when it does, read the branch on the remote
+     (`git ls-remote <remote> refs/heads/<branch>`): at the built commit, or
+     a commit that descends from it (item 6), the push took, so go on at item
+     6; at the old head nothing was pushed; when the read prints nothing, the
+     branch is gone and the lease pushed nothing, so run the landed check
+     again; at any other commit, or when the read fails, the outcome is
+     UNKNOWN. A pre-push stage that is red, here or as the push runs it, is
+     met as item 3 meets a refusing hook.
+  6. Move the worktree to the built commit
+     (`git switch -C <branch> <the built commit>`). When git refuses, because
+     another worktree took `<branch>` after item 1, leave the worktree where
+     it is: detached at the built commit, which the remote holds, when items
+     3 to 5 ran, and on the branch item 1 recorded when item 2 went straight
+     to item 6. Name in the PR's row the worktree that took `<branch>`. Then
+     check that the PR's head is the built commit or descends from it (after
+     fetching the PR's branch,
+     `git merge-base --is-ancestor <the built commit> <the PR's head>` exits
+     0 when it does and 1 when it does not), and that no commit
+     `pulls/<n>/commits` lists holds such a line; that list includes any
+     commit pushed after the built commit. Read both again a minute apart for
+     up to ten minutes, running the landed check with each read. When that
+     check reports that the PR has landed or closed, stop reading: the PR is
+     classified again by these bullets. Otherwise, until both hold, the PR
+     stays owed, and its row records the last read. A head descends from the
+     built commit when GitHub's update-branch merges the base over it, as
+     coord does to bring the PR up to date, or when anyone pushes a commit on
+     top of it: whoever made such a commit, the line test decides whether the
+     PR stays owed.
+  7. Finish the Re-review rule, with its fresh-branch path when the PR no
+     longer carries the push, re-run `/implement-plan` Step 4.4b and add
+     its newly rendered `Coord-Arming-*` block in the same body edit,
+     re-render any handoff record the body carries as `/implement-plan`
+     Step 4.5's handoff-record block says, and run this command's Step 4.9
+     again for that tree.
+
+  When item 3 or 4 fails, or item 5 pushed nothing or its outcome is
+  UNKNOWN, record in the PR's row which item stopped and what it printed,
+  a hook's or the pre-push stage's output included, then go back with
+  `git switch --discard-changes <the branch item 1 recorded>`. Item 1 found
+  the worktree clean, so that discards only what the route staged or
+  committed. When git refuses that switch, because another worktree took
+  that branch after item 1, add `--detach`: the worktree then holds that
+  branch's commit, clean, and the PR's row names the worktree that took
+  it. When the landed check said the PR no longer carries a push, the PR
+  is classified again by these bullets; otherwise the PR stays owed, and
+  the route may run again from item 1. A worktree the route left
+  detached, here or at item 6, first goes back to the branch item 1
+  recorded (`git switch <that branch>`) once no other worktree has that
+  branch checked out, since item 1 needs a branch.
+- a citation whose source is not `pr_body`, `commit_message` or
+  `legacy_backfill`, such as a caller's `manual_backfill`:
+  `coord_work_unit_remove_citation` removes it, and it is undone once the
+  listing, read again, no longer names that source for the PR.
+- a `commit_message` or `legacy_backfill` citation (the latter folded from
+  older rows by a migration): no door removes it, for an agent or for the
+  operator, since coord's compiled protection keeps it out of
+  `coord_work_unit_remove_citation`, and no served clause reserves its
+  removal to the operator. A compiled default is not an operator's
+  closure, so this is a missing door: under `operating-rules`,
+  every action is agent-performable unless the operator closed it. No
+  session bypasses it by deleting the row with SQL or by hand, so Step 1's
+  `(no_agent_door)` rule classifies it [policy: `operating-rules`], and the
+  operator is never asked to run the removal
+  [policy: `operating-rules` `operator-asks-are-decisions-never-api-calls`].
 
 ### The gate
 
