@@ -3216,7 +3216,7 @@ jobs:
   # fixture, typecheck + vite build (`pnpm run build`) and vitest. The ubuntu
   # `test` leg no longer runs them (it runs `vite build` alone, for the Tauri
   # build's `dist/`); the windows leg keeps its own lint, build and vitest.
-  # Being its own job, a frontend regression fails in about 4 min instead of
+  # Being its own job, a frontend regression fails in about 4 min (p50) instead of
   # after the heavy Rust/Tauri leg, and its signal is not entangled with cargo
   # flakiness.
   #
@@ -3224,28 +3224,40 @@ jobs:
   # 2026-12-12-runner-light-lane-vitest-job-times-out-and-reddens-whole-candidates
   # Phase 2, D4). Measured on the 331 jobs of the post-d7f23232a shape,
   # 2026-12-12T19:19Z..2026-12-18T00:37Z, every event, all on nawa-org-*; 329
-  # had all five steps readable (the other 2 were cancelled before them):
+  # had all five steps readable (the other 2 were cancelled before them).
+  # Read with `gh api repos/qontinui/qontinui-runner/actions/jobs/<id>` for
+  # every `Frontend unit tests (vitest)` job of every ci.yml run created since
+  # d7f23232a landed; per-step time is completed_at - started_at.
   #
   #   step      p50    p90    p99    max    bound = max x 1.5, rounded up
   #   install    6 s    9 s   18 s   23 s   5 min (floor, see below)
   #   lint      96 s  134 s  199 s  256 s   7 min
   #   fixture    1 s    1 s    2 s    2 s   1 min
   #   build     58 s   77 s  108 s  117 s   3 min
-  #   vitest    69 s   86 s  117 s  138 s   4 min
+  #   vitest    69 s   86 s  117 s  138 s   12 min (from 471 s, see below)
   #   overhead  17 s   21 s   27 s   49 s   (job minus those five steps)
   #   job      249 s  327 s  446 s  524 s
   #
-  # The install bound is a floor rather than the 1 min the rule gives: it is
-  # the one network-bound step (registry fetches), and a sub-2-minute bound on
-  # a fetch flakes on jitter alone (the same reasoning as `seam-gate`'s cap).
-  # Job cap = the step bounds (5 + 7 + 1 + 3 + 4 = 20) + measured overhead
-  # (49 s, rounded up to 1) + 1 min for the two CPU-notice steps (each read is
-  # bounded at 2 s by `timeout` inside the step) = 22, + 10 % = 24.2, rounded
-  # up to 25 — the rule `test`'s cap states: the outer cap contains the inner
-  # bounds, so an overrun fails naming its step instead of cancelling the job,
-  # which coord's pass set reads as red with no step named.
+  # Two bounds depart from the rule, both upward. Install's is a floor rather
+  # than the 1 min the rule gives: it is the one network-bound step, and a
+  # 1-minute bound on registry fetches flakes on jitter alone (the reasoning
+  # of `seam-gate`'s cap). Vitest's is sized from the longest SUCCESSFUL
+  # vitest step recorded on this lane, 471 s in the plan's 2026-12-05..12
+  # sample of 90 jobs (main run 48949460451 also took 202 s on nawa-org-30),
+  # not from this window's 138 s: the lane's CPU-starved tail is the reason
+  # this job reddens, and a bound under that tail would turn a slow pass
+  # into a red. 471 x 1.5 = 706.5 s, rounded up to 12 min.
+  #
+  # Job cap = every step bound (5 + 7 + 1 + 3 + 12 = 28, + 1 for the
+  # CPU-notice self-test = 29) + measured overhead (49 s, rounded up to 1) + 1
+  # min for the two CPU-notice steps (each read is bounded at 2 s by `timeout`
+  # inside the step) = 31, + 10 % = 34.1, rounded up to 35 — the rule
+  # `test`'s cap states: the outer cap contains the inner bounds, so an
+  # overrun fails naming its step instead of cancelling the job, which
+  # coord's pass set reads as red with no step named.
   # `ci_rust_test_steps_split.rs` `frontend_checks_are_owned_by_frontend_tests`
-  # pins every pnpm step bounded and this cap >= that sum.
+  # pins every pnpm step bounded and this cap >= the sum of every step bound
+  # plus those two allowances.
   #
   # It deliberately does NOT clone sibling
   # repos or install the Rust
@@ -3261,7 +3273,7 @@ jobs:
     # carries ram-2g..ram-40g (60 GiB units).
     # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-16g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-16g"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       # vitest defaults to nproc - 1 workers: 3 on the hosted 4-core VM, 127 on
       # a nawa runner. Pin the hosted value so the suite's concurrency regime is
@@ -3318,24 +3330,34 @@ jobs:
       # `test` leg's memory-budget step does), each labelled. A later timeout
       # can then be read as load or as a slow test. The script exits 0 always
       # and writes `null` for any read that fails; each read is bounded at
-      # 2 s by `timeout`. `continue-on-error` with NO step `timeout-minutes`:
-      # that pairing is the one this file leaves unreconciled (see `Explain
-      # which Rust test phase the bound expired in`). The `after` step runs
-      # `if: always()`: the failed runs are the ones whose load matters.
+      # 2 s by `timeout`. `continue-on-error` with NO step `timeout-minutes`,
+      # which avoids the pairing this file leaves unreconciled (continue-on-
+      # error WITH a step bound; see `Explain which Rust test phase the bound
+      # expired in`). The `after` step runs `if: always()`, because the failed
+      # runs are the ones whose load matters, and it carries vitest's outcome
+      # so a notice after a lint or build failure (vitest skipped) reads as
+      # such. The script's fixture tests run first, gating: the notice's
+      # absent-never-zero contract is checked on the lane that emits it.
+      - name: Test the CPU-notice script
+        timeout-minutes: 1
+        shell: bash
+        run: bash scripts/tests/test_frontend_tests_cpu.sh
+
       - name: Record CPU pressure (before vitest)
         continue-on-error: true
         shell: bash
         run: bash scripts/ci/frontend-tests-cpu.sh before
 
       - name: Run frontend unit tests
-        timeout-minutes: 4
+        id: vitest
+        timeout-minutes: 12
         run: pnpm test
 
       - name: Record CPU pressure (after vitest)
         if: always()
         continue-on-error: true
         shell: bash
-        run: bash scripts/ci/frontend-tests-cpu.sh after
+        run: bash scripts/ci/frontend-tests-cpu.sh after "${{ steps.vitest.outcome }}"
 
   # Phase 3 / F2 — debug test-fixtures seam gate.
   #

@@ -8,7 +8,12 @@
 # slow test. One notice before vitest and one after let a later read tell the
 # two apart.
 #
-# Usage: frontend-tests-cpu.sh <before|after>
+# Usage: frontend-tests-cpu.sh <before|after> [<vitest step outcome>]
+#
+# The outcome (`${{ steps.vitest.outcome }}` on the `after` step) is carried as
+# `vitest_outcome`, so an `after` notice emitted when vitest was skipped (lint
+# or build failed) is not read as a post-vitest sample. Absent or not one of
+# success|failure|cancelled|skipped, it is null.
 #
 # What it reads, each labelled in the JSON:
 #   host_psi_cpu   /proc/pressure/cpu -- HOST-wide pressure (every tenant of
@@ -35,6 +40,11 @@ phase="${1:-}"
 case "$phase" in
   before|after) ;;
   *) phase="unknown" ;;
+esac
+
+outcome="null"
+case "${2:-}" in
+  success|failure|cancelled|skipped) outcome="\"$2\"" ;;
 esac
 
 proc="${FRONTEND_TESTS_CPU_PROC:-/proc}"
@@ -122,6 +132,6 @@ if n="$(nproc 2>/dev/null)"; then
   case "$n" in ''|*[!0-9]*) ;; *) nproc_v="$n" ;; esac
 fi
 
-printf '::notice title=frontend-tests-cpu::{"phase":"%s","host_psi_cpu":%s,"cgroup":{"path":%s,"cpu_stat":%s,"psi_cpu":%s,"cpu_weight":%s},"nproc":%s}\n' \
-  "$phase" "$host_psi" "$cg_path_json" "$cg_stat" "$cg_psi" "$cg_weight" "$nproc_v"
+printf '::notice title=frontend-tests-cpu::{"phase":"%s","vitest_outcome":%s,"host_psi_cpu":%s,"cgroup":{"path":%s,"cpu_stat":%s,"psi_cpu":%s,"cpu_weight":%s},"nproc":%s}\n' \
+  "$phase" "$outcome" "$host_psi" "$cg_path_json" "$cg_stat" "$cg_psi" "$cg_weight" "$nproc_v"
 exit 0

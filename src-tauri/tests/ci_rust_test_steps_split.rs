@@ -2494,12 +2494,14 @@ fn frontend_checks_are_owned_by_frontend_tests() {
     //    `timeout-minutes`, so an overrun fails naming that step; the job cap
     //    contains their sum plus the measured overhead, so an overrun is never
     //    a job-level `cancelled` first.
+    // `pnpm` anywhere in a command line, not only at its start, so
+    // `FOO=1 pnpm ...`, `cd x && pnpm ...` and an expression body are caught.
+    let pnpm_word = regex::Regex::new(r"\bpnpm\b").expect("the pnpm pattern compiles");
     let pnpm_steps: Vec<&serde_yaml::Value> = fe_steps
         .iter()
         .filter(|s| {
-            s.get("run")
-                .and_then(|r| r.as_str())
-                .is_some_and(|r| r.lines().any(|l| l.trim_start().starts_with("pnpm ")))
+            s.get("run").is_some()
+                && pnpm_word.is_match(&command_lines(s, step_name(s).unwrap_or("<unnamed>")))
         })
         .collect();
     assert!(
@@ -2508,12 +2510,22 @@ fn frontend_checks_are_owned_by_frontend_tests() {
          found {} pnpm steps",
         pnpm_steps.len()
     );
-    let step_bounds: u64 = pnpm_steps
+    for s in &pnpm_steps {
+        let name = step_name(s).unwrap_or("<unnamed>");
+        assert!(
+            s.get("timeout-minutes").is_some(),
+            "`frontend-tests` step `{name}` runs pnpm and carries no `timeout-minutes`: \
+             every pnpm step needs its own bound, so an overrun fails naming that step \
+             rather than reaching the job cap"
+        );
+    }
+    // The floor sums EVERY step bound in the job (the pnpm steps and any
+    // other bounded step, such as the CPU-notice self-test), so raising any
+    // one of them has to move the cap too.
+    let step_bounds: u64 = fe_steps
         .iter()
-        .map(|s| {
-            let name = step_name(s).unwrap_or("<unnamed>");
-            timeout_minutes(s, name)
-        })
+        .filter(|s| s.get("timeout-minutes").is_some())
+        .map(|s| timeout_minutes(s, step_name(s).unwrap_or("<unnamed>")))
         .sum();
     // Job minus its five pnpm steps: max 49 s over the 329 jobs measured
     // 2026-12-12..18, rounded up. Plus one minute for the two CPU-notice
@@ -2528,10 +2540,23 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         .expect("`frontend-tests` must carry an integer job-level `timeout-minutes`");
     assert!(
         job_cap >= floor,
-        "`frontend-tests` timeout-minutes ({job_cap}) must be >= the pnpm step bounds \
+        "`frontend-tests` timeout-minutes ({job_cap}) must be >= the step bounds \
          ({step_bounds}) + measured overhead ({FRONTEND_MEASURED_OVERHEAD_MAX_MINUTES}) + \
          the CPU-notice allowance ({CPU_NOTICE_ALLOWANCE_MINUTES}) = {floor}: a smaller cap \
          cancels the job before a step bound can name the step that overran"
+    );
+
+    // The notice script's fixture tests run in this job, gating, so its
+    // absent-never-zero contract is checked on the lane that emits it.
+    const NOTICE_SELFTEST: &str = "Test the CPU-notice script";
+    let selftest = find_step(&fe_steps, NOTICE_SELFTEST);
+    assert_eq!(
+        command_lines(selftest, NOTICE_SELFTEST).trim(),
+        "bash scripts/tests/test_frontend_tests_cpu.sh"
+    );
+    assert!(
+        selftest.get("continue-on-error").is_none() && selftest.get("if").is_none(),
+        "`{NOTICE_SELFTEST}` must gate"
     );
 
     // The CPU notices: one immediately before vitest, one immediately after
@@ -2550,7 +2575,10 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         vitest_at + 1,
         "`{NOTICE_AFTER}` must directly follow `{VITEST}`"
     );
-    for (name, phase) in [(NOTICE_BEFORE, "before"), (NOTICE_AFTER, "after")] {
+    for (name, args) in [
+        (NOTICE_BEFORE, "before"),
+        (NOTICE_AFTER, "after \"${{ steps.vitest.outcome }}\""),
+    ] {
         let step = find_step(&fe_steps, name);
         assert_eq!(
             step.get("continue-on-error").and_then(|v| v.as_bool()),
@@ -2565,10 +2593,17 @@ fn frontend_checks_are_owned_by_frontend_tests() {
         );
         assert_eq!(
             command_lines(step, name).trim(),
-            format!("bash scripts/ci/frontend-tests-cpu.sh {phase}"),
+            format!("bash scripts/ci/frontend-tests-cpu.sh {args}"),
             "`{name}` must run the CPU-notice script for its phase"
         );
     }
+    assert_eq!(
+        find_step(&fe_steps, VITEST)
+            .get("id")
+            .and_then(|v| v.as_str()),
+        Some("vitest"),
+        "`{VITEST}` must carry `id: vitest`: the after-notice reports its outcome"
+    );
     assert_eq!(
         find_step(&fe_steps, NOTICE_AFTER)
             .get("if")
