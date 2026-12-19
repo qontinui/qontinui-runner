@@ -6882,11 +6882,10 @@ async fn handle_control_batch(
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     let steps = control_batch_action_steps(&body);
-    let request_steps = body
-        .get("actions")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    // The same resolver as `control_batch_action_steps`, so a body spelled
+    // `steps` folds its results too instead of reading as an unread success.
+    let request_steps =
+        super::ui_bridge::capabilities::resolve_batch_steps(&body).unwrap_or_default();
     let active_app = active_app_identity(&state).await;
     // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
     let response = match dispatch_app_request_action(
