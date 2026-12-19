@@ -133,6 +133,11 @@ jobs:
           node-version: "20"
           package-manager-cache: false
 
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them. The report script shells out to gh.
+      - name: Ensure gh and jq
+        uses: ./.github/actions/ensure-gh-jq
+
       - name: Read the report and upsert the issue
         env:
           GH_TOKEN: ${{ github.token }}

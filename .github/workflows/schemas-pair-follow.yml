@@ -92,7 +92,10 @@ jobs:
       # D4): the generic pool does not promise them. The action is loaded from
       # main (no PR code runs with this job's token), or, only while main does
       # not carry it yet, from this event's commit.
+      # Gated on the consumer steps' own conditions (copied verbatim), so a
+      # no-op event downloads nothing and a transient fetch cannot red it.
       - name: Check out main's ensure-gh-jq (no PR code)
+        if: startsWith(github.event.label.name, 'coord:downstream-of=') && github.event.sender.login == 'qontinui-merge-orchestrator[bot]' && github.event.pull_request.head.repo.full_name == github.repository && vars.SCHEMAS_PAIR_FOLLOW != 'off'
         uses: actions/checkout@v5
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -101,7 +104,7 @@ jobs:
           sparse-checkout: .github/actions/ensure-gh-jq
 
       - name: Bootstrap only - main has no ensure-gh-jq yet, take this commit's copy
-        if: hashFiles('trusted-actions/.github/actions/ensure-gh-jq/action.yml') == ''
+        if: (startsWith(github.event.label.name, 'coord:downstream-of=') && github.event.sender.login == 'qontinui-merge-orchestrator[bot]' && github.event.pull_request.head.repo.full_name == github.repository && vars.SCHEMAS_PAIR_FOLLOW != 'off') && hashFiles('trusted-actions/.github/actions/ensure-gh-jq/action.yml') == ''
         uses: actions/checkout@v5
         with:
           path: trusted-actions
@@ -109,6 +112,7 @@ jobs:
           sparse-checkout: .github/actions/ensure-gh-jq
 
       - name: Ensure gh and jq
+        if: startsWith(github.event.label.name, 'coord:downstream-of=') && github.event.sender.login == 'qontinui-merge-orchestrator[bot]' && github.event.pull_request.head.repo.full_name == github.repository && vars.SCHEMAS_PAIR_FOLLOW != 'off'
         uses: ./trusted-actions/.github/actions/ensure-gh-jq
 
       # Step-level guards, so this job's check reports success rather than

@@ -168,8 +168,10 @@ jobs:
   # ram-40g]` — any fleet Linux host whose registration carries `qontinui` and
   # the 40 GiB class, with a persistent per-registration cargo target (plan
   # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
-  # retired the repo-only `qontinui-runner-ci` pool). Rust and node come per
-  # job (`Setup Rust`, `Setup Node.js`); the system packages (webkit2gtk-4.1 and
+  # retired the repo-only `qontinui-runner-ci` pool). Rust, node, gh and jq
+  # come per job (`Setup Rust`, `Setup Node.js`, `Self-hosted Linux: ensure gh
+  # and jq`, the last before the first checkout-sibling, which uses jq); the
+  # system packages (webkit2gtk-4.1 and
   # the rest) do NOT: the leg relies on the host package baseline (that plan's
   # Phase 2), and `Self-hosted: system packages, compile caps and the
   # persistent target` checks it and fails naming the runner. Packages are
@@ -701,6 +703,16 @@ jobs:
       # repo's main and hold the merge train for 5h+ on 2026-08-20, with no
       # runner commit involved. See .github/sibling-pins.conf for that incident
       # and .github/actions/checkout-sibling/action.yml for the full rationale.
+      # gh and jq per job on the Linux self-hosted leg (plan
+      # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): checkout-sibling reads its API answers with jq, and the generic
+      # pool does not promise it. A hosted runner ships both. Windows skips it
+      # too: this action is linux-amd64 only, and the Windows pool is not part of
+      # this change (it stays on its repo label, `qontinui-runner-ci-windows`).
+      - name: "Self-hosted Linux: ensure gh and jq"
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        uses: ./.github/actions/ensure-gh-jq
+
       - name: Check out sibling qontinui-schemas
         uses: ./.github/actions/checkout-sibling
 
@@ -3625,6 +3637,11 @@ jobs:
       # id: the npm half's steps run only when this checkout succeeded.
       - id: checkout
         uses: actions/checkout@v5
+
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them. checkout-sibling reads its API answers with jq.
+      - name: Ensure gh and jq
+        uses: ./.github/actions/ensure-gh-jq
 
       # checkout-sibling writes $GITHUB_WORKSPACE/../qontinui-schemas, which
       # actions/checkout never cleans, and refuses a destination that already
