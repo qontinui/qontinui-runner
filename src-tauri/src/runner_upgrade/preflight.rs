@@ -1959,6 +1959,7 @@ pub(crate) mod tests {
                 title: None,
                 conversation_label: None,
                 activity_title: None,
+                holder: None,
             }],
             processes: vec![],
         };

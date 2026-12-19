@@ -14,6 +14,8 @@
 //   (c) a `/// METHOD /path` line followed by further `///` lines
 //   (d) the CLI's missing-handler check seeing the (a) sites
 //   (e) a handler with several dispatch arms (one row per distinct action)
+//   (f) wrapper call sites whose type arguments nest (`<Array<T>>`), hold an
+//       arrow's `=>`, or span lines — inline sources, below
 // The fixtures carry a `.txt` suffix so no repo hook treats them as Rust or TS.
 
 import test from "node:test";
@@ -67,6 +69,125 @@ test("extractWrapperActions reads the relay vocabulary", () => {
     [...ALL_RUNNER_ACTIONS, "wrapperOnlyAction"].sort(),
   );
 });
+
+test("extractWrapperActions reads liveRelayRead sites, generic or not", () => {
+  const src = [
+    "async function liveRelayRead<T>(action: string) {}",
+    "const live = await liveRelayRead<ConsoleErrorsResult | GroupedResult>(",
+    "  'getConsoleErrors',",
+    "  cleaned,",
+    ");",
+    "await liveRelayRead('getRenderLog', {});",
+  ].join("\n");
+  assert.deepEqual([...extractWrapperActions(src)].sort(), ["getConsoleErrors", "getRenderLog"]);
+});
+
+// ---------------------------------------------------------------------------
+// (f) Type arguments of any depth. The old `(?:<[^>]*>)?` stopped at the first
+// `>`, so a nested generic dropped its action from the vocabulary. Each case
+// names the literal it must (or must not) extract.
+// ---------------------------------------------------------------------------
+
+function wrapperActions(src) {
+  return [...extractWrapperActions(src)].sort();
+}
+
+test("(f) depth-2 type arguments: liveRelayRead<Array<T>>", () => {
+  const src = "const live = await liveRelayRead<Array<T>>('getX', {}, routing);";
+  assert.deepEqual(wrapperActions(src), ["getX"]);
+});
+
+test("(f) depth-3 type arguments: relayCommand<Record<string, Foo<Bar>>>", () => {
+  const src = "return relayCommand<Record<string, Foo<Bar>>>('getY');";
+  assert.deepEqual(wrapperActions(src), ["getY"]);
+});
+
+test("(f) an arrow's => inside the type arguments does not close them", () => {
+  const src = [
+    "await liveRelayRead<(x: A) => B>('getZ');",
+    "await relayCommand<Map<string, (e: Entry<K>) => Promise<V>>>('arrowInNested', {});",
+  ].join("\n");
+  assert.deepEqual(wrapperActions(src), ["arrowInNested", "getZ"]);
+});
+
+test("(f) type arguments spanning lines", () => {
+  const src = [
+    "const relayed = await relay.queueCommand<{",
+    "  passed: boolean;",
+    "  observedState: { state: Record<string, unknown> | null } | null;",
+    "}>('multiLineObjectType', payload, opts);",
+    "const rows = await relayWithFallback<",
+    "  Array<Row>",
+    ">('multiLineBrokenList', {}, [], context);",
+  ].join("\n");
+  assert.deepEqual(wrapperActions(src), ["multiLineBrokenList", "multiLineObjectType"]);
+});
+
+for (const [shape, src, action] of [
+  [
+    "relayCommand",
+    "relayCommand<Record<string, Foo<Bar>>>('nestedRelayCommand', {})",
+    "nestedRelayCommand",
+  ],
+  [
+    "liveRelayRead",
+    "liveRelayRead<Array<Entry>>('nestedLiveRelayRead', {}, routing)",
+    "nestedLiveRelayRead",
+  ],
+  [
+    ".queueCommand",
+    "relay.queueCommand<Map<K, Set<V>>>('nestedQueueCommand', cleaned, o)",
+    "nestedQueueCommand",
+  ],
+  [
+    "relayWithFallback",
+    "relayWithFallback<Array<Rec<string>>>('nestedFallback', {}, [], c)",
+    "nestedFallback",
+  ],
+]) {
+  test(`(f) the ${shape} call shape accepts nested type arguments`, () => {
+    assert.deepEqual(wrapperActions(src), [action]);
+  });
+}
+
+test("(f) the two relay-handlers.ts sites the old pattern missed", () => {
+  // Verbatim shapes from ui-bridge relay-handlers.ts (getIdleStatus is also
+  // called plainly there, which hid the first; expectElement is not).
+  const src = [
+    "const idleResp = await relayCommand<NonNullable<StateSummary['idleSignals']>>(",
+    "  'getIdleStatus',",
+    "  {},",
+    "  ctxOpts(context)",
+    ");",
+    "const relayed = await relayCommand<{",
+    "  passed: boolean;",
+    "  observedState: { registered: boolean; state: Record<string, unknown> | null } | null;",
+    "  durationMs: number;",
+    "}>('expectElement', { id, request }, ctxOpts(context));",
+  ].join("\n");
+  assert.deepEqual(wrapperActions(src), ["expectElement", "getIdleStatus"]);
+});
+
+test("(f) a string-literal type holding < or > does not unbalance the list", () => {
+  const src = "relayCommand<Tagged<'a>b', '<'>>('stringLiteralType', {});";
+  assert.deepEqual(wrapperActions(src), ["stringLiteralType"]);
+});
+
+for (const [why, negative] of [
+  ["an unbalanced <", "relayCommand<Foo('unbalancedName');"],
+  ["an unbalanced nested <", "liveRelayRead<Array<Foo>('unbalancedNested', {});"],
+  ["a closer that does not match its opener", "relayCommand<Foo)('mismatchedCloser');"],
+  ["an arrow's > as the only closer", "liveRelayRead<(x: A) =>('arrowOnlyCloser');"],
+  ["an indexed access, not a call", "const t = relayCommand<Foo>['notACall'];"],
+  ["a different callee", "relayCommandLike<Foo<Bar>>('otherCallee');"],
+  ["a first argument that is not a literal", "relayCommand<Foo<Bar>>(name, 'secondArg');"],
+]) {
+  test(`(f) negative control: ${why} extracts nothing`, () => {
+    // The real site after it is still read, so the scan recovered.
+    const src = `${negative}\nrelayCommand('stillRead', {});`;
+    assert.deepEqual(wrapperActions(src), ["stillRead"]);
+  });
+}
 
 function routeFor(handler) {
   return extractRouteTable(SDK_SRC).find((r) => r.handler === handler);
@@ -172,14 +293,20 @@ test("doc header names the workspace-relative regenerate path", () => {
 });
 
 // ---------------------------------------------------------------------------
-// CLI: the script resolves its inputs against <script>/../.., so copy it into a
-// throwaway workspace with the fixtures at the sibling-checkout paths.
+// CLI: the script reads sdk_client.rs from its own checkout (<script>/..) and
+// relay-handlers.ts from the ui-bridge sibling beside that checkout
+// (<script>/../../ui-bridge), so copy it into a throwaway workspace with the
+// fixtures at those paths. The checkout is deliberately NOT named
+// `qontinui-runner`: CI checks the runner out under that name, and a script
+// that assumed it would pass here too.
 // ---------------------------------------------------------------------------
+
+const CHECKOUT = "runner-checkout";
 
 function makeWorkspace(relaySrc) {
   const root = mkdtempSync(join(tmpdir(), "validate-ws-actions-"));
-  const scriptDir = join(root, "qontinui-runner", "scripts");
-  const sdkDir = join(root, "qontinui-runner", "src-tauri", "src", "mcp");
+  const scriptDir = join(root, CHECKOUT, "scripts");
+  const sdkDir = join(root, CHECKOUT, "src-tauri", "src", "mcp");
   const relayDir = join(root, "ui-bridge", "packages", "ui-bridge", "src", "server");
   const docDir = join(root, "ui-bridge", "docs-site", "docs", "wrappers");
   for (const d of [scriptDir, sdkDir, relayDir, docDir]) mkdirSync(d, { recursive: true });
@@ -193,7 +320,7 @@ function makeWorkspace(relaySrc) {
 function runCli(root, ...args) {
   return spawnSync(
     process.execPath,
-    [join(root, "qontinui-runner", "scripts", "validate-ws-actions.mjs"), ...args],
+    [join(root, CHECKOUT, "scripts", "validate-ws-actions.mjs"), ...args],
     { encoding: "utf8" },
   );
 }

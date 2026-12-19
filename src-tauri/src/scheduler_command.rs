@@ -1141,7 +1141,14 @@ pub(crate) mod tests {
     pub(crate) struct PidFileReaper {
         pub(crate) pidfile: std::path::PathBuf,
         pub(crate) pid: Option<i32>,
+        /// Reads a pid's command line ([`read_argv`] unless a test injects
+        /// one): `None` when it is unreadable or empty.
+        pub(crate) argv: ArgvReader,
     }
+
+    /// A pid's command line, or `None` when it cannot be read or is empty.
+    #[cfg(unix)]
+    pub(crate) type ArgvReader = Box<dyn Fn(i32) -> Option<Vec<String>> + Send>;
 
     #[cfg(unix)]
     impl PidFileReaper {
@@ -1149,6 +1156,16 @@ pub(crate) mod tests {
             Self {
                 pidfile: pidfile.into(),
                 pid: None,
+                argv: Box::new(read_argv),
+            }
+        }
+
+        /// A reaper armed against a pid already known, with no pidfile.
+        pub(crate) fn for_pid(pid: i32) -> Self {
+            Self {
+                pidfile: std::path::PathBuf::new(),
+                pid: Some(pid),
+                argv: Box::new(read_argv),
             }
         }
 
@@ -1170,19 +1187,43 @@ pub(crate) mod tests {
                     pid = self.read_pid();
                 }
             }
-            if let Some(pid) = pid.filter(|p| *p > 0 && alive(*p) && runs_sleep(*p)) {
+            if let Some(pid) = pid.filter(|p| *p > 0 && alive(*p) && runs_sleep(*p, &self.argv)) {
                 kill_pid(pid);
             }
         }
     }
 
-    /// Whether `pid` is still one of the processes a reaper is armed against:
-    /// a `sleep` (its `argv[0]` basename), or the `sh -c` wrapper that will
-    /// `exec sleep`, before the exec. A pid recycled after the test's child
-    /// died belongs to some other process, which this check leaves alone.
-    /// The command line comes from `/proc` on Linux, else from `ps`.
+    /// How long a reaper re-reads a command line that reads empty or
+    /// unreadable: `/proc/<pid>/cmdline` is empty for a moment while `sh`
+    /// execs `sleep` (coord finding e6be9321: p50 0.18 ms, max 1.04 ms over
+    /// 300 trials), so this is about 100x that window.
     #[cfg(unix)]
-    fn runs_sleep(pid: i32) -> bool {
+    const ARGV_SETTLE: Duration = Duration::from_millis(100);
+
+    /// Whether `pid` is still one of the processes a reaper is armed against
+    /// ([`argv_runs_sleep`]), by the command line `argv` reads. A command line
+    /// that reads as nothing is re-read every 1 ms for up to [`ARGV_SETTLE`];
+    /// one still unreadable then is not shown to be ours and is left alone.
+    #[cfg(unix)]
+    fn runs_sleep(pid: i32, argv: &ArgvReader) -> bool {
+        let deadline = std::time::Instant::now() + ARGV_SETTLE;
+        loop {
+            if let Some(argv) = argv(pid) {
+                return argv_runs_sleep(&argv);
+            }
+            // A pid that is gone is not mid-exec: stop re-reading it.
+            if std::time::Instant::now() >= deadline || !alive(pid) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A pid's command line from `/proc` on Linux, else from `ps`; `None` when
+    /// it cannot be read or is EMPTY (as `/proc/<pid>/cmdline` reads for a
+    /// moment while `sh` execs `sleep`).
+    #[cfg(unix)]
+    fn read_argv(pid: i32) -> Option<Vec<String>> {
         let argv: Vec<String> = match std::fs::read(format!("/proc/{pid}/cmdline")) {
             Ok(raw) => raw
                 .split(|b| *b == 0)
@@ -1197,15 +1238,84 @@ pub(crate) mod tests {
                     .split_whitespace()
                     .map(str::to_owned)
                     .collect(),
-                _ => return false,
+                _ => return None,
             },
         };
+        (!argv.is_empty()).then_some(argv)
+    }
+
+    /// Whether a command line is one a reaper is armed against: a `sleep` (its
+    /// `argv[0]` basename), or the `sh -c` wrapper that will `exec sleep`,
+    /// before the exec. A pid recycled after the test's child died belongs to
+    /// some other process, which this leaves alone.
+    #[cfg(unix)]
+    fn argv_runs_sleep(argv: &[String]) -> bool {
         let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
         match argv.first().map(|a| base(a)).as_deref() {
             Some("sleep") => true,
             Some("sh") => argv.join(" ").contains("exec sleep"),
             _ => false,
         }
+    }
+
+    /// A real `sleep 120` and a backstop that kills it whatever the test does.
+    #[cfg(unix)]
+    fn spawn_sleeper() -> (std::process::Child, i32, PidFileReaper) {
+        let child = std::process::Command::new("sleep")
+            .arg("120")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        (child, pid, PidFileReaper::for_pid(pid))
+    }
+
+    /// A reader that first sees the empty command line of a process mid-exec
+    /// still kills the sleeper once its argv settles.
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_kills_a_sleeper_first_read_mid_exec() {
+        let (mut child, pid, _backstop) = spawn_sleeper();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        let mut reaper = PidFileReaper::for_pid(pid);
+        reaper.argv = Box::new(move |_| {
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                None
+            } else {
+                Some(vec!["sleep".into(), "120".into()])
+            }
+        });
+        drop(reaper);
+        assert!(
+            wait_gone(pid, Duration::from_secs(10)),
+            "the guard left {pid} running after {} argv read(s)",
+            reads.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let _ = child.wait();
+    }
+
+    /// A command line that never becomes readable is never shown to be ours:
+    /// the reaper leaves the process alone (the backstop then kills it).
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_leaves_a_process_whose_argv_never_settles() {
+        let (mut child, pid, backstop) = spawn_sleeper();
+        let mut reaper = PidFileReaper::for_pid(pid);
+        reaper.argv = Box::new(|_| None);
+        let started = std::time::Instant::now();
+        drop(reaper);
+        assert!(
+            started.elapsed() >= ARGV_SETTLE,
+            "the reaper gave up before the settle window"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(alive(pid), "a process never shown to run sleep was killed");
+        drop(backstop);
+        assert!(
+            wait_gone(pid, Duration::from_secs(10)),
+            "the backstop left {pid} running"
+        );
+        let _ = child.wait();
     }
 
     /// The guard kills: a sleeper whose pid is only in the pidfile is gone
@@ -1225,10 +1335,7 @@ pub(crate) mod tests {
             .unwrap();
         // `exec sleep` keeps the sh's pid, so this backstop kills the sleeper
         // if any step below panics.
-        let _backstop = PidFileReaper {
-            pidfile: dir.path().join("unused"),
-            pid: Some(child.id() as i32),
-        };
+        let _backstop = PidFileReaper::for_pid(child.id() as i32);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !pidfile.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -1262,10 +1369,7 @@ pub(crate) mod tests {
             ))
             .spawn()
             .unwrap();
-        let _backstop = PidFileReaper {
-            pidfile: dir.path().join("unused"),
-            pid: Some(child.id() as i32),
-        };
+        let _backstop = PidFileReaper::for_pid(child.id() as i32);
         assert!(!pidfile.exists(), "the pidfile must not exist yet");
         let guard_pidfile = pidfile.clone();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {

@@ -521,7 +521,14 @@ jobs:
     # genuine hang at 3 h 20 min. Everything above that says "20 (run)",
     # "110" or "3 h 10 min" is the derivation as it stood before that re-size,
     # kept so the arithmetic stays checkable.
-    timeout-minutes: 200
+    #
+    # 215 since 2026-12-12, when `Run Rust tests` was re-sized from 30 to 45
+    # (its own comment carries the measurements): 90 (build) + 45 (run) + 10
+    # (classifier allowance) + 49 (measured overhead) + 18 (the four later
+    # bounded steps) = 212, rounded up to 215, which bounds a genuine hang at
+    # 3 h 35 min. The "200" / "30 (run)" paragraph above is the derivation as
+    # it stood before that re-size.
+    timeout-minutes: 215
 
     steps: &test-steps
       # Full history, blobless: workspace_assumptions_are_enumerated.rs takes its
@@ -545,6 +552,31 @@ jobs:
       - name: extract_repos Python port agrees on the shared cases
         if: matrix.platform == 'ubuntu-22.04'
         run: python3 -I src-tauri/src/plan_workunit_adapter/census/extract_repos_census.py --self-test
+        shell: bash
+
+      # The CI-integrity guard decides whether a gating-workflow change is
+      # honest, so a bug in it either reinstates the operator bottleneck it
+      # replaced or -- much worse -- lets a gate be removed silently. It needs
+      # no runner and no network: the run-block is extracted from the live
+      # workflow and driven against a stubbed `gh`. ubuntu only (the guard runs
+      # on ubuntu-latest); ~2s. It needs only bash, git, python3 and PyYAML, so
+      # it sits right after checkout, beside the step above, and a red here
+      # reports in seconds instead of after the Rust build and the Tauri build
+      # it used to follow (plan
+      # 2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer,
+      # D2(a)). That puts it AHEAD of the self-hosted package check, which is
+      # what names a pool host missing python3-yaml; the probe line below
+      # names that host fault here, instead of letting it surface as a bare
+      # ModuleNotFoundError inside the guard's own scenarios.
+      - name: CI-integrity guard policy
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || {
+            echo "::error title=host not provisioned::python3 cannot import yaml on ${RUNNER_NAME:-this runner} (${RUNNER_ENVIRONMENT:-unknown} host; install python3-yaml). The HOST is at fault, not this change."
+            exit 1
+          }
+          bash scripts/tests/ci-integrity/run-scenarios.sh
+          python3 scripts/tests/ci-integrity/test-surface.py
         shell: bash
 
       # SELF-HOSTED ONLY (the `route` job above put the ubuntu leg on the
@@ -631,10 +663,11 @@ jobs:
       #     it is a separate change with its own verification.
       #   - ui-bridge: the SDK↔runner manifest diff test
       #     (`sdk_manifest_routes_are_exposed_by_runner` in
-      #     `mcp/ui_bridge/mod.rs`) reads `UI_BRIDGE_ROUTES` from
-      #     `ui-bridge/packages/ui-bridge/src/server/types.ts`. Without this
-      #     checkout the test hits its "file unreadable, skip" branch and
-      #     silently passes, so SDK-vs-runner drift would not be flagged.
+      #     `mcp/ui_bridge/mod.rs`) and the HTTP-arm route checks
+      #     (`mcp/ui_bridge/sdk_http_arm_routes/`) read `UI_BRIDGE_ROUTES`
+      #     from `ui-bridge/packages/ui-bridge/src/server/types.ts`. Without
+      #     this checkout they hit their "file unreadable, skip" branch, print
+      #     the skip and pass, so SDK-vs-runner drift would not be flagged.
       # qontinui-schemas, qontinui-web, and ui-bridge are public org-owned
       # repos; the default github.token authenticates the fetch, no PAT needed.
       #
@@ -712,8 +745,8 @@ jobs:
       # directory — `coverage-diff.test.mjs` and `perf-harness-lib.test.mjs`
       # predate this step and have not been verified against this job's exact
       # environment; wiring them in is a separate, separately-verified change.
-      - name: Run CI-tooling unit tests (ci-flake-analyze, ci-test-results-ingest, ci-expiry-phase-summary, export-test-coverage, uibridge-session-info-lib)
-        run: node --test scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs scripts/__tests__/uibridge-session-info-lib.test.mjs
+      - name: Run CI-tooling unit tests (ci-flake-analyze, ci-test-results-ingest, ci-expiry-phase-summary, export-test-coverage, uibridge-session-info-lib, test-interleave-census)
+        run: node --test scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs scripts/__tests__/uibridge-session-info-lib.test.mjs scripts/__tests__/test-interleave-census.test.mjs
 
       # `frontend-provenance.mjs` is what start-temp-runner hands a built
       # binary's embedded hashes to; a silent no-op there (its CLI guard once
@@ -726,6 +759,28 @@ jobs:
       - name: Run frontend-provenance unit tests
         if: runner.os == 'Linux'
         run: node --test scripts/__tests__/frontend-provenance.test.mjs
+
+      # `validate-ws-actions.mjs` checks every WS action NAME the runner sends
+      # (the `dispatch_app_request*` / `try_ws_dispatch` sites in
+      # `sdk_client.rs`) against the handlers ui-bridge's `relay-handlers.ts`
+      # registers: a name with no handler fails NO_HANDLER on the WS transport
+      # at runtime. Its no-flag mode reads `../ui-bridge`, the sibling checked
+      # out above at its pin, and exits 1 on a missing handler and 2 on an
+      # unreadable or empty input, so an absent sibling is a red step, never a
+      # skip. ui-bridge's runner-contract workflow runs only its `--check-doc`
+      # mode, which checks the generated vocabulary doc and no names; this is
+      # the name check's one CI run. Node built-ins only (the unit tests'
+      # fixtures are committed, and their CLI tests build their own temp
+      # layout), so no install. Linux only, as above: those CLI tests spawn the
+      # script from a temp copy, which has not been verified on the Windows
+      # leg that reuses these steps.
+      - name: Run validate-ws-actions unit tests
+        if: runner.os == 'Linux'
+        run: node --test scripts/__tests__/validate-ws-actions.test.mjs
+
+      - name: Check runner WS action names against ui-bridge relay handlers
+        if: runner.os == 'Linux'
+        run: node scripts/validate-ws-actions.mjs
 
       # Pin matches rust-toolchain.toml (channel = "1.95.0"). The toolchain
       # file overrides any other channel for every cargo invocation, so the
@@ -1577,8 +1632,14 @@ jobs:
           # `src-tauri` cwd does not matter to it. `-p session-lifecycle-cli`:
           # the interim host CLI on that kernel (same plan, Phase 40), built
           # here for the same reason, on both legs, so it compiles on Windows
-          # too; its fixtures are embedded the same way. Pinned by the shape test.
-          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
+          # too; its fixtures are embedded the same way. `-p qontinui-spec-check`:
+          # the spec-check crate (plan
+          # 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass,
+          # Phase 1c) is a separate workspace member too, so its verdict and
+          # D4 policy tests ran in no CI job until it was named here. Its
+          # fixtures are `include_str!`ed, so the `src-tauri` cwd is fine.
+          # Pinned by the shape test.
+          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p qontinui-spec-check 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
         shell: bash
 
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 1:
@@ -1695,6 +1756,28 @@ jobs:
       # or isolating it is cheaper than another bound increase (coord finding
       # 642e2c17-c91a-4105-90e2-d821fb570da0, topic runner-ci).
       #
+      # RE-SIZED TO 45 on 2026-12-12, because 30 stopped being a hang bound in
+      # turn. Measured the same way on main's windows-latest push runs:
+      #   - 48985882933 (be358b423, green): run phase 25m26s; the bin (17,892
+      #     tests) "finished in 1235.32s"; large-tree case ~448 s, the
+      #     transcript-tailer case ~182 s.
+      #   - 48985239915 / 48971752506 / 48958531453 (green): 17m51s, 20m29s,
+      #     23m13s.
+      #   - 49003557197 (8ea09e7a3, a canonical-hash change touching neither
+      #     tail test): EXPIRED at 30m07s. Every reported binary was `ok`,
+      #     the bin (17,899 tests, 0 failed) "finished in 1485.24s", and the
+      #     two tail tests alone grew to ~692 s and ~386 s: a slower runner,
+      #     not a hang. That is main red with no code at fault, the same shape
+      #     as 773bdc3fc above.
+      # 45 minutes is ~1.75x the slowest complete run above (25m26s), the
+      # method used for 30, and still strictly below the 90-minute build bound.
+      # Against the expired run, whose true run phase is unknown and over 30m,
+      # the margin is only ~1.5x, so this bound is tighter than it looks.
+      # The large-tree case already renders once per back end
+      # (`large_tree_timing_runs`, default 1), so what remains of its cost is
+      # the 20k-file tree itself on Windows; shrinking that changes what the
+      # case measures and is a separate decision from this bound.
+      #
       # What the bound still covers: per-test heartbeat stalls (the swap-thrash
       # class from PR #84) and the macOS keychain hang, which
       # QONTINUI_DISABLE_KEYCHAIN neutralises and which is a RUNTIME hang — so
@@ -1721,7 +1804,7 @@ jobs:
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
-        timeout-minutes: 30
+        timeout-minutes: 45
         # ⚠️ `shell: bash` is NOT optional and is not inherited. This job's
         # matrix includes windows-latest, where GitHub's default shell is
         # PowerShell, and this workflow declares no `defaults:` block — so a
@@ -1806,6 +1889,98 @@ jobs:
             done
           }
           run_all 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-output.log"
+
+      # Post-failure DIAGNOSTIC, not a gate: on a red suite, re-run each failed
+      # test ALONE against the test binaries the BUILD half produced and label
+      # the arm — `SUITE-ONLY` (green alone, red in the suite: the test shares
+      # process state with a concurrent sibling), `SOLO-RED` (a real defect or
+      # an ambient read), `BOTH-FLAKY` (timing). The label lands as a Checks
+      # annotation (`::error title=SUITE-ONLY::…`) and as
+      # `test-classification.json`, which the ingest step below reads. Plan
+      # 2026-09-17-runner-tests-share-in-process-mutable-state, Phase 1;
+      # dossier `runner-tests-share-in-process-mutable-state`.
+      #
+      # THIS STEP CHANGES NO VERDICT. It runs only under `if: failure()` — the
+      # run half above has already reported red — and `continue-on-error`
+      # keeps its own outcome out of the job's; the script additionally exits
+      # 0 by contract in `--classify-from-log` mode, even on a crash.
+      #
+      # ⚠️ THIS STEP DOES NOT INVOKE CARGO EITHER — the run half's rule applies
+      # here with the same force. The classifier's own default resolves
+      # executables through `cargo test --no-run --message-format=json`, which
+      # on this crate is a REBUILD, not a cache hit (tauri-codegen and the
+      # sidecar stub make the package an input to itself; see the run half).
+      # So the executables are recovered from `cargo-test-build.log` exactly
+      # the way the run half recovers them — ANSI stripped, one `Executable
+      # \`<path>\`` line per test target — written one per line to an exe list
+      # and handed over with `--exe-list`. The same set the suite ran; the
+      # script's `--cargo` path is never reached. Paths are kept as cargo
+      # printed them (backslashes on windows): node's `spawn` execs them
+      # directly, no bash word-splitting is involved, and the id normaliser
+      # splits on either separator.
+      #
+      # Deliberately NO `timeout-minutes`: pairing one with `continue-on-error`
+      # cancels the whole JOB on trip, not the step (the mechanism that broke
+      # the reverted nextest shadow — see the ingest step's comment below). The
+      # bound is the script's own `--budget-seconds 600`: after it, remaining
+      # re-runs are labelled `UNRESOLVED (budget)` — a non-answer, never a
+      # verdict — and the step still ends 0.
+      #
+      # Ordering is load-bearing. It sits directly after `Run Rust tests`,
+      # BEFORE `Report test results to coord` so the ingest can read the
+      # classification json, and BEFORE `Unpoison ambient state` so the solo
+      # re-runs see the SAME poisoned env the suite ran under — a re-run that
+      # passed only because the poison was gone would be a false SUITE-ONLY.
+      # The step-level env mirrors the run half's `QONTINUI_DISABLE_KEYCHAIN`
+      # for the same reason (and so the keyring-touching auth tests cannot hang
+      # a re-run on a headless runner). No `CARGO_BUILD_JOBS`: nothing here
+      # compiles.
+      #
+      # `--workspace-root "$GITHUB_WORKSPACE/src-tauri"` reproduces cargo's
+      # contract that a test binary runs with cwd = the package manifest dir —
+      # the same `cd src-tauri` the run half keeps for the same reason — and is
+      # where the tree sha is read from.
+      #
+      # `if: failure()` also fires when the BUILD half (or any earlier step)
+      # redded and the run half never ran: the run log is then absent, and
+      # there is nothing to classify — so the shell checks for both logs first
+      # and says so instead.
+      - name: Classify failed tests (solo re-run)
+        if: failure()
+        continue-on-error: true
+        shell: bash
+        env:
+          QONTINUI_DISABLE_KEYCHAIN: "1"
+        run: |
+          LOG="$GITHUB_WORKSPACE/cargo-test-output.log"
+          BUILD_LOG="$GITHUB_WORKSPACE/cargo-test-build.log"
+          if [ ! -s "$LOG" ]; then
+            echo "::notice title=classify-skipped::no cargo-test-output.log — the run half did not run (the build half or an earlier step redded); nothing to classify"
+            exit 0
+          fi
+          if [ ! -s "$BUILD_LOG" ]; then
+            echo "::notice title=classify-skipped::no cargo-test-build.log — cannot recover the test executables without invoking cargo, which this step must never do; nothing to classify"
+            exit 0
+          fi
+          # The run half's recovery, verbatim: strip ANSI (CARGO_TERM_COLOR is
+          # `always`), then take the path out of each `Executable \`<path>\``.
+          EXE_LIST="$GITHUB_WORKSPACE/test-executables.txt"
+          ESC=$(printf '\033')
+          sed -e "s/${ESC}\[[0-9;]*m//g" "$BUILD_LOG" \
+            | sed -n 's/^[[:space:]]*Executable `\(.*\)`[[:space:]]*$/\1/p' > "$EXE_LIST"
+          if [ ! -s "$EXE_LIST" ]; then
+            echo "::notice title=classify-skipped::found no \`Executable\` lines in $BUILD_LOG; nothing to re-run"
+            exit 0
+          fi
+          echo "recovered $(wc -l < "$EXE_LIST") test binaries from the build half"
+          node scripts/test-interleave-census.mjs \
+            --classify-from-log "$LOG" \
+            --exe-list "$EXE_LIST" \
+            --workspace-root "$GITHUB_WORKSPACE/src-tauri" \
+            --solo-runs 3 \
+            --budget-seconds 600 \
+            --format json \
+            --out "$GITHUB_WORKSPACE/test-classification.json"
 
       # Phase 2 of the same plan: make an expiry name its own phase.
       #
@@ -2117,6 +2292,17 @@ jobs:
       # produces no run-phase lines at all, so `parseTestOutcomes` returns
       # `unparsed` and this step correctly sends nothing. What survives is
       # exactly #1545's tail — the RUN step expiring mid-suite.
+      #
+      # `--classification` = the json the `Classify failed tests` step above
+      # wrote (absent on a green run, or when that step was skipped or ran out
+      # of budget): each pre-parsed row then carries `classification:
+      # suite_only | solo_red | both_flaky | null`, tallied in this step's log.
+      # An absent or unreadable file is null on every row, never a failure.
+      # Like `--gating-outcome`, it does NOT change the payload: coord's
+      # `ResultItem` has no such field and no `deny_unknown_fields`, so the
+      # key is stripped before the POST rather than written into a void
+      # (plan 2026-09-17-runner-tests-share-in-process-mutable-state, Phase 1
+      # — the recorded coord gap).
       - name: Report test results to coord (best-effort)
         if: always()
         continue-on-error: true
@@ -2156,7 +2342,8 @@ jobs:
             --repo "${{ github.repository }}" \
             --head-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
             --shard "${{ matrix.platform }}" \
-            --gating-outcome "${{ steps.run_rust_tests.outcome }}"
+            --gating-outcome "${{ steps.run_rust_tests.outcome }}" \
+            --classification "$GITHUB_WORKSPACE/test-classification.json"
 
       # Undo `Poison ambient state` so the poison covers the test step and
       # nothing after it. `$GITHUB_ENV` cannot unset, only assign — but every
@@ -2194,6 +2381,15 @@ jobs:
           echo "poison removed; COORD_HTTP_URL / QONTINUI_ROOT / QONTINUI_SERVER_MODE / QONTINUI_RUNNER_TIER blanked"
         shell: bash
 
+      # ci.yml's only release-profile compile, ubuntu half: see the comment on
+      # `Build Tauri app (development)` below. The windows half runs in
+      # `Clippy (windows)`, off the windows leg's critical path, which is why
+      # this step is Linux-only in a step list both legs share.
+      - name: Release-profile build of the sidecar bins
+        if: runner.os == 'Linux'
+        run: npm run bundle:profile-sidecar
+        shell: bash
+
       - name: Build Tauri app (development)
         id: tauri_build
         # @tauri-apps/cli 2.11 changes that affect this step:
@@ -2206,30 +2402,41 @@ jobs:
         #      key." CI doesn't ship artifacts, so skip bundling entirely with
         #      `--no-bundle` — compilation + link is the sanity gate we want.
         #
-        # `--config src-tauri/tauri.ci.conf.json` replaces tauri.conf.json's
-        # `beforeBuildCommand` (`npm run build && npm run bundle:profile-sidecar`)
-        # with its second half only. The first half rebuilt the frontend that
-        # `Build frontend` already built in this job, so it goes: the `dist/`
-        # this build embeds is the one `Build frontend` produced, and
-        # `refuse_unbuilt_embedded_frontend` (src-tauri/build.rs) still refuses a
-        # missing or stub one. The second half STAYS, although `--no-bundle`
-        # never reads the three sidecars it builds: its `cargo build --release`
-        # of the runner lib, the `qontinui_profile` and `qontinui-pr` bins and
-        # the pty holder is ci.yml's only release-profile compile and the only
-        # one a merge candidate runs (published-parity.yml's `negative-control`
-        # runs the whole hook, but only on PRs its path filter matches), so
-        # without it their `cfg(not(debug_assertions))` code (secure_storage.rs,
-        # crates/pty-holder handoff.rs, ...) would compile on no candidate, and
-        # on no PR outside that filter. It also keeps release artifacts in the
-        # shared `test` cache that published-parity.yml's prebuild restores.
-        # Dropping it narrows this gate, which needs a certificate this change
-        # does not have. The
-        # config is a FILE, not an inline JSON string: pnpm runs the `tauri`
-        # script under its own script shell (cmd on Windows), where an argument
-        # with embedded quotes is fragile, and a path has none. release.yml
-        # bundles and keeps the whole hook. Plan
+        # `--config src-tauri/tauri.ci.conf.json` EMPTIES tauri.conf.json's
+        # `beforeBuildCommand` (`npm run build && npm run bundle:profile-sidecar`).
+        # The first half rebuilt the frontend that `Build frontend` already
+        # built in this job: the `dist/` this build embeds is the one
+        # `Build frontend` produced, and `refuse_unbuilt_embedded_frontend`
+        # (src-tauri/build.rs) still refuses a missing or stub one.
+        #
+        # The second half did not go; it MOVED to its own step. `--no-bundle`
+        # never reads the three sidecars it writes, but its
+        # `cargo build --release` of the runner lib, the `qontinui_profile` and
+        # `qontinui-pr` bins and the pty holder is ci.yml's only release-profile
+        # compile, so without it their `cfg(not(debug_assertions))` code
+        # (secure_storage.rs, crates/pty-holder handoff.rs, ...) would compile
+        # on no merge candidate. It runs once per OS per candidate, in a
+        # required job of that OS, as `Release-profile build of the sidecar
+        # bins`: on ubuntu in this job (just above, Linux-gated), on windows in
+        # `Clippy (windows)`, which takes it off this windows leg's critical
+        # path (~4.8 min there). `Clippy (windows)` and `test (windows-latest)`
+        # share `needs`, `if` and `runs-on`, so the two run together on every
+        # run and nothing is narrowed. `cargo check --release` was NOT taken in
+        # its place: it drops release codegen, the link of the three bins and
+        # the native-exe check of the written sidecars, which run on no
+        # candidate otherwise, and that narrowing has no certificate. (Cost
+        # recorded, not hidden: the `test` cache no longer holds WINDOWS
+        # release rlibs, so published-parity.yml's prebuild, which restores it,
+        # is colder there; that workflow gates nothing.)
+        #
+        # release.yml bundles and keeps the whole hook. The config is a FILE,
+        # not an inline JSON string: pnpm runs the `tauri` script under its own
+        # script shell (cmd on Windows), where an argument with embedded quotes
+        # is fragile, and a path has none. Plans
         # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
-        # Phase 1; `the_ci_tauri_build_skips_only_the_hooks_frontend_rebuild`.
+        # Phase 1 and
+        # 2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build
+        # Phase 1; `the_release_sidecar_build_runs_once_per_os_on_every_candidate`.
         run: |
           touch "$RUNNER_TEMP/tauri-build-start"
           pnpm run tauri build --debug --no-bundle --config src-tauri/tauri.ci.conf.json
@@ -2302,19 +2509,6 @@ jobs:
       - name: Contract-smoke summary invariants (PS 5.1)
         if: matrix.platform == 'windows-latest'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-smoke-summary.ps1
-        shell: bash
-
-      # The CI-integrity guard decides whether a gating-workflow change is
-      # honest, so a bug in it either reinstates the operator bottleneck it
-      # replaced or -- much worse -- lets a gate be removed silently. It needs
-      # no runner and no network: the run-block is extracted from the live
-      # workflow and driven against a stubbed `gh`. ubuntu only (the guard runs
-      # on ubuntu-latest); ~2s.
-      - name: CI-integrity guard policy
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          bash scripts/tests/ci-integrity/run-scenarios.sh
-          python3 scripts/tests/ci-integrity/test-surface.py
         shell: bash
 
       - name: SDK↔runner contract smoke (direct-exe)
@@ -2494,7 +2688,7 @@ jobs:
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # The same cap as `test`, derived there (pinned equal).
-    timeout-minutes: 200
+    timeout-minutes: 215
     steps: *test-steps
 
   # Windows clippy, split OUT of what was then the matrix `test` job (its
@@ -2502,7 +2696,10 @@ jobs:
   # the windows `test` critical path (~12 min saved there — clippy was the 3rd
   # full compile on that leg). It runs in PARALLEL with `test`, and since it
   # only compiles-to-lint (no test run, no tauri build) it finishes well before
-  # the windows test leg, so it is off the critical path.
+  # the windows test leg, so it is off the critical path. It also carries the
+  # windows release-profile sidecar build (`Release-profile build of the
+  # sidecar bins`), moved here off the windows test leg for the same reason;
+  # see the comment on the `test` job's `Build Tauri app (development)`.
   #
   # WHY a separate job rather than just dropping windows clippy: this repo has
   # substantial #[cfg(windows)] code (win32 session / terminal / junction
@@ -2536,7 +2733,13 @@ jobs:
     # are free on this public repo, but the longer job holds a windows slot
     # against the org's shared hosted-job concurrency cap for ~13 min more.
     # Previously unbounded, i.e. GitHub's 360-minute default.
-    timeout-minutes: 60
+    # Raised 60 -> 82 when this job took over the windows release-profile
+    # sidecar build (plan 2026-12-13-runner-ci-release-profile-evidence-
+    # without-the-sidecar-release-build): this job's own cache holds no release
+    # rlibs until main saves one, so the first runs compile that tree cold
+    # (~15 min, plan estimate). ceil((39.1m measured max, 2026-12-14 7-run
+    # baseline, + 15m) x 1.5) = 82. Re-sized from the measured cold run.
+    timeout-minutes: 82
     steps:
       - uses: actions/checkout@v5
 
@@ -2636,6 +2839,14 @@ jobs:
         run: |
           cd src-tauri
           cargo clippy --all-targets
+
+      # ci.yml's only release-profile compile, windows half, moved here off
+      # `test (windows-latest)`'s critical path: see the comment on the `test`
+      # job's `Build Tauri app (development)`. Ungated: this job is
+      # windows-only.
+      - name: Release-profile build of the sidecar bins
+        run: npm run bundle:profile-sidecar
+        shell: bash
 
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 2:
       # the same per-job resource report as the `test` job's (see
@@ -2788,6 +2999,120 @@ jobs:
             *)          emit "$both" "unrecognised selector output: ${verdict}" ;;
           esac
 
+  # R19 — Windows test-leg deferral on merge candidates, SHADOW (plan
+  # qontinui-dev-notes 2026-12-12-runner-merge-candidates-defer-the-windows-legs-that-already-ran-on-the-pull-request,
+  # Phase 1; served `testing` `a-platform-leg-deferral-is-certified-by-its-paired-lanes`).
+  #
+  # Decides, on every merge-candidate push, whether `test (windows-latest)`
+  # COULD be deferred, and writes one `windows-deferral-manifest` notice that
+  # `scripts/ci/windows_scope.py --replay` recomputes. In this phase NO job
+  # needs it and the decision is always `run` unless the repo variable
+  # RUNNER_CI_WINDOWS_CANDIDATE_DEFERRAL reads exactly `armed` — and even then
+  # nothing reads the output until the arming PR adds `needs: windows-scope`
+  # to `test-windows`. The script always exits 0 (a red row would red the
+  # candidate); an unreadable input answers `run`.
+  #
+  # Light lane like `holder-changes` (git + python3 with tomllib, no Rust).
+  # Skipped at once on every other event, so PR, main and dispatch runs gain
+  # no wait.
+  # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+  windows-scope:
+    if: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/merge-candidate/') || startsWith(github.ref, 'refs/heads/merge-candidate-batch/') || startsWith(github.ref, 'refs/heads/merge-candidate-spec/')) }}
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    outputs:
+      decision: ${{ steps.scope.outputs.decision }}
+      would_defer: ${{ steps.scope.outputs.would_defer }}
+    steps:
+      # Full history, no blobs: the merge-base and the first-parent walk need
+      # history; the few .rs blobs R1/R2 read are fetched lazily.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Decide the Windows test-leg deferral (shadow)
+        id: scope
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFERRAL_MODE: ${{ vars.RUNNER_CI_WINDOWS_CANDIDATE_DEFERRAL }}
+        # The selector that judges a candidate is MAIN's copy, never the
+        # candidate's: a candidate that edits the selector or its rules is
+        # judged by the rules it is changing only if it runs its own copy.
+        # Until the selector is on main, the candidate's copy runs with the
+        # mode forced to shadow, so its decision is always `run`.
+        run: |
+          d="$RUNNER_TEMP/windows-scope-main"
+          mkdir -p "$d"
+          if git show refs/remotes/origin/main:scripts/ci/windows_scope.py >"$d/windows_scope.py" 2>/dev/null \
+            && git show refs/remotes/origin/main:scripts/ci/windows-relevance.toml >"$d/windows-relevance.toml" 2>/dev/null; then
+            python3 -I "$d/windows_scope.py" --rules "$d/windows-relevance.toml"
+          else
+            echo "::notice title=windows-scope::the selector is not on main yet; running this candidate's copy in shadow"
+            DEFERRAL_MODE=shadow python3 -I scripts/ci/windows_scope.py
+          fi
+
+  # Hermetic self-tests of the deferral selector and the main backstop check
+  # (R19, Phases 1-2). Their own job on the light lane because they need
+  # Python >= 3.11 (`tomllib`), which the hosted ubuntu-22.04 floor of `test`
+  # lacks; every event runs them, so a broken script reds the PR that breaks
+  # it. Nothing needs this job.
+  # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+  windows-deferral-selftest:
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: windows_scope.py hermetic tests
+        shell: bash
+        run: python3 -I scripts/tests/test_windows_scope.py
+      - name: windows_backstop_check.py hermetic tests
+        shell: bash
+        run: python3 -I scripts/tests/test_windows_backstop_check.py
+
+  # R19 Phase 2 — the main backstop's escape DETECTOR. Runs only on a push to
+  # `main`, after both test legs. When `test (windows-latest)` is red while
+  # `test (ubuntu-22.04)` passed, it reads the window (G, HEAD] and each
+  # land's `windows-deferral-manifest`; a land that was deferred (or a window
+  # it cannot read) fails this job with an annotation naming the window, the
+  # lands and the runbook scripts/ci/windows-candidate-deferral.md. Main is
+  # already red in that case, so this adds no hold; it points the red-main
+  # fixer at the escape procedure. It never sets the latch.
+  # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
+  windows-backstop-check:
+    needs: [test, test-windows]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Check a Windows-only red against the deferred lands
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LEG_RESULT: ${{ needs.test-windows.result }}
+          COUNTERPART_RESULT: ${{ needs.test.result }}
+        run: python3 -I scripts/ci/windows_backstop_check.py
+
   # Tests + clippy for the standalone workspace crates that the `test` job
   # never reaches.
   #
@@ -2891,11 +3216,50 @@ jobs:
   # fixture, typecheck + vite build (`pnpm run build`) and vitest. The ubuntu
   # `test` leg no longer runs them (it runs `vite build` alone, for the Tauri
   # build's `dist/`); the windows leg keeps its own lint, build and vitest.
-  # Being its own job, a frontend regression fails in about 7 min instead of
-  # after the heavy Rust/Tauri leg (summed from main run 48949460451's step
-  # times: lint 116 s, `pnpm run build` 65 s, vitest 202 s, setup ~25 s;
-  # timeout-minutes 15 leaves about twice that), and its signal is not
-  # entangled with cargo flakiness. It deliberately does NOT clone sibling
+  # Being its own job, a frontend regression fails in about 4 min (p50) instead of
+  # after the heavy Rust/Tauri leg, and its signal is not entangled with cargo
+  # flakiness.
+  #
+  # Bounds (plan
+  # 2026-12-12-runner-light-lane-vitest-job-times-out-and-reddens-whole-candidates
+  # Phase 2, D4). Measured on the 331 jobs of the post-d7f23232a shape,
+  # 2026-12-12T19:19Z..2026-12-18T00:37Z, every event, all on nawa-org-*; 329
+  # had all five steps readable (the other 2 were cancelled before them).
+  # Read with `gh api repos/qontinui/qontinui-runner/actions/jobs/<id>` for
+  # every `Frontend unit tests (vitest)` job of every ci.yml run created since
+  # d7f23232a landed; per-step time is completed_at - started_at.
+  #
+  #   step      p50    p90    p99    max    bound = max x 1.5, rounded up
+  #   install    6 s    9 s   18 s   23 s   5 min (floor, see below)
+  #   lint      96 s  134 s  199 s  256 s   7 min
+  #   fixture    1 s    1 s    2 s    2 s   1 min
+  #   build     58 s   77 s  108 s  117 s   3 min
+  #   vitest    69 s   86 s  117 s  138 s   12 min (from 471 s, see below)
+  #   overhead  17 s   21 s   27 s   49 s   (job minus those five steps)
+  #   job      249 s  327 s  446 s  524 s
+  #
+  # Two bounds depart from the rule, both upward. Install's is a floor rather
+  # than the 1 min the rule gives: it is the one network-bound step, and a
+  # 1-minute bound on registry fetches flakes on jitter alone (the reasoning
+  # of `seam-gate`'s cap). Vitest's is sized from the longest SUCCESSFUL
+  # vitest step recorded on this lane, 471 s in the plan's 2026-12-05..12
+  # sample of 90 jobs (main run 48949460451 also took 202 s on nawa-org-30),
+  # not from this window's 138 s: the lane's CPU-starved tail is the reason
+  # this job reddens, and a bound under that tail would turn a slow pass
+  # into a red. 471 x 1.5 = 706.5 s, rounded up to 12 min.
+  #
+  # Job cap = every step bound (5 + 7 + 1 + 3 + 12 = 28, + 1 for the
+  # CPU-notice self-test = 29) + measured overhead (49 s, rounded up to 1) + 1
+  # min for the two CPU-notice steps (each read is bounded at 2 s by `timeout`
+  # inside the step) = 31, + 10 % = 34.1, rounded up to 35 — the rule
+  # `test`'s cap states: the outer cap contains the inner bounds, so an
+  # overrun fails naming its step instead of cancelling the job, which
+  # coord's pass set reads as red with no step named.
+  # `ci_rust_test_steps_split.rs` `frontend_checks_are_owned_by_frontend_tests`
+  # pins every pnpm step bounded and this cap >= the sum of every step bound
+  # plus those two allowances.
+  #
+  # It deliberately does NOT clone sibling
   # repos or install the Rust
   # toolchain: lint, the fixture, `tsc` and `vite build` all pass with no
   # sibling checkout beside the repo, and the vitest suite imports @qontinui/*
@@ -2909,7 +3273,7 @@ jobs:
     # carries ram-2g..ram-40g (60 GiB units).
     # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-16g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-16g"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 15
+    timeout-minutes: 35
     env:
       # vitest defaults to nproc - 1 workers: 3 on the hosted 4-core VM, 127 on
       # a nawa runner. Pin the hosted value so the suite's concurrency regime is
@@ -2937,6 +3301,7 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
 
       - name: Install frontend dependencies
+        timeout-minutes: 5
         run: pnpm install --frozen-lockfile
 
       # This job OWNS the Linux frontend checks: lint, the component-action
@@ -2948,16 +3313,52 @@ jobs:
       # on, and so what lets the ubuntu leg drop them.
       # `ci_rust_test_steps_split.rs` `frontend_checks_are_owned_by_frontend_tests`.
       - name: Lint frontend code
+        timeout-minutes: 7
         run: pnpm run lint
 
       - name: Verify component-action effect fixture
+        timeout-minutes: 1
         run: pnpm run effect:fixture:check
 
       - name: Build frontend
+        timeout-minutes: 3
         run: pnpm run build
 
+      # CPU evidence around vitest (D4): one `::notice title=frontend-tests-cpu::{json}`
+      # before and one after, carrying the host's `/proc/pressure/cpu` and this
+      # job's cgroup `cpu.stat` (resolved through `/proc/self/cgroup`, as the
+      # `test` leg's memory-budget step does), each labelled. A later timeout
+      # can then be read as load or as a slow test. The script exits 0 always
+      # and writes `null` for any read that fails; each read is bounded at
+      # 2 s by `timeout`. `continue-on-error` with NO step `timeout-minutes`,
+      # which avoids the pairing this file leaves unreconciled (continue-on-
+      # error WITH a step bound; see `Explain which Rust test phase the bound
+      # expired in`). The `after` step runs `if: always()`, because the failed
+      # runs are the ones whose load matters, and it carries vitest's outcome
+      # so a notice after a lint or build failure (vitest skipped) reads as
+      # such. The script's fixture tests run LAST, gating: the notice's
+      # absent-never-zero contract is checked on the lane that emits it, and
+      # a fault in that evidence can never keep vitest from running.
+      - name: Record CPU pressure (before vitest)
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/frontend-tests-cpu.sh before
+
       - name: Run frontend unit tests
+        id: vitest
+        timeout-minutes: 12
         run: pnpm test
+
+      - name: Record CPU pressure (after vitest)
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/frontend-tests-cpu.sh after "${{ steps.vitest.outcome }}"
+
+      - name: Test the CPU-notice script
+        timeout-minutes: 1
+        shell: bash
+        run: bash scripts/tests/test_frontend_tests_cpu.sh
 
   # Phase 3 / F2 — debug test-fixtures seam gate.
   #
@@ -3167,10 +3568,20 @@ jobs:
     # 63 successful runs, 2026-08-08..08-20: p50 3.3m, p90 3.5m, max 4.3m.
     # 20 min = ~5.7x p90 / 4.6x the worst observed success, leaving room for a
     # slow advisory-DB fetch. Previously unbounded, i.e. the 360-minute default.
+    # Those runs predate the pnpm audit gate (node and pnpm setup, the gate's
+    # self-test, then the audit itself). The gate bounds each git call at
+    # 3 min and each audit attempt at 90 s (two attempts per audited side, 15 s
+    # apart; BASE is audited only when the lockfile or package.json changed),
+    # so a registry stall costs at most about 6.5 min of audit, and a stalled
+    # git fetch up to 3 min each (at most four fetches in a run). Together
+    # with cargo-audit that can pass this bound; a run that hits it is killed
+    # here, which is red too, never a pass.
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v5
+      # id: the npm half's steps run only when this checkout succeeded.
+      - id: checkout
+        uses: actions/checkout@v5
 
       # checkout-sibling writes $GITHUB_WORKSPACE/../qontinui-schemas, which
       # actions/checkout never cleans, and refuses a destination that already
@@ -3329,11 +3740,54 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
-      # No `pnpm audit` step. It ran `--audit-level=moderate || true`, so it
-      # could never fail. `pnpm audit --audit-level=high` on main's lockfile
-      # exits 1 (high and critical advisories; re-measure with that command), so a gating audit
-      # would red every PR. The step was deleted rather than kept behind
-      # `|| true`, and the advisories are recorded for follow-up (plan
-      # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
-      # Phase 3).
+      # A hosted image ships node; a nawa org runner is not known to, and both
+      # the gate script and pnpm need it. Caches off: this job installs no
+      # dependencies, the gate only audits lockfiles.
+      # These two steps and the gate run on `!cancelled()` and a successful
+      # checkout, not on `success()`: a red `cargo audit` above (a new RustSec
+      # advisory reds it on every PR at once, with no Cargo.lock change) must
+      # not skip the npm verdict. After a failed checkout they skip, so the
+      # gate never judges a tree this job did not check out. A failed setup
+      # leaves the job red whatever the gate then prints.
+      - name: Setup Node.js
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+          dest: ${{ runner.environment == 'self-hosted' && format('{0}/setup-pnpm', runner.temp) || '~/setup-pnpm' }}
+
+      # pnpm audit gate: high and critical npm advisories, ALL scopes (dev
+      # included), on two arms. (a) DIFF: a (package, GHSA) at HEAD that is
+      # absent at BASE fails (skipped when package.json + pnpm-lock.yaml are
+      # unchanged). (b) ABSOLUTE, always: an advisory at HEAD older than 7 days
+      # fails unless scripts/pnpm-audit-waivers.json carries an unexpired
+      # waiver for it (expiry at most 30 days out; an over-long or malformed
+      # waiver fails, an expired one stops covering and only warns). The
+      # 7-day grace keeps an advisory published overnight from redding an
+      # unchanged tree (#2501). An audit that cannot run fails as UNKNOWN; a
+      # pnpm.auditConfig ignore is refused as drift, and pnpm.configDependencies
+      # is removed from the audited copy (a config dependency's pnpmfile could
+      # filter or forge the report).
+      # The exit code names the arm (3 diff, 4 absolute, 5 both, 2 BASE
+      # unresolved, 1 no verdict: an UNKNOWN audit, a failed self-test, or an
+      # unexpected error). The gate prints the HEAD and BASE shas it audited.
+      # BASE (PR merge-base / trunk push `before` / merge-base with main for
+      # merge-candidate refs, where an unresolvable BASE is UNKNOWN) is
+      # resolved inside the script, fetching as needed. The step replaced
+      # `pnpm audit --audit-level=moderate || true`, which could never fail.
+      # Logic: scripts/ci-pnpm-audit-gate.mjs. Plan
+      # 2026-11-02-only-cargo-lock-is-gated-by-a-dependency-audit (PR B).
+      - name: pnpm audit gate
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: node --test scripts/__tests__/ci-pnpm-audit-gate.test.mjs && node scripts/ci-pnpm-audit-gate.mjs
 

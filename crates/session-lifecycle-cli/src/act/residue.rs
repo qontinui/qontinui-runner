@@ -18,6 +18,7 @@ use serde_json::json;
 use super::doors::{Lease, PaneDoors};
 use super::exit::EXIT_TEXT;
 use super::journal::{Entry, Journal, JournalError};
+use super::pane_lock::PaneLock;
 use crate::runner::check_terminal_id;
 use crate::witness::classify::State;
 use crate::witness::echo_confirmed;
@@ -92,7 +93,7 @@ pub enum Recovery {
     /// Left untouched, with the reason: the composer holds something that is
     /// not exactly our residue, or could not be read.
     LeftInPlace { reason: String },
-    /// Refused before any byte (journal or lease).
+    /// Refused before any byte (input, lock, journal or lease).
     Refused { by: String, reason: String },
     /// A write or read-back failed, or the clear landed and read back empty
     /// but journaling it did not (`reason` says which).
@@ -127,6 +128,18 @@ impl<D: PaneDoors, L: Lease> ResidueRun<'_, D, L> {
                 reason: "not a terminal id".into(),
             };
         }
+        // The per-pane lock is taken BEFORE the journal is read and held to
+        // the release: a typed exit still running on this pane holds it, so
+        // its in-flight `/exit` is never cleared from under it.
+        let _lock = match PaneLock::acquire(self.journal.dir(), terminal_id) {
+            Ok(l) => l,
+            Err(r) => {
+                return Recovery::Refused {
+                    by: "lock".into(),
+                    reason: r.reason,
+                }
+            }
+        };
         let history = match self.journal.read() {
             Ok(h) => h,
             Err(e) => {
@@ -169,12 +182,18 @@ impl<D: PaneDoors, L: Lease> ResidueRun<'_, D, L> {
                 };
             }
         };
-        let out = self.clear(terminal_id, recovery_op, &ops);
+        let out = self.clear(&grant, terminal_id, recovery_op, &ops);
         self.lease.release(grant);
         out
     }
 
-    fn clear(&self, t: &str, recovery_op: &str, ops: &[String]) -> Recovery {
+    fn clear(
+        &self,
+        grant: &super::doors::Grant,
+        t: &str,
+        recovery_op: &str,
+        ops: &[String],
+    ) -> Recovery {
         // The pane must hold a running claude we can identify.
         let super::doors::Claude::Running(id) = self.doors.claude(t) else {
             return self.leave(
@@ -243,7 +262,20 @@ impl<D: PaneDoors, L: Lease> ResidueRun<'_, D, L> {
                 "the composer or the claude changed before the clear".into(),
             );
         }
-        if let Err(e) = self.doors.write(t, CLEAR_BYTES) {
+        if let Err(e) = grant.covers(t, self.doors.now_unix()) {
+            let why = e.to_string();
+            let _ = self.log(
+                "residue.refused",
+                recovery_op,
+                t,
+                json!({"by": "lease", "reason": why}),
+            );
+            return Recovery::Refused {
+                by: "lease".into(),
+                reason: why,
+            };
+        }
+        if let Err(e) = self.doors.write(grant, t, CLEAR_BYTES) {
             let _ = self.log(
                 "residue.failed",
                 recovery_op,
@@ -513,8 +545,13 @@ mod tests {
             fn read_pane(&self, t: &str) -> crate::witness::PaneReading {
                 self.0.read_pane(t)
             }
-            fn write(&self, t: &str, b: &[u8]) -> Result<(), crate::runner::DoorError> {
-                let r = self.0.write(t, b);
+            fn write(
+                &self,
+                g: &crate::act::doors::Grant,
+                t: &str,
+                b: &[u8],
+            ) -> Result<(), crate::runner::DoorError> {
+                let r = self.0.write(g, t, b);
                 let mut f = std::fs::OpenOptions::new()
                     .append(true)
                     .open(self.1.path())
@@ -522,8 +559,12 @@ mod tests {
                 std::io::Write::write_all(&mut f, b"not json\n").expect("corrupt");
                 r
             }
-            fn delete(&self, t: &str) -> Result<(), crate::runner::DoorError> {
-                self.0.delete(t)
+            fn delete(
+                &self,
+                g: &crate::act::doors::Grant,
+                t: &str,
+            ) -> Result<(), crate::runner::DoorError> {
+                self.0.delete(g, t)
             }
             fn listed(&self, t: &str) -> Result<bool, crate::runner::DoorError> {
                 self.0.listed(t)
@@ -600,11 +641,20 @@ mod tests {
             fn read_pane(&self, t: &str) -> crate::witness::PaneReading {
                 self.0.read_pane(t)
             }
-            fn write(&self, _: &str, _: &[u8]) -> Result<(), crate::runner::DoorError> {
-                Ok(())
+            fn write(
+                &self,
+                g: &crate::act::doors::Grant,
+                t: &str,
+                _: &[u8],
+            ) -> Result<(), crate::runner::DoorError> {
+                g.covers(t, self.now_unix())
             }
-            fn delete(&self, t: &str) -> Result<(), crate::runner::DoorError> {
-                self.0.delete(t)
+            fn delete(
+                &self,
+                g: &crate::act::doors::Grant,
+                t: &str,
+            ) -> Result<(), crate::runner::DoorError> {
+                self.0.delete(g, t)
             }
             fn listed(&self, t: &str) -> Result<bool, crate::runner::DoorError> {
                 self.0.listed(t)
@@ -668,6 +718,48 @@ mod tests {
             kinds.iter().filter(|k| *k == "residue.intent").count() == 2,
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn an_expired_grant_clears_nothing() {
+        use crate::act::doors::fake::GrantingUntil;
+        let p = Pane::new(Composer::Clear);
+        let j = journal("t43exp");
+        killed_between_exit_and_cr(&j, &p);
+        let w = p.written().len();
+        // the pane's clock reads 1_000: the grant has expired by then
+        let r = ResidueRun {
+            doors: &p,
+            lease: &GrantingUntil(1_000),
+            journal: &j,
+        }
+        .recover(T, "r");
+        assert!(
+            matches!(r, Recovery::Refused { ref by, ref reason } if by == "lease" && reason.contains("expired")),
+            "{r:?}"
+        );
+        assert_eq!(p.written().len(), w, "no DEL was written");
+        assert_eq!(open_typings(&j.read().expect("read").entries, T).len(), 1);
+    }
+
+    #[test]
+    fn a_pane_another_actuator_holds_is_never_cleared() {
+        let p = Pane::new(Composer::Clear);
+        let j = journal("t43lock");
+        killed_between_exit_and_cr(&j, &p);
+        let w = p.written().len();
+        let held = crate::act::pane_lock::PaneLock::acquire(j.dir(), T).expect("held");
+        let r = run(&p, &j).recover(T, "r");
+        assert!(
+            matches!(r, Recovery::Refused { ref by, .. } if by == "lock"),
+            "{r:?}"
+        );
+        assert_eq!(p.written().len(), w);
+        drop(held);
+        assert!(matches!(
+            run(&p, &j).recover(T, "r2"),
+            Recovery::Cleared { .. }
+        ));
     }
 
     #[test]

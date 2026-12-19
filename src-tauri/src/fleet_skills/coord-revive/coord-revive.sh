@@ -3528,7 +3528,7 @@ if [ $# -gt 0 ]; then
   fi
   if [ "$V_BUDGET" = 0 ]; then
     rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
-    echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent by the census and identity pre-flight before the call over $CFG_URL could be sent; NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
+    echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the call over $CFG_URL could be sent (by the census, and by the identity pre-flight for a call that runs one); NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
     exit 1
   fi
   CR_RPC_BUDGET="$V_BUDGET"
