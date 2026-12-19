@@ -357,7 +357,9 @@ pub(crate) fn capture_refusal_from_dispatch(
 
 /// The SDK capture path relative to the UI Bridge mount, for `kind`
 /// `component` or `element`: `/control/<kind>/<id>/capture[?props=true]`, the id
-/// percent-encoded.
+/// percent-encoded. The app-dispatch sites (`sdk_client`'s capture wrappers,
+/// `vision_routes`' app arm) spell the same path out as a `format!` instead, so
+/// the route reader (`sdk_http_arm_routes`) can check it; keep them in step.
 pub(crate) fn capture_path(kind: &str, id: &str, props: bool) -> String {
     format!(
         "/control/{kind}/{}/capture{}",

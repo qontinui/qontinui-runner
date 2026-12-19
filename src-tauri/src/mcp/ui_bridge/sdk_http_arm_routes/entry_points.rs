@@ -85,6 +85,7 @@ pub(super) const ENTRY_POINTS: &[EntryPoint] = &[
     // (state | sdk_connection | dispatcher, app_id | dispatcher, action,
     //  ws_payload, http_method, http_path, http_body)
     wrapper("dispatch_app_request_by_id", 7, At(2), At(4), At(5)),
+    wrapper("dispatch_app_request_by_id_typed", 7, At(2), At(4), At(5)),
     wrapper("dispatch_app_request_typed_with", 7, At(2), At(4), At(5)),
     wrapper(
         "dispatch_app_request_action_typed_with",

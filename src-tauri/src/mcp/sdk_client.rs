@@ -6349,9 +6349,13 @@ async fn handle_component_state(
     }
 }
 
-/// The `/ui-bridge/sdk/[control/]{component,element}/:id/capture` wrappers:
-/// dispatch `action` (`getComponentCapture` / `getElementCapture`) to the
-/// active SDK app on either transport and answer as the SDK route does.
+/// How the `/ui-bridge/sdk/[control/]{component,element}/:id/capture` wrappers
+/// ([`handle_component_capture`], [`handle_element_capture`]) answer the result
+/// of dispatching `getComponentCapture` / `getElementCapture` to the active SDK
+/// app on either transport, as the SDK route does. Pure, so each arm is
+/// testable without an app. (Each wrapper spells its HTTP path as a `format!`
+/// at the dispatch site rather than through `misc::capture_path`, so the route
+/// reader `ui_bridge::sdk_http_arm_routes` checks it against `UI_BRIDGE_ROUTES`.)
 ///
 /// - A capture is returned as the app answered it (the HTTP arm's
 ///   `{success, data}` envelope, or the bare capture a WebSocket wrapper
@@ -6362,29 +6366,7 @@ async fn handle_component_state(
 /// - Any other failure is answered 502 `{success:false, error}`: a dispatch
 ///   error, a relayed answer that is `success:false` (not a refusal) or
 ///   null, or a 2xx answer that is not capture-shaped
-///   ([`crate::mcp::ui_bridge::misc::capture_payload`], [`sdk_capture_answer`]).
-async fn sdk_capture(
-    state: &Arc<ApiState>,
-    action: &str,
-    kind: &str,
-    id: String,
-    props: bool,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let path = crate::mcp::ui_bridge::misc::capture_path(kind, &id, props);
-    let result = dispatch_app_request_typed(
-        state,
-        action,
-        serde_json::json!({ "id": id, "props": props }),
-        Method::GET,
-        &path,
-        None,
-    )
-    .await;
-    sdk_capture_answer(result)
-}
-
-/// How [`sdk_capture`] answers a dispatch result. Pure, so each arm is
-/// testable without an app.
+///   ([`crate::mcp::ui_bridge::misc::capture_payload`]).
 fn sdk_capture_answer(
     result: Result<serde_json::Value, DispatchError>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -6436,25 +6418,53 @@ fn sdk_capture_answer(
 /// GET /ui-bridge/sdk/component/:id/capture — the component's structural
 /// `ComponentCapture` (`matches_isolated_render`, plan
 /// 2026-11-13-ui-bridge-matches-isolated-render-assertion). See
-/// [`sdk_capture`] for what each outcome answers.
+/// [`sdk_capture_answer`] for what each outcome answers.
 async fn handle_component_capture(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
     Query(q): Query<crate::mcp::ui_bridge::misc::CaptureQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let props = crate::mcp::ui_bridge::misc::props_opt_in(q.props.as_deref());
-    sdk_capture(&state, "getComponentCapture", "component", id, props).await
+    sdk_capture_answer(
+        dispatch_app_request_typed(
+            &state,
+            "getComponentCapture",
+            serde_json::json!({ "id": id, "props": props }),
+            Method::GET,
+            &format!(
+                "/control/component/{}/capture{}",
+                urlencoding::encode(&id),
+                if props { "?props=true" } else { "" }
+            ),
+            None,
+        )
+        .await,
+    )
 }
 
 /// GET /ui-bridge/sdk/element/:id/capture — the structural `ComponentCapture`
-/// rooted at one registered element. See [`sdk_capture`].
+/// rooted at one registered element. See [`sdk_capture_answer`].
 async fn handle_element_capture(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
     Query(q): Query<crate::mcp::ui_bridge::misc::CaptureQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let props = crate::mcp::ui_bridge::misc::props_opt_in(q.props.as_deref());
-    sdk_capture(&state, "getElementCapture", "element", id, props).await
+    sdk_capture_answer(
+        dispatch_app_request_typed(
+            &state,
+            "getElementCapture",
+            serde_json::json!({ "id": id, "props": props }),
+            Method::GET,
+            &format!(
+                "/control/element/{}/capture{}",
+                urlencoding::encode(&id),
+                if props { "?props=true" } else { "" }
+            ),
+            None,
+        )
+        .await,
+    )
 }
 
 /// POST /ui-bridge/sdk/component/:id/action/:actionId — Execute component action

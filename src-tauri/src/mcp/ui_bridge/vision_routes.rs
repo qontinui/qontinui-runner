@@ -5135,7 +5135,13 @@ async fn fetch_component_capture(
         "getComponentCapture",
         serde_json::json!({ "id": component, "props": props }),
         reqwest::Method::GET,
-        &super::misc::capture_path("component", component, props),
+        // Spelled out rather than `misc::capture_path`, so the route reader
+        // (`sdk_http_arm_routes`) checks it against UI_BRIDGE_ROUTES.
+        &format!(
+            "/control/component/{}/capture{}",
+            urlencoding::encode(component),
+            if props { "?props=true" } else { "" }
+        ),
         None,
     )
     .await
