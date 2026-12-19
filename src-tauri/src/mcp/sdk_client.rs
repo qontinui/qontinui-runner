@@ -6691,7 +6691,7 @@ fn record_sdk_component_action(
     );
 }
 
-/// Journey ledger choke point for the two SDK batch routes (D3).
+/// Journey ledger choke point for the SDK batch route `/control/batch` (D3).
 ///
 /// Recorded as `ChokePoint::BatchAction`, the same kind as the control route
 /// `/control/batch-actions`: `ChokePoint` names the ACTION KIND, not the
@@ -6703,7 +6703,8 @@ fn record_sdk_component_action(
 /// the rest landed (a refusal or no SDK app: nowhere — this route has no
 /// IPC fallback, C1). The verdict is [`sdk_batch_verdict`]'s; `request_steps`
 /// is the request's FULL step list when it mixes action and non-action steps
-/// (`/control/batch`), `None` when every step acts (`/control/batch-action`).
+/// (`/control/batch`), `None` when every step acts (no live caller since main
+/// 25e0135ca deleted the `/control/batch-action` sender).
 fn record_sdk_batch(
     state: &Arc<ApiState>,
     active_app: Option<(String, Option<String>)>,
@@ -6734,7 +6735,7 @@ fn record_sdk_batch(
 /// [`ActionOutcome::and_then_step`] fold the control batch uses:
 ///
 /// - each `data.results[]` step: its `response.success` when it carries a
-///   `response` (`/control/batch-action`), else its own `success`
+///   `response` (the deleted `/control/batch-action` shape), else its own `success`
 ///   (`/control/batch`), read strictly — absent is
 ///   [`ActionOutcome::Indeterminate`]. With `request_steps` given, only a
 ///   result whose request step (by its `index`, else its position) is
