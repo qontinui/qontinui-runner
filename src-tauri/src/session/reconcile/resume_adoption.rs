@@ -436,9 +436,8 @@ mod tests {
         let snapshot = PreEvidenceSnapshot::take(&store);
         let argv = AnchorArgvIds::none();
 
-        let repairs = super::super::identity_repair::repair_identities(
-            &store, &snapshot, &rows, &argv,
-        );
+        let repairs =
+            super::super::identity_repair::repair_identities(&store, &snapshot, &rows, &argv);
         let adopted = adopt_running_ids(&store, &snapshot, &rows, &argv, &live(&["term-1"]));
 
         assert_eq!(repairs.len(), 1);
@@ -463,20 +462,14 @@ mod tests {
         // The second row arrives the way production opens one beside the
         // startup row: through the hook writer. A second confirmed
         // `record_open` would supersede the first instead.
-        record_session_open_into(
-            &store,
-            &hook_req("term-1", "two-q", ROOT_A),
-            "claude",
-            None,
-        );
+        record_session_open_into(&store, &hook_req("term-1", "two-q", ROOT_A), "claude", None);
         assert_eq!(store.open_records().len(), 2, "the premise: two open rows");
         let rows = ProviderRows::from_pairs([valid("term-1", "two-x", ROOT_B)]);
         let snapshot = PreEvidenceSnapshot::take(&store);
         let argv = AnchorArgvIds::none();
 
-        let repairs = super::super::identity_repair::repair_identities(
-            &store, &snapshot, &rows, &argv,
-        );
+        let repairs =
+            super::super::identity_repair::repair_identities(&store, &snapshot, &rows, &argv);
         let adopted = adopt_running_ids(&store, &snapshot, &rows, &argv, &live(&["term-1"]));
 
         assert!(repairs.is_empty());
@@ -577,23 +570,32 @@ mod tests {
         assert_eq!(x.finish_reason.as_deref(), Some("done"));
     }
 
-    /// Restore ranks by what a row HOLDS (Phase 2): with the pane's startup row
-    /// touched after the adoption (so it has the newer `last_seen_at`), restore
-    /// still picks the startup row `resume-p` while neither row has a transcript
-    /// (the order is unchanged within equal transcript state), and picks the
-    /// adopted `resume-x` as soon as its transcript exists on disk. The probe is
-    /// the real on-disk stat over a temp config dir.
+    /// Restore composes the adoption's stamp with the transcript term
+    /// (`open_authority_key` ranks confirmed, then `last_session_start_at`,
+    /// then transcript, then `last_seen_at`). The adoption stamps `resume-x`
+    /// AFTER the pane's startup row `resume-p` was stamped, so even with
+    /// `resume-p` touched later (the newer `last_seen_at`) and NO transcript
+    /// on disk yet, restore picks the adopted row: a freshly resumed session
+    /// never loses its pane to the startup row before it has written a
+    /// transcript. Once the transcript exists, restore still picks it.
+    /// (Transcript-over-a-newer-blank-sibling, with the stamps tied, is pinned
+    /// at store level by
+    /// `restore_returns_the_row_that_holds_the_transcript_over_a_newer_blank_sibling`.)
+    /// The probe is the real on-disk stat over a temp config dir.
     ///
-    /// Mutation: drop the transcript term from `open_authority_key` ->
-    /// the second assertion reddens (restore keeps picking `resume-p`).
+    /// Mutation: drop the `last_session_start_at` term from
+    /// `open_authority_key` -> the first restore assertion reddens (the
+    /// touched `resume-p` wins on `last_seen_at`).
     #[test]
-    fn restore_prefers_the_adopted_row_that_holds_the_transcript() {
+    fn restore_prefers_the_adopted_row_over_a_later_touched_startup_row() {
         let (d, store) = store();
         let cfg = d.path().join("claude-cfg");
         store.attach_transcript_probe(std::sync::Arc::new(
             crate::session::reconcile::DiskTranscriptIndex::with_config_dirs(vec![cfg.clone()]),
         ));
         open_pane_row(&store, "resume-p", "term-1");
+        // Millisecond stamps: keep the adoption's stamp strictly after P's.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         let rows = ProviderRows::from_pairs([valid("term-1", "resume-x", ROOT_B)]);
         tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
         assert_eq!(ranked(&store, "term-1"), "resume-x");
@@ -611,10 +613,17 @@ mod tests {
                 .map(|r| r.claude_session_id)
                 .collect()
         };
+        let p = store.get("resume-p").unwrap();
+        let x = store.get("resume-x").unwrap();
+        assert!(p.last_seen_at > x.last_seen_at, "the touch made P newer");
+        assert!(
+            x.last_session_start_at > p.last_session_start_at,
+            "the adoption stamped X after P"
+        );
         assert_eq!(
             restored(&store),
-            vec!["resume-p".to_string()],
-            "neither row holds a transcript: the existing last_seen order decides"
+            vec!["resume-x".to_string()],
+            "no transcript yet: the adoption's newer stamp outranks P's newer last_seen_at"
         );
 
         let t = crate::terminal::transcript::session_transcript_path(&cfg, "/repo", "resume-x");
@@ -623,7 +632,7 @@ mod tests {
         assert_eq!(
             restored(&store),
             vec!["resume-x".to_string()],
-            "the row that holds the conversation wins despite the older last_seen_at"
+            "with its transcript on disk the adopted row still wins"
         );
         assert_eq!(ranked(&store, "term-1"), "resume-x");
     }

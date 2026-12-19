@@ -5273,9 +5273,8 @@ impl SessionLifecycleStore {
                         .map(|r| open_authority_key(r, transcript))
                         .unwrap_or((false, None, false, i64::MIN, i64::MIN))
                 };
-                let full_key = |id: &String| {
-                    key_of(id, transcripts.get(id.as_str()).copied().flatten())
-                };
+                let full_key =
+                    |id: &String| key_of(id, transcripts.get(id.as_str()).copied().flatten());
                 // The id breaks a full tie the way the read-time dedupe
                 // does; `ids` came out of a `HashMap`, so its order must
                 // never decide which live session is closed.
