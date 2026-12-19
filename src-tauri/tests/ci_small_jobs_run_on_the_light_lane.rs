@@ -19,7 +19,9 @@
 //!   separately, so a fork PR never runs on a self-hosted host.
 //! * No step of the three runs `sudo`, `apt-get` or `cargo install`, or uses a
 //!   Rust-toolchain-installing action (`setup-node` into the runner's tool
-//!   cache is allowed; gen-events uses it). Those are the criteria plan
+//!   cache is allowed; gen-events uses it). The one toolchain source allowed
+//!   is qontinui-schemas' rust-toolchain-store pinned at a full sha: its
+//!   entries are sealed and no job runs rustup against them. Those are the criteria plan
 //!   `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane` used
 //!   to keep `design-guide` and `holder-crates` on hosted: a light host is a
 //!   persistent, shared box, so a job must bring nothing it would install.
@@ -126,6 +128,17 @@ fn step_texts(doc: &serde_yaml::Value, stem: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The `uses:` of qontinui-schemas' rust-toolchain-store action at a full
+/// 40-hex commit. It hands the job a sealed, keyed toolchain entry and runs no
+/// `rustup` against a home another job can reach (its README), so it is the
+/// toolchain source a persistent shared host may use (plan
+/// `2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool`
+/// D4). Any other spelling, a moving ref included, is still refused.
+fn is_pinned_toolchain_store(text: &str) -> bool {
+    text.strip_prefix("qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@")
+        .is_some_and(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 #[test]
 fn the_moved_jobs_install_nothing_on_the_host() {
     const FORBIDDEN: [&str; 6] = [
@@ -142,6 +155,11 @@ fn the_moved_jobs_install_nothing_on_the_host() {
         let texts = step_texts(&doc, stem, name);
         assert!(!texts.is_empty(), "{stem}.yml#{name}: read no step text");
         for text in texts {
+            // The one sanctioned toolchain source on a shared host: a sealed,
+            // keyed store entry no job runs rustup against, pinned by full sha.
+            if is_pinned_toolchain_store(&text) {
+                continue;
+            }
             for word in FORBIDDEN {
                 if text.contains(word) {
                     hits.push(format!("{stem}.yml#{name}: `{word}` in a step"));

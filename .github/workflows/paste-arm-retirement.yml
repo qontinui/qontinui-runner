@@ -57,6 +57,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # No install step: the script and its tests import only Node built-ins.
+      # node per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): a generic-pool host is not promised a node on PATH.
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
       - name: Run unit tests
         run: |
           node --version
@@ -79,6 +87,14 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      # node per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): a generic-pool host is not promised a node on PATH.
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
       - name: Read the poller and upsert the issue
         env:
           GH_TOKEN: ${{ github.token }}

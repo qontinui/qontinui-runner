@@ -238,9 +238,9 @@ jobs:
   #
   # PERSISTENT STATE IS SHARED ACROSS PR AND TRUSTED RUNS, DELIBERATELY. A
   # same-repo PR job on the pool writes the same persistent per-registration
-  # cargo target and CARGO_HOME (and, on the light lane, the per-runner
-  # CARGO_HOME, e.g. the installed cargo-audit) that later main and
-  # merge-candidate runs reuse. The record accepts that: its 2026-11-04
+  # cargo target that later main and merge-candidate runs reuse (CARGO_HOME
+  # is per job, and the toolchain store's entries are sealed read-only, so
+  # neither carries state between jobs). The record accepts that: its 2026-11-04
   # amendment holds that every PR here comes from a same-repo branch pushed by
   # the operator or a fleet agent, so it runs the same code a push run would,
   # and its 2026-10-04 amendment (item 2) forbids re-imposing a per-trust
@@ -597,10 +597,15 @@ jobs:
       #      below write and delete `~/.qontinui/*` by name — two concurrent
       #      jobs would delete each other's poison mid-suite, and a job that
       #      dies before Unpoison would leave it for the next. So the
-      #      job gets HOME and TMPDIR under $RUNNER_TEMP, which the runner
-      #      empties per job, while CARGO_HOME / RUSTUP_HOME stay on the
-      #      account's persistent toolchain and registry. CI_POOL_HOME keeps
-      #      the persistent home for the target cache below.
+      #      job gets HOME, TMPDIR and CARGO_HOME under $RUNNER_TEMP, which the
+      #      runner empties per job. The toolchain comes from the
+      #      rust-toolchain-store action (`Setup Rust`), which exports its own
+      #      RUSTUP_HOME, so no job reads or writes the account's shared
+      #      ~/.rustup or ~/.cargo (plan
+      #      2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      #      D4). The registry is fetched once per job; $RUNNER_TEMP's path is
+      #      stable per registration, so the persistent target stays warm.
+      #      CI_POOL_HOME keeps the persistent home for the target cache below.
       - name: "Self-hosted: clear the previous job's sibling checkouts and give the job its own HOME"
         if: runner.environment == 'self-hosted' && runner.os == 'Linux'
         shell: bash
@@ -617,12 +622,11 @@ jobs:
           mkdir -p "$job_home" "$RUNNER_TEMP/tmp"
           {
             echo "CI_POOL_HOME=$HOME"
-            echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
-            echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
+            echo "CARGO_HOME=$RUNNER_TEMP/cargo-home"
             echo "HOME=$job_home"
             echo "TMPDIR=$RUNNER_TEMP/tmp"
           } >> "$GITHUB_ENV"
-          echo "HOME -> $job_home (persistent home $HOME kept for CARGO_HOME, RUSTUP_HOME and the target cache)"
+          echo "HOME -> $job_home, CARGO_HOME -> $RUNNER_TEMP/cargo-home (persistent home $HOME kept for the target cache only)"
 
       # The Windows twin of the step above and of `Self-hosted: system packages,
       # compile caps and the persistent target` below. Both of those are linux
@@ -789,10 +793,37 @@ jobs:
       # rustfmt/clippy components must be installed for 1.95.0 specifically —
       # otherwise `cargo fmt`/`cargo clippy` auto-switch to a component-less
       # 1.95.0 and fail with "'cargo-fmt' is not installed".
-      - name: Setup Rust
+      #
+      # Two steps, one per OS, because these steps are shared with
+      # `test-windows`. Linux (hosted and self-hosted) takes the toolchain from
+      # qontinui-schemas' rust-toolchain-store: a keyed, sealed entry that no
+      # job runs rustup against, instead of the account's shared ~/.rustup
+      # (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4; the race it closes is plan
+      # 2026-12-13-nilan-ci-runners-share-one-rustup-home-so-concurrent-jobs-corrupt-the-toolchain).
+      # It reads the channel from rust-toolchain.toml; `components` replaces the
+      # file's (empty) list. The store is Linux only, so Windows keeps
+      # dtolnay/rust-toolchain. No step of this job may use `cargo +<toolchain>`.
+      - name: Setup Rust (Windows)
+        if: runner.os == 'Windows'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
+          components: rustfmt, clippy
+
+      # dtolnay/rust-toolchain exported CARGO_INCREMENTAL=0; the store does not
+      # (its README, "What a job gets"), so the Linux leg states it, staying
+      # non-incremental as before. A step, not workflow env: the workflow env
+      # also reaches `security`'s pnpm audit gate, whose test pins it.
+      - name: Non-incremental cargo (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
+      - name: Setup Rust
+        if: runner.os == 'Linux'
+        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
+        with:
           components: rustfmt, clippy
 
       # Format check FIRST, right after the toolchain it needs: it compiles
@@ -3556,11 +3587,13 @@ jobs:
 
   security:
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI).
-    # `cargo install cargo-audit` writes into $CARGO_HOME, which on a nawa org
-    # runner is that runner's own (qontinui-claude-config
-    # setup-runner-per-runner-caches.sh), not the ~/.cargo every runner on the
-    # box shares, so concurrent jobs do not race and a later job on the same
-    # runner finds it installed.
+    # `cargo install cargo-audit` writes into $CARGO_HOME, so the job gives
+    # itself one under $RUNNER_TEMP and takes the toolchain from the
+    # rust-toolchain-store action: nothing it installs or resolves lives in
+    # the account's shared ~/.cargo or ~/.rustup, on whichever generic-pool
+    # host it lands (plan
+    # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+    # D4). The cost is a cargo-audit build on every run.
     # ram-16g: peak unmeasured, so the class is the 16 GiB hosted VM this job ran
     # on until 2026-11-04, its one known-good bound. Every nawa org runner
     # carries ram-2g..ram-40g (60 GiB units).
@@ -3610,6 +3643,15 @@ jobs:
       # step at all.
       - name: Check out sibling qontinui-schemas
         uses: ./.github/actions/checkout-sibling
+
+      # A per-job CARGO_HOME (emptied with $RUNNER_TEMP at every job start),
+      # set before the store step, which puts ${CARGO_HOME}/bin on PATH.
+      - name: Per-job CARGO_HOME
+        shell: bash
+        run: echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
+
+      - name: Rust toolchain
+        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
 
       - name: Run security audit on Rust dependencies
         # Cargo.lock lives at the workspace root (./Cargo.lock), not under

@@ -98,6 +98,19 @@ jobs:
           node-version: "20"
           package-manager-cache: false
 
+      # push-range-test.sh's two real-cargo arms need cargo. It comes from
+      # qontinui-schemas' rust-toolchain-store (sealed entries no job runs
+      # rustup against; channel from rust-toolchain.toml) with a CARGO_HOME
+      # under $RUNNER_TEMP, never from the host account's shared ~/.cargo or
+      # ~/.rustup (plan
+      # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool D4).
+      - name: Per-job CARGO_HOME
+        shell: bash
+        run: echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
+
+      - name: Rust toolchain
+        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
+
       - name: Run the suites, refusing a vacuous pass
         shell: bash
         env:
