@@ -38,7 +38,7 @@ cargo test -p qontinui-backend-generator -- --ignored runtime_pair_confirm_obser
 #   2. boot it
 APP_HOST_PORT=8010 docker compose -f run/docker-compose.yml up --build -d
 #   3. hit the live endpoint
-curl -i -X POST http://localhost:8010/api/v1/devices/pair-confirm \
+curl -i -X POST http://127.0.0.1:8010/api/v1/devices/pair-confirm \
   -H 'Content-Type: application/json' \
   -d '{"device_name":"dev","device_id":"d1","state":"s","callback":"https://x/y"}'
 #   4. tear down

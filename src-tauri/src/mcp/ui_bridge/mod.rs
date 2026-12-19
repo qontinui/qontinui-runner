@@ -52,6 +52,10 @@ pub mod routing;
 pub mod screenshots;
 #[cfg(test)]
 mod sdk_contract_pins;
+#[cfg(test)]
+mod sdk_http_arm_routes;
+#[cfg(test)]
+mod sdk_route_table;
 pub mod sdk_spec_sync;
 pub mod state_machine;
 pub mod structured_assert;
@@ -513,6 +517,7 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
 #[cfg(test)]
 mod manifest_drift_tests {
     use super::route_manifest;
+    use super::sdk_route_table::canonicalise_path;
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -781,6 +786,11 @@ mod manifest_drift_tests {
             ("GET", "/ui-bridge/control/element/{}/tree"),
             ("POST", "/ui-bridge/control/element/{}/assert"),
             ("POST", "/ui-bridge/control/batch-actions"),
+            // The SDK deleted its `executeBatchAction` route of this path
+            // (ui-bridge 84b7cde5; its batch contract is `controlBatch` at
+            // `/control/batch-execute`), so the runner's own route of the
+            // same path is now runner-only.
+            ("POST", "/ui-bridge/control/actions/batch"),
             ("POST", "/ui-bridge/circuit-breaker/reset"),
             // Terminal sessions — runner-only (terminal tabs are a Tauri-host
             // construct; SDK/web/supervisor consumers don't host PTY tabs).
@@ -943,91 +953,24 @@ mod manifest_drift_tests {
     /// next to qontinui-runner: this test is best-effort, not a hard
     /// dependency on the dev-tree layout.
     #[test]
-    #[expect(
-        clippy::string_slice,
-        reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-    )]
     fn sdk_manifest_routes_are_exposed_by_runner() {
-        let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let sdk_types_path = PathBuf::from(manifest_dir)
-            .join("../../ui-bridge/packages/ui-bridge/src/server/types.ts");
-
         // Skip condition: ui-bridge repo not present alongside qontinui-runner.
         // This is a dev-tree convention, not a build-time guarantee, so make
         // the diff non-blocking when the source-of-truth file is unreachable.
-        let src = match std::fs::read_to_string(&sdk_types_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "skip sdk_manifest_routes_are_exposed_by_runner: {} unreadable ({})",
-                    sdk_types_path.display(),
-                    e
-                );
-                return;
-            }
+        // The skip is printed past libtest's capture (see `read_sdk_routes`).
+        let Some(sdk_table) =
+            super::sdk_route_table::read_sdk_routes("sdk_manifest_routes_are_exposed_by_runner")
+        else {
+            return;
         };
 
-        // Bracket-balanced extraction of the UI_BRIDGE_ROUTES = [ ... ];
-        // block. A simple regex on the whole file would fight the nested
-        // object braces; restricting subsequent entry-scanning to the array
-        // body avoids accidentally matching unrelated `{ method: ... }`
-        // shapes elsewhere in the file (e.g. example snippets in JSDoc).
-        let array_start_re =
-            regex::Regex::new(r"export\s+const\s+UI_BRIDGE_ROUTES[^=]*=\s*\[").unwrap();
-        let start_match = array_start_re
-            .find(&src)
-            .expect("UI_BRIDGE_ROUTES = [ … ] not found in SDK types.ts");
-        let body_start = start_match.end();
-
-        let bytes = src.as_bytes();
-        let mut depth = 1usize;
-        let mut i = body_start;
-        let mut body_end = body_start;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        body_end = i;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        assert!(
-            body_end > body_start,
-            "UI_BRIDGE_ROUTES array body not balanced — regex/scan logic bug"
-        );
-        let array_body = &src[body_start..body_end];
-
-        // Within the array body, scrape each entry's method and path. Entries
-        // can span multiple lines (multiline `{ method: …, path: …, … }`) so
-        // match `path` and `method` independently per `{ … }` chunk rather
-        // than insisting on a same-line pair.
-        let entry_re = regex::Regex::new(r"(?s)\{[^{}]*\}").unwrap();
-        let method_re = regex::Regex::new(r#"method:\s*'([A-Z]+)'"#).unwrap();
-        let path_re = regex::Regex::new(r#"path:\s*'([^']+)'"#).unwrap();
-
         let mut sdk_routes: HashSet<(String, String)> = HashSet::new();
-        for entry in entry_re.find_iter(array_body) {
-            let chunk = entry.as_str();
-            let method = match method_re.captures(chunk) {
-                Some(c) => c[1].to_string(),
-                None => continue,
-            };
-            let path = match path_re.captures(chunk) {
-                Some(c) => c[1].to_string(),
-                None => continue,
-            };
+        for route in &sdk_table {
             // SDK paths are relative to the /ui-bridge mount point and use
             // `:id`-style placeholders; normalise to `/ui-bridge/...{id}`
             // to match the runner's axum-style declarations.
-            let full_path = format!("/ui-bridge{}", path);
-            let canonical = canonicalise_path(&full_path);
-            sdk_routes.insert((method, canonical));
+            let full_path = format!("/ui-bridge{}", route.path);
+            sdk_routes.insert((route.method.clone(), canonicalise_path(&full_path)));
         }
 
         // Sanity floor: a regex-regression that silently matches nothing
@@ -1166,24 +1109,5 @@ mod manifest_drift_tests {
              route_manifest()); delete them from the baseline:\n  {}",
             unserved.join("\n  ")
         );
-    }
-
-    /// Canonicalise a path so SDK `:id` and runner `{id}` placeholders compare
-    /// equal. Strip the placeholder *name* too — axum routes by position, not
-    /// by binding name, so `{run_id}` vs `{runId}` are the same route
-    /// structurally and would otherwise generate spurious "drift" entries.
-    fn canonicalise_path(path: &str) -> String {
-        path.split('/')
-            .map(|seg| {
-                let is_axum = seg.starts_with('{') && seg.ends_with('}') && seg.len() >= 2;
-                let is_express = seg.starts_with(':');
-                if is_axum || is_express {
-                    "{}".to_string()
-                } else {
-                    seg.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("/")
     }
 }

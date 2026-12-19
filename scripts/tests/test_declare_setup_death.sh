@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Fixture tests for .github/scripts/declare-setup-death.sh. (The wiring check
-# against clippy-tiers.yml arrives with the change that wires the reporter
-# into that workflow.) Builds a real origin repo, a PR branch and a no-ff merge
+# Fixture tests for .github/scripts/declare-setup-death.sh and its wiring into
+# clippy-tiers.yml. Builds a real origin repo, a PR branch and a no-ff merge
 # commit (the shape actions/checkout gives a pull_request run), clones it at
 # depth 1 (so the merge is grafted and the base must be fetched, as in CI),
 # then asserts declare vs withhold. No network.
@@ -10,6 +9,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
+WORKFLOW="$ROOT/.github/workflows/clippy-tiers.yml"
 JOB='Clippy diff-scoped (advisory)'
 DECLARE="::error title=${JOB} SETUP FAILED (not a verdict on this PR)::"
 PHRASE='(not a verdict on this PR)'
@@ -47,9 +47,9 @@ make_pr() {
 }
 
 T=$'\t'
-# The clippy-diff job's setup steps and the class each MUST carry. Once the
-# reporter is wired, a wiring check asserts clippy-tiers.yml carries exactly
-# these classes, so the decision cases exercise the shipped classification.
+# The clippy-diff job's setup steps and the class each MUST carry. The wiring
+# check below asserts clippy-tiers.yml carries exactly these classes, so the
+# decision cases exercise the shipped classification, not a copy of it.
 STEP_TABLE="$(cat << 'ROWS'
 Checkout|tree-free
 Check out sibling qontinui-schemas|sibling-labels
@@ -193,6 +193,84 @@ git -C "$RO" checkout -q -b pr; mkdir -p "$RO/docs"; git -C "$RO" mv src/x.ts do
 echo r > "$RO/README.md"; git -C "$RO" add -A; git -C "$RO" commit -q -m main2
 git -C "$RO" merge -q --no-ff -m merge pr; RW="$TMP/ren-work"; git clone -q --depth 1 "file://$RO" "$RW" 2> /dev/null
 run "frontend file renamed into docs/, build died -> withhold" withhold "why=changes 'src/x.ts'" GITHUB_WORKSPACE="$RW" GITHUB_SHA="$(git -C "$RO" rev-parse HEAD)" SETUP_STEPS="$(steps 'Build frontend')"
+
+# --- wiring: clippy-tiers.yml's declare step must match its setup steps -----
+if wiring="$(python3 - "$WORKFLOW" "$STEP_TABLE" << 'PY'
+import re, sys
+try:
+    import yaml
+except ImportError:
+    print("PyYAML missing: the wiring check could not run"); sys.exit(1)
+wf = yaml.safe_load(open(sys.argv[1]))
+expected = dict(l.split("|", 1) for l in sys.argv[2].splitlines() if l)
+steps = wf["jobs"]["clippy-diff"]["steps"]
+errs = []
+idx = next((i for i, s in enumerate(steps) if s.get("id") == "clippy"), None)
+if idx is None:
+    errs.append("no step with id: clippy")
+    idx = 0
+declare = steps[-1]
+if declare.get("name") != "Declare a setup death (not a verdict on this PR)":
+    errs.append("the declare step is not the job's last step")
+env = declare.get("env", {})
+run = declare.get("run", "")
+by_id = {}
+for k, v in env.items():
+    m = re.fullmatch(r"\$\{\{ steps\.([a-z_]+)\.conclusion \}\}", str(v))
+    if m:
+        by_id[m.group(1)] = k
+for s in steps[:idx]:
+    sid, name = s.get("id"), s.get("name")
+    if not sid:
+        errs.append(f"setup step {name!r} has no id")
+        continue
+    var = by_id.get(sid)
+    if not var:
+        errs.append(f"setup step {name!r} has no steps.{sid}.conclusion env entry")
+        continue
+    row = re.search(r"row '" + re.escape(name) + r"' \"\$" + var + r"\" (tree-free|frontend|sibling-labels)\n", run)
+    if not row:
+        errs.append(f"setup step {name!r} has no `row` line carrying ${var} and a class")
+    elif expected.get(name) != row.group(1):
+        errs.append(f"setup step {name!r} is classed {row.group(1)!r}, the tested table says {expected.get(name)!r}")
+names = [s.get("name") for s in steps[:idx]]
+if names != list(expected):
+    errs.append(f"setup steps {names!r} differ from the tested table {list(expected)!r}")
+# Every step from clippy up to the declare step that can fail this job (no
+# continue-on-error) is a verdict step: its failure means the red IS a verdict,
+# so it must reach VERDICT_STEPS with its name and conclusion.
+for s in steps[idx:-1]:
+    if s.get("continue-on-error"):
+        continue
+    sid, name = s.get("id"), s.get("name")
+    if not sid:
+        errs.append(f"verdict step {name!r} has no id")
+        continue
+    var = by_id.get(sid)
+    if not var:
+        errs.append(f"verdict step {name!r} has no steps.{sid}.conclusion env entry")
+        continue
+    vblock = re.search(r'VERDICT_STEPS="\$\((.*?)\)"\n', run, re.S)
+    if not vblock or not re.search(r"'" + re.escape(name) + r"' \"\$" + var + r"\"", vblock.group(1)):
+        errs.append(f"VERDICT_STEPS does not carry verdict step {name!r} with ${var}")
+title = "::error title=Clippy diff-scoped (advisory) SETUP FAILED (not a verdict on this PR)::"
+if not re.search(r'if \[ "\$O_CHECKOUT" = "failure" \]; then\n\s+echo "' + re.escape(title), run):
+    errs.append("the inline Checkout declaration is missing or its title drifted")
+if run.count("(not a verdict on this PR)") != 1:
+    errs.append("the reserved phrase appears in the declare step outside the single Checkout branch")
+if env.get("DECLARE_JOB") != "Clippy diff-scoped (advisory)":
+    errs.append("DECLARE_JOB drifted from the job's display name")
+if declare.get("timeout-minutes") is None:
+    errs.append("the declare step has no timeout-minutes")
+print("\n".join(errs))
+sys.exit(1 if errs else 0)
+PY
+)"; then ok "clippy-tiers.yml wiring: every pre-clippy step has an id, a conclusion env entry and the tested class; every later step that can fail the job is a VERDICT_STEPS row"
+else bad "clippy-tiers.yml wiring" "$wiring"; fi
+
+# The workflow's harness RE must be the one these cases exercised.
+if grep -qF "HARNESS_PATHS_RE: '$HARNESS'" "$WORKFLOW"; then ok "clippy-tiers.yml HARNESS_PATHS_RE matches the tested pattern"
+else bad "clippy-tiers.yml HARNESS_PATHS_RE drifted from the tested pattern"; fi
 
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]

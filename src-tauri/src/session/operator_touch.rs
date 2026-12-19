@@ -11,6 +11,15 @@
 //! ([`crate::session::coord_sync`]), via
 //! [`crate::session::SessionRegistry::coord_sync`]`().outbox().record(...)`.
 //!
+//! ## Closing what was opened
+//!
+//! The `idle_at_prompt` and `permission_prompt` producers pass [`emit`] the
+//! terminal the touch was observed on, and it has
+//! [`crate::session::operator_touch_close`] remember the open — before the
+//! append — so the runner can later close it through coord's close sidecar
+//! (plan `2026-10-05-operator-touch-close-path`, Phase 3). `session_exit` is
+//! never closed by the runner.
+//!
 //! ## Why this module exists rather than three copies of the same logic
 //!
 //! coord's write route (`POST /coord/sessions/operator-touch`, plan Phase B1,
@@ -115,38 +124,85 @@ pub fn armed() -> bool {
 
 /// Enqueue one operator touch into the durable session outbox. Best-effort by
 /// construction: an `Err` here means the LOCAL append failed (disk full,
-/// poisoned lock) — the caller logs it and carries on, exactly like every
-/// other best-effort producer in this crate. A record that DOES get appended
-/// is retried by `coord_sync` under the same best-effort posture as
-/// `HelperTaskCreated` (bounded attempts, then Ack-dropped) and coord's own
-/// route is separately fail-open on every DB error — a failed emit must never
-/// block or slow the session that triggered it (plan §2c's design
-/// constraints).
+/// poisoned lock), or the body carried no idempotency key (unreachable through
+/// [`touch_payload`], which always writes one) — the caller logs it and
+/// carries on, exactly like every other best-effort producer in this crate.
+/// A record that DOES get appended is retried by `coord_sync` under the same
+/// best-effort posture as `HelperTaskCreated` (bounded attempts, then
+/// Ack-dropped) and coord's own route is separately fail-open on every DB
+/// error — a failed emit must never block or slow the session that triggered
+/// it (plan §2c's design constraints).
 ///
-/// A no-op `Ok(())` when [`armed`] is false — the disabled state is silent by
+/// `track_on_terminal` names the terminal whose input or death will CLOSE
+/// this touch (plan `2026-10-05-operator-touch-close-path` Phase 3). The open
+/// is remembered BEFORE the outbox append, so an input landing during the
+/// append's fsync still finds it; a failed append forgets it again. `None` —
+/// and `session_exit`, which the runner never closes — tracks nothing.
+///
+/// `Ok(Some(key))` names the caller-form idempotency key the touch was
+/// enqueued under. That key is the only address coord's classify door
+/// accepts for a touch older than its 15-minute `kind` window, so a producer
+/// whose touch is named later keeps it (plan
+/// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+/// Phase 4: the overlord absorbs a stop by classifying its touch).
+///
+/// A no-op `Ok(None)` when [`armed`] is false — the disabled state is silent by
 /// design, matching every other flag-gated producer in this crate.
 pub fn emit(
     registry: &SessionRegistry,
     coord_session_id: Uuid,
     kind: &str,
     claude_code_session_id: Option<&str>,
-) -> Result<(), String> {
+    track_on_terminal: Option<&str>,
+) -> Result<Option<String>, String> {
+    use crate::session::operator_touch_close as close;
     if !armed() {
-        return Ok(());
+        return Ok(None);
     }
     let bucket = epoch_bucket(chrono::Utc::now().timestamp());
     let payload = touch_payload(kind, coord_session_id, claude_code_session_id, bucket);
-    registry
-        .coord_sync()
-        .outbox()
-        .record(
-            registry.machine_id(),
+    let key = body_idempotency_key(&payload)?;
+    let tracking = track_on_terminal.and_then(|terminal_id| {
+        close::begin_tracking(
+            registry,
+            terminal_id,
             coord_session_id,
-            SessionEventKind::OperatorTouch,
-            payload,
+            kind,
+            &key,
+            &payload,
         )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    });
+    let rec = match registry.coord_sync().outbox().record(
+        registry.machine_id(),
+        coord_session_id,
+        SessionEventKind::OperatorTouch,
+        payload,
+    ) {
+        Ok(rec) => rec,
+        Err(e) => {
+            if let Some(k) = &tracking {
+                close::abort_tracking(registry, k);
+            }
+            return Err(e.to_string());
+        }
+    };
+    if let Some(k) = &tracking {
+        close::confirm_tracking(registry, k, rec.recorded_at);
+    }
+    Ok(Some(key))
+}
+
+/// The idempotency key a touch body carries. [`emit`] reads it out of the
+/// very body it enqueues, never deriving it a second time, so the key the
+/// open is tracked under, the key a caller classifies the touch by and the
+/// key coord stores (tenant-prefixed) cannot drift apart. A body with no key
+/// is refused before anything is tracked or enqueued: a touch no reader could
+/// name is never written.
+fn body_idempotency_key(payload: &serde_json::Value) -> Result<String, String> {
+    payload["idempotency_key"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "operator touch body carries no idempotency_key".to_string())
 }
 
 /// Pure predicate: is this a PROVEN non-zero exit? `None` — the waiter thread
@@ -183,6 +239,7 @@ pub fn emit_session_exit_if_nonzero(
         coord_session_id,
         KIND_SESSION_EXIT,
         claude_code_session_id,
+        None,
     ) {
         tracing::warn!(
             coord_session = %coord_session_id,
@@ -196,6 +253,29 @@ pub fn emit_session_exit_if_nonzero(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key `emit` tracks the open under and hands back is read out of the
+    /// body it enqueues, and it is the key `idempotency_key` derives for that
+    /// session, kind and bucket. That `emit` returns the key of the very row
+    /// it appended is pinned against a real registry in `coord_sync`'s
+    /// `emit_tracks_the_open_with_the_sessions_tenant_and_the_rows_recorded_at`.
+    #[test]
+    fn the_key_read_out_of_a_touch_body_is_its_idempotency_key() {
+        let sid = Uuid::new_v4();
+        let bucket = epoch_bucket(1_726_000_020);
+        let payload = touch_payload(KIND_IDLE_AT_PROMPT, sid, Some("harness-1"), bucket);
+        let key = body_idempotency_key(&payload).unwrap();
+        assert_eq!(key, idempotency_key(sid, KIND_IDLE_AT_PROMPT, bucket));
+        assert_eq!(payload["idempotency_key"], serde_json::json!(key));
+    }
+
+    /// A body with no key is refused, so `emit` neither tracks nor enqueues
+    /// it: a touch no reader could name is never written.
+    #[test]
+    fn a_body_without_an_idempotency_key_is_refused() {
+        let body = serde_json::json!({"kind": KIND_IDLE_AT_PROMPT});
+        assert!(body_idempotency_key(&body).is_err());
+    }
 
     #[test]
     fn epoch_bucket_floors_to_the_60s_window() {

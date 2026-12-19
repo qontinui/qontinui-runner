@@ -190,7 +190,7 @@ pub async fn ui_bridge_expect_text_handler(
 /// An empty batch stays a legitimate no-op, but it now has to be *requested*
 /// (`{"actions": []}`); a body carrying neither key is malformed and says so,
 /// which is what makes a vacuous probe impossible to reintroduce silently.
-fn resolve_batch_steps(
+pub(crate) fn resolve_batch_steps(
     request: &serde_json::Value,
 ) -> Result<Vec<serde_json::Value>, (&'static str, &'static str)> {
     let found = ["actions", "steps"]

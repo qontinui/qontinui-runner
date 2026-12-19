@@ -62,26 +62,113 @@ export interface LiveClaudeSession {
    * carries no cwd — a resume from the wrong dir finds nothing.
    */
   resumeCommand: string | null;
+  /**
+   * The runner pane (terminal id) whose process tree holds this row's `pid`
+   * (`session::live_holders::attribute_holders` on the Rust side).
+   *
+   * **Absent means "held outside a runner pane, or the pane is unknown" —
+   * NEVER "not live".** The row is live by the registry's own pid check; only
+   * the pane is unknown. The runner omits the key for a process outside every
+   * pane, for one under two panes, and for one whose pane root failed the
+   * PID-reuse guard; it omits it on every row of a read made without
+   * `withHolders` ({@link fetchLiveClaudeSessions}); and a runner binary
+   * predating the field omits it always.
+   */
+  terminalId?: string;
+  /** The grid page of {@link terminalId}. Absent on the same terms. */
+  pageId?: string;
+}
+
+/**
+ * Keep `terminalId` / `pageId` only when each is a non-empty string; drop any
+ * other value rather than let a malformed key masquerade as a pane to "go to".
+ * Every other field passes through untouched, and a row with nothing to drop
+ * is returned as-is.
+ */
+function normalizeHolderFields(row: LiveClaudeSession): LiveClaudeSession {
+  if (!row || typeof row !== "object") return row;
+  const bad = (v: unknown) => v !== undefined && (typeof v !== "string" || v.length === 0);
+  if (!bad(row.terminalId) && !bad(row.pageId)) return row;
+  const out: LiveClaudeSession = { ...row };
+  if (bad(out.terminalId)) delete out.terminalId;
+  if (bad(out.pageId)) delete out.pageId;
+  return out;
+}
+
+/**
+ * The payload's rows and whether the read was incomplete, or `null` when the
+ * row shape is not understood.
+ *
+ * `gaps` names what the runner could NOT see (Rust
+ * `claude_session_registry::LiveSessions`): every `sessions/` dir that exists
+ * and could not be listed (`unlistable`), and every record named for a live
+ * pid that could host Claude Code that could not be read (`unreadableRecords`).
+ * While `partial` is true, a session MISSING from `rows` may still be live; a
+ * session PRESENT in it is live either way.
+ *
+ * A runner binary predating the two keys sends neither and reads as complete,
+ * as it always did. A key that is present but not an array is a shape we do
+ * not understand, so it reads as incomplete.
+ */
+function parseLivePayload(
+  data: unknown,
+): { rows: LiveClaudeSession[]; partial: boolean; gaps: string[] } | null {
+  let rows: unknown[] | null = null;
+  let partial = false;
+  const gaps: string[] = [];
+  if (Array.isArray(data)) rows = data;
+  else if (data && typeof data === "object") {
+    const obj = data as { sessions?: unknown; unlistable?: unknown; unreadableRecords?: unknown };
+    if (Array.isArray(obj.sessions)) rows = obj.sessions;
+    for (const gap of [obj.unlistable, obj.unreadableRecords]) {
+      if (gap === undefined) continue;
+      if (!Array.isArray(gap)) {
+        partial = true;
+        continue;
+      }
+      if (gap.length > 0) partial = true;
+      for (const g of gap) gaps.push(String(g));
+    }
+  }
+  if (rows === null) return null;
+  return { rows: (rows as LiveClaudeSession[]).map(normalizeHolderFields), partial, gaps };
+}
+
+/**
+ * What the read of a live-session payload could not see — `[]` when it saw
+ * everything (or the row shape is not understood; [`extractLiveSessionsStrict`]
+ * is the verdict on that).
+ */
+export function liveReadGaps(data: unknown): string[] {
+  return parseLivePayload(data)?.gaps ?? [];
 }
 
 /**
  * STRICT payload extraction: the command's `data` must be a bare array or an
- * object whose `sessions` key is an array — anything else returns `null`
- * ("shape not understood"), never `[]`.
+ * object whose `sessions` key is an array, AND the runner must have read every
+ * registry entry that could hold a live session — anything else returns
+ * `null` (indeterminate), never `[]`.
  *
- * The liveness oracle (`fetchLiveClaudeSessionIds`) depends on this polarity:
- * a misshapen payload (e.g. `{}` after a Rust-side rename) that degraded to
- * `[]` would read as "definitively no live sessions" and let the restore path
- * respawn — fork — every session. Display callers who want the tolerant
- * degrade use [`extractLiveSessions`].
+ * The liveness oracle (`fetchLiveClaudeSessions`) depends on this polarity:
+ * - a misshapen payload (e.g. `{}` after a Rust-side rename) that degraded to
+ *   `[]` would read as "definitively no live sessions" and let the restore
+ *   path respawn — fork — every session;
+ * - a partial read (a non-empty `unlistable` or `unreadableRecords`) means a
+ *   registry dir or a LIVE process's record could not be read, so the rows may
+ *   be missing exactly the conversation being gated.
+ *   Reading the rest as complete would answer "not live" for it, and the click
+ *   would resume a second writer (plan
+ *   `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+ *   D2).
+ *
+ * Display callers who want the tolerant degrade use [`extractLiveSessions`].
+ * Each row carries its holding pane (`terminalId` / `pageId`) when the runner
+ * sent one; a malformed pane key is dropped (pane unknown), the row is kept.
  */
 export function extractLiveSessionsStrict(data: unknown): LiveClaudeSession[] | null {
-  if (Array.isArray(data)) return data as LiveClaudeSession[];
-  if (data && typeof data === "object") {
-    const inner = (data as { sessions?: unknown }).sessions;
-    if (Array.isArray(inner)) return inner as LiveClaudeSession[];
-  }
-  return null;
+  const parsed = parseLivePayload(data);
+  if (parsed === null || parsed.partial) return null;
+  return parsed.rows;
 }
 
 /**
@@ -90,12 +177,14 @@ export function extractLiveSessionsStrict(data: unknown): LiveClaudeSession[] | 
  * The command wraps its payload as `{ sessions: [...] }`; a bare array is
  * accepted too. Anything else degrades to `[]` — callers iterate this during
  * render, so a shape surprise must never throw. (Same contract, and the same
- * hard-won reason, as `usePastSessions.extractSessions`.) DISPLAY-only:
- * liveness decisions must use [`extractLiveSessionsStrict`], where an
- * unrecognized shape is indeterminate, not empty.
+ * hard-won reason, as `usePastSessions.extractSessions`.) DISPLAY-only: the
+ * rows the runner DID read are returned even when the read was partial,
+ * because one unreadable file must not blank every name. Liveness decisions
+ * must use [`extractLiveSessionsStrict`], where an unrecognized shape or an
+ * incomplete read is indeterminate, not empty.
  */
 export function extractLiveSessions(data: unknown): LiveClaudeSession[] {
-  return extractLiveSessionsStrict(data) ?? [];
+  return parseLivePayload(data)?.rows ?? [];
 }
 
 /**
@@ -186,49 +275,79 @@ export function registryNamesBySessionId(
 }
 
 /**
- * What one read of the live registry saw.
- *
- * `ids` is every session id a live Claude Code process hosts, from every
- * `sessions/` dir the runner could read. `partial` is true when the read could
- * not see everything — a `sessions/` dir exists and could not be listed, or a
- * live process's record could not be read (the command's `unlistable` and
- * `unreadableRecords`). While it is, an id MISSING from `ids` may still be
- * live; an id PRESENT in it is live either way.
+ * Does this row name a usable session id? The ONE predicate both projections
+ * of the oracle use — the id sets below and the click gate's holder filter
+ * (`resumeGate.decideClickResume`) — so a row cannot count as live in one and
+ * not the other.
  */
-export interface LiveSessionRead {
-  ids: ReadonlySet<string>;
-  partial: boolean;
+export function hasLiveSessionId(s: unknown): s is LiveClaudeSession {
+  return (
+    !!s &&
+    typeof s === "object" &&
+    typeof (s as { sessionId?: unknown }).sessionId === "string" &&
+    (s as { sessionId: string }).sessionId.length > 0
+  );
+}
+
+/** The deduped set of session ids the live rows name. */
+export function liveSessionIdSet(sessions: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  for (const s of sessions) {
+    if (hasLiveSessionId(s)) ids.add(s.sessionId);
+  }
+  return ids;
+}
+
+/** How {@link fetchLiveClaudeSessionRead} reads the registry. */
+export interface LiveSessionReadOptions {
+  /**
+   * Ask the runner to attribute each row to the pane that holds it
+   * (`terminalId` / `pageId`). It costs a holder census (up to 2 s) on top of
+   * the process snapshot, so only the click gate passes `true` — it needs the
+   * pane for "go to the existing pane". Liveness alone (the id projections,
+   * the restore paths) passes `false`.
+   */
+  withHolders: boolean;
 }
 
 /**
- * Does the command's `data` say the read was incomplete? A runner binary
- * predating the two keys sends neither, and is read as complete, exactly as it
- * was before. A key that is present but not an array is a shape we do not
- * understand, so it reads as incomplete.
+ * What one read of the live registry saw.
+ *
+ * `sessions` is every live row the runner could read (each with its holding
+ * pane when `withHolders` asked for it); `ids` their session ids. `partial`
+ * is true when the read could not see everything (see `parseLivePayload`).
+ * While it is, an id MISSING from `ids` may still be live; an id PRESENT in it
+ * is live either way.
  */
-function readIsPartial(data: unknown): boolean {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
-  const gaps = data as { unlistable?: unknown; unreadableRecords?: unknown };
-  return [gaps.unlistable, gaps.unreadableRecords].some(
-    (gap) => gap !== undefined && (!Array.isArray(gap) || gap.length > 0),
-  );
+export interface LiveSessionRead {
+  sessions: LiveClaudeSession[];
+  ids: ReadonlySet<string>;
+  partial: boolean;
+  /** What the read could not see; empty when it saw everything. */
+  gaps: string[];
 }
 
 /**
  * Read the live registry once through `terminal_claude_session_list_live`
  * (each entry is PID-verified against the live process table on the Rust side
- * — `session::claude_session_registry::read_live_sessions`).
+ * — `session::claude_session_registry::read_live_sessions` — and, with
+ * `withHolders`, carries the runner pane that holds it when there is one).
+ *
+ * THE liveness oracle; every fetcher below is a projection of it.
  *
  * Returns `null` when the registry could not be read at all (invoke failed,
  * unsuccessful response, missing or unrecognized payload). A read that
  * succeeded but could not see everything is NOT `null`: it is `partial`, and
- * each caller decides what that means for it — see
- * {@link fetchLiveClaudeSessionIds} and {@link fetchVisibleLiveClaudeSessionIds}.
+ * each projection decides what that means for its callers.
  */
-export async function fetchLiveClaudeSessionRead(): Promise<LiveSessionRead | null> {
+export async function fetchLiveClaudeSessionRead(
+  opts: LiveSessionReadOptions = { withHolders: false },
+): Promise<LiveSessionRead | null> {
   let resp: CommandResponse;
   try {
-    resp = await invoke<CommandResponse>("terminal_claude_session_list_live");
+    resp = await invoke<CommandResponse>("terminal_claude_session_list_live", {
+      withHolders: opts.withHolders,
+    });
   } catch (err) {
     console.warn("[liveClaudeSessions] terminal_claude_session_list_live failed:", err);
     return null;
@@ -240,18 +359,54 @@ export async function fetchLiveClaudeSessionRead(): Promise<LiveSessionRead | nu
   // [...]}` (renamed key, `{}`, version skew) is INDETERMINATE — flowing it
   // through the tolerant extractor would yield [] = "definitively empty" and
   // green-light respawning everything.
-  const sessions = extractLiveSessionsStrict(resp.data);
-  if (sessions === null) {
+  const parsed = parseLivePayload(resp.data);
+  if (parsed === null) {
     console.warn(
       "[liveClaudeSessions] terminal_claude_session_list_live returned an unrecognized payload shape — treating liveness as indeterminate",
     );
     return null;
   }
-  const ids = new Set<string>();
-  for (const s of sessions) {
-    if (s && typeof s.sessionId === "string" && s.sessionId) ids.add(s.sessionId);
+  return {
+    sessions: parsed.rows,
+    ids: liveSessionIdSet(parsed.rows),
+    partial: parsed.partial,
+    gaps: parsed.gaps,
+  };
+}
+
+/**
+ * The STRICT row read: every live row, or `null` when the registry could not
+ * be read in full.
+ *
+ * The click-resume gate (`resumeGate.ts`) reads the rows through
+ * {@link fetchLiveClaudeHolders}, because "go to the existing pane" needs the
+ * holder's `terminalId` / `pageId`. A PARTIAL read is `null` here: the rows
+ * may be missing exactly the conversation being gated, so the gate must read
+ * it as UNKNOWN (plan
+ * `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+ * D2), never as "not live". Callers MUST treat `null` as indeterminate.
+ */
+export async function fetchLiveClaudeSessions(
+  opts: LiveSessionReadOptions,
+): Promise<LiveClaudeSession[] | null> {
+  const read = await fetchLiveClaudeSessionRead(opts);
+  if (!read) return null;
+  if (read.partial) {
+    console.warn(
+      `[liveClaudeSessions] the live-session registry could not be read in full (${read.gaps.length} gap${read.gaps.length === 1 ? "" : "s"}) — treating liveness as indeterminate`,
+      read.gaps,
+    );
+    return null;
   }
-  return { ids, partial: readIsPartial(resp.data) };
+  return read.sessions;
+}
+
+/**
+ * The click gate's read: every live row WITH the pane that holds it — the
+ * {@link fetchLiveClaudeSessions} oracle with `withHolders: true`.
+ */
+export function fetchLiveClaudeHolders(): Promise<LiveClaudeSession[] | null> {
+  return fetchLiveClaudeSessions({ withHolders: true });
 }
 
 /**
@@ -271,26 +426,18 @@ export async function fetchLiveClaudeSessionRead(): Promise<LiveSessionRead | nu
  * duplicate live session corrupts the transcript.
  */
 export async function fetchLiveClaudeSessionIds(): Promise<ReadonlySet<string> | null> {
-  const read = await fetchLiveClaudeSessionRead();
-  if (!read || read.partial) {
-    if (read) {
-      console.warn(
-        "[liveClaudeSessions] the live-session registry could not be read in full — treating liveness as indeterminate",
-      );
-    }
-    return null;
-  }
-  return read.ids;
+  const sessions = await fetchLiveClaudeSessions({ withHolders: false });
+  return sessions === null ? null : liveSessionIdSet(sessions);
 }
 
 /**
  * Every session id the registry could SEE live, even when the read was
  * partial; `null` only when it could not be read at all.
  *
- * For an operator's click (Resume in a new tab, Resume unfinished): those
- * paths refuse an id that is visibly live and otherwise leave the decision to
- * the resume door, so a partial read must still refuse every session it shows
- * live rather than collapse to `null`, which they read as "go ahead".
+ * For an operator's click path that refuses an id that is visibly live and
+ * otherwise leaves the decision to the resume door (Resume unfinished): a
+ * partial read must still refuse every session it shows live rather than
+ * collapse to `null`, which such a path reads as "go ahead".
  */
 export async function fetchVisibleLiveClaudeSessionIds(): Promise<ReadonlySet<string> | null> {
   const read = await fetchLiveClaudeSessionRead();

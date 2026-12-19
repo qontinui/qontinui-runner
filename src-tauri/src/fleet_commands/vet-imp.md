@@ -57,6 +57,11 @@ instead (Step 1.5's subagent arm).
   (`/vet-plan` §0.21) line up with the SAME phase claim `/implement-plan`
   Step 0.6 already takes for that number.
 
+  **`--lane <owner/repo>/<name>`** is an implement flag like any other: forward
+  it verbatim to `/implement-plan` at Step 4 only, never to `/vet-plan`
+  (`/implement-plan` "Lane mode (`--lane`)"; plan
+  `2026-12-12-plans-land-in-lanes-so-one-pr-carries-several-plans`).
+
 ## Plan directories
 
 This command does not resolve plan directories itself — `/vet-plan` and
@@ -654,7 +659,10 @@ runtime bound: the `--max-runtime` cap with the owner's liveness UNKNOWN, or the
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
 
-Anything other than `LIVE` means the reserve is **UNKNOWN, not held** — the same
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) mean `/resume-foreign` handed (or, on 13, may have
+handed) the reserve to a successor session: **stop** rather than re-acquire, and name the
+successor in the Step 5 report.
+Anything else but `LIVE` means the reserve is **UNKNOWN, not held** — the same
 `silent-empty-is-unknown` reading the fail-closed arm above applies to the
 acquire. Say so in the Step 5 report rather than assuming the reserve survived.
 

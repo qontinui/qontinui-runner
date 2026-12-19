@@ -681,6 +681,13 @@ cfg_ownership_label() { # <stdio|proxy>
 # non-uuid $QONTINUI_TENANT_ID refuses it, and that refusal is
 # call_tenant_refuse_invalid_name's, made before any door is resolved.
 CT_GATED=""; CT_ACTING=""; CT_ACTING_BASIS=""; CT_ACTING_REASON=""; CT_NBIND=""; CT_PAIRS=""; CT_TOOL_NAME=""; CT_CLASS=""
+# door_acting_tenant's results, initialised here as the CT_* above are: a
+# `call coord_query_identity` never runs the pre-flight, so an inherited
+# DAT_CARRIED=no would otherwise send the verb into its pre-flight verdict for
+# a pre-flight that was never sent, where `set -u` aborts it on the first
+# unset DAT_* it reads (DAT_CE): exit 1 with no verdict line at all.
+DAT_TENANT=""; DAT_SLUG=""; DAT_PAIRS=""; DAT_NBIND=""; DAT_REASON=""; DAT_CE=""; DAT_CODE=""
+DAT_CARRIED=""; DAT_BODY=""; DAT_ERR=""; DAT_BUDGET=""
 call_tenant_gate() { # <attempt>
   CT_GATED=""
   CT_TOOL_NAME="${V_TOOL:-}"; [ "$VERB" = tools ] && CT_TOOL_NAME="tools/list"

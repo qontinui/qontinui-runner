@@ -2,6 +2,8 @@
 
 ## License & contributions
 
+**Outside pull requests are not accepted at present.** Every change to this repository comes from a branch of this repository, pushed by the maintainer or the maintainer's automation, and a pull request from a fork will not be merged. The terms and steps below are the ones that apply if outside contributions open.
+
 This project is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for the full text. Contributors should be aware:
 
 - AGPL is a strong copyleft license. Anyone who runs a modified version of this project as a network service must offer its users the Corresponding Source under AGPL too.
@@ -29,7 +31,7 @@ Be respectful, constructive, and collaborative. We're all here to build somethin
 
 ### Reporting Bugs
 
-1. Check if the bug has already been reported in [Issues](https://github.com/yourusername/qontinui-runner/issues)
+1. Check if the bug has already been reported in [Issues](https://github.com/qontinui/qontinui-runner/issues)
 2. If not, create a new issue with:
    - Clear title describing the problem
    - Steps to reproduce
@@ -40,7 +42,7 @@ Be respectful, constructive, and collaborative. We're all here to build somethin
 
 ### Suggesting Features
 
-1. Check existing [Issues](https://github.com/yourusername/qontinui-runner/issues)
+1. Check existing [Issues](https://github.com/qontinui/qontinui-runner/issues)
 2. Create a new issue describing:
    - The problem you're trying to solve
    - Your proposed solution
@@ -438,11 +440,14 @@ Workflows in `.github/workflows/` split into three tiers. The authoritative list
 **Merge gates** (the ruleset's required contexts — must be green on your PR before merge):
 
 - `ci.yml` — PR + push to `main`, `develop`, and the coord `merge-candidate/**` refs. Five jobs, six contexts (the `test` matrix reports one per platform):
-  - `test (ubuntu-22.04)` / `test (windows-latest)` — the matrix leg: clones the sibling repos (`qontinui-schemas`, `qontinui-web`, `ui-bridge`), runs `cargo fmt -- --check` as soon as the Rust toolchain is set up, then `pnpm install`, then on windows lint + the effect fixture + vitest + `pnpm run build` (`tsc` + `vite build`) and on ubuntu `vite build` only, then `cargo test`, `pnpm run tauri build --debug --no-bundle --config src-tauri/tauri.ci.conf.json` (the CI config drops the hook's frontend rebuild and keeps its release sidecar build), plus the Windows-only SDK↔runner contract smoke. `cargo clippy` runs on the **ubuntu leg only** — the Windows clippy pass moved to its own job (next bullet). macOS is currently disabled in the matrix. Each platform leg must be either green **or** linked to a tracked open issue documenting an upstream-runner block (see "Platform escape valve" below). The escape valve is for hosted-runner pathologies you can't fix in the PR (e.g. rustc-LLVM crashing on the GitHub `windows-latest` image), not for "tests are flaky, ignore."
-  - `Clippy (windows)` — the `clippy-windows` job, split out of the matrix so it runs in **parallel** with `test (windows-latest)` instead of sitting on its critical path (~12 min saved there). It is not redundant with the ubuntu clippy: this repo has substantial `#[cfg(windows)]` code that is only compiled — hence only linted — on a Windows host, `clippy-tiers.yml` is ubuntu-only and advisory, and plain `cargo test` does not evaluate `[lints.clippy]` levels. Unlike the ubuntu leg's default-target clippy (and the local pre-push gate), it runs `cargo clippy --all-targets`, so a deny-tier lint in `#[cfg(test)]` code blocks a PR here, not on the ubuntu leg (qontinui-runner#2392). If this job is not required, Windows lint coverage exists but gates nothing.
+  - `test (ubuntu-22.04)` / `test (windows-latest)` — the matrix leg: clones the sibling repos (`qontinui-schemas`, `qontinui-web`, `ui-bridge`), runs `cargo fmt -- --check` as soon as the Rust toolchain is set up, then `pnpm install`, then on windows lint + the effect fixture + vitest + `pnpm run build` (`tsc` + `vite build`) and on ubuntu `vite build` only, then `cargo test`, `pnpm run tauri build --debug --no-bundle --config src-tauri/tauri.ci.conf.json` (the CI config empties the hook; its release sidecar build, `npm run bundle:profile-sidecar`, runs as its own step on the ubuntu leg and in `Clippy (windows)` on windows, so it runs once per OS off the windows leg's critical path), plus the Windows-only SDK↔runner contract smoke. `cargo clippy` runs on the **ubuntu leg only** — the Windows clippy pass moved to its own job (next bullet). macOS is currently disabled in the matrix. Each platform leg must be either green **or** linked to a tracked open issue documenting an upstream-runner block (see "Platform escape valve" below). The escape valve is for hosted-runner pathologies you can't fix in the PR (e.g. rustc-LLVM crashing on the GitHub `windows-latest` image), not for "tests are flaky, ignore."
+  - `Clippy (windows)` — the `clippy-windows` job, split out of the matrix so it runs in **parallel** with `test (windows-latest)` instead of sitting on its critical path (~12 min saved there). It is not redundant with the ubuntu clippy: this repo has substantial `#[cfg(windows)]` code that is only compiled — hence only linted — on a Windows host, `clippy-tiers.yml` is ubuntu-only and advisory, and plain `cargo test` does not evaluate `[lints.clippy]` levels. Unlike the ubuntu leg's default-target clippy (and the local pre-push gate), it runs `cargo clippy --all-targets`, so a deny-tier lint in `#[cfg(test)]` code blocks a PR here, not on the ubuntu leg (qontinui-runner#2392). It also runs the windows release-profile sidecar build (`npm run bundle:profile-sidecar`), ci.yml's only windows release-profile compile. If this job is not required, Windows lint coverage exists but gates nothing.
   - `Frontend unit tests (vitest)` — the standalone `frontend-tests` job: lint, the component-action effect fixture, `pnpm run build` (`tsc` + `vite build`) and vitest. It is the Linux owner of those checks; the ubuntu `test` leg runs only `vite build` (for the Tauri build's `dist/`), and the windows leg keeps its own lint, build and vitest.
   - `seam-gate` — source-level assertion that the three `#[cfg(any(debug_assertions, feature = "test-fixtures"))]` anchors guarding the `/ui-bridge/test/*` injection seam are intact.
-  - `security` — `cargo audit --file Cargo.lock` (with the documented `--ignore`s). Runs in parallel with the matrix; don't ignore it just because it's a separate context. (It ran a non-gating `pnpm audit ... || true` until 2026-12; that was removed rather than kept unable to fail.)
+  - `security` — two lockfile checks. Runs in parallel with the matrix; don't ignore it just because it's a separate context.
+    - `Cargo.lock`: `cargo audit --file Cargo.lock` (with the documented `--ignore`s); any unignored advisory fails.
+    - `package.json` + `pnpm-lock.yaml`: the **pnpm audit gate** (`scripts/ci-pnpm-audit-gate.mjs`). It runs `pnpm audit --json` over **every** dependency scope (dev included) and judges only **high and critical** advisories, on two arms (pnpm 10.33.2's (the version ci.yml pins) `--json` report carries only low, moderate, high and critical; the gate would also judge any other severity it were given, defensively). The **diff arm** fails when your change introduces a (package, GHSA) pair that is absent at BASE; it is skipped when both files are byte-identical to BASE, and no waiver covers it. The **absolute arm** always runs and fails on any advisory at HEAD whose advisory date is more than **7 days** ago, unless `scripts/pnpm-audit-waivers.json` waives it. The advisory date is the later of the advisory's `created` and `updated` timestamps, but the grace never runs past 14 days after `created`: it ends at min(max(created, updated) + 7 days, created + 14 days). So an `updated` extends the grace only while the advisory is under 14 days old, and repeated edits cannot keep postponing it. An advisory created more than 14 days ago that is reclassified to high or indexed late fails **at once**, even on an untouched tree; fix it, or add a time-boxed waiver (at most 30 days) to `scripts/pnpm-audit-waivers.json` while the fix is found. An advisory with no readable `created` counts as old. The 7-day grace window is why an advisory published overnight does not red an untouched tree: it shows as a warning saying how many days are left, and then it fails every run until it is fixed or waived. Fix by upgrading (a direct bump, or a `pnpm.overrides` entry for a transitive dependency). Waive only an advisory with no reachable fix: add `{"ghsa", "package", "reason", "expires": "YYYY-MM-DD"}` to the waivers file, with an expiry at most 30 days out. An over-long waiver or a malformed one (including a `package` that is not an npm name, or a `reason` that is not one line without backticks) fails the gate itself. An expired waiver covers nothing, so the advisory it covered fails on its own; the expired entry itself only prints a warning (to delete it, or to fix or re-justify it while that advisory still fails), as does a waiver that covers nothing, so an untouched tree never goes red for bookkeeping. `pnpm.auditConfig` ignores in `package.json` are refused, as is any change to `pnpm.auditConfig`, because pnpm audit honours them before either arm sees the advisory. BASE is the PR's merge-base, a trunk push's `before`, or (for `merge-candidate*` refs) the merge-base with `main`; if it cannot be determined the step fails as UNKNOWN. The audit runs against `https://registry.npmjs.org/` on a temp copy of only `package.json` + `pnpm-lock.yaml`, with `pnpm.configDependencies` removed from that copy (pnpm would install those packages and run their pnpmfile hooks inside the audit; whenever HEAD declares them the run prints a warning), with `--ignore-workspace`, no inherited `npm_config_*` variables and no user- or global-level rc file, so neither the runner's environment nor an unrelated workspace can change what is audited; a report that counts fewer dependencies than the lockfile lists packages is refused. An audit that cannot run (registry down) also fails as UNKNOWN: re-run it, it is not a verdict on your code. The exit code names what fired: 3 diff arm, 4 absolute arm, 5 both, 1 no verdict (UNKNOWN audit, missing lockfile, unreadable waivers file, audit-config drift, an unexpected error, or the gate's own tests failing), 2 BASE unresolved. The log names the HEAD and BASE commits it audited. This replaced a `pnpm audit --audit-level=moderate || true` step that could never fail.
+    - `python-bridge/poetry.lock` is **not** gated here: nothing in it ships in a release artifact.
 - `forbid-runner-schema.yml` → `forbid-runner-schema`. Cheap, fast, no excuse for letting it go red.
 - `secret-scan.yml` → `Gitleaks Secret Detection`.
 - `schema-pg-sql-fresh.yml` → `schema-fresh`, and `clorinde-bindings-fresh.yml` → `clorinde-fresh`. Both are **always-run shim jobs** that reflect the verdict of a paths-filtered verify job, so the context reports on every PR (green as a no-op when your PR doesn't touch the watched paths) rather than going missing. `schema-fresh` confirms the checked-in `schema.pg.sql.generated` matches a fresh `alembic upgrade head + pg_dump` against the current `qontinui-web` alembic chain; if it goes red, regenerate locally via `bash src-tauri/scripts/regenerate_schema_pg_sql.sh` and commit the result.
@@ -609,7 +614,7 @@ If a rule fires unexpectedly — e.g. a `.github/workflows/*.yml` job was rename
 
 - [ ] Local build / test passed on whatever platform you're authoring on (`pnpm install && pnpm run lint && pnpm run build`, `cargo fmt -- --check`, `cargo clippy -- -D warnings`, `cargo check`, relevant `cargo test`)
 - [ ] `ci.yml` `test` matrix green on each platform leg, OR red leg has a tracked exemption per "Platform escape valve" linked in the PR description
-- [ ] `ci.yml` `security` job green (cargo-audit)
+- [ ] `ci.yml` `security` job green (cargo-audit, plus the pnpm audit gate: no high/critical advisory introduced by your change, none older than 7 days unwaived). The pnpm audit gate runs even when cargo-audit is red, so a red `security` job is `confirmed-not-yours` only when the `pnpm audit gate` step itself passed, or failed with exit 4 on an advisory that `main`'s own latest `security` run fails on too (an advisory that aged past its grace window reds every tree at once)
 - [ ] `forbid-runner-schema.yml` green
 - [ ] `schema-pg-sql-fresh.yml` green if it ran (or didn't run because no paths matched)
 - [ ] Any new red compared against current `main` and either confirmed-not-yours-with-link or fixed
@@ -675,7 +680,7 @@ The Python bridge is minimal - it delegates all automation logic to the qontinui
 
 ## Dependencies
 
-- **[Qontinui](https://github.com/yourusername/qontinui)** - Core automation library
+- **[Qontinui](https://github.com/qontinui/qontinui)** - Core automation library
 - **[MultiState](https://github.com/jspinak/multistate)** - State management
 - **Tauri** - Desktop app framework
 - **React** - UI framework
@@ -688,6 +693,6 @@ The Python bridge is minimal - it delegates all automation logic to the qontinui
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the MIT License.
+By contributing, you agree that your contributions will be licensed under the same `AGPL-3.0-or-later` as the project, as "License & contributions" at the top of this document sets out.
 
 Thank you for contributing! 🎉

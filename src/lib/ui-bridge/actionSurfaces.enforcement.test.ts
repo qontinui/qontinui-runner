@@ -57,8 +57,13 @@ import {
 } from "./actionSurfaces";
 
 /**
- * Each `scanFixture` re-walks all of `src/` on purpose — that walk IS half of
- * what is under test — so these run well past vitest's 5s default.
+ * Every test that walks the tree gets this bound: each `scanFixture` re-walks
+ * all of `src/` on purpose — that walk IS half of what is under test — and the
+ * enumeration tests walk it again (`textualCandidates`, `unresolvedDelegates`,
+ * `registryHandlerCallSites`, `sourceFiles`). On a loaded CI host one walk has
+ * run past the 30 s CI-wide per-test bound in `vitest.config.ts`. The
+ * enumeration describe carries it as a describe option; the falsification
+ * tests pass it per `it`.
  */
 const WALK_TIMEOUT = 120_000;
 
@@ -100,7 +105,7 @@ function scanFixture(name: string, source: string): ActionSurface[] {
   return scanTree(FIXTURE_ROOT);
 }
 
-describe("UI Bridge action surfaces — the enumeration", () => {
+describe("UI Bridge action surfaces — the enumeration", { timeout: WALK_TIMEOUT }, () => {
   it("finds surfaces at all (a scanner that finds nothing passes every other assertion)", () => {
     expect(SURFACES.length).toBeGreaterThan(50);
     expect(SURFACES.filter((s) => s.form === "guarded").length).toBeGreaterThan(10);

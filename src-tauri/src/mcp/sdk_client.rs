@@ -3966,27 +3966,6 @@ async fn handle_wait_for_targets(
     }
 }
 
-/// POST /ui-bridge/sdk/control/wait-for-element — Wait for an element matching a query
-async fn handle_wait_for_element_sdk(
-    State(state): State<Arc<ApiState>>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
-    match dispatch_app_request(
-        &state,
-        "waitForElement",
-        body.clone(),
-        Method::POST,
-        "/control/wait-for-element",
-        Some(body),
-    )
-    .await
-    {
-        Ok(data) => Json(data),
-        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
-    }
-}
-
 /// POST /ui-bridge/sdk/control/wait-for-element-by-condition — Wait until an element satisfies a condition
 async fn handle_wait_for_element_by_condition(
     State(state): State<Arc<ApiState>>,
@@ -3998,7 +3977,7 @@ async fn handle_wait_for_element_by_condition(
         "waitForElementByCondition",
         body.clone(),
         Method::POST,
-        "/control/wait-for-element-by-condition",
+        "/ai/wait-for-element-condition",
         Some(body),
     )
     .await
@@ -4019,7 +3998,7 @@ async fn handle_wait_for_element_registered(
         "waitForElementRegistered",
         body.clone(),
         Method::POST,
-        "/control/wait-for-element-registered",
+        "/ai/wait-for-element",
         Some(body),
     )
     .await
@@ -4040,7 +4019,7 @@ async fn handle_wait_for_route_change(
         "waitForRouteChange",
         body.clone(),
         Method::POST,
-        "/control/wait-for-route-change",
+        "/ai/wait-for-route-change",
         Some(body),
     )
     .await
@@ -5177,7 +5156,7 @@ async fn handle_set_viewport_constraints(
         "setViewportConstraints",
         body.clone(),
         Method::POST,
-        "/control/viewport",
+        "/control/viewport-constraints",
         Some(body),
     )
     .await
@@ -6271,8 +6250,10 @@ pub(crate) async fn handle_render_log_path(
 ///
 /// Forwards the request-scoped `?properties=` / `?attributes=` projection
 /// (repeats preserved, SDK validates the grammar) on the WS, HTTP and IPC arms.
-/// With no projection the dispatch is byte-identical to the legacy one. A
-/// projection over the defensive cap is refused whole with HTTP 400.
+/// With no projection every arm asks for the same thing without one: WS
+/// `getElementState` with `{id}`, HTTP `/control/element/{id}/state`, IPC
+/// `get_element_state` with `{elementId}`. A projection over the defensive cap
+/// is refused whole with HTTP 400.
 async fn handle_element_state(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
@@ -6299,10 +6280,13 @@ async fn handle_element_state(
             .await
         }
         None => {
+            // `getElementState` is the SDK action the HTTP arm's route serves;
+            // `getElementReactState` answers a different question (the
+            // component's React props/state), not the element's state.
             let path = format!("/control/element/{}/state", id);
             dispatch_app_request_typed(
                 &state,
-                "getElementReactState",
+                "getElementState",
                 serde_json::json!({ "id": id }),
                 Method::GET,
                 &path,
@@ -6319,26 +6303,16 @@ async fn handle_element_state(
             if let Some(refusal) = ipc_fallback_refusal(&sdk_err, "element state") {
                 return (StatusCode::OK, Json(refusal));
             }
-            // Fall back to IPC. With a projection the page-side `get_element_state`
-            // case answers it; without one, keep the legacy `get_element` call.
-            let ipc = match &projection {
-                Some(_) => {
-                    ui_bridge_request_sync(
-                        &state,
-                        "get_element_state",
-                        ipc_args_for(projection.as_ref(), &id),
-                    )
-                    .await
-                }
-                None => {
-                    ui_bridge_request_sync(
-                        &state,
-                        "get_element",
-                        serde_json::json!({ "elementId": id }),
-                    )
-                    .await
-                }
-            };
+            // Fall back to IPC: the page-side `get_element_state` case answers
+            // with or without a projection (`ipc_args_for` sends `{elementId}`
+            // alone when there is none), so this arm, like the WS and HTTP
+            // arms, asks for the element's STATE, never the element itself.
+            let ipc = ui_bridge_request_sync(
+                &state,
+                "get_element_state",
+                ipc_args_for(projection.as_ref(), &id),
+            )
+            .await;
             match ipc {
                 Ok(data) => (
                     StatusCode::OK,
@@ -6633,7 +6607,7 @@ async fn handle_element_state_generic(
     Path(id): Path<String>,
 ) -> Json<serde_json::Value> {
     let id = id.trim().to_string();
-    let path = format!("/control/element/{}/state-generic", id);
+    let path = format!("/control/element/{}/state", id);
     match dispatch_app_request(
         &state,
         "getElementState",
@@ -6680,54 +6654,20 @@ async fn handle_element_history(
     }
 }
 
-/// POST /ui-bridge/sdk/control/batch-action — Execute a batch of element actions
-async fn handle_execute_batch_action(
-    State(state): State<Arc<ApiState>>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    // `BatchActionRequest.steps[]` — every step acts on an element.
-    let steps = body
-        .get("steps")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let active_app = active_app_identity(&state).await;
-    // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
-    let response = match dispatch_app_request_action(
-        &state,
-        "executeBatchAction",
-        serde_json::json!({ "request": body.clone() }),
-        Method::POST,
-        "/control/batch-action",
-        Some(body),
-    )
-    .await
-    {
-        Ok(data) => data,
-        Err(e) => serde_json::json!({ "success": false, "error": e }),
-    };
-    record_sdk_batch(&state, active_app, &steps, &response);
-    Json(response)
-}
-
 /// The steps of a `ControlBatchRequest` that act: an element `action` or a
-/// `componentAction`; `wait` and `snapshot` steps act on nothing. The step array
-/// is `actions`, or its alias `steps` when `actions` is absent, as ui-bridge
-/// core's `controlBatch` reads it.
+/// `componentAction`; `wait` and `snapshot` steps act on nothing. The steps
+/// are read from `actions` or its alias `steps`, the same spellings the SDK's
+/// `controlBatch` accepts, through the runner's one resolver.
 fn control_batch_action_steps(body: &serde_json::Value) -> Vec<serde_json::Value> {
-    ["actions", "steps"]
+    super::ui_bridge::capabilities::resolve_batch_steps(body)
+        .unwrap_or_default()
         .into_iter()
-        .find_map(|key| body.get(key))
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
         .filter(|step| {
             matches!(
                 step.get("type").and_then(|t| t.as_str()),
                 Some("action" | "componentAction")
             )
         })
-        .cloned()
         .collect()
 }
 
@@ -6744,7 +6684,7 @@ async fn handle_control_batch(
         "controlBatch",
         body.clone(),
         Method::POST,
-        "/control/batch",
+        "/control/batch-execute",
         Some(body),
     )
     .await
@@ -8697,10 +8637,6 @@ pub fn routes() -> Router<Arc<ApiState>> {
             "/ui-bridge/sdk/control/element/{id}/history",
             get(handle_element_history),
         )
-        .route(
-            "/ui-bridge/sdk/control/batch-action",
-            post(handle_execute_batch_action),
-        )
         .route("/ui-bridge/sdk/control/batch", post(handle_control_batch))
         // Page (additional)
         .route(
@@ -8725,10 +8661,6 @@ pub fn routes() -> Router<Arc<ApiState>> {
             post(handle_set_viewport_constraints),
         )
         // Wait-for-* (additional)
-        .route(
-            "/ui-bridge/sdk/control/wait-for-element",
-            post(handle_wait_for_element_sdk),
-        )
         .route(
             "/ui-bridge/sdk/control/wait-for-element-by-condition",
             post(handle_wait_for_element_by_condition),
@@ -10073,7 +10005,7 @@ mod tests {
     /// `handle_element_state` forwards the projection on the projection-aware
     /// action and keeps the legacy action for an absent projection, as two
     /// literal call sites (so `validate-ws-actions.mjs` still matches both);
-    /// `state-generic` is left alone.
+    /// `state-generic` takes no projection.
     #[test]
     fn element_state_branches_on_projection_with_literal_actions() {
         let src = include_str!("sdk_client.rs");
@@ -10098,8 +10030,8 @@ async fn ",
         let state = body_of("handle_element_state");
         assert!(state.contains("\"getElementState\""), "projection arm lost");
         assert!(
-            state.contains("\"getElementReactState\""),
-            "legacy no-projection arm lost"
+            !state.contains("\"getElementReactState\""),
+            "no-projection arm must ask for the element's state, not its React state"
         );
         assert!(state.contains("RawQuery(raw)"), "query is no longer read");
         assert!(
@@ -10555,17 +10487,141 @@ mod element_action_result_tests {
             .unwrap_or_default()
     }
 
-    /// The three ACTION handlers whose SDK result types declare `success`
+    /// The dispatch argument run of `handler`'s arm opened by `arm_open`, up to
+    /// the arm's `.await`: the WS action and HTTP path it pairs, in order.
+    fn dispatch_arm(handler: &str, arm_open: &str) -> &'static str {
+        fn_body(production_source(), handler)
+            .split(arm_open)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{handler}: arm `{arm_open}` not found"))
+            .split(".await")
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// `handle_element_state` with no projection asks the app for what its
+    /// HTTP arm's route promises: the element's STATE. `getElementReactState`
+    /// (the component's React props) answered a different question over WS.
+    #[test]
+    fn element_state_no_projection_arms_pair_element_state() {
+        let arm = dispatch_arm("handle_element_state", "None => {");
+        let ws = arm
+            .find("\"getElementState\",")
+            .expect("WS arm must send getElementState");
+        let http = arm
+            .find("format!(\"/control/element/{}/state\", id)")
+            .expect("HTTP arm must read /control/element/{id}/state");
+        assert!(
+            http < ws,
+            "the HTTP path is built, then dispatched beside the WS action"
+        );
+        assert!(arm.contains("&path,"), "the built path is the HTTP arm");
+        assert!(!arm.contains("\"getElementReactState\""));
+        // The projection arm asks for the same action.
+        // The IPC fallback asks for the element's state too, not the element.
+        let body = fn_body(production_source(), "handle_element_state");
+        assert!(body.contains("\"get_element_state\","));
+        assert!(!body.contains("\"get_element\","));
+        let projected = dispatch_arm("handle_element_state", "Some(p) => {");
+        assert!(projected.contains("\"getElementState\","));
+        assert!(projected.contains("&p.http_path(&id),"));
+    }
+
+    /// `handle_control_batch` pairs the SDK's `controlBatch` relay action with
+    /// the route the SDK serves for it, `/control/batch-execute`.
+    #[test]
+    fn control_batch_arms_pair_the_sdk_batch_contract() {
+        let call = dispatch_arm("handle_control_batch", "dispatch_app_request_action(");
+        let ws = call
+            .find("\"controlBatch\"")
+            .expect("WS arm must send controlBatch");
+        let method = call.find("Method::POST").expect("HTTP arm must POST");
+        let http = call
+            .find("\"/control/batch-execute\"")
+            .expect("HTTP arm must post to /control/batch-execute");
+        assert!(
+            ws < method && method < http,
+            "controlBatch, then POST /control/batch-execute, in dispatch order"
+        );
+        assert!(
+            !call.contains("\"/control/batch\""),
+            "/control/batch is not an SDK route"
+        );
+    }
+
+    /// Five HTTP arms that named a path no SDK serves now name the
+    /// `UI_BRIDGE_ROUTES` entry whose handler IS their WS action, with the body
+    /// forwarded unchanged on both arms as before. Pinned as literal
+    /// `(action, body, method, path)` runs in dispatch order;
+    /// `ui_bridge::sdk_http_arm_routes` checks every site against the SDK
+    /// table itself.
+    #[test]
+    fn retargeted_http_arms_pair_their_sdk_routes() {
+        let compact = |s: &str| s.split_whitespace().collect::<String>();
+        for (handler, pair, retired) in [
+            (
+                "handle_wait_for_element_by_condition",
+                "\"waitForElementByCondition\",body.clone(),Method::POST,\"/ai/wait-for-element-condition\",",
+                "\"/control/wait-for-element-by-condition\"",
+            ),
+            (
+                "handle_wait_for_element_registered",
+                "\"waitForElementRegistered\",body.clone(),Method::POST,\"/ai/wait-for-element\",",
+                "\"/control/wait-for-element-registered\"",
+            ),
+            (
+                "handle_wait_for_route_change",
+                "\"waitForRouteChange\",body.clone(),Method::POST,\"/ai/wait-for-route-change\",",
+                "\"/control/wait-for-route-change\"",
+            ),
+            (
+                "handle_set_viewport_constraints",
+                "\"setViewportConstraints\",body.clone(),Method::POST,\"/control/viewport-constraints\",",
+                "\"/control/viewport\",",
+            ),
+        ] {
+            let body = compact(fn_body(production_source(), handler));
+            assert!(body.contains(pair), "{handler} must dispatch {pair}");
+            assert!(
+                !body.contains(retired),
+                "{handler}: {retired} is not an SDK route"
+            );
+        }
+        // The generic read asks for the element's state on the route
+        // handle_element_state's no-projection arm uses.
+        let generic = compact(fn_body(production_source(), "handle_element_state_generic"));
+        assert!(generic.contains("letpath=format!(\"/control/element/{}/state\",id);"));
+        assert!(generic
+            .contains("\"getElementState\",serde_json::json!({\"id\":id}),Method::GET,&path,"));
+        assert!(!generic.contains("state-generic"));
+    }
+
+    /// `control_batch_action_steps` reads `actions` and its alias `steps`, as
+    /// the SDK's `controlBatch` does, keeping only element-acting steps.
+    #[test]
+    fn control_batch_action_steps_reads_actions_and_steps() {
+        let steps = json!([
+            {"type": "action", "elementId": "a", "action": "click"},
+            {"type": "wait", "ms": 10},
+            {"type": "action", "elementId": "b", "action": "type"},
+        ]);
+        for key in ["actions", "steps"] {
+            let got = super::control_batch_action_steps(&json!({ key: steps.clone() }));
+            assert_eq!(got.len(), 2, "{key}: {got:?}");
+            assert_eq!(got[0]["elementId"], json!("a"));
+            assert_eq!(got[1]["elementId"], json!("b"));
+        }
+        assert!(super::control_batch_action_steps(&json!({})).is_empty());
+        assert!(super::control_batch_action_steps(&json!({"actions": "x"})).is_empty());
+    }
+
+    /// The two ACTION handlers whose SDK result types declare `success`
     /// dispatch through the strict action envelope: moved back to a READ
     /// dispatch, an outcome-less WS result would read as success again.
     #[test]
     fn action_handlers_dispatch_through_the_strict_action_envelope() {
         let production = production_source();
-        for handler in [
-            "handle_element_action",
-            "handle_execute_batch_action",
-            "handle_control_batch",
-        ] {
+        for handler in ["handle_element_action", "handle_control_batch"] {
             let body = fn_body(production, handler);
             assert!(
                 body.contains("dispatch_app_request_action_typed(")
@@ -10579,9 +10635,9 @@ mod element_action_result_tests {
                 );
             }
         }
-        // Every dispatch of those three action names goes through an
+        // Every dispatch of those two action names goes through an
         // `_action` variant, wherever it sits.
-        for action in ["executeElementAction", "executeBatchAction", "controlBatch"] {
+        for action in ["executeElementAction", "controlBatch"] {
             let quoted = format!("\"{action}\",");
             let mut seen = 0;
             for (i, _) in production.match_indices(quoted.as_str()) {
