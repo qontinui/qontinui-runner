@@ -72,6 +72,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # test_ci_timeout_marker.py imports yaml; the generic pool does not
+      # guarantee PyYAML, so provision it per job (plan
+      # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool, D4).
+      - name: Ensure PyYAML
+        uses: ./.github/actions/ensure-pyyaml
+
       - name: Test the job-timeout marker and budget tripwire (no network)
         shell: bash
         run: python3 scripts/tests/test_ci_timeout_marker.py
