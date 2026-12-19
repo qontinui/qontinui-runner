@@ -184,6 +184,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them.
+      - name: Ensure gh and jq
+        uses: ./.github/actions/ensure-gh-jq
+
       - name: Test the refresh-PR step's guards (stubbed gh, no network)
         run: bash scripts/tests/test_schema_pr_step_guards.sh
       - name: Test the draft->ready script (stubbed gh, no network)

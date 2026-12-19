@@ -1,0 +1,70 @@
+name: Ensure gh and jq
+description: >-
+  Make the PINNED `gh` and `jq` the ones the rest of the job runs. Always
+  downloads sha256-verified linux-amd64 release assets of both into
+  $RUNNER_TEMP/bin (per job, wiped by the runner) and prepends that directory
+  via $GITHUB_PATH, so a host copy (a distro gh/jq, a stale or planted
+  binary) is never what runs. Linux x86_64 only.
+
+# WHY THIS EXISTS (plan
+# 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool,
+# Phases 3-4). Copied from qontinui-coord's ensure-gh-jq (branch head
+# 17a0493e2). qontinui-runner's light-lane jobs that call gh or jq used to be
+# pinned to `qontinui-host-nawa`, whose hosts carry both. They now ask for the
+# generic `[self-hosted, Linux, X64, qontinui, ram-N]` shape, and that shape
+# does not guarantee either tool, so each job provisions them itself: per
+# job, never by label (D4).
+#
+# PINS. Neither tool is in qontinui-claude-config's
+# scripts/substrate/fetch-pins.toml, so the versions and digests come from the
+# releases' own published checksum files (gh: gh_<v>_checksums.txt; jq:
+# sha256sum.txt), each digest re-measured over the downloaded asset. Both
+# releases are older than the 14-day release-age cooldown at pin time
+# (2026-12-19): gh v2.106.1 published 2026-12-04T00:13:44Z, jq 1.8.2 published
+# 2026-06-20T14:11:27Z. Bump by editing the four values below together; a
+# digest that does not match fails the step and installs nothing.
+#
+# Same shape as workflow-lint.yml's zizmor/actionlint install: a download
+# lands in a per-job directory and is verified with `sha256sum -c` before it
+# is extracted, made executable or put on PATH.
+
+runs:
+  using: composite
+  steps:
+    - name: Ensure gh and jq
+      shell: bash
+      env:
+        GH_VERSION: "2.106.1"
+        GH_SHA256: "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d"
+        JQ_VERSION: "1.8.2"
+        JQ_SHA256: "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
+      run: |
+        set -Eeuo pipefail
+        arch="$(uname -m)"
+        if [[ "$(uname -s)" != "Linux" || "$arch" != "x86_64" ]]; then
+          echo "::error title=ensure-gh-jq::pinned gh/jq assets are linux-amd64 only; this host is $(uname -s)/${arch}"
+          exit 1
+        fi
+        bin="${RUNNER_TEMP}/bin"
+        mkdir -p "$bin"
+        fetch() { # <out> <url> <sha256>
+          curl --fail --silent --show-error --location \
+            --connect-timeout 20 --max-time 180 --retry 2 --retry-delay 5 \
+            -o "$1" "$2"
+          printf '%s  %s\n' "$3" "$1" | sha256sum -c -
+        }
+        tgz="${bin}/gh.tar.gz"
+        fetch "$tgz" \
+          "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \
+          "$GH_SHA256"
+        tar -xzf "$tgz" -C "$bin" --strip-components=2 "gh_${GH_VERSION}_linux_amd64/bin/gh"
+        rm -f "$tgz"
+        chmod 0755 "${bin}/gh"
+        "${bin}/gh" --version | head -n 1
+        fetch "${bin}/jq" \
+          "https://github.com/jqlang/jq/releases/download/jq-${JQ_VERSION}/jq-linux-amd64" \
+          "$JQ_SHA256"
+        chmod 0755 "${bin}/jq"
+        "${bin}/jq" --version
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "ensure-gh-jq: pinned gh ${GH_VERSION} and jq ${JQ_VERSION} installed into ${bin}"

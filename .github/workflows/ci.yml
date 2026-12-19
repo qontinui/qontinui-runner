@@ -168,7 +168,15 @@ jobs:
   # ram-40g]` — any fleet Linux host whose registration carries `qontinui` and
   # the 40 GiB class, with a persistent per-registration cargo target (plan
   # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
-  # retired the repo-only `qontinui-runner-ci` pool) — or on the free GitHub-hosted `ubuntu-22.04`
+  # retired the repo-only `qontinui-runner-ci` pool). Rust and node come per
+  # job (`Setup Rust`, `Setup Node.js`); the system packages (webkit2gtk-4.1 and
+  # the rest) do NOT: the leg relies on the host package baseline (that plan's
+  # Phase 2), and `Self-hosted: system packages, compile caps and the
+  # persistent target` checks it and fails naming the runner. Packages are
+  # host-wide, and ram-40g is registered only on nilan and nawa, both of which
+  # ran this preflight under `qontinui-runner-ci`: on nilan it passed in run
+  # 50462034889, job 155734911032 (nilan-runner-ci-2, 2026-12-19T09:06:18Z,
+  # head 3df39166b) — or on the free GitHub-hosted `ubuntu-22.04`
   # floor. Same-repo pull_request runs route the same way since 2026-11-04
   # (decision record v4, "PULL REQUESTS ROUTE TOO" below); only a FORK
   # pull_request skips this job and stays on the floor.
@@ -3652,6 +3660,17 @@ jobs:
 
       - name: Rust toolchain
         uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
+
+      # `cargo install cargo-audit` links with the host's C toolchain. A missing
+      # `cc` fails HERE, naming the runner, the same shape as the test leg's
+      # host preflight: that red is the host's, not the PR's.
+      - name: "Host preflight: a C compiler for cargo install"
+        shell: bash
+        run: |
+          if ! command -v cc >/dev/null; then
+            echo "::error title=self-hosted host not provisioned::runner '$RUNNER_NAME' lacks: cc (needed to build cargo-audit). The HOST is at fault, not this change: provision it. RUNNER_CI_LIGHT_LANE=hosted keeps new runs off the pool."
+            exit 1
+          fi
 
       - name: Run security audit on Rust dependencies
         # Cargo.lock lives at the workspace root (./Cargo.lock), not under

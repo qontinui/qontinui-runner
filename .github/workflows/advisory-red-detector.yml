@@ -102,6 +102,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them.
+      - name: Ensure gh and jq
+        uses: ./.github/actions/ensure-gh-jq
+
       - name: Test the schedule-red-streak detector (fixtures, no network)
         shell: bash
         run: bash scripts/tests/test_schedule_red_streak_detector.sh

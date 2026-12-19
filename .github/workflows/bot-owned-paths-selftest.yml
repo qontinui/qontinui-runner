@@ -78,6 +78,11 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/ci
 
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them.
+      - name: Ensure gh and jq
+        uses: ./.github/actions/ensure-gh-jq
+
       - name: Fixture suite (no network)
         shell: bash
         run: bash scripts/ci/bot-owned-paths-test.sh
