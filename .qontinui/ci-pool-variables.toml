@@ -22,4 +22,4 @@
 
 [[variables]]
 name = "RUNNER_CI_LINUX_LANE"
-pool = ["self-hosted", "Linux", "X64", "qontinui-runner-ci", "ram-40g"]
+pool = ["self-hosted", "Linux", "X64", "qontinui", "ram-40g"]

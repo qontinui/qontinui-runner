@@ -2022,7 +2022,7 @@ fn the_shared_rust_cache_step_saves_under_the_key_published_parity_reads() {
 /// The light self-hosted lane expression `frontend-tests`, `seam-gate` and
 /// `security` use, with the `ubuntu-latest` fallback, at the route jobs' size
 /// class.
-const LIGHT_LANE_RUNS_ON: &str = "${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '[\"self-hosted\",\"Linux\",\"X64\",\"qontinui-host-nawa\",\"qontinui\",\"ram-2g\"]' || '\"ubuntu-latest\"') }}";
+const LIGHT_LANE_RUNS_ON: &str = "${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '[\"self-hosted\",\"Linux\",\"X64\",\"qontinui\",\"ram-2g\"]' || '\"ubuntu-latest\"') }}";
 
 /// Plan `2026-11-25-shard-runner-candidate-ci-after-moving-it-off-the-hosted-queue`,
 /// Phase 1b. Every test leg `needs` a route job, so a route job on the hosted
