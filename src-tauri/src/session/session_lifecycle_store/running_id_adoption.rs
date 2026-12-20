@@ -193,6 +193,7 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             gate_dispatched_at: None,
+            resume_flags: None,
         }
     }
 

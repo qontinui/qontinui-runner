@@ -74,6 +74,9 @@
 # find_commands_directory_reported rows moved to commands_directory_in and
 # `const COMMANDS_SIBLING` when that import's absent checkout became a typed
 # 422 refusal instead of a 500; reviewed below as fallback_correct. A fall, held.
+# 207 held (qontinui-runner#3707, review A5): the one new os_bound_tooling row,
+# session/resume_argv.rs ReplayRefusal::fmt's MsysPath message, is reviewed
+# below as fallback_correct rather than admitted by raising this number.
 unreviewed_ceiling = 207
 
 # First triage pass (plan 2026-09-20-published-runner-parity-count-comes-from-a-run-not-from-reports Phase 4):
@@ -1122,4 +1125,14 @@ disposition = "fallback_correct"
 note = "The bounded, tree-reaping `wsl.exe` fork behind `wsl_probe` (which applies the default bound) and the `wsl` lane's one `cat` (whose bound grows by the workload census's in-guest budget). Every caller is cfg(windows); off Windows `collect_wsl_lane` returns None, because a WSL guest exists only under a Windows host."
 reviewed = [
     "cfg(windows)-only fn `wsl_probe_within` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/session/resume_argv.rs"
+symbol = "ReplayRefusal::fmt"
+disposition = "fallback_correct"
+note = "Display text of ReplayRefusal::MsysPath (qontinui-runner#3707 review A5). On Windows a persisted absolute MSYS --add-dir (/c/work/lib) is refused instead of being typed into a PowerShell pane that cannot resolve it; the refusal falls back to the default resume (resumePlanFor -> kind: default with this reason logged), so the session still resumes, without that one flag. Nothing here assumes a developer box: it names the shell the pane runs and refuses rather than guesses."
+reviewed = [
+    'launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \',
 ]
