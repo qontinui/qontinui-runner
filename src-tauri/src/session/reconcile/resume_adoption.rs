@@ -650,7 +650,7 @@ mod tests {
     /// dedupe and the repair works against the expected answer.
     ///
     /// Mutation: skip the adoption tick -> the reloaded store holds only P and
-    /// the first restore assertion reddens; drop the `last_session_start_at`
+    /// the reload's `get(X)` panics; drop the `last_session_start_at`
     /// term from `open_authority_key` -> the touched P wins and it reddens.
     #[test]
     fn an_adopted_resume_survives_a_restart_and_restores_the_resumed_id() {
