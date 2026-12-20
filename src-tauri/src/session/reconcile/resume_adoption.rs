@@ -235,6 +235,10 @@ pub fn adopt_running_ids(
             provider: None,
             config_dir: Some(config_dir.to_string()),
             cwd: None,
+            // Absent, not `null`: an adoption is not the SessionStart hook and
+            // must not claim the hook reported no argv. As a non-startup first
+            // report it closes the relaunch-flag slot (ClosedNotStartup).
+            argv: None,
         };
         let guard = AdoptionGuard {
             ranked_open_id: Some(from.to_string()),
@@ -869,6 +873,7 @@ mod tests {
             provider: None,
             config_dir: Some(dir.to_string()),
             cwd: None,
+            argv: None,
         }
     }
 

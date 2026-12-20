@@ -793,13 +793,19 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
     // must not close the pane's session row `launch-failed`. It also drops the
     // inherited policy-delivered marker: an info call runs no SessionStart
     // hook, and a session misread as one then gets the full body from the hook
-    // (the safe direction).
+    // (the safe direction). Nor does it carry a parent's launch argv, for the
+    // same reason the recursion guard above drops it.
     if tool == IdentityTool::Claude && non_session_invocation(args) {
         return exec_real_child_env(
             &real,
             tool.program(),
             args,
-            &[POLICY_DELIVERED_SHA_ENV, POLICY_DELIVERED_FILE_ENV],
+            &[
+                POLICY_DELIVERED_SHA_ENV,
+                POLICY_DELIVERED_FILE_ENV,
+                LAUNCH_ARGV_ENV,
+            ],
+            &[],
         );
     }
 

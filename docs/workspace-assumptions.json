@@ -1038,6 +1038,15 @@
     },
     {
       "class": "os_bound_tooling",
+      "file": "src/session/resume_argv.rs",
+      "symbol": "ReplayRefusal::fmt",
+      "excerpt": "launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \\",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Display text of ReplayRefusal::MsysPath (qontinui-runner#3707 review A5). On Windows a persisted absolute MSYS --add-dir (/c/work/lib) is refused instead of being typed into a PowerShell pane that cannot resolve it; the refusal falls back to the default resume (resumePlanFor -> kind: default with this reason logged), so the session still resumes, without that one flag. Nothing here assumes a developer box: it names the shell the pane runs and refuses rather than guesses."
+    },
+    {
+      "class": "os_bound_tooling",
       "file": "src/session/tracking_health.rs",
       "symbol": "const WORK_CHILD_IMAGES",
       "excerpt": "\"powershell\",",
