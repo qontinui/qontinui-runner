@@ -310,15 +310,13 @@ mod tests {
         assert!(pb.contains("act only on the row each step-6 run recorded this cycle"));
         assert!(pb.contains("never on a chain whose newest row already records an"));
         // Item 1: the live pane's key, read before the classifier. One wait
-        // is one touch, so a repaint does not change it, and the runner names
+        // is one touch, so a repaint does not change it, and a runner names
         // only a touch it still holds open.
         assert!(pb.contains("/operator-touches/idle-at-prompt"));
         assert!(pb.contains("`currentEpisodeTouchKey`"));
-        assert!(pb.contains("the entry whose `alive` is true"));
         assert!(pb.contains("Read it before that session's subagent starts"));
         assert!(pb.contains("One wait is one touch: a repaint during the stop restarts"));
         assert!(pb.contains("its current wait's"));
-        assert!(pb.contains("the runner names only a touch it still"));
         assert!(!pb.contains("its current episode's"));
         assert!(!pb.contains("a restart forgets them"));
         // Items 2 and 3: receipts by read; ids at the top level or in evidence.
@@ -412,6 +410,366 @@ mod tests {
                 "step 9's journal line does not carry `{word}`"
             );
         }
+    }
+
+    /// Item 1 walks to the hosting runner (lane item #06 part b). Only the
+    /// runner that hosts a session names its touch, so this runner's route
+    /// is read first; only when it does not list the session alive are the
+    /// other runners on this device, from the list step 3 took this cycle,
+    /// read in turn.
+    #[test]
+    fn the_overlord_playbook_item_1_walks_to_the_hosting_runner() {
+        let pb = OVERLORD_PLAYBOOK;
+        let (_, item1) = pb
+            .split_once("1. **Read the stop's touch key before the classifier runs.**")
+            .expect("item 1");
+        let (item1, _) = item1.split_once("\n2. **").expect("item 2 follows item 1");
+        let own_read = "`GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`";
+        let peer_read = "`GET http://127.0.0.1:<that entry's port>/operator-touches/idle-at-prompt?claude_session_id=<uuid>`";
+        assert!(item1
+            .contains("runner that hosts a session names its touch. Read this runner's first,"));
+        assert!(item1.contains("with `curl -sS --max-time 10`:"));
+        assert!(
+            item1.contains("When that read fails or lists no entry whose `alive` is true, ask the")
+        );
+        // The peers come from the list step 3 took this cycle; each read is
+        // bounded, and `reachable` only orders the reads.
+        assert!(item1
+            .contains("other runners on this device, from the list step 3 took this cycle: read"));
+        assert!(item1.contains(peer_read));
+        assert!(
+            item1.contains("from each entry in turn, each read with `curl -sS --max-time 10`, its")
+        );
+        assert!(
+            item1.contains("`reachable: true` entries first and then the rest (step 3 says why it")
+        );
+        assert!(item1
+            .contains("lists both), skipping only a port step 3 journaled `runner_absent`, where"));
+        // Item 1 names this runner's read before the peer reads, which follow
+        // only a failed read or one with no live entry.
+        let own_at = item1.find(own_read).expect("this runner's read");
+        let peer_at = item1.find(peer_read).expect("the peer read");
+        assert!(
+            own_at < peer_at,
+            "item 1 names the peer reads before this runner's read"
+        );
+        assert!(item1
+            .contains("runner that lists an entry whose `alive` is true hosts the session: stop"));
+        assert!(item1.contains("there, and keep that entry's"));
+        // Whose null key is UNKNOWN: the hosting runner's. With no live entry
+        // on any runner the key is UNKNOWN whatever the listing and the reads
+        // returned, because `/instances` cannot prove it listed every runner.
+        assert!(item1
+            .contains("its current wait's. The hosting runner's null key or `armed: false` is"));
+        assert!(item1
+            .contains("UNKNOWN, never \"no touch\": a runner names only a touch it still holds"));
+        assert!(
+            item1.contains("open. So is no live entry on any runner, whatever the listing and the")
+        );
+        assert!(item1
+            .contains("reads returned: a runner that is unreachable, missing from `/instances`"));
+        assert!(
+            item1.contains("or older than the route names none, and a read that runs out of time")
+        );
+        assert!(item1.contains("names none either. Journal `touch_key_unknown` and carry no key."));
+        assert!(!pb.contains("THIS runner hosts, read"));
+        assert!(!pb.contains("not listed here"));
+    }
+
+    /// "This device" is the host (lane item #06 part b): every runner on it,
+    /// whatever coord device identity each carries. So step 3 keeps this
+    /// device identity's fleet rows (a census-only one only when this
+    /// runner's own screen lists its session), takes the cycle's list of
+    /// runners and screens every runner's tabs, not only this runner's: a
+    /// refused port with no listening socket is journaled absent, and a
+    /// session a peer runner hosts counts only when the tenant holds a coord
+    /// row for it, its tenant UNKNOWN otherwise. The looping-agent exclusion
+    /// matches the path in a tab's transcript `cwd`, in either separator;
+    /// step 8 names the title of every input it could not read and files
+    /// those about no one session at most once a day, and step 9 journals
+    /// the three new words.
+    #[test]
+    fn the_overlord_playbook_screens_every_runner_on_this_device() {
+        let pb = OVERLORD_PLAYBOOK;
+        let (_, scope) = pb.split_once("## Scope (decision (c))").expect("scope");
+        let (scope, _) = scope.split_once("\n## ").expect("a section follows Scope");
+        assert!(scope.contains(
+            "no `overlord-info-gaps` occurrence. This device is this host: every runner"
+        ));
+        assert!(scope.contains("on it, whatever coord device identity each carries."));
+        assert!(scope.contains(
+            "Merge Shepherd, a steward loop, any tab whose working directory, the `cwd`"
+        ));
+        assert!(
+            scope.contains("of the newest user record in its transcript, lies under a runner's")
+        );
+        assert!(scope.contains("`looping-agents` directory) idles between cycles by design; the"));
+        assert!(scope.contains(
+            "runner's supervisor owns its cadence. Every runner homes its looping agents"
+        ));
+        assert!(scope
+            .contains("under its own `QONTINUI_HOME` (`~/.qontinui` by default), so match the"));
+        assert!(scope.contains(
+            "consecutive path components `runner`, `looping-agents`, `<agent id>`, with"
+        ));
+        assert!(
+            scope.contains("either separator: `runner\\looping-agents\\<agent id>` on Windows.")
+        );
+        assert!(!pb.contains("runner's `looping-agents` home) idles"));
+        let (_, step3) = pb.split_once("3. **Enumerate.**").expect("step 3");
+        let (step3, _) = step3.split_once("\n4. **").expect("step 4 follows step 3");
+        // The fleet rows kept are this device identity's: a hostname cannot
+        // place another identity's rows on this host, so a runner with its
+        // own identity is reached through its screen.
+        assert!(step3.contains(
+            "the credential), and keep the rows on this device: `isCallerDevice: true`."
+        ));
+        assert!(
+            step3.contains("The rows a runner on this host registers under its own coord device")
+        );
+        assert!(step3
+            .contains("identity read `isCallerDevice: false`, and their `deviceHostname` cannot"));
+        assert!(step3
+            .contains("place them here (two hosts can share a name), so you reach those sessions"));
+        assert!(
+            step3.contains("through that runner's screen. A kept row with `censusOnly: true` is a")
+        );
+        // A census-only row names no tenant (its device is the census
+        // poster's), so it counts only when this runner's own screen lists
+        // its session.
+        assert!(step3
+            .contains("session no coord row of your tenant names, and it names no tenant: its"));
+        assert!(step3
+            .contains("`isCallerDevice` compares your device identity with the one that posted"));
+        assert!(step3
+            .contains("the census, which is the device's primary runner, not whatever hosts the"));
+        assert!(
+            step3.contains("session. Unless this runner's own screen lists that session, classify")
+        );
+        assert!(
+            step3.contains("nothing for it and journal `tenant_unread`. List this device's other")
+        );
+        // The runners are listed once per cycle, here, whatever `reachable`
+        // reads: it is a one-second probe a loaded but live runner can miss.
+        assert!(step3.contains("runners once per cycle, here, with"));
+        assert!(step3.contains(
+            "`GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/instances`: every entry of"
+        ));
+        assert!(step3.contains(
+            "`data` with `is_self: false`, whatever its `reachable`, because that is the"
+        ));
+        assert!(step3
+            .contains("listing runner's one-second probe, which a loaded runner can miss. Phase"));
+        assert!(
+            step3.contains("4's item 1 reuses this list. Add this device's runner tabs from the")
+        );
+        assert!(step3.contains("`--json --idle-min 30` for this runner, and with"));
+        assert!(step3.contains("`--json --idle-min 30 --port <port>` for each listed runner."));
+        // A refused port is absent only when no socket listens on it: on
+        // Windows a runner whose accept queue is full refuses too, and on
+        // Linux it times out. Either is a runner that cannot be read.
+        assert!(step3.contains("Before you screen an entry listed `reachable: false`, run"));
+        assert!(step3
+            .contains("`curl -sS --max-time 10 http://127.0.0.1:<port>/health`, and screen it"));
+        assert!(
+            step3.contains("when that answers. When curl exits 7 (connection refused), read the")
+        );
+        assert!(step3
+            .contains("socket table before you call the port empty, because on Windows a runner"));
+        assert!(step3
+            .contains("whose accept queue is full refuses too. On Windows `netstat -ano -p TCP`"));
+        assert!(step3
+            .contains("lists a listening socket as a row whose local address ends in `:<port>`"));
+        assert!(step3
+            .contains("and whose foreign address is `0.0.0.0:0` (match those, never the state"));
+        assert!(step3.contains("word, which Windows localizes), and on Linux"));
+        assert!(
+            step3.contains("`ss -ltnpH 'sport = :<port>'` prints one. With no listening socket,")
+        );
+        assert!(
+            step3.contains("nothing serves that port: journal `runner_absent` with the port and")
+        );
+        assert!(step3
+            .contains("screen nothing there. A listening socket, a table you cannot read, or any"));
+        assert!(step3
+            .contains("other curl failure (on Linux a runner whose accept queue is full times"));
+        assert!(
+            step3.contains("out, exit 28) means a runner you cannot read: screen nothing there")
+        );
+        assert!(step3
+            .contains("either, and record its tab list as unread (step 8), with the holder's pid"));
+        assert!(step3.contains("when the table names one. The screen's"));
+        // A runner with its own coord device identity can act in another
+        // tenant, so a session a peer runner hosts counts only when this
+        // tenant holds a coord row for it: a fleet row that is not
+        // census-only, or the census by id, whose `has_coord_row` reads the
+        // tenant's own rows, a closed one included (a peer's stop 3). Every
+        // other reading leaves its tenant UNKNOWN, never another tenant's:
+        // a census-only row's device is the census poster's, and neither
+        // `content_withheld` value proves the tenant.
+        assert!(step3
+            .contains("runner with its own coord device identity can act in another tenant, so"));
+        assert!(
+            step3.contains("a session a runner other than this one hosts counts only when your")
+        );
+        assert!(step3.contains("tenant holds a coord row for it: the fleet read lists it (as its"));
+        assert!(step3.contains("`claudeCodeSessionId`) with `censusOnly: false`, or"));
+        assert!(
+            step3.contains("`coord_session_census` `{\"session_id\": \"<uuid>\"}` serves it with")
+        );
+        assert!(step3.contains("`has_coord_row: true`. That field reads your tenant's own"));
+        assert!(step3
+            .contains("`coord.sessions` rows, a closed one included, so a peer runner's exited"));
+        assert!(step3
+            .contains("tab can be stop 3. Otherwise the session's tenant is UNKNOWN: classify"));
+        assert!(step3
+            .contains("nothing for it and journal `tenant_unread`, even when its runner acts in"));
+        assert!(step3
+            .contains("your tenant, because nothing you read says so. A census-only fleet row"));
+        assert!(step3
+            .contains("names no tenant (above), and nor does the census's `content_withheld`:"));
+        assert!(
+            step3.contains("`true` means another tenant alone claims the session, or that coord's")
+        );
+        assert!(
+            step3.contains("claim read failed, which withholds every row, and `false` means only")
+        );
+        assert!(step3
+            .contains("that no other tenant alone claims it, so an unclaimed session may still"));
+        assert!(
+            step3.contains("be another tenant's, one its runner has not registered. A census that")
+        );
+        assert!(step3
+            .contains("serves no row for the session names no tenant either, and a census call"));
+        assert!(
+            step3.contains("that fails or reads `coord_sessions_readable: false` is also an input")
+        );
+        assert!(
+            step3.contains("you could not read (step 8). A runner the listing misses, or whose")
+        );
+        // The transcript path takes a kept row only when it is not
+        // census-only.
+        assert!(
+            step3.contains("screen fails, is not screened. Add the session of each kept row with")
+        );
+        assert!(
+            step3.contains("`censusOnly: false` that no runner tab you screened hosts but whose")
+        );
+        assert!(step3
+            .contains("transcript is here, judged by stop 1: that is the only way a session of"));
+        assert!(step3.contains("such a runner reaches you. Find a transcript the"));
+        assert!(!step3.contains("`--json --idle-min 30`):"));
+        // Step 8 names the title of every input it could not read: the
+        // brief's table has none for the tenant-wide fleet read, the
+        // listing, a tab list, a census read or a step-7 read-back. The three
+        // about no one session are filed at most once a day, record-only.
+        // Step 9 journals the three new words: `tenant_unread` among the
+        // per-session outcomes, `gap_posted` and `runner_absent` per cycle.
+        let (_, step8) = pb
+            .split_once("8. **Record every input YOU could not read.**")
+            .expect("step 8");
+        let (step8, _) = step8.split_once("\n9. **").expect("step 9 follows step 8");
+        assert!(step8.contains(
+            "could not read yourself becomes ONE `overlord-info-gaps` occurrence, under"
+        ));
+        assert!(step8.contains(
+            "- the step-3 fleet read: `fleet enumeration unreadable (/coord/sessions/fleet)`"
+        ));
+        assert!(step8.contains("(the brief's own fleet title is for one session's read);"));
+        assert!(step8.contains(
+            "- the `/instances` listing: `runner instance listing unreadable (/instances)`;"
+        ));
+        assert!(step8
+            .contains("- a runner's tab list: `runner tab list unreadable`, with that runner's"));
+        assert!(step8.contains("port in the body, and the holder's pid when step 3 read one;"));
+        assert!(step8.contains(
+            "- a step-3 census read: `session census unreadable (coord_session_census)`;"
+        ));
+        assert!(step8
+            .contains("- a step-5 transcript search or ledger read: the brief's canonical title"));
+        assert!(step8
+            .contains("- a step-7 read-back: `overlord row not read back`, with the intervention"));
+        assert!(step8.contains("A port step 3 journaled `runner_absent` files nothing. For an"));
+        assert!(
+            step8.contains("so post nothing and journal it as `gap_unposted`. The fleet read, the")
+        );
+        assert!(step8
+            .contains("`/instances` listing and a runner's tab list are about no one session,"));
+        assert!(
+            step8.contains("and each can stay unreadable for many cycles: post one only when your")
+        );
+        assert!(
+            step8.contains("journal holds no `gap_posted` for its title (and, for a tab list, its")
+        );
+        assert!(
+            step8.contains("port) from the last 24 hours, and journal `gap_posted` with the title")
+        );
+        assert!(step8.contains("(and the port) when you post. Post it with the resource key"));
+        assert!(step8
+            .contains("`overlord-gap:overlord-info-gaps` alone and no `target_session:` line,"));
+        assert!(step8
+            .contains("because it names no session; the brief's plan bar counts distinct target"));
+        assert!(step8
+            .contains("sessions, so these titles are record-only for it. An out-of-scope session"));
+        assert!(step8
+            .contains("Nor is a `tenant_unread` session, unless its census read failed or read"));
+        assert!(step8.contains("`coord_sessions_readable: false`."));
+        assert!(!pb.contains("(the fleet read, the runner's tab list,"));
+        let (_, step9) = pb.split_once("9. **Journal the cycle**").expect("step 9");
+        let (step9, _) = step9.split_once("\n## ").expect("a section follows step 9");
+        assert!(step9
+            .contains("`out_of_scope` / `tenant_unread` / `bridged` / `not_stopped` / `failed` /"));
+        assert!(step9.contains("and session, each `gap_posted` with its title (and port), each"));
+        assert!(step9.contains("`runner_absent` with its port, and each Phase 4 entry"));
+    }
+
+    /// Item 5 cites the chain's root (lane item #06 part a), so coord's
+    /// intervention arm can admit a touch recorded under another coord device
+    /// identity for that session. Under a chain that does not authorize,
+    /// coord answers every key not recorded under the caller's coord device
+    /// identity with `intervention_not_authorizing`, so that answer moves on
+    /// to the next key too, as `touch_not_found` does.
+    #[test]
+    fn the_overlord_playbook_item_5_cites_the_chain_root() {
+        let pb = OVERLORD_PLAYBOOK;
+        let (_, item5) = pb
+            .split_once("5. **Absorb a resolved stop, once.**")
+            .expect("item 5");
+        let (item5, _) = item5
+            .split_once("\nEach write on a chain")
+            .expect("the write rules follow item 5");
+        assert!(item5.contains(
+            "`{\"idempotency_key\": \"<touch key>\", \"intervention_id\": \"<the chain's intervention id>\", \"reason_code\": \"<that reason>\", \"policy_authorized\": \"no\"}`"
+        ));
+        assert!(!pb.contains(
+            "`{\"idempotency_key\": \"<touch key>\", \"reason_code\": \"<that reason>\""
+        ));
+        assert!(
+            item5.contains("`touch_not_found` or `intervention_not_authorizing` (nothing emits")
+        );
+        assert!(
+            item5.contains("answers every key not recorded under your coord device identity with")
+        );
+        assert!(item5.contains("`intervention_not_authorizing`, a key it cannot find included). A"));
+        assert!(item5
+            .contains("chain authorizes when your own coord device identity recorded its root"));
+        assert!(item5.contains("and one of its rows is class `A`."));
+        assert!(
+            item5.contains("The chain's intervention id is the one step 6's run returned for its")
+        );
+        assert!(item5.contains("the first id item 2 journals with `queued`"));
+        assert!(
+            item5.contains("also admits a touch recorded under another coord device identity for")
+        );
+        assert!(
+            item5.contains("that chain's session (a runner started with its own `QONTINUI_HOME`")
+        );
+        assert!(
+            item5.contains("carries its own; by default every runner on this device shares one);")
+        );
+        assert!(
+            item5.contains("one recorded under your own coord device identity classifies with or")
+        );
     }
 
     /// The contract lines Phase 3 writes down, each one a behaviour the

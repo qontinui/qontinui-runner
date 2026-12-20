@@ -2438,3 +2438,56 @@ mod debug_errors_tests {
         assert!(scan_source_errors(&dir.path().join("absent.log"), "app", None).is_none());
     }
 }
+
+#[cfg(test)]
+mod overlord_playbook_instances_tests {
+    use super::{ApiResponse, ApiState, Arc, DiscoveredInstance, Json, State};
+    use qontinui_runner_lib::looping_agent::playbook::OVERLORD_PLAYBOOK;
+
+    /// The overlord's playbook lists this device's other runners by a path
+    /// that a `.route(...)` call in this crate registers: a rename on either
+    /// side fails here.
+    #[test]
+    fn the_runner_listing_path_is_the_one_the_overlord_playbook_names() {
+        let path = "/instances";
+        let registered = crate::mcp::relay_path_policy::tests::registered_routes();
+        assert!(
+            registered.contains(&("GET".to_string(), path.to_string())),
+            "GET {path} is not registered"
+        );
+        assert!(OVERLORD_PLAYBOOK
+            .contains("`GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/instances`"));
+    }
+
+    /// The playbook reads each listed runner's `port`, `is_self` and
+    /// `reachable` from the listing's `data`. `get_instances` must answer an
+    /// `ApiResponse` of `DiscoveredInstance`s, or this fails to compile; a
+    /// serde rename of a field it serves fails the asserts, rather than
+    /// leaving the overlord to screen only its own runner.
+    #[test]
+    fn the_runner_listing_serves_the_fields_the_overlord_playbook_reads() {
+        fn answers<F, Fut>(_: F)
+        where
+            F: Fn(State<Arc<ApiState>>) -> Fut,
+            Fut: std::future::Future<Output = Json<ApiResponse<Vec<DiscoveredInstance>>>>,
+        {
+        }
+        answers(super::get_instances);
+        let listing = ApiResponse::success(vec![DiscoveredInstance {
+            name: None,
+            port: 9877,
+            is_self: false,
+            reachable: false,
+            spawn_placement: None,
+        }]);
+        let served = serde_json::to_value(&listing).expect("the listing serializes");
+        let entry = &served["data"][0];
+        assert_eq!(entry["port"], serde_json::json!(9877));
+        assert_eq!(entry["is_self"], serde_json::json!(false));
+        assert_eq!(entry["reachable"], serde_json::json!(false));
+        assert!(
+            OVERLORD_PLAYBOOK.contains("`data` with `is_self: false`, whatever its `reachable`")
+        );
+        assert!(OVERLORD_PLAYBOOK.contains("<that entry's port>"));
+    }
+}

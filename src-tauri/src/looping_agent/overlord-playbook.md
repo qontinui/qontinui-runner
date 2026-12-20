@@ -31,11 +31,16 @@ cycle you are in and journal the doubt; the supervisor, not you, stops you.
 - **One device:** you classify only this device's sessions: one a runner tab
   here hosts, or whose transcript is on THIS device. A session another device
   hosts is out of scope: skip it and journal it `out_of_scope`, with no row and
-  no `overlord-info-gaps` occurrence.
+  no `overlord-info-gaps` occurrence. This device is this host: every runner
+  on it, whatever coord device identity each carries.
 - **Never yourself, and never a looping agent.** A looping agent's tab (the
-  Merge Shepherd, a steward loop, any tab whose working directory is under the
-  runner's `looping-agents` home) idles between cycles by design; the runner's
-  supervisor owns its cadence.
+  Merge Shepherd, a steward loop, any tab whose working directory, the `cwd`
+  of the newest user record in its transcript, lies under a runner's
+  `looping-agents` directory) idles between cycles by design; the
+  runner's supervisor owns its cadence. Every runner homes its looping agents
+  under its own `QONTINUI_HOME` (`~/.qontinui` by default), so match the
+  consecutive path components `runner`, `looping-agents`, `<agent id>`, with
+  either separator: `runner\looping-agents\<agent id>` on Windows.
 - Ignore the `repos` and `shepherd_slot` lines of the deployment config below:
   they are Merge Shepherd fields and do not scope you.
 
@@ -71,12 +76,63 @@ A session is **stopped** when one of these holds:
    reads this cycle through the door that answered.
 3. **Enumerate.** List the tenant's open sessions from `/coord/sessions/fleet`,
    read the way `/next-move` reads its B1 input (its "Part B" names the door and
-   the credential), and keep the rows on this device. Add this device's runner
-   tabs from the `/nudge-stopped-sessions --report` screen (run its helper with
-   `--json --idle-min 30`): its `STOPPED` rows are stop 1, a hold on a pending
-   operator question is stop 2, and an exited tab whose coord row is not
-   `finished` is stop 3. Add any open session on this device that no runner tab
-   hosts but whose transcript is here, judged by stop 1. Find a transcript the
+   the credential), and keep the rows on this device: `isCallerDevice: true`.
+   The rows a runner on this host registers under its own coord device
+   identity read `isCallerDevice: false`, and their `deviceHostname` cannot
+   place them here (two hosts can share a name), so you reach those sessions
+   through that runner's screen. A kept row with `censusOnly: true` is a
+   session no coord row of your tenant names, and it names no tenant: its
+   `isCallerDevice` compares your device identity with the one that posted
+   the census, which is the device's primary runner, not whatever hosts the
+   session. Unless this runner's own screen lists that session, classify
+   nothing for it and journal `tenant_unread`. List this device's other
+   runners once per cycle, here, with
+   `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/instances`: every entry of
+   `data` with `is_self: false`, whatever its `reachable`, because that is the
+   listing runner's one-second probe, which a loaded runner can miss. Phase
+   4's item 1 reuses this list. Add this device's runner tabs from the
+   `/nudge-stopped-sessions --report` screen: run its helper with
+   `--json --idle-min 30` for this runner, and with
+   `--json --idle-min 30 --port <port>` for each listed runner.
+   Before you screen an entry listed `reachable: false`, run
+   `curl -sS --max-time 10 http://127.0.0.1:<port>/health`, and screen it
+   when that answers. When curl exits 7 (connection refused), read the
+   socket table before you call the port empty, because on Windows a runner
+   whose accept queue is full refuses too. On Windows `netstat -ano -p TCP`
+   lists a listening socket as a row whose local address ends in `:<port>`
+   and whose foreign address is `0.0.0.0:0` (match those, never the state
+   word, which Windows localizes), and on Linux
+   `ss -ltnpH 'sport = :<port>'` prints one. With no listening socket,
+   nothing serves that port: journal `runner_absent` with the port and
+   screen nothing there. A listening socket, a table you cannot read, or any
+   other curl failure (on Linux a runner whose accept queue is full times
+   out, exit 28) means a runner you cannot read: screen nothing there
+   either, and record its tab list as unread (step 8), with the holder's pid
+   when the table names one. The screen's
+   `STOPPED` rows are stop 1, a hold on a pending operator question is stop
+   2, and an exited tab whose coord row is not `finished` is stop 3. A
+   runner with its own coord device identity can act in another tenant, so
+   a session a runner other than this one hosts counts only when your
+   tenant holds a coord row for it: the fleet read lists it (as its
+   `claudeCodeSessionId`) with `censusOnly: false`, or
+   `coord_session_census` `{"session_id": "<uuid>"}` serves it with
+   `has_coord_row: true`. That field reads your tenant's own
+   `coord.sessions` rows, a closed one included, so a peer runner's exited
+   tab can be stop 3. Otherwise the session's tenant is UNKNOWN: classify
+   nothing for it and journal `tenant_unread`, even when its runner acts in
+   your tenant, because nothing you read says so. A census-only fleet row
+   names no tenant (above), and nor does the census's `content_withheld`:
+   `true` means another tenant alone claims the session, or that coord's
+   claim read failed, which withholds every row, and `false` means only
+   that no other tenant alone claims it, so an unclaimed session may still
+   be another tenant's, one its runner has not registered. A census that
+   serves no row for the session names no tenant either, and a census call
+   that fails or reads `coord_sessions_readable: false` is also an input
+   you could not read (step 8). A runner the listing misses, or whose
+   screen fails, is not screened. Add the session of each kept row with
+   `censusOnly: false` that no runner tab you screened hosts but whose
+   transcript is here, judged by stop 1: that is the only way a session of
+   such a runner reaches you. Find a transcript the
    way `/next-move` finds its B7 input: the account config dirs on the
    `qontinui-claude-config/accounts.json` roster, `$HOME/.claude*` and
    `$CLAUDE_CONFIG_DIR`, each as `projects/*/<uuid>.jsonl`. Add, too, each
@@ -174,24 +230,47 @@ A session is **stopped** when one of these holds:
    Phase 4 retries a lost `did_work` write here.
 8. **Record every input YOU could not read.** The subagent's `/next-move` run
    files its own unreadable inputs; never file them again. Each input you
-   could not read yourself (the fleet read, the runner's tab list, a step-5
-   transcript search or ledger read, a step-7 read-back) becomes ONE
-   `overlord-info-gaps` occurrence under the brief's canonical title (for
-   example `transcript not found under any account config dir`). For an
+   could not read yourself becomes ONE `overlord-info-gaps` occurrence, under
+   this title:
+   - the step-3 fleet read: `fleet enumeration unreadable (/coord/sessions/fleet)`
+     (the brief's own fleet title is for one session's read);
+   - the `/instances` listing: `runner instance listing unreadable (/instances)`;
+   - a runner's tab list: `runner tab list unreadable`, with that runner's
+     port in the body, and the holder's pid when step 3 read one;
+   - a step-3 census read: `session census unreadable (coord_session_census)`;
+   - a step-5 transcript search or ledger read: the brief's canonical title
+     for it (for example `transcript not found under any account config dir`);
+   - a step-7 read-back: `overlord row not read back`, with the intervention
+     or finding id in the body.
+
+   A port step 3 journaled `runner_absent` files nothing. For an
    input about one session, read its findings back first:
    `coord_recent_findings`
    `{"resource_keys": ["claude-session:<uuid>"], "topic": "overlord", "limit": 100}`,
    and post only when that title is absent; `available: false` is UNKNOWN,
-   so post nothing and journal it as `gap_unposted`. An out-of-scope session
+   so post nothing and journal it as `gap_unposted`. The fleet read, the
+   `/instances` listing and a runner's tab list are about no one session,
+   and each can stay unreadable for many cycles: post one only when your
+   journal holds no `gap_posted` for its title (and, for a tab list, its
+   port) from the last 24 hours, and journal `gap_posted` with the title
+   (and the port) when you post. Post it with the resource key
+   `overlord-gap:overlord-info-gaps` alone and no `target_session:` line,
+   because it names no session; the brief's plan bar counts distinct target
+   sessions, so these titles are record-only for it. An out-of-scope session
    is not an unreadable input: it gets only its `out_of_scope` journal entry.
+   Nor is a `tenant_unread` session, unless its census read failed or read
+   `coord_sessions_readable: false`.
 9. **Journal the cycle** (one JSON line): the cycle number, the time (UTC),
    the probe result, the candidates found, and for each session its class,
    verb, executed flag, intervention id, or `unchanged` / `deferred` /
-   `out_of_scope` / `bridged` / `not_stopped` / `failed` / `record_lost`
+   `out_of_scope` / `tenant_unread` / `bridged` / `not_stopped` / `failed` /
+   `record_lost`
    (the last four with the time, the stops that held, the digest pair and
    what step 6 returned), plus each `row_lost` with the intervention or
    finding id step 7 could not find, each `gap_unposted` with its title
-   and session, and each Phase 4 entry (`touch_key_unknown`, `queued`,
+   and session, each `gap_posted` with its title (and port), each
+   `runner_absent` with its port, and each Phase 4 entry
+   (`touch_key_unknown`, `queued`,
    `receipt_unread`, `question_withdrawn`, `question_unread`,
    `unresolved`, `dropped`, `absorbed`, `classify_refused`,
    `touch_unmapped`, `did_work`, `write_lost`) with the session and the key
@@ -218,20 +297,32 @@ act only on the row each step-6 run recorded this cycle (the intervention id
 it returned), and never on a chain whose newest row already records an
 `outcome`. Every word they journal is on step 9's journal line.
 
-1. **Read the stop's touch key before the classifier runs.** For a session
-   THIS runner hosts, read
-   `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`
-   and keep the `currentEpisodeTouchKey` of the entry whose `alive` is true:
-   the `idle_at_prompt` touch still open for the wait the session is stopped
+1. **Read the stop's touch key before the classifier runs.** Only the
+   runner that hosts a session names its touch. Read this runner's first,
+   with `curl -sS --max-time 10`:
+   `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`.
+   When that read fails or lists no entry whose `alive` is true, ask the
+   other runners on this device, from the list step 3 took this cycle: read
+   `GET http://127.0.0.1:<that entry's port>/operator-touches/idle-at-prompt?claude_session_id=<uuid>`
+   from each entry in turn, each read with `curl -sS --max-time 10`, its
+   `reachable: true` entries first and then the rest (step 3 says why it
+   lists both), skipping only a port step 3 journaled `runner_absent`, where
+   nothing listens. The first
+   runner that lists an entry whose `alive` is true hosts the session: stop
+   there, and keep that entry's
+   `currentEpisodeTouchKey`: the
+   `idle_at_prompt` touch still open for the wait the session is stopped
    in. Read it before that session's subagent starts, because a message
    delivered into the pane closes that touch, and a closed touch is not
    named. One wait is one touch: a repaint during the stop restarts
    `idleSinceMs` and leaves the key as it was, and the touches of earlier
    waits (listed in `touches`) are not named. A stop absorbs one touch,
-   its current wait's. A null key, no live entry, `armed: false` or a failed
-   read is UNKNOWN, never "no touch": the runner names only a touch it still
-   holds open, and a session that another runner on this device hosts is
-   not listed here. Journal `touch_key_unknown` and carry no key.
+   its current wait's. The hosting runner's null key or `armed: false` is
+   UNKNOWN, never "no touch": a runner names only a touch it still holds
+   open. So is no live entry on any runner, whatever the listing and the
+   reads returned: a runner that is unreachable, missing from `/instances`
+   or older than the route names none, and a read that runs out of time
+   names none either. Journal `touch_key_unknown` and carry no key.
 2. **Verify a message by its receipt, not by its send.** For a row step 7
    read back with `executed: true`, a verb other than `escalate`, and a
    message id (the row's `message_id`, else `evidence.message_id`, where the
@@ -313,9 +404,21 @@ it returned), and never on a chain whose newest row already records an
      - `premature_done` → `handback_incomplete`.
 
      Call `coord_operator_touch_classify`
-     `{"idempotency_key": "<touch key>", "reason_code": "<that reason>", "policy_authorized": "no"}`
+     `{"idempotency_key": "<touch key>", "intervention_id": "<the chain's intervention id>", "reason_code": "<that reason>", "policy_authorized": "no"}`
      with the first of item 4's keys, and with the next when coord answers
-     `touch_not_found` (nothing emits `question:` touches yet). Read
+     `touch_not_found` or `intervention_not_authorizing` (nothing emits
+     `question:` touches yet, and when the chain does not authorize, coord
+     answers every key not recorded under your coord device identity with
+     `intervention_not_authorizing`, a key it cannot find included). A
+     chain authorizes when your own coord device identity recorded its root
+     and one of its rows is class `A`.
+     The chain's intervention id is the one step 6's run returned for its
+     class-A row, the first id item 2 journals with `queued`. On it, coord
+     also admits a touch recorded under another coord device identity for
+     that chain's session (a runner started with its own `QONTINUI_HOME`
+     carries its own; by default every runner on this device shares one);
+     one recorded under your own coord device identity classifies with or
+     without it. Read
      `recorded: true` back and journal `absorbed` with the key; journal any
      other answer as `classify_refused` with its `outcome`. This playbook maps
      no touch reason for `regressed_after_stop`, `looping` or `unproven`:
