@@ -637,6 +637,74 @@ mod tests {
         assert_eq!(ranked(&store, "term-1"), "resume-x");
     }
 
+    /// Plan 2026-11-27-in-tab-resume-leaves-the-tab-record-on-its-startup-id,
+    /// Phase 3: the whole sequence across a runner restart. The pane starts on
+    /// P, an in-tab `/resume` moves its provider row to X, one tick adopts X,
+    /// the store compacts (so the snapshot holds both rows and their stamps),
+    /// the liveness poll touches P again (a WAL delta over that snapshot), and
+    /// the runner stops. A NEW store opened over the same file (snapshot read
+    /// plus WAL replay) must restore X; the boot repair must then close P as a
+    /// superseded reuse, leave X open, and restore must still name X.
+    ///
+    /// The startup id sorts ABOVE the resumed id, so the id tiebreak in the
+    /// dedupe and the repair works against the expected answer.
+    ///
+    /// Mutation: skip the adoption tick -> the reloaded store holds only P and
+    /// the first restore assertion reddens; drop the `last_session_start_at`
+    /// term from `open_authority_key` -> the touched P wins and it reddens.
+    #[test]
+    fn an_adopted_resume_survives_a_restart_and_restores_the_resumed_id() {
+        const P: &str = "restart-z-startup";
+        const X: &str = "restart-x";
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        {
+            let store = SessionLifecycleStore::open(&path).unwrap();
+            open_pane_row(&store, P, "term-1");
+            // Millisecond stamps: keep the adoption's stamp strictly after P's.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let rows = ProviderRows::from_pairs([valid("term-1", X, ROOT_B)]);
+            let adopted = tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
+            assert_eq!(adopted.len(), 1, "{adopted:?}");
+            store.compact();
+            assert!(path.exists(), "the compaction wrote a snapshot");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            store.touch(P);
+        }
+
+        let reloaded = SessionLifecycleStore::open(&path).unwrap();
+        let restored = |s: &SessionLifecycleStore| -> Vec<String> {
+            s.restorable_records(None, true)
+                .into_iter()
+                .map(|r| r.claude_session_id)
+                .collect()
+        };
+        let p = reloaded.get(P).unwrap();
+        let x = reloaded.get(X).unwrap();
+        assert!(
+            p.last_seen_at > x.last_seen_at,
+            "the replayed touch made P newer"
+        );
+        assert!(x.last_session_start_at > p.last_session_start_at);
+        assert_eq!(
+            restored(&reloaded),
+            vec![X.to_string()],
+            "the restart restores the resumed id, not the pane's startup id"
+        );
+        assert_eq!(x.terminal_id, "term-1");
+        assert_eq!(x.page_id, "page-2", "the pane's layout survived the reload");
+
+        assert_eq!(reloaded.repair_terminal_id_collisions(), 1);
+        assert_eq!(reloaded.get(X).unwrap().state, "open");
+        let p = reloaded.get(P).unwrap();
+        assert_eq!(p.state, "closed");
+        assert_eq!(
+            p.close_reason.as_deref(),
+            Some(crate::session::session_lifecycle_store::CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE)
+        );
+        assert_eq!(restored(&reloaded), vec![X.to_string()]);
+    }
+
     /// Own pane only: a valid row on term-2 is adopted onto term-2 (whose own
     /// ranked row it disagrees with) and says nothing about term-1.
     #[test]
