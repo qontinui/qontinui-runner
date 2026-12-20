@@ -2780,6 +2780,10 @@ async fn spawn_looping_agent_terminal(
         Some(format!("looping-agent:{}", def.id)),
         def.repos.first().cloned(),
     );
+    // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+    // session-load, Phase 4): the instant before the terminal exists. Taken
+    // before the off-worker create closure; the stamp below runs after it.
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
     let created = crate::spawn_off_worker::run_terminal_create_off_worker(move || {
         crate::commands::terminal::create_tracked_terminal_session_backend(
             &tm,
@@ -2816,6 +2820,19 @@ async fn spawn_looping_agent_terminal(
     // No PTY opened (that CRITICAL refusal among the causes): give the gate's
     // slot back, so the next unattended spawn is not paced behind it.
     let (terminal_id, _coord_session) = created.inspect_err(|_| unattended_slot.refund())?;
+    // Run ledger: a looping agent's (re)launch; the agent's name is its kind.
+    crate::session::run_record_emitter::stamp_spawn_facts(
+        app,
+        &terminal_id,
+        crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::LoopingAgent,
+        )
+        .spawn_kind("looping_agent")
+        .skill(crate::session::run_record_emitter::valid_first_command(
+            &def.name,
+        )),
+        spawn_since,
+    );
     Ok((terminal_id, pinned_session_id))
 }
 
