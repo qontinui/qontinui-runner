@@ -66,7 +66,7 @@ impl SessionLifecycleStore {
         let rec = normalize_open_record(rec);
         let id = rec.claude_session_id.clone();
         let terminal_id = rec.terminal_id.clone();
-        let (merged, superseded) = {
+        let (merged, superseded, run_began, run_ends) = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
                 Err(e) => {
@@ -85,14 +85,19 @@ impl SessionLifecycleStore {
                 }
             }
             let now = Utc::now().timestamp_millis();
-            let (_, superseded) = record_open_into_map(&mut m, rec);
-            let merged = match m.get_mut(&id) {
+            let (_, superseded, opened_run_began, run_ends) = record_open_into_map(&mut m, rec);
+            let (merged, run_began) = match m.get_mut(&id) {
                 Some(entry) => {
                     if entry.confirmed_at.is_none() {
                         entry.confirmed_at = Some(now);
                     }
                     entry.last_session_start_at = Some(now);
-                    entry.clone()
+                    // Confirmation is what makes an open record a run (as in
+                    // `confirm_session`); the merge above may already have
+                    // claimed its start when `rec` arrived confirmed.
+                    begin_run_if_due(entry);
+                    let began = claim_start(entry, false) || opened_run_began;
+                    (entry.clone(), began)
                 }
                 // record_open_into_map inserts the row it merges.
                 None => return OpenConfirmed::Unavailable,
@@ -104,8 +109,14 @@ impl SessionLifecycleStore {
                 hooks.1.insert(id.clone(), seq);
             }
             self.persist_open(m, &merged, &superseded);
-            (merged, superseded)
+            (merged, superseded, run_began, run_ends)
         };
+        // Run ledger — the superseded tenants' runs end before this one
+        // starts, as in `record_open`.
+        self.emit_run_ends(run_ends.iter());
+        if run_began {
+            self.emit_run(&merged, RunEvent::Start);
+        }
         self.snapshot_change(std::iter::once(merged.clone()).chain(superseded));
         self.mirror_restore_record(&merged);
         OpenConfirmed::Written(Box::new(merged))
@@ -192,6 +203,8 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
             resume_flags: None,
         }
