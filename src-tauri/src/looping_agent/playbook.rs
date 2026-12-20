@@ -428,7 +428,7 @@ mod tests {
         let peer_read = "`GET http://127.0.0.1:<that entry's port>/operator-touches/idle-at-prompt?claude_session_id=<uuid>`";
         assert!(item1
             .contains("runner that hosts a session names its touch. Read this runner's first,"));
-        assert!(item1.contains("with `curl -sS --max-time 10`:"));
+        assert!(item1.contains("with `curl -sS --max-time 20`:"));
         assert!(
             item1.contains("When that read fails or lists no entry whose `alive` is true, ask the")
         );
@@ -438,7 +438,7 @@ mod tests {
             .contains("other runners on this device, from the list step 3 took this cycle: read"));
         assert!(item1.contains(peer_read));
         assert!(
-            item1.contains("from each entry in turn, each read with `curl -sS --max-time 10`, its")
+            item1.contains("from each entry in turn, each read with `curl -sS --max-time 20`, its")
         );
         assert!(
             item1.contains("`reachable: true` entries first and then the rest (step 3 says why it")
@@ -486,8 +486,8 @@ mod tests {
     /// row for it, its tenant UNKNOWN otherwise. The looping-agent exclusion
     /// matches the path in a tab's transcript `cwd`, in either separator;
     /// step 8 names the title of every input it could not read and files
-    /// those about no one session at most once a day, and step 9 journals
-    /// the three new words.
+    /// those about no one session at most once a day and once a cycle,
+    /// and step 9 journals the three new words.
     #[test]
     fn the_overlord_playbook_screens_every_runner_on_this_device() {
         let pb = OVERLORD_PLAYBOOK;
@@ -552,27 +552,83 @@ mod tests {
         // The runners are listed once per cycle, here, whatever `reachable`
         // reads: it is a one-second probe a loaded but live runner can miss.
         assert!(step3.contains("runners once per cycle, here, with"));
-        assert!(step3.contains(
-            "`GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/instances`: every entry of"
-        ));
+        assert!(step3
+            .contains("`GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/instances`, which probes"));
         assert!(step3.contains(
             "`data` with `is_self: false`, whatever its `reachable`, because that is the"
         ));
         assert!(step3
             .contains("listing runner's one-second probe, which a loaded runner can miss. Phase"));
+        // Every read of another runner is bounded above the 10120 ms
+        // `/health` tail a loaded box has shown, and the listing, which
+        // probes each instance it lists in turn, at 60 s.
+        assert!(step3.contains("runners once per cycle, here, with `curl -sS --max-time 60` on"));
+        assert!(step3
+            .contains("each instance it lists in turn, for up to a second each, so it is slower"));
+        assert!(!OVERLORD_PLAYBOOK.contains("--max-time 10`"));
+        assert!(!OVERLORD_PLAYBOOK.contains("--max-time 10 "));
+        // Every `--max-time <n>` in the playbook clears that tail.
+        let bounds: Vec<u64> = OVERLORD_PLAYBOOK
+            .split("--max-time ")
+            .skip(1)
+            .map(|rest| {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().expect("a --max-time with no number")
+            })
+            .collect();
+        assert!(bounds.len() >= 6, "curl bounds went missing: {bounds:?}");
         assert!(
-            step3.contains("4's item 1 reuses this list. Add this device's runner tabs from the")
+            bounds.iter().all(|&n| n >= 20),
+            "a curl bound under 20 s: {bounds:?}"
         );
-        assert!(step3.contains("`--json --idle-min 30` for this runner, and with"));
-        assert!(step3.contains("`--json --idle-min 30 --port <port>` for each listed runner."));
+        // No curl command spells a bound another way: neither
+        // `--max-time=<n>` nor a short `-m`, alone (`-m 5`, `-m5`) or in a
+        // cluster (`-sSm 5`). A command runs to the end of its code span.
+        for rest in OVERLORD_PLAYBOOK.split("curl ").skip(1) {
+            let command = rest.split('`').next().unwrap_or_default();
+            for option in command.split_whitespace() {
+                let spelled = if option.starts_with("--") {
+                    option.starts_with("--max-time=")
+                } else {
+                    option.starts_with('-') && option.contains('m')
+                };
+                assert!(!spelled, "a curl bound spelled {option}: {command}");
+            }
+        }
+        // Item 1 and Phase 6 reuse the list, and a walk batched into one Bash
+        // call keeps that call alive past the sum of its bounds.
+        assert!(step3
+            .contains("4's item 1 and Phase 6's close request reuse this list. Give each read of"));
+        assert!(step3
+            .contains("another runner its own Bash call, or give a call that batches several a"));
+        assert!(step3
+            .contains("timeout above the sum of their bounds (a Bash call's default is 120 s)."));
+        assert!(
+            step3.contains("Probe each entry listed `reachable: false` before you screen it: run")
+        );
+        assert!(!step3.contains("4's item 1 reuses this list."));
         // A refused port is absent only when no socket listens on it: on
         // Windows a runner whose accept queue is full refuses too, and on
         // Linux it times out. Either is a runner that cannot be read.
-        assert!(step3.contains("Before you screen an entry listed `reachable: false`, run"));
         assert!(step3
-            .contains("`curl -sS --max-time 10 http://127.0.0.1:<port>/health`, and screen it"));
+            .contains("`curl -sS --max-time 20 http://127.0.0.1:<port>/health`, and screen it"));
+        assert!(step3
+            .contains("when that answers. When that curl exits 7 (connection refused), read the"));
+        assert!(!step3.contains("Before you screen an entry listed `reachable: false`, run"));
+        // The screen comes after the probe that decides which runners it covers.
+        let probe_at = step3
+            .find("Probe each entry listed `reachable: false`")
+            .expect("the probe");
+        let screen_at = step3
+            .find("when the table names one. Then add this device's runner tabs from the")
+            .expect("the screen");
         assert!(
-            step3.contains("when that answers. When curl exits 7 (connection refused), read the")
+            probe_at < screen_at,
+            "step 3 names the screen before the probe that gates it"
+        );
+        assert!(step3.contains("`--json --idle-min 30` for this runner, and with"));
+        assert!(
+            step3.contains("`--json --idle-min 30 --port <port>` for each listed runner left to")
         );
         assert!(step3
             .contains("socket table before you call the port empty, because on Windows a runner"));
@@ -598,7 +654,18 @@ mod tests {
         );
         assert!(step3
             .contains("either, and record its tab list as unread (step 8), with the holder's pid"));
-        assert!(step3.contains("when the table names one. The screen's"));
+        // The screen helper's sentence sits between the probe paragraph
+        // (whose end `screen_at` pins above) and the screen's rows.
+        assert!(step3.contains(
+            "   screen. A run's own reads of the runner, coord, git and GitHub grow with"
+        ));
+        assert!(step3.contains(
+            "the tabs it screens, so no sum of bounds caps it: give each run its own\n   Bash call with the Bash tool's 600000 ms ceiling, and read a run that"
+        ));
+        assert!(step3.contains(
+            "ends without its JSON as that runner's tab list unread (step 8). The screen's\n   `STOPPED` rows are stop 1,"
+        ));
+        assert!(!step3.contains("when the table names one. The screen's"));
         // A runner with its own coord device identity can act in another
         // tenant, so a session a peer runner hosts counts only when this
         // tenant holds a coord row for it: a fleet row that is not
@@ -661,8 +728,9 @@ mod tests {
         assert!(!step3.contains("`--json --idle-min 30`):"));
         // Step 8 names the title of every input it could not read: the
         // brief's table has none for the tenant-wide fleet read, the
-        // listing, a tab list, a census read or a step-7 read-back. The three
-        // about no one session are filed at most once a day, record-only.
+        // listing, a tab list, a touch list, a census read or a step-7
+        // read-back. The four about no one session are filed at most once a
+        // day and once a cycle, record-only.
         // Step 9 journals the three new words: `tenant_unread` among the
         // per-session outcomes, `gap_posted` and `runner_absent` per cycle.
         let (_, step8) = pb
@@ -682,6 +750,13 @@ mod tests {
         assert!(step8
             .contains("- a runner's tab list: `runner tab list unreadable`, with that runner's"));
         assert!(step8.contains("port in the body, and the holder's pid when step 3 read one;"));
+        assert!(step8
+            .contains("- an idle-at-prompt read of Phase 4's item 1 or Phase 6 that returned no"));
+        assert!(
+            step8.contains("2xx with its list: `runner touch list unreadable`, with that runner's")
+        );
+        assert!(step8
+            .contains("port in the body and not the session it asked for, because it is about"));
         assert!(step8.contains(
             "- a step-3 census read: `session census unreadable (coord_session_census)`;"
         ));
@@ -694,17 +769,16 @@ mod tests {
             step8.contains("so post nothing and journal it as `gap_unposted`. The fleet read, the")
         );
         assert!(step8
-            .contains("`/instances` listing and a runner's tab list are about no one session,"));
+            .contains("`/instances` listing and a runner's tab and touch lists are about no one"));
         assert!(
-            step8.contains("and each can stay unreadable for many cycles: post one only when your")
+            step8.contains("session, and each can stay unreadable for many cycles: post one only")
         );
-        assert!(
-            step8.contains("journal holds no `gap_posted` for its title (and, for a tab list, its")
-        );
-        assert!(
-            step8.contains("port) from the last 24 hours, and journal `gap_posted` with the title")
-        );
-        assert!(step8.contains("(and the port) when you post. Post it with the resource key"));
+        assert!(step8.contains("when your journal holds no `gap_posted` for its title (and, for a"));
+        assert!(step8
+            .contains("runner's list, its port) from the last 24 hours and you have not posted"));
+        assert!(step8.contains(
+            "it this cycle, and journal `gap_posted` with the title (and the port)\n   when you post. Post it with the resource key"
+        ));
         assert!(step8
             .contains("`overlord-gap:overlord-info-gaps` alone and no `target_session:` line,"));
         assert!(step8
@@ -881,9 +955,58 @@ mod tests {
         assert!(pb.contains("executed `finish+close` entries that"));
         assert!(pb.contains("have no `close_judged` yet"));
         assert!(pb.contains("the first later cycle that starts at least 10 minutes"));
-        assert!(pb.contains("answers `not_a_candidate` and hurries nothing"));
+        assert!(pb.contains(
+            "that finished it, or, after a `close_unread`, in the next cycle. The grace"
+        ));
+        assert!(pb.contains(
+            "counts from the finish, so an earlier request answers `not_a_candidate`\n  and hurries nothing."
+        ));
         assert!(!pb.contains("in a LATER cycle than the one whose"));
-        assert!(pb.contains("the `terminalId` of the entry whose `alive` is true"));
+        // The close goes to the runner that hosts the pane, found by item 1's
+        // walk: its order, its skip and its bound. No live entry on any runner
+        // is `no_terminal` only when every read answered; an unread runner
+        // keeps the candidate, for at most three cycles.
+        assert!(pb
+            .contains("Take the terminal id from the runner that hosts the pane. Find it the way"));
+        assert!(pb.contains("Phase 4's item 1 does, over the list step 3 took this cycle: read"));
+        assert!(pb.contains(
+            "first, then the same route on the other runners in item 1's order,\n  skipping a port step 3 journaled `runner_absent`, each read with\n  `curl -sS --max-time 20`. The first runner that lists an entry whose"
+        ));
+        assert!(
+            pb.contains("`alive` is true hosts the pane, and that entry's `terminalId` is the id.")
+        );
+        assert!(
+            pb.contains("With no such entry on any runner, request nothing. A read answered only")
+        );
+        assert!(pb
+            .contains("when it returned a 2xx with its list: any other status (a 404 whose error"));
+        assert!(
+            pb.contains("begins `No route for`, from a runner older than the route, included), a")
+        );
+        assert!(pb
+            .contains("timeout or a failed connection did not. When the listing and every one of"));
+        assert!(pb.contains(
+            "those reads answered, no runner you can read hosts the pane: journal\n  `close_judged` with `no_terminal`. A runner the listing misses may still"
+        ));
+        assert!(
+            pb.contains("host it, and its own arm closes the pane on the terms a request would.")
+        );
+        assert!(pb.contains(
+            "Otherwise the pane may sit on a runner you could not read (UNKNOWN): journal\n  `close_unread` with the ports you could not read (`listing` when the"
+        ));
+        assert!(
+            pb.contains("listing failed), keep the candidate, and look again next cycle. Sending")
+        );
+        assert!(
+            pb.contains("no request is not a retry of one. A third `close_unread` for the same")
+        );
+        assert!(pb.contains("session ends it: journal `close_judged` with `unread` instead."));
+        assert!(pb.contains(
+            "`POST http://127.0.0.1:<the hosting runner's port>/terminals/<terminal_id>/graceful-exit`"
+        ));
+        assert!(pb.contains("(`$QONTINUI_RUNNER_API_PORT` when this runner hosts the pane)."));
+        assert!(!pb.contains("the pane is gone or another runner hosts it"));
+        assert!(!pb.contains("$QONTINUI_RUNNER_API_PORT/terminals/<terminal_id>/graceful-exit"));
         assert!(pb.contains("/terminals/<terminal_id>/graceful-exit"));
         assert!(pb.contains("It closes only a pane the arm would close anyway"));
         assert!(pb.contains("`curl -sS --max-time 240 -X POST"));
@@ -892,7 +1015,7 @@ mod tests {
         assert!(!pb.contains("so allow it 4 minutes"));
         assert!(pb.contains("`not_a_candidate` means the census found no finished"));
         assert!(!pb.contains("most often means the grace has not elapsed"));
-        assert!(pb.contains("begins `No route for` (this runner predates the door)"));
+        assert!(pb.contains("begins `No route for` (that runner predates the door)"));
         assert!(pb.contains("(another wind-down pass, the tick or a"));
         assert!(pb.contains("a 500 (the close pass task failed)"));
         assert!(pb.contains("and Phase 6's close request"));
@@ -903,6 +1026,18 @@ mod tests {
             step9.contains("`close_judged`"),
             "step 9 does not carry `close_judged`"
         );
+        assert!(step9.contains("each `close_unread` with its session and the ports it"));
+        // Every `close_judged` names its session: a `no_terminal` or an
+        // `unread` judgement has no terminal id, and the candidate test
+        // matches a judgement to its session.
+        assert!(step9.contains(
+            "could not read, and each `close_judged` with its session, the terminal\n   id when one was found, and its result."
+        ));
+        assert!(!step9.contains("each `close_judged` with its terminal id and result"));
+        assert!(pb.contains(
+            "- Every `close_judged` names its session, which retires its candidate, and\n  the terminal id when one was found. After a request, journal\n  `close_judged` with the `result` (`closed`, `not_closed`,"
+        ));
+        assert!(!pb.contains("- Journal `close_judged` with the terminal id and the `result`"));
         assert!(pb.contains("Never write an operator label"));
         assert!(pb.contains("You never arm, disarm or\nre-count yourself"));
     }

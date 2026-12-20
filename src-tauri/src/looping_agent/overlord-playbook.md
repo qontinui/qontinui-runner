@@ -86,17 +86,18 @@ A session is **stopped** when one of these holds:
    the census, which is the device's primary runner, not whatever hosts the
    session. Unless this runner's own screen lists that session, classify
    nothing for it and journal `tenant_unread`. List this device's other
-   runners once per cycle, here, with
-   `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/instances`: every entry of
+   runners once per cycle, here, with `curl -sS --max-time 60` on
+   `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/instances`, which probes
+   each instance it lists in turn, for up to a second each, so it is slower
+   than one `/health` read. Take every entry of
    `data` with `is_self: false`, whatever its `reachable`, because that is the
    listing runner's one-second probe, which a loaded runner can miss. Phase
-   4's item 1 reuses this list. Add this device's runner tabs from the
-   `/nudge-stopped-sessions --report` screen: run its helper with
-   `--json --idle-min 30` for this runner, and with
-   `--json --idle-min 30 --port <port>` for each listed runner.
-   Before you screen an entry listed `reachable: false`, run
-   `curl -sS --max-time 10 http://127.0.0.1:<port>/health`, and screen it
-   when that answers. When curl exits 7 (connection refused), read the
+   4's item 1 and Phase 6's close request reuse this list. Give each read of
+   another runner its own Bash call, or give a call that batches several a
+   timeout above the sum of their bounds (a Bash call's default is 120 s).
+   Probe each entry listed `reachable: false` before you screen it: run
+   `curl -sS --max-time 20 http://127.0.0.1:<port>/health`, and screen it
+   when that answers. When that curl exits 7 (connection refused), read the
    socket table before you call the port empty, because on Windows a runner
    whose accept queue is full refuses too. On Windows `netstat -ano -p TCP`
    lists a listening socket as a row whose local address ends in `:<port>`
@@ -108,7 +109,14 @@ A session is **stopped** when one of these holds:
    other curl failure (on Linux a runner whose accept queue is full times
    out, exit 28) means a runner you cannot read: screen nothing there
    either, and record its tab list as unread (step 8), with the holder's pid
-   when the table names one. The screen's
+   when the table names one. Then add this device's runner tabs from the
+   `/nudge-stopped-sessions --report` screen: run its helper with
+   `--json --idle-min 30` for this runner, and with
+   `--json --idle-min 30 --port <port>` for each listed runner left to
+   screen. A run's own reads of the runner, coord, git and GitHub grow with
+   the tabs it screens, so no sum of bounds caps it: give each run its own
+   Bash call with the Bash tool's 600000 ms ceiling, and read a run that
+   ends without its JSON as that runner's tab list unread (step 8). The screen's
    `STOPPED` rows are stop 1, a hold on a pending operator question is stop
    2, and an exited tab whose coord row is not `finished` is stop 3. A
    runner with its own coord device identity can act in another tenant, so
@@ -237,6 +245,10 @@ A session is **stopped** when one of these holds:
    - the `/instances` listing: `runner instance listing unreadable (/instances)`;
    - a runner's tab list: `runner tab list unreadable`, with that runner's
      port in the body, and the holder's pid when step 3 read one;
+   - an idle-at-prompt read of Phase 4's item 1 or Phase 6 that returned no
+     2xx with its list: `runner touch list unreadable`, with that runner's
+     port in the body and not the session it asked for, because it is about
+     the runner;
    - a step-3 census read: `session census unreadable (coord_session_census)`;
    - a step-5 transcript search or ledger read: the brief's canonical title
      for it (for example `transcript not found under any account config dir`);
@@ -249,11 +261,12 @@ A session is **stopped** when one of these holds:
    `{"resource_keys": ["claude-session:<uuid>"], "topic": "overlord", "limit": 100}`,
    and post only when that title is absent; `available: false` is UNKNOWN,
    so post nothing and journal it as `gap_unposted`. The fleet read, the
-   `/instances` listing and a runner's tab list are about no one session,
-   and each can stay unreadable for many cycles: post one only when your
-   journal holds no `gap_posted` for its title (and, for a tab list, its
-   port) from the last 24 hours, and journal `gap_posted` with the title
-   (and the port) when you post. Post it with the resource key
+   `/instances` listing and a runner's tab and touch lists are about no one
+   session, and each can stay unreadable for many cycles: post one only
+   when your journal holds no `gap_posted` for its title (and, for a
+   runner's list, its port) from the last 24 hours and you have not posted
+   it this cycle, and journal `gap_posted` with the title (and the port)
+   when you post. Post it with the resource key
    `overlord-gap:overlord-info-gaps` alone and no `target_session:` line,
    because it names no session; the brief's plan bar counts distinct target
    sessions, so these titles are record-only for it. An out-of-scope session
@@ -274,7 +287,9 @@ A session is **stopped** when one of these holds:
    `receipt_unread`, `question_withdrawn`, `question_unread`,
    `unresolved`, `dropped`, `absorbed`, `classify_refused`,
    `touch_unmapped`, `did_work`, `write_lost`) with the session and the key
-   or id it names, and each `close_judged` with its terminal id and result.
+   or id it names, each `close_unread` with its session and the ports it
+   could not read, and each `close_judged` with its session, the terminal
+   id when one was found, and its result.
    Then stop and wait for the supervisor's next prompt.
 
 ## Verbs, receipts and the absorbed touch (Phase 4)
@@ -299,12 +314,12 @@ it returned), and never on a chain whose newest row already records an
 
 1. **Read the stop's touch key before the classifier runs.** Only the
    runner that hosts a session names its touch. Read this runner's first,
-   with `curl -sS --max-time 10`:
+   with `curl -sS --max-time 20`:
    `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`.
    When that read fails or lists no entry whose `alive` is true, ask the
    other runners on this device, from the list step 3 took this cycle: read
    `GET http://127.0.0.1:<that entry's port>/operator-touches/idle-at-prompt?claude_session_id=<uuid>`
-   from each entry in turn, each read with `curl -sS --max-time 10`, its
+   from each entry in turn, each read with `curl -sS --max-time 20`, its
    `reachable: true` entries first and then the rest (step 3 says why it
    lists both), skipping only a port step 3 journaled `runner_absent`, where
    nothing listens. The first
@@ -461,15 +476,31 @@ not a verb, and you never retry it. It runs in step 7, after Phase 4's items.
   have no `close_judged` yet. Ask about each one once, while its pane is
   still open, in the first later cycle that starts at least 10 minutes (the
   runner's default grace) after the time on the journal line of the cycle
-  that finished it. The grace counts from the finish, so an earlier request
-  answers `not_a_candidate` and hurries nothing.
-- Take the terminal id from
-  `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`:
-  the `terminalId` of the entry whose `alive` is true. With no such entry
-  the pane is gone or another runner hosts it: request nothing and journal
-  `close_judged` with `no_terminal`.
+  that finished it, or, after a `close_unread`, in the next cycle. The grace
+  counts from the finish, so an earlier request answers `not_a_candidate`
+  and hurries nothing.
+- Take the terminal id from the runner that hosts the pane. Find it the way
+  Phase 4's item 1 does, over the list step 3 took this cycle: read
+  `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`
+  first, then the same route on the other runners in item 1's order,
+  skipping a port step 3 journaled `runner_absent`, each read with
+  `curl -sS --max-time 20`. The first runner that lists an entry whose
+  `alive` is true hosts the pane, and that entry's `terminalId` is the id.
+  With no such entry on any runner, request nothing. A read answered only
+  when it returned a 2xx with its list: any other status (a 404 whose error
+  begins `No route for`, from a runner older than the route, included), a
+  timeout or a failed connection did not. When the listing and every one of
+  those reads answered, no runner you can read hosts the pane: journal
+  `close_judged` with `no_terminal`. A runner the listing misses may still
+  host it, and its own arm closes the pane on the terms a request would.
+  Otherwise the pane may sit on a runner you could not read (UNKNOWN): journal
+  `close_unread` with the ports you could not read (`listing` when the
+  listing failed), keep the candidate, and look again next cycle. Sending
+  no request is not a retry of one. A third `close_unread` for the same
+  session ends it: journal `close_judged` with `unread` instead.
 - Request
-  `POST http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/terminals/<terminal_id>/graceful-exit`.
+  `POST http://127.0.0.1:<the hosting runner's port>/terminals/<terminal_id>/graceful-exit`
+  (`$QONTINUI_RUNNER_API_PORT` when this runner hosts the pane).
   It closes only a pane the arm would close anyway (finished, idle past the
   full grace, custody clean, obligations watched, and the guard's `Close`),
   and it types `/exit` only at an empty prompt. One pass can hold the
@@ -478,12 +509,14 @@ not a verb, and you never retry it. It runs in step 7, after Phase 4's items.
   `curl -sS --max-time 240 -X POST …` in a Bash call whose timeout is
   above 240000 ms. A request that runs out of that time is `no answer`, not
   `not_closed`: the pass runs on, and it may still close the pane.
-- Journal `close_judged` with the terminal id and the `result` (`closed`,
-  `not_closed`, `not_a_candidate`, `skipped` or `no_census`).
+- Every `close_judged` names its session, which retires its candidate, and
+  the terminal id when one was found. After a request, journal
+  `close_judged` with the `result` (`closed`, `not_closed`,
+  `not_a_candidate`, `skipped` or `no_census`).
   `not_a_candidate` means the census found no finished session idle past
   its grace in that pane. `not_closed` and `not_a_candidate` are answers,
   not failures. Journal any other answer with its status and error:
-  - a 404 whose error begins `No route for` (this runner predates the door);
+  - a 404 whose error begins `No route for` (that runner predates the door);
   - a 404 naming the terminal (the pane is gone);
   - a 409 (another wind-down pass, the tick or a request, held the close pass);
   - a 503, a 500 (the close pass task failed), or no answer.
