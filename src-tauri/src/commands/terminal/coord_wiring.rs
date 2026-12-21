@@ -181,10 +181,9 @@ use crate::terminal::TerminalManager;
 /// `SessionRegistry::register_external_with_lineage_decided`), which coord's
 /// create refuses — so again no row, and never one under the pin. Either way
 /// every tenant-less outcome here (a budget miss, an unsettled repo, a
-/// refusal, a door that could not wait) costs the pane its row — and with it
-/// its git push credential helper, which needs a row coord has to issue a push
-/// token for (a fresh create's helper is skipped; an Undetermined resume still
-/// attempts it, since its persisted row may exist). Each create
+/// refusal, a door that could not wait) costs the pane its row, though not its
+/// git push credential helper (coord's push-token mint reads no session row;
+/// see [`finish_terminal_create`]). Each create
 /// pays its own read (`repo_tenant` keeps answers, never failures), so a coord
 /// blip affects the panes created during it. And because the session
 /// still exists locally, every later row it emits — heartbeat, state_change,
@@ -1466,18 +1465,22 @@ pub(crate) async fn finish_terminal_create(
         });
     }
 
-    // Hard-requires coord to already know the session, so it runs after
-    // registration; off the critical path. A WITHHELD row is one coord will
-    // never know (it refuses the null-tenant create), so the helper's push-token
-    // fetch could only fail: it is skipped, and said so.
-    if withheld {
-        warn!(
-            terminal_id = %terminal_id,
-            door,
-            "terminal create: this pane has no git push credential helper — its tenant was \
-             not decided, so coord has no row to issue a push token for"
-        );
-    } else if let (Some(dir), Some(sid)) = (working_dir, coord_session_id) {
+    // After registration; off the critical path. A WITHHELD row gets the
+    // helper too: coord's push-token mint (`sessions::post_push_token`) checks
+    // the presenter, its revocation and the CI-row guard and reads no
+    // `coord.sessions` row, so the token does not wait on the row. Skipping it
+    // left a withheld pane with interactive git credential prompts for its
+    // whole life — and, for a row the re-decision path posts later, after the
+    // post too (coord finding fa18d14c-7fdf-440c-be65-cfa2a4b773fa).
+    if let (Some(dir), Some(sid)) = (working_dir, coord_session_id) {
+        if withheld {
+            info!(
+                terminal_id = %terminal_id,
+                door,
+                "terminal create: installing the git push credential helper for a pane whose \
+                 coord row is withheld — the push-token mint needs no session row"
+            );
+        }
         let session_id_str = sid.to_string();
         tokio::spawn(async move {
             crate::credential_helper::setup_credential_helper(&dir, &session_id_str).await;
@@ -2638,6 +2641,35 @@ mod terminal_tenant_decision_tests {
         let total: Duration = TENANT_REDECISION_BACKOFF.iter().sum();
         assert!(total < Duration::from_secs(3600));
         assert!(TENANT_REDECISION_BUDGET > TERMINAL_TENANT_BUDGET);
+    }
+
+    /// A withheld row's pane still gets its git push credential helper: the
+    /// install is not gated on `withheld` (coord's push-token mint reads no
+    /// session row), so neither a late re-posted row nor a row the re-decision
+    /// never posts is left with interactive credential prompts.
+    #[test]
+    fn a_withheld_rows_pane_still_installs_the_credential_helper() {
+        let wiring = include_str!("coord_wiring.rs");
+        let finish = wiring
+            .split("pub(crate) async fn finish_terminal_create(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .unwrap();
+        let install = finish
+            .find("setup_credential_helper(&dir, &session_id_str)")
+            .expect("finish_terminal_create installs the helper");
+        let guard = finish[..install]
+            .rfind("if let (Some(dir), Some(sid)) = (working_dir, coord_session_id) {")
+            .expect("the install is guarded on a dir and a row id only");
+        let between = &finish[guard..install];
+        assert!(
+            !between.contains("else") && !between.contains("!withheld"),
+            "the helper install must not be skipped for a withheld row: {between}"
+        );
+        assert!(
+            !finish[..guard].contains("if withheld {\n        warn!"),
+            "no withheld skip ahead of the install"
+        );
     }
 
     /// A decision that outlasts the budget is `Undetermined` — never the pin —
