@@ -60,17 +60,21 @@ static URL_USERINFO_RE: Lazy<Regex> = Lazy::new(|| {
         .expect("url-userinfo redaction regex is a valid literal")
 });
 
-/// PEM private-key block sweep: `-----BEGIN … PRIVATE KEY-----`, its base64
-/// body and (when present in the same slice) its `-----END … PRIVATE KEY-----`
-/// line, masked whole. Covers PKCS#1 (`RSA`), SEC1 (`EC`), PKCS#8 (bare and
-/// `ENCRYPTED`) and OpenSSH (`OPENSSH`) labels.
+/// PEM private-key block sweep: the BEGIN armour of a private key, its
+/// optional RFC 1421 header lines (`Proc-Type:` / `DEK-Info:` of an old
+/// OpenSSL-encrypted key, `Version:` of a PGP block), its base64 body lines
+/// and (when present in the same slice) its END armour, masked whole. Covers
+/// PKCS#1 (`RSA`), SEC1 (`EC`), PKCS#8 (bare and `ENCRYPTED`), OpenSSH and
+/// PGP (`PRIVATE KEY BLOCK`) labels.
 ///
-/// The body may be separated by RAW line breaks (PTY output) or by the
-/// JSON-ESCAPED `\n` / `\r` a transcript `.jsonl` line carries, escaped any
-/// number of times (`\\n` when the key sat inside a JSON string inside a JSON
-/// string). An END line missing from the slice (a block split across two
-/// batches) still masks everything up to where the base64 body stops; the
-/// tail half is then caught line by line by [`PEM_BODY_RUN_RE`].
+/// Lines may be separated by RAW line breaks (PTY output) or by the
+/// JSON-ESCAPED `\n` / `\r` / `\t` a transcript `.jsonl` line carries, escaped
+/// any number of times (`\\n` when the key sat inside a JSON string inside a
+/// JSON string), and may be indented. The body is matched LINE BY LINE (base64
+/// only, at most 76 wide), so when the END line is missing from the slice the
+/// mask stops at the first line that is not key material instead of swallowing
+/// the output after it. The other half of a block split across two batches is
+/// [`PEM_TAIL_RE`]'s.
 ///
 /// Why this exists (coord finding c044ae04 follow-up, 2026-12-21): an
 /// agent's names-only env listing on a prod host (`{{println .}}` piped into
@@ -78,10 +82,34 @@ static URL_USERINFO_RE: Lazy<Regex> = Lazy::new(|| {
 /// values, which carry no `=`, into its transcript. Every other sweep here is
 /// `key=value`-shaped and saw nothing.
 static PEM_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=\s]|\\+[nrt])*(?:-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
-    )
+    Regex::new(concat!(
+        // BEGIN armour, then one line break.
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+        r"(?:[ \t]*(?:\r?\n|\r|\\+[nrt])",
+        // Then whole lines, each a header, base64, or blank, and each ENDED
+        // by a line break — so a line of prose is never half-masked.
+        r"(?:[ \t]*(?:[A-Za-z][A-Za-z-]*: [^\r\n\\]*|[A-Za-z0-9+/=]{1,76})?[ \t]*(?:\r?\n|\r|\\+[nrt]))*)?",
+        // Then the END armour, or a final base64 fragment the slice ends on
+        // (a block cut by a batch boundary).
+        r"(?:[ \t]*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[ \t]*[A-Za-z0-9+/=]{1,76}\z)?",
+    ))
     .expect("pem block redaction regex is a valid literal")
+});
+
+/// The TAIL half of a private-key block whose BEGIN armour fell in an earlier
+/// batch (`output_pipe` redacts each PTY read on its own, and reads do not
+/// break on lines): from the very start of the slice — the cut-off remainder
+/// of a body line, or of the BEGIN armour itself — through the END armour,
+/// over nothing but key material and line breaks. That is what masks the
+/// partial line at the cut and the short `=`-padded last line, which the
+/// whole-line sweep cannot see.
+static PEM_TAIL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"\A(?:[A-Z0-9 ]{0,40}KEY(?: BLOCK)?-----)?",
+        r"(?:[A-Za-z0-9+/= \t\r\n:,-]|\\+[nrt])*?",
+        r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+    ))
+    .expect("pem tail redaction regex is a valid literal")
 });
 
 /// Candidate runs for the bare PEM-body-line sweep ([`mask_pem_body_lines`]).
@@ -113,7 +141,8 @@ pub fn redact_secrets(bytes: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes);
     // PEM first: a key block's body is not `key=value`-shaped, and masking
     // it whole before the other sweeps keeps them from half-matching it.
-    let masked = PEM_BLOCK_RE.replace_all(&text, PEM_MASK);
+    let masked = PEM_TAIL_RE.replace(&text, PEM_MASK);
+    let masked = PEM_BLOCK_RE.replace_all(&masked, PEM_MASK);
     let masked = mask_pem_body_lines(&masked);
     let masked = SECRET_RE.replace_all(&masked, |caps: &regex::Captures| {
         // Keep the key + separator, mask only the value.
@@ -137,15 +166,23 @@ pub fn redact_secrets(bytes: &[u8]) -> Vec<u8> {
 ///
 /// "A whole line" means bounded on both sides by the start/end of the slice,
 /// a raw `\n` / `\r`, a JSON string quote, or a JSON-escaped `\n` / `\r` /
-/// `\t` (any number of backslashes). The mixed-case rule is what keeps a
+/// `\t` (any number of backslashes), with any run of spaces or tabs allowed
+/// between the boundary and the line (indented YAML, TUI-indented tool
+/// output, trailing blanks). The mixed-case rule is what keeps a
 /// 64-character lowercase hex digest (sha256) and other single-case tokens
 /// unmasked; random base64 of this width lacks one of the three classes with
 /// negligible probability.
 ///
 /// Known gaps, stated: the short LAST body line (it carries `=` padding and
-/// is not full width), a body re-wrapped at another width, and a body line
-/// embedded mid-line in prose are not caught. Like everything in this
-/// module it is a backstop, not a DLP engine.
+/// is not full width) when no END armour follows it in the slice, a body
+/// re-wrapped at another width, a body line behind a prefix such as
+/// `grep -n`'s `path:12:`, and a body line embedded mid-line in prose are not
+/// caught. Known false positives, also stated: any whole line of exactly 64
+/// or 70 mixed-case base64 characters is masked whether or not it is secret —
+/// a certificate or PGP-signature body, `openssl x509` output, a JSON string
+/// value of exactly that width. Masking public material is the cheap
+/// direction of error here. Like everything in this module it is a backstop,
+/// not a DLP engine.
 fn mask_pem_body_lines(text: &str) -> std::borrow::Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -162,8 +199,19 @@ fn mask_pem_body_lines(text: &str) -> std::borrow::Cow<'_, str> {
         if !PEM_BODY_LINE_WIDTHS.contains(&len) {
             continue;
         }
-        let left_ok = escape_head || start == 0 || matches!(bytes[start - 1], b'\n' | b'\r' | b'"');
-        let right_ok = end == bytes.len() || matches!(bytes[end], b'\n' | b'\r' | b'"' | b'\\');
+        // Step over indentation / trailing blanks for the boundary test only.
+        let mut l = start;
+        while !escape_head && l > 0 && matches!(bytes[l - 1], b' ' | b'\t') {
+            l -= 1;
+        }
+        let mut r = end;
+        while r < bytes.len() && matches!(bytes[r], b' ' | b'\t') {
+            r += 1;
+        }
+        let left_ok = escape_head || l == 0 || matches!(bytes[l - 1], b'\n' | b'\r' | b'"');
+        let left_ok = left_ok
+            || (l >= 2 && bytes[l - 2] == b'\\' && matches!(bytes[l - 1], b'n' | b'r' | b't'));
+        let right_ok = r == bytes.len() || matches!(bytes[r], b'\n' | b'\r' | b'"' | b'\\');
         if !(left_ok && right_ok) {
             continue;
         }
@@ -460,6 +508,72 @@ mod tests {
                 "{a} || {b}"
             );
         }
+        // Both halves of the line the cut fell in, and the padded last line.
+        assert!(!a.contains(&lines[2][..10]), "{a}");
+        assert!(!b.contains(&lines[2][10..]), "{b}");
+        assert!(!b.contains("AQAB=="), "{b}");
+        // A cut inside the BEGIN armour itself: the tail still masks.
+        let cut = pem.find("PRIVATE").unwrap() + 3;
+        let b = String::from_utf8(redact_secrets(pem[cut..].as_bytes())).unwrap();
+        for l in &lines {
+            assert!(!b.contains(l.as_str()), "{b}");
+        }
+    }
+
+    #[test]
+    fn a_block_with_no_end_line_does_not_swallow_the_output_after_it() {
+        // `head -3 key.pem` followed by ordinary output.
+        let mut input = armour("RSA ", "BEGIN");
+        let (l0, l1) = (body_line(0, 64), body_line(1, 64));
+        input.push_str(&format!(
+            "\n{l0}\n{l1}\nAll tests passed 42\nPATH=/usr/bin\n"
+        ));
+        let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
+        assert!(
+            !out.contains(l0.as_str()) && !out.contains(l1.as_str()),
+            "{out}"
+        );
+        assert!(out.contains("All tests passed 42"), "{out}");
+        assert!(out.contains("PATH=/usr/bin"), "{out}");
+    }
+
+    #[test]
+    fn indented_body_lines_are_masked() {
+        let (l0, l1) = (body_line(5, 64), body_line(6, 64));
+        let yaml = format!("key: |\n    {l0}\n    {l1}  \nnext: 1\n");
+        let out = String::from_utf8(redact_secrets(yaml.as_bytes())).unwrap();
+        assert!(
+            !out.contains(l0.as_str()) && !out.contains(l1.as_str()),
+            "{out}"
+        );
+        assert!(out.contains("next: 1"), "{out}");
+        // JSON-escaped and indented.
+        let jsonl = format!(r#"{{"c":"key: |\n    {l0}\n    {l1}\nnext: 1"}}"#);
+        let out = String::from_utf8(redact_secrets(jsonl.as_bytes())).unwrap();
+        assert!(
+            !out.contains(l0.as_str()) && !out.contains(l1.as_str()),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn encrypted_headers_and_pgp_armour_are_masked_whole() {
+        let (l0, tail) = (body_line(7, 64), "Zm9v==");
+        let enc = format!(
+            "{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,ABCDEF0123456789\n\n{l0}\n{tail}\n{}\nafter",
+            armour("RSA ", "BEGIN"),
+            armour("RSA ", "END")
+        );
+        let out = String::from_utf8(redact_secrets(enc.as_bytes())).unwrap();
+        assert!(!out.contains(l0.as_str()) && !out.contains(tail), "{out}");
+        assert!(out.ends_with("\nafter"), "{out}");
+        let pgp = format!(
+            "-----BEGIN PGP {}-----\nVersion: X 1\n\n{l0}\n{tail}\n-----END PGP {}-----",
+            "PRIVATE KEY BLOCK", "PRIVATE KEY BLOCK"
+        );
+        let out = String::from_utf8(redact_secrets(pgp.as_bytes())).unwrap();
+        assert!(!out.contains(l0.as_str()) && !out.contains(tail), "{out}");
+        assert_eq!(out, PEM_MASK, "{out}");
     }
 
     #[test]
@@ -500,7 +614,7 @@ mod tests {
         let input = format!("sha256 {digest}\n{digest}\n");
         assert_eq!(redact_secrets(input.as_bytes()), input.as_bytes());
         // A 64-wide mixed token inside a line (not the whole line) is left.
-        let mid = format!("id={}x and more", body_line(1, 64));
+        let mid = format!("id {} and more", body_line(1, 64));
         let out = String::from_utf8(redact_secrets(mid.as_bytes())).unwrap();
         assert_eq!(out, mid);
         // Other widths are left alone.
