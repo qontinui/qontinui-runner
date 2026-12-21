@@ -2069,36 +2069,36 @@ mod web_integration_default_tests {
 }
 
 #[cfg(test)]
-mod cloud_sync_tests {
+mod coord_sync_tests {
     use super::*;
 
     /// Consent contract as of plan
     /// `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
     /// §3.5 (`engineering-priorities` `capability-ships-enabled`): a fresh
     /// install AND an upgrading settings.json missing the key must both
-    /// land on `cloud_sync_enabled = true` — ship-on-by-default, with
+    /// land on `coord_sync_enabled = true` — ship-on-by-default, with
     /// privacy governed by the reachable off-switch (this setting's own
     /// save door) and by redaction, not by defaulting off. This inverts the
-    /// prior `cloud_sync_defaults_off` contract; see
-    /// `cloud_sync_explicit_value_round_trips` immediately below for the
+    /// prior `coord_sync_defaults_off` contract; see
+    /// `coord_sync_explicit_value_round_trips` immediately below for the
     /// complementary "an existing settings.json that wrote an explicit
     /// value keeps it" half — the default only applies to a key that is
     /// ABSENT.
     #[test]
-    fn cloud_sync_defaults_on() {
-        assert!(Settings::default().cloud_sync_enabled);
+    fn coord_sync_defaults_on() {
+        assert!(Settings::default().coord_sync_enabled);
         let parsed: Settings = serde_json::from_str("{}").expect("empty object must deserialize");
-        assert!(parsed.cloud_sync_enabled);
+        assert!(parsed.coord_sync_enabled);
     }
 
     /// An explicit opt-in round-trips through serialization.
     #[test]
-    fn cloud_sync_explicit_value_round_trips() {
+    fn coord_sync_explicit_value_round_trips() {
         let parsed: Settings =
-            serde_json::from_str(r#"{"cloud_sync_enabled": true}"#).expect("must deserialize");
-        assert!(parsed.cloud_sync_enabled);
+            serde_json::from_str(r#"{"coord_sync_enabled": true}"#).expect("must deserialize");
+        assert!(parsed.coord_sync_enabled);
         let json = serde_json::to_string(&parsed).unwrap();
-        assert!(json.contains("\"cloud_sync_enabled\":true"));
+        assert!(json.contains("\"coord_sync_enabled\":true"));
     }
 
     /// The default-flip in plan
@@ -2109,21 +2109,24 @@ mod cloud_sync_tests {
     /// settings file is explicit prior state, never silently overwritten by
     /// a later default change.
     #[test]
-    fn cloud_sync_explicit_false_is_preserved() {
+    fn coord_sync_explicit_false_is_preserved() {
         let parsed: Settings =
-            serde_json::from_str(r#"{"cloud_sync_enabled": false}"#).expect("must deserialize");
-        assert!(!parsed.cloud_sync_enabled);
+            serde_json::from_str(r#"{"coord_sync_enabled": false}"#).expect("must deserialize");
+        assert!(!parsed.coord_sync_enabled);
         let json = serde_json::to_string(&parsed).unwrap();
-        assert!(json.contains("\"cloud_sync_enabled\":false"));
+        assert!(json.contains("\"coord_sync_enabled\":false"));
     }
 
-    /// Apply the load path's migration to raw settings.json content.
+    /// Load `contents` through the real file loader
+    /// ([`read_settings_from_path`]), so a reorder or a dropped migration call
+    /// in it turns these tests red.
     fn load_migrated(contents: &str) -> Settings {
-        let mut s: Settings = serde_json::from_str(contents).expect("must deserialize");
-        let raw: serde_json::Value = serde_json::from_str(contents).unwrap();
-        migrate_metadata_sync_flag(&raw, &mut s);
-        migrate_cloud_sync_default_on(&raw, &mut s);
-        s
+        let amb = crate::test_env::isolated_ambient();
+        let path = amb.dir().join("settings.json");
+        std::fs::write(&path, contents).expect("write fixture settings.json");
+        let loaded = read_settings_from_path(&path);
+        assert!(loaded.is_authoritative(), "{:?}", loaded.error);
+        loaded.settings
     }
 
     /// Operator decision 2026-12-21: an existing settings.json whose
@@ -2132,13 +2135,19 @@ mod cloud_sync_tests {
     #[test]
     fn premarker_explicit_false_is_turned_on_once() {
         let s = load_migrated(
-            r#"{"cloud_sync_enabled": false, "session_metadata_sync_enabled": false}"#,
+            r#"{"coord_sync_enabled": false, "session_metadata_sync_enabled": false}"#,
         );
-        assert!(s.cloud_sync_enabled);
+        assert!(s.coord_sync_enabled);
         assert!(s.session_metadata_sync_enabled);
-        assert!(s.cloud_sync_default_on_applied);
+        assert!(s.coord_sync_default_on_applied);
+        assert!(s.coord_sync_marker_pending, "the first load must persist it");
         let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"cloud_sync_default_on_applied\":true"));
+        assert!(json.contains("\"coord_sync_default_on_applied\":true"));
+        assert!(!json.contains("marker_pending"), "the pending flag is never written");
+        // What that persist writes reloads as migrated, with nothing pending.
+        let again = load_migrated(&json);
+        assert!(again.coord_sync_enabled);
+        assert!(!again.coord_sync_marker_pending);
     }
 
     /// After the marker is on disk, an explicit `false` is a real choice
@@ -2146,13 +2155,32 @@ mod cloud_sync_tests {
     #[test]
     fn postmarker_explicit_false_is_honoured() {
         let s = load_migrated(
-            r#"{"cloud_sync_enabled": false, "session_metadata_sync_enabled": false, "cloud_sync_default_on_applied": true}"#,
+            r#"{"coord_sync_enabled": false, "session_metadata_sync_enabled": false, "coord_sync_default_on_applied": true}"#,
         );
-        assert!(!s.cloud_sync_enabled);
+        assert!(!s.coord_sync_enabled);
         assert!(!s.session_metadata_sync_enabled);
         // And a re-serialize/re-load round trip keeps it off.
         let again = load_migrated(&serde_json::to_string(&s).unwrap());
-        assert!(!again.cloud_sync_enabled);
+        assert!(!again.coord_sync_enabled);
+    }
+
+    /// Rename compatibility: a migrated file written before the rename keeps
+    /// its explicit `false` under the legacy key; with both keys the new
+    /// one wins and the file still parses.
+    #[test]
+    fn legacy_cloud_sync_key_is_read_and_new_key_wins() {
+        let s = load_migrated(
+            r#"{"cloud_sync_enabled": false, "coord_sync_default_on_applied": true}"#,
+        );
+        assert!(!s.coord_sync_enabled);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"coord_sync_enabled\":false"));
+        assert!(!json.contains("cloud_sync_enabled"), "only the new key is written");
+
+        let both = load_migrated(
+            r#"{"cloud_sync_enabled": false, "coord_sync_enabled": true, "coord_sync_default_on_applied": true}"#,
+        );
+        assert!(both.coord_sync_enabled);
     }
 
     /// A fresh install carries the marker from its own default, so a user
@@ -2160,11 +2188,11 @@ mod cloud_sync_tests {
     #[test]
     fn fresh_install_carries_marker_and_off_choice_sticks() {
         let mut s = Settings::default();
-        assert!(s.cloud_sync_default_on_applied);
-        assert!(s.cloud_sync_enabled);
-        s.cloud_sync_enabled = false;
+        assert!(s.coord_sync_default_on_applied);
+        assert!(s.coord_sync_enabled);
+        s.coord_sync_enabled = false;
         let reloaded = load_migrated(&serde_json::to_string(&s).unwrap());
-        assert!(!reloaded.cloud_sync_enabled);
+        assert!(!reloaded.coord_sync_enabled);
     }
 }
 
@@ -4039,7 +4067,7 @@ pub struct Settings {
     /// Default OFF — see `HelperTasksSettings`.
     #[serde(default)]
     pub helper_tasks: HelperTasksSettings,
-    /// Cloud session sync consent — gate 1 of the session-history cloud-sync
+    /// Coord session sync consent — gate 1 of the session-history coord-sync
     /// consent model (plan `2026-07-09-runner-session-history-cloud-sync`
     /// §3.1). When true, AI conversation transcript chunks and terminal
     /// session records are mirrored to the operator's coord tenant via the
@@ -4059,9 +4087,9 @@ pub struct Settings {
     /// `default_true` below and the deserialize-vs-default distinction in
     /// this struct's own `Default` impl doc comment).
     #[serde(default = "default_true")]
-    pub cloud_sync_enabled: bool,
+    pub coord_sync_enabled: bool,
     /// Session-metadata sync consent — gate 2 of the session-history
-    /// cloud-sync consent model (split from `cloud_sync_enabled` per plan
+    /// coord-sync consent model (split from `coord_sync_enabled` per plan
     /// `2026-07-10-split-cloud-sync-consent`). When true, restore-registry
     /// metadata (provider, cwd, launch command, restore tier, machine id —
     /// NO conversation content) is mirrored to the operator's coord tenant
@@ -4069,26 +4097,35 @@ pub struct Settings {
     /// Default TRUE — this half carries no conversation content, so it is
     /// opt-out rather than opt-in. A missing key in a settings.json written
     /// before this split migrates forward from the legacy
-    /// `cloud_sync_enabled` value (see `migrate_metadata_sync_flag` in
+    /// `coord_sync_enabled` value (see `migrate_metadata_sync_flag` in
     /// `load_settings`) rather than silently flipping to the new default.
     #[serde(default = "default_session_metadata_sync_enabled")]
     pub session_metadata_sync_enabled: bool,
-    /// One-shot marker for the 2026-12-21 operator decision "cloud sync on
+    /// One-shot marker for the 2026-12-21 operator decision "coord sync on
     /// by default for all computers". Before plan
     /// `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
-    /// flipped the default, `cloud_sync_enabled` defaulted to `false`, and
+    /// flipped the default, `coord_sync_enabled` defaulted to `false`, and
     /// because every save serializes the whole struct that default was
     /// WRITTEN OUT into every existing settings.json — so an explicit
     /// `false` on disk cannot be told apart from an untouched old default
-    /// (spaceship carried one; finding 90ece5fa). A settings.json that does
-    /// not carry this key therefore gets both consent gates turned ON once
-    /// by [`migrate_cloud_sync_default_on`], and the next save persists
-    /// this marker as `true`, after which an explicit `false` is honoured
+    /// (spaceship carried one). A settings.json that does not carry this key
+    /// therefore gets both consent gates turned ON once by
+    /// [`migrate_coord_sync_default_on`]; the primary runner's first load
+    /// persists the marker as `true` (a secondary keeps it in memory, like
+    /// every load migration), after which an explicit `false` is honoured
     /// again as a real choice. Defaults to `true` so a fresh install (whose
     /// sync flags are already on) never runs the migration and a user who
     /// turns sync off on a fresh install keeps that choice.
     #[serde(default = "default_true")]
-    pub cloud_sync_default_on_applied: bool,
+    pub coord_sync_default_on_applied: bool,
+    /// Set (in memory only, never serialized) by
+    /// [`migrate_coord_sync_default_on`] when the file it parsed lacked the
+    /// marker, so `load_settings_full` persists the migration on the very
+    /// first load instead of waiting for an unrelated save — until the marker
+    /// is on disk, a `false` written from outside this build would be
+    /// overridden on every parse.
+    #[serde(skip)]
+    pub(crate) coord_sync_marker_pending: bool,
     /// Report resource-guard refusals and deferrals to coord, with this box's
     /// session count, CI occupancy and calibration at that instant (plan
     /// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3;
@@ -4869,7 +4906,7 @@ pub(crate) fn get_settings_path() -> Result<PathBuf, String> {
 // (path resolution, read error, parse error) with only an `error!` log. Since
 // `RunnerTier` defaults to `Local`, a transient Windows sharing violation or a
 // truncated settings.json silently demoted a Tier 2 install to a local guest,
-// blanked `web_integration.runner_token`, turned off `cloud_sync_enabled`, and
+// blanked `web_integration.runner_token`, turned off `coord_sync_enabled`, and
 // reset `setup_completed` — re-showing the first-run SetupWizard. Worse, the
 // defaulted struct was then PERSISTED by the tier migration, making the
 // demotion permanent, and any unrelated `load → mutate one field → save` did
@@ -5182,14 +5219,15 @@ fn read_settings_from_path(path: &std::path::Path) -> LoadedSettings {
     match serde_json::from_str::<Settings>(&contents) {
         Ok(mut s) => {
             // Gate-2 split migration: carry a pre-split explicit
-            // `cloud_sync_enabled` decision forward onto the new
+            // `coord_sync_enabled` decision forward onto the new
             // `session_metadata_sync_enabled` flag when the new key is absent.
             // Only runs against a real, successfully-parsed settings file — a
             // genuinely fresh install never reaches this branch and already
             // gets the field's own serde default (`true`) from the parse above.
             if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&contents) {
+                migrate_legacy_sync_key(&raw, &mut s);
                 migrate_metadata_sync_flag(&raw, &mut s);
-                migrate_cloud_sync_default_on(&raw, &mut s);
+                migrate_coord_sync_default_on(&raw, &mut s);
                 migrate_tier_chosen_explicitly(&raw, &mut s);
             }
             record_settings_fault(None);
@@ -5472,6 +5510,13 @@ pub fn load_settings_full() -> LoadedSettings {
         }
         if settings.local_user_id.trim().is_empty() {
             settings.local_user_id = uuid::Uuid::new_v4().to_string();
+            needs_persist = true;
+        }
+        // The one-shot coord-sync-on migration: write its marker now, so an
+        // explicit `false` saved afterwards is honoured from the next parse.
+        // `document_to_persist` starts from `on_disk`, which already carries
+        // the migrated flags and the marker.
+        if on_disk.coord_sync_marker_pending {
             needs_persist = true;
         }
     } else {
@@ -6543,12 +6588,12 @@ pub(crate) fn migrate_tier_chosen_explicitly(raw: &serde_json::Value, settings: 
 }
 
 /// Gate-2 split migration (plan `2026-07-10-split-cloud-sync-consent`):
-/// carry a pre-split user's explicit `cloud_sync_enabled` decision forward
+/// carry a pre-split user's explicit `coord_sync_enabled` decision forward
 /// onto the new, independent `session_metadata_sync_enabled` flag.
 ///
 /// - New key already present in the raw JSON → already migrated (or the
 ///   user explicitly set it post-split); leave `settings` untouched.
-/// - New key absent AND legacy `cloud_sync_enabled` present as a bool →
+/// - New key absent AND legacy `coord_sync_enabled` present as a bool →
 ///   carry that value forward. This does not silently grant or revoke
 ///   anything beyond what the user already decided when the two gates were
 ///   still one toggle.
@@ -6559,29 +6604,55 @@ fn migrate_metadata_sync_flag(raw: &serde_json::Value, settings: &mut Settings) 
     if raw.get("session_metadata_sync_enabled").is_some() {
         return;
     }
-    if let Some(legacy) = raw.get("cloud_sync_enabled").and_then(|v| v.as_bool()) {
+    if let Some(legacy) = sync_flag_in(raw) {
         settings.session_metadata_sync_enabled = legacy;
     }
 }
 
-/// One-shot "cloud sync on for every computer" migration (operator decision
-/// 2026-12-21; see `Settings::cloud_sync_default_on_applied`). Runs AFTER
+/// The settings.json key gate 1 was written under before the 2026-12-21
+/// rename from "cloud sync" to "coord sync" (operator instruction: the data
+/// goes to coord, not a third-party cloud).
+const LEGACY_SYNC_KEY: &str = "cloud_sync_enabled";
+
+/// Gate 1 as the raw file states it: the current `coord_sync_enabled` key,
+/// else the pre-rename [`LEGACY_SYNC_KEY`]. `None` when neither is a bool.
+fn sync_flag_in(raw: &serde_json::Value) -> Option<bool> {
+    raw.get("coord_sync_enabled")
+        .and_then(|v| v.as_bool())
+        .or_else(|| raw.get(LEGACY_SYNC_KEY).and_then(|v| v.as_bool()))
+}
+
+/// Read a pre-rename file's gate 1 out of [`LEGACY_SYNC_KEY`]. A load-path
+/// carry rather than `#[serde(alias)]`: an alias makes a file carrying BOTH
+/// keys (a hand edit, a downgrade round trip) a duplicate-field parse error,
+/// i.e. an Unreadable settings.json, where this lets the new key win. The
+/// next whole-struct save writes only `coord_sync_enabled`.
+fn migrate_legacy_sync_key(raw: &serde_json::Value, settings: &mut Settings) {
+    if let Some(v) = sync_flag_in(raw) {
+        settings.coord_sync_enabled = v;
+    }
+}
+
+/// One-shot "coord sync on for every computer" migration (operator decision
+/// 2026-12-21; see `Settings::coord_sync_default_on_applied`). Runs AFTER
 /// [`migrate_metadata_sync_flag`], which reads the raw legacy value.
 ///
 /// - Marker key present in the raw JSON → already applied; leave `settings`
 ///   untouched, so an explicit `false` written since is honoured.
-/// - Marker key absent → turn `cloud_sync_enabled` and
-///   `session_metadata_sync_enabled` ON and set the marker. The change is
-///   in memory until the next save persists it; until then every parse
-///   re-applies it (a pure function of the file bytes, so the settings
-///   cache stays consistent).
-pub(crate) fn migrate_cloud_sync_default_on(raw: &serde_json::Value, settings: &mut Settings) {
-    if raw.get("cloud_sync_default_on_applied").is_some() {
+/// - Marker key absent → turn `coord_sync_enabled` and
+///   `session_metadata_sync_enabled` ON, set the marker, and flag
+///   `coord_sync_marker_pending` so `load_settings_full` persists it on the
+///   primary's first load. Until it is on disk every parse re-applies it (a
+///   pure function of the file bytes, so the settings cache stays
+///   consistent).
+pub(crate) fn migrate_coord_sync_default_on(raw: &serde_json::Value, settings: &mut Settings) {
+    if raw.get("coord_sync_default_on_applied").is_some() {
         return;
     }
-    settings.cloud_sync_enabled = true;
+    settings.coord_sync_enabled = true;
     settings.session_metadata_sync_enabled = true;
-    settings.cloud_sync_default_on_applied = true;
+    settings.coord_sync_default_on_applied = true;
+    settings.coord_sync_marker_pending = true;
 }
 
 /// Save settings to file (atomic write to prevent corruption on crash)
@@ -7411,13 +7482,13 @@ pub fn save_helper_tasks_settings(helper_tasks: HelperTasksSettings) -> Result<(
 // ============================================================================
 
 /// Get the cloud session sync consent flag (gate 1). Default false.
-pub fn get_cloud_sync_enabled() -> bool {
-    load_settings().cloud_sync_enabled
+pub fn get_coord_sync_enabled() -> bool {
+    load_settings().coord_sync_enabled
 }
 
 /// Persist the cloud session sync consent flag.
-pub fn save_cloud_sync_enabled(enabled: bool) -> Result<(), String> {
-    update_settings(|settings| settings.cloud_sync_enabled = enabled)
+pub fn save_coord_sync_enabled(enabled: bool) -> Result<(), String> {
+    update_settings(|settings| settings.coord_sync_enabled = enabled)
 }
 
 /// Short-lived cache for [`get_remote_attach_preference`]: the backend relay

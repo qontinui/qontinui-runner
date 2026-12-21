@@ -1,4 +1,4 @@
-//! Transcript-chunk outbox emitter — durable, opt-in cloud sync of AI
+//! Transcript-chunk outbox emitter — durable, opt-in coord sync of AI
 //! conversation transcripts. Plan
 //! `2026-07-09-runner-session-history-cloud-sync` §3.2 (Phase 2, runner side).
 //!
@@ -26,7 +26,7 @@
 //!
 //! ## Gates
 //!
-//! 1. **Runner-global** — `Settings.cloud_sync_enabled`. Default `true` as
+//! 1. **Runner-global** — `Settings.coord_sync_enabled`. Default `true` as
 //!    of plan `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
 //!    §3.5 (`engineering-priorities` `capability-ships-enabled`: ship-on
 //!    with a reachable off-switch, not off-by-default) — an existing
@@ -201,7 +201,7 @@ fn offset_log_path_for(outbox_path: &Path) -> PathBuf {
 /// Append-only JSON lines, last-write-wins on replay, compacted in place —
 /// the same shape (and for the same reasons) as the outbox it sits beside.
 /// Never fails a caller: an unwritable sidecar degrades to the pre-Phase-2
-/// in-memory-only behaviour with one warning, because losing cloud sync is
+/// in-memory-only behaviour with one warning, because losing coord sync is
 /// worse than losing durability of an offset that only matters across a
 /// restart.
 pub struct TranscriptOffsetLog {
@@ -506,7 +506,7 @@ impl TranscriptEmitter {
     }
 
     /// Emit one transcript block for `session_key`. Gates 1 and 2 (the user's
-    /// `Settings.cloud_sync_enabled` and the tenant's `egress_transcript_sync`,
+    /// `Settings.coord_sync_enabled` and the tenant's `egress_transcript_sync`,
     /// via [`crate::egress::transcript_sync_permitted`]) are checked first —
     /// when either is off, this returns before any allocation or I/O and
     /// nothing leaves the machine.
@@ -581,7 +581,7 @@ impl TranscriptEmitter {
             if skipped.insert(session_key.to_string()) {
                 tracing::debug!(
                     session_key,
-                    "transcript_emitter: no coord session for session key — skipping cloud sync"
+                    "transcript_emitter: no coord session for session key — skipping coord sync"
                 );
             }
             return 0;

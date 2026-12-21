@@ -605,7 +605,7 @@ fn retrieve_graph(graph: &KnowledgeGraph, query: &str, limit: usize) -> Vec<Memo
 async fn retrieve_tenant_memory(query: &str, limit: usize) -> Vec<MemoryResult> {
     use crate::database::embedding_client::EmbeddingClient;
 
-    // Consent gate: with cloud sync off — the user's toggle OR the tenant's
+    // Consent gate: with coord sync off — the user's toggle OR the tenant's
     // `egress_transcript_sync` switch — the query text must not egress.
     if !crate::egress::transcript_sync_permitted() {
         return Vec::new();

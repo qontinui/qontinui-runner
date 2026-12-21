@@ -6,7 +6,7 @@
 //! Features:
 //! - Store natural language descriptions alongside full .spec.ts code
 //! - Execute tests via Node.js subprocess with JSON reporter
-//! - Optional cloud sync with qontinui-web
+//! - Optional sync with qontinui-web
 //!
 //! # Module Structure
 //!
