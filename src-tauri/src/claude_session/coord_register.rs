@@ -1497,8 +1497,9 @@ impl AiCoordRegistrar {
     /// `egress_transcript_sync` switch). A closed gate refuses the bind and
     /// everything it writes, so on such a machine no pane row ever carried an
     /// account, and coord's launch budget could count the machine's live work
-    /// only as `in_flight_unattributed` (spaceship 2026-12-20: 0 of 305 rows
-    /// labelled, `cloud_sync_enabled: false`). The label is not transcript
+    /// only as `in_flight_unattributed` (spaceship, `cloud_sync_enabled:
+    /// false`; coord finding fa18d14c-7fdf-440c-be65-cfa2a4b773fa). The label
+    /// is not transcript
     /// content: it is the config dir's basename (`.claude-gmail`), the same
     /// name the account-usage report already sends coord for every account
     /// whatever the gate says. The local `config_dir` path stays behind the

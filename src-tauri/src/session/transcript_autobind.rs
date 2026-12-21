@@ -313,27 +313,27 @@ static ACCOUNT_STAMPS: Mutex<Option<HashMap<String, (Uuid, NewSessionTenant)>>> 
 /// was the only path that put an `account_label` on a terminal-hosted
 /// session's coord row. A machine whose user keeps `cloud_sync_enabled` off
 /// therefore never labelled a session, and coord's launch budget counted its
-/// live work only as `in_flight_unattributed` (spaceship 2026-12-20: 0 of 305
-/// coord rows labelled; the coverage report read
-/// `transcript_sync_permitted=Some(false)` on every one of its 1416 samples
-/// that day). The label is identity, not transcript content (see
+/// live work only as `in_flight_unattributed` (spaceship, coord finding
+/// fa18d14c-7fdf-440c-be65-cfa2a4b773fa: no labelled row in 24 h, while the
+/// coverage report read `transcript_sync_permitted=Some(false)`). The label is
+/// identity, not transcript content (see
 /// [`AiCoordRegistrar::stamp_live_pane_account`]), so it is written without
 /// the consent the transcript needs — and only onto a LIVE pane's own row
 /// ([`local_decision`]), which needs no coord lookup: a transcript no live
 /// pane hosts is left alone, as before.
 ///
-/// Once per session per (row, tenant): a pane whose row or tenant changes (a
-/// re-decided tenant, a `/clear` onto another row) is stamped again. A
-/// `Refused` row has no slot to write under and is skipped. Records the stamp
-/// as it answers; the caller undoes it with [`forget_account_stamp`] when the
-/// write did not land.
+/// The lookup reads the terminal plane, so it runs at most once per
+/// [`ATTEMPT_WINDOW`] per session ([`STAMP_LEDGER`]): with the gate closed no
+/// session ever binds, and every append would otherwise pay for it.
 ///
 /// [`AiCoordRegistrar::stamp_live_pane_account`]: crate::claude_session::coord_register::AiCoordRegistrar::stamp_live_pane_account
 pub(crate) fn account_stamp_due(
     tailer: &SessionTranscriptTailer,
     identity: &TranscriptIdentity,
 ) -> Option<(Uuid, NewSessionTenant)> {
-    if identity.account_label.trim().is_empty() {
+    if identity.account_label.trim().is_empty()
+        || !STAMP_LEDGER.try_begin(&identity.claude_session_id, Instant::now())
+    {
         return None;
     }
     let Some(Decision::AdoptLivePane { row, tenant }) =
@@ -341,28 +341,64 @@ pub(crate) fn account_stamp_due(
     else {
         return None;
     };
+    note_account_stamp(&identity.claude_session_id, row, tenant).then_some((row, tenant))
+}
+
+/// Record that `key`'s pane row `row` (tenant `tenant`) is being stamped.
+/// `false` when that exact stamp is already recorded, or the row is `Refused`
+/// (no slot to write under) — nothing to write. Once per session per (row,
+/// tenant): a pane whose row or tenant changes (a re-decided tenant, a
+/// `/clear` onto another row) is stamped again. "Recorded" means queued in
+/// the outbox: a PATCH coord later drops is not retried until the pair
+/// changes (best-effort, as every resume-parameter write is).
+fn note_account_stamp(key: &str, row: Uuid, tenant: NewSessionTenant) -> bool {
     if matches!(tenant, NewSessionTenant::Refused) {
-        return None;
+        return false;
     }
     let mut g = ACCOUNT_STAMPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stamps = g.get_or_insert_with(HashMap::new);
-    if stamps.get(&identity.claude_session_id) == Some(&(row, tenant)) {
-        return None;
+    if stamps.get(key) == Some(&(row, tenant)) {
+        return false;
     }
-    stamps.insert(identity.claude_session_id.clone(), (row, tenant));
-    Some((row, tenant))
+    stamps.insert(key.to_string(), (row, tenant));
+    true
 }
 
-/// Undo [`account_stamp_due`]'s record for `key` (its write did not land).
-fn forget_account_stamp(key: &str) {
+/// Undo [`note_account_stamp`]'s record of `(row, tenant)` for `key` (its
+/// write did not land), and let the next append look again at once. A newer
+/// record for `key` is left alone.
+fn forget_account_stamp(key: &str, row: Uuid, tenant: NewSessionTenant) {
     if let Some(m) = ACCOUNT_STAMPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
     {
-        m.remove(key);
+        if m.get(key) == Some(&(row, tenant)) {
+            m.remove(key);
+        }
+    }
+    STAMP_LEDGER.forget(key);
+}
+
+/// Stamp `row` with `identity`'s account label unless that stamp is already
+/// recorded ([`note_account_stamp`]). Blocking (outbox write). The bind path's
+/// twin of [`account_stamp_due`], for a live pane whose bind the transcript
+/// gate refused in the pane's OWN tenant's scope while the default scope was
+/// open (a multi-bound device).
+fn stamp_refused_live_pane(
+    tailer: &SessionTranscriptTailer,
+    identity: &TranscriptIdentity,
+    row: Uuid,
+    tenant: NewSessionTenant,
+) {
+    let key = &identity.claude_session_id;
+    if identity.account_label.trim().is_empty() || !note_account_stamp(key, row, tenant) {
+        return;
+    }
+    if !tailer.stamp_live_pane_account(row, tenant, &identity.account_label) {
+        forget_account_stamp(key, row, tenant);
     }
 }
 
@@ -388,9 +424,22 @@ impl AttemptLedger {
             }
         }
     }
+
+    /// Drop `key`'s last attempt, so its next [`Self::try_begin`] passes.
+    pub fn forget(&self, key: &str) {
+        self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+    }
 }
 
 static LEDGER: std::sync::LazyLock<AttemptLedger> =
+    std::sync::LazyLock::new(AttemptLedger::default);
+
+/// [`account_stamp_due`]'s own throttle, apart from [`LEDGER`] so a stamp
+/// attempt never delays a bind once the gate opens.
+static STAMP_LEDGER: std::sync::LazyLock<AttemptLedger> =
     std::sync::LazyLock::new(AttemptLedger::default);
 
 /// Apply a [`Decision`] through the tailer's binder, which writes nothing
@@ -469,6 +518,11 @@ pub(crate) fn apply_decision(
             })
         }
         Err(BindRefusal::SyncDisabled) => {
+            // Refused in the pane's own tenant's scope: its row still gets
+            // the account label (see `account_stamp_due`).
+            if let Decision::AdoptLivePane { row, tenant } = decision {
+                stamp_refused_live_pane(tailer, identity, *row, *tenant);
+            }
             if note_refusal(&identity.claude_session_id, gate) {
                 info!(
                     "transcript_autobind: {} not bound: transcript sync is closed in scope {:?} \
@@ -556,7 +610,7 @@ pub fn spawn_ensure_bound(tailer: &Arc<SessionTranscriptTailer>, path: &Path) {
                     .await;
                 if !matches!(joined, Ok(true)) {
                     // Not written: let the next append try again.
-                    forget_account_stamp(&key);
+                    forget_account_stamp(&key, row, tenant);
                 }
             });
         }
@@ -969,10 +1023,20 @@ mod tests {
                 c.autobind_deferred, 1,
                 "{level:?}: the refusal is a deferral"
             );
+            // Nothing but the pane row's account label: the bind, the replay
+            // and the `config_dir` stay behind the gate (multi-bound device,
+            // the pane's own tenant closed).
+            let written = outbox.pending().unwrap();
             assert!(
-                outbox.pending().unwrap().is_empty(),
-                "{level:?}: nothing was written"
+                written
+                    .iter()
+                    .all(|r| r.session_id == pane_row && r.event_kind == "state_change"),
+                "{level:?}: {written:?}"
             );
+            for r in &written {
+                assert_eq!(r.payload["account_label"], ".claude-paktis", "{level:?}");
+                assert!(r.payload.get("config_dir").is_none(), "{level:?}");
+            }
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
@@ -1601,21 +1665,35 @@ mod tests {
         );
         assert!(r.session_id_for(&csid).is_none(), "nothing was bound");
 
-        // Once per (row, tenant).
+        // The lookup is throttled per session: inside the window nothing is
+        // looked up, whatever changed.
+        *pane_tenant.lock().unwrap() = NewSessionTenant::Stated(Uuid::new_v4());
+        assert_eq!(account_stamp_due(&t, &id), None, "throttled");
+        *pane_tenant.lock().unwrap() = NewSessionTenant::Stated(tenant);
+        // Once per (row, tenant), each check past the throttle.
+        STAMP_LEDGER.forget(&csid);
         assert_eq!(account_stamp_due(&t, &id), None, "already stamped");
         // A re-decided tenant (runner#3751's late row) is stamped again.
         let other = Uuid::new_v4();
         *pane_tenant.lock().unwrap() = NewSessionTenant::Stated(other);
+        STAMP_LEDGER.forget(&csid);
         assert_eq!(
             account_stamp_due(&t, &id),
             Some((pane_row, NewSessionTenant::Stated(other)))
         );
+        // A failed write forgets only its own record: an older failure does
+        // not erase the newer stamp.
+        forget_account_stamp(&csid, pane_row, NewSessionTenant::Stated(tenant));
+        STAMP_LEDGER.forget(&csid);
+        assert_eq!(account_stamp_due(&t, &id), None, "the newer stamp stands");
         // A refused row has no slot: nothing is due, and nothing is written.
         *pane_tenant.lock().unwrap() = NewSessionTenant::Refused;
+        STAMP_LEDGER.forget(&csid);
         assert_eq!(account_stamp_due(&t, &id), None);
         assert!(!t.stamp_live_pane_account(pane_row, NewSessionTenant::Refused, ".claude-x"));
         // No live pane hosts it: nothing is due (coord is never asked).
         *row.lock().unwrap() = None;
+        STAMP_LEDGER.forget(&csid);
         assert_eq!(account_stamp_due(&t, &id), None);
     }
 
