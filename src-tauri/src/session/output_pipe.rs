@@ -618,7 +618,11 @@ mod backoff_tests {
         assert!(b.paused(t0 + Duration::from_secs(1)));
         assert!(!b.paused(t0 + STANDING_REFUSAL_BACKOFF_START));
         let seq: Vec<u64> = (0..6).map(|_| b.on_refusal(t0).as_secs()).collect();
-        assert_eq!(seq, vec![60, 120, 240, 480, 600, 600], "doubles, then capped");
+        assert_eq!(
+            seq,
+            vec![60, 120, 240, 480, 600, 600],
+            "doubles, then capped"
+        );
         b.on_stored();
         assert!(!b.paused(t0));
         assert_eq!(b.on_refusal(t0), STANDING_REFUSAL_BACKOFF_START);
@@ -669,7 +673,10 @@ mod backoff_tests {
             )
             .await;
             assert!(buffer.is_empty(), "a flush always clears the buffer");
-            assert_eq!(offset, 0, "a refused or dropped chunk never advances the offset");
+            assert_eq!(
+                offset, 0,
+                "a refused or dropped chunk never advances the offset"
+            );
         }
         (hits.load(Ordering::SeqCst), backoff)
     }
@@ -716,8 +723,7 @@ mod backoff_tests {
         for i in 0..3 {
             if i == 2 {
                 // End the pause without sleeping.
-                backoff.paused_until =
-                    Some(tokio::time::Instant::now() - Duration::from_millis(1));
+                backoff.paused_until = Some(tokio::time::Instant::now() - Duration::from_millis(1));
             }
             let mut buffer = b"terminal bytes".to_vec();
             paced_flush(
@@ -731,11 +737,22 @@ mod backoff_tests {
             )
             .await;
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "refused, dropped locally, then posted");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "refused, dropped locally, then posted"
+        );
         assert_eq!(offset, 14, "the stored chunk advances the offset");
-        assert_eq!(backoff.next_pause, STANDING_REFUSAL_BACKOFF_START, "a store resets");
+        assert_eq!(
+            backoff.next_pause, STANDING_REFUSAL_BACKOFF_START,
+            "a store resets"
+        );
         assert!(backoff.paused_until.is_none());
-        assert_eq!(backoff.take_drops(), (0, 0), "the ended pause's drops were reported");
+        assert_eq!(
+            backoff.take_drops(),
+            (0, 0),
+            "the ended pause's drops were reported"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
