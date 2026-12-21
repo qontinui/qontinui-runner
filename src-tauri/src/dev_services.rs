@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error_monitor::types::ParserType;
 use crate::process_capture::ProcessConfig;
@@ -47,6 +47,30 @@ const DOCKER_SERVICE_ID_SUFFIX: &str = "dev-docker";
 const BACKEND_SERVICE_ID_SUFFIX: &str = "dev-backend";
 const FRONTEND_SERVICE_ID_SUFFIX: &str = "dev-frontend";
 const EMBEDDING_SERVICE_ID_SUFFIX: &str = "dev-embedding";
+
+/// Names a dev-service default used to carry, each with the id suffix of the
+/// default that carried it. A stored entry still wearing one was named by the
+/// runner, not by the user, so `upgrade_and_dedupe_configs` matches it to that
+/// default and gives it the default's current name; any other name is the
+/// user's and is kept.
+const RETIRED_DEFAULT_NAMES: &[(&str, &str)] = &[(
+    DOCKER_SERVICE_ID_SUFFIX,
+    "Docker Services (PostgreSQL, Redis, MinIO)",
+)];
+
+/// The default that carried `name`, when `name` is one of
+/// `RETIRED_DEFAULT_NAMES` and that default is among `defaults`.
+fn retired_name_owner<'a>(
+    defaults: &'a [ProcessConfig],
+    workspace: &Path,
+    name: &str,
+) -> Option<&'a ProcessConfig> {
+    let (suffix, _) = RETIRED_DEFAULT_NAMES
+        .iter()
+        .find(|(_, retired)| *retired == name)?;
+    let id = dev_service_id(workspace, suffix);
+    defaults.iter().find(|d| d.id == id)
+}
 
 /// Generate a deterministic dev service ID based on workspace path and service name.
 ///
@@ -62,11 +86,14 @@ fn dev_service_id(workspace: &Path, suffix: &str) -> String {
 /// Generate default dev-mode ProcessConfigs for the qontinui stack.
 ///
 /// Returns configs for:
-/// - Docker services (start_group 0, port 5432)
+/// - Docker services (start_group 0, port 6379, the web compose's Redis)
 /// - Backend / FastAPI (start_group 1, port 8000)
 /// - Frontend / Next.js (start_group 1, port 3001)
+/// - Embedding service (start_group 2, port 8001), when the runner's embedding
+///   server script exists
 ///
-/// All configs have `auto_start: true` and `dev_only: true`.
+/// All configs have `auto_start: true`. All but the embedding service are
+/// `dev_only: true`; embeddings are needed in production too.
 pub fn get_default_dev_services(workspace: &Path) -> Vec<ProcessConfig> {
     let web_dir = workspace.join("qontinui-web");
     let backend_dir = web_dir.join("backend");
@@ -74,16 +101,17 @@ pub fn get_default_dev_services(workspace: &Path) -> Vec<ProcessConfig> {
 
     let mut services = Vec::new();
 
-    // Docker services (PostgreSQL, Redis, MinIO)
+    // Docker services: what the web compose runs, Redis and the object store.
+    // The health check probes the port that compose publishes for Redis.
     if web_dir.join("docker-compose.yml").exists() {
         services.push(ProcessConfig {
             id: dev_service_id(workspace, DOCKER_SERVICE_ID_SUFFIX),
-            name: "Docker Services (PostgreSQL, Redis, MinIO)".to_string(),
+            name: "Docker Services (Redis, object store)".to_string(),
             command: "docker".to_string(),
             args: vec!["compose".to_string(), "up".to_string(), "-d".to_string()],
             cwd: web_dir.to_string_lossy().to_string(),
             env: HashMap::new(),
-            health_port: Some(5432),
+            health_port: Some(6379),
             parser: ParserType::Generic,
             auto_start: true,
             category: "infrastructure".to_string(),
@@ -152,6 +180,11 @@ pub fn get_default_dev_services(workspace: &Path) -> Vec<ProcessConfig> {
         // `--hostname 0.0.0.0` lets the runner (and, in container/WSL setups,
         // other hosts on the bridge) reach the dev server; the Next.js
         // default of `localhost` rejects non-loopback peers.
+        //
+        // Neither these args nor `build_args` name a bundler: the spawn adds
+        // the `--webpack` / `--turbopack` the app's own `dev` / `build` script
+        // passes (`mirror_next_bundler_flag`), so it follows the app's
+        // `package.json` without a stored-config migration.
         services.push(ProcessConfig {
             id: dev_service_id(workspace, FRONTEND_SERVICE_ID_SUFFIX),
             name: "Frontend (Next.js)".to_string(),
@@ -270,16 +303,28 @@ pub fn get_missing_dev_services(
 ///
 /// Two responsibilities, run in order:
 ///
-/// 1. **Sync:** for every enabled config whose `health_port` matches a
-///    dev-service default, overwrite the launch-critical fields
-///    (`command/args/cwd/env/start_group/dev_only/auto_start/build_command/
-///    build_args`) with the current default. This keeps stale user entries —
-///    old commands like `python -m uvicorn main:app` pointing at files that
-///    no longer exist — aligned with whatever `get_default_dev_services` says
-///    today. Per project stance (no external users yet, dev mode), silent
-///    sync is preferred to leaving broken configs in place. User-only fields
-///    (`id`, `name`, `buffer_size`, `ignore_patterns`, `rebuild_enabled`)
-///    are preserved.
+/// 1. **Sync:** for every enabled config that is a dev-service default's
+///    canonical entry (its deterministic UUID v5 id), that still wears a name
+///    the default used to carry (`RETIRED_DEFAULT_NAMES`, which finds an entry
+///    stored under an id minted from another spelling of the workspace root),
+///    or whose `health_port` matches a dev-service default, overwrite the launch-critical fields
+///    (`command/args/cwd/env/health_port/start_group/dev_only/auto_start/
+///    build_command/build_args`) with the current default. This keeps stale
+///    user entries — old commands like `python -m uvicorn main:app` pointing
+///    at files that no longer exist — aligned with whatever
+///    `get_default_dev_services` says today. Per project stance (no external
+///    users yet, dev mode), silent sync is preferred to leaving broken configs
+///    in place. Matching the canonical entry by id first is what lets it
+///    follow its default when the default's own port moves: matched by port
+///    alone, it would keep probing the old port while
+///    `get_missing_dev_services` injected the default a second time under the
+///    same id. User-only fields (`id`, `name`, `buffer_size`,
+///    `ignore_patterns`, `rebuild_enabled`) are preserved, except that a name
+///    in `RETIRED_DEFAULT_NAMES` that this default carried (one the runner
+///    gave, not the user) becomes the default's current name. Matching by
+///    port takes any enabled entry on a default's port for that default, the
+///    user's own included: an entry of the user's on 6379 is synced to the
+///    Docker default, as one on 5432 was before that default moved.
 ///
 /// 2. **Dedupe:** for each dev-service port, collapse to a single config.
 ///    Prefer the canonical dev-service entry (deterministic UUID v5) when
@@ -297,10 +342,16 @@ pub fn upgrade_and_dedupe_configs(configs: &mut Vec<ProcessConfig>, workspace: &
         if !config.enabled {
             continue;
         }
-        let Some(port) = config.health_port else {
-            continue;
-        };
-        let Some(dev_default) = defaults.iter().find(|d| d.health_port == Some(port)) else {
+        let Some(dev_default) = defaults
+            .iter()
+            .find(|d| d.id == config.id)
+            .or_else(|| retired_name_owner(&defaults, workspace, &config.name))
+            .or_else(|| {
+                config
+                    .health_port
+                    .and_then(|port| defaults.iter().find(|d| d.health_port == Some(port)))
+            })
+        else {
             continue;
         };
 
@@ -308,6 +359,7 @@ pub fn upgrade_and_dedupe_configs(configs: &mut Vec<ProcessConfig>, workspace: &
             || config.args != dev_default.args
             || config.cwd != dev_default.cwd
             || config.env != dev_default.env
+            || config.health_port != dev_default.health_port
             || config.start_group != dev_default.start_group
             || config.dev_only != dev_default.dev_only
             || config.auto_start != dev_default.auto_start
@@ -316,10 +368,11 @@ pub fn upgrade_and_dedupe_configs(configs: &mut Vec<ProcessConfig>, workspace: &
 
         if differs {
             info!(
-                "Dev-mode: syncing config '{}' (port {}) to dev-service defaults -> command='{}', start_group={}, dev_only={}, auto_start={}",
+                "Dev-mode: syncing config '{}' (port {:?}) to dev-service defaults -> command='{}', port={:?}, start_group={}, dev_only={}, auto_start={}",
                 config.name,
-                port,
+                config.health_port,
                 dev_default.command,
+                dev_default.health_port,
                 dev_default.start_group,
                 dev_default.dev_only,
                 dev_default.auto_start
@@ -328,11 +381,24 @@ pub fn upgrade_and_dedupe_configs(configs: &mut Vec<ProcessConfig>, workspace: &
             config.args = dev_default.args.clone();
             config.cwd = dev_default.cwd.clone();
             config.env = dev_default.env.clone();
+            config.health_port = dev_default.health_port;
             config.start_group = dev_default.start_group;
             config.dev_only = dev_default.dev_only;
             config.auto_start = dev_default.auto_start;
             config.build_command = dev_default.build_command.clone();
             config.build_args = dev_default.build_args.clone();
+            changed = true;
+        }
+
+        if config.name != dev_default.name
+            && retired_name_owner(&defaults, workspace, &config.name)
+                .is_some_and(|owner| owner.id == dev_default.id)
+        {
+            info!(
+                "Dev-mode: renaming '{}' to its default's current name '{}'",
+                config.name, dev_default.name
+            );
+            config.name = dev_default.name.clone();
             changed = true;
         }
     }
@@ -375,6 +441,117 @@ pub fn upgrade_and_dedupe_configs(configs: &mut Vec<ProcessConfig>, workspace: &
     changed
 }
 
+/// The Next.js bundler flags a `package.json` script may pass to `next dev`
+/// or `next build`.
+const NEXT_BUNDLER_FLAGS: [&str; 2] = ["--webpack", "--turbopack"];
+
+/// Mirror the bundler flag a Next.js app's own `package.json` script declares
+/// onto a spawn of `npx next dev` or `npx next build`.
+///
+/// The runner's frontend service runs `npx next dev` and `npx next build`
+/// itself, not the app's `dev` / `build` scripts, so a `--webpack` or
+/// `--turbopack` those scripts pass would otherwise never reach the spawn. This
+/// reads `<cwd>/package.json`, takes the script for the same subcommand
+/// (`scripts.dev` or `scripts.build`), finds its `&&` segment that runs
+/// `next <subcommand>`, and when that segment carries one of the two flags,
+/// returns `args` with that flag inserted directly after the subcommand.
+///
+/// It acts only when `command` is `npx` (in any case, with a `.cmd` or `.exe`
+/// suffix stripped, and with or without a directory), `args` start with
+/// `next dev` or `next build`, and `args` hold
+/// neither flag already. In every other case it returns `args` unchanged; an
+/// unreadable or unparseable `package.json`, or a missing script, also logs a
+/// warning naming the path.
+///
+/// Both spawn paths call it (`ManagedProcess::build_command` and
+/// `ProcessCaptureManager::run_build_command`) and read the file each time, so
+/// a `package.json` change reaches a service at its next (re)start, and neither
+/// the defaults nor the stored configs carry the flag.
+pub(crate) fn mirror_next_bundler_flag(cwd: &Path, command: &str, args: &[String]) -> Vec<String> {
+    // A path-qualified npx, or `npx.exe`, is the same program.
+    let program = Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    let stem = program
+        .strip_suffix(".cmd")
+        .or_else(|| program.strip_suffix(".exe"))
+        .unwrap_or(&program);
+    if stem != "npx" {
+        return args.to_vec();
+    }
+    let subcommand = match args {
+        [next, sub, ..] if next == "next" && (sub == "dev" || sub == "build") => sub.as_str(),
+        _ => return args.to_vec(),
+    };
+    if args
+        .iter()
+        .any(|arg| NEXT_BUNDLER_FLAGS.contains(&arg.as_str()))
+    {
+        return args.to_vec();
+    }
+
+    let manifest = cwd.join("package.json");
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(e) => {
+            warn!(
+                "Dev-mode: cannot read {} to mirror its `next {}` bundler flag: {}",
+                manifest.display(),
+                subcommand,
+                e
+            );
+            return args.to_vec();
+        }
+    };
+    let package: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(package) => package,
+        Err(e) => {
+            warn!(
+                "Dev-mode: cannot parse {} to mirror its `next {}` bundler flag: {}",
+                manifest.display(),
+                subcommand,
+                e
+            );
+            return args.to_vec();
+        }
+    };
+    let Some(script) = package
+        .get("scripts")
+        .and_then(|scripts| scripts.get(subcommand))
+        .and_then(|script| script.as_str())
+    else {
+        warn!(
+            "Dev-mode: {} has no `scripts.{}` to mirror a `next {}` bundler flag from",
+            manifest.display(),
+            subcommand,
+            subcommand
+        );
+        return args.to_vec();
+    };
+
+    let flag = script
+        .split("&&")
+        .map(|segment| segment.split_whitespace().collect::<Vec<_>>())
+        .find(|tokens| {
+            tokens
+                .windows(2)
+                .any(|pair| pair[0] == "next" && pair[1] == subcommand)
+        })
+        .and_then(|tokens| {
+            tokens
+                .into_iter()
+                .find(|token| NEXT_BUNDLER_FLAGS.contains(token))
+        });
+
+    let mut mirrored = args.to_vec();
+    if let Some(flag) = flag {
+        mirrored.insert(2, flag.to_string());
+    }
+    mirrored
+}
+
 /// Check if the current environment is development mode.
 pub fn is_dev_mode() -> bool {
     crate::runtime_env::detect_environment() == "development"
@@ -383,6 +560,7 @@ pub fn is_dev_mode() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use tempfile::TempDir;
 
@@ -406,6 +584,179 @@ mod tests {
         // Embedding service is only emitted when this script exists.
         fs::write(python_bridge.join("embedding_server.py"), "# stub\n").unwrap();
         tmp
+    }
+
+    /// The frontend entry, as `get_default_dev_services` emits it for `ws`.
+    fn frontend_default(ws: &Path) -> ProcessConfig {
+        get_default_dev_services(ws)
+            .into_iter()
+            .find(|s| s.id == dev_service_id(ws, FRONTEND_SERVICE_ID_SUFFIX))
+            .expect("the frontend entry is emitted when frontend/package.json exists")
+    }
+
+    /// The frontend entry's dev args (`Dev`) or build args (`Build`) as stored,
+    /// and as `mirror_next_bundler_flag` returns them once the frontend's
+    /// `package.json` holds `package_json` (`None` deletes the file).
+    fn mirror_frontend(package_json: Option<&str>, spawn: Spawn) -> (Vec<String>, Vec<String>) {
+        let tmp = make_workspace();
+        let frontend = frontend_default(tmp.path());
+        let manifest = Path::new(&frontend.cwd).join("package.json");
+        match package_json {
+            Some(text) => fs::write(&manifest, text).unwrap(),
+            None => fs::remove_file(&manifest).unwrap(),
+        }
+        let (command, args) = match spawn {
+            Spawn::Dev => (frontend.command.clone(), frontend.args.clone()),
+            Spawn::Build => (
+                frontend
+                    .build_command
+                    .clone()
+                    .expect("the frontend entry has a build command"),
+                frontend.build_args.clone(),
+            ),
+        };
+        let mirrored = mirror_next_bundler_flag(Path::new(&frontend.cwd), &command, &args);
+        (args, mirrored)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Spawn {
+        Dev,
+        Build,
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// Web's `dev` script passing `--webpack` puts it directly after
+    /// `next dev` in the frontend's dev spawn.
+    #[test]
+    fn dev_script_webpack_flag_reaches_the_dev_spawn() {
+        let (_, mirrored) = mirror_frontend(
+            Some(r#"{"scripts":{"dev":"next dev --webpack --port 3001 --hostname 0.0.0.0"}}"#),
+            Spawn::Dev,
+        );
+        assert_eq!(
+            mirrored,
+            strings(&[
+                "next",
+                "dev",
+                "--webpack",
+                "--port",
+                "3001",
+                "--hostname",
+                "0.0.0.0"
+            ])
+        );
+    }
+
+    /// Web's composite `build` script: the flag comes from the `&&` segment
+    /// that runs `next build`.
+    #[test]
+    fn composite_build_script_flag_reaches_the_build_spawn() {
+        let (_, mirrored) = mirror_frontend(
+            Some(
+                r#"{"scripts":{"build":"node scripts/inject-build-id.mjs pre && next build --webpack && node scripts/inject-build-id.mjs post"}}"#,
+            ),
+            Spawn::Build,
+        );
+        assert_eq!(mirrored, strings(&["next", "build", "--webpack"]));
+    }
+
+    #[test]
+    fn scripts_without_a_bundler_flag_leave_the_args_unchanged() {
+        let package = r#"{"scripts":{
+            "dev":"next dev --port 3001 --hostname 0.0.0.0",
+            "build":"node scripts/inject-build-id.mjs pre && next build && node scripts/inject-build-id.mjs post"}}"#;
+        for spawn in [Spawn::Dev, Spawn::Build] {
+            let (stored, mirrored) = mirror_frontend(Some(package), spawn);
+            assert_eq!(mirrored, stored);
+        }
+    }
+
+    #[test]
+    fn turbopack_flag_is_mirrored() {
+        let (_, mirrored) = mirror_frontend(
+            Some(r#"{"scripts":{"dev":"next dev --turbopack --port 3001"}}"#),
+            Spawn::Dev,
+        );
+        assert_eq!(
+            mirrored,
+            strings(&[
+                "next",
+                "dev",
+                "--turbopack",
+                "--port",
+                "3001",
+                "--hostname",
+                "0.0.0.0"
+            ])
+        );
+    }
+
+    /// Args that already name a bundler are left alone: the flag is not
+    /// added twice, and a different one is not added beside it.
+    #[test]
+    fn a_bundler_flag_already_in_the_args_is_not_added_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"dev":"next dev --webpack"}}"#,
+        )
+        .unwrap();
+        for args in [
+            strings(&["next", "dev", "--webpack", "--port", "3001"]),
+            strings(&["next", "dev", "--port", "3001", "--turbopack"]),
+        ] {
+            assert_eq!(mirror_next_bundler_flag(tmp.path(), "npx", &args), args);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_garbled_package_json_or_script_leaves_the_args_unchanged() {
+        for package_json in [
+            None,
+            Some("{ not json"),
+            Some(r#"{"scripts":{"lint":"next lint"}}"#),
+        ] {
+            for spawn in [Spawn::Dev, Spawn::Build] {
+                let (stored, mirrored) = mirror_frontend(package_json, spawn);
+                assert_eq!(mirrored, stored, "package.json {package_json:?}");
+            }
+        }
+    }
+
+    /// Only an `npx` spawn (any case, `.cmd` stripped) of `next dev` or
+    /// `next build` is mirrored.
+    #[test]
+    fn only_an_npx_next_dev_or_build_spawn_is_mirrored() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"dev":"next dev --webpack","start":"next start --webpack"}}"#,
+        )
+        .unwrap();
+        let dev = strings(&["next", "dev"]);
+        assert_eq!(
+            mirror_next_bundler_flag(tmp.path(), "NPX.cmd", &dev),
+            strings(&["next", "dev", "--webpack"])
+        );
+        let with_flag = strings(&["next", "dev", "--webpack"]);
+        for npx in ["npx.exe", "nodejs/npx.cmd", "/usr/local/bin/npx"] {
+            assert_eq!(
+                mirror_next_bundler_flag(tmp.path(), npx, &dev),
+                with_flag,
+                "{npx}"
+            );
+        }
+        assert_eq!(mirror_next_bundler_flag(tmp.path(), "npm", &dev), dev);
+        assert_eq!(
+            mirror_next_bundler_flag(tmp.path(), "bin/npx-wrapper", &dev),
+            dev
+        );
+        let start = strings(&["next", "start"]);
+        assert_eq!(mirror_next_bundler_flag(tmp.path(), "npx", &start), start);
     }
 
     /// The embedding service MUST launch under Poetry, not bare `python`. Its
@@ -491,5 +842,197 @@ mod tests {
             frontend.args.get(host_idx + 1).map(String::as_str),
             Some("0.0.0.0")
         );
+    }
+
+    /// The Docker entry, as `get_default_dev_services` emits it for `ws`.
+    fn docker_default(ws: &Path) -> ProcessConfig {
+        get_default_dev_services(ws)
+            .into_iter()
+            .find(|s| s.id == dev_service_id(ws, DOCKER_SERVICE_ID_SUFFIX))
+            .expect("the Docker entry is emitted when qontinui-web/docker-compose.yml exists")
+    }
+
+    /// The fixed host ports each service of a compose document publishes:
+    /// every `ports` entry, in the short form (`[IP:]HOST:CONTAINER[/proto]`)
+    /// or the long form (`published`). An entry with no fixed host port
+    /// publishes none.
+    fn compose_published_host_ports(
+        compose: &serde_yaml::Value,
+    ) -> BTreeMap<String, BTreeSet<u16>> {
+        let mut published = BTreeMap::new();
+        let Some(services) = compose.get("services").and_then(|s| s.as_mapping()) else {
+            return published;
+        };
+        for (name, service) in services {
+            let Some(name) = name.as_str() else {
+                continue;
+            };
+            let ports: &mut BTreeSet<u16> = published.entry(name.to_string()).or_default();
+            let Some(entries) = service.get("ports").and_then(|p| p.as_sequence()) else {
+                continue;
+            };
+            for entry in entries {
+                let host_port = match entry {
+                    serde_yaml::Value::String(short) => {
+                        let mapping = short.split('/').next().unwrap_or(short);
+                        let parts: Vec<&str> = mapping.split(':').collect();
+                        match parts.as_slice() {
+                            [host, _container] => host.parse().ok(),
+                            [_ip, host, _container] => host.parse().ok(),
+                            _ => None,
+                        }
+                    }
+                    serde_yaml::Value::Mapping(_) => entry.get("published").and_then(|p| {
+                        p.as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
+                    }),
+                    _ => None,
+                };
+                ports.extend(host_port);
+            }
+        }
+        published
+    }
+
+    /// The Docker entry's health check must probe the port the web compose
+    /// publishes for Redis, or for its object store when it runs no Redis. It
+    /// probed 5432 after that compose had stopped running Postgres, so its
+    /// badge reported whatever else held 5432.
+    ///
+    /// The compose comes from a fixture: the services of qontinui-web's
+    /// `docker-compose.yml` at `44d7cf105` (blob `8906f918`) and the `ports`
+    /// entries each declares, copied verbatim. Re-copy them when the web
+    /// compose's services or published ports change.
+    #[test]
+    fn docker_entry_probes_a_port_the_web_compose_publishes() {
+        let compose: serde_yaml::Value = serde_yaml::from_str(include_str!(
+            "../tests/fixtures/qontinui-web-docker-compose.yml"
+        ))
+        .expect("the web compose fixture parses as YAML");
+        let published = compose_published_host_ports(&compose);
+        let expected = published
+            .get("redis")
+            .filter(|ports| !ports.is_empty())
+            .or_else(|| published.get("object-store"))
+            .filter(|ports| !ports.is_empty())
+            .expect("the web compose publishes a port for Redis or for its object store");
+
+        let tmp = make_workspace();
+        let port = docker_default(tmp.path())
+            .health_port
+            .expect("the Docker entry probes a port");
+        assert!(
+            expected.contains(&port),
+            "the Docker entry probes port {port}, not the one the web compose publishes for \
+             Redis or its object store (per service: {published:?})"
+        );
+    }
+
+    /// The canonical Docker entry as a box persisted it under the old default:
+    /// the old name, and a probe port no current default uses (5432 on a real
+    /// box; port 1 stands for it, so the test does not depend on which port the
+    /// default probes now).
+    fn stored_under_the_old_default(ws: &Path, name: &str) -> ProcessConfig {
+        let mut stored = docker_default(ws);
+        stored.name = name.to_string();
+        stored.health_port = Some(1);
+        stored
+    }
+
+    /// A stored canonical entry follows its default's moved port, and its
+    /// runner-given name, instead of keeping the stale probe while the default
+    /// is injected a second time under the same id.
+    #[test]
+    fn stored_docker_entry_follows_its_default_port_and_retired_name() {
+        let tmp = make_workspace();
+        let ws = tmp.path();
+        let default = docker_default(ws);
+        let mut configs = vec![stored_under_the_old_default(
+            ws,
+            "Docker Services (PostgreSQL, Redis, MinIO)",
+        )];
+
+        assert!(
+            upgrade_and_dedupe_configs(&mut configs, ws),
+            "the stale entry must be upgraded and persisted"
+        );
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].health_port, default.health_port);
+        assert_eq!(configs[0].name, default.name);
+        assert!(
+            get_missing_dev_services(ws, &configs)
+                .iter()
+                .all(|s| s.id != default.id),
+            "the Docker default must not be injected again under the id the stored entry holds"
+        );
+        assert!(
+            !upgrade_and_dedupe_configs(&mut configs, ws),
+            "a second upgrade must find nothing left to change"
+        );
+    }
+
+    /// A stored Docker entry whose id was minted from another spelling of the
+    /// workspace root: the canonical id does not find it and its old probe
+    /// port matches no default, so only the runner-given name it still wears
+    /// ties it to its default.
+    #[test]
+    fn stored_docker_entry_under_a_foreign_id_follows_its_retired_name() {
+        let tmp = make_workspace();
+        let ws = tmp.path();
+        let default = docker_default(ws);
+        let mut stored =
+            stored_under_the_old_default(ws, "Docker Services (PostgreSQL, Redis, MinIO)");
+        stored.id = dev_service_id(Path::new("another-root-spelling"), DOCKER_SERVICE_ID_SUFFIX);
+        let mut configs = vec![stored];
+
+        assert!(upgrade_and_dedupe_configs(&mut configs, ws));
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].health_port, default.health_port);
+        assert_eq!(configs[0].name, default.name);
+        assert!(
+            get_missing_dev_services(ws, &configs)
+                .iter()
+                .all(|s| s.health_port != default.health_port),
+            "the Docker default must not be injected beside the entry that now probes its port"
+        );
+    }
+
+    /// A retired name ties an entry to the default that carried it, even when
+    /// the entry probes another default's port.
+    #[test]
+    fn a_retired_name_wins_over_another_defaults_port() {
+        let tmp = make_workspace();
+        let ws = tmp.path();
+        let default = docker_default(ws);
+        let backend_port = get_default_dev_services(ws)
+            .into_iter()
+            .find(|s| s.id == dev_service_id(ws, BACKEND_SERVICE_ID_SUFFIX))
+            .and_then(|s| s.health_port)
+            .expect("the backend entry probes a port");
+        let mut stored =
+            stored_under_the_old_default(ws, "Docker Services (PostgreSQL, Redis, MinIO)");
+        stored.id = dev_service_id(Path::new("another-root-spelling"), DOCKER_SERVICE_ID_SUFFIX);
+        stored.health_port = Some(backend_port);
+        let mut configs = vec![stored];
+
+        assert!(upgrade_and_dedupe_configs(&mut configs, ws));
+        assert_eq!(configs[0].command, default.command);
+        assert_eq!(configs[0].health_port, default.health_port);
+        assert_eq!(configs[0].name, default.name);
+    }
+
+    /// A name the user gave the canonical entry is the user's: only the port
+    /// moves.
+    #[test]
+    fn renamed_stored_docker_entry_keeps_its_name_and_follows_the_port() {
+        let tmp = make_workspace();
+        let ws = tmp.path();
+        let default = docker_default(ws);
+        let mut configs = vec![stored_under_the_old_default(ws, "My compose stack")];
+
+        assert!(upgrade_and_dedupe_configs(&mut configs, ws));
+        assert_eq!(configs[0].name, "My compose stack");
+        assert_eq!(configs[0].health_port, default.health_port);
     }
 }

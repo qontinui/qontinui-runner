@@ -3527,7 +3527,10 @@ pub fn attach_device_auth_blocking(
 ///
 /// The returned token is only ever moved into a request header; it must never
 /// reach a log line or a process argument.
-fn count_and_resolve_bearer(scope: TenantScope) -> Option<String> {
+///
+/// `pub(crate)` so `claim_auth::attach_claim_auth` resolves claim writes
+/// through this same counted core rather than a second, uncounted resolver.
+pub(crate) fn count_and_resolve_bearer(scope: TenantScope) -> Option<String> {
     let total = DATA_PLANE_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let bearer = device_bearer_scoped(scope);
     if bearer.is_some() {

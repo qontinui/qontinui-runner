@@ -1,16 +1,14 @@
 //! The seams the actuators act through: the pane doors (the runner's
-//! loopback), the lease, and the doors this PR cannot reach yet.
+//! loopback) and the lease.
 //!
 //! Every actuator takes these as traits so that its refusal and failure cells
 //! run against a scripted pane, and so that the production wiring is one small
-//! struct each ([`HostDoors`], [`AbsentDoors`]).
+//! struct each ([`HostDoors`] here; the lease is [`crate::coord::lease::CoordLease`]
+//! and the C3 writer [`crate::coord::CoordPosters`]).
 //!
-//! **The doors not wired yet fail closed.** The lease (Phase 26) and the C3
-//! write (Phase 18) are wired by the coord adapter (PR 4b); until then
-//! [`AbsentDoors`] answers each with `door_absent`, naming the phase that
-//! builds it; it never grants, never pretends and never falls back to acting
-//! without one, so every `--act` of this crate refuses at the lease, after its
-//! intent is journaled. There is no census poster: one census writer runs per
+//! `AbsentDoors` is a TEST DOUBLE only (PR 4b): it refuses every lease and
+//! C3 write with `door_absent`, which the real doors now say only when a call
+//! finds a door absent. There is no census poster: one census writer runs per
 //! device (Phase 50), and this crate only READS census state.
 
 use serde::Serialize;
@@ -81,13 +79,6 @@ pub struct Grant {
 }
 
 impl Grant {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "minted by the coord lease adapter (Phase 40 PR 4b); until it lands only the test doubles grant"
-        )
-    )]
     pub(crate) fn new(
         lease_id: impl Into<String>,
         terminal_id: impl Into<String>,
@@ -142,9 +133,12 @@ pub trait Posters {
     fn write_c3(&self, op_id: &str) -> Result<(), Refusal>;
 }
 
-/// The lease and the C3 write until the coord adapter wires them.
+/// A lease and C3 writer that refuse everything with `door_absent`: a test
+/// double (the production doors are in [`crate::coord`]).
+#[cfg(test)]
 pub struct AbsentDoors;
 
+#[cfg(test)]
 fn absent(door: &str, phase: u32) -> Refusal {
     Refusal {
         reason: format!("door_absent: {door} (built by lifecycle plan Phase {phase})"),
@@ -153,6 +147,7 @@ fn absent(door: &str, phase: u32) -> Refusal {
     }
 }
 
+#[cfg(test)]
 impl Lease for AbsentDoors {
     fn acquire(&self, _terminal_id: &str, _op_id: &str) -> Result<Grant, Refusal> {
         Err(absent("lease", 26))
@@ -160,6 +155,7 @@ impl Lease for AbsentDoors {
     fn release(&self, _grant: Grant) {}
 }
 
+#[cfg(test)]
 impl Posters for AbsentDoors {
     fn write_c3(&self, _op_id: &str) -> Result<(), Refusal> {
         Err(absent("c3", 18))

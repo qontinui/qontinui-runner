@@ -97,9 +97,13 @@ pub enum RekeySource {
     /// Rung 2: the id the anchor claude's own argv names.
     Rung2,
     /// The provider's `<config>/sessions/<pid>.json` for the anchor pid
-    /// (Phase 1b; no caller on this build).
+    /// (Phase 1b; called from every reconcile tick and the boot pass through
+    /// `apply_reconcile_tick_in_app`).
     ProviderRegistry,
-    /// An R2 pane resume, re-keyed to the pane's current pin (Phase 2).
+    /// An R2 pane resume, re-keyed only to an id harness evidence CONFIRMED
+    /// the pane runs ([`crate::session::ResumePin::Confirmed`] — an adopted
+    /// pane's confirmed lifecycle record, which need not be its spawn pin); an
+    /// unconfirmed spawn pin re-keys nothing (Phase 2).
     R2Resume,
 }
 
@@ -123,8 +127,9 @@ impl RekeySource {
 
     /// Whether this source reports the id the pane's process runs NOW — the
     /// provider's registry file for the pid, or its SessionStart hook — as
-    /// opposed to the id the pane was SPAWNED with (rung 2's argv, the R2
-    /// pane resume's pin), which a `/clear` or an in-pane `/resume` leaves
+    /// opposed to an id fixed when the pane's `claude` was launched or the
+    /// pane was resumed (rung 2's argv or typed line, the confirmed id an R2
+    /// pane resume re-keys to), which a `/clear` or an in-pane `/resume` leaves
     /// behind. Only these may advance the registrar's pane-row owner (plan
     /// `2026-11-12-transcript-autobind-adopts-a-previous-boot-row-that-a-live-pane-has-replaced`).
     pub fn observes_running_id(self) -> bool {

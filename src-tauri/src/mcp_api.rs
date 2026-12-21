@@ -2755,7 +2755,20 @@ async fn health(
         // NOW — the memory and thread lanes' readings, limits and verdicts, and
         // the deferral stamp the pre-check would write. Read through the same
         // `resource_guard::lane_verdicts` the gate uses. There is no count cap.
-        "spawnAdmission": crate::agent_runtime::spawn_admission_health_json(),
+        //
+        // Plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-
+        // continuation-cap, Phase 2 adds `unattendedGate` INTO this same object:
+        // the pacer-and-hold every unattended PTY spawn passes immediately
+        // before the PTY opens — spacing, re-probe interval, hold deadline,
+        // spawns queued right now, remembered deferrals, the current load
+        // episode, release / refusal / deferral / refund totals by `why` since
+        // boot, and how many spawns ran through coord's drain. A build serving no `unattendedGate` has no gate. ONE
+        // `spawnAdmission` key: a second key in this `json!` literal would
+        // silently overwrite the first. #2429 (projected cost) already lives in
+        // this object.
+        "spawnAdmission": crate::unattended_spawn_gate::with_unattended_gate(
+            crate::agent_runtime::spawn_admission_health_json(),
+        ),
         // Plan 2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-
         // creation-latency, Phase 4: kernel pool, kernel Token/Process objects,
         // handles, live processes, boot instant, the top pool tags and the OS
@@ -6318,6 +6331,12 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 ///   reads a quiesced machine as idle), `coord_next_step_settings_effective`
 ///   (the dial governing the caller's OWN autonomy), `coord_pending_agent_questions`,
 ///   `coord_primary_tree_branch_status`, `coord_work_unit_overview`;
+///   and, NOT found by that diff but granted on coord's device floor by
+///   qontinui-coord#2733 (plan `2026-08-27-operator-touch-read-and-surface`),
+///   `coord_operator_touches` — a read-only operator-touch read whose
+///   `answer_via` points each `agent_dispatchable` touch at
+///   `coord_answer_agent_question` (question-backed) or the gate verbs
+///   (gate-backed);
 /// * self-scoped or bounded writes — `coord_adopt_pr` (the PR adoption claim a
 ///   fixer takes before acting on a PR it did not author), `coord_child_slot`
 ///   (the child slot a session takes before it starts a fixer subagent, keyed
@@ -6689,6 +6708,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_next_step_settings_effective",
     "coord_notify_sensitive_action",
     "coord_operator_touch_classify",
+    "coord_operator_touches",
     "coord_orient",
     "coord_overlord_interventions",
     // Plan 2026-10-23-the-overlord-keeps-no-record-of-session-flow-so-its-development-runs-on-anecdote
@@ -6977,6 +6997,13 @@ const COORD_MCP_DELIBERATE_EXCLUSIONS: &[&str] = &[
     // sweep. Sessions use the device-JWT HTTP twin instead
     // (`COORD_MCP_DELIBERATE_EXCLUSION_DOORS`), which the -32601 names.
     "coord_request_expedited_land",
+    // Plan 2026-12-12-coord-lands-a-consolidation-batch-next-instead-of-at-the-back-of-the-queue
+    // Phase 3b (D6 "Proxy access"). A scheduling lever, withheld for the reason
+    // `coord_request_expedited_land` is: a leaked session nonce must not reach
+    // it. Sessions use the device-JWT HTTP twin
+    // (`COORD_MCP_DELIBERATE_EXCLUSION_DOORS`), which the -32601 names. Its
+    // read-back `coord_query_front_of_queue` rides the `coord_query_` prefix.
+    "coord_request_front_of_queue",
     "coord_request_merge",
     "coord_request_policy",
     "coord_reserve_resource",
@@ -6988,11 +7015,18 @@ const COORD_MCP_DELIBERATE_EXCLUSIONS: &[&str] = &[
 /// mechanical pointer, not authority: coord enforces its own checks on that
 /// door (`security-and-autonomy` content trigger 6 — the denial names an
 /// alternative path, deliberately).
-const COORD_MCP_DELIBERATE_EXCLUSION_DOORS: &[(&str, &str)] = &[(
-    "coord_request_expedited_land",
-    "POST /pr-merge/repos/:repo/pulls/:number/agent/expedite on coord with a device JWT and \
-     your session id as X-Coord-Caller-Session (the expedited-land HTTP twin)",
-)];
+const COORD_MCP_DELIBERATE_EXCLUSION_DOORS: &[(&str, &str)] = &[
+    (
+        "coord_request_expedited_land",
+        "POST /pr-merge/repos/:repo/pulls/:number/agent/expedite on coord with a device JWT and \
+         your session id as X-Coord-Caller-Session (the expedited-land HTTP twin)",
+    ),
+    (
+        "coord_request_front_of_queue",
+        "POST /pr-merge/repos/:repo/pulls/:number/agent/front-of-queue on coord with a device \
+         JWT and your session id as X-Coord-Caller-Session (the front-of-queue HTTP twin)",
+    ),
+];
 
 /// The sanctioned alternative door for a deliberately-excluded tool, if any.
 fn coord_mcp_deliberate_exclusion_door(name: &str) -> Option<&'static str> {
@@ -14275,6 +14309,15 @@ pub fn create_router(
         // executor writes drift reports via the `record_regression_run`
         // Tauri command.
         .merge(crate::regression_api::routes())
+        // Plan 2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations
+        // Phase 4 — `GET /operator-touches/idle-at-prompt`: the `idle_at_prompt`
+        // touch keys this runner emitted, per terminal, for the overlord to
+        // classify the touch a stop raised. Read-only.
+        .merge(crate::mcp::operator_touches::routes())
+        // Phase 6 — `POST /terminals/{id}/graceful-exit`: the finished_close
+        // arm's own pass over one pane, now. It closes only what the tick
+        // would close; `/terminals/*` is a credential door.
+        .merge(crate::mcp::finished_close_door::routes())
         // Section 5b of UI Bridge redesign — `/trace/...` Trace API. Gated
         // on `settings.trace_api.enabled` (default false) because it
         // depends on the Alembic migration `section_5b_01_ui_bridge_causal_columns`
@@ -19821,7 +19864,7 @@ mod coord_mcp_body_gate_tests {
         );
     }
 
-    /// The agent escalate-evidence door and the ten device-floor names found
+    /// The agent escalate-evidence door and the device-floor names found
     /// beside it (see [`COORD_MCP_ALLOWED_TOOLS`]'s note) must be forwarded,
     /// while the operator escape hatch for the same block stays withheld. A
     /// literal enumeration, so dropping any one name — or moving the operator
@@ -19836,6 +19879,7 @@ mod coord_mcp_body_gate_tests {
             "coord_land_provenance_backfill",
             "coord_next_step_settings_effective",
             "coord_operator_touch_classify",
+            "coord_operator_touches",
             "coord_pending_agent_questions",
             "coord_primary_tree_branch_status",
             "coord_withdraw_agent_question",
@@ -20163,6 +20207,46 @@ mod coord_mcp_body_gate_tests {
                 .deliberate
                 .iter()
                 .filter(|t| *t == "coord_request_expedited_land")
+                .count(),
+            1
+        );
+    }
+
+    /// Plan 2026-12-12-coord-lands-a-consolidation-batch-next-instead-of-at-the-back-of-the-queue
+    /// Phase 3b: the proxy masks the front-of-queue REQUEST as `deliberate`,
+    /// never `drift`, and its -32601 names the HTTP twin; the READ-BACK
+    /// `coord_query_front_of_queue` is forwarded by the `coord_query_` prefix.
+    #[test]
+    fn front_of_queue_request_is_deliberate_and_read_is_allowed() {
+        assert!(!super::coord_mcp_tool_is_allowed(
+            "coord_request_front_of_queue"
+        ));
+        assert!(super::coord_mcp_withholding_is_deliberate(
+            "coord_request_front_of_queue"
+        ));
+        let d = super::coord_mcp_refusal_cause("coord_request_front_of_queue", None);
+        assert_eq!(d.cause, super::CoordMcpRefusalCause::Deliberate);
+        assert!(
+            d.remedy
+                .contains("POST /pr-merge/repos/:repo/pulls/:number/agent/front-of-queue")
+                && d.remedy.contains("device")
+                && d.remedy.contains("X-Coord-Caller-Session"),
+            "{}",
+            d.remedy
+        );
+        assert!(super::coord_mcp_tool_is_allowed(
+            "coord_query_front_of_queue"
+        ));
+        assert!(!super::coord_mcp_withholding_is_deliberate(
+            "coord_query_front_of_queue"
+        ));
+        let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
+            .expect("parses");
+        assert_eq!(
+            parsed
+                .deliberate
+                .iter()
+                .filter(|t| *t == "coord_request_front_of_queue")
                 .count(),
             1
         );

@@ -212,6 +212,95 @@ impl Runner {
     pub fn open_sessions(&self) -> Result<Vec<OpenSession>, DoorError> {
         parse_open_sessions(&self.get_json("/control/sessions/info")?)
     }
+
+    /// `GET /sessions/{claude session id}` `coord.observed.coordSessionId`:
+    /// the `coord.sessions.id` C3 and the at-stop verdict address. `Ok(None)`
+    /// when the runner served no observation (`coord.observed: null`), which
+    /// is UNKNOWN to the caller, never "no coord row".
+    pub fn coord_session_id(&self, claude_session_id: &str) -> Result<Option<String>, DoorError> {
+        check_terminal_id(claude_session_id)?;
+        parse_coord_session_id(&self.get_json(&format!("/sessions/{claude_session_id}"))?)
+    }
+
+    /// `GET /sessions/{claude session id}`, read for the at-stop verdict: the
+    /// runner's own finish mark and coord's row as the runner observed it.
+    pub fn session_row(&self, claude_session_id: &str) -> Result<SessionRow, DoorError> {
+        check_terminal_id(claude_session_id)?;
+        parse_session_row(&self.get_json(&format!("/sessions/{claude_session_id}"))?)
+    }
+}
+
+/// One session's finish read (`GET /sessions/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionRow {
+    /// `session.finishedAt` is set: the runner's finish mark.
+    pub finished: bool,
+    /// `coord.observed.coordSessionId`; `None` is UNKNOWN.
+    pub coord_session_id: Option<String>,
+    /// `coord.observed.sessionStatus`; `None` when coord was not observed
+    /// (UNKNOWN), never "not finished".
+    pub coord_status: Option<String>,
+    /// `coord.observedReason` when coord was not observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coord_unobserved_reason: Option<String>,
+}
+
+/// `{success, session: {finishedAt, ...}, coord: {observed: {...} | null,
+/// observedReason?}}`, with or without a `data` envelope. A `session` object
+/// with no `finishedAt` key, or an empty one, is a shape error (absent is not
+/// "unfinished"), and so is an envelope saying `success: false`.
+pub fn parse_session_row(body: &Value) -> Result<SessionRow, DoorError> {
+    // The envelope, when it speaks, must not say failure.
+    if body.get("success").and_then(Value::as_bool) == Some(false) {
+        return Err(DoorError::Shape("envelope success is false".into()));
+    }
+    let root = body
+        .get("data")
+        .filter(|d| d.get("session").is_some())
+        .unwrap_or(body);
+    let session = root
+        .get("session")
+        .ok_or_else(|| DoorError::Shape("the session body has no session object".into()))?;
+    let finished = match session.get("finishedAt") {
+        None => return Err(DoorError::Shape("session.finishedAt is absent".into())),
+        Some(Value::Null) => false,
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(DoorError::Shape(
+                "session.finishedAt is an empty string, neither a time nor null".into(),
+            ))
+        }
+        Some(Value::String(_) | Value::Number(_)) => true,
+        Some(_) => {
+            return Err(DoorError::Shape(
+                "session.finishedAt is neither null, a string nor a number".into(),
+            ))
+        }
+    };
+    let coord_session_id = parse_coord_session_id(root)?;
+    let coord = root.get("coord");
+    let observed = coord
+        .and_then(|c| c.get("observed"))
+        .filter(|o| !o.is_null());
+    let coord_status = observed
+        .and_then(|o| o.get("sessionStatus"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let coord_unobserved_reason = match observed {
+        Some(_) => None,
+        None => Some(
+            coord
+                .and_then(|c| c.get("observedReason"))
+                .and_then(Value::as_str)
+                .unwrap_or("coord.observed is null")
+                .to_string(),
+        ),
+    };
+    Ok(SessionRow {
+        finished,
+        coord_session_id,
+        coord_status,
+        coord_unobserved_reason,
+    })
 }
 
 /// One id's verdict from the resume door (`results[]`).
@@ -272,6 +361,31 @@ pub fn parse_resume(body: &Value) -> Result<Vec<ResumeVerdict>, DoorError> {
             })
         })
         .collect()
+}
+
+/// `coord.observed.coordSessionId` out of a `GET /sessions/{id}` body. The
+/// body may or may not carry the `{success, data}` envelope; both shapes are
+/// read. A `coord` object with no `observed` key is a shape error, an
+/// `observed: null` is `None`.
+pub fn parse_coord_session_id(body: &Value) -> Result<Option<String>, DoorError> {
+    let root = body
+        .get("data")
+        .filter(|d| d.get("coord").is_some())
+        .unwrap_or(body);
+    let coord = root
+        .get("coord")
+        .ok_or_else(|| DoorError::Shape("the session body has no coord object".into()))?;
+    match coord.get("observed") {
+        None => Err(DoorError::Shape("coord.observed is absent".into())),
+        Some(Value::Null) => Ok(None),
+        Some(o) => match o.get("coordSessionId") {
+            Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(DoorError::Shape(
+                "coord.observed.coordSessionId is not a string".into(),
+            )),
+        },
+    }
 }
 
 /// One OPEN record of `GET /control/sessions/info`.
@@ -568,6 +682,22 @@ mod tests {
         ] {
             assert!(parse_open_sessions(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn coord_session_id_is_read_from_the_observation_and_null_is_unknown() {
+        let b = serde_json::json!({"coord": {"observed": {"coordSessionId": "row-1"}}});
+        assert_eq!(parse_coord_session_id(&b).unwrap(), Some("row-1".into()));
+        let b = serde_json::json!({"success": true, "data": {"coord": {"observed": {"coordSessionId": "row-2"}}}});
+        assert_eq!(parse_coord_session_id(&b).unwrap(), Some("row-2".into()));
+        let b = serde_json::json!({"coord": {"observed": null, "observedReason": "unreadable"}});
+        assert_eq!(parse_coord_session_id(&b).unwrap(), None);
+        assert!(parse_coord_session_id(&serde_json::json!({"coord": {}})).is_err());
+        assert!(parse_coord_session_id(&serde_json::json!({})).is_err());
+        assert!(parse_coord_session_id(
+            &serde_json::json!({"coord": {"observed": {"coordSessionId": 7}}})
+        )
+        .is_err());
     }
 
     #[test]

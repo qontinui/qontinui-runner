@@ -415,6 +415,7 @@ fn shared_branch_context(
             resource_key: format!("repo:{}", sb.repo),
             ttl_seconds: 300,
             agent_session_id: None,
+            repo_path: None,
         }],
     );
     ctx.set_provenance_for_test(

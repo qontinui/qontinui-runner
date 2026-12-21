@@ -238,6 +238,38 @@ observes = [
 name = "holder-changes"
 observes = [".qontinui/ci-targets.toml"]
 
+[[targets]]
+# windows-scope (R19 shadow): decides whether `test (windows-latest)` could be
+# deferred on a merge candidate. Its RESULT is always success (the script
+# exits 0); what it observes is its own script and rules file. The changed
+# paths it classifies are inputs to its output, not to its pass/fail.
+name = "windows-scope"
+observes = ["scripts/ci/windows_scope.py", "scripts/ci/windows-relevance.toml"]
+
+[[targets]]
+# windows-deferral-selftest: the hermetic tests of the deferral selector and
+# the main backstop check.
+name = "windows-deferral-selftest"
+observes = [
+  "scripts/ci/windows_scope.py",
+  "scripts/ci/windows-relevance.toml",
+  "scripts/ci/windows_backstop_check.py",
+  "scripts/tests/test_windows_scope.py",
+  "scripts/tests/test_windows_backstop_check.py",
+]
+
+[[targets]]
+# windows-backstop-check: main-push only. Reds main when the deferred Windows
+# test leg failed while its paired lanes passed and a deferred land is in the
+# window (an escape candidate). It reads the legs' results, not code, so what
+# it observes is its own script and the selector module it loads.
+name = "windows-backstop-check"
+observes = [
+  "scripts/ci/windows_backstop_check.py",
+  "scripts/ci/windows_scope.py",
+  "scripts/ci/windows-relevance.toml",
+]
+
 # ---------------------------------------------------------------------------
 # Unfiltered companion workflows
 # ---------------------------------------------------------------------------

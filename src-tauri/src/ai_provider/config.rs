@@ -1,6 +1,7 @@
 use crate::settings::{self, AccountSelectionMode};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -294,7 +295,8 @@ pub fn get_effective_config_dir(
 ///   to THIS spawn. Re-checked for credentials and reported as
 ///   [`ClaudeConfigDirSource::PickedForThisSpawn`]; it is the runner's own
 ///   rotation, so it is never recorded as a pin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "dir", rename_all = "snake_case")]
 pub enum AccountChoice {
     Pinned(String),
     Picked(String),
@@ -306,6 +308,107 @@ impl AccountChoice {
         match self {
             AccountChoice::Pinned(dir) | AccountChoice::Picked(dir) => dir,
         }
+    }
+
+    /// The dir when — and only when — the caller PINNED it. A pick is the
+    /// runner's own rotation, so it answers `None`: this is what
+    /// `SpawnPreconditions.account` records.
+    pub fn pin(&self) -> Option<&str> {
+        match self {
+            AccountChoice::Pinned(dir) => Some(dir),
+            AccountChoice::Picked(_) => None,
+        }
+    }
+}
+
+/// One spawn's account, resolved ONCE by [`resolve_spawn_account_choice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSpawnAccount {
+    /// What the spawn carried: the caller's choice, else its own fresh pick
+    /// (`None` when the pick published nothing).
+    pub choice: Option<AccountChoice>,
+    /// The config dir the child runs under, per [`get_effective_config_dir_for`].
+    pub dir: Option<String>,
+    /// Which arm of [`get_effective_config_dir_for`] produced `dir`.
+    pub source: ClaudeConfigDirSource,
+}
+
+/// Resolve the account for ONE spawn: the caller's [`AccountChoice`] when it
+/// supplied one (a pin, or a pick it already took for this unit of work), else
+/// a fresh `pick()` of this spawn's own, carried as [`AccountChoice::Picked`] —
+/// then through the one resolver, [`get_effective_config_dir_for`].
+///
+/// `pick` is [`pick_best_account`](super::account_usage::pick_best_account) in
+/// production; it is a parameter so a test can prove the spawn holds its OWN
+/// draw even when a sibling's draw rewrites `RESOLVED_CONFIG_DIR` between the
+/// pick and the resolution. It is not called when the caller supplied a
+/// choice — except a caller [`AccountChoice::Picked`] whose dir has since
+/// been COOLED (see [`refresh_cooled_pick`]). Blocking (the pick reads
+/// settings and cooldown state): call it from a blocking context.
+pub fn resolve_spawn_account_choice(
+    cli_settings: &settings::ClaudeCliSettings,
+    caller: Option<AccountChoice>,
+    pick: impl FnOnce() -> Option<String>,
+) -> ResolvedSpawnAccount {
+    let (caller, pick) = match refresh_cooled_pick(caller, pick) {
+        Ok(choice) => (choice, None),
+        Err(pick) => (None, Some(pick)),
+    };
+    let choice = caller.or_else(|| pick.and_then(|p| p()).map(AccountChoice::Picked));
+    let (dir, source) = get_effective_config_dir_for(cli_settings, choice.as_ref());
+    ResolvedSpawnAccount {
+        choice,
+        dir,
+        source,
+    }
+}
+
+/// A caller-carried [`AccountChoice::Picked`] is the runner's OWN earlier
+/// pick (a workflow picks once and hands it to every phase), not a decision
+/// the caller owns. When rate-limit rotation has since COOLED that dir, the
+/// pick is stale: honour it and every later spawn of the unit re-runs on the
+/// limited account. So a cooled `Picked` is re-drawn with `pick`, and the
+/// re-pick is logged. A [`AccountChoice::Pinned`] is the caller's decision and
+/// is never re-drawn, cooled or not.
+///
+/// `Ok(choice)` — use `choice` as-is (a pin, a live pick, a cooled pick whose
+/// re-draw found nothing better, or a fresh re-pick); `pick` was consumed only
+/// in the re-draw case. `Err(pick)` — the caller supplied nothing; `pick` is
+/// handed back untouched for the no-choice arm.
+pub(crate) fn refresh_cooled_pick<P: FnOnce() -> Option<String>>(
+    caller: Option<AccountChoice>,
+    pick: P,
+) -> Result<Option<AccountChoice>, P> {
+    match caller {
+        None => Err(pick),
+        Some(AccountChoice::Picked(dir)) if is_account_cooled_down(&dir) => match pick() {
+            Some(fresh) if fresh == dir => {
+                warn!(
+                    "Carried account pick '{}' is cooled down (rate-limited); \
+                     re-pick returned the same cooled account",
+                    short_label(&dir)
+                );
+                Ok(Some(AccountChoice::Picked(fresh)))
+            }
+            Some(fresh) => {
+                info!(
+                    "Carried account pick '{}' is cooled down (rate-limited); \
+                     re-picked '{}' for this spawn",
+                    short_label(&dir),
+                    short_label(&fresh)
+                );
+                Ok(Some(AccountChoice::Picked(fresh)))
+            }
+            None => {
+                warn!(
+                    "Carried account pick '{}' is cooled down (rate-limited) and a \
+                     re-pick found no account; keeping it",
+                    short_label(&dir)
+                );
+                Ok(Some(AccountChoice::Picked(dir)))
+            }
+        },
+        Some(choice) => Ok(Some(choice)),
     }
 }
 
@@ -734,49 +837,79 @@ pub fn account_known_exhausted(config_dir: &str) -> bool {
     false
 }
 
-/// Rotate to the next available account after a rate-limit hit.
+/// Rotate away from `limited` — the account the failing call or session RAN
+/// UNDER — after a rate-limit hit.
 ///
-/// Marks the current account as rate-limited (with the default cooldown,
-/// **but only if it isn't already marked** — so a precise `Retry-After`
-/// duration set by [`mark_account_rate_limited_with_duration`] survives),
-/// then picks the first non-cooled-down account from the configured
-/// `claude_config_dirs`. Returns `true` if a switch happened, `false` if
-/// no alternative is available.
-pub fn rotate_account_on_rate_limit() -> bool {
+/// Marks `limited` as rate-limited (with the default cooldown, **but only if
+/// it isn't already marked** — so a precise `Retry-After` duration set by
+/// [`mark_account_rate_limited_with_duration`] survives), then picks the first
+/// non-cooled-down account from the configured `claude_config_dirs`. Returns
+/// the dir it rotated to, or `None` when no alternative is available.
+///
+/// `limited` is `None` when the caller could not name the account it ran under
+/// (an API provider call issued while `RESOLVED_CONFIG_DIR` was unset). Then
+/// nothing is cooled — there is no account to blame — and rotation still
+/// switches to the first non-cooled account, because the API providers read
+/// their account off the published global and need one set to retry under.
+///
+/// The limited account is the caller's to name. It used to be read off the
+/// shared `RESOLVED_CONFIG_DIR`, but under per-spawn draws that global is
+/// usually a concurrent sibling's pick, so the wrong account was cooled and the
+/// exhausted one stayed selectable. The rotated-to dir is still published to
+/// `RESOLVED_CONFIG_DIR` for the display readers and for the API providers,
+/// which read it per call.
+pub fn rotate_account_on_rate_limit(limited: Option<&str>) -> Option<String> {
     if crate::model_gateway::gateway_declared() {
         crate::model_gateway::note_subscription_path_off("rotate_account_on_rate_limit");
-        return false;
+        return None;
     }
-    let config_dirs = settings::get_claude_config_dirs();
+    rotate_within(limited, &settings::get_claude_config_dirs())
+}
+
+/// [`rotate_account_on_rate_limit`] over an explicit roster — the seam its
+/// tests drive, since the live roster comes from `settings.json`.
+fn rotate_within(limited: Option<&str>, config_dirs: &[String]) -> Option<String> {
     if config_dirs.len() < 2 {
-        return false;
+        return None;
     }
 
-    let current = get_resolved_config_dir();
+    // The limited dir may be spelled differently from its roster entry (the
+    // ambient `C:\Users\x\.claude` against a roster `C:/Users/x/.claude`).
+    // Exclusion and the cooldown key are exact strings, and `pick_best_account`
+    // reads cooldowns by roster entry — so name the limited account by its
+    // roster spelling, or rotation could hand back the limited account itself
+    // and cool a key nothing reads.
+    let limited = limited.map(|l| {
+        config_dirs
+            .iter()
+            .find(|d| crate::terminal::transcript::same_dir(Path::new(d), Path::new(l)))
+            .map_or(l, String::as_str)
+    });
+
     let default_cooldown = Duration::from_secs(RATE_LIMIT_COOLDOWN_SECS);
 
-    // Single lock acquisition: mark current as rate-limited + find best alternative
+    // Single lock acquisition: mark the limited account + find best alternative
     let next_dir = if let Ok(mut cooldowns) = ACCOUNT_COOLDOWNS.lock() {
         let map = cooldowns.get_or_insert_with(HashMap::new);
 
-        // Mark the current account as rate-limited — but only if it isn't
+        // Mark the limited account as rate-limited — but only if it isn't
         // already in the map. API providers may have already inserted a
         // precise `Retry-After`-derived duration; don't clobber that with
         // the shorter default.
-        if let Some(ref dir) = current {
-            if !map.contains_key(dir) {
+        if let Some(limited) = limited {
+            if !map.contains_key(limited) {
                 info!(
                     "Marking account '{}' as rate-limited for {}s",
-                    short_label(dir),
+                    short_label(limited),
                     default_cooldown.as_secs()
                 );
-                map.insert(dir.clone(), (Instant::now(), default_cooldown));
+                map.insert(limited.to_string(), (Instant::now(), default_cooldown));
             }
         }
 
         // Find the first account that is not in cooldown
         let available = config_dirs.iter().find(|d| {
-            current.as_ref() != Some(*d)
+            Some(d.as_str()) != limited
                 && map
                     .get(*d)
                     .is_none_or(|(marked_at, cooldown)| marked_at.elapsed() >= *cooldown)
@@ -789,7 +922,7 @@ pub fn rotate_account_on_rate_limit() -> bool {
             // (smallest remaining = `cooldown - elapsed`).
             let best = config_dirs
                 .iter()
-                .filter(|d| current.as_ref() != Some(*d))
+                .filter(|d| Some(d.as_str()) != limited)
                 .min_by_key(|d| {
                     map.get(*d)
                         .map(|(marked_at, cooldown)| cooldown.saturating_sub(marked_at.elapsed()))
@@ -798,29 +931,25 @@ pub fn rotate_account_on_rate_limit() -> bool {
             best.cloned()
         }
     } else {
-        return false;
+        return None;
     };
     // Lock is dropped here before calling set_resolved_config_dir
 
-    if let Some(dir) = next_dir {
-        let was_all_limited = is_account_cooled_down(&dir);
-        if was_all_limited {
-            warn!(
-                "All accounts rate-limited, switching to closest-to-expiry: '{}'",
-                short_label(&dir)
-            );
-        } else {
-            info!(
-                "Rotating account: '{}' -> '{}'",
-                current.as_deref().map(short_label).unwrap_or("none"),
-                short_label(&dir)
-            );
-        }
-        set_resolved_config_dir(Some(dir));
-        true
+    let dir = next_dir?;
+    if is_account_cooled_down(&dir) {
+        warn!(
+            "All accounts rate-limited, switching to closest-to-expiry: '{}'",
+            short_label(&dir)
+        );
     } else {
-        false
+        info!(
+            "Rotating account: '{}' -> '{}'",
+            limited.map_or("<unknown>", short_label),
+            short_label(&dir)
+        );
     }
+    set_resolved_config_dir(Some(dir.clone()));
+    Some(dir)
 }
 
 /// How long until the next account becomes available (cooldown expires).
@@ -969,6 +1098,43 @@ pub fn switch_to_account(config_dir: &str) -> bool {
     true
 }
 
+/// Test fixtures shared with the spawn seams' own account-resolution tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// A config dir with live credentials: a `.credentials.json` expiring a
+    /// day out and carrying no refresh token, so the check is pure (no
+    /// refresh is ever requested) and passes on expiry alone.
+    pub(crate) fn dir_with_live_credentials() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expires_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 86_400_000;
+        let body = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-oauth-test",
+                "refreshToken": "",
+                "expiresAt": expires_at_ms,
+                "scopes": ["user:inference"],
+            }
+        });
+        std::fs::write(dir.path().join(".credentials.json"), body.to_string()).expect("write");
+        let path = dir.path().to_string_lossy().to_string();
+        (dir, path)
+    }
+
+    /// Remove `dir`'s cooldown from the shared static — a test cools only a
+    /// unique temp dir and clears only that entry.
+    pub(crate) fn clear_cooldown(dir: &str) {
+        if let Ok(mut cooldowns) = super::ACCOUNT_COOLDOWNS.lock() {
+            if let Some(map) = cooldowns.as_mut() {
+                map.remove(dir);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,28 +1203,7 @@ mod tests {
         );
     }
 
-    /// A config dir with live credentials: a `.credentials.json` expiring a
-    /// day out and carrying no refresh token, so the check is pure (no
-    /// refresh is ever requested) and passes on expiry alone.
-    fn dir_with_live_credentials() -> (tempfile::TempDir, String) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let expires_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-            + 86_400_000;
-        let body = serde_json::json!({
-            "claudeAiOauth": {
-                "accessToken": "sk-oauth-test",
-                "refreshToken": "",
-                "expiresAt": expires_at_ms,
-                "scopes": ["user:inference"],
-            }
-        });
-        std::fs::write(dir.path().join(".credentials.json"), body.to_string()).expect("write");
-        let path = dir.path().to_string_lossy().to_string();
-        (dir, path)
-    }
+    use super::test_support::dir_with_live_credentials;
 
     /// **The half-apply guarantee, pinned at the decision site.** Under a fleet
     /// auto mode an UNPINNED machine whose local mode is `Manual` must take an
@@ -1584,5 +1729,194 @@ mod tests {
             remaining.as_secs()
         );
         clear_dir(dir);
+    }
+
+    /// **Rotation cools the account that was limited, not the global's.** The
+    /// shared `RESOLVED_CONFIG_DIR` holds a sibling's draw; the call that hit
+    /// the limit ran under `limited`. Rotation must cool `limited`, leave the
+    /// sibling's account selectable, and rotate to an account other than
+    /// `limited`.
+    #[test]
+    fn rotation_cools_the_dir_it_was_given_not_the_global() {
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(None);
+        let _restore = ResolvedConfigDirRestore::capture();
+        let limited = "/qontinui-test/rotate-given/limited".to_string();
+        let sibling = "/qontinui-test/rotate-given/sibling".to_string();
+        clear_dir(&limited);
+        clear_dir(&sibling);
+        set_resolved_config_dir(Some(sibling.clone()));
+
+        let rotated = rotate_within(Some(&limited), &[limited.clone(), sibling.clone()]);
+
+        assert!(
+            is_account_cooled_down(&limited),
+            "the limited account is cooled"
+        );
+        assert!(
+            !is_account_cooled_down(&sibling),
+            "the sibling's account (the global) must stay selectable"
+        );
+        assert_eq!(rotated, Some(sibling.clone()));
+        assert_eq!(get_resolved_config_dir(), Some(sibling.clone()));
+        clear_dir(&limited);
+        clear_dir(&sibling);
+    }
+
+    /// **A limited dir spelled differently from its roster entry is that
+    /// entry.** The ambient `C:\Users\x\.claude` names the roster's
+    /// `C:/Users/x/.claude`: rotation must not hand it back, and must cool it
+    /// under the roster's spelling — the key `pick_best_account` reads.
+    #[test]
+    fn rotation_maps_a_respelled_limited_dir_onto_its_roster_entry() {
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(None);
+        let _restore = ResolvedConfigDirRestore::capture();
+        let roster_spelling = "C:/qontinui-test/rotate-respelled/.claude".to_string();
+        let ambient_spelling = r"C:\qontinui-test\rotate-respelled\.claude".to_string();
+        let sibling = "C:/qontinui-test/rotate-respelled/.claude-sibling".to_string();
+        clear_dir(&roster_spelling);
+        clear_dir(&ambient_spelling);
+        clear_dir(&sibling);
+
+        let rotated = rotate_within(
+            Some(&ambient_spelling),
+            &[roster_spelling.clone(), sibling.clone()],
+        );
+
+        assert_eq!(
+            rotated,
+            Some(sibling.clone()),
+            "never back to the limited account"
+        );
+        assert!(
+            is_account_cooled_down(&roster_spelling),
+            "the cooldown lands under the roster's spelling"
+        );
+        clear_dir(&roster_spelling);
+        clear_dir(&ambient_spelling);
+        clear_dir(&sibling);
+    }
+
+    /// **An unnamed limited account rotates to the first non-cooled account and
+    /// cools nothing.** When the caller cannot name the account it ran under
+    /// (`None`), rotation must still publish an account — the API providers
+    /// read the global — and must not cool any dir, since none is to blame.
+    #[test]
+    fn rotation_with_no_limited_dir_switches_to_the_first_non_cooled_account() {
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(None);
+        let _restore = ResolvedConfigDirRestore::capture();
+        let cooled = "/qontinui-test/rotate-unnamed/cooled".to_string();
+        let first_free = "/qontinui-test/rotate-unnamed/first-free".to_string();
+        let second_free = "/qontinui-test/rotate-unnamed/second-free".to_string();
+        clear_dir(&cooled);
+        clear_dir(&first_free);
+        clear_dir(&second_free);
+        mark_account_rate_limited(&cooled);
+        set_resolved_config_dir(None);
+
+        let rotated = rotate_within(
+            None,
+            &[cooled.clone(), first_free.clone(), second_free.clone()],
+        );
+
+        assert_eq!(rotated, Some(first_free.clone()));
+        assert_eq!(get_resolved_config_dir(), Some(first_free.clone()));
+        assert!(
+            !is_account_cooled_down(&first_free) && !is_account_cooled_down(&second_free),
+            "no dir is cooled when the limited account is unknown"
+        );
+        clear_dir(&cooled);
+        clear_dir(&first_free);
+        clear_dir(&second_free);
+    }
+
+    /// A spawn with no caller choice takes its OWN pick and holds it even when
+    /// a sibling's draw rewrites the global between the pick and the
+    /// resolution; a caller's choice is used as-is and no pick is taken.
+    #[test]
+    fn a_spawn_with_no_choice_resolves_its_own_pick_not_the_global() {
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(Some(
+            AccountSelectionMode::WeightedRandom,
+        ));
+        let (_mine_guard, mine) = dir_with_live_credentials();
+        let (_sibling_guard, sibling) = dir_with_live_credentials();
+        let _restore = ResolvedConfigDirRestore::capture();
+        let cli = auto_mode_cli(None);
+
+        let drawn = mine.clone();
+        let raced = sibling.clone();
+        let resolved = resolve_spawn_account_choice(&cli, None, move || {
+            set_resolved_config_dir(Some(drawn.clone()));
+            // A sibling spawn's draw lands before this spawn resolves.
+            set_resolved_config_dir(Some(raced));
+            Some(drawn)
+        });
+        assert_eq!(
+            resolved,
+            ResolvedSpawnAccount {
+                choice: Some(AccountChoice::Picked(mine.clone())),
+                dir: Some(mine.clone()),
+                source: ClaudeConfigDirSource::PickedForThisSpawn,
+            }
+        );
+
+        let pinned =
+            resolve_spawn_account_choice(&cli, Some(AccountChoice::Pinned(mine.clone())), || {
+                panic!("a caller's choice must not take a pick")
+            });
+        assert_eq!(pinned.dir, Some(mine));
+        assert_eq!(pinned.source, ClaudeConfigDirSource::RequestOverride);
+    }
+
+    /// **A carried pick that rotation has since cooled is re-drawn.** A
+    /// workflow picks A once and hands `Picked(A)` to every phase; once A is
+    /// rate-limited, the next phase's spawn takes a fresh pick (B) instead of
+    /// re-running on A.
+    #[test]
+    fn a_cooled_carried_pick_takes_a_fresh_pick() {
+        let _amb = crate::test_env::isolated_ambient();
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(Some(
+            AccountSelectionMode::WeightedRandom,
+        ));
+        let (_a_guard, a) = dir_with_live_credentials();
+        let (_b_guard, b) = dir_with_live_credentials();
+        mark_account_rate_limited(&a);
+        let cli = auto_mode_cli(None);
+
+        let fresh = b.clone();
+        let resolved =
+            resolve_spawn_account_choice(&cli, Some(AccountChoice::Picked(a.clone())), move || {
+                Some(fresh)
+            });
+        assert_eq!(
+            resolved,
+            ResolvedSpawnAccount {
+                choice: Some(AccountChoice::Picked(b.clone())),
+                dir: Some(b),
+                source: ClaudeConfigDirSource::PickedForThisSpawn,
+            }
+        );
+        clear_dir(&a);
+    }
+
+    /// **A cooled PIN is the caller's decision and is kept** — no re-pick is
+    /// taken, cooled or not.
+    #[test]
+    fn a_cooled_pin_is_not_re_picked() {
+        let _amb = crate::test_env::isolated_ambient();
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(Some(
+            AccountSelectionMode::WeightedRandom,
+        ));
+        let (_a_guard, a) = dir_with_live_credentials();
+        mark_account_rate_limited(&a);
+        let cli = auto_mode_cli(None);
+
+        let resolved =
+            resolve_spawn_account_choice(&cli, Some(AccountChoice::Pinned(a.clone())), || {
+                panic!("a pin must not take a re-pick, even when cooled")
+            });
+        assert_eq!(resolved.choice, Some(AccountChoice::Pinned(a.clone())));
+        assert_eq!(resolved.dir, Some(a.clone()));
+        assert_eq!(resolved.source, ClaudeConfigDirSource::RequestOverride);
+        clear_dir(&a);
     }
 }

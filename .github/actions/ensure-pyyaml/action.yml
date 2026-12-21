@@ -1,0 +1,54 @@
+# ensure-pyyaml: make `import yaml` work in python3 for the rest of this job.
+#
+# Plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+# D4: tooling is provisioned PER JOB, never by a runner label or a host. The
+# generic `[self-hosted, Linux, X64, qontinui, ram-<N>g]` pool guarantees
+# python3 but neither python3-yaml nor a usable pip (PEP 668 hosts refuse a
+# plain `pip install`, and an unpinned pip install is an unpinned fetch).
+#
+# A host whose python3 already imports yaml uses it. Any other gets the
+# pure-Python `lib/yaml` package out of a PINNED, sha256-checked PyYAML sdist
+# from PyPI, placed at $RUNNER_TEMP/pyyaml (wiped per job) and put on
+# PYTHONPATH for the job's later steps. No pip, no root, no C extension
+# (PyYAML falls back to its pure-Python loader, which these scripts use).
+#
+# The ONE home of the pin. 6.0.4 (uploaded 2026-11-20), not 6.0.5 (2026-12-15):
+# the fleet's 14-day release-age cooldown (qontinui-claude-config
+# scripts/substrate/fetch-pins.toml) excluded 6.0.5 on 2026-12-19. The sha256
+# is PyPI's own digest for pyyaml-6.0.4.tar.gz
+# (https://pypi.org/pypi/PyYAML/json), re-measured on the download that day.
+#
+# Copied from qontinui-dev-notes (branch head bee1957c). Used by
+# schemas-pair-follow-tests.yml. Local action: check out first.
+name: ensure-pyyaml
+description: Use the host's PyYAML, else put a pinned, sha256-checked pure-Python PyYAML on PYTHONPATH.
+runs:
+  using: composite
+  steps:
+    - name: Provision PyYAML for this job
+      shell: bash
+      env:
+        PYYAML_VERSION: "6.0.4"
+        PYYAML_SHA256: "e24bf71af8a432d7808fabff134d38dfe16d3cbb41f2873bb4b1e42422de0a1a"
+      run: |
+        set -euo pipefail
+        command -v python3 >/dev/null 2>&1 || { echo "::error::python3 is not on PATH"; exit 1; }
+        if python3 -c 'import yaml' >/dev/null 2>&1; then
+          echo "PyYAML already importable: $(python3 -c 'import yaml; print(yaml.__version__, yaml.__file__)')"
+          exit 0
+        fi
+        asset="pyyaml-${PYYAML_VERSION}.tar.gz"
+        tgz="$RUNNER_TEMP/$asset"
+        dir="$RUNNER_TEMP/pyyaml"
+        curl -fsSL --retry 3 --max-time 120 -o "$tgz" \
+          "https://files.pythonhosted.org/packages/source/p/pyyaml/${asset}"
+        echo "${PYYAML_SHA256}  ${tgz}" | sha256sum -c -
+        rm -rf "$dir"
+        mkdir -p "$dir"
+        tar -xzf "$tgz" -C "$dir" --strip-components=2 "pyyaml-${PYYAML_VERSION}/lib/yaml"
+        rm -f "$tgz"
+        got="$(PYTHONPATH="$dir${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'import yaml; print(yaml.__version__)')"
+        [ "$got" = "$PYYAML_VERSION" ] \
+          || { echo "::error::provisioned PyYAML reports '$got', pinned $PYYAML_VERSION"; exit 1; }
+        echo "PYTHONPATH=$dir${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+        echo "PyYAML $got provisioned at $dir/yaml (pure Python, on PYTHONPATH)"

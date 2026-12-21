@@ -380,12 +380,25 @@ pub(crate) fn get_terminal_manager(state: &ApiState) -> Arc<TerminalManager> {
 /// The field NAME is a contract: `qontinui-claude-config`'s
 /// `/triage-sessions` reads it to decide whether a non-bypass session can be
 /// typed into without answering a dialog.
+///
+/// A LOCAL pane also carries its holder state flattened in — `holder`,
+/// `upgradeSafe` and `notUpgradeSafe` (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`
+/// D7): `holder: false` names, machine-readably, why the pane runs inside the
+/// runner (`holder_disabled`, `holder_spawn_failed` with its `kind`),
+/// `unprotected_cgroup` a holder that dies with the runner's unit, and
+/// `cgroup_unknown` an adopted holder whose cgroup could not be read. A remote
+/// mirror carries none of the three keys, and neither does a local pane whose
+/// process has exited (its waiter recorded an exit code), so a missing key does
+/// not by itself mean the pane is remote.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalListEntry {
     #[serde(flatten)]
     pub info: crate::terminal::types::TerminalInfo,
     pub permission_request_hook: &'static str,
+    #[serde(flatten)]
+    pub holder: Option<crate::terminal::daemon_pane_io::HolderState>,
 }
 
 /// Build the listing rows. PURE.
@@ -394,9 +407,14 @@ pub(crate) fn terminal_list_entries(
         crate::terminal::types::TerminalInfo,
         crate::session::claude_hook::PermissionRequestHook,
     )>,
+    holder_states: &std::collections::HashMap<
+        String,
+        Option<crate::terminal::daemon_pane_io::HolderState>,
+    >,
 ) -> Vec<TerminalListEntry> {
     rows.into_iter()
         .map(|(info, hook)| TerminalListEntry {
+            holder: holder_states.get(&info.id).cloned().flatten(),
             info,
             permission_request_hook: hook.as_str(),
         })
@@ -433,8 +451,28 @@ pub async fn list_terminals_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     let terminal_manager = get_terminal_manager(&state);
+    let (rows, holder_states) = terminal_manager
+        .list_with_permission_request_hooks_and_holder_states()
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(api_error_detailed(
+                    e.clone(),
+                    crate::mcp::ui_bridge::UiBridgeError {
+                        code: crate::mcp::ui_bridge::types::UiBridgeErrorCode::InternalError,
+                        message: e,
+                        recovery: Some(crate::mcp::ui_bridge::next_action_for(
+                            &crate::mcp::ui_bridge::types::UiBridgeErrorCode::InternalError,
+                        )),
+                        context: Some(serde_json::json!({
+                            "reason": "terminal_registry_unreadable",
+                        })),
+                    },
+                )),
+            )
+        })?;
     let terminals = list_entries_with_activity(
-        terminal_list_entries(terminal_manager.list_with_permission_request_hooks()),
+        terminal_list_entries(rows, &holder_states),
         &terminal_manager.activity_titles(),
     );
 
@@ -569,14 +607,15 @@ async fn create_terminal_handler(
     // while the device is drained (or its drain state is unknown) the door
     // answers 409 before allocating anything. The runner UI's own "new
     // terminal" is the `terminal_create` Tauri command, which is never deferred.
+    // Caller-supplied title — BOUNDED (review N4).
+    let work_key = crate::coord_drain_state::bounded_work_key(
+        "http_terminal",
+        request.title.as_deref().unwrap_or("untitled"),
+    );
     if let crate::coord_drain_state::DrainGate::Defer { reason, class } =
         crate::coord_drain_state::drain_gate_for_work(
             crate::coord_drain_state::SpawnOrigin::Unknown,
-            // Caller-supplied title — BOUNDED (review N4).
-            &crate::coord_drain_state::bounded_work_key(
-                "http_terminal",
-                request.title.as_deref().unwrap_or("untitled"),
-            ),
+            &work_key,
         )
     {
         warn!("HTTP: refusing terminal create — {reason}");
@@ -585,6 +624,27 @@ async fn create_terminal_handler(
             Json(crate::coord_drain_state::api_refusal(&reason, class)),
         ));
     }
+
+    // Unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box,
+    // D1). A request door: decided ONCE, never held — a held HTTP request is a
+    // timed-out request — and answered as the drain arm above answers, 409 with
+    // the code `machine_loaded` and `hint.retry_after_ms`. Beside the drain arm,
+    // before the worktree allocation below, which a refusal would otherwise leak
+    // (`IsolatedEditContext::Drop` releases the claim but leaves the directory).
+    // The slot is committed immediately before the PTY create; every refusal in
+    // between (workingDir, tenant, edit siblings, account) drops it, which
+    // refunds it.
+    let unattended_slot = match crate::unattended_spawn_gate::check_request(
+        crate::coord_drain_state::SpawnOrigin::Unknown,
+        "HTTP terminal",
+        &work_key,
+    ) {
+        Ok(slot) => slot,
+        Err(loaded) => {
+            warn!("HTTP: refusing terminal create — {}", loaded.reason);
+            return Err((StatusCode::CONFLICT, Json(loaded.api_refusal())));
+        }
+    };
 
     // The other half of D6: a `workingDir` the runner cannot use must come
     // back as a refusal naming the path, not as a 200 whose `workingDir` is
@@ -689,6 +749,9 @@ async fn create_terminal_handler(
     // `create` consumes both; the post-create coord wiring reads them after.
     let title_for_intent = request.title.clone();
     let working_dir_for_wiring = working_dir.clone();
+
+    // The PTY opens next: keep the unattended gate's slot (paced to this moment).
+    unattended_slot.commit().await;
 
     // Off the API runtime's workers: this create can block for seconds to
     // minutes (see `spawn_off_worker`).
@@ -1634,10 +1697,13 @@ mod tests {
             total_bytes_produced: 7,
             page_id: "default".to_string(),
         };
-        let rows = terminal_list_entries(vec![
-            (info("t-reg", 1), PermissionRequestHook::Registered),
-            (info("t-abs", 2), PermissionRequestHook::Absent),
-        ]);
+        let rows = terminal_list_entries(
+            vec![
+                (info("t-reg", 1), PermissionRequestHook::Registered),
+                (info("t-abs", 2), PermissionRequestHook::Absent),
+            ],
+            &std::collections::HashMap::new(),
+        );
         let v = serde_json::to_value(&rows).unwrap();
         assert_eq!(v[0]["permissionRequestHook"], "registered");
         assert_eq!(v[1]["permissionRequestHook"], "absent");
@@ -1653,6 +1719,56 @@ mod tests {
         );
     }
 
+    /// Plan 2026-11-24 D7: a fallback pane's row carries `holder: false` and
+    /// the machine-readable reason; a holder pane `holder: true`; a remote
+    /// mirror (no state) none of the keys.
+    #[test]
+    fn terminal_rows_carry_the_structured_holder_state() {
+        use crate::session::claude_hook::PermissionRequestHook;
+        use crate::terminal::daemon_pane_io::{HolderState, NotUpgradeSafe};
+        let info = |id: &str| crate::terminal::types::TerminalInfo {
+            id: id.to_string(),
+            title: "T".to_string(),
+            pid: None,
+            cols: 80,
+            rows: 24,
+            working_dir: "/w".to_string(),
+            is_alive: true,
+            exit_code: None,
+            created_at: 1,
+            total_bytes_produced: 0,
+            page_id: "default".to_string(),
+        };
+        let states = std::collections::HashMap::from([
+            (
+                "t-fallback".to_string(),
+                Some(HolderState::in_process(NotUpgradeSafe::HolderSpawnFailed {
+                    kind: "child_enoent".into(),
+                    detail: "PTY holder spawn failed: …".into(),
+                })),
+            ),
+            ("t-holder".to_string(), Some(HolderState::holder(None))),
+            ("t-remote".to_string(), None),
+        ]);
+        let rows = terminal_list_entries(
+            vec![
+                (info("t-fallback"), PermissionRequestHook::Absent),
+                (info("t-holder"), PermissionRequestHook::Absent),
+                (info("t-remote"), PermissionRequestHook::Absent),
+            ],
+            &states,
+        );
+        let v = serde_json::to_value(&rows).unwrap();
+        assert_eq!(v[0]["holder"], false);
+        assert_eq!(v[0]["upgradeSafe"], false);
+        assert_eq!(v[0]["notUpgradeSafe"]["reason"], "holder_spawn_failed");
+        assert_eq!(v[0]["notUpgradeSafe"]["kind"], "child_enoent");
+        assert_eq!(v[1]["holder"], true);
+        assert_eq!(v[1]["upgradeSafe"], true);
+        assert!(v[1]["notUpgradeSafe"].is_null());
+        assert!(v[2].get("holder").is_none(), "{}", v[2]);
+    }
+
     /// The handler serves the rows from the hook-aware listing, not the bare
     /// `list()` (which a rename could silently revert to).
     #[test]
@@ -1666,7 +1782,7 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            body.contains("list_with_permission_request_hooks()"),
+            body.contains("list_with_permission_request_hooks_and_holder_states()"),
             "{body}"
         );
     }
@@ -1897,11 +2013,14 @@ mod tests {
         use crate::session::claude_hook::PermissionRequestHook;
         // The handler's own row builder, over the handler's own entry type.
         let rows = list_entries_with_activity(
-            terminal_list_entries(vec![
-                (info("t-1", "p", "maxim"), PermissionRequestHook::Registered),
-                (info("t-blank", "p", "x"), PermissionRequestHook::Absent),
-                (info("t-2", "p", "y"), PermissionRequestHook::Absent),
-            ]),
+            terminal_list_entries(
+                vec![
+                    (info("t-1", "p", "maxim"), PermissionRequestHook::Registered),
+                    (info("t-blank", "p", "x"), PermissionRequestHook::Absent),
+                    (info("t-2", "p", "y"), PermissionRequestHook::Absent),
+                ],
+                &HashMap::new(),
+            ),
             &activity,
         );
         assert_eq!(rows[0]["title"], "maxim");

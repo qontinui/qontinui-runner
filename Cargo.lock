@@ -6672,6 +6672,7 @@ dependencies = [
 name = "qontinui-pty-holder"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "libc",
  "portable-pty",
  "qontinui-runner-win32",
@@ -8380,9 +8381,11 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "libc",
+ "native-tls",
  "serde",
  "serde_json",
  "session-lifecycle",
+ "sha2 0.10.9",
  "toml 1.1.8+spec-1.1.0",
  "unicode-normalization",
  "unicode-width",

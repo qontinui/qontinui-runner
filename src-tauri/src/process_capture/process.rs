@@ -352,6 +352,15 @@ impl ManagedProcess {
 
     /// Build the platform-appropriate command.
     fn build_command(&self) -> Command {
+        // An `npx next dev|build` spawn carries the bundler flag the app's own
+        // `package.json` script declares. Resolved before the platform split,
+        // so the Windows `/C` join and the non-Windows args both carry it.
+        let args = crate::dev_services::mirror_next_bundler_flag(
+            std::path::Path::new(&self.config.cwd),
+            &self.config.command,
+            &self.config.args,
+        );
+
         let mut cmd;
 
         #[cfg(windows)]
@@ -361,10 +370,10 @@ impl ManagedProcess {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-            let full_command = if self.config.args.is_empty() {
+            let full_command = if args.is_empty() {
                 self.config.command.clone()
             } else {
-                format!("{} {}", self.config.command, self.config.args.join(" "))
+                format!("{} {}", self.config.command, args.join(" "))
             };
 
             cmd = Command::new("cmd");
@@ -375,7 +384,7 @@ impl ManagedProcess {
         #[cfg(not(windows))]
         {
             cmd = crate::process_helpers::tokio_no_window(&self.config.command);
-            cmd.args(&self.config.args);
+            cmd.args(&args);
             // Unix analog to the Windows Job Object KILL_ON_JOB_CLOSE: ask
             // the kernel to deliver SIGKILL to this child if our process
             // (the runner) dies. Combined with the descendant-tree reap on
@@ -645,6 +654,107 @@ mod tests {
         assert!(
             early_exit.lock().unwrap().is_some(),
             "second generation early_exit should populate after restart"
+        );
+    }
+
+    /// A stub `npx` in `dir` that writes its arguments to `argv.txt` in its
+    /// working directory and exits 0.
+    fn write_npx_stub(dir: &std::path::Path) {
+        #[cfg(windows)]
+        std::fs::write(dir.join("npx.cmd"), "@echo %*> argv.txt\r\n")
+            .expect("write the npx.cmd stub");
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stub = dir.join("npx");
+            std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\" > argv.txt\n")
+                .expect("write the npx stub");
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("make the npx stub executable");
+        }
+    }
+
+    /// `ManagedProcess::start` on `config`, retried while the stub it spawns is
+    /// ETXTBSY: a test thread forking concurrently can briefly hold the freshly
+    /// written stub's write descriptor (the same transient
+    /// `canonical_corpus::test_support::executable_script` waits out). Returns
+    /// the started process with its channel, so the child outlives the call.
+    async fn start_when_spawnable(
+        config: &ProcessConfig,
+    ) -> (ManagedProcess, mpsc::Receiver<ProcessMessage>) {
+        for _ in 0..200 {
+            let mut process = ManagedProcess::new(config.clone());
+            match process.start() {
+                Ok(rx) => return (process, rx),
+                Err(e) if cfg!(unix) && e.contains("os error 26") => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(e) => panic!("start should spawn the stub npx: {e}"),
+            }
+        }
+        panic!("the npx stub stayed ETXTBSY for 2 s");
+    }
+
+    /// A frontend dev-service spawn, entered through `ManagedProcess::start`
+    /// as every dev-service spawn is (`ProcessCaptureManager::start_process`),
+    /// carries the bundler flag its `package.json` `dev` script declares.
+    ///
+    /// The `npx` is a stub in a fresh temp dir. The config's `env` puts that dir
+    /// first on the child's `PATH`, and `build_command` hands `env` to the
+    /// child, so `cmd /C` and the non-Windows spawn both find the stub before
+    /// any real `npx`, and the test changes no process-global state. Plan
+    /// `2026-12-07-qontinui-web-moves-to-next-16-before-next-15-security-support-ends`,
+    /// Phase 6.
+    #[tokio::test]
+    async fn npx_next_dev_spawn_through_start_carries_the_package_json_bundler_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"dev":"next dev --webpack --port 3001 --hostname 0.0.0.0"}}"#,
+        )
+        .expect("write package.json");
+        write_npx_stub(dir.path());
+
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&inherited)),
+        )
+        .expect("join the child's PATH");
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+
+        let config = ProcessConfig {
+            id: "test-next-bundler-flag".to_string(),
+            name: "Next Bundler Flag Test".to_string(),
+            command: "npx".to_string(),
+            args: ["next", "dev", "--port", "3001", "--hostname", "0.0.0.0"]
+                .map(String::from)
+                .to_vec(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env,
+            health_port: None,
+            parser: ParserType::default(),
+            auto_start: false,
+            category: "test".to_string(),
+            buffer_size: 100,
+            enabled: true,
+            ignore_patterns: Vec::new(),
+            start_group: 0,
+            dev_only: false,
+            rebuild_enabled: false,
+            build_command: None,
+            build_args: Vec::new(),
+        };
+
+        let (_process, mut msg_rx) = start_when_spawnable(&config).await;
+        let code = await_child_exit(&mut msg_rx).await;
+
+        let argv = std::fs::read_to_string(dir.path().join("argv.txt")).unwrap_or_else(|e| {
+            panic!("the stub npx never wrote argv.txt (exit code {code:?}): {e}")
+        });
+        assert!(
+            argv.contains("--webpack"),
+            "the spawned npx was not given the dev script's --webpack; it got: {argv:?}"
         );
     }
 }

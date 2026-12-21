@@ -15,6 +15,13 @@ Execute an approved implementation plan end-to-end in a single session, without 
   `--phase N` against a plan that is NOT phase-claimable is a usage error —
   report it and stop before Step 0.4, rather than silently scoping a plan that
   was never declared safe to split.
+- `--lane <owner/repo>/<name>` — Optional. Implement the plan in a shared
+  **plan lane** and release it into the lane's batch instead of opening a PR
+  of its own. See "Lane mode (`--lane`)" below for the six steps it changes;
+  without the flag nothing changes. `--lane <owner/repo>/<name> --close
+  --batch <n> [--backstop] [--retry]` with no plan closes that batch (the
+  continuation of the batch's close gate; the backstop gate adds `--backstop`,
+  a rebase-conflict retry adds `--retry`).
 
 ## Plan directories
 
@@ -248,6 +255,853 @@ reconnaissance in Step 0.45, the plan reserve in Step 0.48 (still whole-plan;
 PR flow in Step 4 onward, and Step 7's `/unattended` — reads "the plan" exactly
 as it would on a whole-plan run, because a phase-scoped run is still one run
 against the one plan document.
+
+## Lane mode (`--lane`)
+
+*(Plan `2026-12-12-plans-land-in-lanes-so-one-pr-carries-several-plans`
+Phase 2 — canonical spec; D1, D3, D4, D6, D7, D8 and POLICY_GAPs 1–2 of that
+plan are the design this section implements. `/implement-phase` and `/vet-imp`
+forward `--lane` here verbatim.)*
+
+**Without `--lane` nothing in this section applies and no step below changes.**
+The flag is the arm: a run without it takes today's path, one worktree and one
+PR per plan.
+
+With `--lane <owner/repo>/<name>` the plan is implemented on a shared **plan
+lane** — one branch (`lane/<name>/<batch>`), one worktree and one coord lease —
+and is *released* into the lane's current batch instead of opening its own PR.
+The batch lands later as ONE lane PR carrying every released plan's `Plan:`
+marker, opened by whichever session closes the batch. This section changes six
+steps and nothing else; every hook below points back here.
+
+**Two served clauses govern it, and both are read LIVE at L1** (never from this
+summary, which they override): `git-operations`
+`a-plan-lane-lease-holder-owns-the-lane-branch-and-worktree` (who owns the lane
+branch and worktree, and when recovery may move a lapsed holder's work) and
+`planning-and-scope`
+`a-released-lane-plan-is-watched-by-its-read-back-lane-close-gate` (what makes
+a released plan WATCHED). Both are bounded to qontinui/qontinui-coord and to
+this plan's lanes, and both expire on their own terms.
+
+**The tool is `lane.sh`**, kept in the plans repository's `<plans checkout>`
+at `investigation-results/2026-12-12-plan-lanes/lane.sh` — on this fleet,
+`bash <workspace-root>/qontinui-dev-notes/investigation-results/2026-12-12-plan-lanes/lane.sh`.
+That shared checkout is routinely hundreds of commits behind `origin/main` and
+must never be pulled to catch up (served `git-operations`
+`shared-checkout-route-around`). When that path is absent, or the checkout's
+copy differs from `origin/main`'s, read it at `origin/main` through the pinned
+reader and run the saved copy:
+
+```bash
+git -C <plans checkout> fetch origin +refs/heads/main:refs/remotes/origin/main
+bash <workspace-root>/qontinui-claude-config/scripts/lib/pinned-read.sh --root <plans checkout> \
+  cat refs/remotes/origin/main investigation-results/2026-12-12-plan-lanes/lane.sh --save "<scratch dir>/lane.sh"
+bash "<scratch dir>/lane.sh" <verb> --lane <owner/repo>/<name> --tenant <owner tenant> ...
+```
+
+A pinned read that does not answer FOUND is UNKNOWN: take today's path (L1).
+
+**Every `lane.sh` call passes `--tenant <owner tenant>`** — the tenant PROVEN
+to own the lane repo by `ctc_owner_tenant <owner/repo>` (the owner probe the
+"Coord access" section of the workspace CLAUDE.md names), never a default and
+never `$QONTINUI_TENANT_ID` by inheritance (served `coordination`
+`repo-writes-go-to-the-owning-tenant`). An unproven owner is UNKNOWN: L1 does
+not admit.
+
+**Its contract** — one stdout verdict line, first token is the verdict, and
+the exit code agrees with it. Branch on the verdict token, never on the prose
+after it. Exit `2` is a usage error on every verb, and `UNKNOWN reason=` (5)
+is a possible answer from every verb.
+
+| Verb | Verdicts (exit) |
+|---|---|
+| `acquire --lane L --stem S --worktree <abs>` | `LEASE_GRANTED lane= batch= tip= branch=` (0) · `LEASE_HELD lane= holder=` (3) · `RECOVERY_NEEDED lane= reason= stem= holder_session=` (4) |
+| `heartbeat --lane L` | `HEARTBEAT lane= result=ok` (0) · `LEASE_HELD lane= holder=` (3) |
+| `release --lane L --stem S --review-id <id> --verify-log <file>` | `RELEASED tip= … lease=` (0) · `REFUSED condition=<dirty_tree\|missing_plan_trailer\|no_verify_banner\|ratchet_raised\|missing_review_id\|unpushed_tip> detail=` (4) |
+| `record-gates --lane L --batch <n> --close-gate <uuid> --backstop-gate <uuid> [--pr-gate <uuid>]` | `RECORDED …` (0) |
+| `close --lane L --batch <n>` | `CLOSED pr_body=<file> branch= tip= … lease=` (0) · `ALREADY_CLOSED batch=` (0) · `LEASE_HELD` (3) · `REFUSED condition=<rebase_changed_content\|empty_batch\|dirty_tree\|unreleased_tip\|batch_mismatch>` (4) |
+| `evict --lane L --stem S` | `EVICTED ref=lane-evict/<stem>/<8 hex> tip= … lease=` (0) · `EVICTED ref=none` (0: nothing unreleased to move — a RELEASED plan's commits are never moved) · `LEASE_HELD lane= holder=` (3) |
+| `status --lane L` | `STATUS lane= holder= holder_session= stem= batch= released=<n> closed= stems= tip=` (0) |
+
+`--worktree` defaults to `$PWD` on every verb except `acquire`, which needs it
+explicitly — so run the other verbs from inside the lane worktree. The lane's
+ledger lives in the LANE repo on origin at `refs/lanes/<name>/ledger`;
+`lane.sh` writes it, never this skill by hand. There is no lease-release verb:
+`release`, `close` and `evict` drop the lease themselves and say so in their
+`lease=` field — read it.
+
+**`UNKNOWN` never admits.** An unread lease, tip, ledger or verdict holds; it
+is never read as granted, released or closed (served
+`verification-and-evidence` `unknown-must-not-render-as-a-default`).
+
+**Finding a lane PR.** Every lane-PR lookup below reads `coord_pr_status`
+(`repo`, `head_branch=lane/<name>/<n>`) first, and falls back to the `gh pr list`
+spelled there only when coord does not answer.
+
+### L1. Admission — before Step 0.47
+
+Run after Step 0.4's dependency gate and before Step 0.47. A plan is **not
+admitted** to a lane, and this run continues on today's path with the flag
+dropped (say so in the Step 6 report: `lane: not admitted (<reason>)`), unless
+ALL of the first three hold and none of the rest does:
+
+1. **The lane repo is `qontinui/qontinui-coord`** — the only repo both clauses
+   cover.
+2. **Both clauses are served and in force**, read live this run (`/policy get
+   policy git-operations` and `/policy get policy planning-and-scope`): each
+   clause is present, and none of its expiry conditions holds — the lane plan
+   does not read SHIPPED, SUPERSEDED or OBSOLETE, its Phase 5 verdict is not
+   FAIL, and today is not past 2027-02-28. A read that fails is UNKNOWN, and
+   UNKNOWN does not admit.
+3. **The owner tenant is proven** (`ctc_owner_tenant qontinui/qontinui-coord`
+   answers a tenant this device may act in).
+4. **A known wait.** A phase that waits on the operator, on another repo's
+   land, or on a deploy — any phase whose `Gate:` line names a predicate this
+   run cannot satisfy by committing in the lane repo.
+5. **An unlanded `Depends-On:` outside the lane.** A dependency Step 0.4 read
+   as not yet on `main`, unless `lane.sh status` names it in `stems=` of this
+   same lane.
+6. **A D10 exemption.** A red-main fix (`/fix-red-main`) or a fix on `main`
+   for a red lane batch's cause; a security fix or a `security-grant` plan;
+   urgent work the plan or the operator marks as needing its own land; an
+   alembic migration or any cross-repo lockstep change; a change to a gating
+   workflow; fixer, steward or shepherd work; a diff that touches the lane
+   repo's merge-profile escalate paths.
+7. **A second repo.** The plan's `**Repo(s):**` names a repo other than the
+   lane's `<owner/repo>` that this run would commit code to (plan stamps in the
+   plans repository excepted — they go through `land-plan-stamp.sh` as always).
+8. **D5 depth.** The previous batch's lane PR (`lane/<name>/<n-1>`, read with
+   `gh pr list --repo <owner/repo> --head lane/<name>/<n-1> --state open`) is still open AND the
+   current batch (`lane.sh status`) already stands at a close trigger (k plans
+   released, or the diff cap). At most one open lane PR plus one assembling
+   batch: the batch cannot take another plan until its predecessor lands. An
+   unreadable PR list is UNKNOWN and does not admit.
+
+Intake is unchanged: Step 0.47 still runs, a lane changes no plan's intake
+class, and on a HOLD repo the plan is admitted only on its own honest
+`Intake-exempt:` line (plan D9). A plan that IS admitted keeps every other early
+step as written: Step 0.48's plan reserve, Step 0.5's IN PROGRESS stamp, Step
+0.6's phase claims.
+
+### L2. The lease replaces worktree allocation
+
+Wherever this skill would allocate a worktree for the lane repo (the Rules
+bullet "Edit work runs in an allocated worktree", Case 2c item 1), this run
+instead takes the lane's lease on the lane's worktree.
+
+**Which worktree.** The lane's one allocation (`allocate-worktree.sh` with no
+`--work-unit`; plan open question 4), on this device. When none exists here,
+allocate it once that way, then read `lane.sh status` (`tip=`) BEFORE
+acquiring:
+
+- **`tip=<sha>`** — `git fetch origin refs/lanes/<name>/ledger` and the lane
+  branch, then `git checkout --detach <sha>`.
+- **`tip=none`** (the lane has no ledger yet) — leave the fresh allocation at
+  origin's default branch; `acquire` opens batch 1 from that branch itself.
+
+`acquire` accepts a clean worktree whose HEAD is the batch tip or an ancestor
+of it (it fast-forwards that case). It answers `RECOVERY_NEEDED` for a dirty
+tree, for a HEAD carrying commits the tip does not, and with
+`reason=origin_unreleased` when the lane branch on origin is not at the
+ledger's released tip.
+
+```bash
+bash <lane.sh> acquire --lane <owner/repo>/<name> --tenant <owner tenant> \
+  --stem <plan-stem> --worktree <abs lane worktree>
+```
+
+- **`LEASE_GRANTED`** — record `batch`, `tip` (this is `tip_at_acquire`) and
+  `branch`. Every phase agent works in that worktree, on that branch. While the
+  lease is live the lane branch and worktree are this run's (served
+  `git-operations` `a-plan-lane-lease-holder-owns-the-lane-branch-and-worktree`):
+  before the batch closes it only APPENDS to the branch, by fast-forward pushes.
+  **Keep the lease alive**: `lane.sh heartbeat --lane L --tenant <t>` at every
+  phase boundary and at least every 10 minutes (or put the lane key
+  `lane:<tenant>:<owner/repo>:<name>` on the claim-heartbeat ledger). The ttl
+  is 1800 s, the lease lapses after 30 silent minutes, and the hold box is 8 h
+  (plan D3). `HEARTBEAT` (0) is the only good answer. On `LEASE_HELD` (3) or
+  `UNKNOWN` (5) the lease is not this run's: **push nothing**. Re-`acquire`, and
+  re-read the origin tip and the ledger before any push; if the lease cannot be
+  re-taken, evict this plan (L6).
+- **`LEASE_HELD`** — another plan holds the lane. Do not wait in-session: take
+  today's path for this plan (drop the flag, report `lane: held by <holder>`),
+  or end the run with a gate whose continuation re-runs this command with
+  `--lane` verbatim. Never work in the lane worktree without the lease.
+- **`RECOVERY_NEEDED stem=<s> holder_session=<id>`** — the prior holder left a
+  dirty tree or an unreleased tip. **When `holder_session=` is THIS run's own
+  session** (a resumed run finding its own earlier work — a re-dispatched run is a new
+  session and never matches), the
+  work is this run's: go straight to L6 for `<s>` — never wait on yourself.
+  Otherwise recovery moves another session's work, so it
+  runs only when the served clause calls the lease LAPSED, every reading taken
+  live:
+  1. the prior holder's lane claim **lapsed**. The `RECOVERY_NEEDED` answer
+     itself is that live reading:
+     - `lane.sh` takes the lease BEFORE it inspects the tree (`take_lease`).
+     - It prints `RECOVERY_NEEDED` only after coord answered `granted` or
+       `renewed` to this run. A `held` answer exits `LEASE_HELD`, and any
+       other answer exits `UNKNOWN`.
+     - coord grants a lease only once the prior holder's claim expired or
+       was released.
+
+     So do not ask coord again whether the claim is "expired". A read now
+     names THIS session (the id `lane.sh` resolves:
+     `$QONTINUI_AGENT_SESSION_ID`, else `$CLAUDE_CODE_SESSION_ID`). Reading
+     that as UNKNOWN would make recovery unreachable;
+  2. the prior holder's session (`holder_session=`) meets conditions 1, 2 and 4
+     of `git-operations` `finished-owner-with-no-claim-counts-as-gone-for-route-around`
+     (row `finished` or `closed`; send gate `promptable.verdict: no`;
+     `last_acted_at` at least 60 minutes old), or its row reads `closed`;
+  3. that session holds **no live claim** (`coord_who_is_working_on` /
+     `coord_session_census`).
+
+  Any reading UNKNOWN or failing counts as live: evict nothing, wait, and after
+  60 minutes of waiting post a coord finding naming the lane and the reading;
+  this plan takes today's path. When all three hold: `lane.sh evict --lane L
+  --stem <s> --tenant <t>`, then post a finding naming the lane, the evicted
+  stem, the evict branch's sha and that stem's `tip_at_acquire`, and
+  `coord_send_message` the stalled session (`session:<holder_session>`) with
+  the `lane-evict/…` ref and that `tip_at_acquire`. That session is finished
+  or closed (condition 2), so the message alone continues nothing. Unless the
+  evict was a regeneration evict (L6, "A regeneration evict"), also register,
+  and read back, a `time_elapsed` 60 s gate on the evicted plan's work unit
+  (`phase_name` `lane-evict <s> replay`) carrying L6's replay continuation for
+  `<s>` with `arm=now`. If that gate does not read back, the finding says the
+  evicted plan is NOT continued. Then `acquire` again. An evict that answers `LEASE_HELD` or `UNKNOWN` counts as live: move
+  nothing, take today's path. **One evict-and-retry per run**: a second
+  `RECOVERY_NEEDED` means today's path. Name the evicted stem and its ref in the Step 6 report.
+- **`UNKNOWN`** — take today's path, or wait behind a gate. Never proceed as
+  if granted.
+
+### L3. Commits — the `Plan:` trailer is mandatory
+
+Every commit this run makes on the lane branch carries the line-anchored
+trailer `Plan: <plan-stem> phases: <n>` (the phases that commit delivers;
+`delivers: complete` on the commit that finishes the plan), beside the harness
+trailers Step 4 already requires. That trailer is the only per-plan attribution
+the lane PR has: coord reads `Plan:` lines from commit messages as well as from
+the PR body (`parse_plan_citations_scoped`), and D6's bisect at the plan
+boundaries reads them. **Check it locally BEFORE the push**: walk
+`git log --format=%B tip_at_acquire..HEAD` per commit and fix any message that
+lacks it (reword your OWN unpushed commits only). **Never amend or reword after
+a push** — the branch is append-only for a holder. A body line of your own that
+happens to begin `Plan:` is also read as a citation: rewrap it.
+
+Phase agents get the same instruction in their Step 1 prompt, plus: commit on
+the lane branch, never push, never rebase, never open a PR.
+
+### L4. Release replaces Step 4.5b
+
+Steps 4, 4.3, 4.4 and 4.4b run as written — the review stays **per plan**
+(plan D7), over this plan's range `tip_at_acquire..HEAD` on top of its
+batch-mates. Then, instead of Step 4.5's PR body and Step 4.5b's PR:
+
+1. **Full local verification** through the lane repo's own verification
+   wrapper (the one its CLAUDE.md names for that repo), with stdout AND stderr
+   teed to one file (`… 2>&1 | tee <file>`); that file is `--verify-log`.
+   `release` accepts the banner that shows how many tests ran: cargo's
+   `test result: ok. N passed`, the wrapper's `tests_ran=N`, or nextest's
+   summary line. Regenerate any derived inventory with its own test's command
+   first; never raise a ratchet to make a release pass.
+2. **Check the trailers (L3), then run `release` ONCE BEFORE pushing** (the
+   command in item 3). `release` does NOT push: it reads the tip back with
+   `git ls-remote` and refuses `unpushed_tip` when origin does not hold it.
+   That check runs LAST, after the trailer, ratchet and review-id checks, and
+   a refusal writes nothing. So `REFUSED condition=unpushed_tip` on this
+   pre-push call means every other condition already passed: only then push
+   the lane branch yourself (`git push origin HEAD:refs/heads/<branch>`, a
+   fast-forward, no force) and run `release` again. Any OTHER refusal is
+   fixed (item 4) before anything is pushed, because a pushed, unreleased
+   tip makes every later `acquire` answer `RECOVERY_NEEDED
+   reason=origin_unreleased`. An `UNKNOWN` from this pre-push call
+   (`origin_unreadable`, `ledger_unreadable`, …) has pushed nothing: retry
+   the call, and never evict for it. Item 4's `UNKNOWN` arm is for the
+   post-push call only.
+3. **Release**, from the lane worktree:
+
+   ```bash
+   bash <lane.sh> release --lane <owner/repo>/<name> --tenant <owner tenant> \
+     --stem <plan-stem> --review-id <review id> --verify-log <file>
+   ```
+
+   **The review id** is the Step 4.4 record of this plan's clean review round:
+   `review-arm:<session-id>@<reviewed_head_sha>` — the session id
+   `review-arm-record.sh` keyed `~/.qontinui/review-arm/<session-id>.json` on,
+   and the `reviewed_head_sha` of the `reviews[]` row it wrote for this plan
+   (`plan_stem` equal to this stem). A run whose review-arm artifact was NOT
+   written (no session id resolved) has no review id: do not invent one —
+   `missing_review_id` is the correct refusal.
+4. **Branch on the verdict.** `RELEASED tip=<sha>` — go on to item 5.
+   `REFUSED condition=<c>` — fix the named condition and release again;
+   `dirty_tree` and `unpushed_tip` are this run's own state, `ratchet_raised`
+   means revert the raise, never argue it, and `missing_plan_trailer` after a
+   push cannot be fixed by rewording (L3) — evict (L6). `missing_review_id`
+   with no review-arm artifact cannot be fixed in this run (do not invent an
+   id): nothing has been pushed (item 2), so evict this plan (L6, the
+   origin-at-`tip_at_acquire` arm) and take today's path. `UNKNOWN` — the push may
+   have landed while the ledger write did not, or the release may have been
+   recorded and its answer lost: **re-read the ledger** before deciding
+   (`git fetch origin refs/lanes/<name>/ledger` and its `ledger.tsv`). Only a
+   `release` row for this stem whose `to` column equals this run's pushed HEAD
+   means THIS release landed — `stems=` membership does not, since an earlier
+   partial release of the same stem also puts it there. No such row means
+   nothing was released for this HEAD, and the pushed commits are on a branch no PR
+   carries and no ledger row names, which `/unattended` classifies DROPPED —
+   evict (L6) rather than leave them unattributed.
+5. **Stamp the plan header** with one added line, written through
+   `land-plan-stamp.sh` like every other stamp:
+   `> Lane: <owner/repo>/<name> batch <n>, released <UTC time> at <sha>`.
+   **No new status word** — a released plan stays `IN PROGRESS` and its work
+   unit stays `in_progress` (served `plan-discipline`: `archived` is not a
+   status, and neither is `released`). Partial release at a phase boundary is
+   allowed: trailer `phases: 1,2`, and the remaining phases re-queue.
+
+Steps 4.5, 4.5b and 4.8 do not run for the lane repo — they are the lane PR's,
+and run once, at close (L5). Step 4.7 corroborates the review-arm artifact
+against PRs this run opened; a release run opens none, so it records that and
+corroborates nothing. Step 4.6's follow-up edges cite the lane branch and the
+released tip where they would cite a PR. Any OTHER repo this run committed to
+(plan stamps aside) means L1 admitted wrongly: that repo's PR follows today's
+path.
+
+### L5. What this run leaves watched — instead of a `pr_merged` gate
+
+A released plan has no PR yet, so Step 6's `pr_merged` gate has nothing to
+name. **The batch's close and backstop gates are the watch until the lane PR
+opens** — served `planning-and-scope`
+`a-released-lane-plan-is-watched-by-its-read-back-lane-close-gate`; it governs
+over this summary:
+
+1. **Read `lane.sh status`** and record `batch`, `closed=`, `tip` and the
+   released stems from `stems=` (or the ledger's release rows) — never infer
+   them from the `released=` count.
+2. **The gate pair.** A batch closes on the first of: k plans released (pilot
+   k = 4), T = 12 h since its first release, 1 500 changed lines or 40 files,
+   or 2 h idle with no eligible plan queued (plan D4; the ledger carries Phase
+   0's re-registered values when they differ). Both gates hang on **the work
+   unit of the batch's FIRST released plan** (the first stem in `stems=`), with
+   `phase_name` `lane <owner/repo>/<name> batch <n> close` and
+   `lane <owner/repo>/<name> batch <n> backstop`. Read that unit's gates
+   (`coord_gate_list`). **Whenever the read finds no open pair for this batch**
+   — on the batch's first release, or later because a pair is missing —
+   register BOTH through `/gate`:
+   - the **close gate** `{"kind":"time_elapsed","duration_secs":<D>}`, where
+     `D` = T − (now − the batch's first release time), floored at 60 s. The
+     first release time is the `time` column (UTC) of the earliest `release`
+     row for batch `<n>` in the ledger's `ledger.tsv`, so a pair registered
+     late, or re-registered, still fires no later than T after the first
+     release. Continuation
+     `{"action":"run_skill","skill":"implement-plan","args":["--lane","<owner/repo>/<name>","--close","--batch","<n>"]}`;
+   - the **backstop gate** `{"kind":"time_elapsed","duration_secs":<D + 7200>}`
+     (T + 2 h), continuation
+     `{"action":"run_skill","skill":"implement-plan","args":["--lane","<owner/repo>/<name>","--close","--batch","<n>","--backstop"]}`
+     — the `--backstop` marker is how the closing run knows which gate
+     dispatched it.
+
+   When a pair exists, read back THOSE gate ids and never register a second
+   pair. Read both back with their gate ids in full; each must show
+   `armed && will_dispatch`.
+3. **Record them in the ledger**, after both read-backs:
+   `lane.sh record-gates --lane L --tenant <t> --batch <n> --close-gate <id>
+   --backstop-gate <id>` → `RECORDED` (0). `UNKNOWN` (5) means the ledger does
+   not carry the pair: the plan is NOT watched yet — retry. If it still
+   cannot be recorded, post a coord finding naming the lane, the batch, both
+   gate ids and the `record-gates` reading, and report the plan
+   `IMPEDED (environment)` with that `finding_id`. Never route it to a fresh
+   branch or a PR of its own: the batch still carries the released commits,
+   and its close gate is armed. The `gates` row this writes is the ledger row
+   the served clause's watch reads.
+4. **When this release reached a close trigger** (k stems released, or the
+   diff cap), this session is the closer: run the close below now, in this run.
+5. Step 6 then runs with the plan still `IN PROGRESS`: no SHIPPED stamp, the
+   work unit not transitioned, and the report line
+   `lane: released <stem> into <owner/repo>/<name> batch <n> at <sha>; watched by close gate <gate_id> + backstop <gate_id>`
+   (or, after a close, by the lane PR's `pr_merged` gate).
+
+**Closing a batch** — `/implement-plan --lane <owner/repo>/<name> --close
+--batch <n> [--backstop] [--retry]` (no plan stem), or item 4 of L5 inside a
+release run. A gate-dispatched close run has no plan.
+- It runs this "Closing a batch" procedure, and for opening the lane PR only
+  Step 4.5b items 1–3.
+- It skips plan resolution and the "plan must already exist" prerequisite.
+- It skips Steps 0.x through 6, except the steps this procedure itself names
+  (Step 4.4's review in item 5, Steps 4.5, 4.5b and 4.8 at the lane PR). It
+  skips Step 4.5b item 0's per-plan `origin/main` re-read: every plan in the
+  batch reads `IN PROGRESS` there, and that stop is not this run's to take.
+- It still runs Step 7, over its own outputs: the lane PR, and the gates it
+  registered and withdrew.
+
+`close` takes the lease itself; do not `acquire` first. The
+continuations this procedure registers, spelled out — never paraphrase them as
+"this run's args":
+
+- **bare** —
+  `{"action":"run_skill","skill":"implement-plan","args":["--lane","<owner/repo>/<name>","--close","--batch","<n>"]}`
+  (the close gate's, and every plain re-gate below);
+- **backstop** —
+  `{"action":"run_skill","skill":"implement-plan","args":["--lane","<owner/repo>/<name>","--close","--batch","<n>","--backstop"]}`
+  (the backstop gate's only);
+- **retry** —
+  `{"action":"run_skill","skill":"implement-plan","args":["--lane","<owner/repo>/<name>","--close","--batch","<n>","--retry"]}`
+  (the batch's ONE retry gate, `phase_name`
+  `lane <owner/repo>/<name> batch <n> retry`, on the same work unit as the
+  pair).
+
+**The one retry is spent** when this run carries `--retry`, or a gate with that
+retry `phase_name` already exists on the unit in any state
+(`coord_gate_list`) — so a later backstop run sees it too. A
+`coord_gate_list` that cannot be read counts as spent: take the hold arm. A **re-gate** below
+is a `time_elapsed` gate of 2100 s with the bare continuation, read back: 2100
+rather than 1800 because a `REFUSED` close and a `RECOVERY_NEEDED` acquire both
+keep the lease until its 1800 s ttl.
+
+**An `UNKNOWN` re-gates only inside the backstop's bound.** An `UNKNOWN` can be
+deterministic: for example, `lane.sh` answers exit 5 on every run when no
+machine id or session id resolves. A re-gate on it would then fire every
+2100 s forever. This rule covers these arms, and only these:
+- item 2's unreadable predecessor PR;
+- an `UNKNOWN` from item 4's `lane.sh status`;
+- an `UNKNOWN` from 5.1's `acquire`;
+- an `UNKNOWN` from 6's `close`;
+- 5.3's post-push re-gate;
+- 5.3's pre-push "retry the call", which retries once in this run and is then
+  covered here.
+
+On those arms, a re-gate is allowed only in a **bare run**, and only while the
+batch's backstop gate still reads `open` (`coord_gate_list` on the pair's
+unit). A bare run is any run that carries neither `--backstop` nor `--retry`,
+including L5 item 4's inline close inside a release run. In every other case,
+this run takes the retry ladder instead:
+- the run carries `--backstop` or `--retry`;
+- the backstop gate has left `open`, or a read that succeeded finds none;
+- the backstop gate cannot be read.
+
+`record-gates`' `UNKNOWN` is not covered. It has its own arms, before and
+after the lane PR exists.
+
+The retry ladder works as follows. If the retry is not yet spent, register
+the retry gate (`time_elapsed` 2100 s, the retry continuation), read it back,
+and stop. If the retry is spent, take the hold arm, with reason
+`UNKNOWN at item <i>: <the verdict's reason=>`. So a deterministic `UNKNOWN`
+reaches the hold arm by T + 2 h + 2100 s, at most two runs after the
+backstop. A `LEASE_HELD` and a still-open predecessor PR are real waits, and
+re-gate as written.
+
+**When `lane.sh status` answers `UNKNOWN`, read the batch from the ledger.**
+The same missing identity that makes `acquire` and `close` answer `UNKNOWN`
+makes `status` answer it too. Status is where `stems=` and the pair's work
+unit come from. Take the unit from the gate that dispatched this run when it
+names one, because that gate hangs on the pair's unit by construction.
+Otherwise read the ledger:
+1. `git fetch origin refs/lanes/<name>/ledger`.
+2. Take `stems=` from that ledger's `release` rows for batch `<n>`.
+3. The pair's unit is the first released stem's work unit.
+
+These reads only place the gates and name the stems: the run then takes item
+4's arm under the bound above, and does not go on to close. The retry gate,
+the hold gate and the backstop read hang on that unit, and the hold arm
+reports those stems.
+
+If the ledger cannot be read either, post a coord finding naming the lane,
+the batch and both readings. Then:
+- In a bare run, while the backstop reads open, the open backstop is the
+  watch. Stop.
+- Otherwise, if the dispatching gate named the unit, take the bound above
+  with that unit.
+- Failing both, the finding says the batch's released plans are **NOT
+  WATCHED**. Report them as `IMPEDED (environment)` with that finding id, as
+  L5 item 3 does, and stop.
+
+**`record-gates` answering `UNKNOWN` before a lane PR exists**: keep every gate
+registered, say in the coord finding that the ledger's `gates` row is missing
+— so the batch's plans are NOT WATCHED — and stop. (After the PR exists, item 8
+says what an `UNKNOWN` means there.)
+
+**Recovery in a close run.** A close run has no plan of its own, so L2's
+plan-path arms (today's path, report `lane: held`) mean nothing here. When a
+dirty worktree or a `RECOVERY_NEEDED` meets this procedure: if its
+`holder_session=` (from the verdict, or from `lane.sh status`) is THIS run's
+own session, that stem goes to L6, and then this close run re-gates and stops
+(a `--backstop` or `--retry` run takes the retry ladder instead, so the
+batch is never left without a gate); otherwise post a coord finding naming the
+lane, the stem, the holder session and the reason, and take the retry ladder —
+retry not yet spent, register the retry gate (`time_elapsed` 2100 s, the retry
+continuation), read it back, and stop; retry spent, the hold arm.
+
+**The hold arm** — the terminal arm whenever a batch cannot close on its own.
+Register ONE non-expiring gate so the batch stays in front of someone:
+`operator_approval` with `clearance_audience` `"agent"`, `phase_name`
+`lane <owner/repo>/<name> batch <n> hold`, the bare continuation, and a prompt
+naming the lane, the batch and the reason; read it back with its gate id in
+full. When that hold gate already reads `open` on the unit, read it back and
+register no second one. Do NOT record it with `record-gates --close-gate`: it is not a close
+gate. **While held, the batch's released plans are NOT watched** under served
+`planning-and-scope`
+`a-released-lane-plan-is-watched-by-its-read-back-lane-close-gate` — that
+clause's item 1 requires a `time_elapsed` close gate with a deadline no later
+than T, and its anti-trigger excludes any other gate. So this run reports
+every stem in `stems=` as **IMPEDED** (`/unattended`'s vocabulary), naming the
+hold gate id, and posts a coord finding naming the lane, the batch, every
+stem, the reason and the hold gate id, which says the plans are not watched
+and records a **POLICY_GAP**: the clause has no arm for a held batch; the
+proposed amendment is to admit a read-back hold gate. Then stop.
+
+1. **Backstop check — only when `--backstop` is present.** If no lane PR exists
+   for batch `<n>` (`gh pr list --repo <owner/repo> --head lane/<name>/<n> --state all`), post a
+   coord finding naming the lane, the batch and every stem in `stems=`, then
+   continue — the close below is the re-close. Without `--backstop`, skip this.
+2. **D5 — the predecessor first.** For `<n>` > 1, read batch `<n-1>`'s lane PR
+   (`coord_pr_status`, then `gh pr list --repo <owner/repo> --head lane/<name>/<n-1> --state all`).
+   It counts as **landed** when coord reports it landed, OR GitHub reads
+   `MERGED`, OR it reads `CLOSED` with its plan commits on `main` by content
+   (coord's rebase lands often read `CLOSED` —
+   `knowledge-base/qontinui-specific/coord-ff-lands.md`; match by `Plan:`
+   trailers and patch ids, not by sha). Landed: continue. Still open, or
+   unreadable (UNKNOWN): re-gate and stop. **No lane PR found for `<n-1>` at
+   all**: read batch `<n-1>`'s gates (`coord_gate_list` on its first released
+   plan's unit). Its `lane <owner/repo>/<name> batch <n-1> hold` gate open —
+   the hold arm, reason `predecessor batch <n-1> held`. Otherwise re-gate and
+   stop; a `--backstop` run takes the hold arm instead, with reason
+   `predecessor batch <n-1> has no PR`, so the wait is bounded. `CLOSED` and NOT landed: the
+   predecessor was abandoned under this batch — the hold arm, reason
+   `predecessor lane PR closed unlanded`. The reason for waiting: `close`
+   rebases `old_base..head` onto `main`, where `old_base` is batch `<n-1>`'s
+   frozen head; with that head not yet on `main`, the rebase drops batch
+   `<n>`'s base, and the PR would be built without the code it was written on.
+3. **Already closed?** Fetch the ledger (`git fetch origin
+   refs/lanes/<name>/ledger`) and look in `ledger.tsv` for a `close` row for
+   batch `<n>`. When one exists, skip items 4 and 5, and item 6's `close` call: put the
+   worktree at that row's `tip` column (`git checkout -B lane/<name>/<n>
+   <tip>`, after item 4's allocation step if this device has no lane worktree)
+   and go straight to item 6's `ALREADY_CLOSED` arm, with `pr_body=` read from
+   the row's `extra` column.
+4. **Put the worktree at the batch tip.** As in L2's "which worktree": on a
+   device without the lane's allocation, allocate it; then fetch the ledger and
+   the lane branch, read `lane.sh status` (`tip=`, `batch=`), and
+   `git checkout -B lane/<name>/<n> <tip>` — the named local branch, not a
+   detached HEAD, because `close` rebases that branch by name. A worktree that
+   is dirty, or whose HEAD carries commits the tip does not, is someone's
+   unreleased work: "Recovery in a close run" above decides it, and nothing
+   else does.
+5. **Regenerate and verify INSIDE the lane, before closing** (plan D4 step 3).
+   On the clean tree at the status tip, run full local verification and the
+   derived inventories' own tests WITHOUT writing anything, to learn which
+   inventories are stale and which plan's change made each stale. All
+   current: go to item 6. Otherwise, in this order:
+   1. Post a coord finding with resource key
+      `lane-regen:<owner/repo>/<name>:<n>:<that plan's stem>`, naming this
+      run's session id (the id `lane.sh` resolves). It is what tells a later
+      recovery that an evict of this run's acquire is a regeneration (L6, "A
+      regeneration evict"). Then
+      `bash <lane.sh> acquire --lane L --tenant <t> --stem <the plan whose
+      change made it stale> --worktree <abs lane worktree>` — BEFORE any
+      regenerated file is written, while the tree is still clean (a tree this
+      run dirtied first would answer `RECOVERY_NEEDED reason=dirty_tree`).
+      `LEASE_GRANTED`: go on. `RECOVERY_NEEDED`: "Recovery in a close run"
+      above. `LEASE_HELD` or `UNKNOWN`: re-gate and stop. `USAGE_ERROR`
+      (exit 2) or any other answer: it recurs on every run, so post a coord
+      finding and take the retry ladder, then the hold arm.
+   2. Regenerate with each inventory's own command, commit with the subject
+      `chore: lane regen <inventory>` and that plan's `Plan:` trailer, review
+      the hunks this run authored (D4 step 4; Step
+      4.4's review id), and run full local verification again into the verify
+      log. Do NOT push yet (L4 item 2's order).
+   3. `release` that stem with that log, once, before any push — so the
+      ledger's tip includes the commit. `REFUSED condition=unpushed_tip` means
+      every other check passed: push the lane branch (fast-forward) and
+      `release` again. `release` drops the lease; `close` re-takes it.
+      `RELEASED`: go to item 6. `REFUSED` with any other condition
+      (deterministic — `ratchet_raised`, `missing_plan_trailer`,
+      `no_verify_banner`, …) has pushed nothing: run L6's
+      origin-at-`tip_at_acquire` arm (`lane.sh evict`) for that stem FIRST,
+      the evict alone. A regeneration commit is never replayed: the next
+      close regenerates the inventory again. Then post a coord finding naming
+      the condition and take the retry ladder — retry not yet spent, register
+      the retry gate (`time_elapsed` 2100 s, the retry continuation), read it
+      back, and stop; retry spent, the hold arm, reason
+      `regeneration release refused: <condition>`. `UNKNOWN` before the
+      push has pushed nothing: retry the call once. On a second `UNKNOWN`,
+      first run L6's origin-at-`tip_at_acquire` evict for that stem. It is a
+      regeneration evict, so it is recorded and never replayed. Then follow
+      "An `UNKNOWN` re-gates only inside the backstop's bound".
+      `UNKNOWN` after the push:
+      re-read the ledger exactly as L4 item 4 does. A `release` row for this
+      stem whose `to` equals the pushed HEAD means the release landed and only
+      its answer was lost: go to item 6. With no such row, the pushed,
+      unreleased regeneration commit goes to L6's origin-ahead arm for that
+      stem first (its push to an evict branch alone, never replayed); then
+      re-gate and stop. `USAGE_ERROR` (exit 2) or any other answer: the same
+      L6 step, then the retry ladder and the hold arm, as for `REFUSED`.
+6. `bash <lane.sh> close --lane L --tenant <t> --batch <n>`, from the lane
+   worktree:
+   - `CLOSED pr_body=<file> branch=<b> tip=<sha> … lease=<l>` — read `lease=`
+     (dropped). Go to item 7.
+   - `ALREADY_CLOSED batch=<n> pr_body=<file|unknown>` (0) — closed by an
+     earlier run, which may have died before its PR. Check
+     `gh pr list --repo <owner/repo> --head lane/<name>/<n> --state all`. **A PR exists**: read back
+     its `pr_merged` gate (the ledger's `gates` row for the batch names it);
+     when that gate does not read back, do item 8 for it; then stop. **No PR**:
+     continue from item 7 with the verdict's `pr_body=`. When it reads
+     `unknown`, or names a file that is not on this device, rebuild the body:
+     one `Plan: <stem> <scope>` line per stem in `stems=` (the scope from that
+     stem's commit trailers on `origin/main..lane/<name>/<n>`), then the review
+     table from the batch's `release` rows in the ledger (`review_id`, `banner`,
+     `tip`, `time`). If it cannot be rebuilt, post a coord finding naming the
+     batch, re-gate, and stop.
+   - `LEASE_HELD` (3) — a plan holds the lane: re-gate and stop.
+   - `UNKNOWN` (5) — hold: re-gate and stop.
+   - `REFUSED condition=rebase_changed_content` — the rebase onto `origin/main`
+     changed more than the base (plan D6). `lane.sh evict` cannot take a
+     RELEASED plan out of a batch (it answers `EVICTED ref=none`), and lane.sh
+     has no verb that re-records the ledger tip after a hand rewrite, so a
+     manual drop would leave the ledger's tip naming commits origin no longer
+     carries. Treat it as D6's cannot-attribute arm: post a coord finding naming
+     the batch, the refusal's `detail=` (a conflicting rebase reports
+     `rebase_conflicted_onto_<sha>`; a content change names the range-diff
+     file — cite that file when the detail names one) and the stems whose
+     `Plan:` trailers sit on the conflicting commits. **Retry not yet spent**:
+     register the retry gate (`time_elapsed` 2100 s, the retry continuation),
+     read it back, and stop. **Retry spent** (any run, a backstop run
+     included): the hold arm, reason `rebase_changed_content`. Never resolve
+     another plan's conflict by hand.
+   - `REFUSED condition=empty_batch` — nothing to close: stop.
+   - `REFUSED condition=dirty_tree` / `unreleased_tip` — item 4 was not
+     honoured or a holder wrote since: back to item 4.
+   - `REFUSED condition=batch_mismatch` — the `--batch` this run carries is not
+     the lane's current batch: read `lane.sh status` and stop (the right gate
+     pair exists or L5 item 2 registers it).
+7. **Re-verify, then open the PR.** On the rebased tip, re-run full local
+   verification and confirm the inventories are still current — no NEW commit
+   is made after `CLOSED`. All green: open ONE PR for `lane/<name>/<n>` with the
+   body file through **Step 4.5b's door order and read-back**, exactly as
+   written there (the body carries one `Plan:` line per plan and the review
+   table); Step 4.8's escalate-hit clearing applies to this PR. Red, or a
+   regeneration now needed: do not open the PR. Post a coord finding naming
+   the batch and the failing check. **Retry not yet spent**: register the retry
+   gate (the next run meets `ALREADY_CLOSED` and resumes here) and stop.
+   **Retry spent**: the hold arm, reason `post-close verification red`.
+8. **Hand over, in this order.** Register through `/gate` and read back a
+   `pr_merged` gate on the lane PR naming every plan in the body, and cite the
+   PR on every plan's work unit; register and read back a `pr_ci_red` gate on
+   the same PR whose `run_skill` continuation runs plan D6's
+   fix-forward-then-drop (which stands coord's red lane down for that PR;
+   each fix commit is checked with the D6 test-weakening guard,
+   `guard_test_weakening.py --base <fix>^ --tip <fix> --test-lists base.txt tip.txt`
+   and an empty constituent manifest); for each plan evicted from the batch,
+   read back its `lane-evict <stem> replay*` gate (L2 or L6 registered it).
+   Only when none reads back, and the evict is not a regeneration evict (L6),
+   register L2's 60 s replay gate for it; then
+   `lane.sh record-gates --lane L --tenant <t> --batch <n> --close-gate <id>
+   --backstop-gate <id> --pr-gate <pr_merged id>`. An `UNKNOWN` here does NOT
+   leave the plans unwatched: the `pr_merged` gate that has read back watches
+   them (the clause's HANDOVER; L5 item 5). Post a coord finding naming that
+   gate id and saying only that the ledger's `gates` row lacks `pr_gate`, and
+   carry on. ONLY THEN — the PR exists and its `pr_merged` gate has read back —
+   withdraw the batch's close, backstop, retry and hold gates (the hold gate
+   too when `record-gates` answered `UNKNOWN`); a close gate withdrawn first is
+   a dropped watch.
+9. The next batch, `lane/<name>/<n+1>`, is cut from this closed batch's head by
+   the next `acquire` (depth one: L1 item 8 admits nothing further while this
+   PR is open and the next batch reaches its own trigger, and item 2 holds that
+   batch's close until this PR lands).
+
+### L6. Eviction — a wait mid-plan, or the hold box
+
+When a wait appears mid-plan (a phase turns out to need the operator, another
+repo's land or a deploy), or the 8 h hold box expires, the run evicts itself.
+
+**What self-eviction may touch.** The served `git-operations` clause reserves
+rewriting the lane branch (`--force-with-lease`) to the closer, to a D6 fix or
+drop, and to recovery of a LAPSED holder; a self-evicting holder is none of
+those. So read the origin tip first (`git ls-remote origin refs/heads/<branch>`)
+and compare it with `tip_at_acquire`:
+
+- **Origin is at `tip_at_acquire`** (this run pushed nothing unreleased — the
+  normal case, since a holder pushes only at release): run
+  `bash <lane.sh> evict --lane <owner/repo>/<name> --tenant <t> --stem <plan-stem>`.
+  It moves this plan's local work to `lane-evict/<stem>/<8 hex>`, reads it
+  back, and resets only the worktree; it rewrites no lane-branch commit.
+  `EVICTED ref=none` means there was nothing to move.
+- **Origin is ahead of `tip_at_acquire`** (this run pushed and the release did
+  not record): do NOT run `evict`, which would reset the lane branch. Commit
+  any uncommitted work first, the way `lane.sh evict` does (`git add -A`,
+  subject `wip: lane evict <stem> (uncommitted work at eviction)`), so the
+  replay treats it alike. Push this plan's head to a new branch
+  `lane-evict/<stem>/<first 8 hex of this session id>`, read it back with
+  `git ls-remote`, leave the lane branch untouched, stop heartbeating, and
+  post a coord finding naming the lane, the stem and the pushed sha. The next acquirer's recovery (L2) resets the branch once this
+  lease is lapsed under the clause.
+
+**When "Closing a batch" sends a stem to L6, L6 ends at the evict.** This
+holds for every run executing that procedure: a gate-dispatched close run
+(`--close`, no plan stem), and L5 item 4's inline close inside a release run.
+The procedure reaches L6 from "Recovery in a close run" and from item 5.3. The
+stem it sends there is never this run's own plan in its plan-run sense. A
+release run's own plan was already released before the close began, and a
+close run has no plan at all. So none of them replays, allocates or opens a
+PR for that stem. L6 is only the evict step above: `lane.sh evict`, or the
+origin-ahead arm's push to an evict branch. Nothing below the evict step
+runs, and no PR is opened. After the evict:
+- **A regeneration evict** (defined below) is recorded and nothing more is
+  done, because the next close regenerates the inventory.
+- **Any other evict** is a plan's unreleased work. Register, and read back,
+  L2's 60 s replay gate on the evicted plan's work unit: `time_elapsed`,
+  `phase_name` `lane-evict <stem> replay`, the replay continuation with
+  `arm=now`. That plan's own run then replays it. A gate that does not read
+  back is named in the coord finding, which says the evicted plan is NOT
+  continued.
+- `EVICTED ref=none` moved nothing, and needs no gate.
+
+Then return to the step that sent the run to L6, and follow what that step
+says next. An evict that answers `LEASE_HELD` or `UNKNOWN` moved nothing. It is handled as that verdict is in the step that sent it
+(`UNKNOWN` under "An `UNKNOWN` re-gates only inside the backstop's bound").
+
+Outside "Closing a batch", either way, continue on **today's path from a fresh allocation, replaying
+only this plan's own commits**. Two values drive the replay:
+- **The evict ref** is the `lane-evict/…` ref named above, or by L2's
+  recovery message.
+- **`tip_at_acquire`.** A self-evicting run uses the `tip=` its own
+  `LEASE_GRANTED` printed. For a stem evicted by L2's recovery, it is the
+  `tip` of the LAST `acquire` row for that stem in the batch the evict ran in.
+  `lane.sh`'s own `stem_acquire_tip` reads that same row. A stem can have
+  several `acquire` rows (a partial release, the closer's regeneration), and
+  an earlier row's tip would replay released and batch-mate commits.
+
+**A regeneration evict is never replayed.** It holds the closer's inventory
+regeneration, which is correct only on top of the lane batch, and the next
+close regenerates the inventory again. An evict is a regeneration evict when:
+- every commit in `<tip_at_acquire>..<evict ref>`, other than a trailing
+  `wip: lane evict` commit, has a subject starting `chore: lane regen`, and
+  there is at least one such commit; or
+- the range is only a `wip: lane evict` commit, and a finding with resource
+  key `lane-regen:<owner/repo>/<name>:<n>:<stem>` (Closing a batch, item 5.1)
+  names the session recorded as `evicted_session` on the `evict` row whose
+  `ref=` is the evict ref being judged. A stem can have several `evict` rows
+  in one batch, and only that row counts. A finding naming any other session,
+  such as a closer whose acquire was refused while the plan held the lease,
+  does not count.
+
+A findings read that fails leaves the evict a plan evict, and it is replayed.
+A lost replay loses work, while a stray regeneration replay is caught by its
+own PR's verification.
+
+1. Allocate a worktree (`allocate-worktree.sh --work-unit <id>`). Its base
+   is `origin/main`, or the peer PR head it names on a `stacked_on` line;
+   use the base it prints.
+2. Fetch the ref, then replay this plan's range there:
+
+   ```bash
+   git fetch origin "refs/heads/<the lane-evict ref>" && E=$(git rev-parse FETCH_HEAD)
+   git log -1 --format=%s "$E"
+   ```
+
+   - **The head's subject does not start `wip: lane evict`**: run
+     `git cherry-pick <tip_at_acquire>..$E`.
+   - **It does**: that head is `lane.sh evict`'s commit of the uncommitted
+     work (`git add -A`, `--no-verify`, no `Plan:` trailer). Run
+     `git cherry-pick <tip_at_acquire>..$E~1` (skip it when `$E~1` is
+     `tip_at_acquire` itself), then `git cherry-pick --no-commit $E`. Its
+     contents become this run's uncommitted work, reviewed and committed like
+     any other.
+   - **`EVICTED ref=none`** left nothing to replay. Start from the phase that
+     stopped, with nothing picked.
+   - **An `evict` that answered `LEASE_HELD` or `UNKNOWN`** (this run lost
+     the lease, e.g. L2's heartbeat path) moved nothing. Commit any
+     uncommitted work and push this plan's head to `lane-evict/<stem>/<first 8
+     hex of this session id>` yourself, reading it back, exactly as the
+     origin-ahead arm does. That is the ref to replay.
+3. **Never check out the `lane-evict/…` ref, and never push to it again.**
+   - Its head is stacked on the lane batch tip, which carries every
+     batch-mate's released commits (and, from batch 2 on, the earlier
+     batches') with their `Plan:` trailers. A PR from it would land those
+     plans outside their lane PR.
+   - The ref is also the frozen record that a later recovery `evict`
+     compares against. A further push there makes that `evict` answer
+     `UNKNOWN evict_push_refused`.
+4. **A cherry-pick conflict.** Leave the pick stopped and first find what
+   the plan was built on. That needs only git objects, the ledger and the PR
+   lookup. Walk this lane's batches up to and including the batch the evict
+   ran in (a replay run reads it from its hint's `batch=`), oldest first, and take the first whose lane PR has not landed (coord's land
+   stamp, "Finding a lane PR"). Decide by batch landed-ness, never by
+   `git patch-id`, which under-reports after a merge of `main` into a branch.
+   - **Every such batch has landed**: the conflict is with `main` itself.
+     Resolve the stopped pick, run `git cherry-pick --continue`, and go on to
+     step 5 in this allocation. No gate.
+   - **Otherwise**: run `git cherry-pick --abort` and open no PR. Hand the
+     allocation back (`allocate-worktree.sh --done --path <abs> --abandon`),
+     so a re-run does not leak one. Post a coord finding naming the lane, that
+     batch, this stem, the evict ref and `tip_at_acquire`. A re-gate posts no
+     new finding; post one again only when the arm below changes. Then
+     register on the plan's work unit, reading each gate back:
+     - **That batch's lane PR is OPEN**: a `pr_merged` gate on it with NO
+       continuation, and a `gate_cleared` gate on that gate carrying the
+       replay continuation with `arm=land`. Both go on `phase_name`
+       `lane-evict <stem> replay land`. A replay continuation on the
+       `pr_merged` gate itself would fold with coord's automatic gate on the
+       lane PR (served `git-operations`
+       `a-distinct-landing-follow-up-must-not-ride-a-pr-merged-continuation`).
+       Also register a `time_elapsed` 86400 s net on `phase_name`
+       `lane-evict <stem> replay net`, carrying the replay continuation with
+       `arm=net`. It covers a lane PR that closes unlanded, which fails the
+       land gates. **When the `gate_cleared` registration answers
+       `continuation_dropped_born_cleared:`**, the lane PR landed in between
+       and nothing will run the replay (`_gate-registration.md` → "Registration
+       warnings" → What "born cleared" means: the predicate was satisfied at the
+       door). Withdraw both land gates, and register L2's 60 s replay gate with
+       `arm=now` instead.
+     - **That batch has no lane PR yet**: a `time_elapsed` 2100 s gate on
+       `phase_name` `lane-evict <stem> replay wait`, carrying the replay
+       continuation with `arm=wait`. Its run looks again.
+     - **That batch's lane PR is CLOSED without landing, or its hold gate is
+       open** (`phase_name` `lane <owner/repo>/<name> batch <n> hold`, read
+       with `coord_gate_list`): an `operator_approval` gate
+       (`clearance_audience` `"agent"`, `phase_name`
+       `lane-evict <stem> replay hold`, the replay continuation with
+       `arm=hold`). Its prompt names that PR or hold gate, and says what
+       attesting does: the plan's evicted commits are replayed onto `main` now
+       and their conflicts resolved there, without the batch, and nothing the
+       plan released into that batch is carried. Report the plan
+       `IMPEDED (environment)`, with the finding id and the hold's gate id.
+       A backstop gate that has merely left `open` is not a hold: the close it
+       started may still be running, or may have re-gated.
+
+   The **replay continuation** is
+   `{"action":"run_skill","skill":"implement-plan","args":["<plan-stem>"],"hint":"L6 replay <the lane-evict ref> from <tip_at_acquire> arm=<now|land|net|wait|hold> lane=<owner/repo>/<name> batch=<b>"}`.
+   `<b>` is always the batch the evict ran in (the batch of the stem's
+   `evict` row), never the batch a gate waits on. It carries no `--lane`, so
+   L1 cannot admit the plan to a lane again.
+
+   **A run whose continuation hint starts `L6 replay`:**
+   1. It skips L1 and every lane step, but still takes Step 0.48's plan
+      reserve. Holding behind a live reserve is what stops a second replay run.
+      A reserve still held after Step 0.48's wait is not stolen: the run
+      re-gates with its own arm and stops.
+   2. It reads its arm, lane and batch from the hint. Before it allocates, it
+      checks:
+      - **A PR already carries the plan.** A PR carrying this plan's
+        `Plan: <stem>` marker, opened after the evict, whose head is NOT a
+        `lane/<name>/*` branch. The lane PR does not count: it lists every
+        stem released into the batch, including a plan evicted after a
+        partial release. Such a PR → report `work_completed`; there is nothing
+        to replay.
+      - **A regeneration evict** (above) → report `work_completed`; it is
+        recorded, never replayed.
+      - **`arm=land`, `net` or `wait`**: it re-runs step 4's lookup, up to the
+        hint's `batch=`. While that lookup still finds a batch whose lane PR
+        has not landed, it re-gates as step 4 says, registering only the gates
+        that do not already read back open on the plan's unit, and stops.
+      - **`arm=now`** goes straight on.
+      - **`arm=hold`**: the attestation is the decision. It goes straight on,
+        and a conflict at step 4 is resolved against `main` in this
+        allocation, as the main-conflict arm does.
+   3. Only then does it start at step 1 here, with that ref and tip.
+   4. **Once it opens its PR**, it withdraws the plan's other open
+      `lane-evict <stem> replay*` gates.
+5. **Otherwise** carry on from the phase that stopped, through Steps
+   4.4–4.8 and a PR of its own. The PR declares no supersession (plan D8).
+
+Report `lane: evicted at <phase> (<reason>) -> <the lane-evict ref>`, and on
+step 4's gated arm append `, replay gated on <gate_id>`.
 
 ## Instructions
 
@@ -847,6 +1701,8 @@ shows `vetted` again, re-apply it and cite that plan; do not treat the hold as
 lifted.
 
 ### Step 0.47: Repo intake preflight — is a target repo backlogged?
+
+> **Lane mode (`--lane`):** run "Lane mode" L1 (admission) first. A plan it does not admit continues here on today's path with the flag dropped; an admitted plan still takes this step unchanged.
 
 New implementation work for a repo whose train cannot land what it already
 holds only deepens that repo's queue. Coord answers per repo (plan
@@ -1459,7 +2315,9 @@ runtime bound: the `--max-runtime` cap with the owner's liveness UNKNOWN, or the
 `--max-runtime-hard` ceiling; not a coord verdict; re-`add` then `start`),
 `OWNER_GONE` (11 — the loop saw its owning session exit, go idle, or be closed or
 finished by coord, and RELEASED every row; Step 0.5's implement→ship net fires on
-exactly this).
+exactly this), `TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13 — `/resume-foreign`
+handed, or may have handed, the claims to a successor session: stop, never
+re-acquire).
 Anything but `LIVE` means the claim is **UNKNOWN, not held**.
 
 #### Refresh the agent token — (b) before every phase launch, (c) before every closeout write
@@ -3100,6 +3958,13 @@ launching the NEXT phase, run:
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
 
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) are an exception to what follows,
+and they outrank every verdict below: `/resume-foreign` handed (or, on 13, may
+have handed) this ledger's claims to a
+successor session, so this run's work now belongs to that session. **Stop** —
+do not re-acquire, re-`add` or `start` (that would set this run against its
+successor), and report the successor the verdict line names.
+
 `LIVE` (exit 0) is the only verdict that means the claims are held. `STALE`
 (3), `DEAD` (4), `STOLEN` (5), `LAPSED` (7), `EMPTY` (8), `MAX_RUNTIME` (9
 — the loop ended on its own runtime bound, not a coord verdict) and
@@ -3811,6 +4676,8 @@ and move on.
 
 ### Step 1: Implement All Phases (using subagents)
 
+> **Lane mode (`--lane`):** phase agents work in the lane worktree L2's lease names, not in an allocation of their own, and their prompt carries L3's instruction: every commit carries `Plan: <plan-stem> phases: <n>`; never push, rebase or open a PR. A wait that appears mid-plan, or the hold box expiring, is L6's eviction.
+
 For each phase in the approved plan, **launch an Agent** (not a Skill call). The agent prompt must include:
 
 1. The full phase description from the plan
@@ -3835,6 +4702,13 @@ pre-flight — i.e. at every phase boundary, not once per run — read the ledge
 ```bash
 bash <workspace-root>/qontinui-claude-config/scripts/coord-claim-heartbeat.sh status --ledger "$CLAIM_LEDGER"
 ```
+
+`TRANSFERRED` (12) and `TRANSFER_UNKNOWN` (13) are an exception to what follows,
+and they outrank every verdict below: `/resume-foreign` handed (or, on 13, may
+have handed) this ledger's claims to a
+successor session, so this run's work now belongs to that session. **Stop** —
+do not re-acquire, re-`add` or `start` (that would set this run against its
+successor), and report the successor the verdict line names.
 
 `LIVE` (exit 0) is the only verdict under which the claims this run already
 holds — the Step 0.48 plan reserve included — are actually held. `STALE` (3),
@@ -3987,6 +4861,8 @@ Skip this step if the feature is purely backend/library code with no UI changes.
 If any UI pages were created or modified, **invoke `/update-spec` using the Skill tool** for each affected page.
 
 ### Step 4: Commit
+
+> **Lane mode (`--lane`):** the `Plan: <plan-stem> phases: <n>` trailer (or `delivers: complete`) is MANDATORY on every commit — L3. `lane.sh release` refuses a range with a commit that lacks it.
 
 Use `/clean-commit` or commit manually. Commit trailers follow the harness
 attribution rule: end the message with the `Co-Authored-By: <model>` and
@@ -4830,6 +5706,8 @@ hand-written discharge is exactly the unobserved claim this step exists to end.
 
 #### Step 4.5: Every PR body MUST carry a line-anchored `Plan:` marker
 
+> **Lane mode (`--lane`):** this step, Step 4.5b and Step 4.8 do not run for the lane repo — L4's release replaces them, and they run once for the lane PR at batch close (L5). Step 4.7 records that no PR was opened.
+
 *(Plan `2026-08-16-plan-corpus-authority-and-run-provenance` Phase 3.)*
 
 When you open a PR for this plan's work, the body **must contain a line whose
@@ -5283,6 +6161,8 @@ rewrite the trailer; when `require_review` is on, the new head needs its own
 reviewed record.
 
 #### Step 4.5b: Open the PR in the served door order — then READ it back before anything uses its number
+
+> **Lane mode (`--lane`):** no PR is opened per plan — this step becomes `lane.sh release` (L4). The batch closer opens the ONE lane PR through this step's door order with the body `lane.sh close` wrote (L5).
 
 *(Plan `2026-09-27-qontinui-pr-zero-byte-sidecar-placeholder-published-as-session-cli`
 Phase 2.)* This is the canonical PR-opening step: every instruction in this skill
@@ -5908,6 +6788,8 @@ If manual testing was performed in Step 2, create a plan (using EnterPlanMode) f
 
 ### Step 6: Mark the plan done (stamp where it lives)
 
+> **Lane mode (`--lane`):** a released plan is NOT stamped SHIPPED and its work unit is not transitioned: it stays `IN PROGRESS` with L4 item 5's `> Lane:` header line. In place of this step's per-PR `pr_merged` gate, L5 reads `lane.sh status`, reads back the batch's close and backstop gates and records them with `lane.sh record-gates` (or, after close, reads back the lane PR's `pr_merged` gate naming the plan).
+
 **Do not wait for the land.** When the PRs are pushed but not yet landed — checks
 still running, queued, or awaiting merge — this session does not poll CI or stay
 alive for them: the plan stays `IN PROGRESS`, every open PR gets a citation on
@@ -6453,6 +7335,23 @@ time window, operator approval). (canonical spec: `_gate-registration` →
     blocked-exit path says. The OFF-by-default headline above governs the other
     half: a Step 6 "follow-up plan with open items" that this session is still
     carrying.
+  - **Name an invocation the dispatched run can execute.** A continuation that
+    resumes a deferred phase runs `/implement-phase`, which accepts any plan
+    (standalone it takes no plan reserve and no phase claim):
+    `{"action":"run_skill","skill":"implement-phase","args":["<plan-stem>","Phase N"],"repos":["<owner/name of each repo the phase touches>"]}`.
+    It can instead run `/implement-plan` with the bare `<plan-stem>` when that
+    phase is all the plan has left. Write `/implement-plan <plan-stem> --phase N`
+    only when the plan is phase-claimable (`/preflight` §0c's parsed
+    declaration, never inferred). On any other plan this skill's Arguments
+    section makes `--phase N` a usage error, so the run the gate dispatches
+    either stops and strands the phase it was sent for, or deviates from the
+    skill to do it. Measured 2026-12-16: deferred-phase gate
+    `918a028a-9547-414d-9b80-2105c4232482` (`gate_cleared`, anchor `Phase 5`)
+    spawned a session whose prompt began
+    `run /implement-plan 2026-10-23-prompt-document-write-stamps-an-unproven-caller-session-as-author --phase 5`
+    on a plan with no phase-claimable declaration, and that session had to run
+    it as the whole plan's remaining work (coord finding
+    `b09b9598-ebc1-4f83-aec4-1ee99325d0f8`).
   - **When it IS on, populate `hint` — it is the only field that can carry
     *why*.** coord flattens the continuation to `run /<skill> <args>` and appends
     `\n\n<hint>` only if a hint is present; coord's own dispatch-time `brief`
@@ -6778,7 +7677,7 @@ instead of it.
 - **Complete ALL work** — never skip tasks due to size or complexity
 - **Fix, don't report** — fix issues immediately, don't just list them
 - **Parallel by default** — launch independent phases concurrently; only serialize when there are true data dependencies
-- **Edit work runs in an allocated worktree, never the primary checkout** — before launching a phase Agent that will `Edit` / `Write` / run `git` against a coord-registered repo, the coordinator allocates an isolated git worktree for that repo and passes that path as the Agent's working directory. The Agent treats that path as its repo root; every edit lands there, never in the operator's primary checkout. Sibling to the `/manual-test` "never touch the primary runner" rule — same shape (don't share the primary), different substrate (git worktree vs supervisor temp runner). Remove the worktree (and its isolated CARGO_TARGET_DIR, kept OUTSIDE the worktree) after the work ships. **Why:** see `plans/2026-05-28-isolate-session-edit-work-in-worktrees.md` — the proximate cause was two concurrent skill chains editing the same primary checkout simultaneously.
+- **Edit work runs in an allocated worktree, never the primary checkout** (in lane mode, the lane worktree under L2's lease, and the run allocates none of its own) — before launching a phase Agent that will `Edit` / `Write` / run `git` against a coord-registered repo, the coordinator allocates an isolated git worktree for that repo and passes that path as the Agent's working directory. The Agent treats that path as its repo root; every edit lands there, never in the operator's primary checkout. Sibling to the `/manual-test` "never touch the primary runner" rule — same shape (don't share the primary), different substrate (git worktree vs supervisor temp runner). Remove the worktree (and its isolated CARGO_TARGET_DIR, kept OUTSIDE the worktree) after the work ships. **Why:** see `plans/2026-05-28-isolate-session-edit-work-in-worktrees.md` — the proximate cause was two concurrent skill chains editing the same primary checkout simultaneously.
 
   **Allocate THROUGH coord, and declare the plan** *(plan `2026-08-16-plan-corpus-authority-and-run-provenance` Phase 1)*. Do not open with a bare `git worktree add`. Run the fleet's one command first:
 

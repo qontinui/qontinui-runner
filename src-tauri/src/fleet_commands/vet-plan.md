@@ -1823,6 +1823,56 @@ retro-failed; under `--phase N` it applies to phase N only. This is THE
 enforcement point: plans reach the corpus by direct push, so no CI gate sees
 them, and the corpus measurement (check #75) only counts.
 
+**A phase that builds a requirement whose criterion text does not exist yet is
+a Missing defect** *(plan
+`2026-11-26-acceptance-results-are-not-kept-and-the-regression-tests-page-has-no-role-beside-ci`
+Phase 3, its D6)*. A requirement's acceptance criteria are the oracle its tests
+check, so they are written before the code, at one of two timings: a
+**behaviour** criterion (data truth, permissions, unknown states) with the
+`domain_spec` behaviour, whose `probe:` line names the AC id; a **surface**
+criterion at the surface's audience-first derivation in the module plan, before
+the phase that builds it. A criterion written before a customer contract carries
+`[assumption]` until the customer confirms it. Each phase of a plan whose repos
+carry a requirement registry (`requirements/registry.yaml` on the repo's
+`origin/main`) declares a `- Requirements:` line — the REQ ids it builds, or
+`none — <reason>` — and a named REQ id passes only when the registry holds its
+row with criterion text, or the plan writes `AC-<P>-<n>.<k>: <text>` for it
+first: in an earlier phase, or in the same phase before its first code step. A
+write is a list item or numbered step that begins with the AC id; prose that
+merely quotes one ("Phase 3 will write …") is not a write. **Scope:** plans
+dated on or after 2026-11-26 ("dated" is the filename's stem, as above) whose
+repos carry a registry. Every checkout the `Repo(s)` field names anywhere counts
+as one of the plan's repos, unless one of three exact forms says it is not
+changed, with the repo immediately adjacent: `No change(s) in|to <repo>[, <repo>]
+[and|or <repo>]` ending its clause, `<repo> [is] [cited] read-only [and is never written [by this
+plan]]` ending its clause, or `<repo>['s changes] belongs to the
+sibling|other|another plan`. Only the occurrence a form names is skipped:
+any other occurrence of that repo in the field keeps it checked, as does any
+other phrasing.
+The 2026-11-26 cutoff is the date the rule was implemented, not the date it
+lands, so a plan dated between the two can be returned for a missing
+`Requirements:` line, which §4 fixes by writing it. Under `--phase N`, pass
+`--phase N` to the script, which then reports phase N's defects only. The
+Step 1.5 subagent runs the check and returns each defect line it prints as a
+Missing defect:
+
+```bash
+python3 <workspace-root>/qontinui-claude-config/scripts/plan-criteria-check.py --plan <plan file> --workspace <the directory holding the repo checkouts> [--phase N]
+```
+
+Exit 0 is clean (or `not applicable` / `not checked`). Exit 1 prints the defects
+(`phase <N> builds <REQ id>, which has no criterion text yet`, `phase <N> names no
+requirement`). Exit 2 is UNKNOWN, and its causes are: an unreadable plan; no
+`Repo(s):` field, or one that names no repository checked out here; a named repo
+(`owner/name` of a known owner) with no checkout here; a repo whose `origin/main`
+does not resolve (fetch it); an unparseable registry; a registry plan in which
+no phase heading was recognised; no phase N for `--phase`; PyYAML missing; or a
+usage error. Report each exit 2 as UNKNOWN with the reason line the script
+printed, never as clean, and never as a defect the plan must fix
+[policy: silent-empty-is-unknown]. A requirement held in the spec service rather
+than a registry is the spec front end's `spec_gate_run`'s to check, not this
+rule's, so one requirement is checked once.
+
 **Audit `## Audience and questions` — a surface is derived from what its audiences
 come to it to do** *(served `ux-priorities`
 `a-surface-is-designed-from-what-its-audiences-come-to-do`; the template is
@@ -1971,6 +2021,19 @@ Use `Edit` (not `Write`) to surgically fix the plan, preserving the author's voi
   that changes no behaviour (docs, a plan edit) gets `Arming: none — <reason>`.
   Never invent an observation the phase does not already imply — when the
   phase's text supports none, that is itself the defect to surface.
+- **Write each missing criterion** (the §3 criterion-text Missing defect, within
+  its scope): insert, before the phase's first numbered step, the step that
+  writes `AC-<P>-<n>.<k>: <text>` for the requirement. The check reads a write
+  only in this grammar: a list item or numbered step whose FIRST token is the AC
+  id followed by `:` and the text, or a table row whose first cell is the AC id
+  and second cell the criterion's prose (a row whose second cell holds any path
+  or `file:line` token is a citation, not a write); a criterion quoted inside a sentence is
+  not a write. Write it for a behaviour from the
+  `domain_spec` behaviour whose `probe:` line names the AC id; for a surface, at
+  the surface's audience-first derivation through the `audience-task-analysis`
+  skill. Mark a criterion written before a customer contract `[assumption]`. A
+  phase with no `- Requirements:` line gets one naming the REQ ids it builds, or
+  `none — <reason>` when it builds none.
 - **Write a missing `## Done when`** (the §3 Done-when Missing defect, same
   scope rule): the claim §3 check 1 proposed, placed after `## Phases` and
   before `## Risks`, in `/create-plan` §5's shape — appended probe blocks in a
