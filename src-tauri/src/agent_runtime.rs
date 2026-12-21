@@ -283,6 +283,19 @@ pub struct GateContinuationPayload {
     /// ([`duplicate_anchor_stamp_reason`]).
     #[serde(default)]
     pub work_identity: Option<String>,
+    /// The tenant coord dispatched this continuation IN (the gate's, or the
+    /// work unit's, `tenant_id`). The third half of the duplicate-anchor slot
+    /// ([`AnchorSlot::tenant`]): neither `anchor_key` (a `claim:` anchor is a
+    /// tenant-free resource string) nor `work_identity` (`sha256(skill, args)`)
+    /// carries a tenant, so on a device bound to several tenants two tenants'
+    /// continuations with the same anchor, skill and args were one slot and the
+    /// second was deferred against the first tenant's session (dossier
+    /// `continuation-anchor-dedup-drops-distinct-work`). Absent on a coord that
+    /// predates it — that frame stays tenant-blind, conflicting with every
+    /// tenant on its slot. Lenient: an unreadable value is `None` (tenant-blind),
+    /// never a dropped frame.
+    #[serde(default, deserialize_with = "deserialize_lenient_tenant")]
+    pub tenant_id: Option<uuid::Uuid>,
     /// Intent-derived display name coord stamps for this spawn (e.g.
     /// `post-merge-runner#1863`). Becomes `claude --name`, the tab title and the
     /// commit `Session-Name` trailer. Absent on a coord that predates it.
@@ -493,6 +506,29 @@ where
                 "gate continuation: `retry` key is unreadable ({e}) — treating the frame as a \
                  first delivery; on a device that already ran this gate the re-delivery will \
                  be dropped as a duplicate"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// [`GateContinuationPayload::tenant_id`]'s parse: a uuid string, else `None`.
+/// An unreadable value degrades to tenant-blind dedup (the pre-key behaviour)
+/// and never fails the frame — a continuation is not lost to a bad stamp.
+fn deserialize_lenient_tenant<'de, D>(d: D) -> Result<Option<uuid::Uuid>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    match value.as_str().map(uuid::Uuid::parse_str) {
+        Some(Ok(t)) => Ok(Some(t)),
+        _ => {
+            tracing::warn!(
+                "gate continuation: `tenant_id` key is unreadable ({value}) — deduping this \
+                 frame tenant-blind, as for a coord that sends no tenant"
             );
             Ok(None)
         }
@@ -4270,6 +4306,11 @@ struct ContinuationSession {
     /// [`GateContinuationPayload::work_identity`]); with `anchor_key` it is the
     /// dedup slot ([`AnchorSlot`]). `None` = an old coord's frame.
     work_identity: Option<String>,
+    /// The tenant the continuation was dispatched in (see
+    /// [`GateContinuationPayload::tenant_id`]) — the slot's third half.
+    /// `None` = an old coord's frame, or a registration that carries no
+    /// frame (a boot restore): tenant-blind, so it conflicts with any tenant.
+    tenant: Option<uuid::Uuid>,
     /// The `coord.gates` row this continuation reports its outcome to, when
     /// there is one — carried from `payload.gate_id` at spawn so the exit hook
     /// can POST the terminal outcome without a lookup that does not exist.
@@ -4462,6 +4503,7 @@ impl ContinuationRegistry {
         terminal_id: String,
         anchor_key: Option<String>,
         work_identity: Option<String>,
+        tenant: Option<uuid::Uuid>,
         gate_id: Option<uuid::Uuid>,
         consuming_device_id: Option<uuid::Uuid>,
         shell_hosted: bool,
@@ -4472,6 +4514,7 @@ impl ContinuationRegistry {
                 terminal_id,
                 anchor_key,
                 work_identity,
+                tenant,
                 gate_id,
                 registered_at: std::time::Instant::now(),
                 consuming_device_id,
@@ -4664,6 +4707,7 @@ impl ContinuationSession {
         self.anchor_key.as_ref().map(|anchor| AnchorSlot {
             anchor: anchor.clone(),
             work_identity: self.work_identity.clone(),
+            tenant: self.tenant,
         })
     }
 }
@@ -4676,31 +4720,57 @@ impl ContinuationSession {
 /// frame from a coord that sends no `work_identity` is the slot with
 /// `work_identity: None`, which [`Self::conflicts_with`] treats as "identity
 /// unknown, so assume the same work" - the old behaviour, for that frame only.
+///
+/// **And the tenant.** Neither the anchor nor the work identity carries one,
+/// and a device can be bound to many tenants (spaceship: 9), so two tenants'
+/// continuations on one tenant-free anchor (`claim:sweep:vet-imp-sweep:…`)
+/// with the same skill and args were one slot: the second tenant's work was
+/// deferred against — or, once the holder exited, dropped as — the first
+/// tenant's session (dossier `continuation-anchor-dedup-drops-distinct-work`).
+/// The tenant is the third half, with the same unknown-conflicts rule: a frame
+/// from a coord that sends no `tenant_id` cannot prove it is another tenant's
+/// work, so it conflicts with every tenant on that `(anchor, identity)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AnchorSlot {
     anchor: String,
     work_identity: Option<String>,
+    tenant: Option<uuid::Uuid>,
 }
 
 impl AnchorSlot {
-    /// Build a slot from a frame's `anchor_key` and `work_identity`; `None`
-    /// when the frame has no anchor (nothing to dedup).
+    /// Build a tenant-blind slot from a frame's `anchor_key` and
+    /// `work_identity`; `None` when the frame has no anchor (nothing to dedup).
     fn new(anchor_key: Option<&str>, work_identity: Option<&str>) -> Option<Self> {
+        Self::scoped(anchor_key, work_identity, None)
+    }
+
+    /// [`Self::new`] scoped to the tenant the frame was dispatched in.
+    fn scoped(
+        anchor_key: Option<&str>,
+        work_identity: Option<&str>,
+        tenant: Option<uuid::Uuid>,
+    ) -> Option<Self> {
         anchor_key.map(|anchor| Self {
             anchor: anchor.to_string(),
             work_identity: work_identity.map(str::to_string),
+            tenant,
         })
     }
 
-    /// Two slots are the same work when the anchors match and the identities
-    /// match; an unknown identity on either side (an old coord) cannot prove
-    /// the work differs, so it conflicts with any identity on that anchor.
+    /// Two slots are the same work when the anchors match, the identities
+    /// match and the tenants match; an unknown identity or tenant on either
+    /// side (an old coord) cannot prove the work differs, so it conflicts with
+    /// any identity / tenant on that anchor.
     fn conflicts_with(&self, other: &Self) -> bool {
-        self.anchor == other.anchor
-            && match (&self.work_identity, &other.work_identity) {
+        fn same_or_unknown<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+            match (a, b) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
             }
+        }
+        self.anchor == other.anchor
+            && same_or_unknown(&self.work_identity, &other.work_identity)
+            && same_or_unknown(&self.tenant, &other.tenant)
     }
 }
 
@@ -5073,6 +5143,29 @@ fn evaluate_continuation_guard_releasing(
     holder_released: &dyn Fn(&str) -> bool,
     load_reading: &dyn Fn() -> crate::resource_guard::AdmissionReading,
 ) -> (ContinuationGuard, AnchorReservation) {
+    evaluate_continuation_guard_scoped(
+        anchor_key,
+        work_identity,
+        None,
+        is_live,
+        holder_released,
+        load_reading,
+    )
+}
+
+/// [`evaluate_continuation_guard_releasing`] with the slot scoped to the
+/// tenant the frame was dispatched in ([`AnchorSlot::tenant`]): a live session
+/// or a reservation of ANOTHER tenant on the same `(anchor, work_identity)` is
+/// not a duplicate. `tenant: None` is the tenant-blind slot (an old coord's
+/// frame), which conflicts with every tenant.
+fn evaluate_continuation_guard_scoped(
+    anchor_key: Option<&str>,
+    work_identity: Option<&str>,
+    tenant: Option<uuid::Uuid>,
+    is_live: &dyn Fn(&str) -> bool,
+    holder_released: &dyn Fn(&str) -> bool,
+    load_reading: &dyn Fn() -> crate::resource_guard::AdmissionReading,
+) -> (ContinuationGuard, AnchorReservation) {
     warn_if_retired_cap_env_set();
     // Prune runs `is_live` OUTSIDE the registry lock (see its doc); the P3
     // scan below then runs under a freshly-acquired lock.
@@ -5084,7 +5177,7 @@ fn evaluate_continuation_guard_releasing(
     // registered between this snapshot and the P3 scan is not in the set, so
     // it keeps the dedup — the safe direction.
     let released: std::collections::HashSet<String> =
-        match AnchorSlot::new(anchor_key, work_identity) {
+        match AnchorSlot::scoped(anchor_key, work_identity, tenant) {
             Some(slot) => {
                 let holders: Vec<String> =
                     lock_recover(continuation_sessions(), "continuation_sessions")
@@ -5123,8 +5216,8 @@ fn evaluate_continuation_guard_releasing(
     let reservation = {
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
 
-        if let Some(slot) = AnchorSlot::new(anchor_key, work_identity) {
-            // P3: a LIVE session already holds this (anchor_key, work_identity)
+        if let Some(slot) = AnchorSlot::scoped(anchor_key, work_identity, tenant) {
+            // P3: a LIVE session already holds this (anchor_key, work_identity, tenant)
             // slot -> dedup.
             if let Some(existing) = registry.live_slot_holder(&slot, &is_released) {
                 return (
@@ -5420,11 +5513,13 @@ pub(crate) fn launch_admission(
 fn evaluate_continuation_guard_live(
     anchor_key: Option<&str>,
     work_identity: Option<&str>,
+    tenant: Option<uuid::Uuid>,
     is_live: &dyn Fn(&str) -> bool,
 ) -> (ContinuationGuard, AnchorReservation) {
-    evaluate_continuation_guard_releasing(
+    evaluate_continuation_guard_scoped(
         anchor_key,
         work_identity,
+        tenant,
         is_live,
         &finished_holder_predicate(),
         &crate::resource_guard::AdmissionReading::live,
@@ -5472,6 +5567,7 @@ fn admit_continuation(payload: &GateContinuationPayload) -> (ContinuationGuard, 
     evaluate_continuation_guard_live(
         payload.anchor_key.as_deref(),
         payload.work_identity.as_deref(),
+        payload.tenant_id,
         &live_terminal_predicate(),
     )
 }
@@ -5687,6 +5783,7 @@ fn register_continuation_session_with_device(
         terminal_id,
         anchor_key,
         work_identity,
+        None,
         gate_id,
         consuming_device_id,
         false,
@@ -5699,6 +5796,7 @@ fn register_continuation_session_hosted(
     terminal_id: String,
     anchor_key: Option<String>,
     work_identity: Option<String>,
+    tenant: Option<uuid::Uuid>,
     gate_id: Option<uuid::Uuid>,
     consuming_device_id: Option<uuid::Uuid>,
     shell_hosted: bool,
@@ -5707,6 +5805,7 @@ fn register_continuation_session_hosted(
         terminal_id,
         anchor_key,
         work_identity,
+        tenant,
         gate_id,
         consuming_device_id,
         shell_hosted,
@@ -5839,11 +5938,13 @@ impl AnchorReservation {
         let work_identity = held
             .as_ref()
             .and_then(|(slot, _)| slot.work_identity.clone());
+        let tenant = held.as_ref().and_then(|(slot, _)| slot.tenant);
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
         registry.insert_live(
             terminal_id,
             anchor_key,
             work_identity,
+            tenant,
             gate_id,
             consuming_device_id,
             false,
@@ -6360,6 +6461,7 @@ pub(crate) fn register_restored_continuation(
         terminal_id,
         None,
         None,
+        None,
         Some(gate_id),
         consuming_device_id,
         true,
@@ -6454,6 +6556,8 @@ pub(crate) struct CarriedContinuation {
     pub anchor_key: Option<String>,
     /// The work identity it was spawned with (the second half of the dedup slot).
     pub work_identity: Option<String>,
+    /// The tenant it was dispatched in (the third half of the dedup slot).
+    pub tenant: Option<uuid::Uuid>,
     /// The gate it reports its work outcome to, if any.
     pub gate_id: Option<uuid::Uuid>,
     /// The device that claimed that gate, when it may not be this boot's (a
@@ -6508,6 +6612,7 @@ pub(crate) fn take_continuation_registration(
             CarriedContinuation {
                 anchor_key: session.anchor_key,
                 work_identity: session.work_identity,
+                tenant: session.tenant,
                 gate_id: session.gate_id,
                 consuming_device_id: session.consuming_device_id,
                 shell_hosted: session.shell_hosted,
@@ -6574,6 +6679,10 @@ pub(crate) fn restore_continuation_registration(
             held_slot.work_identity, carried.work_identity,
             "the permit's work identity must be the one the lift took off this terminal",
         );
+        debug_assert_eq!(
+            held_slot.tenant, carried.tenant,
+            "the permit's tenant must be the one the lift took off this terminal",
+        );
     }
     if reservation.held.is_some() {
         // Only a dispatched continuation holds an anchor permit, and its pane
@@ -6591,6 +6700,7 @@ pub(crate) fn restore_continuation_registration(
             terminal_id,
             carried.anchor_key,
             carried.work_identity,
+            carried.tenant,
             carried.gate_id,
             carried.consuming_device_id,
             carried.shell_hosted,
@@ -24801,6 +24911,7 @@ mod tests {
             source: GATE_CONTINUATION_SOURCE.to_string(),
             anchor_key: Some("anchor-z".to_string()),
             work_identity: None,
+            tenant_id: None,
             session_name: None,
             gate_id: None,
             dispatch_id: None,
@@ -27483,6 +27594,237 @@ mod tests {
         with["work_identity"] = serde_json::json!(WORK_A);
         let new: GateContinuationPayload = serde_json::from_value(with).unwrap();
         assert_eq!(new.work_identity.as_deref(), Some(WORK_A));
+    }
+
+    // ---- tenant-scoped dedup slot (dossier
+    // `continuation-anchor-dedup-drops-distinct-work`) ----
+
+    const TENANT_A: uuid::Uuid = uuid::Uuid::from_u128(0xa);
+    const TENANT_B: uuid::Uuid = uuid::Uuid::from_u128(0xb);
+
+    /// The two-tenant collision: on a device bound to several tenants, two
+    /// tenants' continuations on ONE tenant-free anchor with the SAME work
+    /// identity are different work and both spawn — while the slot is only
+    /// RESERVED and once it is live. The same tenant's same work still defers,
+    /// naming its own tenant's holder. Reverting `AnchorSlot::conflicts_with`
+    /// to ignore the tenant fails the first `Proceed` assertion.
+    #[test]
+    fn two_tenants_same_anchor_same_work_both_spawn_same_tenant_defers() {
+        let _env_lock = env_lock();
+        let _restore = crate::test_env::EnvVarRestore::capture(CAP_ENV_KEYS);
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let live_all = |_id: &str| true;
+        let none_released = |_id: &str| false;
+        let anchor = "claim:sweep:vet-imp-sweep:non-backlog-repos";
+        let guard = |tenant: Option<uuid::Uuid>| {
+            evaluate_continuation_guard_scoped(
+                Some(anchor),
+                Some(WORK_A),
+                tenant,
+                &live_all,
+                &none_released,
+                &calm_reading,
+            )
+        };
+
+        let (va, pa) = guard(Some(TENANT_A));
+        assert_eq!(va, ContinuationGuard::Proceed);
+        // Tenant A only RESERVED: tenant B's same work is not its duplicate.
+        let (vb, pb) = guard(Some(TENANT_B));
+        assert_eq!(
+            vb,
+            ContinuationGuard::Proceed,
+            "another tenant's same-anchor same-work continuation must not be refused"
+        );
+        // Tenant A again, while its own slot is reserved: deferred.
+        let (va2, pa2) = guard(Some(TENANT_A));
+        assert_eq!(
+            va2,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Reserved)
+        );
+        drop(pa2);
+        pa.handed_to_registry("term-tenant-a".to_string(), None, None);
+        pb.handed_to_registry("term-tenant-b".to_string(), None, None);
+
+        // Both live: each tenant's same work defers against ITS OWN holder.
+        let (va3, _pa3) = guard(Some(TENANT_A));
+        assert_eq!(
+            va3,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Live("term-tenant-a".to_string()))
+        );
+        let (vb3, _pb3) = guard(Some(TENANT_B));
+        assert_eq!(
+            vb3,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Live("term-tenant-b".to_string()))
+        );
+
+        clear_continuation_registry();
+    }
+
+    /// The fallback: a frame from a coord that sends no `tenant_id` is
+    /// tenant-blind — it cannot prove it is another tenant's work, so it
+    /// defers against a tenant-scoped holder of the same `(anchor, identity)`,
+    /// and a tenant-scoped frame defers against a tenant-blind holder. The
+    /// safe direction during a mixed-version window: never a double spawn.
+    #[test]
+    fn a_tenant_blind_frame_conflicts_with_every_tenant() {
+        let _env_lock = env_lock();
+        let _restore = crate::test_env::EnvVarRestore::capture(CAP_ENV_KEYS);
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let live_all = |_id: &str| true;
+        let none_released = |_id: &str| false;
+        let anchor = "claim:sweep:vet-imp-sweep:non-backlog-repos";
+        let guard = |tenant: Option<uuid::Uuid>| {
+            evaluate_continuation_guard_scoped(
+                Some(anchor),
+                Some(WORK_A),
+                tenant,
+                &live_all,
+                &none_released,
+                &calm_reading,
+            )
+        };
+
+        let (v1, p1) = guard(Some(TENANT_A));
+        assert_eq!(v1, ContinuationGuard::Proceed);
+        p1.handed_to_registry("term-scoped".to_string(), None, None);
+        let (blind, _hold) = guard(None);
+        assert_eq!(
+            blind,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Live("term-scoped".to_string())),
+            "a frame with no tenant must not pass a tenant-scoped holder of the same work"
+        );
+        drop(_hold);
+        clear_continuation_registry();
+
+        let (v2, p2) = guard(None);
+        assert_eq!(v2, ContinuationGuard::Proceed);
+        p2.handed_to_registry("term-blind".to_string(), None, None);
+        let (scoped, _hold) = guard(Some(TENANT_B));
+        assert_eq!(
+            scoped,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Live("term-blind".to_string())),
+            "a tenant-blind holder holds the slot for every tenant"
+        );
+
+        clear_continuation_registry();
+    }
+
+    /// The account-migration hop carries the tenant across the respawn: inside
+    /// the window the lifted permit holds only ITS tenant's slot, and the
+    /// re-pinned live row keeps the tenant. Dropping `tenant` from
+    /// `CarriedContinuation` / `handed_to_registry` fails the last assertion.
+    #[test]
+    fn migration_hop_holds_the_slot_with_its_tenant() {
+        let _env_lock = env_lock();
+        let _restore = crate::test_env::EnvVarRestore::capture(CAP_ENV_KEYS);
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let live_all = |_id: &str| true;
+        let none_released = |_id: &str| false;
+        let anchor = "claim:sweep:vet-imp-sweep:non-backlog-repos";
+        let guard = |tenant: Option<uuid::Uuid>| {
+            evaluate_continuation_guard_scoped(
+                Some(anchor),
+                Some(WORK_A),
+                tenant,
+                &live_all,
+                &none_released,
+                &calm_reading,
+            )
+        };
+
+        let (v, p) = guard(Some(TENANT_A));
+        assert_eq!(v, ContinuationGuard::Proceed);
+        p.handed_to_registry("term-old".to_string(), None, None);
+        let (carried, permit) =
+            take_continuation_registration("term-old").expect("the live entry must be liftable");
+        assert_eq!(carried.tenant, Some(TENANT_A));
+
+        let (same, _hold) = guard(Some(TENANT_A));
+        assert_eq!(
+            same,
+            ContinuationGuard::DuplicateAnchor(AnchorHolder::Reserved),
+            "the same tenant's work inside the migration window is deferred"
+        );
+        drop(_hold);
+        let (other, other_permit) = guard(Some(TENANT_B));
+        assert_eq!(
+            other,
+            ContinuationGuard::Proceed,
+            "another tenant's work is not held by the migrating session's slot"
+        );
+        drop(other_permit);
+
+        restore_continuation_registration("term-new".to_string(), carried, permit);
+        let registry = continuation_sessions()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            registry.live.get("term-new").expect("re-pinned").tenant,
+            Some(TENANT_A)
+        );
+        drop(registry);
+
+        clear_continuation_registry();
+    }
+
+    /// `tenant_id` is an optional, LENIENT wire field: a uuid string parses,
+    /// absent (an old coord) and an unreadable value are `None` — and the
+    /// unreadable one does not fail the frame.
+    #[test]
+    fn tenant_id_is_an_optional_lenient_wire_field() {
+        let base = serde_json::json!({
+            "target_device_id": uuid::Uuid::now_v7(),
+            "initial_prompt": "go",
+            "source": "gate_continuation",
+            "anchor_key": "claim:sweep:x",
+        });
+        let old: GateContinuationPayload = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(old.tenant_id, None);
+        let mut with = base.clone();
+        with["tenant_id"] = serde_json::json!(TENANT_A.to_string());
+        let new: GateContinuationPayload = serde_json::from_value(with).unwrap();
+        assert_eq!(new.tenant_id, Some(TENANT_A));
+        for bad in [
+            serde_json::json!("not-a-uuid"),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            let mut frame = base.clone();
+            frame["tenant_id"] = bad.clone();
+            let parsed: GateContinuationPayload = serde_json::from_value(frame)
+                .unwrap_or_else(|e| panic!("{bad} must not fail the frame: {e}"));
+            assert_eq!(parsed.tenant_id, None, "{bad}");
+        }
+    }
+
+    /// Source pin: the production admission passes the frame's tenant into the
+    /// guard. Without it every frame is tenant-blind and the scoped slot is
+    /// dead code.
+    #[test]
+    fn admit_continuation_scopes_the_guard_by_the_frames_tenant() {
+        let src = include_str!("agent_runtime.rs");
+        let start = src
+            .find("fn admit_continuation(payload: &GateContinuationPayload)")
+            .expect("admit_continuation exists");
+        let body = &src[start..];
+        let body = body.split_once("\n}\n").map_or(body, |(b, _)| b);
+        assert!(
+            body.contains("payload.tenant_id,"),
+            "admit_continuation must pass payload.tenant_id to the guard"
+        );
+        let live_start = src
+            .find("fn evaluate_continuation_guard_live(")
+            .expect("live guard exists");
+        let live = &src[live_start..];
+        let live = live.split_once("\n}\n").map_or(live, |(b, _)| b);
+        assert!(
+            live.contains("evaluate_continuation_guard_scoped(") && live.contains("tenant,"),
+            "the live guard must evaluate the tenant-scoped slot"
+        );
     }
 
     /// P3: a live continuation for an anchor_key dedups a second dispatch with
@@ -30931,6 +31273,7 @@ mod tests {
                 source: GATE_CONTINUATION_SOURCE.to_string(),
                 anchor_key: Some("unit:00000000-0000-0000-0000-000000000000:phase-1".to_string()),
                 work_identity: None,
+                tenant_id: None,
                 session_name: None,
                 gate_id,
                 dispatch_id,
@@ -31384,6 +31727,7 @@ mod tests {
             terminal_id: "t".into(),
             anchor_key: None,
             work_identity: None,
+            tenant: None,
             gate_id: Some(uuid::Uuid::now_v7()),
             registered_at: std::time::Instant::now(),
             consuming_device_id: Some(claimer),
@@ -31406,6 +31750,7 @@ mod tests {
             terminal_id: "t".into(),
             anchor_key: None,
             work_identity: None,
+            tenant: None,
             gate_id: Some(uuid::Uuid::now_v7()),
             registered_at: std::time::Instant::now(),
             consuming_device_id: None,
