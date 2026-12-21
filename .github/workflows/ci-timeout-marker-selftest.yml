@@ -65,12 +65,18 @@ concurrency:
 jobs:
   selftest:
     name: CI timeout marker selftest
-    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
-    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI_TIMEOUT_MARKER_SELFTEST || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI_TIMEOUT_MARKER_SELFTEST || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     # A checkout plus a few dozen short bash invocations.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+
+      # test_ci_timeout_marker.py imports yaml; the generic pool does not
+      # guarantee PyYAML, so provision it per job (plan
+      # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool, D4).
+      - name: Ensure PyYAML
+        uses: ./.github/actions/ensure-pyyaml
 
       - name: Test the job-timeout marker and budget tripwire (no network)
         shell: bash

@@ -47,6 +47,7 @@ import type {
   SessionOrgOp,
 } from "./sessionOrgTypes";
 import { reopenClosedSession, type ReopenRow } from "./sessionReopen";
+import type { ResumeOutcome } from "./resumeGate";
 import { EMPTY_SELECTION, clickRow, renderedRowIds, selectAll } from "./sessionSelection";
 import type { SessionActivity, SessionLocation } from "./sessionStatusModel";
 
@@ -670,8 +671,9 @@ describe("resume", () => {
   });
 
   it("launches each resumable item with a gap and reports the rest", async () => {
-    const resume = vi.fn((i: BulkItem) => {
+    const resume = vi.fn(async (i: BulkItem): Promise<ResumeOutcome | null> => {
       if (i.sessionId === "c") throw new Error("no account");
+      return "resumed";
     });
     const sleep = vi.fn(async () => {});
     const results = await bulkResumeItems(
@@ -681,6 +683,36 @@ describe("resume", () => {
     expect(results.map((r) => r.state)).toEqual(["done", "not-done", "not-done", "done"]);
     expect(results[1].detail).toBe("not resumed: it is still running");
     expect(results[2].detail).toBe("not resumed: no account");
+    expect(sleep).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports what the click gate made of each resume, spacing only after a tab", async () => {
+    const outcomes: Record<string, ResumeOutcome | null> = {
+      live: "skipped-live",
+      unknown: "skipped-unknown",
+      ok: "resumed",
+      gone: null,
+      bad: "failed",
+      next: "resumed",
+    };
+    const resume = vi.fn(async (i: BulkItem) => outcomes[i.sessionId]);
+    const sleep = vi.fn(async () => {});
+    const results = await bulkResumeItems(
+      ["live", "unknown", "ok", "gone", "bad", "next"].map((id) => item(id)),
+      { resume, sleep, gapMs: 10 },
+    );
+    expect(results.map((r) => [r.state, r.detail])).toEqual([
+      ["not-done", "not resumed: it is still running — a resume would fork it"],
+      [
+        "not-done",
+        "not resumed: whether it is still running is unknown — a resume could fork it",
+      ],
+      ["done", "Resume launched in a new tab"],
+      ["not-done", "not resumed: there was nothing to resume"],
+      ["not-done", "not resumed: the resume failed"],
+      ["done", "Resume launched in a new tab"],
+    ]);
+    // Spaced only after `ok` (resumed) and `bad` (failed, may have left a tab).
     expect(sleep).toHaveBeenCalledTimes(2);
   });
 });

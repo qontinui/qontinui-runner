@@ -317,6 +317,8 @@ pub const AMBIENT_ENV_KEYS: &[&str] = &[
     "QONTINUI_UI_BRIDGE_LLM_RECOVERY",
     "QONTINUI_UI_BRIDGE_MULTI_WINDOW",
     "QONTINUI_UI_BRIDGE_VIEW_CONTROL",
+    "QONTINUI_UNATTENDED_HOLD_DEADLINE_SECS",
+    "QONTINUI_UNATTENDED_SPAWN_SPACING_MS",
     "QONTINUI_VISION_FORCE_CAPTURE_FAIL",
     "QONTINUI_VISION_OCR_ENDPOINT",
     "QONTINUI_VISION_OCR_MODEL",
@@ -2436,6 +2438,13 @@ mod tests {
             "claude_session/spawn_preconditions.rs",
             1,
             "the ambient Claude config (`~/.claude.json`) a child with no account reads",
+        ),
+        (
+            "terminal/transcript.rs",
+            1,
+            "`ambient_claude_config_dir`: the `~/.claude` a `claude` child with no \
+             `CLAUDE_CONFIG_DIR` inherits (Claude Code's own default account home), \
+             which a resume compares its transcript's account against — never runner state",
         ),
         (
             "claude_cli_update.rs",

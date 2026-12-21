@@ -76,6 +76,7 @@ mod capability_manifest;
 mod check_executor;
 mod check_generation;
 mod ci_node;
+mod claim_auth; // Which credential a coord claim write presents (plan 2026-10-15-main-merge-claims-are-takeable-by-any-caller Phase 4a)
 mod claude_accounts;
 mod claude_cli_spawn;
 mod claude_cli_update;
@@ -381,6 +382,7 @@ mod ui_bridge_plugin;
 mod ui_error;
 mod ui_ping;
 mod ui_thread_probe;
+mod unattended_spawn_gate; // Plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box Phase 2 — pace + hold unattended PTY spawns
 mod unified_ai_session;
 mod unified_workflow_executor;
 mod unified_workflows;
@@ -874,8 +876,8 @@ fn emit_session_bound(handle: &tauri::AppHandle, actions: &[session::reconcile::
     emit_session_bound_payloads(handle, session::reconcile::session_bound_payloads(actions));
 }
 
-/// Emit already-built `session-bound` payloads (the binds' and the config-dir
-/// repairs'). One emitter, so both log a failed emit the same way.
+/// Emit already-built `session-bound` payloads (the binds', the config-dir
+/// repairs' and the resume adoptions'). One emitter, so both log a failed emit the same way.
 fn emit_session_bound_payloads(
     handle: &tauri::AppHandle,
     payloads: Vec<session::reconcile::SessionBoundPayload>,
@@ -3868,6 +3870,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_grid_search,
             commands::terminal::terminal_grid_text,
             commands::terminal::terminal_list,
+            commands::terminal::terminal_holder_states,
             commands::terminal::terminal_migrate_session_account,
             commands::terminal::terminal_report_tree_reset,
             commands::terminal::terminal_report_bridge_registration_failure,
@@ -5892,6 +5895,31 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             session::reconcile::identity_repair::repair_bound_payloads(&repairs),
                         );
 
+                        // Resume adoption (plan 2026-11-27-in-tab-resume-leaves-
+                        // the-tab-record-on-its-startup-id, Phase 1): an in-tab
+                        // `/resume` swaps the conversation inside the running
+                        // `claude`, the provider's pid file follows, and only a
+                        // best-effort hook POST told the store. Open, confirm and
+                        // stamp the id each pane's OWN valid provider row names,
+                        // by compare-and-set against `pre_evidence`. Outside the
+                        // `needs_reconcile` guard for the repair's reason (the
+                        // pane's row is confirmed, which that guard skips), from
+                        // the same rows and argv read. Each adoption re-keys its
+                        // tab: the payload is provider-reported.
+                        let adoptions = session::reconcile::resume_adoption::adopt_running_ids(
+                            &poll_lifecycle_store,
+                            &pre_evidence,
+                            &provider_rows,
+                            &anchor_argv,
+                            &live_ptys,
+                        );
+                        emit_session_bound_payloads(
+                            &poll_app_handle,
+                            session::reconcile::resume_adoption::adoption_bound_payloads(
+                                &adoptions,
+                            ),
+                        );
+
                         poll_lifecycle_store.prune(
                             chrono::Utc::now().timestamp_millis(),
                             &live_terminal_ids,
@@ -5937,7 +5965,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     let provider_rows =
                         session::reconcile::compute_provider_rows(&live, &boot_look).await;
                     let actions =
-                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live).await;
+                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live.clone())
+                            .await;
                     // Config-dir repair (D2), from the same provider rows. A
                     // record the boot bind (or a migration racing it) wrote is
                     // past `pre_evidence`, so it waits for the periodic tick.
@@ -5952,10 +5981,24 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         &provider_rows,
                         &anchor_argv,
                     );
+                    // Resume adoption, from the same rows and argv read: a pane
+                    // resumed in-tab before this runner started is the same
+                    // stranded shape (see the periodic tick).
+                    let adoptions = session::reconcile::resume_adoption::adopt_running_ids(
+                        &reconcile_lifecycle_store,
+                        &pre_evidence,
+                        &provider_rows,
+                        &anchor_argv,
+                        &live,
+                    );
                     emit_session_bound(&reconcile_app_handle, &actions);
                     emit_session_bound_payloads(
                         &reconcile_app_handle,
                         session::reconcile::identity_repair::repair_bound_payloads(&repairs),
+                    );
+                    emit_session_bound_payloads(
+                        &reconcile_app_handle,
+                        session::reconcile::resume_adoption::adoption_bound_payloads(&adoptions),
                     );
                     session::coord_identity::apply_reconcile_tick_in_app(
                         &reconcile_app_handle,

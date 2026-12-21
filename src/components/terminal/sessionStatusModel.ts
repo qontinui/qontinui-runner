@@ -231,6 +231,8 @@ export interface RegistryMatch {
 export type RegistryRead =
   | { kind: "pending" }
   | { kind: "failed" }
+  /** The read was incomplete and did not see this session: it may still be live. */
+  | { kind: "partial" }
   | { kind: "ok"; match: RegistryMatch | null };
 
 /**
@@ -310,7 +312,9 @@ export function classifyLocation(
       reason:
         registry.kind === "pending"
           ? "live-session registry not read yet"
-          : "live-session registry read failed",
+          : registry.kind === "partial"
+            ? "live-session registry read was incomplete and did not see this session"
+            : "live-session registry read failed",
     };
   }
   if (registry.match) {

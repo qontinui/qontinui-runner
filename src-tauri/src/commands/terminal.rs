@@ -860,6 +860,23 @@ pub async fn terminal_close(
 /// frontend stores it as the immutable `TerminalTab.spawnName`.
 pub const SPAWN_NAME_EVENT: &str = "terminal-spawn-name";
 
+/// Every open terminal's holder state keyed by terminal id (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`
+/// D7): `{holder, upgradeSafe, notUpgradeSafe}`, or `null` for a remote mirror.
+/// The tab header marks a pane that is not upgrade-safe from this. Rides
+/// beside `terminal_list` because `TerminalInfo` is the cross-repo schema.
+#[tauri::command]
+pub fn terminal_holder_states(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+) -> Result<CommandResponse, String> {
+    let map = terminal_manager.holder_states()?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(serde_json::to_value(map).map_err(|e| e.to_string())?),
+    })
+}
+
 /// List all terminal sessions.
 ///
 /// Alongside the `terminals` array (`TerminalInfo`, which structurally does
@@ -2782,9 +2799,29 @@ pub fn terminal_report_bridge_registration_failure(
 /// while an operator's click refuses a session the partial read DOES show
 /// live, and the window-name hook keeps updating. Failing the whole read would
 /// hand the click paths `null`, which they read as "go ahead".
+///
+/// With `withHolders: true`, each row also names the runner pane that holds
+/// it — `terminalId` / `pageId` — attributed by
+/// `session::live_holders::attribute_holders` over a `PaneLook` taken AFTER
+/// the liveness snapshot (a second fresh process snapshot, so a row's pid is
+/// judged live against one table and placed in a pane against a slightly
+/// newer one; a pid that exits in between is left unattributed, never
+/// reported not-live) (plan
+/// 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity,
+/// Phase 2). Both keys are OMITTED when the pane is unknown: a process outside
+/// every runner pane, one under two panes, or one whose pane root failed the
+/// PID-reuse guard. An omitted pane never means "not live".
+///
+/// Pane attribution is OPT-IN because it costs a holder census (bounded at
+/// `holder_census::CENSUS_TIMEOUT`) and that second process snapshot on top
+/// of the liveness one. Only the
+/// click-resume gate needs it, to offer "go to the existing pane"; the names
+/// poller and the restore paths need liveness alone and omit the argument.
 #[tauri::command]
 pub async fn terminal_claude_session_list_live(
     execution: tauri::State<'_, crate::commands::compartments::ExecutionCompartment>,
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    with_holders: Option<bool>,
 ) -> Result<CommandResponse, String> {
     let ai_pids = execution
         .ai_pid_tracker()
@@ -2792,6 +2829,16 @@ pub async fn terminal_claude_session_list_live(
         .map_err(|e| format!("Failed to lock ai_pid_tracker: {e}"))?
         .clone();
     let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
+    let terminal_manager: Arc<TerminalManager> = terminal_manager.inner().clone();
+    // The holder census BEFORE the snapshot (as `tracking_health::compute`
+    // takes it): every holder pid it names is then judged against a snapshot
+    // at least as new as the answer. Never fails — an unreadable pane
+    // directory only leaves holder-backed panes rooted at their child pid.
+    let census = if with_holders.unwrap_or(false) {
+        Some(crate::terminal::holder_census::take(&terminal_manager).await)
+    } else {
+        None
+    };
     // Re-check liveness: a crashed process cannot remove its own registry file,
     // so PID presence is the guard against reporting a dead session as open.
     //
@@ -2810,33 +2857,67 @@ pub async fn terminal_claude_session_list_live(
         &crate::session::claude_session_registry::may_host_claude(&snapshot),
     );
     let managed = runner_managed_pids(&snapshot, std::process::id(), &ai_pids);
+    let crate::session::claude_session_registry::LiveSessions {
+        sessions,
+        unlistable,
+        unreadable_records,
+    } = read;
+
+    let sessions = match &census {
+        Some(census) => {
+            let panes = crate::session::live_holders::pane_roots(&terminal_manager.list(), census);
+            // The walk reads liveness through a PaneLook, as every subtree
+            // read does, so an npm-installed `claude` (a `node` process the
+            // registry names) is attributed to its pane too.
+            let look = crate::terminal::graceful_exit::PaneLook::take_fresh(
+                &crate::session::live_holders::look_roots(&panes),
+            )
+            .await;
+            let guard = crate::session::live_holders::ReuseGuard {
+                verified: &census.verified_terminal_pids,
+                boot_unix_millis: crate::session::tracking_health::primary_boot_unix_millis(),
+            };
+            crate::session::live_holders::with_holding_panes(
+                sessions,
+                &panes,
+                &look,
+                std::process::id(),
+                &guard,
+            )
+        }
+        None => crate::session::live_holders::without_holding_panes(sessions),
+    };
     Ok(CommandResponse {
         success: true,
         message: None,
-        data: Some(live_sessions_payload(read, &managed)),
+        data: Some(live_sessions_payload(
+            sessions,
+            &unlistable,
+            &unreadable_records,
+            &managed,
+        )),
     })
 }
 
-/// The `data` of [`terminal_claude_session_list_live`]: the rows, plus what
-/// the read could not see (see that command's docs for why both travel).
+/// The `data` of [`terminal_claude_session_list_live`]: the rows (each with
+/// its holding pane when one was attributed), plus what the read could not
+/// see (see that command's docs for why both travel).
 fn live_sessions_payload(
-    read: crate::session::claude_session_registry::LiveSessions,
+    sessions: Vec<crate::session::live_holders::LiveSessionRow>,
+    unlistable: &[crate::session::claude_activity::UnlistableSessionsDir],
+    unreadable_records: &[crate::session::claude_session_registry::UnreadableRecord],
     managed: &std::collections::HashSet<u32>,
 ) -> serde_json::Value {
-    let rows: Vec<LiveClaudeSessionRow> = read
-        .sessions
+    let rows: Vec<LiveClaudeSessionRow> = sessions
         .into_iter()
-        .map(|session| LiveClaudeSessionRow {
-            runner_managed: managed.contains(&session.pid),
-            session,
+        .map(|row| LiveClaudeSessionRow {
+            runner_managed: managed.contains(&row.session.pid),
+            row,
         })
         .collect();
-    let unlistable: Vec<String> = read.unlistable.iter().map(ToString::to_string).collect();
-    let unreadable_records: Vec<String> = read
-        .unreadable_records
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let unlistable: Vec<String> = unlistable.iter().map(ToString::to_string).collect();
+    let unreadable_records: Vec<String> =
+        unreadable_records.iter().map(ToString::to_string).collect();
     serde_json::json!({
         "sessions": rows,
         "unlistable": unlistable,
@@ -2850,7 +2931,7 @@ fn live_sessions_payload(
 #[serde(rename_all = "camelCase")]
 struct LiveClaudeSessionRow {
     #[serde(flatten)]
-    session: crate::session::claude_session_registry::LiveClaudeSession,
+    row: crate::session::live_holders::LiveSessionRow,
     runner_managed: bool,
 }
 
@@ -3901,12 +3982,13 @@ async fn poll_and_record_session<F>(
     }
 }
 
-/// Durably record a PRE-PINNED session (`--session-id <id>` /
-/// account-migration `--resume <id>` in the spawn argv) the instant the PTY
-/// exists — no transcript mtime race to lose.
+/// The record [`record_pinned_session_open`] writes: AUTHORITATIVE (the runner
+/// knows the id), unconfirmed, with the D1 account stamp derived from
+/// `config_dir`. Split out so a caller that must write it under a condition
+/// (the reconcile tick's resume adoption) builds the same record the hook and
+/// the spawn path do.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_pinned_session_open(
-    store: &SessionLifecycleStore,
+pub(crate) fn pinned_session_record(
     claude_session_id: String,
     terminal_id: String,
     config_dir: Option<String>,
@@ -3916,7 +3998,7 @@ pub(crate) fn record_pinned_session_open(
     zone_index: i32,
     provider: String,
     gate: Option<GateIdentity>,
-) {
+) -> TerminalSessionRecord {
     let (gate_id, gate_consuming_device_id, gate_bound_boot_ms, gate_dispatched_at) =
         gate_record_fields(gate);
     // D1 account stamp at spawn. The runner genuinely knows the ACCOUNT here —
@@ -3937,7 +4019,7 @@ pub(crate) fn record_pinned_session_open(
     let account = config_dir
         .as_deref()
         .map(|d| crate::session::past_sessions::account_from_config_dir(Some(d)));
-    store.record_open(TerminalSessionRecord {
+    TerminalSessionRecord {
         claude_session_id: claude_session_id.clone(),
         config_dir,
         working_dir: Some(working_dir),
@@ -3984,7 +4066,36 @@ pub(crate) fn record_pinned_session_open(
         gate_consuming_device_id,
         gate_bound_boot_ms,
         gate_dispatched_at,
-    });
+    }
+}
+
+/// Durably record a PRE-PINNED session (`--session-id <id>` /
+/// account-migration `--resume <id>` in the spawn argv) the instant the PTY
+/// exists — no transcript mtime race to lose.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_pinned_session_open(
+    store: &SessionLifecycleStore,
+    claude_session_id: String,
+    terminal_id: String,
+    config_dir: Option<String>,
+    working_dir: String,
+    title: String,
+    page_id: String,
+    zone_index: i32,
+    provider: String,
+    gate: Option<GateIdentity>,
+) {
+    store.record_open(pinned_session_record(
+        claude_session_id.clone(),
+        terminal_id.clone(),
+        config_dir,
+        working_dir,
+        title,
+        page_id,
+        zone_index,
+        provider,
+        gate,
+    ));
     info!(
         terminal_id = %terminal_id,
         claude_session = %claude_session_id,
@@ -4526,28 +4637,52 @@ mod tests {
     #[test]
     fn the_live_session_payload_names_what_the_read_could_not_see() {
         use crate::session::claude_activity::UnlistableSessionsDir;
-        use crate::session::claude_session_registry::{LiveSessions, UnreadableRecord};
+        use crate::session::claude_session_registry::UnreadableRecord;
 
-        let complete = live_sessions_payload(LiveSessions::default(), &Default::default());
+        use crate::session::claude_session_registry::LiveClaudeSession;
+        use crate::session::past_sessions::PastSessionAccount;
+
+        let complete = live_sessions_payload(Vec::new(), &[], &[], &Default::default());
         assert_eq!(
             complete,
             serde_json::json!({ "sessions": [], "unlistable": [], "unreadableRecords": [] })
         );
 
-        let partial = live_sessions_payload(
-            LiveSessions {
-                sessions: Vec::new(),
-                unlistable: vec![UnlistableSessionsDir {
-                    sessions_dir: std::path::PathBuf::from("/h/.claude-a/sessions"),
-                    error: "Permission denied".to_string(),
-                }],
-                unreadable_records: vec![UnreadableRecord {
-                    path: std::path::PathBuf::from("/h/.claude/sessions/7.json"),
-                    error: "does not parse".to_string(),
-                }],
+        let row = LiveClaudeSession {
+            session_id: "9b40e22d".into(),
+            name: "maxim".into(),
+            name_source: None,
+            pid: 49448,
+            account: PastSessionAccount {
+                label: "hotmail".into(),
+                wrapper: "clh".into(),
             },
+            working_dir: "D:/qontinui-root".into(),
+            status: "busy".into(),
+            kind: "interactive".into(),
+            started_at: 1,
+            updated_at: 2,
+            status_updated_at: None,
+            proc_start: None,
+            entrypoint: None,
+            tmux: None,
+            resume_command: None,
+        };
+        let rows = crate::session::live_holders::without_holding_panes(vec![row]);
+        let partial = live_sessions_payload(
+            rows,
+            &[UnlistableSessionsDir {
+                sessions_dir: std::path::PathBuf::from("/h/.claude-a/sessions"),
+                error: "Permission denied".to_string(),
+            }],
+            &[UnreadableRecord {
+                path: std::path::PathBuf::from("/h/.claude/sessions/7.json"),
+                error: "does not parse".to_string(),
+            }],
             &Default::default(),
         );
+        assert_eq!(partial["sessions"][0]["sessionId"], "9b40e22d");
+        assert_eq!(partial["sessions"][0]["runnerManaged"], false);
         assert_eq!(
             partial["unlistable"],
             serde_json::json!(["/h/.claude-a/sessions (Permission denied)"])
@@ -5824,25 +5959,29 @@ mod tests {
     #[test]
     fn live_session_row_serializes_flat_with_runner_managed() {
         let row = super::LiveClaudeSessionRow {
-            session: crate::session::claude_session_registry::LiveClaudeSession {
-                session_id: "s-1".to_string(),
-                name: "n".to_string(),
-                name_source: None,
-                pid: 42,
-                account: crate::session::past_sessions::PastSessionAccount {
-                    label: "gmail".to_string(),
-                    wrapper: "clg".to_string(),
+            row: crate::session::live_holders::LiveSessionRow {
+                session: crate::session::claude_session_registry::LiveClaudeSession {
+                    session_id: "s-1".to_string(),
+                    name: "n".to_string(),
+                    name_source: None,
+                    pid: 42,
+                    account: crate::session::past_sessions::PastSessionAccount {
+                        label: "gmail".to_string(),
+                        wrapper: "clg".to_string(),
+                    },
+                    working_dir: "/w".to_string(),
+                    status: "busy".to_string(),
+                    kind: "interactive".to_string(),
+                    started_at: 1,
+                    updated_at: 2,
+                    resume_command: Some("cd '/w' && clg --resume s-1".to_string()),
+                    status_updated_at: None,
+                    proc_start: None,
+                    entrypoint: None,
+                    tmux: None,
                 },
-                working_dir: "/w".to_string(),
-                status: "busy".to_string(),
-                kind: "interactive".to_string(),
-                started_at: 1,
-                updated_at: 2,
-                resume_command: Some("cd '/w' && clg --resume s-1".to_string()),
-                status_updated_at: None,
-                proc_start: None,
-                entrypoint: None,
-                tmux: None,
+                terminal_id: None,
+                page_id: None,
             },
             runner_managed: false,
         };
@@ -5851,6 +5990,19 @@ mod tests {
         assert_eq!(v["pid"], 42);
         assert_eq!(v["status"], "busy");
         assert_eq!(v["runnerManaged"], false);
+        assert!(v.get("terminalId").is_none(), "an unknown pane is omitted");
+
+        // With a holding pane, its keys sit at the top level beside
+        // `runnerManaged` — the two flattens compose.
+        let mut row = row;
+        row.row.terminal_id = Some("pane-1".to_string());
+        row.row.page_id = Some("page-1".to_string());
+        row.runner_managed = true;
+        let v = serde_json::to_value(&row).expect("serialize");
+        assert_eq!(v["sessionId"], "s-1");
+        assert_eq!(v["terminalId"], "pane-1");
+        assert_eq!(v["pageId"], "page-1");
+        assert_eq!(v["runnerManaged"], true);
     }
 
     // ---------------------------------------------------------------------

@@ -86,6 +86,7 @@ pub mod extraction;
 pub mod file_browser;
 pub mod file_registry;
 pub mod findings_api;
+pub mod finished_close_door; // POST /terminals/{id}/graceful-exit — an on-demand pass of the wind-down executor's finished_close arm over one pane (plan 2026-10-01 overlord Phase 6)
 pub mod fleet_capacity_api;
 pub mod fleet_policy_poller;
 pub mod generation_rules_api;
@@ -115,6 +116,7 @@ pub mod models;
 pub mod monitors;
 pub mod observations_api;
 pub mod online_learning_api;
+pub mod operator_touches; // GET /operator-touches/idle-at-prompt — the idle_at_prompt touch keys this runner emitted (plan 2026-10-01 overlord Phase 4)
 pub mod orchestration_loop_api;
 pub mod orchestration_report;
 pub mod orchestration_run_api;

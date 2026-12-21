@@ -17,6 +17,9 @@
 //! - `verdict --at-stop <prepare_id>` — the close guard over every finished
 //!   session at a restart's stop, stamped with what each verdict read; drafts
 //!   are snapshotted owner-only. Read-only toward the runner and coord.
+//! - `run [--act]` — the SHADOW run loop: every 2 min, per live pane, decide
+//!   and journal; invokes no actuator whatever `--act` says (Phase 49 arms
+//!   them), and exits 0 at a safe point after 6 days or on SIGINT/SIGTERM.
 //!
 //! Every `--act` is journal-then-lease: its intent is journaled, then coord's
 //! session-scope lease is taken under the tenant that owns the session
@@ -42,6 +45,8 @@
 //! session's `not_held` outcome names which). `verdict --at-stop`: 0 every
 //! finished session cleared (or none is finished), 3 at least one
 //! `not_cleared`, 5 the session list could not be read, 2 a bad prepare id.
+//! `run`: 0 at a safe point (window elapsed or stop requested), 5 the journal
+//! could not be opened (nothing is decided without one).
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -60,8 +65,14 @@ use session_lifecycle_cli::build_id::{
 use session_lifecycle_cli::coord::credential::{stage_all, CtcShim, Staged};
 use session_lifecycle_cli::coord::http::{coord_base, CoordHttp, UreqCoord};
 use session_lifecycle_cli::coord::lease::{restart_label, restart_lease, CoordLease, LeaseOp};
+use session_lifecycle_cli::coord::CoordPosters;
 use session_lifecycle_cli::own_tasks::own_tasks;
 use session_lifecycle_cli::paste::check as paste_check;
+use session_lifecycle_cli::run::host::{install_stop_handler, HostRunReads, WallClock};
+use session_lifecycle_cli::run::{
+    run_loop, RecordSink, RunConfig, ACTUATORS_ARM_PHASE, CREDENTIAL_REFRESH_MS, RUN_WINDOW_MS,
+    TICK_INTERVAL_MS,
+};
 use session_lifecycle_cli::runner::{Runner, DEFAULT_PORT};
 use session_lifecycle_cli::verdict::host::HostReads;
 use session_lifecycle_cli::verdict::{run_at_stop, CoordPendingCount, DraftRescuer};
@@ -161,6 +172,17 @@ enum Command {
         #[arg(long = "at-stop")]
         prepare_id: String,
         /// Where rescued drafts go (default `~/.qontinui/lifecycle`).
+        #[arg(long)]
+        lifecycle_dir: Option<std::path::PathBuf>,
+    },
+    /// The shadow run loop: decide every live pane every 2 minutes and
+    /// journal it. Invokes no actuator.
+    Run {
+        /// Accepted, and arms NOTHING: until Phase 49 a would-act decision is
+        /// journaled as suppressed either way.
+        #[arg(long)]
+        act: bool,
+        /// Where the journal lives (default `~/.qontinui/lifecycle`).
         #[arg(long)]
         lifecycle_dir: Option<std::path::PathBuf>,
     },
@@ -515,6 +537,108 @@ fn verdict_command(
     );
     print(&json!(m));
     m.exit_code
+}
+
+fn run_command(
+    runner: &Runner,
+    coord: &CoordArgs,
+    act: bool,
+    dir: &Option<std::path::PathBuf>,
+) -> i32 {
+    let journal = match open_journal(runner, dir) {
+        Ok(j) => j,
+        Err(e) => {
+            print(
+                &json!({"error": format!("the journal could not be opened; nothing is decided without one: {e}"), "exit_code": 5}),
+            );
+            return 5;
+        }
+    };
+    let proc = Proc::linux();
+    let http = coord_http(coord);
+    // The run reads coord through HostRunReads, which stages the bearers at
+    // the first tick and re-stages them every 30 min or after a 401. This
+    // handle's own coord reads (the at-stop drain) are never called by the
+    // run loop, so it is given no credential at all.
+    let no_staged: Result<session_lifecycle_cli::coord::credential::Staged, String> = Err(
+        "the run loop reads coord through its own re-staged credentials, not this handle".into(),
+    );
+    let host = HostReads::new(
+        runner,
+        &proc,
+        http.as_ref(),
+        &no_staged,
+        same_host(runner).map(|_| ()),
+        home(),
+    )
+    .with_required(&[Admit::Close, Admit::Witness, Admit::Paste]);
+    let stage = || coord.stage();
+    let reads = HostRunReads::new(runner, &host, http.as_ref(), &stage);
+    let stop_handler = install_stop_handler();
+    let cfg = RunConfig { act_requested: act };
+    let run_id = format!("{}-{}", paste_now_secs(), std::process::id());
+    let start = json!({
+        "run_id": run_id,
+        "act_requested": act,
+        "actuators_armed": false,
+        "acts_suppressed_until_phase": ACTUATORS_ARM_PHASE,
+        "tick_interval_ms": TICK_INTERVAL_MS,
+        "run_window_ms": RUN_WINDOW_MS,
+        "credential_refresh_ms": CREDENTIAL_REFRESH_MS,
+        "stop_handler": stop_handler.as_ref().map(|()| "installed").map_err(Clone::clone),
+    });
+    if act {
+        eprintln!("qontinui-lifecycle run: --act is set, but the actuators are unarmed until Phase {ACTUATORS_ARM_PHASE}; every act is suppressed and journaled");
+    }
+    if let Err(e) = RecordSink::append(
+        &journal,
+        paste_now_secs(),
+        "run.start",
+        &format!("run-{run_id}"),
+        None,
+        None,
+        start.clone(),
+    ) {
+        print(
+            &json!({"error": format!("the journal refused the run's start record: {e}"), "exit_code": 5}),
+        );
+        return 5;
+    }
+    print(&start);
+    let mut on_tick = |r: &session_lifecycle_cli::run::TickReport| match serde_json::to_string(r) {
+        Ok(s) => println!("{s}"),
+        Err(e) => println!("{{\"error\": \"unserializable tick report: {e}\"}}"),
+    };
+    let exit = run_loop(
+        cfg,
+        &run_id,
+        &reads,
+        &CoordPosters,
+        &journal,
+        &WallClock,
+        &mut on_tick,
+    );
+    // A failed stop record is reported, not escalated: the loop already
+    // stopped at a safe point with every decision journaled, and the stop
+    // record is a bookkeeping marker (a reader of the journal sees the last
+    // tick's records either way). Exit stays 0 so a supervisor does not read a
+    // completed six-day run as a crash.
+    let stop_record = match RecordSink::append(
+        &journal,
+        paste_now_secs(),
+        "run.stop",
+        &format!("run-{run_id}"),
+        None,
+        None,
+        json!(exit),
+    ) {
+        Ok(()) => json!("journaled"),
+        Err(e) => json!({"state": "not_journaled", "error": e}),
+    };
+    let mut out = json!(exit);
+    out["stop_record"] = stop_record;
+    print(&out);
+    exit.exit_code
 }
 
 fn op_id(prefix: &str) -> String {
@@ -924,6 +1048,9 @@ fn main() {
             prepare_id,
             lifecycle_dir,
         } => std::process::exit(verdict_command(&runner, &coord, prepare_id, lifecycle_dir)),
+        Command::Run { act, lifecycle_dir } => {
+            std::process::exit(run_command(&runner, &coord, *act, lifecycle_dir))
+        }
         Command::Drafts {
             command: DraftsCommand::Sweep { lifecycle_dir, act },
         } => std::process::exit(drafts_sweep(lifecycle_dir, *act)),

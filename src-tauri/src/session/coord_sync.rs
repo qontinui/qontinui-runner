@@ -6445,7 +6445,7 @@ mod tests {
         let tenant = Uuid::from_bytes([0x37; 16]);
         let sid = start_with_tenant(&registry, tenant);
 
-        operator_touch::emit(
+        let returned = operator_touch::emit(
             &registry,
             sid,
             KIND_IDLE_AT_PROMPT,
@@ -6454,6 +6454,11 @@ mod tests {
         )
         .unwrap();
         let (key, recorded_at) = open_row_key(&outbox, sid);
+        assert_eq!(
+            returned.as_deref(),
+            Some(key.as_str()),
+            "emit hands back the key of the very row it appended"
+        );
         let held = coord.open_touches().snapshot();
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].idempotency_key, key);
@@ -6525,13 +6530,18 @@ mod tests {
             .split_once("\n}\n")
             .expect("emit body")
             .0;
+        // The key is read off the body before anything is tracked or appended,
+        // so a body no reader could name is refused with nothing written.
+        let key_at = emit
+            .find("body_idempotency_key(&payload)?")
+            .expect("the key is read off the body");
         let begin = emit.find("close::begin_tracking(").expect("begin_tracking");
         let append = emit.find(".record(").expect("the append");
         let abort = emit.find("close::abort_tracking(").expect("abort_tracking");
         let confirm = emit
             .find("close::confirm_tracking(")
             .expect("confirm_tracking");
-        assert!(begin < append && append < abort && abort < confirm);
+        assert!(key_at < begin && begin < append && append < abort && abort < confirm);
     }
 
     /// The orphan step against a fake terminal snapshot — a dead pane and a

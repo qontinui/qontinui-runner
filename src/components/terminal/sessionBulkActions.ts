@@ -41,6 +41,7 @@ import type {
   SessionOrgOp,
 } from "./sessionOrgTypes";
 import type { SessionLocation } from "./sessionStatusModel";
+import type { ResumeOutcome } from "./resumeGate";
 
 /** One selected session, as every bulk action sees it. */
 export interface BulkItem {
@@ -269,11 +270,27 @@ export function resumeBlockerOf(row: {
 }
 
 export interface ResumeEffects {
-  resume: (item: BulkItem) => void;
+  /**
+   * Launch one resume, resolving with what the click gate made of it. Anything
+   * but `resumed` reports the item not done with that outcome's reason (the
+   * gate's fresh liveness read can find a row live that the list thought was
+   * not); `null` means nothing was resumed (no transcript, no row).
+   */
+  resume: (item: BulkItem) => Promise<ResumeOutcome | null>;
   /** Spacing between launches, so each tab initialises before the next. */
   sleep: (ms: number) => Promise<void>;
   gapMs?: number;
 }
+
+/** Why the click gate did not resume an item; `null` = it resumed. */
+const RESUME_NOT_DONE: Record<ResumeOutcome, string | null> = {
+  resumed: null,
+  "skipped-live": "it is still running — a resume would fork it",
+  "skipped-unknown": "whether it is still running is unknown — a resume could fork it",
+  cancelled: "cancelled",
+  refused: "the resume was refused",
+  failed: "the resume failed",
+};
 
 /** Launch each resumable item's resume in turn; report the rest with the reason. */
 export async function bulkResumeItems(
@@ -281,18 +298,27 @@ export async function bulkResumeItems(
   effects: ResumeEffects,
 ): Promise<BulkItemResult[]> {
   const out: BulkItemResult[] = [];
-  let launched = 0;
+  // Whether the previous item left a tab behind (`resumed`, or `failed` /
+  // a throw, which may have created one) — only then is the next launch
+  // spaced, as the click gate's own bulk spacing does.
+  let spawned = false;
   for (const item of items) {
     if (item.resumeBlocker) {
       out.push(result(item, "not-done", `not resumed: ${item.resumeBlocker}`));
       continue;
     }
-    if (launched > 0) await effects.sleep(effects.gapMs ?? 500);
+    if (spawned) await effects.sleep(effects.gapMs ?? 500);
     try {
-      effects.resume(item);
-      launched += 1;
-      out.push(result(item, "done", "Resume launched in a new tab"));
+      const outcome = await effects.resume(item);
+      spawned = outcome === "resumed" || outcome === "failed";
+      const notDone = outcome === null ? "there was nothing to resume" : RESUME_NOT_DONE[outcome];
+      out.push(
+        notDone
+          ? result(item, "not-done", `not resumed: ${notDone}`)
+          : result(item, "done", "Resume launched in a new tab"),
+      );
     } catch (e) {
+      spawned = true;
       out.push(result(item, "not-done", `not resumed: ${describeThrown(e, "resume failed")}`));
     }
   }

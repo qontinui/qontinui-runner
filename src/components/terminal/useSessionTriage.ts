@@ -151,9 +151,12 @@ export function useSessionTriage({
     () =>
       runBatch("Resuming", "Resumed", async (items) => {
         const results = await bulkResumeItems(items, {
-          resume: (item) => {
+          resume: async (item) => {
             const row = selectedRows.find((r) => r.sessionId === item.sessionId);
-            if (row) resumeSession(row);
+            // Through the click gate, NON-interactively: a row the gate's own
+            // fresh liveness read finds live or unknown is skipped, never
+            // forked and never a dialog per row.
+            return row ? resumeSession(row, { interactive: false }) : null;
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         });

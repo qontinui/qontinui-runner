@@ -31,15 +31,20 @@ pub trait SessionIndex {
     /// The Claude session id the pane `terminal_id` hosts: exactly one open
     /// record must name it.
     fn claude_session_of(&self, terminal_id: &str) -> Result<String, String> {
-        let rows = self.open_sessions()?;
-        let mut hits = rows.iter().filter(|r| r.terminal_id == terminal_id);
-        match (hits.next(), hits.next()) {
-            (Some(r), None) => Ok(r.claude_session_id.clone()),
-            (None, _) => Err(format!("no open session record names pane {terminal_id}")),
-            (Some(_), Some(_)) => Err(format!(
-                "more than one open session record names pane {terminal_id}"
-            )),
-        }
+        claude_session_in(&self.open_sessions()?, terminal_id)
+    }
+}
+
+/// The Claude session id the pane `terminal_id` hosts, in an already-read
+/// list of open session records: exactly one must name it.
+pub fn claude_session_in(rows: &[OpenSession], terminal_id: &str) -> Result<String, String> {
+    let mut hits = rows.iter().filter(|r| r.terminal_id == terminal_id);
+    match (hits.next(), hits.next()) {
+        (Some(r), None) => Ok(r.claude_session_id.clone()),
+        (None, _) => Err(format!("no open session record names pane {terminal_id}")),
+        (Some(_), Some(_)) => Err(format!(
+            "more than one open session record names pane {terminal_id}"
+        )),
     }
 }
 

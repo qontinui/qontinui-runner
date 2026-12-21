@@ -62,6 +62,7 @@ use qontinui_runner_lib::looping_agent::policy::{
 };
 use qontinui_runner_lib::looping_agent::registry::{
     DesiredState, LoopingAgentDef, LoopingAgentRecord, LoopingAgentRegistry, MERGE_SHEPHERD_ID,
+    OVERLORD_ID,
 };
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -541,9 +542,12 @@ fn default_journal_path(agent_id: &str) -> String {
 
 /// Open (or fall back for) the registry, seed the built-in Merge Shepherd
 /// (ENABLED by default — the operator turns it off with
-/// `looping_agent_set_enabled`; an existing row is never reseeded), manage the
-/// registry in Tauri state for the control-surface commands, and start the supervised
-/// tick loop. Call once from `main.rs` setup.
+/// `looping_agent_set_enabled`) and the built-in Overlord (DISABLED and
+/// STOPPED — only coord's armed `overlord` rule or an operator's explicit
+/// local enable starts it); an existing row is
+/// never reseeded. Then manage the registry in Tauri state for the
+/// control-surface commands, and start the supervised tick loop. Call once
+/// from `main.rs` setup.
 pub(crate) fn start(app: &tauri::AppHandle) {
     let path = registry_path();
     let registry = match LoopingAgentRegistry::open(&path) {
@@ -574,13 +578,21 @@ pub(crate) fn start(app: &tauri::AppHandle) {
              (enabled — disable via looping_agent_set_enabled)"
         );
     }
+    if registry.seed_overlord(default_journal_path(OVERLORD_ID)) {
+        info!(
+            "looping_agent_supervisor: seeded built-in '{OVERLORD_ID}' \
+             (disabled and stopped — it runs only when coord arms its `overlord` role \
+             or an operator enables it)"
+        );
+    }
     app.manage(registry);
     if instance_may_hold_fleet_slots() {
         info!("looping_agent_supervisor: this instance races for fleet looping-agent slots");
     } else {
         info!(
             "looping_agent_supervisor: this is not the primary runner instance — fleet-role \
-             looping agents (merge-shepherd) will NOT race for a fleet slot here; set {}=1 to opt in",
+             looping agents (merge-shepherd, overlord) will NOT race for a fleet slot here; \
+             set {}=1 to opt in",
             desired_state::ALLOW_SECONDARY_ENV
         );
     }
@@ -656,16 +668,53 @@ async fn tick_once() {
 /// Map a registry `playbook_ref` to its coord `agent_playbook` document name
 /// and its `coord.sessions.role` wire value.
 ///
-/// Phase 1 knows exactly one agent, so this is a match rather than a registry
+/// The built-in agents are few, so this is a match rather than a registry
 /// column; adding a role means adding an arm here and a variant to coord's
 /// `SessionRole`. An unknown ref yields `None` and the agent is supervised
 /// purely from its local registry posture — it can never chase a coord slot,
 /// because a lease key needs a role to be built from.
+///
+/// The Overlord's `overlord` role is what lets coord arm it (plan
+/// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+/// Phase 3). Until coord's `SessionRole` admits `overlord`, no such rule can be
+/// authored, so the Overlord resolves to its local posture: stopped as seeded,
+/// running only after an operator's explicit local enable.
 fn role_for_agent(playbook_ref: &str) -> Option<&'static str> {
     match playbook_ref {
         MERGE_SHEPHERD_ID => Some("merge_shepherd"),
+        OVERLORD_ID => Some("overlord"),
         _ => None,
     }
+}
+
+/// The effective posture of one agent this tick: coord's rule for the agent's
+/// role (when coord answered and the agent has a role) folded over the local
+/// registry, then gated on whether this instance may hold a fleet slot. Pure,
+/// so the "a built-in never runs unless asked" postures are unit-testable.
+fn agent_posture(
+    def: &LoopingAgentDef,
+    coord_rules: Option<&[CoordDesiredState]>,
+    instance_may_hold_fleet_slots: bool,
+) -> EffectiveDesired {
+    let role = role_for_agent(&def.playbook_ref);
+    let coord_rule = match (coord_rules, role) {
+        (Some(rules), Some(role)) => desired_state::rule_for_role(rules, role),
+        // No coord answer (unreachable / never polled) or an agent with no
+        // fleet role → the resolver's local-registry fallback.
+        _ => None,
+    };
+    let effective = desired_state::resolve(
+        def.enabled,
+        def.desired_state == DesiredState::Running,
+        coord_rule,
+    );
+    // A non-primary instance (supervisor temp runner, named/nameless
+    // secondary) never races for a FLEET slot unless opted in — plan
+    // `2026-12-05-a-temp-runner-wins-the-fleet-merge-shepherd-slot`. This is
+    // the one deliberate exception to "never zero `effective`" in
+    // `supervise_one`: it is constant for the process's lifetime, so it can
+    // never release a slot whose tab is alive.
+    desired_state::gate_instance(effective, role.is_some(), instance_may_hold_fleet_slots)
 }
 
 /// Resolve the agent's live tab: direct terminal-id hit first, then re-attach
@@ -883,26 +932,7 @@ async fn supervise_one(
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     // -- Posture: coord's declaration folded over the local registry (pure). --
-    let role = role_for_agent(&rec.def.playbook_ref);
-    let coord_rule = match (coord_rules, role) {
-        (Some(rules), Some(role)) => desired_state::rule_for_role(rules, role),
-        // No coord answer (unreachable / never polled) or an agent with no
-        // fleet role → the resolver's local-registry fallback.
-        _ => None,
-    };
-    let effective = desired_state::resolve(
-        rec.def.enabled,
-        rec.def.desired_state == DesiredState::Running,
-        coord_rule,
-    );
-    // A non-primary instance (supervisor temp runner, named/nameless
-    // secondary) never races for a FLEET slot unless opted in — plan
-    // `2026-12-05-a-temp-runner-wins-the-fleet-merge-shepherd-slot`. This is
-    // the one deliberate exception to "never zero `effective`" below: it is
-    // constant for the process's lifetime, so it can never release a slot
-    // whose tab is alive.
-    let effective =
-        desired_state::gate_instance(effective, role.is_some(), instance_may_hold_fleet_slots());
+    let effective = agent_posture(&rec.def, coord_rules, instance_may_hold_fleet_slots());
     log_posture_transition(&rec.def.id, &effective);
 
     // Agent-registry spawn authorization (plan
@@ -1414,6 +1444,24 @@ async fn supervise_one(
         }
         Action::Relaunch(reason) => {
             let Some((tid, _)) = &live else { return };
+            // The relaunch closes the live tab BEFORE the spawn: on a loaded
+            // machine that would leave the agent down for as long as the load
+            // lasts. Read the load first (no slot claimed) and keep the running tab
+            // until a later tick finds the machine clear.
+            if let Err(loaded) = crate::unattended_spawn_gate::load_precheck(
+                crate::coord_drain_state::SpawnOrigin::LoopingAgent,
+                "looping-agent terminal",
+                &looping_agent_work_key(&rec.def.id),
+            ) {
+                info!(
+                    agent = %rec.def.id,
+                    terminal = %tid,
+                    ?reason,
+                    "looping_agent_supervisor: relaunch postponed, the running tab is kept — {}",
+                    loaded.reason
+                );
+                return;
+            }
             info!(
                 agent = %rec.def.id,
                 terminal = %tid,
@@ -2417,6 +2465,19 @@ async fn do_spawn(
                  retrying on the next tick, no backoff"
             );
         }
+        Err(e) if crate::unattended_spawn_gate::is_machine_loaded_refusal(&e) => {
+            // The unattended spawn gate deferred the spawn (the machine reads WARN
+            // or CRITICAL, or other unattended spawns are queued ahead). Same
+            // treatment as the resource-guard refusal above and for the same
+            // reason: a verdict on the machine, retried on the next tick with no
+            // backoff, the agent's queue ticket kept.
+            info!(
+                agent = %def.id,
+                error = %e,
+                "looping_agent_supervisor: spawn deferred by the unattended spawn gate — \
+                 retrying on the next tick, no backoff"
+            );
+        }
         Err(e) if crate::claude_session::trust_gate::is_spawn_blocked_refusal(&e) => {
             // The trust gate refused: workspace trust for the agent's home dir
             // could not be DERIVED for the pinned account and the tenant's
@@ -2503,6 +2564,18 @@ async fn spawn_looping_agent_terminal(
     // box is starved. Retrying every tick is what makes the agent restart the
     // moment there is commit to spare; this is what keeps that retry cheap.
     crate::resource_guard::precheck_spawn("looping-agent session", false)?;
+    // The unattended spawn gate's load-only pre-check, beside the resource
+    // guard's: on a loaded machine the gate below would only defer, so defer
+    // before the home dir, the provisioning, the binary and account resolution,
+    // the served-corpus probe and the dial warm — none of it redone every tick
+    // while the machine stays loaded. Claims no slot; `do_spawn` does not back
+    // off for it.
+    crate::unattended_spawn_gate::load_precheck(
+        crate::coord_drain_state::SpawnOrigin::LoopingAgent,
+        "looping-agent terminal",
+        &looping_agent_work_key(&def.id),
+    )
+    .map_err(|loaded| loaded.refusal_text())?;
 
     let terminal_manager = app
         .try_state::<Arc<crate::terminal::TerminalManager>>()
@@ -2577,11 +2650,11 @@ async fn spawn_looping_agent_terminal(
     // instantly with a 401 under a quota-exhausted/unauthenticated default.
     // Resolved BEFORE the argv build so its per-account launch command can layer
     // into the shared launch seam.
-    let _ = spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
-    let (selected_config_dir, _config_dir_source) = {
-        let ai = crate::settings::get_ai_settings();
-        crate::ai_provider::get_effective_config_dir(&ai.claude_cli)
-    };
+    // The account is this spawn's OWN pick, never the shared resolved dir read
+    // back after it (a sibling's pick may have rewritten it in between).
+    let selected_config_dir = crate::agent_runtime::resolve_account_for_spawn(None)
+        .await
+        .dir;
     let launch_cfg = crate::claude_session::launch_spec::LaunchConfig::from_settings(
         selected_config_dir.as_deref(),
     );
@@ -2676,8 +2749,28 @@ async fn spawn_looping_agent_terminal(
 
     // The PTY seam derives workspace trust for `selected_config_dir` through
     // the trust gate's sync door; warm the dial from this async context so the
-    // first spawn after a runner start is not decided by a cold cache.
+    // first spawn after a runner start is not decided by a cold cache. Before the
+    // gate below, so nothing slow sits between its release and the PTY.
     crate::claude_session::trust_gate::warm_dial().await;
+
+    // Unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box,
+    // D1), immediately before the PTY opens. DECIDE-ONCE, never a hold: this runs
+    // on the supervisor's serial tick, the only thing renewing slot leases, so a
+    // hold here could let a lease expire and a peer runner take the slot (the
+    // #1025 double spawn). It waits inline at most ONE spacing (3 s, far below
+    // the 120 s lease TTL) — enough for the key's kept ticket to take the next
+    // slot ahead of a draining backlog instead of deferring on every tick until
+    // the backlog is gone. A loaded machine, or a longer queue, is a deferral the
+    // next tick retries with the key's place kept; `do_spawn` does not back off
+    // for it.
+    let unattended_slot = crate::unattended_spawn_gate::admit_or_defer(
+        crate::coord_drain_state::SpawnOrigin::LoopingAgent,
+        "looping-agent terminal",
+        &looping_agent_work_key(&def.id),
+        crate::unattended_spawn_gate::UNATTENDED_SPAWN_SPACING,
+    )
+    .await
+    .map_err(|loaded| loaded.refusal_text())?;
 
     // Synchronous create, run on the blocking pool so it does not hold an async
     // worker for its duration (plan
@@ -2720,7 +2813,9 @@ async fn spawn_looping_agent_terminal(
     .await;
     // Listed by the manager now (or failed): the reservation would double-count.
     placement.release();
-    let (terminal_id, _coord_session) = created?;
+    // No PTY opened (that CRITICAL refusal among the causes): give the gate's
+    // slot back, so the next unattended spawn is not paced behind it.
+    let (terminal_id, _coord_session) = created.inspect_err(|_| unattended_slot.refund())?;
     Ok((terminal_id, pinned_session_id))
 }
 
@@ -2796,6 +2891,102 @@ pub(crate) fn status_snapshot(
             rec.runtime.first_turn_seen_at_ms.is_some(),
         ),
         slot_holder: last_slot_holder_for(&rec.def.id),
+    }
+}
+
+/// Plan
+/// `2026-10-01-overlord-session-supervisor-classifies-stops-and-absorbs-avoidable-escalations`
+/// Phase 3: the Overlord ships stopped. Coord's armed `overlord` rule, or an
+/// operator's explicit local enable, is what starts it; nothing else does, and
+/// coord's armed fleet-wide OFF (`count=0`) beats a local enable.
+#[cfg(test)]
+mod overlord_posture_tests {
+    use super::*;
+    use qontinui_runner_lib::looping_agent::registry::{builtin_merge_shepherd, builtin_overlord};
+
+    fn rule(role: &str, count: u32, armed: bool) -> CoordDesiredState {
+        CoordDesiredState {
+            role: role.to_string(),
+            count,
+            armed,
+        }
+    }
+
+    fn overlord() -> LoopingAgentDef {
+        builtin_overlord("C:/o/journal.jsonl".to_string())
+    }
+
+    #[test]
+    fn the_overlord_has_its_own_coord_role() {
+        assert_eq!(role_for_agent(OVERLORD_ID), Some("overlord"));
+        assert_eq!(role_for_agent(MERGE_SHEPHERD_ID), Some("merge_shepherd"));
+        assert_eq!(role_for_agent("no-such-agent"), None);
+    }
+
+    #[test]
+    fn the_seeded_overlord_never_runs_without_an_armed_overlord_rule() {
+        let od = overlord();
+        for rules in [
+            // coord unreachable / never polled
+            None,
+            // coord answered with no rules at all
+            Some(vec![]),
+            // an armed SHEPHERD rule arms the shepherd only
+            Some(vec![rule("merge_shepherd", 2, true)]),
+            // a disarmed overlord rule leaves the local posture in charge
+            Some(vec![rule("overlord", 1, false)]),
+        ] {
+            let p = agent_posture(&od, rules.as_deref(), true);
+            assert!(!p.running, "{rules:?} must not start the overlord");
+            assert_eq!(p.source, DesiredSource::LocalRegistry);
+        }
+    }
+
+    #[test]
+    fn an_armed_overlord_rule_is_what_starts_it() {
+        let p = agent_posture(&overlord(), Some(&[rule("overlord", 1, true)]), true);
+        assert!(p.running);
+        assert_eq!(p.slots, 1);
+        assert_eq!(p.source, DesiredSource::Coord);
+        // A secondary that is not opted in is held off even when armed.
+        let p = agent_posture(&overlord(), Some(&[rule("overlord", 1, true)]), false);
+        assert!(!p.running);
+        assert_eq!(p.source, DesiredSource::InstanceIneligible);
+        // An armed rule with count 0 is coord's fleet-wide OFF.
+        let p = agent_posture(&overlord(), Some(&[rule("overlord", 0, true)]), true);
+        assert!(!p.running);
+    }
+
+    /// The second arming path: an operator's explicit local enable
+    /// (`looping_agent_set_enabled`), which the local-registry fallback honours
+    /// where no armed rule answers. It still never runs on a secondary that
+    /// is not opted in, and coord's armed fleet-wide OFF beats it.
+    #[test]
+    fn an_operator_local_enable_starts_it_where_no_rule_is_armed() {
+        let mut od = overlord();
+        od.enabled = true;
+        od.desired_state = DesiredState::Running;
+        for rules in [None, Some(vec![]), Some(vec![rule("overlord", 1, false)])] {
+            let p = agent_posture(&od, rules.as_deref(), true);
+            assert!(p.running, "{rules:?}: a local enable must start it");
+            assert_eq!(p.slots, 1);
+            assert_eq!(p.source, DesiredSource::LocalRegistry);
+        }
+        let p = agent_posture(&od, None, false);
+        assert!(!p.running, "a secondary that is not opted in never runs it");
+        assert_eq!(p.source, DesiredSource::InstanceIneligible);
+        let p = agent_posture(&od, Some(&[rule("overlord", 0, true)]), true);
+        assert!(!p.running, "coord's armed count=0 beats a local enable");
+        assert_eq!(p.source, DesiredSource::Coord);
+    }
+
+    #[test]
+    fn an_overlord_rule_does_not_move_the_shepherd() {
+        let shepherd = builtin_merge_shepherd("C:/j.jsonl".to_string());
+        let p = agent_posture(&shepherd, Some(&[rule("overlord", 0, true)]), true);
+        // The seeded shepherd keeps its local posture (enabled, running).
+        assert!(p.running);
+        assert_eq!(p.source, DesiredSource::LocalRegistry);
     }
 }
 

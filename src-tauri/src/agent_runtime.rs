@@ -10469,13 +10469,14 @@ async fn run_continuation_terminal(
     // as `CLAUDE_CONFIG_DIR` via `capture_hint.config_dir` (consumed by
     // `create_terminal_session_backend`) AND resolves the per-account operator
     // launch template for the shared launch seam below. Resolved BEFORE the argv
-    // build so its per-account command can layer in. spawn_blocking: the
-    // selector reads settings + cooldown state.
-    let _ = spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
-    let (selected_config_dir, config_dir_source) = {
-        let ai = crate::settings::get_ai_settings();
-        crate::ai_provider::get_effective_config_dir(&ai.claude_cli)
-    };
+    // build so its per-account command can layer in. The account is this
+    // spawn's OWN pick (`resolve_account_for_spawn`), never the shared resolved
+    // dir read back after it.
+    let crate::ai_provider::ResolvedSpawnAccount {
+        dir: selected_config_dir,
+        source: config_dir_source,
+        ..
+    } = resolve_account_for_spawn(None).await;
     // The `--add-dir` siblings as the launch names them, for the stall report's
     // per-sibling trust readings.
     let add_dirs: Vec<String> = add_dir_args
@@ -10731,7 +10732,34 @@ async fn run_continuation_terminal(
         // from the one async context on this path, so that decision is made on the
         // tenant's dial rather than on a cold cache (which would withhold the mint
         // and leave an unattended, interactive `claude` facing the trust dialog).
+        // BEFORE the gate below: a cold warm can take seconds, and nothing slow may
+        // sit between the gate's release and the PTY. A snapshot that ages past its
+        // TTL during a hold is still the tenant's answer (`Stale`), not a cold one.
         crate::claude_session::trust_gate::warm_dial().await;
+
+        // Unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box,
+        // D1): pace this PTY spawn and hold it while the machine reads WARN or
+        // CRITICAL — here, after the claim, the worktree and every slow await, so the
+        // reading it releases on is the one the PTY opens under. A hold keeps the
+        // claimed work; the seam below still refuses at CRITICAL once the load
+        // episode's deadline has passed. This continuation holds its coord claim,
+        // so it runs through coord's device drain (round-3 review B1): the drain is
+        // a dispatch filter, and a drain that arms during the hold is logged, never
+        // waited for. Every start attempt is paced, retries included.
+        let unattended_slot = crate::unattended_spawn_gate::admit(
+            if payload.dispatch_id.is_some() {
+                crate::coord_drain_state::SpawnOrigin::UnitContinuation
+            } else {
+                crate::coord_drain_state::SpawnOrigin::GateContinuation
+            },
+            "gate-continuation terminal",
+            &payload
+                .dispatch_id
+                .map(|d| format!("dispatch:{d}"))
+                .or_else(|| payload.gate_id.map(|g| format!("gate:{g}")))
+                .unwrap_or_else(|| pinned_session_id.clone()),
+        )
+        .await;
 
         // This launch's preconditions, for a `spawn_stalled` report should the
         // start window end on a live PTY with no transcript. Taken BEFORE the
@@ -10739,6 +10767,11 @@ async fn run_continuation_terminal(
         // readings answer "would this spawn have faced a trust prompt?" — the
         // cwd's, its primary checkout's, and every `--add-dir` sibling's — and
         // the credential ladder has the window to settle. Report-only.
+        // Deliberately AFTER the unattended gate: the readings must describe the
+        // tree the PTY opens on, not the one before a hold of up to minutes. It is
+        // synchronous (no awaits) but does real file reads — the account config,
+        // once per trust reading — and leaves its credential ladder running in the
+        // background, so it is the one non-trivial step between release and create.
         let preconditions = SpawnPreconditions::evaluate(
             workdir,
             None,
@@ -10827,6 +10860,10 @@ async fn run_continuation_terminal(
                 // failure.
                 let (reason, phase) = classify_pty_spawn_error(&message);
                 remove_unspawned_continuation(ctx_back, child_started, &reason).await;
+                // No PTY opened (the seam's CRITICAL refusal after a
+                // `hold_deadline` release among the causes): give the gate's slot
+                // back, so the next unattended spawn is not paced behind it.
+                unattended_slot.refund();
                 report_spawn_failed_in_phase(agent_id, &reason, None, 0, None, phase).await;
                 return Err(pty_spawn_error(message, seam_cause, &claude_bin));
             }
@@ -12842,6 +12879,64 @@ async fn report_condition_run_failed(payload: &ConditionCheckPayload, summary: S
     }
 }
 
+/// What a condition check does with an authorization verdict that refused its
+/// spawn, reporting through `report` (in production
+/// [`report_condition_run_failed`]).
+///
+/// A DRAIN deferral is reported terminal. Coord inserted this run's
+/// `coord.condition_runs` row as `running` before it published the frame
+/// (`conditions::dispatch::dispatch_group_run` step 3), nothing ages that row
+/// out, and the group runs again only at its next `next_run_at` — a manual run
+/// never — so an unreported deferral would strand the row `running` for good.
+/// The status is `error`: coord's vocabulary here is `running`/`pass`/`fail`/
+/// `error` with no skipped or cancelled status, and coord itself records a run
+/// it could not place because every capable runner is drained as `error`
+/// (`device_or_miss_summary`). The summary names the drain, so the row reads as
+/// a deferral rather than a fault. The single-shot report token is safe to spend:
+/// no session was started that could have wanted it.
+///
+/// A registry VETO is deliberately not reported (see the call site).
+async fn settle_refused_condition_run<'a, F, Fut>(
+    payload: &'a ConditionCheckPayload,
+    authz: &crate::agent_authorization::SpawnDecision,
+    report: F,
+) where
+    F: FnOnce(&'a ConditionCheckPayload, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if let Some(class) = authz.drain_class() {
+        report(
+            payload,
+            format!(
+                "deferred_by_drain: the runner did not start this check — coord's device drain \
+                 reads {} ({}); this run will not execute",
+                class.label(),
+                class.code()
+            ),
+        )
+        .await;
+    }
+}
+
+/// The condition check's pre-claim authorization: wait for the drain's boot
+/// read (`await_boot`), THEN authorize. Until that read lands the drain reads
+/// `Unknown`, which defers every autonomous spawn, and a deferral here is
+/// reported `error` ([`settle_refused_condition_run`]), so a frame delivered at
+/// boot must be judged against the real state (round-5 review nit 2).
+async fn authorize_condition_check<W, WF, A, AF>(
+    await_boot: W,
+    authorize: A,
+) -> crate::agent_authorization::SpawnDecision
+where
+    W: FnOnce() -> WF,
+    WF: std::future::Future<Output = ()>,
+    A: FnOnce() -> AF,
+    AF: std::future::Future<Output = crate::agent_authorization::SpawnDecision>,
+{
+    await_boot().await;
+    authorize().await
+}
+
 /// Run a condition check as a VISIBLE terminal session.
 ///
 /// Mirrors [`run_continuation_terminal`] — opens a docked, operator-visible
@@ -12868,7 +12963,8 @@ async fn report_condition_run_failed(payload: &ConditionCheckPayload, summary: S
 /// - **A registry VETO is not one of those arms and reports nothing**, matching
 ///   both the gate path's step-1b refusal and coord's own pre-flight. See the
 ///   comment at that arm for the evidence and for the coord-side gap it leaves
-///   open.
+///   open. A drain DEFERRAL at that same arm does report
+///   ([`settle_refused_condition_run`]).
 /// - **Host git identity.** No autonomous-agent git author is injected (no
 ///   commits happen), so the PTY keeps the ambient host identity.
 ///
@@ -12907,15 +13003,27 @@ async fn run_condition_check_terminal(
     // an AI terminal that outlives the request that scheduled it — the same
     // auto-dispatch class as a gate continuation, so it takes the same
     // standing per-path opt-in. Coord-dispatched, so autonomous under the
-    // device drain; a deferral takes the same no-report path as a veto, and
-    // coord's condition scheduler dispatches the group again on its next tick.
-    let authz = crate::agent_authorization::authorize_spawn(
-        None,
-        crate::agent_authorization::SpawnPath::StandingContinuation,
-        crate::agent_authorization::DrainAdmission::work(
-            crate::coord_drain_state::SpawnOrigin::CoordDispatch,
-            format!("condition_run:{}", payload.run_id),
-        ),
+    // device drain. A drain deferral is REPORTED terminal: coord recorded this
+    // run `running` before it published the frame and nothing ages that row
+    // out — a scheduled group runs again only at its next `next_run_at`, a
+    // manual run never — so an unreported deferral would strand it (see
+    // `settle_refused_condition_run`). A registry veto is not reported (below).
+    // The drain's boot read comes first (bounded, as the handoff catch-up and the
+    // coord launch path do): until it lands the drain reads `Unknown`, which
+    // defers every autonomous spawn, and reporting that deferral would turn the
+    // group red for a frame that merely arrived at boot.
+    let authz = authorize_condition_check(
+        || crate::coord_drain_state::await_boot_read(Duration::from_secs(15)),
+        || {
+            crate::agent_authorization::authorize_spawn(
+                None,
+                crate::agent_authorization::SpawnPath::StandingContinuation,
+                crate::agent_authorization::DrainAdmission::work(
+                    crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+                    format!("condition_run:{}", payload.run_id),
+                ),
+            )
+        },
     )
     .await;
     if !authz.allows_spawn() {
@@ -12925,8 +13033,10 @@ async fn run_condition_check_terminal(
             authz.label(),
             authz.reason().unwrap_or("no reason recorded")
         );
-        // Deliberately NO report. A registry veto is a standing POLICY state,
-        // not a spawn fault, and both precedents keep it off the RUN record:
+        // A drain deferral drives the run row terminal; a veto returns untouched.
+        settle_refused_condition_run(&payload, &authz, report_condition_run_failed).await;
+        // A VETO gets deliberately NO report. A registry veto is a standing POLICY
+        // state, not a spawn fault, and both precedents keep it off the RUN record:
         //
         //  * the gate path's own step-1b refusal (this file, the
         //    `StandingContinuation` check in `run_gate_continuation_inner`)
@@ -13087,12 +13197,9 @@ async fn run_condition_check_terminal(
     // Account selection (fail-loud) — identical posture to the gate path so the
     // spawned `claude` never dies instantly under a quota-exhausted default.
     // Resolved BEFORE the argv build so its per-account launch command can layer
-    // into the shared launch seam.
-    let _ = spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
-    let (selected_config_dir, _config_dir_source) = {
-        let ai = crate::settings::get_ai_settings();
-        crate::ai_provider::get_effective_config_dir(&ai.claude_cli)
-    };
+    // into the shared launch seam. This spawn's OWN pick, never the shared
+    // resolved dir read back after it.
+    let selected_config_dir = resolve_account_for_spawn(None).await.dir;
     let launch_cfg = crate::claude_session::launch_spec::LaunchConfig::from_settings(
         selected_config_dir.as_deref(),
     );
@@ -13208,7 +13315,8 @@ async fn run_condition_check_terminal(
     };
 
     // Same as the gate-continuation terminal: warm the dial so the PTY seam's
-    // sync trust gate decides on the tenant's word, not a cold cache.
+    // sync trust gate decides on the tenant's word, not a cold cache — before the
+    // gate, so no slow await sits between its release and the PTY.
     crate::claude_session::trust_gate::warm_dial().await;
 
     // The frame's secrets, held from before the PTY exists so the session's
@@ -13219,6 +13327,19 @@ async fn run_condition_check_terminal(
     // Phase 13).
     let held_secrets =
         crate::condition_secrets::register(&payload.run_id, &payload.target_url, &payload.secrets);
+
+    // Unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box,
+    // D1) — the same pace-and-hold the gate-continuation terminal passes. Coord
+    // recorded this run `running` before it published the frame, and nothing ages
+    // that row out, so a drain that arms while the check waits here does not
+    // defer it: it runs through, as a claimed continuation does (round-3 review
+    // B1, round-4 W1). The drain admission above is this door's drain read.
+    let unattended_slot = crate::unattended_spawn_gate::admit(
+        crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+        "condition-check terminal",
+        &format!("condition_run:{}", payload.run_id),
+    )
+    .await;
 
     // Synchronous create, run on the blocking pool for the same reason as the
     // gate-continuation site above (plan
@@ -13389,6 +13510,9 @@ async fn run_condition_check_terminal(
             // The PTY was never created: release the secrets before the
             // report's round trip.
             drop(held_secrets);
+            // No PTY opened (the seam's CRITICAL refusal after a `hold_deadline`
+            // release among the causes): give the gate's slot back.
+            unattended_slot.refund();
             report_condition_run_failed(&payload, format!("spawn_failed: {reason}")).await;
             Err(anyhow::anyhow!(reason))
         }
@@ -13886,10 +14010,7 @@ async fn run_continuation_headless(
     launch: &LaunchFrame,
 ) -> anyhow::Result<HeadlessExit> {
     let log_path = agent_log_path(agent_id);
-    // Select the most-available account once before spawning (pins the resolved
-    // config dir that `spawn_claude_child` reads). spawn_blocking: the selector
-    // reads settings + cooldown state.
-    let _ = spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
+    // No account pick here: `spawn_claude_child` takes this spawn's own pick.
     // The same session-cwd provisioning the terminal arm does: the named-subagent
     // defs (embedded floor + checkout overlay), the fleet commands and the fleet
     // skills. Without the defs a headless continuation cannot spawn
@@ -13927,7 +14048,7 @@ async fn run_continuation_headless(
         crate::coord_mcp::provision_coord_mcp_for_session_off_worker(workdir, bound_port, None)
             .await;
     // No per-spawn pin here: a gate continuation carries no account field —
-    // the `pick_best_account` call above is the whole selection.
+    // `spawn_claude_child`'s own pick is the whole selection.
     let launch = launch.resolve();
     launch.log(
         LaunchSeam::Headless,
@@ -14588,7 +14709,9 @@ async fn run_agent_subprocess(
             );
         }
     }
-    let pinned_config_dir = pinned_account.as_ref().map(|a| a.config_dir.clone());
+    let pinned_account = pinned_account
+        .as_ref()
+        .map(|a| crate::ai_provider::AccountChoice::Pinned(a.config_dir.clone()));
 
     // Step 0a: the harness this spawn asks for (`{"acp": "<id>"}`), refused
     // here — before any credential mint or worktree — when this device cannot
@@ -14891,18 +15014,12 @@ async fn run_agent_subprocess(
     // keeps its `spawn-failed` report whatever the last attempt's exit code was.
     let mut stop_requested = false;
 
-    // Select the most-available account once before the (re)spawn loop. On a
-    // mid-run rate-limit the inference path rotates via
-    // `rotate_account_on_rate_limit`, and `spawn_claude_child` re-reads the
-    // resolved dir on each respawn, so retries pick up the rotation.
-    //
-    // SKIPPED when this spawn carries an account pin: the picker mutates the
-    // process-global resolved dir, which is precisely the leak a per-spawn
-    // override exists to avoid — and its result would be ignored anyway, since
-    // the override is passed to every (re)spawn below.
-    if pinned_config_dir.is_none() {
-        let _ = spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
-    }
+    // No account pick before the (re)spawn loop: with no pin, `spawn_claude_child`
+    // takes a fresh pick of its own on EVERY attempt, so each respawn draws
+    // afresh instead of re-reading a shared resolved dir a sibling may have
+    // rewritten. Nothing on this path detects a mid-run rate limit or cools the
+    // limited account yet, so a respawn's draw can land on that same account
+    // again. A pin is passed to every attempt unchanged and takes no pick at all.
 
     // coord's launch decision for this spawn, validated once and logged once:
     // every (re)spawn attempt below launches at the same model and effort.
@@ -14975,7 +15092,7 @@ async fn run_agent_subprocess(
         match spawn_claude_child(
             &primary_wt,
             &payload.initial_prompt,
-            pinned_config_dir.as_deref(),
+            pinned_account.as_ref(),
             coord_mcp,
             &session_args,
             false,
@@ -16374,6 +16491,59 @@ pub(crate) fn finalize_headless_child_env(
     crate::terminal::scrub_credential_env_tokio(cmd);
 }
 
+/// The account ONE spawn runs under, resolved once: the caller's
+/// [`AccountChoice`](crate::ai_provider::AccountChoice) when it carried one,
+/// else a fresh [`pick_best_account`](crate::ai_provider::pick_best_account) of
+/// this spawn's OWN, carried as `AccountChoice::Picked` — through the one
+/// resolver, `get_effective_config_dir_for`.
+///
+/// The seam every agent-runtime spawn path takes its account from
+/// ([`spawn_claude_child`] on every call and respawn, the terminal gate
+/// continuation, the condition check, the looping agent). None of them reads
+/// the shared `RESOLVED_CONFIG_DIR` back after a pick: under `WeightedRandom` a
+/// concurrent sibling's pick can rewrite it in between, which is what made a
+/// burst of spawns concentrate on one account.
+pub(crate) async fn resolve_account_for_spawn(
+    caller: Option<crate::ai_provider::AccountChoice>,
+) -> crate::ai_provider::ResolvedSpawnAccount {
+    resolve_account_for_spawn_with(caller, crate::ai_provider::pick_best_account).await
+}
+
+/// [`resolve_account_for_spawn`] with the pick injected, so a test can race a
+/// sibling's draw between this spawn's pick and its resolution. The pick and
+/// resolution run on the blocking pool (the selector reads settings and
+/// cooldown state).
+async fn resolve_account_for_spawn_with<P>(
+    caller: Option<crate::ai_provider::AccountChoice>,
+    pick: P,
+) -> crate::ai_provider::ResolvedSpawnAccount
+where
+    P: FnOnce() -> Option<String> + Send + 'static,
+{
+    let cli = crate::settings::get_ai_settings().claude_cli;
+    let fallback = (cli.clone(), caller.clone());
+    match spawn_blocking_tracked(move || {
+        crate::ai_provider::resolve_spawn_account_choice(&cli, caller, pick)
+    })
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            // The pick panicked or was cancelled: resolve the caller's choice
+            // alone (no pick), which never reads the shared global either.
+            warn!("agent_runtime: account pick did not complete ({e}); resolving without it");
+            let (cli, choice) = fallback;
+            let (dir, source) =
+                crate::ai_provider::get_effective_config_dir_for(&cli, choice.as_ref());
+            crate::ai_provider::ResolvedSpawnAccount {
+                choice,
+                dir,
+                source,
+            }
+        }
+    }
+}
+
 /// Spawn `claude` CLI as a tokio child. `initial_prompt` is piped to
 /// stdin. stdout/stderr are inherited as pipes so the caller can stream
 /// them.
@@ -16391,7 +16561,11 @@ pub(crate) fn finalize_headless_child_env(
 pub(crate) async fn spawn_claude_child(
     workdir: &str,
     initial_prompt: &str,
-    account_config_dir_override: Option<&str>,
+    // The caller's account choice for this spawn: a PIN (`LaunchPayload::account`,
+    // already validated by `resolve_spawn_account`), or `None` — in which case
+    // this function takes a fresh pick of its OWN on every call, respawn
+    // attempts included (see `resolve_account_for_spawn`).
+    account: Option<&crate::ai_provider::AccountChoice>,
     // What THIS session's coord-mcp provisioning did, decided by the caller
     // before it got here (every caller provisions immediately above its spawn).
     // Threaded through to `finalize_headless_child_env`, which renders the
@@ -16444,22 +16618,19 @@ pub(crate) async fn spawn_claude_child(
     // but a verdict computed against a SECOND resolution is precisely the silent
     // no-op this phase exists to remove: it would make the log claim trust for
     // an account the child never runs under. One resolution cannot drift.
-    let ai = crate::settings::get_ai_settings();
     //
-    // A pin resolves through the one per-spawn resolver as
-    // `AccountChoice::Pinned`. A spawn with NO pin still reads the shared
-    // `RESOLVED_CONFIG_DIR` (the caller's earlier `pick_best_account`) through
-    // `get_effective_config_dir` — unchanged behaviour, kept deliberately until
-    // plan `2026-11-05-a-spawn-takes-its-own-account-pick-not-the-shared-resolved-dir`
-    // Phase 2 moves the pick into this function and resolves it as
-    // `AccountChoice::Picked`.
-    let (resolved_config_dir, config_dir_source) = match account_config_dir_override {
-        Some(pin) => crate::ai_provider::get_effective_config_dir_for(
-            &ai.claude_cli,
-            Some(&crate::ai_provider::AccountChoice::Pinned(pin.to_string())),
-        ),
-        None => crate::ai_provider::get_effective_config_dir(&ai.claude_cli),
-    };
+    // With no caller pin this spawn takes its OWN pick here, on every call —
+    // so every respawn attempt draws afresh (nothing here cools an account a
+    // mid-run rate limit hit, so the draw may repeat it) — and resolves it as
+    // `AccountChoice::Picked`. It never
+    // reads the shared `RESOLVED_CONFIG_DIR`, which a concurrent sibling's pick
+    // may have rewritten since (plan
+    // `2026-11-05-a-spawn-takes-its-own-account-pick-not-the-shared-resolved-dir`).
+    let crate::ai_provider::ResolvedSpawnAccount {
+        choice: account_choice,
+        dir: resolved_config_dir,
+        source: config_dir_source,
+    } = resolve_account_for_spawn(account.cloned()).await;
 
     // Phase 1 of `2026-08-20-worktree-spawn-autonomy-and-trust-preconditions`:
     // the pre-spawn verdicts, computed for the account this spawn RESOLVED.
@@ -16471,7 +16642,9 @@ pub(crate) async fn spawn_claude_child(
     // spawn both proceed exactly as before.
     let preconditions = SpawnPreconditions::evaluate(
         workdir,
-        account_config_dir_override,
+        account_choice
+            .as_ref()
+            .and_then(crate::ai_provider::AccountChoice::pin),
         resolved_config_dir.as_deref(),
         config_dir_source.as_str(),
     );
@@ -16488,9 +16661,9 @@ pub(crate) async fn spawn_claude_child(
     // Account selection: pin CLAUDE_CONFIG_DIR to the selected (token-bearing)
     // account instead of inheriting the process-ambient default. Without this a
     // continuation/worker `claude` spawns under whatever account the runner
-    // booted with (e.g. a quota-exhausted one) and dies instantly. The caller
-    // calls `pick_best_account()` once per unit of work; here we read the
-    // resolved-or-manual effective dir (already credential-validated).
+    // booted with (e.g. a quota-exhausted one) and dies instantly. The dir is
+    // this spawn's own resolution above — its pin, else its own pick (already
+    // credential-validated) — never the shared resolved dir.
     //
     // `None` means no credential-valid account resolved → leaving the env unset
     // would inherit the ambient default. That is only safe if the ambient
@@ -16498,11 +16671,11 @@ pub(crate) async fn spawn_claude_child(
     // Fail loud with an actionable reason (the callers turn this `Err` into a
     // `report_spawn_failed` lifecycle post) rather than starting a dead `claude`.
     //
-    // `account_config_dir_override` is the caller's per-spawn PIN
-    // (`LaunchPayload::account`, already validated against the roster + its
-    // credentials by `resolve_spawn_account`). When present it wins over
-    // `account_selection_mode` entirely, for this child only — nothing global
-    // is mutated, so a sibling session on the same box is unaffected.
+    // A caller PIN (`AccountChoice::Pinned` — `LaunchPayload::account`,
+    // already validated against the roster + its credentials by
+    // `resolve_spawn_account`) wins over `account_selection_mode` entirely, for
+    // this child only, and takes no pick — nothing global is mutated, so a
+    // sibling session on the same box is unaffected.
     let pinned_config_dir: Option<String> = match resolved_config_dir.as_deref() {
         Some(dir) => {
             cmd.env("CLAUDE_CONFIG_DIR", dir);
@@ -16798,9 +16971,12 @@ async fn heartbeat_once(payload: &LaunchPayload) -> anyhow::Result<()> {
     // apply, so the owning session supplies the declared `tenant_id` AND the
     // bearer slot. `payload.agent_session_id` is coord's id for the agent's
     // session and is only a registry id when this runner started it, so the
-    // common answer here is `Unresolved` — which keeps today's default slot on
-    // a single-bound device and degrades on a multi-bound one rather than
-    // renewing another tenant's claim under its credential.
+    // common answer here is `Unresolved`. The body then declares no tenant,
+    // and the request still presents the default slot as DEVICE proof through
+    // `claim_auth` on every device shape (plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a, D4:
+    // at the claim doors a paired-device bearer proves the device, not the
+    // tenant).
     let scope = crate::session::session_tenant_scope(payload.agent_session_id);
     let body = ClaimHeartbeat {
         kind: "phase".to_string(),
@@ -16811,12 +16987,14 @@ async fn heartbeat_once(payload: &LaunchPayload) -> anyhow::Result<()> {
     };
     let client = crate::coord_http::coord_client()
         .ok_or_else(|| anyhow::anyhow!("no shared coord client"))?;
-    let resp =
-        crate::auth::attach_device_auth_for(client.post(format!("{base}/claims/heartbeat")), scope)
-            .timeout(Duration::from_secs(5))
-            .json(&body)
-            .send()
-            .await?;
+    let resp = crate::claim_auth::attach_claim_auth(
+        client.post(format!("{base}/claims/heartbeat")),
+        scope,
+    )
+    .timeout(Duration::from_secs(5))
+    .json(&body)
+    .send()
+    .await?;
     if !resp.status().is_success() {
         return Err(anyhow::anyhow!(
             "claims heartbeat returned {}",
@@ -19334,6 +19512,166 @@ mod tests {
             secrets: Default::default(),
             launch: LaunchFrame::default(),
         }
+    }
+
+    /// Round-4 review W1: a DRAIN deferral at the condition check's pre-claim
+    /// arm drives the run row terminal through the reporter — coord recorded the
+    /// run `running` before publishing the frame and nothing ages it out — while
+    /// a registry veto reports nothing.
+    #[tokio::test]
+    async fn a_drain_deferred_condition_check_reports_its_run_and_a_veto_does_not() {
+        let payload = condition_payload(None, String::new());
+        let mut reports: Vec<(String, String)> = Vec::new();
+        for decision in [
+            crate::agent_authorization::SpawnDecision::DeferredByDrain {
+                reason: "coord has drained this device".to_string(),
+                class: crate::coord_drain_state::DeferClass::Drained,
+            },
+            crate::agent_authorization::SpawnDecision::Deny {
+                reason: "agent disabled".to_string(),
+            },
+        ] {
+            settle_refused_condition_run(&payload, &decision, |p, summary| {
+                reports.push((p.run_id.clone(), summary));
+                async {}
+            })
+            .await;
+        }
+        assert_eq!(
+            reports.len(),
+            1,
+            "only the drain deferral reports: {reports:?}"
+        );
+        let (run_id, summary) = &reports[0];
+        assert_eq!(run_id, &payload.run_id);
+        assert!(summary.starts_with("deferred_by_drain: "), "{summary}");
+        assert!(summary.contains("(device_drained)"), "{summary}");
+    }
+
+    /// Round-5 review nit 2: at boot the drain reads `Unknown` until its first
+    /// read lands. The condition check authorizes only after that read, so a
+    /// frame delivered at boot is judged against the real state and reports
+    /// nothing; judged before it, the same frame would be deferred and its run
+    /// reported `error`.
+    #[tokio::test]
+    async fn a_condition_check_at_boot_is_judged_after_the_drain_boot_read() {
+        use crate::coord_drain_state::{CoordDrainState, SpawnOrigin};
+        let boot = || CoordDrainState::Unknown {
+            since: chrono::Utc::now(),
+            cause: "coord drain state not read yet".to_string(),
+        };
+        let state = std::sync::Mutex::new(boot());
+        let admission = crate::agent_authorization::DrainAdmission::work(
+            SpawnOrigin::CoordDispatch,
+            "condition_run:018f0000-0000-7000-8000-000000000000",
+        );
+        // The drain half of `authorize_spawn`, over the injected state as it
+        // stands when the authorization runs.
+        let authorize = || {
+            let decision =
+                crate::agent_authorization::decide_drain(&state.lock().expect("state"), &admission)
+                    .unwrap_or(crate::agent_authorization::SpawnDecision::Allow);
+            async move { decision }
+        };
+        let payload = condition_payload(None, String::new());
+        let mut reports: Vec<String> = Vec::new();
+
+        // The boot read lands (the device is not drained) before the authorization.
+        let authz = authorize_condition_check(
+            || {
+                *state.lock().expect("state") = CoordDrainState::Clear;
+                async {}
+            },
+            authorize,
+        )
+        .await;
+        assert!(
+            authz.allows_spawn(),
+            "judged after the boot read: {authz:?}"
+        );
+        settle_refused_condition_run(&payload, &authz, |_, summary| {
+            reports.push(summary);
+            async {}
+        })
+        .await;
+        assert!(reports.is_empty(), "nothing to report: {reports:?}");
+
+        // Judged against the not-yet-read state instead, it would be reported.
+        *state.lock().expect("state") = boot();
+        let early = authorize_condition_check(|| async {}, authorize).await;
+        assert_eq!(
+            early.drain_class(),
+            Some(crate::coord_drain_state::DeferClass::Unknown)
+        );
+        settle_refused_condition_run(&payload, &early, |_, summary| {
+            reports.push(summary);
+            async {}
+        })
+        .await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains("(drain_unreadable)"), "{reports:?}");
+    }
+
+    /// Source pin for the production wiring behind the test above. That test
+    /// drives `authorize_condition_check` with injected closures, so it would
+    /// stay green if `run_condition_check_terminal` stopped waiting for the
+    /// drain's boot read (for example, an empty `await_boot` closure) or
+    /// authorized before calling the helper. This pins the real call site: the
+    /// first closure waits on `coord_drain_state::await_boot_read`, the second
+    /// calls `authorize_spawn`, and nothing in the function authorizes before
+    /// that call (runner-spawn-bursts Phase 2 "known limits", #2467 / #3514).
+    #[test]
+    fn the_condition_check_waits_for_the_drain_boot_read_before_it_authorizes() {
+        let prod = replay_prod_source();
+        let body = replay_prod_fn_body(prod, "async fn run_condition_check_terminal(");
+        // Code only: the body carries long comments that cite fns with parens,
+        // and a comment must neither satisfy nor trip a pin.
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+
+        let (before_call, from_call) = code
+            .split_once("let authz = authorize_condition_check(")
+            .expect("run_condition_check_terminal authorizes through authorize_condition_check");
+        // The statement's own `.await;` at its indentation, so an `.await` inside
+        // a closure does not cut the call short.
+        let (call, after_call) = from_call
+            .split_once("\n    .await;\n")
+            .expect("the authorize_condition_check call is awaited as one statement");
+
+        let first_arg = call.trim_start();
+        assert!(
+            first_arg
+                .starts_with("|| crate::coord_drain_state::await_boot_read(Duration::from_secs("),
+            "the FIRST closure is exactly the bounded boot-read wait, returned to be \
+             awaited: {call}"
+        );
+        assert!(
+            call.contains("crate::agent_authorization::authorize_spawn("),
+            "the second closure authorizes the spawn: {call}"
+        );
+
+        for early in ["authorize_spawn(", "decide_drain(", "await_boot_read("] {
+            assert!(
+                !before_call.contains(early),
+                "nothing before the authorize_condition_check call may run `{early}`: \
+                 the authorization must be judged after the boot read"
+            );
+        }
+        assert_eq!(
+            code.matches("authorize_spawn(").count(),
+            1,
+            "the only authorization in run_condition_check_terminal is the one the \
+             boot read precedes"
+        );
+        assert!(
+            after_call
+                .trim_start()
+                .starts_with("if !authz.allows_spawn()"),
+            "the spawn is gated on that authorization's verdict, right after it"
+        );
     }
 
     /// The rung that exists today: coord ships the token only inside the
@@ -32515,6 +32853,69 @@ mod continuation_consume_arming {
             hits.load(Ordering::SeqCst),
             1,
             "the unanswered outcome is held once, not posted twice"
+        );
+    }
+}
+
+/// Plan `2026-11-05-a-spawn-takes-its-own-account-pick-not-the-shared-resolved-dir`
+/// Phase 2: the account seam `spawn_claude_child` (and the terminal spawn
+/// paths) take their account from.
+#[cfg(test)]
+mod spawn_account_tests {
+    use crate::ai_provider::config::test_support::dir_with_live_credentials;
+    use crate::ai_provider::config::ResolvedConfigDirRestore;
+    use crate::ai_provider::{set_resolved_config_dir, AccountChoice, ClaudeConfigDirSource};
+    use crate::settings::AccountSelectionMode;
+
+    /// **A spawn with no pin runs under its OWN pick.** A sibling's draw lands
+    /// in `RESOLVED_CONFIG_DIR` between this spawn's pick and its resolution
+    /// (the interleaving that concentrated a burst on one account); the spawn
+    /// still resolves to its own draw, reports `picked_for_this_spawn`, and
+    /// records no pin. A caller's pin takes no pick and is recorded as the pin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unpinned_spawn_resolves_its_own_pick_not_the_global() {
+        let _amb = crate::test_env::isolated_ambient();
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(Some(
+            AccountSelectionMode::WeightedRandom,
+        ));
+        let (_mine_guard, mine) = dir_with_live_credentials();
+        let (_sibling_guard, sibling) = dir_with_live_credentials();
+        let _restore = ResolvedConfigDirRestore::capture();
+
+        let drawn = mine.clone();
+        let raced = sibling.clone();
+        let own = super::resolve_account_for_spawn_with(None, move || {
+            set_resolved_config_dir(Some(drawn.clone()));
+            set_resolved_config_dir(Some(raced));
+            Some(drawn)
+        })
+        .await;
+        assert_eq!(own.dir.as_deref(), Some(mine.as_str()));
+        assert_eq!(own.source, ClaudeConfigDirSource::PickedForThisSpawn);
+        assert_eq!(own.choice.as_ref().and_then(AccountChoice::pin), None);
+
+        // A flag, not a panic: a panicking pick surfaces as a JoinError that the
+        // resolver's fallback absorbs by resolving the pin alone, so a panic here
+        // could never fail the test.
+        let picked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let picked_in_pick = picked.clone();
+        let pinned = super::resolve_account_for_spawn_with(
+            Some(AccountChoice::Pinned(sibling.clone())),
+            move || {
+                picked_in_pick.store(true, std::sync::atomic::Ordering::SeqCst);
+                None
+            },
+        )
+        .await;
+        assert!(
+            !picked.load(std::sync::atomic::Ordering::SeqCst),
+            "a pinned spawn must not take a pick"
+        );
+        assert_eq!(pinned.dir.as_deref(), Some(sibling.as_str()));
+        assert_eq!(pinned.source, ClaudeConfigDirSource::RequestOverride);
+        assert_eq!(
+            pinned.choice.as_ref().and_then(AccountChoice::pin),
+            Some(sibling.as_str())
         );
     }
 }

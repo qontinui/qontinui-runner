@@ -419,6 +419,7 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/terminal/LaunchMenu.tsx",
   "components/terminal/OutputSearchBar.tsx",
   "components/terminal/PromptModal.tsx",
+  "components/terminal/ResumeLiveDialog.tsx",
   "components/terminal/SessionCloseDialog.tsx",
   "components/terminal/SessionGroupHeader.tsx",
   "components/terminal/SessionGroupSuggestionsDialog.tsx",

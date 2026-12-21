@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import {
-  extractLiveSessionsStrict,
+  extractLiveSessionsWithCompleteness,
   liveRegistryBySessionId,
   registryNamesBySessionId,
   type LiveRegistryEntry,
@@ -31,13 +31,17 @@ const REGISTRY_POLL_MS = 30_000;
  * One read of the registry, as every consumer sees it.
  *
  * `read` is `pending` until the first answer and `failed` when the last read
- * errored or returned a payload whose shape was not understood. A failed read
+ * errored or returned a payload whose shape was not understood. `partial`
+ * means the runner answered but could not see everything (a `sessions/` dir it
+ * could not list, a live pid's record it could not read): the rows it DID read
+ * are published and are live, while a session MISSING from them may still be
+ * live, so the Session Manager places a missing tab-less row `Unknown`. A failed read
  * KEEPS the last good names (a card showing its previous name beats every card
  * blanking out), but the Session Manager reads `failed` as "liveness UNKNOWN"
  * and places a tab-less row `Unknown` rather than `Not running`.
  */
 export interface LiveClaudeSessionsSnapshot {
-  read: "pending" | "ok" | "failed";
+  read: "pending" | "ok" | "partial" | "failed";
   /** `sessionId → {pid, status, runnerManaged}`, one entry per live session id. */
   bySessionId: ReadonlyMap<string, LiveRegistryEntry>;
   /** `sessionId → window name`, operator-named live sessions only. */
@@ -110,14 +114,15 @@ export async function refreshLiveClaudeSessions(): Promise<void> {
   inFlight = true;
   try {
     const res = await invoke<CommandResponse>("terminal_claude_session_list_live");
-    const sessions = res?.success ? extractLiveSessionsStrict(res.data) : null;
+    const parsed = res?.success ? extractLiveSessionsWithCompleteness(res.data) : null;
+    const sessions = parsed?.rows ?? null;
     const byId = sessions ? liveRegistryBySessionId(sessions) : null;
-    if (!sessions || !byId) {
+    if (!parsed || !sessions || !byId) {
       publish({ ...current, read: "failed" });
       return;
     }
     publish({
-      read: "ok",
+      read: parsed.partial ? "partial" : "ok",
       bySessionId: byId,
       names: registryNamesBySessionId(sessions),
       pids: new Set(sessions.map((s) => s.pid)),

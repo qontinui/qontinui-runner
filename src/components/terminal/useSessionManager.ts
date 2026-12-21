@@ -73,6 +73,7 @@ import {
   type CloseItemResult,
   type TerminalCloseOutcome,
 } from "./sessionClose";
+import type { ResumeOutcome } from "./resumeGate";
 import { useRecentlyClosed, type UseRecentlyClosedResult } from "./useRecentlyClosed";
 
 export type { SessionGroupBy } from "./sessionGrouping";
@@ -343,7 +344,16 @@ export interface UseSessionManagerParams {
   sessionsLoading: boolean;
   desktopNotify: boolean;
   onRefreshSessions: () => void;
-  onResumeSession: (session: TranscriptSession) => void;
+  /**
+   * THE click-resume funnel (`useShellIntegration().handleResumeSession`):
+   * reads liveness first, and resolves with what the resume came to. Bulk
+   * passes `{ interactive: false }`, which skips a live or unknown id instead
+   * of opening the resume-live dialog.
+   */
+  onResumeSession: (
+    session: TranscriptSession,
+    opts?: { interactive?: boolean },
+  ) => Promise<ResumeOutcome>;
   onSelectSession: (sessionId: string) => void;
   /**
    * Bring a session's open terminal tab into view. Called by `openSession`
@@ -432,7 +442,15 @@ export interface UseSessionManagerReturn {
 
   // Actions
   refresh: () => void;
-  resumeSession: (session: UnifiedSession) => void;
+  /**
+   * Resume through the click gate; `null` for a row that has nothing to
+   * resume. `{ interactive: false }` (the bulk resume) skips a live or
+   * unknown id instead of opening the resume-live dialog.
+   */
+  resumeSession: (
+    session: UnifiedSession,
+    opts?: { interactive?: boolean },
+  ) => Promise<ResumeOutcome | null>;
   viewTranscript: (session: UnifiedSession) => void;
   /**
    * The card-body click: go to the session's open terminal tab when it has a
@@ -882,17 +900,20 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   const registryFor = useCallback(
     (row: UnclassifiedSession): RegistryRead => {
-      if (liveRegistry.read !== "ok") return { kind: liveRegistry.read };
+      if (liveRegistry.read === "pending" || liveRegistry.read === "failed") {
+        return { kind: liveRegistry.read };
+      }
       // A tab-sourced row is keyed by its TAB id; its Claude session id, when
       // the tab has one, is the registry key.
       const claudeId =
         row.source === "transcript"
           ? row.sessionId
           : (tabsById.get(row.sessionId)?.claudeSessionId ?? null);
-      return {
-        kind: "ok",
-        match: claudeId ? (liveRegistry.bySessionId.get(claudeId) ?? null) : null,
-      };
+      const match = claudeId ? (liveRegistry.bySessionId.get(claudeId) ?? null) : null;
+      // A partial read proves the rows it saw live; a row it did NOT see may
+      // still be live, so its liveness is UNKNOWN rather than "not running".
+      if (!match && liveRegistry.read === "partial") return { kind: "partial" };
+      return { kind: "ok", match };
     },
     [liveRegistry, tabsById],
   );
@@ -1237,20 +1258,26 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     refreshSessionInfo();
   }, [refreshDigests, refreshSessionInfo]);
 
-  const resumeSession = useCallback((session: UnifiedSession) => {
-    // A tab-sourced row has no transcript to resume — it IS the live tab.
-    if (session.source !== "transcript") return;
-    // F1 inertness: a debug-injected fake has no real transcript on disk —
-    // resuming it would spawn a stray `claude --resume <fake-id>` against a
-    // session id that doesn't exist. No-op it.
-    if (isInjectedSession(session)) {
-      console.warn(
-        `[test-fixtures] ignoring resume on synthetic tab ${session.zoneTabId ?? session.sessionId}`,
-      );
-      return;
-    }
-    latest.current.onResumeSession(session._transcript);
-  }, []);
+  const resumeSession = useCallback(
+    async (
+      session: UnifiedSession,
+      opts?: { interactive?: boolean },
+    ): Promise<ResumeOutcome | null> => {
+      // A tab-sourced row has no transcript to resume — it IS the live tab.
+      if (session.source !== "transcript") return null;
+      // F1 inertness: a debug-injected fake has no real transcript on disk —
+      // resuming it would spawn a stray `claude --resume <fake-id>` against a
+      // session id that doesn't exist. No-op it.
+      if (isInjectedSession(session)) {
+        console.warn(
+          `[test-fixtures] ignoring resume on synthetic tab ${session.zoneTabId ?? session.sessionId}`,
+        );
+        return null;
+      }
+      return latest.current.onResumeSession(session._transcript, opts);
+    },
+    [],
+  );
 
   const viewTranscript = useCallback((session: UnifiedSession) => {
     if (session.source !== "transcript") return;

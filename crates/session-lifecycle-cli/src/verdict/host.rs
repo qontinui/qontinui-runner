@@ -1,7 +1,7 @@
 //! The real [`AtStopReads`]: the runner's GET doors, this host's `/proc`, the
 //! Claude files, and coord's device drain read. GETs only.
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -43,7 +43,12 @@ pub struct HostReads<'a> {
     /// then not this `/proc`'s, and no pid is read.
     pub same_host: Result<(), String>,
     pub home: Option<String>,
-    caps_base: OnceCell<Result<(crate::build_id::BuildMatch, crate::build_id::HostOs), String>>,
+    /// Every action the decision at hand may take, for I1's cell bit
+    /// ([`host_caps`]): the at-stop verdict's close and witness by default.
+    required: &'static [Admit],
+    /// The I1 build match and the runner's OS, cached until [`Self::forget_caps`].
+    caps_base:
+        RefCell<Option<Result<(crate::build_id::BuildMatch, crate::build_id::HostOs), String>>>,
 }
 
 impl<'a> HostReads<'a> {
@@ -62,27 +67,50 @@ impl<'a> HostReads<'a> {
             staged,
             same_host,
             home,
-            caps_base: OnceCell::new(),
+            required: &[Admit::Close, Admit::Witness],
+            caps_base: RefCell::new(None),
         }
     }
 
-    /// The running build's I1 match and the runner's OS, read once per run.
+    /// Ask I1 for every action in `required` (the shadow run loop's decision
+    /// may continue as well as close).
+    #[must_use]
+    pub fn with_required(mut self, required: &'static [Admit]) -> Self {
+        self.required = required;
+        self
+    }
+
+    /// Drop the cached I1 build match and runner OS: the next session read
+    /// re-reads `/health` and `/settings/device-info`. The at-stop verdict is
+    /// one pass and never calls it; the run loop calls it every tick, so a
+    /// runner rebuilt onto another build is never judged by the old one.
+    pub fn forget_caps(&self) {
+        self.caps_base.borrow_mut().take();
+    }
+
+    /// The running build's I1 match and the runner's OS, read once until
+    /// [`Self::forget_caps`].
     fn caps_base(&self) -> Result<(crate::build_id::BuildMatch, crate::build_id::HostOs), String> {
-        self.caps_base
-            .get_or_init(|| {
-                let list = Allowlist::compiled();
-                let health = self.runner.health().map_err(|e| format!("/health: {e}"))?;
-                let build = build_match(Provenance::from_health(&health).as_ref(), &list);
-                let os = self
-                    .runner
-                    .host_os()
-                    .map_err(|e| format!("/settings/device-info: {e}"))?
-                    .ok_or_else(|| {
-                        "the runner reports an OS no cell was measured on".to_string()
-                    })?;
-                Ok((build, os))
-            })
-            .clone()
+        if let Some(v) = self.caps_base.borrow().as_ref() {
+            return v.clone();
+        }
+        let v = self.read_caps_base();
+        *self.caps_base.borrow_mut() = Some(v.clone());
+        v
+    }
+
+    fn read_caps_base(
+        &self,
+    ) -> Result<(crate::build_id::BuildMatch, crate::build_id::HostOs), String> {
+        let list = Allowlist::compiled();
+        let health = self.runner.health().map_err(|e| format!("/health: {e}"))?;
+        let build = build_match(Provenance::from_health(&health).as_ref(), &list);
+        let os = self
+            .runner
+            .host_os()
+            .map_err(|e| format!("/settings/device-info: {e}"))?
+            .ok_or_else(|| "the runner reports an OS no cell was measured on".to_string())?;
+        Ok((build, os))
     }
 }
 
@@ -169,11 +197,12 @@ impl HostReads<'_> {
             launch: probe.launch,
             hosting: probe.hosting,
         };
-        // The close guard decides, and the composer witness is what G6 reads.
+        // The close guard decides, and the composer witness is what G6 reads
+        // (plus whatever `with_required` added).
         Ok(host_caps(
             &build,
             &key,
-            &[Admit::Close, Admit::Witness],
+            self.required,
             &Allowlist::compiled(),
         ))
     }

@@ -1250,6 +1250,8 @@ fn worktree_is_building(worktree: &Path, window: Duration) -> bool {
     #[cfg(target_os = "linux")]
     {
         let snap = super::cargo_locks::build_snapshot(Duration::ZERO);
+        #[cfg(test)]
+        let snap = snap.map(|s| std::sync::Arc::new(own_descendant_builds_only(&s)));
         let wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
         let owner = {
             use std::os::unix::fs::MetadataExt;
@@ -1267,6 +1269,54 @@ fn worktree_is_building(worktree: &Path, window: Duration) -> bool {
     path_recently_touched(&target, window)
         || path_recently_touched(&worktree.join("node_modules"), window)
         || path_recently_touched(worktree, window)
+}
+
+/// Test builds only: narrow a live build snapshot to the builds THIS test
+/// process spawned (its descendants), with no foreign uids.
+///
+/// `build_snapshot` reads the host's real `/proc/locks`. On a shared CI host
+/// (the org pool, where other runner registrations compile concurrently) a
+/// cargo of another job whose cwd this uid cannot read lands in the snapshot as
+/// an unattributable build (`build_dir: None`) or a foreign uid, and G6 then
+/// reads EVERY tempdir as building. That made the "not building" tests
+/// host-dependent: they went red on nawa-org-24 and green on the dedicated
+/// `qontinui-runner-ci` pool. A test's own fake builds
+/// (`cargo_locks::tests::spawn_fake_build`) are children of the test process,
+/// so the attribution logic they exercise is unchanged. The snapshot being
+/// unreadable (`None`) is kept as is.
+#[cfg(all(test, target_os = "linux"))]
+fn own_descendant_builds_only(
+    s: &super::cargo_locks::BuildSnapshot,
+) -> super::cargo_locks::BuildSnapshot {
+    let me = std::process::id();
+    let descends_from_me = |mut pid: u32| {
+        // Bounded walk up the ppid chain; an unreadable link is not ours.
+        for _ in 0..64 {
+            if pid == me {
+                return true;
+            }
+            if pid <= 1 {
+                return false;
+            }
+            match std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| super::cargo_locks::ppid_from_stat(&stat))
+            {
+                Some(parent) => pid = parent,
+                None => return false,
+            }
+        }
+        false
+    };
+    super::cargo_locks::BuildSnapshot {
+        procs: s
+            .procs
+            .iter()
+            .filter(|p| descends_from_me(p.pid))
+            .cloned()
+            .collect(),
+        foreign_unattributable_uids: Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------

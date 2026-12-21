@@ -51,7 +51,7 @@
 //! after `spawn()` returns), and git2's own time (a declined question's CLI
 //! fallback excluded). Run with `--nocapture` to see the table.
 
-use super::tests::{checkout_with_bundle, git, line_for};
+use super::tests::{checkout_with_bundle, git, line_for, TEST_PROBE_BUDGET};
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -442,9 +442,6 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
     },
 ];
 
-/// Ample for every fixture, so no CLI answer is a deadline UNKNOWN.
-const PARITY_BUDGET: Duration = Duration::from_secs(120);
-
 /// The tokens D1 compares.
 const TOKENS: [&str; 3] = ["checkout", "bundle", "cwd"];
 
@@ -482,8 +479,8 @@ fn cli_env(extra: &[(&str, &str)]) -> Env {
 fn parity_git(env: &Env) -> Git<'static> {
     Git::until(
         OsStr::new("git"),
-        PARITY_BUDGET,
-        Instant::now() + PARITY_BUDGET,
+        TEST_PROBE_BUDGET,
+        Instant::now() + TEST_PROBE_BUDGET,
         std::process::Command::spawn,
     )
     .with_env(env.clone())

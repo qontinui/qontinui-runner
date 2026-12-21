@@ -74,6 +74,7 @@ describe("location axis — every value", () => {
     ["not-running", {}],
     ["unknown", { registry: { kind: "failed" } }],
     ["unknown", { registry: { kind: "pending" } }],
+    ["unknown", { registry: { kind: "partial" } }],
     ["unknown", { externalScan: "degraded" }],
     ["unknown", { externalScan: "pending" }],
   ];

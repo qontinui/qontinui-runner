@@ -197,7 +197,7 @@ async function mount(
       sessionsLoading: false,
       desktopNotify: false,
       onRefreshSessions: () => {},
-      onResumeSession: () => {},
+      onResumeSession: async () => "resumed",
       onSelectSession: () => {},
       onFocusSessionTab: () => {},
       visibleTabIds: visible,

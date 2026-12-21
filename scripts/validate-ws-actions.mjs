@@ -31,11 +31,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const repoRoot = resolve(__dirname, "..", "..");
+// This checkout, whatever its directory is named, and the directory holding
+// it, where the ui-bridge sibling is checked out (`$GITHUB_WORKSPACE/..` in CI).
+const runnerRoot = resolve(__dirname, "..");
+const repoRoot = resolve(runnerRoot, "..");
 
 const sdkClientPath = resolve(
-  repoRoot,
-  "qontinui-runner",
+  runnerRoot,
   "src-tauri",
   "src",
   "mcp",
@@ -97,18 +99,104 @@ export function extractRunnerActions(src) {
 //   relayWithFallback('<name>'[, ...])
 //   liveRelayRead<...>('<name>'[, ...])  (reads routed like relayCommand,
 //     answered by `liveRead`; ui-bridge 39409c71)
+//
+// Each callee is followed directly by `(` or by a type-argument list, and the
+// type arguments may nest to any depth and span lines:
+//   relayCommand<NonNullable<StateSummary['idleSignals']>>('getIdleStatus', …)
+//   relayCommand<{
+//     observedState: { state: Record<string, unknown> | null } | null;
+//   }>('expectElement', …)
+// A `<[^>]*>` pattern stops at the first `>`, so it missed both of those (real
+// sites in relay-handlers.ts). Only expectElement dropped out of the
+// vocabulary: getIdleStatus is also called plainly there, which hid the miss.
+// `skipTypeArguments` walks the list instead. Whitespace is admitted between the list's `>` and the `(`.
+const WRAPPER_CALLEE =
+  /(?:\b(?:relayCommand|liveRelayRead|relayWithFallback)|\.queueCommand)(?=[<(])/g;
+const WRAPPER_ACTION_ARG = /\s*\(\s*['"]([A-Za-z0-9_]+)['"]/y;
+
 export function extractWrapperActions(src) {
-  const patterns = [
-    /\brelayCommand(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
-    /\bliveRelayRead(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
-    /\.queueCommand(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
-    /\brelayWithFallback(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
-  ];
   const out = new Set();
-  for (const re of patterns) {
-    for (const m of src.matchAll(re)) out.add(m[1]);
+  for (const m of src.matchAll(WRAPPER_CALLEE)) {
+    let at = m.index + m[0].length;
+    if (src[at] === "<") {
+      at = skipTypeArguments(src, at);
+      if (at < 0) continue;
+    }
+    WRAPPER_ACTION_ARG.lastIndex = at;
+    const arg = WRAPPER_ACTION_ARG.exec(src);
+    if (arg) out.add(arg[1]);
   }
   return out;
+}
+
+const OPENER_OF = new Map([
+  [">", "<"],
+  [")", "("],
+  ["]", "["],
+  ["}", "{"],
+]);
+
+// `src[start]` is the `<` that opens a type-argument list. Return the index
+// just past the `>` that closes it, or -1 when the `<` opens no balanced list
+// (a comparison, or an unbalanced fragment). Every bracket kind is tracked, so
+// a closer that does not match the innermost opener ends the scan as -1, and
+// so does a `;` anywhere but inside an object type's `{ … }`, which is where a
+// statement would end. `=>` is an arrow: its `>` closes nothing. String
+// literals (a type may be `'a>b'`) and comments are skipped whole. Not handled:
+// a template literal type whose `${…}` holds another backtick.
+function skipTypeArguments(src, start) {
+  const open = [];
+  let i = start;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "'" || c === '"' || c === "`") {
+      i = skipQuoted(src, i);
+      if (i < 0) return -1;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "/") {
+      const eol = src.indexOf("\n", i);
+      if (eol < 0) return -1;
+      i = eol + 1;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end < 0) return -1;
+      i = end + 2;
+      continue;
+    }
+    if (c === "=" && src[i + 1] === ">") {
+      i += 2;
+      continue;
+    }
+    if (c === "<" || c === "(" || c === "[" || c === "{") {
+      open.push(c);
+    } else if (OPENER_OF.has(c)) {
+      if (open.pop() !== OPENER_OF.get(c)) return -1;
+      if (open.length === 0) return i + 1;
+    } else if (c === ";" && open[open.length - 1] !== "{") {
+      return -1;
+    }
+    i++;
+  }
+  return -1;
+}
+
+// `src[start]` opens a string literal; return the index just past its close,
+// or -1 if it never closes (a '…' or "…" literal also ends at a newline).
+function skipQuoted(src, start) {
+  const quote = src[start];
+  for (let i = start + 1; i < src.length; i++) {
+    if (src[i] === "\\") {
+      i++;
+    } else if (src[i] === quote) {
+      return i + 1;
+    } else if (src[i] === "\n" && quote !== "`") {
+      return -1;
+    }
+  }
+  return -1;
 }
 
 // Build an (action, method, path, handler, description) table from
