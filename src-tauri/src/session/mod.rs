@@ -885,8 +885,10 @@ pub enum NewSessionTenant {
     /// stamped, never the default — but it is NOT a standing answer, so the AI
     /// registrar does not record it: a later reader (the session's federation
     /// at spawn) asks again. A TERMINAL's registry intent is different: the
-    /// create door stamps it (no tenant) onto the pane's coord row for that
-    /// row's life, and nothing re-decides it later (a resume of the same row
+    /// create door stamps it (no tenant) onto the pane's coord row, and a FRESH
+    /// create's row is then re-decided in the background
+    /// (`commands::terminal::coord_wiring::spawn_tenant_redecision`), which
+    /// posts the withheld row once a tenant reads (a resume of the same row
     /// keeps it tenant-less while the decision stays undetermined).
     Undetermined,
 }
@@ -1725,8 +1727,8 @@ impl SessionRegistry {
     /// no tenant and sends a `started` row carrying an explicit null tenant,
     /// which coord refuses — so the pane has no `coord.sessions` row, and every
     /// heartbeat, output chunk and close it emits for its life is answered
-    /// `404 session_not_found` (spaceship, 2026-12-20: 1039 heartbeats from one
-    /// gate-continuation pane in five hours). This stamps `tenant` on the live
+    /// `404 session_not_found` (one gate-continuation pane on spaceship,
+    /// 2026-12-20; coord finding topic `autodispatch`). This stamps `tenant` on the live
     /// record and records a fresh `started` row of the shape
     /// [`Self::write_external_started`] writes, under the SAME id, so the drain
     /// creates the row coord never had and the pane's later rows land on it.
@@ -1763,6 +1765,37 @@ impl SessionRegistry {
             .outbox()
             .record(self.machine_id, id, SessionEventKind::Started, payload)
             .map_err(|e| SessionError::Outbox(e.to_string()))?;
+        // The sessions lock is not held across the record, so a `close_by_id`
+        // in that window queued its `closed` row BEFORE this `started` one,
+        // and coord would create a row nothing ever closes. Re-check, and
+        // follow the `started` with a `closed` of its own when that happened.
+        let closed_at = {
+            let sessions = self.sessions.lock().expect("session registry poisoned");
+            sessions
+                .get(&id)
+                .filter(|rec| matches!(rec.state, SessionState::Closed))
+                .map(|rec| rec.closed_at)
+        };
+        if let Some(closed_at) = closed_at {
+            let payload = json!({
+                "id": id,
+                "state": SessionState::Closed.as_str(),
+                "closed_at": closed_at,
+            });
+            if let Err(e) = self.coord_sync.outbox().record(
+                self.machine_id,
+                id,
+                SessionEventKind::Closed,
+                payload,
+            ) {
+                tracing::warn!(
+                    session = %id,
+                    error = %e,
+                    "re-posted started row: the session closed meanwhile and its closed row could \
+                     not be queued after it"
+                );
+            }
+        }
         Ok(true)
     }
 
