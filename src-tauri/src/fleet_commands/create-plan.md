@@ -476,6 +476,8 @@ deviation with its reason; any `POLICY_GAP`; or `Policy review: UNKNOWN (<what f
 - Gate: <the repo's actual test/CI command, e.g. `cargo test -p qontinui-coord`>
 - Arming: <seam_class> | <what is observed to change> | <entry point the population uses>
   (or `Arming: none — <reason>`)
+- Commits to: <owner/name>[, <owner/name>…]
+  (or `Commits to: none — <reason>`)
 
 **Phase 2 — <name>**
 - ...
@@ -542,6 +544,19 @@ enters through the changed function is the dossier
 `shipped-fix-inert-on-its-population`. `/vet-plan` treats a phase without a
 parseable `Arming:` line as a **Missing** defect and writes one; a corpus
 measurement (check #75, report-only) counts how many new plans carry it.
+
+**`Commits to:` names the repos a phase commits to, and the launchers read the
+repo-intake cap for those** (`/implement-plan` Step 0.47 says when they fail
+closed to the `**Repo(s):**` line) — a phase whose whole output is a read, a
+verdict, a gate or a coord record writes `Commits to: none — <reason>`. Title each
+phase as the template does, `**Phase <id> — <name>**` or a `##`–`####` heading
+`### Phase <id> — <name>`,
+its id used by no other title, under the plan's `## Phases` heading: the parser
+fails closed on some other titles and does not see others,
+and a phase it does not see can narrow the read
+(`sweep-token-budget.py intake-repos` parses the lines, and the RESIDUE paragraph
+of its docstring says which titles leave such a phase,
+[policy: planning-and-scope/the-intake-cap-is-read-for-the-repos-a-run-commits-to]).
 
 **Every plan carries a `## Done when` section — acceptance is a served claim,
 not an attestation.** *(Plan

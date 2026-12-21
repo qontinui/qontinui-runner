@@ -434,35 +434,37 @@ curl -s -X POST $RUNNER/apps/$APP_ID/spec/author \
 ```bash
 curl -s -X POST $RUNNER/spec-check \
   -H 'Content-Type: application/json' \
-  -d '{"app_id":"<APP_ID>","spec_id":"<SPEC_SLUG>"}' \
-  | jq '.summary'
+  -d '{"appId":"<APP_ID>","pageId":"<SPEC_SLUG>"}' \
+  | jq '{resultSchemaVersion, summary}'
 ```
 
 ### 3.3 — Check acceptance criteria
 
-All three must hold before shipping:
+All four must hold before shipping:
 
 1. `summary.overallMatchRate ≥ 0.8` and `summary.matchOutcome ∈ {partial_match, full_match}`
-2. Every failing assertion's `outcome.miss.reason` is specific (`text_mismatch`, `role_mismatch`, `attribute_mismatch`, etc.) — **never `no_candidates`**. `no_candidates` means the criterion targets an element that doesn't exist on the rendered page; that's an authoring bug.
-3. The spec has **≥ 3 states**. A 1-state "page structure" spec is a stub, not coverage.
+2. Every failing assertion's `outcome.miss.reason` is specific (`text_mismatch`, `role_mismatch`, `attribute_mismatch`, etc.) — **never `no_candidates`**. `no_candidates` means the criterion targets an element that doesn't exist on the rendered page; that's an authoring bug. One exception: a `no_candidates` that lists a candidate with no `fieldDiffs` does not fail this criterion if comparing that candidate with the rendered page (3.4's note) shows it is the element you meant, rendered as the criteria say. That miss is the matcher's own disagreement, not an authoring bug: keep the assertion as written (do not delete, retarget or loosen a correct assertion to get past it) and name it in your Phase 4 report as a matcher disagreement; it still counts as not passed in criterion 1, so if such misses alone hold the match rate under 0.8, the spec does not ship and the report says why. If the comparison does not show that, it is an authoring bug like any other `no_candidates` and blocks shipping.
+3. **No assertion's `outcome.status` is `"unknown"`.** From result schema v2 on (`resultSchemaVersion` ≥ 2), spec-check prints `{"status":"unknown","code":"no_expectation"}` for an assertion whose `target.criteria` does not parse: a field of the wrong type (every criteria field is a string, `attributes` a string-to-string map), a string, number or boolean where the criteria object belongs, or an array with more than eight entries. There was nothing to judge the page against. It carries no `miss`, so criterion 2 cannot see it, and it counts as not passed in criterion 1 without naming a cause. Fix the criteria's shape; never ship an unknown. On a v1 result (`resultSchemaVersion` 1, which has no unknown verdict) the same mistake reads as a `fail` with `no_candidates` and no candidates, so check the criteria's types before you take a v1 `no_candidates` as a missing element.
+4. The spec has **≥ 3 states**. A 1-state "page structure" spec is a stub, not coverage.
 
 ### 3.4 — Debug failures
 
-For each failing assertion, read `stateResults[].assertions[].outcome.miss`:
+Each assertion's `outcome` is tagged on `status`: `pass` (with `matched`), `fail` (with `miss`), or `unknown` (with `code`). For each assertion that did not pass, read `stateResults[].assertions[].outcome`:
 
 ```bash
 curl -s -X POST $RUNNER/spec-check \
   -H 'Content-Type: application/json' \
-  -d '{"app_id":"<APP_ID>","spec_id":"<SPEC_SLUG>"}' \
-  | jq '.stateResults[].assertions[] | select(.outcome.match == false) | {id: .assertion.id, reason: .outcome.miss.reason, diffs: .outcome.miss.field_diffs}'
+  -d '{"appId":"<APP_ID>","pageId":"<SPEC_SLUG>"}' \
+  | jq '.stateResults[].assertions[] | select(.outcome.status != "pass") | {id: .assertionId, status: .outcome.status, code: .outcome.code, reason: .outcome.miss.reason, candidates: .outcome.miss.candidates}'
 ```
 
-The `field_diffs` array tells you which field disagreed and what the live value is.
+A `fail` prints its `reason` and `candidates` (`null` when nothing scored above the floor, the usual `no_candidates`. A `no_candidates` that lists a candidate with no `fieldDiffs` means the matcher's two phases disagreed about that element, and it says nothing either way about whether the element is the one you meant: compare the listed candidate with the rendered page before you retarget or delete the assertion), with a null `code`; an `unknown` prints its `code`, with a null `reason`. Each candidate's `fieldDiffs` array tells you which field disagreed and what the live value is.
 
 **Fix strategies:**
-- `field_diffs[].field == "text"` with a close `actual` → match the criterion to what's rendered
-- `field_diffs[].field == "role"` with a sensible alternative → switch role (often heading ↔ paragraph for `<p>`)
-- `no_candidates` → element doesn't exist; delete the assertion or target a real element nearby
+- `fieldDiffs[].field == "text"` with a close `actual` → match the criterion to what's rendered
+- `fieldDiffs[].field == "role"` with a sensible alternative → switch role (often heading ↔ paragraph for `<p>`)
+- `no_candidates` with no candidates → first rule out two criteria mistakes that read as this same miss: criteria written as an array of one to eight entries, which parse positionally (`["Save"]` is `role: "Save"`) and usually match nothing; and, on a v1 result (`resultSchemaVersion` 1), criteria that do not parse (criterion 3's list: a field of the wrong type, a string, number or boolean where the criteria object belongs, or an array with more than eight entries). Repair either as the `status: "unknown"` bullet below says: write the criteria as an object under the keys you meant (an array's positions are not keys you chose), keep each key you did name and correct its value; never delete the assertion or drop a key. Otherwise the element doesn't exist: delete the assertion or target a real element nearby. With a listed candidate and no `fieldDiffs`, read 3.4's note first
+- `status: "unknown"`, `code: "no_expectation"` → the criteria did not parse; keep the key and correct its value's type (`"role": "button"`, not `"role": 42` or `"text": ["Save"]`). Do not rename or drop the key instead: an unrecognised criteria key is silently ignored, not reported, so the criteria then parses with that field unconstrained, and one whose every key is unrecognised matches any element. A `null` field value is the same as dropping the key, and a `null` or `[]` criteria matches any element; none of them reads as unknown. Write criteria as an object: an array is read positionally in field order, so `["Save"]` means `role: "Save"`
 - Persistent `text_mismatch` after two tries → fall back to `id`
 
 ### 3.5 — Iterate
@@ -502,7 +504,7 @@ No AI/Claude attribution in commit messages.
 - Don't author criteria you haven't validated against a real snapshot.
 - Don't pad assertion counts — 5 high-quality ≫ 20 brittle.
 - Don't use `accessible_name` for visible text when `el.label` differs from `el.state.textContent` — known footgun.
-- Don't ignore `no_candidates` by lowering thresholds. Fix or delete the assertion.
+- Don't ignore `no_candidates` by lowering thresholds. Fix or delete the assertion — except criterion 2's confirmed matcher disagreement, whose assertion stays as written, and criteria written as an array or, on v1, criteria that do not parse (3.4), which are repaired, never deleted.
 - Don't guess at page structure without taking a snapshot first.
 - Don't write assertions about live data (row counts, specific names, user emails).
 - Don't use the legacy `requiredElements` / `groups` shape — use `states[].assertions[]`.

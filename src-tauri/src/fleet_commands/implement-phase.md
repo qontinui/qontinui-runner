@@ -30,14 +30,28 @@ does, before it publishes or writes anything (plan
 Phase 3).
 
 - **Skip it** when this run is one of `/implement-plan`'s phase agents — its
-  Step 0.47 already read every repo, and a hold read now would stop a phase of a
-  plan that already holds its reserve. You know you are when your prompt carries
+  Step 0.47 already read the repo intake for the run, and a hold read now would
+  stop a phase of a plan that already holds its reserve. You know you are when your prompt carries
   `/implement-plan` Step 1's line `/implement-plan launched you; its Step 0.47
-  already read the repo intake (…)`. Skip it too when there is no parent plan or its header has no
-  `**Repo(s):**` line. Either way record `repo_intake: not read (<which>)` in the
-  Part 3 report.
+  already read the repo intake (…)`. Skip it too when there is no parent plan, or its header has no
+  `**Repo(s):**` line and `sweep-token-budget.py intake-repos --plan <the parent plan> --phase <N>`
+  names no repo, neither in `repos=` on `basis=declared` nor in `declared=` on any
+  other basis. Either way record
+  `repo_intake: not read (<which>)` in the Part 3 report.
 - **Otherwise run `/implement-plan` Step 0.47 as written** — the exemption arm,
-  the per-repo `sweep-token-budget.py decide --repo <r>` read (the same command
+  then `sweep-token-budget.py intake-repos --plan <the parent plan> --phase <N>`
+  to choose the repos to read: phase N's `Commits to:` repos on `basis=declared`
+  (`repos=none` reads none), the `**Repo(s):**` line and the answer's `declared=`
+  repos on any other basis, Step
+  0.47's by-eye arm (phase N's `Commits to:` line read with the same grammar, the
+  `**Repo(s):**` line too on any doubt, Step 0.47's doubt cases included, and
+  there every repo phase N's lines name) when there is no `INTAKE_REPOS` line,
+  and a
+  declared `UNKNOWN repo_not_authority` repo voiding the narrowing
+  [policy: planning-and-scope/the-intake-cap-is-read-for-the-repos-a-run-commits-to];
+  each `**Repo(s):**` repo it does not read is reported as
+  `repo_intake: <repo> not read — the run commits nothing there (phase:<N>)` —
+  then the per-repo `sweep-token-budget.py decide --repo <r>` read (the same command
   line, flags included: `--work-type` is sent to coord in its session work-type
   vocabulary, so do not invent a new value), the MCP fallback
   and the verdict table — against the parent plan, with four differences. "Stop
@@ -63,8 +77,8 @@ Phase 3).
   `**Intake-exempt:**` proceeds and carries `repo_intake: <verdict> — exempt
   (<class>: <reason>)` into the Part 3 report.
 - **A run that proceeds retires the holds of its phase first.** When every
-  repo reads `LAUNCH` or `UNKNOWN` (`repo_not_authority`), or the plan is
-  Intake-exempt, run `/implement-plan` Step 0.5's
+  repo the run read reads `LAUNCH` or `UNKNOWN` (`repo_not_authority`) — a run
+  that read none counts — or the plan is Intake-exempt, run `/implement-plan` Step 0.5's
   "Retire the repo-intake holds this run supersedes"
   for phase N, by its table's `/implement-phase` column, before Part 0, and
   carry its `intake hold:` lines into the Part 3 report. Its read needs the

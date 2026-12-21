@@ -115,10 +115,19 @@ MAX_PRS = 5
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # Above coord-revive.sh's own 60 s call budget, so the door answers first.
 DOOR_TIMEOUT_S = 75
-# "You've hit your session limit · resets 5:40pm (Europe/Berlin)". A dated form
-# ("resets Oct 20, 5pm") does not match, so its reset reads UNKNOWN and the row
-# stays LIMITED.
+# "You've hit your session limit · resets 5:40pm (Europe/Berlin)": a time of day,
+# meaning the next such moment after the notice.
 RESET_RE = re.compile(r"\bresets\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b\s*(?:\(([^)]+)\))?", re.I)
+# "You've hit your weekly limit · resets Nov 4, 10pm (Europe/Berlin)": a date and
+# a time with no year. The year is the one that puts the reset after the notice.
+DATED_RESET_RE = re.compile(
+    r"\bresets\s+([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b\s*(?:\(([^)]+)\))?",
+    re.I)
+MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september",
+               "october", "november", "december")
+# No usage limit resets further out than this from its notice (the weekly one
+# is at most 7 days). A date that would is misread, and reads UNKNOWN.
+DATED_RESET_MAX = dt.timedelta(days=31)
 RESET_GRACE_MS = 2 * 60000
 # A report whose HEADLINE (its first sentence) says the assignment came out
 # with nothing owed: "No follow-up PR is needed for #1550, so I opened none and
@@ -150,29 +159,96 @@ RESET_ROUNDING = dt.timedelta(minutes=5)
 
 
 # ---------------------------------------------------------------- rules
-def limit_reset_ms(final_text, said_ms):
-    """Epoch ms at which the limit named in `final_text` (said at `said_ms`)
-    resets, or None when the reset time cannot be read."""
-    m = RESET_RE.search(final_text[-300:])
-    if not m or not said_ms:
+def _reset_zone(name):
+    """The zone a reset notice named: a ZoneInfo, False when there is none to
+    read (no zoneinfo module, or no such zone), or None when it named none
+    (the local zone then applies)."""
+    if not name:
         return None
-    h12, minute = int(m.group(1)), int(m.group(2) or 0)
+    if ZoneInfo is None:
+        return False
+    try:
+        return ZoneInfo(name.strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        return False
+
+
+def _hour24(h12, minute, ampm):
+    """The 24-hour clock hour of `h12` `ampm`, or None when it is not a time."""
     if not 1 <= h12 <= 12 or minute > 59:
         return None
-    hour = h12 % 12 + (12 if m.group(3).lower() == "pm" else 0)
-    if m.group(4):
-        if ZoneInfo is None:
-            return None
+    return h12 % 12 + (12 if ampm.lower() == "pm" else 0)
+
+
+def _month(name):
+    """1-12 for a month name or its abbreviation of 3+ letters, else None."""
+    name = name.lower()
+    return next((i for i, full in enumerate(MONTH_NAMES, 1) if full.startswith(name)), None)
+
+
+def _instant(wall, zone):
+    """Epoch seconds of the naive wall time `wall` in `zone` (None: the local
+    zone), at the offset in force AT that wall time, so a DST change between
+    the notice and the reset is counted. A wall time the clocks pass twice
+    (they go back) or skip (they go forward) has two readings; this is the
+    LATER one, so an ambiguous reset never releases a row early."""
+    def reading(fold):
+        w = wall.replace(fold=fold)
+        return (w.replace(tzinfo=zone) if zone else w.astimezone()).timestamp()
+    return max(reading(0), reading(1))
+
+
+def _first_reset_ms(walls, zone, said_ms):
+    """Epoch ms of the first of `walls` (naive, in order) not before the
+    notice, allowing for the printed time's rounding; None when none is.
+    Compared as instants, never as wall clocks, which disagree across DST."""
+    floor_s = said_ms / 1000 - RESET_ROUNDING.total_seconds()
+    for wall in walls:
+        t = _instant(wall, zone)
+        if t >= floor_s:
+            return t * 1000
+    return None
+
+
+def limit_reset_ms(final_text, said_ms):
+    """Epoch ms at which the limit named in `final_text` (said at `said_ms`)
+    resets, or None when the reset time cannot be read. The first reset
+    phrase in the tail decides, whichever form it takes: a time of day is the
+    next such moment after the notice; a date with no year is in the year that
+    puts it after the notice, and no more than DATED_RESET_MAX after it."""
+    if not said_ms:
+        return None
+    tail = final_text[-300:]
+    found = [m for m in (DATED_RESET_RE.search(tail), RESET_RE.search(tail)) if m]
+    if not found:
+        return None
+    m = min(found, key=lambda x: x.start())
+    dated = m.re is DATED_RESET_RE
+    month = _month(m.group(1)) if dated else None
+    h12, minute, ampm, zone_name = (m.group(3), m.group(4), m.group(5), m.group(6)) if dated else m.groups()
+    minute = int(minute or 0)
+    hour = _hour24(int(h12), minute, ampm)
+    zone = _reset_zone(zone_name)
+    if hour is None or zone is False or (dated and month is None):
+        return None
+    said = dt.datetime.fromtimestamp(said_ms / 1000, zone)  # the notice's wall time; zone None = local
+    # The candidates start one day (one year) BEFORE the notice's, so a printed
+    # time rounded back across midnight (New Year) is still within the rounding
+    # allowance rather than pushed a day (a year) out.
+    if not dated:
+        day = said.date()
+        return _first_reset_ms([dt.datetime.combine(day + dt.timedelta(days=k), dt.time(hour, minute))
+                                for k in (-1, 0, 1)], zone, said_ms)
+    walls = []
+    for year in (said.year - 1, said.year, said.year + 1):
         try:
-            said = dt.datetime.fromtimestamp(said_ms / 1000, ZoneInfo(m.group(4).strip()))
-        except (ZoneInfoNotFoundError, ValueError):
-            return None
-    else:
-        said = dt.datetime.fromtimestamp(said_ms / 1000).astimezone()  # the local offset AT said_ms
-    reset = said.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if reset < said - RESET_ROUNDING:
-        reset += dt.timedelta(days=1)
-    return reset.timestamp() * 1000
+            walls.append(dt.datetime(year, month, int(m.group(2)), hour, minute))
+        except ValueError:  # Feb 30, or Feb 29 off a leap year
+            continue
+    reset = _first_reset_ms(walls, zone, said_ms)
+    if reset is None or reset - said_ms > DATED_RESET_MAX.total_seconds() * 1000:
+        return None
+    return reset
 
 
 def completion(verdict, tx):
@@ -364,7 +440,9 @@ def judge(verdict, reasons, facts, tx, now_ms, cooldown_h, include_complete=Fals
                                                    "left to triage's limit step, which answers the menu, whatever the reset")]
         if tx is None:
             return "LIMITED", reasons + [cfs.coded("limited.transcript_unreadable", "transcript unreadable at re-check")]
-        reset = limit_reset_ms(tx["final_text"], tx["last_asst"])
+        # When the notice was written: a later tool-only turn moves last_asst
+        # but not the final text.
+        reset = limit_reset_ms(tx["final_text"], tx.get("final_text_at") or tx["last_asst"])
         if reset is None:
             return "LIMITED", reasons + [cfs.coded("limited.reset_unreadable", "reset time unreadable")]
         if now_ms < reset + RESET_GRACE_MS:
@@ -1366,7 +1444,63 @@ def selftest():
         ("You've hit your session limit · resets 12pm (Europe/Berlin)", berlin_1700, 19 * 60),
         ("You've hit your session limit · resets 4:58pm (Europe/Berlin)", berlin_1700, -2),  # rounded
         ("You've hit your session limit · resets 13pm (Europe/Berlin)", berlin_1700, None),
-        ("You've hit your weekly limit · resets Oct 20, 5pm (Europe/Berlin)", berlin_1700, None),
+        # A dated reset (the weekly limit): the year that puts it after the notice.
+        ("You've hit your weekly limit · resets Oct 20, 5pm (Europe/Berlin)", berlin_1700, 2 * 1440),
+        ("You've hit your weekly limit · resets Oct 20, 5:30pm (Europe/Berlin)", berlin_1700, 2 * 1440 + 30),
+        # Across the 2026-10-25 DST change: the offset at the reset, one hour more.
+        ("You've hit your weekly limit · resets Oct 25, 5pm (Europe/Berlin)", berlin_1700, 7 * 1440 + 60),
+        ("You've hit your weekly limit · resets Oct 18, 4:58pm (Europe/Berlin)", berlin_1700, -2),  # rounded
+        ("You've hit your weekly limit · resets October 19, 9am (Europe/Berlin)", berlin_1700, 16 * 60),
+        ("You've hit your weekly limit · resets Oct 19 at 9am (Europe/Berlin)", berlin_1700, 16 * 60),
+        # Past the notice by more than the rounding: next year, too far out to be a limit.
+        ("You've hit your weekly limit · resets Oct 17, 5pm (Europe/Berlin)", berlin_1700, None),
+        ("You've hit your weekly limit · resets Feb 30, 5pm (Europe/Berlin)", berlin_1700, None),
+        ("You've hit your weekly limit · resets Foo 20, 5pm (Europe/Berlin)", berlin_1700, None),
+        ("You've hit your weekly limit · resets Ma 20, 5pm (Europe/Berlin)", berlin_1700, None),
+        ("You've hit your weekly limit · resets Oct 20, 13pm (Europe/Berlin)", berlin_1700, None),
+        ("You've hit your weekly limit · resets Oct 20, 5pm (Not/AZone)", berlin_1700, None),
+        # Over a year boundary: a notice on Dec 30 resetting on Jan 2.
+        ("You've hit your weekly limit · resets Jan 2, 9am (UTC)",
+         dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc).timestamp() * 1000, 2 * 1440 + 21 * 60),
+        # Two letters is no month: noticed in March, "Ma 20" read as March 20
+        # would be two days out, so a minimum below three letters goes red here.
+        ("You've hit your weekly limit · resets Ma 20, 5pm (Europe/Berlin)",
+         dt.datetime(2026, 3, 18, 17, 0, tzinfo=dt.timezone(dt.timedelta(hours=1))).timestamp() * 1000, None),
+        # The night the clocks go back: 2:55am happens twice (00:55Z, then
+        # 01:55Z). Noticed at 01:58Z, the later instant is 3 minutes back.
+        ("You've hit your weekly limit · resets Oct 25, 2:55am (Europe/Berlin)",
+         dt.datetime(2026, 10, 25, 1, 58, tzinfo=dt.timezone.utc).timestamp() * 1000, -3),
+        # Noticed at 02:30 on the FIRST pass (00:30Z), "2:20am" next comes on the
+        # second pass (01:20Z), 50 minutes on. A wall-clock comparison reads
+        # 02:20 < 02:30 and pushes it a year out, to UNKNOWN.
+        ("You've hit your weekly limit · resets Oct 25, 2:20am (Europe/Berlin)",
+         dt.datetime(2026, 10, 25, 0, 30, tzinfo=dt.timezone.utc).timestamp() * 1000, 50),
+        # The same two DST rules hold for a time of day. Noticed at 22:00 CEST
+        # the evening before, "2am" is the second pass (01:00Z), 5 hours on...
+        ("You've hit your session limit · resets 2am (Europe/Berlin)",
+         dt.datetime(2026, 10, 24, 20, 0, tzinfo=dt.timezone.utc).timestamp() * 1000, 5 * 60),
+        # ...and noticed on the first pass at 02:30 CEST, "2:20am" is 50 minutes on, not a day.
+        ("You've hit your session limit · resets 2:20am (Europe/Berlin)",
+         dt.datetime(2026, 10, 25, 0, 30, tzinfo=dt.timezone.utc).timestamp() * 1000, 50),
+        # Clocks forward, time of day: noticed 23:00 CET on 2026-03-28, "2:30am"
+        # (a wall time Berlin skips) is the later reading, 01:30Z, 3.5 hours on.
+        ("You've hit your session limit · resets 2:30am (Europe/Berlin)",
+         dt.datetime(2026, 3, 28, 22, 0, tzinfo=dt.timezone.utc).timestamp() * 1000, 3 * 60 + 30),
+        # A wall time the clocks skip (2026-03-29 02:00 -> 03:00 in Berlin) is
+        # the later reading, 01:30Z: 9.5 hours after a 16:00Z notice.
+        ("You've hit your weekly limit · resets Mar 29, 2:30am (Europe/Berlin)",
+         dt.datetime(2026, 3, 28, 16, 0, tzinfo=dt.timezone.utc).timestamp() * 1000, 9 * 60 + 30),
+        # A time printed rounded back across midnight / New Year is minutes ago, not a day / year out.
+        ("You've hit your session limit · resets 11:59pm (UTC)",
+         dt.datetime(2026, 11, 8, 0, 2, tzinfo=dt.timezone.utc).timestamp() * 1000, -3),
+        ("You've hit your weekly limit · resets Dec 31, 11:59pm (UTC)",
+         dt.datetime(2027, 1, 1, 0, 2, tzinfo=dt.timezone.utc).timestamp() * 1000, -3),
+        # The first reset phrase in the tail decides, whichever form it takes.
+        ("You've hit your session limit · resets 5:40pm (Europe/Berlin). Weekly: resets Nov 30, 5pm",
+         berlin_1700, 40),
+        ("You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage"
+         "?from=cc_cli_limit_message · your weekly limit resets Oct 20, 5pm (Europe/Berlin)", berlin_1700, 2 * 1440),
+        ("You've hit your 5-hour limit · resets 6pm (Europe/Berlin)", berlin_1700, 60),
         ("You've hit your session limit · resets 5:40pm (Not/AZone)", berlin_1700, None),
         ("You've hit your session limit", berlin_1700, None),
     ]
@@ -1383,6 +1517,36 @@ def selftest():
             want_min = None
         if got_min != want_min:
             bad.append(f"limit_reset_ms({text!r}) = {got_min}m after, want {want_min}")
+    # A reset that names no zone is read in the local zone, with the offset AT
+    # the reset: across the 2026-10-25 DST change that is an hour more. POSIX
+    # only, because the local zone is switched with TZ + tzset, and only where
+    # the C library has the zone (Python's zoneinfo may come from pip tzdata,
+    # which libc does not read; without it TZ=Europe/Berlin silently means UTC).
+    local_zone_cases = "local-zone cases SKIPPED (no time.tzset: Windows)"
+    if hasattr(time, "tzset"):
+        saved_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Berlin"
+        time.tzset()
+        try:
+            local_zone_cases = "local-zone cases SKIPPED (the C library has no Europe/Berlin)"
+            if set(time.tzname) == {"CET", "CEST"}:
+                local_zone_cases = "3 local-zone cases"
+                for text, said, want_min in [
+                        ("You've hit your weekly limit · resets Oct 25, 5pm", berlin_1700, 7 * 1440 + 60),
+                        ("You've hit your weekly limit · resets Oct 20, 5pm", berlin_1700, 2 * 1440),
+                        ("You've hit your session limit · resets 4pm",
+                         dt.datetime(2026, 10, 24, 15, 0, tzinfo=dt.timezone.utc).timestamp() * 1000, 1440)]:
+                    got = limit_reset_ms(text, said)
+                    got_min = None if got is None else round((got - said) / 60000)
+                    if got_min != want_min:
+                        bad.append(f"limit_reset_ms({text!r}) under TZ=Europe/Berlin = {got_min}m after, "
+                                   f"want {want_min}")
+        finally:
+            if saved_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = saved_tz
+            time.tzset()
     ran = "<command-message>next-move</command-message>\n<command-name>/next-move</command-name>"
     for text, want_ran, want_any in [(ran, True, True), ("/next-move", False, True),
                                      ("/next-move 3a6ed95f --regrade wait-land-x", False, True),
@@ -1420,6 +1584,12 @@ def selftest():
         # (with no zone data the reset is unreadable, so the row stays LIMITED)
         ("LIMITED", none, dict(tx, final_text="You've hit your session limit \u00b7 resets 1am (UTC)",
                                 last_asst=now - 3600000), "STOPPED" if zones else "LIMITED"),
+        # The reset is read against when the NOTICE was written. A tool-only
+        # turn 30 minutes after a 00:44:40 notice moves last_asst past 1am,
+        # which would push the reset to tomorrow's 1am and hold the row LIMITED.
+        ("LIMITED", none, dict(tx, final_text="You've hit your session limit \u00b7 resets 1am (UTC)",
+                                final_text_at=now - 3720000, last_asst=now - 1920000),
+         "STOPPED" if zones else "LIMITED"),
         ("BUSY", none, tx, "BUSY"),
         ("FINISHED", none, tx, "FINISHED"),
         ("EXITED", none, None, "EXITED"),
@@ -1555,7 +1725,9 @@ def selftest():
         if got != want or cfs.codes_of(why) != codes:
             bad.append(f"judge({verdict}, ext={ext}) = {got} codes {cfs.codes_of(why)}, want {want} {codes}")
     # The limit's reset, either side of it: only the time decides which code.
-    limit = dict(tx, final_text="You've hit your session limit · resets 5:40pm (Europe/Berlin)", last_asst=berlin_1700)
+    # The notice was written at 17:00: judge reads final_text_at, falling back to last_asst.
+    limit = dict(tx, final_text="You've hit your session limit · resets 5:40pm (Europe/Berlin)", last_asst=berlin_1700,
+                 final_text_at=berlin_1700)
     for at, want, codes in [(berlin_1700, "LIMITED", ["limited.not_reset"]),
                             (berlin_1700 + 3 * h, "STOPPED", ["limited.reset_passed"])]:
         got, why = judge("LIMITED", [], none, dict(limit, last_prompt=at - 2 * h, last_prompt_text="fix it"), at, 48)
@@ -1988,8 +2160,40 @@ def selftest():
     nudge_rec = user(ran)
     edit = asst({"type": "tool_use", "id": "t2", "name": "Edit", "input": {}})
     coord_rec = asst({"type": "tool_use", "id": "t3", "name": "mcp__coord-mcp__coord_overlord_record", "input": {}})
+    # A notice Claude Code flags as its own but that does not OPEN its text (a
+    # failed compaction prefixes one) is still a notice: recorded with its flag
+    # on the facts and on the segment, so the strike walk skips a /next-move
+    # the limit answered.
+    compaction = asst({"type": "text", "text": "Prompt is too long · automatic compaction failed: You've hit "
+                       "your weekly limit · resets Nov 4, 10pm (Europe/Berlin)"})
+    compaction["message"] = dict(compaction["message"], model="<synthetic>")
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "projects", "p"))
+        with open(os.path.join(d, "projects", "p", "s.jsonl"), "w") as f:
+            for i, e in enumerate([first, report, compaction]):
+                f.write(json.dumps(dict(e, timestamp=f"2026-10-18T10:00:{i:02d}Z")) + "\n")
+        got = cfs.transcript_facts({"configDir": d, "claudeSessionId": "s"})
+    if got["final_text_flagged"] is not True or not cfs.is_limit_notice(got["final_text"], got["final_text_flagged"]):
+        bad.append(f"a flagged compaction-failure notice: final_text_flagged={got['final_text_flagged']!r}, "
+                   f"want True and a limit notice")
+    # ...and the model quoting a notice in its own reply is neither: unflagged,
+    # not a notice, and (below) a strike when it answers a /next-move.
+    quoted = asst({"type": "text", "text": "Pushed the fix for the \"You've hit your weekly limit\" screen."})
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "projects", "p"))
+        with open(os.path.join(d, "projects", "p", "s.jsonl"), "w") as f:
+            for i, e in enumerate([first, report, quoted]):
+                f.write(json.dumps(dict(e, timestamp=f"2026-10-18T10:00:{i:02d}Z")) + "\n")
+        got = cfs.transcript_facts({"configDir": d, "claudeSessionId": "s"})
+    if got["final_text_flagged"] is not False or cfs.is_limit_notice(got["final_text"], got["final_text_flagged"]):
+        bad.append(f"a model reply quoting a notice: final_text_flagged={got['final_text_flagged']!r}, "
+                   f"want False and not a limit notice")
     for records, want in [([first, report, nudge_rec, edit, report], (1, 0)),
                           ([first, report, nudge_rec, coord_rec, report], (0, 1)),
+                          # the second /next-move was answered only by a flagged notice: not a strike
+                          ([first, report, nudge_rec, coord_rec, report, nudge_rec, compaction], (0, 1)),
+                          # a /next-move answered by the model quoting a notice IS a strike
+                          ([first, report, nudge_rec, coord_rec, quoted], (0, 1)),
                           ([first, report, nudge_rec, coord_rec, report, nudge_rec, coord_rec], (0, 2)),
                           ([first, report, nudge_rec, coord_rec, model, stdout], (0, 1))]:  # a built-in after
         with tempfile.TemporaryDirectory() as d:
@@ -2263,7 +2467,7 @@ def selftest():
     bad += fit_bad
     for b in bad:
         print("FAIL: " + b)
-    print(f"selftest: {len(cases)} reset cases, 7 prompt cases, {len(judge_cases)} judge cases, "
+    print(f"selftest: {len(cases)} reset cases + {local_zone_cases}, 7 prompt cases, {len(judge_cases)} judge cases, "
           f"{len(hold_cases)} /next-move hold cases, {len(code_cases)} reason-code cases, {len(since_cases) + 2} finish-time cases, "
           f"{len(phase6_cases)} finish-rule cases, "
           f"{len(complete_cases)} completion cases, {len(transcript_cases) + 11} transcript cases, "
