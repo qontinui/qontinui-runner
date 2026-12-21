@@ -692,7 +692,7 @@ fn spillable_texts(argv: &[String]) -> Vec<(Spillable, usize)> {
             }
         }
     }
-    out.sort_by(|x, y| y.1.cmp(&x.1));
+    out.sort_by_key(|x| std::cmp::Reverse(x.1));
     out
 }
 
