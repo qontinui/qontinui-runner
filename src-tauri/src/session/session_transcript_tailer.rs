@@ -787,6 +787,18 @@ impl SessionTranscriptTailer {
         self.registrar.live_terminal_row(session_key)
     }
 
+    /// Stamp a live pane row with its account label and nothing else (see
+    /// [`AiCoordRegistrar::stamp_live_pane_account`]). Blocking (outbox write).
+    pub(crate) fn stamp_live_pane_account(
+        &self,
+        row: Uuid,
+        tenant: crate::session::NewSessionTenant,
+        account_label: &str,
+    ) -> bool {
+        self.registrar
+            .stamp_live_pane_account(row, tenant, account_label)
+    }
+
     /// Record that the watcher SAW `session_key` and it has no binding, so the
     /// coverage report counts it in `sessions_unbound` even before it appends
     /// a byte — an idle, closed transcript is exactly the session the

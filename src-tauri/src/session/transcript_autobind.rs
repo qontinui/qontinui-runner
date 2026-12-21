@@ -56,6 +56,11 @@
 //! at DEBUG while it stands ([`note_refusal`]). Attempts are throttled per session
 //! ([`AttemptLedger`]) so a coord outage costs one bounded probe per window,
 //! not one per append.
+//!
+//! One write survives a closed gate: the ACCOUNT LABEL on a live pane's own
+//! row ([`account_stamp_due`]). It is identity, not transcript content, and
+//! without it a machine with transcript sync off has no labelled session at
+//! all, so coord's launch budget cannot attribute its live work to an account.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -297,6 +302,70 @@ fn standing_refusal(key: &str) -> Option<BindGate> {
         .and_then(|m| m.get(key).copied())
 }
 
+/// The account label each session's hosting pane row was last stamped with
+/// while transcript sync was closed: the row and its tenant at that stamp.
+static ACCOUNT_STAMPS: Mutex<Option<HashMap<String, (Uuid, NewSessionTenant)>>> = Mutex::new(None);
+
+/// While transcript sync is CLOSED, the pane row to stamp with `identity`'s
+/// account label, or `None` when there is nothing to stamp.
+///
+/// Why: a closed gate refuses the bind and everything it writes, and the bind
+/// was the only path that put an `account_label` on a terminal-hosted
+/// session's coord row. A machine whose user keeps `cloud_sync_enabled` off
+/// therefore never labelled a session, and coord's launch budget counted its
+/// live work only as `in_flight_unattributed` (spaceship 2026-12-20: 0 of 305
+/// coord rows labelled; the coverage report read
+/// `transcript_sync_permitted=Some(false)` on every one of its 1416 samples
+/// that day). The label is identity, not transcript content (see
+/// [`AiCoordRegistrar::stamp_live_pane_account`]), so it is written without
+/// the consent the transcript needs — and only onto a LIVE pane's own row
+/// ([`local_decision`]), which needs no coord lookup: a transcript no live
+/// pane hosts is left alone, as before.
+///
+/// Once per session per (row, tenant): a pane whose row or tenant changes (a
+/// re-decided tenant, a `/clear` onto another row) is stamped again. A
+/// `Refused` row has no slot to write under and is skipped. Records the stamp
+/// as it answers; the caller undoes it with [`forget_account_stamp`] when the
+/// write did not land.
+///
+/// [`AiCoordRegistrar::stamp_live_pane_account`]: crate::claude_session::coord_register::AiCoordRegistrar::stamp_live_pane_account
+pub(crate) fn account_stamp_due(
+    tailer: &SessionTranscriptTailer,
+    identity: &TranscriptIdentity,
+) -> Option<(Uuid, NewSessionTenant)> {
+    if identity.account_label.trim().is_empty() {
+        return None;
+    }
+    let Some(Decision::AdoptLivePane { row, tenant }) =
+        local_decision(tailer, &identity.claude_session_id)
+    else {
+        return None;
+    };
+    if matches!(tenant, NewSessionTenant::Refused) {
+        return None;
+    }
+    let mut g = ACCOUNT_STAMPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stamps = g.get_or_insert_with(HashMap::new);
+    if stamps.get(&identity.claude_session_id) == Some(&(row, tenant)) {
+        return None;
+    }
+    stamps.insert(identity.claude_session_id.clone(), (row, tenant));
+    Some((row, tenant))
+}
+
+/// Undo [`account_stamp_due`]'s record for `key` (its write did not land).
+fn forget_account_stamp(key: &str) {
+    if let Some(m) = ACCOUNT_STAMPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        m.remove(key);
+    }
+}
+
 /// Per-session attempt throttle.
 #[derive(Default)]
 pub struct AttemptLedger {
@@ -471,7 +540,26 @@ pub fn spawn_ensure_bound(tailer: &Arc<SessionTranscriptTailer>, path: &Path) {
     tailer.note_seen_unbound(&identity.claude_session_id);
     if !crate::egress::transcript_sync_permitted() {
         // Consent withheld (the user's toggle or the tenant switch): no coord
-        // traffic, no binding.
+        // lookup, no binding, no replay. The one write left is the account
+        // label on the hosting pane's OWN row ([`account_stamp_due`]).
+        if let Some((row, tenant)) = account_stamp_due(tailer, &identity) {
+            let (t, key, label) = (
+                tailer.clone(),
+                identity.claude_session_id.clone(),
+                identity.account_label.clone(),
+            );
+            tokio::spawn(async move {
+                let joined =
+                    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                        t.stamp_live_pane_account(row, tenant, &label)
+                    })
+                    .await;
+                if !matches!(joined, Ok(true)) {
+                    // Not written: let the next append try again.
+                    forget_account_stamp(&key);
+                }
+            });
+        }
         return;
     }
     if !LEDGER.try_begin(&identity.claude_session_id, Instant::now()) {
@@ -1439,6 +1527,136 @@ mod tests {
                 },
             )
         });
+    }
+
+    /// The `state_change` rows queued for `row`.
+    fn state_changes_for(outbox: &OutboxWriter, row: Uuid) -> Vec<serde_json::Value> {
+        outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.session_id == row && r.event_kind == "state_change")
+            .map(|r| r.payload)
+            .collect()
+    }
+
+    /// Spaceship 2026-12-20: with transcript sync closed nothing is bound, yet
+    /// the hosting pane's OWN row still gets its account label — the label
+    /// alone (no `config_dir`, no heartbeat), under the row's tenant, and only
+    /// once per (row, tenant).
+    #[test]
+    fn a_closed_gate_still_stamps_the_live_panes_row_with_its_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, r, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let path = transcript(dir.path(), &csid, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        assert_eq!(id.account_label, ".claude-paktis");
+        let (pane_row, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+        let row = Arc::new(Mutex::new(Some(pane_row)));
+        let pane_tenant = Arc::new(Mutex::new(NewSessionTenant::Stated(tenant)));
+        {
+            let (pin, csid) = (row.clone(), csid.clone());
+            r.attach_terminal_coord_lookup(move |c| {
+                (c == csid).then(|| *pin.lock().unwrap()).flatten()
+            });
+            let (row, pane_tenant) = (row.clone(), pane_tenant.clone());
+            r.attach_pane_row_tenant(move |q| {
+                (*row.lock().unwrap() == Some(q)).then(|| {
+                    crate::claude_session::pane_row_owner::PaneRowFacts {
+                        tenant: *pane_tenant.lock().unwrap(),
+                        bound_at_ms: Some(1),
+                        bind_seq: Some(1),
+                    }
+                })
+            });
+        }
+
+        let due = account_stamp_due(&t, &id);
+        assert_eq!(due, Some((pane_row, NewSessionTenant::Stated(tenant))));
+        // `registration_enabled` is a process-global env var other suites
+        // toggle under their own lock: retry briefly rather than flake.
+        let mut wrote = false;
+        for _ in 0..100 {
+            if t.stamp_live_pane_account(
+                pane_row,
+                NewSessionTenant::Stated(tenant),
+                &id.account_label,
+            ) {
+                wrote = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(wrote, "the stamp was queued");
+        let rows = state_changes_for(&outbox, pane_row);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let p = &rows[0];
+        assert_eq!(p["account_label"], ".claude-paktis");
+        assert_eq!(p["tenant_id"], serde_json::json!(tenant));
+        assert_eq!(p["no_heartbeat"], true);
+        assert!(
+            p.get("config_dir").is_none(),
+            "the local path stays gated: {p}"
+        );
+        assert!(r.session_id_for(&csid).is_none(), "nothing was bound");
+
+        // Once per (row, tenant).
+        assert_eq!(account_stamp_due(&t, &id), None, "already stamped");
+        // A re-decided tenant (runner#3751's late row) is stamped again.
+        let other = Uuid::new_v4();
+        *pane_tenant.lock().unwrap() = NewSessionTenant::Stated(other);
+        assert_eq!(
+            account_stamp_due(&t, &id),
+            Some((pane_row, NewSessionTenant::Stated(other)))
+        );
+        // A refused row has no slot: nothing is due, and nothing is written.
+        *pane_tenant.lock().unwrap() = NewSessionTenant::Refused;
+        assert_eq!(account_stamp_due(&t, &id), None);
+        assert!(!t.stamp_live_pane_account(pane_row, NewSessionTenant::Refused, ".claude-x"));
+        // No live pane hosts it: nothing is due (coord is never asked).
+        *row.lock().unwrap() = None;
+        assert_eq!(account_stamp_due(&t, &id), None);
+    }
+
+    /// End to end through the watcher's entry point: transcript sync pinned
+    /// OFF, a live pane hosting the transcript — no binding, and one
+    /// account-label row queued for the pane's row.
+    #[tokio::test]
+    async fn spawn_ensure_bound_with_sync_off_queues_only_the_account_label() {
+        use crate::egress::test_support::pin;
+        use crate::egress::{Flow, Level};
+        let _off = pin(Flow::TranscriptSync, Level::Off);
+        assert!(!crate::egress::transcript_sync_permitted());
+        let dir = tempfile::tempdir().unwrap();
+        let (t, r, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let path = transcript(dir.path(), &csid, "{\"type\":\"user\"}\n");
+        let pane_row = Uuid::new_v4();
+        host_on_live_pane_for(
+            &r,
+            &csid,
+            Arc::new(Mutex::new(Some(pane_row))),
+            NewSessionTenant::Undetermined,
+        );
+        let mut rows = Vec::new();
+        for _ in 0..200 {
+            spawn_ensure_bound(&t, &path);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rows = state_changes_for(&outbox, pane_row);
+            if !rows.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["account_label"], ".claude-paktis");
+        // An Undetermined row is sent under the device default, unstamped.
+        assert!(rows[0].get("tenant_id").is_none(), "{}", rows[0]);
+        assert!(r.session_id_for(&csid).is_none(), "nothing was bound");
+        // Later appends queue nothing more.
+        spawn_ensure_bound(&t, &path);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state_changes_for(&outbox, pane_row).len(), 1);
     }
 
     /// A resolver that counts its calls and answers `answer`, running

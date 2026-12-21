@@ -1488,6 +1488,64 @@ impl AiCoordRegistrar {
         payload
     }
 
+    /// Stamp a LIVE pane's own coord row `row` with the Claude account its
+    /// transcript lives under, WITHOUT binding anything: one `state_change`
+    /// PATCH carrying `account_label` alone (no `config_dir`, no heartbeat).
+    ///
+    /// This is the identity half of a transcript bind, for when transcript
+    /// sync is CLOSED (the user's `cloud_sync_enabled` is off, or the tenant's
+    /// `egress_transcript_sync` switch). A closed gate refuses the bind and
+    /// everything it writes, so on such a machine no pane row ever carried an
+    /// account, and coord's launch budget could count the machine's live work
+    /// only as `in_flight_unattributed` (spaceship 2026-12-20: 0 of 305 rows
+    /// labelled, `cloud_sync_enabled: false`). The label is not transcript
+    /// content: it is the config dir's basename (`.claude-gmail`), the same
+    /// name the account-usage report already sends coord for every account
+    /// whatever the gate says. The local `config_dir` path stays behind the
+    /// gate.
+    ///
+    /// `tenant` is the pane row's own (plan D3): `Stated(t)` presents `t`'s
+    /// credential slot; `Undetermined` is sent unstamped, under the device
+    /// default the row's own writes use; `Refused` writes nothing (the row has
+    /// no slot this device holds). Returns whether a row was queued. Blank
+    /// labels and a disabled registration write nothing.
+    pub(crate) fn stamp_live_pane_account(
+        &self,
+        row: Uuid,
+        tenant: NewSessionTenant,
+        account_label: &str,
+    ) -> bool {
+        if !registration_enabled() || matches!(tenant, NewSessionTenant::Refused) {
+            return false;
+        }
+        let resume = ResumeParams {
+            account_label: Some(account_label.to_string()),
+            config_dir: None,
+        };
+        let Some(mut payload) = adopted_resume_patch(row, &resume) else {
+            return false;
+        };
+        if let NewSessionTenant::Stated(t) = tenant {
+            payload["tenant_id"] = json!(t);
+        }
+        match self.inner.outbox.record(
+            self.inner.machine_id,
+            row,
+            SessionEventKind::StateChange,
+            payload,
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(
+                    "ai_coord_register: account-label write for live pane row {} failed \
+                     (best-effort): {}",
+                    row, e
+                );
+                false
+            }
+        }
+    }
+
     /// The tenant decision `session_key`'s registration recorded, if it
     /// recorded one: the stamped tenant (see [`Inner::tenants`]), else a
     /// tenant-less decision from [`Self::register_session_in`] (see
