@@ -1354,8 +1354,8 @@ mod in_process_dispatch_tests {
             vec![
                 "dismiss_recent_crash",
                 "get_access_token_for_websocket",
-                "get_coord_sync_settings",
                 "get_coord_device_token",
+                "get_coord_sync_settings",
                 "get_session_metadata_sync_settings",
                 "get_web_integration_status",
                 "redeem_pair_code",
