@@ -367,8 +367,10 @@ fn note_account_stamp(key: &str, row: Uuid, tenant: NewSessionTenant) -> bool {
 }
 
 /// Undo [`note_account_stamp`]'s record of `(row, tenant)` for `key` (its
-/// write did not land), and let the next append look again at once. A newer
-/// record for `key` is left alone.
+/// write did not land), so the next lookup past the throttle writes again. A
+/// newer record for `key` is left alone. The throttle slot is kept: a write
+/// that fails every time (registration disabled, a failing outbox) must not
+/// bring back a lookup per append.
 fn forget_account_stamp(key: &str, row: Uuid, tenant: NewSessionTenant) {
     if let Some(m) = ACCOUNT_STAMPS
         .lock()
@@ -379,7 +381,6 @@ fn forget_account_stamp(key: &str, row: Uuid, tenant: NewSessionTenant) {
             m.remove(key);
         }
     }
-    STAMP_LEDGER.forget(key);
 }
 
 /// Stamp `row` with `identity`'s account label unless that stamp is already
@@ -1026,7 +1027,31 @@ mod tests {
             // Nothing but the pane row's account label: the bind, the replay
             // and the `config_dir` stay behind the gate (multi-bound device,
             // the pane's own tenant closed).
-            let written = outbox.pending().unwrap();
+            // The stamp's write is gated on a process-global env var other
+            // suites toggle: retry the refused bind until it lands.
+            let mut written = outbox.pending().unwrap();
+            for _ in 0..100 {
+                if !written.is_empty() {
+                    break;
+                }
+                bind_one_with(
+                    &t,
+                    identity_from_path(&path).unwrap(),
+                    &path,
+                    counting_resolver(
+                        calls.clone(),
+                        RowResolution::Existing(Uuid::new_v4()),
+                        || {},
+                    ),
+                )
+                .await;
+                written = outbox.pending().unwrap();
+            }
+            assert_eq!(
+                written.len(),
+                1,
+                "{level:?}: the label row is written once: {written:?}"
+            );
             assert!(
                 written
                     .iter()
@@ -1719,6 +1744,9 @@ mod tests {
         );
         let mut rows = Vec::new();
         for _ in 0..200 {
+            // Past the throttle each time: a write `registration_enabled`
+            // refused (another suite's toggle) is retried here, not 60 s on.
+            STAMP_LEDGER.forget(&csid);
             spawn_ensure_bound(&t, &path);
             tokio::time::sleep(Duration::from_millis(10)).await;
             rows = state_changes_for(&outbox, pane_row);
@@ -1731,7 +1759,9 @@ mod tests {
         // An Undetermined row is sent under the device default, unstamped.
         assert!(rows[0].get("tenant_id").is_none(), "{}", rows[0]);
         assert!(r.session_id_for(&csid).is_none(), "nothing was bound");
-        // Later appends queue nothing more.
+        // Later appends queue nothing more, throttled or not.
+        spawn_ensure_bound(&t, &path);
+        STAMP_LEDGER.forget(&csid);
         spawn_ensure_bound(&t, &path);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(state_changes_for(&outbox, pane_row).len(), 1);
