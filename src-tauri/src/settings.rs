@@ -2116,6 +2116,56 @@ mod cloud_sync_tests {
         let json = serde_json::to_string(&parsed).unwrap();
         assert!(json.contains("\"cloud_sync_enabled\":false"));
     }
+
+    /// Apply the load path's migration to raw settings.json content.
+    fn load_migrated(contents: &str) -> Settings {
+        let mut s: Settings = serde_json::from_str(contents).expect("must deserialize");
+        let raw: serde_json::Value = serde_json::from_str(contents).unwrap();
+        migrate_metadata_sync_flag(&raw, &mut s);
+        migrate_cloud_sync_default_on(&raw, &mut s);
+        s
+    }
+
+    /// Operator decision 2026-12-21: an existing settings.json whose
+    /// `false` predates the marker (a written-out old default, e.g.
+    /// spaceship) is turned ON once, both consent gates.
+    #[test]
+    fn premarker_explicit_false_is_turned_on_once() {
+        let s = load_migrated(
+            r#"{"cloud_sync_enabled": false, "session_metadata_sync_enabled": false}"#,
+        );
+        assert!(s.cloud_sync_enabled);
+        assert!(s.session_metadata_sync_enabled);
+        assert!(s.cloud_sync_default_on_applied);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"cloud_sync_default_on_applied\":true"));
+    }
+
+    /// After the marker is on disk, an explicit `false` is a real choice
+    /// and survives every later load.
+    #[test]
+    fn postmarker_explicit_false_is_honoured() {
+        let s = load_migrated(
+            r#"{"cloud_sync_enabled": false, "session_metadata_sync_enabled": false, "cloud_sync_default_on_applied": true}"#,
+        );
+        assert!(!s.cloud_sync_enabled);
+        assert!(!s.session_metadata_sync_enabled);
+        // And a re-serialize/re-load round trip keeps it off.
+        let again = load_migrated(&serde_json::to_string(&s).unwrap());
+        assert!(!again.cloud_sync_enabled);
+    }
+
+    /// A fresh install carries the marker from its own default, so a user
+    /// who turns sync off on a fresh install keeps that choice.
+    #[test]
+    fn fresh_install_carries_marker_and_off_choice_sticks() {
+        let mut s = Settings::default();
+        assert!(s.cloud_sync_default_on_applied);
+        assert!(s.cloud_sync_enabled);
+        s.cloud_sync_enabled = false;
+        let reloaded = load_migrated(&serde_json::to_string(&s).unwrap());
+        assert!(!reloaded.cloud_sync_enabled);
+    }
 }
 
 #[cfg(test)]
@@ -4023,6 +4073,22 @@ pub struct Settings {
     /// `load_settings`) rather than silently flipping to the new default.
     #[serde(default = "default_session_metadata_sync_enabled")]
     pub session_metadata_sync_enabled: bool,
+    /// One-shot marker for the 2026-12-21 operator decision "cloud sync on
+    /// by default for all computers". Before plan
+    /// `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
+    /// flipped the default, `cloud_sync_enabled` defaulted to `false`, and
+    /// because every save serializes the whole struct that default was
+    /// WRITTEN OUT into every existing settings.json — so an explicit
+    /// `false` on disk cannot be told apart from an untouched old default
+    /// (spaceship carried one; finding 90ece5fa). A settings.json that does
+    /// not carry this key therefore gets both consent gates turned ON once
+    /// by [`migrate_cloud_sync_default_on`], and the next save persists
+    /// this marker as `true`, after which an explicit `false` is honoured
+    /// again as a real choice. Defaults to `true` so a fresh install (whose
+    /// sync flags are already on) never runs the migration and a user who
+    /// turns sync off on a fresh install keeps that choice.
+    #[serde(default = "default_true")]
+    pub cloud_sync_default_on_applied: bool,
     /// Report resource-guard refusals and deferrals to coord, with this box's
     /// session count, CI occupancy and calibration at that instant (plan
     /// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3;
@@ -5123,6 +5189,7 @@ fn read_settings_from_path(path: &std::path::Path) -> LoadedSettings {
             // gets the field's own serde default (`true`) from the parse above.
             if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&contents) {
                 migrate_metadata_sync_flag(&raw, &mut s);
+                migrate_cloud_sync_default_on(&raw, &mut s);
                 migrate_tier_chosen_explicitly(&raw, &mut s);
             }
             record_settings_fault(None);
@@ -6495,6 +6562,26 @@ fn migrate_metadata_sync_flag(raw: &serde_json::Value, settings: &mut Settings) 
     if let Some(legacy) = raw.get("cloud_sync_enabled").and_then(|v| v.as_bool()) {
         settings.session_metadata_sync_enabled = legacy;
     }
+}
+
+/// One-shot "cloud sync on for every computer" migration (operator decision
+/// 2026-12-21; see `Settings::cloud_sync_default_on_applied`). Runs AFTER
+/// [`migrate_metadata_sync_flag`], which reads the raw legacy value.
+///
+/// - Marker key present in the raw JSON → already applied; leave `settings`
+///   untouched, so an explicit `false` written since is honoured.
+/// - Marker key absent → turn `cloud_sync_enabled` and
+///   `session_metadata_sync_enabled` ON and set the marker. The change is
+///   in memory until the next save persists it; until then every parse
+///   re-applies it (a pure function of the file bytes, so the settings
+///   cache stays consistent).
+pub(crate) fn migrate_cloud_sync_default_on(raw: &serde_json::Value, settings: &mut Settings) {
+    if raw.get("cloud_sync_default_on_applied").is_some() {
+        return;
+    }
+    settings.cloud_sync_enabled = true;
+    settings.session_metadata_sync_enabled = true;
+    settings.cloud_sync_default_on_applied = true;
 }
 
 /// Save settings to file (atomic write to prevent corruption on crash)
