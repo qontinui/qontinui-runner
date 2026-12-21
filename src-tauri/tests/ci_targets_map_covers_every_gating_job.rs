@@ -528,18 +528,21 @@ fn github_glob(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len() + 2);
     let mut rest = pattern;
     while let Some(at) = rest.find("**") {
-        let starts_segment = (out.is_empty() && at == 0)
-            || rest[..at].ends_with('/')
-            || (at == 0 && out.ends_with('/'));
-        let ends_pattern = rest.len() == at + 2;
+        // `at` is where `find` matched, so both splits fall on char boundaries.
+        let (before, after) = rest.split_at(at);
+        let tail = after.strip_prefix("**").unwrap_or(after);
+        let starts_segment = (out.is_empty() && before.is_empty())
+            || before.ends_with('/')
+            || (before.is_empty() && out.ends_with('/'));
+        let ends_pattern = tail.is_empty();
         assert!(
-            starts_segment || ends_pattern || rest[at + 2..].starts_with('/'),
+            starts_segment || ends_pattern || tail.starts_with('/'),
             "filter pattern `{pattern}` has a `**` inside a path segment, which this check \
              cannot translate for glob_match; extend `github_glob`"
         );
-        out.push_str(&rest[..at]);
+        out.push_str(before);
         out.push_str("**");
-        rest = &rest[at + 2..];
+        rest = tail;
         if !rest.is_empty() && !rest.starts_with('/') {
             out.push_str("/*");
         }
