@@ -4604,6 +4604,7 @@ impl ContinuationRegistry {
                     tracing::warn!(
                         anchor = %slot.anchor,
                         work_identity = ?slot.work_identity,
+                        tenant = ?slot.tenant,
                         terminal_id = %terminal_id,
                         "continuation lift found the anchor already reserved by another holder — \
                          leaving that reservation intact and carrying no permit across the hop. \
@@ -4722,7 +4723,7 @@ impl ContinuationSession {
 /// unknown, so assume the same work" - the old behaviour, for that frame only.
 ///
 /// **And the tenant.** Neither the anchor nor the work identity carries one,
-/// and a device can be bound to many tenants (spaceship: 9), so two tenants'
+/// and a device can be bound to many tenants, so two tenants'
 /// continuations on one tenant-free anchor (`claim:sweep:vet-imp-sweep:…`)
 /// with the same skill and args were one slot: the second tenant's work was
 /// deferred against — or, once the holder exited, dropped as — the first
@@ -9664,8 +9665,9 @@ async fn run_gate_continuation_inner(
                     info!(
                         "agent_runtime: gate-continuation deduped by anchor_key={:?} — a live \
                          continuation session (terminal_id={existing_terminal_id}) already \
-                         exists; skipping double-spawn",
-                        payload.anchor_key
+                         exists; skipping double-spawn (tenant={:?}; None = this frame carries \
+                         no tenant and dedups tenant-blind)",
+                        payload.anchor_key, payload.tenant_id
                     );
                     // Best-effort: bring the existing docked tab to focus so the
                     // operator sees the live continuation rather than nothing
@@ -9683,8 +9685,9 @@ async fn run_gate_continuation_inner(
                         "agent_runtime: gate-continuation deduped by anchor_key={:?} — this \
                          anchor is reserved by another holder (an in-flight dispatch that has \
                          not spawned yet, or a session mid-account-migration); skipping \
-                         double-spawn, the row stays pending for re-delivery",
-                        payload.anchor_key
+                         double-spawn, the row stays pending for re-delivery (tenant={:?}; \
+                         None = this frame carries no tenant and dedups tenant-blind)",
+                        payload.anchor_key, payload.tenant_id
                     );
                 }
             }
@@ -27806,21 +27809,26 @@ mod tests {
     /// dead code.
     #[test]
     fn admit_continuation_scopes_the_guard_by_the_frames_tenant() {
-        let src = include_str!("agent_runtime.rs");
-        let start = src
-            .find("fn admit_continuation(payload: &GateContinuationPayload)")
-            .expect("admit_continuation exists");
-        let body = &src[start..];
-        let body = body.split_once("\n}\n").map_or(body, |(b, _)| b);
+        // Production source only, and each body cut at its own closing brace:
+        // a fallback to "the rest of the file" would reach this test's own
+        // literals and pass without checking anything.
+        let (prod, _) = include_str!("agent_runtime.rs")
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("the test module marker");
+        let body_of = |signature: &str| -> &str {
+            let (_, rest) = prod
+                .split_once(signature)
+                .unwrap_or_else(|| panic!("{signature} exists"));
+            rest.split_once("\n}\n")
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("{signature} has a closing brace"))
+        };
+        let body = body_of("fn admit_continuation(payload: &GateContinuationPayload)");
         assert!(
             body.contains("payload.tenant_id,"),
             "admit_continuation must pass payload.tenant_id to the guard"
         );
-        let live_start = src
-            .find("fn evaluate_continuation_guard_live(")
-            .expect("live guard exists");
-        let live = &src[live_start..];
-        let live = live.split_once("\n}\n").map_or(live, |(b, _)| b);
+        let live = body_of("fn evaluate_continuation_guard_live(");
         assert!(
             live.contains("evaluate_continuation_guard_scoped(") && live.contains("tenant,"),
             "the live guard must evaluate the tenant-scoped slot"
