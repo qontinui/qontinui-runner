@@ -13,7 +13,9 @@ on:
     paths:
       - "scripts/ci/resource-report.sh"
       - "scripts/ci/resource-report-windows.ps1"
+      - "scripts/ci/mem-heartbeat.sh"
       - "scripts/tests/test_resource_report.sh"
+      - "scripts/tests/test_mem_heartbeat.sh"
       - "scripts/tests/fixtures/resource-report/**"
       - ".github/workflows/resource-report-tests.yml"
   pull_request:
@@ -21,7 +23,9 @@ on:
     paths:
       - "scripts/ci/resource-report.sh"
       - "scripts/ci/resource-report-windows.ps1"
+      - "scripts/ci/mem-heartbeat.sh"
       - "scripts/tests/test_resource_report.sh"
+      - "scripts/tests/test_mem_heartbeat.sh"
       - "scripts/tests/fixtures/resource-report/**"
       - ".github/workflows/resource-report-tests.yml"
   workflow_dispatch:
@@ -69,3 +73,9 @@ jobs:
       - name: Test the resource-report emitter (fixtures + live reading, no network)
         shell: bash
         run: bash scripts/tests/test_resource_report.sh
+
+      # The build step's live memory line on hosted Linux. It reads /proc.
+      - name: Test the memory heartbeat (fixtures, no network)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/tests/test_mem_heartbeat.sh

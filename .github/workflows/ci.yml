@@ -1049,10 +1049,12 @@ jobs:
 
       # Hosted ubuntu runners ship only ~14 GB free on /. This workspace's
       # Rust dep tree (atspi/zbus, image codecs, tree-sitter, sentry) plus the
-      # 12 GB swapfile below and the cargo target cache exhaust it — the test
+      # 32 GB swapfile below and the cargo target cache exhaust it — the test
       # compile died writing rmeta with "No space left on device" (2026-06-13,
       # PR #572 first run). Reclaim the preinstalled toolchains we never use
       # (~25-30 GB) BEFORE the swapfile + cache restore so both have headroom.
+      # Dated reading: on 2026-12-21 the hosted VMs had a 146 GB root, 82 GB
+      # free before this step and 103 GB after, so 32 GB of swap fits.
       # tool-cache/swap-storage/large-packages left intact: setup-node/setup-rust
       # use the tool cache; the swapfile step manages swap itself; and
       # `large-packages: true` cascade-removes GTK/GDK apt libs that the runner's
@@ -1087,11 +1089,20 @@ jobs:
       # Hosted only: `sudo swapoff -a` on a shared self-hosted host would take
       # the swap from every other tenant; the pool unit's memory is bounded by
       # its own cgroup instead.
+      # 32 GB, the size of the Windows pagefile below (was 12 GB until plan
+      # 2026-12-21-runner-ubuntu-test-reruns-fall-to-a-hosted-floor-that-cannot-build-the-test-binary):
+      # at 12 GB most hosted builds of 2026-12-21 died while rustc compiled the
+      # `qontinui_runner` bin test target. Measured the same day on five hosted
+      # builds (run 50893212632): the three with 32 GB finished and used up to
+      # 16.3 GB of it; of the two with 12 GB, one died with 0.4 GB of swap left
+      # and one finished after going down to 0.2 GB. flake-escalation.yml and
+      # test-timings.yml build that target on the same VM and carry the same
+      # size; ci_rust_test_steps_split.rs pins that the three agree.
       - name: Add swapfile (Ubuntu — guard against link-time OOM)
         if: matrix.platform == 'ubuntu-22.04' && runner.environment == 'github-hosted'
         run: |
           sudo swapoff -a || true
-          sudo fallocate -l 12G /swapfile
+          sudo fallocate -l 32G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
@@ -1638,6 +1649,16 @@ jobs:
           #     nproc), with the same '1' fallback. Hosted windows stays '1'.
           CARGO_BUILD_JOBS: ${{ matrix.platform == 'windows-latest' && (runner.environment == 'self-hosted' && env.CARGO_BUILD_JOBS || '1') || (runner.environment == 'self-hosted' && env.CARGO_BUILD_JOBS || '1') }}
         run: |
+          # Hosted Linux only: memory and swap to the LIVE step log every 30 s.
+          # This step can die there with the machine, and then no later step
+          # reports why. How to read the last line, and when not to trust it:
+          # the script's header. Not teed into cargo-test-build.log, which later
+          # steps parse.
+          if [ "$RUNNER_OS" = "Linux" ] && [ "$RUNNER_ENVIRONMENT" = "github-hosted" ]; then
+            bash scripts/ci/mem-heartbeat.sh 30 &
+            mem_heartbeat_pid=$!
+            trap 'kill "$mem_heartbeat_pid" 2>/dev/null || true' EXIT
+          fi
           if [ "$RUNNER_OS" = "Linux" ]; then
             echo "=== free / df before cargo test ==="
             free -h
