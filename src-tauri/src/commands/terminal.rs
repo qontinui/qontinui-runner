@@ -3646,6 +3646,17 @@ pub(crate) fn create_terminal_session_backend(
                     .map(|s| s.inner().clone()),
                 "create_terminal_session_backend",
             );
+            // A transient `Undetermined` withheld this fresh row: re-read the
+            // tenant in the background and post the row once it decides, so the
+            // pane is not 404'd for its whole life (spaceship 2026-12-20).
+            if tenant.decided == Some(crate::session::NewSessionTenant::Undetermined) {
+                coord_wiring::spawn_tenant_redecision(
+                    session_registry,
+                    coord_id,
+                    Some(working_dir.clone()),
+                    "create_terminal_session_backend",
+                );
+            }
             info!(
                 terminal_id = %info.id,
                 coord_session = %coord_id,
