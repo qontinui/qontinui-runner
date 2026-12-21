@@ -6837,8 +6837,8 @@ mod tests {",
         // The release is visible in an UNFILTERED reading too: the reader no
         // longer lists the fake's pid at all, so the idle row below is the
         // reader seeing the build end, not only the filter dropping a pid.
-        let after = super::super::cargo_locks::build_snapshot_now()
-            .expect("/proc/locks reads on Linux");
+        let after =
+            super::super::cargo_locks::build_snapshot_now().expect("/proc/locks reads on Linux");
         assert!(
             !after.procs.iter().any(|p| p.pid == pids[0]),
             "a released build must leave the snapshot: {after:?}"
