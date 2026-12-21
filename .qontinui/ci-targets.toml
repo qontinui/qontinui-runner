@@ -545,6 +545,8 @@ name = "flake-escalation:unit-tests"
 observes = [
   "scripts/ci-flake-escalate.mjs",
   "scripts/ci-flake-analyze.mjs",
+  "scripts/ci-test-results-ingest.mjs",
+  "scripts/test-interleave-census.mjs",
   "scripts/__tests__/ci-flake-escalate.test.mjs",
   ".github/workflows/flake-escalation.yml",
 ]
