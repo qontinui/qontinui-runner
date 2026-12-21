@@ -754,15 +754,18 @@ fn the_build_half_prints_a_memory_heartbeat_on_hosted_linux_only() {
     let steps = job_steps(&doc, "test");
     let body = command_lines(find_step(&steps, BUILD), BUILD);
 
-    let guard = body
-        .find(
+    let (before_guard, after_guard) = body
+        .split_once(
             r#"if [ "$RUNNER_OS" = "Linux" ] && [ "$RUNNER_ENVIRONMENT" = "github-hosted" ]; then"#,
         )
         .unwrap_or_else(|| panic!("`{BUILD}` has no hosted-Linux-only guard:\n{body}"));
-    let block = &body[guard..];
-    let block = &block[..block.find("\nfi").expect("the guard's `if` closes")];
+    let (block, _) = after_guard
+        .split_once("\nfi")
+        .expect("the guard's `if` closes");
     assert!(
-        block.contains("bash scripts/ci/mem-heartbeat.sh 30 &"),
+        block
+            .lines()
+            .any(|l| l.trim() == "bash scripts/ci/mem-heartbeat.sh 30 &"),
         "the hosted-Linux guard must start the heartbeat in the background:\n{block}"
     );
     assert!(
@@ -774,12 +777,12 @@ fn the_build_half_prints_a_memory_heartbeat_on_hosted_linux_only() {
         1,
         "the heartbeat must start only inside the hosted-Linux guard:\n{body}"
     );
-    let first_cargo = CARGO_INVOCATION
-        .find(&body)
-        .expect("the build half invokes cargo")
-        .start();
     assert!(
-        guard < first_cargo,
+        CARGO_INVOCATION.is_match(after_guard),
+        "the build half invokes cargo after the guard"
+    );
+    assert!(
+        !CARGO_INVOCATION.is_match(before_guard),
         "the heartbeat must start before the first cargo invocation"
     );
     assert!(
