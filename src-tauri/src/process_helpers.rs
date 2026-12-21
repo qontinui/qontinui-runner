@@ -3246,7 +3246,14 @@ mod source_scan {
     /// helper fn, a `use`, a `static` — then keeps scanning, so a test item in
     /// the middle of a file hides neither the production code before it nor
     /// after it. Where the item ends is [`end_of_test_item`]'s call.
+    ///
+    /// A file opening `#![cfg(test)]` has no production lines at all: an
+    /// extracted test module carries no in-file `#[cfg(test)]` to skip (plan
+    /// `2026-10-01-oversized-source-files-owe-a-decomposition` Phase 2b).
     pub(super) fn production_lines(src: &str) -> Vec<(usize, &str)> {
+        if crate::source_lex::is_test_only_file(src) {
+            return Vec::new();
+        }
         let lines: Vec<&str> = src.lines().collect();
         let mut out = Vec::new();
         let mut i = 0;
@@ -4286,6 +4293,24 @@ mod console_window_guard {
             call("CREATE_NEW_PROCESS_GROUP")
         );
         assert!(file_violations("a.rs", &marked).is_empty());
+    }
+
+    /// An extracted test module is test code end to end; the same spawn in a
+    /// production file is still reported (the control).
+    #[test]
+    fn an_extracted_test_only_file_is_not_scanned_as_production() {
+        let body = "fn t() {\n    let _ = std::process::Command::new(\"git\");\n}\n";
+        let extracted = format!("#![cfg(test)]\n\nuse super::*;\n\n{body}");
+        assert_eq!(
+            file_violations("foo/tests.rs", &extracted),
+            Vec::<String>::new(),
+            "a `#![cfg(test)]` file's spawn was read as a production site"
+        );
+        assert_eq!(
+            file_violations("foo.rs", body).len(),
+            1,
+            "control: the scan sees the same spawn in a production file"
+        );
     }
 
     /// Every `Command::new(` in production code must either be suppressed
