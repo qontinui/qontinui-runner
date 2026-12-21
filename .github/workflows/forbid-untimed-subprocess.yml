@@ -588,12 +588,11 @@ jobs:
       # has no CPython build for Debian 13 ("The version '3.12' with
       # architecture 'x64' was not found for Debian 13."), so on a nawa runner
       # whose `_work/_tool` holds no 3.12 the step failed before the gate ran,
-      # and coord read the red
-      # merge candidate as content (qontinui-runner#3744's jobs 156337833064
-      # and 156387616690 on nawa-coord-1/-2, #3707's 156410606124 on
-      # nawa-coord-3, 2026-12-20). The host's python3 is used
-      # only when it is 3.12 or newer; otherwise setup-python still provisions
-      # one, exactly as on a hosted VM.
+      # and coord read the red merge candidate as content (qontinui-runner#3744's
+      # jobs 156337833064 and 156387616690 on nawa-coord-1/-2, #3707's
+      # 156410606124 on nawa-coord-3, 2026-12-20). The scan is pure stdlib, so
+      # the host's python3 is used whenever it is 3.12 or newer; otherwise
+      # setup-python still provisions one, exactly as on a hosted VM.
       - id: host-python
         name: "Self-hosted: use the host's Python 3.12+ when it has one"
         if: runner.environment == 'self-hosted'
