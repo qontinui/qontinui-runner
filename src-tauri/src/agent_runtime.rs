@@ -15502,11 +15502,17 @@ const PARENT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Best effort by contract: a failed or timed-out fetch is logged and the
 /// caller's `git worktree add` then fails with git's own message, exactly as
 /// before, so this can only turn a failure into a success, never the reverse.
-/// The fetch names the sha alone (no refspec), so it writes no ref.
+/// The fetch names the sha alone (no refspec), so it creates no branch or tag
+/// (it does rewrite `FETCH_HEAD`). A sha that is not hex is never handed to
+/// git as an argument. On a timeout only `git` itself is killed; a transport
+/// child it started ends with its connection.
 async fn ensure_parent_commit(repo_root: &Path, repo: &str, parent_sha: &str) {
     let Some(root) = repo_root.to_str() else {
         return;
     };
+    if parent_sha.is_empty() || !parent_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
     let probe = format!("{parent_sha}^{{commit}}");
     let present = |out: std::io::Result<std::process::Output>| {
         out.map(|o| o.status.success()).unwrap_or(false)
