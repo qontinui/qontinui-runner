@@ -444,24 +444,38 @@ pub(crate) fn spawn_tenant_redecision(
     working_dir: Option<String>,
     door: &'static str,
 ) {
-    let registry = Arc::clone(registry);
+    // Weak: a re-decision waiting out its delays must not keep the registry alive.
+    let weak = Arc::downgrade(registry);
     let task = async move {
         for (attempt, delay) in TENANT_REDECISION_BACKOFF.iter().enumerate() {
             tokio::time::sleep(*delay).await;
+            let Some(registry) = weak.upgrade() else {
+                return;
+            };
             let live = registry
                 .describe_by_id(coord_id)
                 .is_ok_and(|d| !matches!(d.state, crate::session::SessionState::Closed));
             if !live {
                 return;
             }
-            let decision = decide_terminal_tenant_with(
-                None,
-                working_dir.as_deref(),
-                crate::mcp::policy_tenant::device_multi_bound(),
-                live_workspace_read,
+            // The whole read is bounded, the credential-store probe included:
+            // unlike the create, nothing here needs the probe to finish.
+            let decision = tokio::time::timeout(
                 TENANT_REDECISION_BUDGET,
+                decide_terminal_tenant_with(
+                    None,
+                    working_dir.as_deref(),
+                    crate::mcp::policy_tenant::device_multi_bound(),
+                    live_workspace_read,
+                    TENANT_REDECISION_BUDGET,
+                ),
             )
-            .await;
+            .await
+            .unwrap_or(TerminalTenantDecision::decided(
+                NewSessionTenant::Undetermined,
+                "timeout",
+                None,
+            ));
             match redecision_step(decision) {
                 Redecision::Retry => continue,
                 Redecision::Stop => {
