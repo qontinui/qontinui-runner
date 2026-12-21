@@ -237,6 +237,7 @@ async fn run_pipe(
                         .await;
                         tracing::info!(
                             session = %session_id,
+                            dropped_during_backoff = backoff.dropped_bytes,
                             "session output_pipe: transport closed — pipe exiting"
                         );
                         return;
@@ -313,7 +314,8 @@ async fn flush_or_drop(
     }
     backoff.dropped_bytes = 0;
     if flush(http, url, session_id, buffer, next_offset, tenant).await == FlushOutcome::Refused {
-        backoff.start(now);
+        // Measured after the POST, so a slow 429 does not shorten the window.
+        backoff.start(tokio::time::Instant::now());
     }
 }
 
