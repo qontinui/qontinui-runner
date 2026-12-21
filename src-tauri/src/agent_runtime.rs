@@ -2231,8 +2231,8 @@ enum LaunchDeliveryOutcome {
     /// Registered and handed to `start`: this delivery owns the launch.
     Started,
     /// Another delivery of the same agent_id is registered and has not
-    /// started its agent (being authorized, held by the drain, materialising,
-    /// or settling a refusal report). Left untouched, and owed no ack.
+    /// started its agent (being authorized, materialising, or settling a
+    /// refusal or hand-back report). Left untouched, and owed no ack.
     InFlight,
     /// Another delivery of the same agent_id is registered and its agent
     /// process has started. Not launched again; the caller re-sends `consumed`.
@@ -2521,7 +2521,6 @@ fn start_launch_task(
 ) {
     let agent_id = payload.agent_id;
     let stop = stop_registration.cancel.clone();
-    let admitted_at_delivery = std::sync::Mutex::new(pre_admission);
     tokio::spawn(async move {
         // Owned by the task: its drop removes the stop entry on every exit
         // route below, a panic unwinding the task included.
@@ -2568,9 +2567,7 @@ fn start_launch_task(
             &stop,
         )
         .await;
-        let admission = admitted_at_delivery
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let admission = pre_admission;
         let authz = match hold {
             LaunchHold::Admitted(authz) | LaunchHold::Refused(authz) => authz,
             LaunchHold::HandBack { reason } => {
@@ -2578,8 +2575,14 @@ fn start_launch_task(
                     "agent_runtime: coord spawn-request agent_id={agent_id} deferred by the \
                      device drain, NOT launched — handed back as {reason}"
                 );
-                drop(stop_registration);
+                // A launch that will not run here holds no projected-cost
+                // unit while its report retries.
+                drop(admission);
+                // Settled BEFORE the registration is released, so a second
+                // delivery cannot start between the two (as the load-deferral
+                // and registry-refusal arms below).
                 report_launch_deferral(agent_id, &reason).await;
+                drop(stop_registration);
                 return;
             }
             LaunchHold::Stopped => {
@@ -7306,8 +7309,8 @@ impl ReplayTrigger {
 /// - A4: a launch's admission is decided on the readings at DELIVERY, then
 ///   acted on after the task's boot-read and drain-authorization awaits, so
 ///   the reading it rests on can be stale by then. The unit it reserved is
-///   what keeps a burst bounded meanwhile; a launch held through a drain drops
-///   its delivery-time admission and re-admits when the hold lifts.
+///   what keeps a burst bounded meanwhile; a launch the drain hands back drops
+///   its delivery-time admission before reporting the hand-back.
 /// - A7: pulled launch rows are replayed some time after their fetch, so a row
 ///   can have changed on coord by then; the `already_refused` / superseded
 ///   handling of the launch acks covers it.
