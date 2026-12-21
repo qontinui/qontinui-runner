@@ -100,8 +100,9 @@ scheduler_remote_agent.rs | launch | autonomous | scheduler_service.rs::tick_pas
 # post_self calls the spawn door in-process ONLY for an operator origin (the runner UI's
 # "Run now", scheduler_run_task_now); every autonomous launch goes over HTTP, where the
 # door's own drain gate judges it as `unknown`. The chain names the periodic entry point,
-# whose partition_for_drain gates the launch.
-scheduler_service.rs | post_self | autonomous | tick_pass > try_start_due_task > run_marked_task > launch_unified_workflow > post_self | n/a
+# whose partition_for_drain gates the launch. `headless` because one of the doors it calls,
+# /prompts/run, launches a `claude` child; the others start workflow runs.
+scheduler_service.rs | post_self | autonomous | tick_pass > try_start_due_task > run_marked_task > launch_unified_workflow > post_self | headless
 mcp/tauri_proxy.rs | dispatch | autonomous | dispatch | pty
 mcp/terminals.rs | create_terminal_handler | autonomous | create_terminal_handler | pty
 mcp/test_fixtures/pending_message_seam.rs | open_bound_terminal_handler | exempt | debug-build test seam (POST /ui-bridge/test/open-bound-terminal): opens a bare shell that prints one line and launches nothing — never claude, no session work
