@@ -20436,12 +20436,20 @@ mod tests {
             Some("loop-Merge Shepherd"),
             Vec::new(),
             prompt.clone(),
-            None,
+            // The Merge Shepherd's real shape: a composed policy file carrier.
+            Some(crate::session::spawn_prompt::SystemPromptCarrier::File {
+                path: std::path::PathBuf::from("C:/rt/spawn-prompts/spawn-1.md"),
+                policy_sha: "ab".repeat(32),
+            }),
             Vec::new(),
             &crate::claude_session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
+        assert!(cmd
+            .windows(2)
+            .any(|w| w[0] == "--append-system-prompt-file"
+                && w[1] == "C:/rt/spawn-prompts/spawn-1.md"));
         let len = crate::session::spawn_prompt::estimated_command_line_len(&cmd);
         assert!(
             len <= crate::session::spawn_prompt::ARGV_SPILL_BUDGET,

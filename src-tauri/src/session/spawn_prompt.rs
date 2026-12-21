@@ -611,7 +611,11 @@ pub fn estimated_command_line_len(argv: &[String]) -> usize {
 
 /// The short positional prompt that replaces an initial prompt spilled to
 /// `path`. It names the file and tells the session to read ALL of it first,
-/// because the file IS the session's first message.
+/// because the file IS the session's first message. A spilled prompt that
+/// opened with a `/command` reaches the model as text to follow rather than as
+/// a slash-command dispatch; only a prompt over [`MIN_SPILL_CHARS`] on an
+/// over-budget argv is ever spilled, and the fleet's slash-command
+/// continuations are far shorter.
 pub fn spilled_prompt_pointer(path: &Path, chars: usize) -> String {
     format!(
         "The runner delivered this session's initial instructions in a file, because \
@@ -626,6 +630,22 @@ pub fn spilled_prompt_pointer(path: &Path, chars: usize) -> String {
 /// [`fit_argv_to_command_line_in`] over [`claude_hook::session_restore_dir`].
 pub fn fit_argv_to_command_line(argv: Vec<String>) -> Vec<String> {
     fit_argv_to_command_line_in(&claude_hook::session_restore_dir(), argv)
+}
+
+/// Narrow a spilled-prompt file to its owner. A spawn prompt can carry
+/// per-run credentials (a condition check's report token), which on argv were
+/// transient; on disk they must not be world-readable. On Windows the file
+/// inherits the per-user profile dir's ACL. Best-effort: a failure is logged.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(error = %e, file = %path.display(), "spawn-prompt: chmod 600 failed");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// A text shorter than this is never spilled: its pointer (or file path)
@@ -697,6 +717,11 @@ pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Ve
         return argv;
     }
 
+    // Set when the positional prompt was spilled: the session must be able to
+    // READ that file even under an operator allow-list permission posture
+    // (`--permission-mode dontAsk` refuses a Read outside the workdir and its
+    // `--add-dir`s), so the dir is added before the `--` below.
+    let mut spilled_prompt_dir: Option<PathBuf> = None;
     for (which, _) in spillable_texts(&argv) {
         if estimated_command_line_len(&argv) <= ARGV_SPILL_BUDGET {
             break;
@@ -709,6 +734,8 @@ pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Ve
                 }
                 match compose_spawn_prompt_in(base_dir, None, &argv[i]) {
                     Ok(path) => {
+                        restrict_to_owner(&path);
+                        spilled_prompt_dir = path.parent().map(Path::to_path_buf);
                         tracing::info!(
                             chars,
                             file = %path.display(),
@@ -764,6 +791,13 @@ pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Ve
         }
     }
 
+    if let Some(dir) = spilled_prompt_dir {
+        // Attached form only: the space-separated `--add-dir` is variadic and
+        // would swallow what follows it.
+        let at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+        argv.insert(at, format!("--add-dir={}", dir.display()));
+    }
+
     let len = estimated_command_line_len(&argv);
     if len > ARGV_SPILL_BUDGET {
         tracing::warn!(
@@ -809,13 +843,15 @@ mod tests {
         assert!(estimated_command_line_len(&out) < WINDOWS_COMMAND_LINE_MAX);
         assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
         assert!(!out.iter().any(|a| a.contains("do the thing")));
-        // Every flag before the positional is untouched, `--` included.
-        assert_eq!(out[..out.len() - 1], argv[..argv.len() - 1]);
+        // Every flag before the positional is untouched; the spill adds ONE
+        // attached `--add-dir` for the prompt's dir, just ahead of the `--`.
+        let dir = tmp.path().join(SPAWN_PROMPTS_DIR);
+        assert_eq!(out[..4], argv[..4]);
+        assert_eq!(out[4], format!("--add-dir={}", dir.display()));
+        assert_eq!(out[5], "--");
+        assert_eq!(out.len(), argv.len() + 1);
         let pointer = out.last().unwrap();
-        let file = tmp
-            .path()
-            .join(SPAWN_PROMPTS_DIR)
-            .join(spawn_prompt_file_name(&prompt));
+        let file = dir.join(spawn_prompt_file_name(&prompt));
         assert!(pointer.contains(&file.display().to_string()), "{pointer}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), prompt);
     }
@@ -879,8 +915,13 @@ mod tests {
         ];
         let out = fit_argv_to_command_line_in(tmp.path(), argv);
         assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
-        assert_eq!(out[3..], ["template".to_string(), "words".to_string()]);
-        let path = out[2].lines().last().unwrap();
+        assert_eq!(
+            out[1],
+            format!("--add-dir={}", tmp.path().join(SPAWN_PROMPTS_DIR).display())
+        );
+        assert_eq!(out[2], "--");
+        assert_eq!(out[4..], ["template".to_string(), "words".to_string()]);
+        let path = out[3].lines().last().unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);
     }
 
@@ -916,6 +957,36 @@ mod tests {
             "go".to_string(),
         ];
         assert_eq!(fit_argv_to_command_line_in(tmp.path(), argv.clone()), argv);
+    }
+
+    /// Both texts over budget together: both spill, one file flag, and the
+    /// prompt file is owner-only on Unix.
+    #[test]
+    fn both_the_prompt_and_the_inline_system_prompt_spill_when_both_must() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brief = "s".repeat(30_000);
+        let prompt = "p".repeat(30_000);
+        let argv = vec![
+            "claude".to_string(),
+            APPEND_SYSTEM_PROMPT_FLAG.to_string(),
+            brief.clone(),
+            "--".to_string(),
+            prompt.clone(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert_eq!(out[1], APPEND_SYSTEM_PROMPT_FILE_FLAG);
+        assert_eq!(std::fs::read_to_string(&out[2]).unwrap(), brief);
+        assert!(out[3].starts_with("--add-dir="));
+        assert_eq!(out[4], "--");
+        let path = out[5].lines().last().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]
