@@ -128,7 +128,6 @@ pub mod checks; // Code quality checks (linting, formatting, type checking)
 pub mod chunk_labels; // Per-config user-chosen chunk label overrides for chunked state-machine graph view
 pub mod claims; // Plan 2026-05-18-agent-spawn-coordination Phase 3 — Tauri wrappers around coord's /claims/* API
 pub mod clipboard; // Clipboard sync: share text to mobile via backend relay
-pub mod coord_sync_settings; // Coord session sync consent toggle (plan 2026-07-09 session-history coord sync)
 pub mod command_interpreter; // Phase 8 — Tier-3 free-text → registry action via local `claude` CLI
 pub mod comparison; // Side-by-side architecture comparison runs
 pub mod compartments; // Workstream C: scoped wrappers around Arc<AppState> for gradual migration
@@ -136,6 +135,7 @@ pub mod config;
 pub mod container_settings;
 pub mod context;
 pub mod coord_mode; // get_coord_mode — the connected/isolated coord mode the frontend CoordModeContext reads
+pub mod coord_sync_settings; // Coord session sync consent toggle (plan 2026-07-09 session-history coord sync)
 pub mod cost_budget_settings; // get/save settings.cost_budget (per-run AI cost cap)
 pub mod cost_dashboard; // Cost dashboard with cache efficiency and phase breakdowns
 pub mod dag_workflows; // DAG workflow import, export, and validation

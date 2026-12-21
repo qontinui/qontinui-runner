@@ -555,7 +555,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
   }, [refreshStatus]);
 
   useEffect(() => {
-    // Load the cloud session sync consent flag once on mount.
+    // Load the coord session sync consent flag once on mount.
     let cancelled = false;
     const loadCoordSync = async () => {
       try {
@@ -598,12 +598,12 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       if (result?.success) {
         onLog("success", `Coord session sync ${newValue ? "enabled" : "disabled"}`);
       } else {
-        onLog("error", "Failed to save cloud session sync setting");
+        onLog("error", "Failed to save coord session sync setting");
         setCoordSyncEnabled(!newValue);
       }
     } catch (err) {
       console.error("Failed to save coord sync setting:", err);
-      onLog("error", `Failed to save cloud session sync setting: ${err}`);
+      onLog("error", `Failed to save coord session sync setting: ${err}`);
       setCoordSyncEnabled(!newValue);
     } finally {
       setCoordSyncSaving(false);
