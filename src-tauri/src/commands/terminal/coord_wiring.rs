@@ -444,12 +444,8 @@ pub(crate) fn spawn_tenant_redecision(
     working_dir: Option<String>,
     door: &'static str,
 ) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        warn!(coord_session = %coord_id, door, "terminal create: no runtime to re-decide the withheld row's tenant on");
-        return;
-    };
     let registry = Arc::clone(registry);
-    handle.spawn(async move {
+    let task = async move {
         for (attempt, delay) in TENANT_REDECISION_BACKOFF.iter().enumerate() {
             tokio::time::sleep(*delay).await;
             let live = registry
@@ -481,15 +477,23 @@ pub(crate) fn spawn_tenant_redecision(
                 }
                 Redecision::Post(tenant) => {
                     match registry.post_withheld_row_with_tenant(coord_id, tenant) {
-                        Ok(posted) => info!(
+                        Ok(true) => info!(
                             coord_session = %coord_id,
                             door,
                             attempt = attempt + 1,
                             %tenant,
                             tenant_tier = decision.tier,
-                            posted,
                             "terminal create: the withheld row's tenant was re-decided — its \
                              started row is re-posted under it"
+                        ),
+                        Ok(false) => info!(
+                            coord_session = %coord_id,
+                            door,
+                            attempt = attempt + 1,
+                            %tenant,
+                            tenant_tier = decision.tier,
+                            "terminal create: the withheld row's tenant was re-decided, but the \
+                             session closed or already carries a tenant — nothing re-posted"
                         ),
                         Err(e) => warn!(
                             coord_session = %coord_id,
@@ -509,7 +513,17 @@ pub(crate) fn spawn_tenant_redecision(
             "terminal create: the withheld row's tenant stayed undetermined through every \
              re-read — the pane keeps no coord row"
         );
-    });
+    };
+    // Off a tokio worker (a synchronous door), Tauri's runtime carries it, as
+    // `decide_terminal_tenant_blocking` falls back to.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(task);
+        }
+        Err(_) => {
+            tauri::async_runtime::spawn(task);
+        }
+    }
 }
 
 /// How a freshly created pane gets its coord session row.
