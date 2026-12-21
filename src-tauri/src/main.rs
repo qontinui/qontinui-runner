@@ -3249,10 +3249,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::clipboard::share_to_mobile,
             commands::clipboard::clipboard_write_text,
             commands::clipboard::clipboard_read_text,
-            commands::cloud_sync_settings::get_cloud_sync_settings,
-            commands::cloud_sync_settings::save_cloud_sync_settings,
-            commands::cloud_sync_settings::get_session_metadata_sync_settings,
-            commands::cloud_sync_settings::save_session_metadata_sync_settings,
+            commands::coord_sync_settings::get_coord_sync_settings,
+            commands::coord_sync_settings::save_coord_sync_settings,
+            commands::coord_sync_settings::get_session_metadata_sync_settings,
+            commands::coord_sync_settings::save_session_metadata_sync_settings,
             commands::remote_attach::remote_attach_preference_get,
             commands::remote_attach::remote_attach_preference_set,
             commands::remote_attach::terminal_attach_remote,
@@ -4386,10 +4386,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // §3.4, Phase 4).
                 let restore_record_outbox = registrar_outbox.clone();
 
-                // Transcript cloud sync (plan 2026-07-09-runner-session-
+                // Transcript coord sync (plan 2026-07-09-runner-session-
                 // history-cloud-sync, Phase 2) — durable mirror of AI
                 // transcript blocks into the SAME session outbox the drain
-                // loop reads. Gated on Settings.cloud_sync_enabled (default
+                // loop reads. Gated on Settings.coord_sync_enabled (default
                 // on since plan 2026-09-22-transcript-sync-default-on-with-
                 // tenant-and-user-controls) inside `emit`; the AI-output
                 // persist sites reach it via Tauri state.
@@ -7109,7 +7109,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
             // Start the tenant memory-synthesis poller (plan
             // 2026-07-11-tenant-memory-v1-1). Consent-gated on
-            // `cloud_sync_enabled` (default on) — idles with zero network
+            // `coord_sync_enabled` (default on) — idles with zero network
             // calls while the user has it switched off. Claims synthesis
             // jobs from the web memory API, distills them via the warm
             // Claude provider, and posts results.

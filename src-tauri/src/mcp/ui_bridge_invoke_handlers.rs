@@ -351,8 +351,8 @@ in_process_dispatch_table! {
         "dismiss_recent_crash" => in_process_dismiss_recent_crash(state),
         "get_coord_device_token" => in_process_get_coord_device_token(args),
         "get_access_token_for_websocket" => in_process_get_access_token_for_websocket(args),
-        "get_cloud_sync_settings" => in_process_get_cloud_sync_settings(args),
-        "save_cloud_sync_settings" => in_process_save_cloud_sync_settings(args),
+        "get_coord_sync_settings" => in_process_get_coord_sync_settings(args),
+        "save_coord_sync_settings" => in_process_save_coord_sync_settings(args),
         "get_session_metadata_sync_settings" => in_process_get_session_metadata_sync_settings(args),
         "save_session_metadata_sync_settings" => in_process_save_session_metadata_sync_settings(args),
     }
@@ -787,51 +787,51 @@ fn coord_device_token_tenant_arg(args: &Value) -> Result<Option<String>, String>
     }
 }
 
-/// In-process arm for `get_cloud_sync_settings`
-/// (`crate::commands::cloud_sync_settings::get_cloud_sync_settings`) — plan
+/// In-process arm for `get_coord_sync_settings`
+/// (`crate::commands::coord_sync_settings::get_coord_sync_settings`) — plan
 /// `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
 /// §3.5.
 ///
 /// A plain `fn() -> Result<CommandResponse, String>` that reads
-/// `cloud_sync_enabled` off `settings.json` — needs neither `ApiState` nor
+/// `coord_sync_enabled` off `settings.json` — needs neither `ApiState` nor
 /// the webview, which is what lets a headless (`QONTINUI_SERVER_MODE`)
 /// runner answer it, mirroring `get_coord_device_token` immediately above.
 /// Takes no arguments; a non-empty `args` object is a 400 rather than
 /// silently ignored.
-async fn in_process_get_cloud_sync_settings(
+async fn in_process_get_coord_sync_settings(
     args: &Value,
 ) -> Result<Value, (StatusCode, Json<ApiResponse<()>>)> {
     in_process_consent_flag_get(
-        "get_cloud_sync_settings",
+        "get_coord_sync_settings",
         args,
-        crate::commands::cloud_sync_settings::get_cloud_sync_settings,
+        crate::commands::coord_sync_settings::get_coord_sync_settings,
     )
 }
 
-/// In-process arm for `save_cloud_sync_settings`
-/// (`crate::commands::cloud_sync_settings::save_cloud_sync_settings`) — plan
+/// In-process arm for `save_coord_sync_settings`
+/// (`crate::commands::coord_sync_settings::save_coord_sync_settings`) — plan
 /// `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
 /// §3.5.
 ///
 /// A plain `fn(bool) -> Result<CommandResponse, String>` that writes
-/// `cloud_sync_enabled` to `settings.json` — needs neither `ApiState` nor the
-/// webview, so it answers headless. `cloudSyncEnabled` is required (Tauri v2
-/// camelCases the Rust snake_case `cloud_sync_enabled` parameter on the
+/// `coord_sync_enabled` to `settings.json` — needs neither `ApiState` nor the
+/// webview, so it answers headless. `coordSyncEnabled` is required (Tauri v2
+/// camelCases the Rust snake_case `coord_sync_enabled` parameter on the
 /// wire, matching every other boolean arg in this allowlist).
-async fn in_process_save_cloud_sync_settings(
+async fn in_process_save_coord_sync_settings(
     args: &Value,
 ) -> Result<Value, (StatusCode, Json<ApiResponse<()>>)> {
     in_process_consent_flag_save(
-        "save_cloud_sync_settings",
+        "save_coord_sync_settings",
         args,
-        "cloudSyncEnabled",
-        crate::commands::cloud_sync_settings::save_cloud_sync_settings,
+        "coordSyncEnabled",
+        crate::commands::coord_sync_settings::save_coord_sync_settings,
     )
 }
 
 /// In-process arm for `get_session_metadata_sync_settings`
-/// (`crate::commands::cloud_sync_settings::get_session_metadata_sync_settings`)
-/// — the gate-2 sibling of [`in_process_get_cloud_sync_settings`] (the two
+/// (`crate::commands::coord_sync_settings::get_session_metadata_sync_settings`)
+/// — the gate-2 sibling of [`in_process_get_coord_sync_settings`] (the two
 /// flags were split by plan `2026-07-10-split-cloud-sync-consent` and sit side
 /// by side in `WebIntegrationSettings.tsx`). Allowlisted alongside gate 1 so a
 /// headless runner can reach BOTH halves of the consent model rather than
@@ -844,7 +844,7 @@ async fn in_process_get_session_metadata_sync_settings(
     in_process_consent_flag_get(
         "get_session_metadata_sync_settings",
         args,
-        crate::commands::cloud_sync_settings::get_session_metadata_sync_settings,
+        crate::commands::coord_sync_settings::get_session_metadata_sync_settings,
     )
 }
 
@@ -858,7 +858,7 @@ async fn in_process_save_session_metadata_sync_settings(
         "save_session_metadata_sync_settings",
         args,
         "sessionMetadataSyncEnabled",
-        crate::commands::cloud_sync_settings::save_session_metadata_sync_settings,
+        crate::commands::coord_sync_settings::save_session_metadata_sync_settings,
     )
 }
 
@@ -1321,7 +1321,7 @@ mod in_process_dispatch_tests {
         // the same shrink-not-grow argument applies: `page/evaluate` exposed this
         // token on the same unauthenticated loopback port.
         //
-        // `get_cloud_sync_settings` / `save_cloud_sync_settings` joined for plan
+        // `get_coord_sync_settings` / `save_coord_sync_settings` joined for plan
         // `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
         // §3.5: they carry no credential at all (a local consent flag, not a
         // token), and are already reachable via the eval-based `page/evaluate`
@@ -1354,12 +1354,12 @@ mod in_process_dispatch_tests {
             vec![
                 "dismiss_recent_crash",
                 "get_access_token_for_websocket",
-                "get_cloud_sync_settings",
+                "get_coord_sync_settings",
                 "get_coord_device_token",
                 "get_session_metadata_sync_settings",
                 "get_web_integration_status",
                 "redeem_pair_code",
-                "save_cloud_sync_settings",
+                "save_coord_sync_settings",
                 "save_session_metadata_sync_settings",
             ]
         );
@@ -1451,15 +1451,15 @@ mod in_process_dispatch_tests {
         use serde_json::json;
 
         for err in [
-            error_of(in_process_get_cloud_sync_settings(&json!({"x": 1})).await),
+            error_of(in_process_get_coord_sync_settings(&json!({"x": 1})).await),
             error_of(in_process_get_session_metadata_sync_settings(&json!({"x": 1})).await),
         ] {
             assert!(err.contains("takes no arguments"), "{err}");
         }
 
-        let err = error_of(in_process_save_cloud_sync_settings(&json!({})).await);
+        let err = error_of(in_process_save_coord_sync_settings(&json!({})).await);
         assert!(
-            err.contains("`cloudSyncEnabled` (boolean) is required"),
+            err.contains("`coordSyncEnabled` (boolean) is required"),
             "{err}"
         );
         let err = error_of(in_process_save_session_metadata_sync_settings(&json!({})).await);
@@ -1957,7 +1957,7 @@ mod invoke_body_resolve_tests {
 
     #[test]
     fn unknown_top_level_key_on_other_commands_is_refused() {
-        let msg = refused(json!({ "foo": 1, "bar": 2 }), "get_cloud_sync_settings");
+        let msg = refused(json!({ "foo": 1, "bar": 2 }), "get_coord_sync_settings");
         assert!(msg.contains("`bar`, `foo`"), "keys named, sorted: {msg}");
         assert!(msg.contains("\"args\""), "{msg}");
     }

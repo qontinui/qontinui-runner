@@ -30,7 +30,7 @@
 //!
 //! ## Gates + posture (mirrors [`crate::memory::tenant_sync`])
 //!
-//! 1. **Consent gate (hard)** — `Settings.cloud_sync_enabled`. Closed ⇒ the
+//! 1. **Consent gate (hard)** — `Settings.coord_sync_enabled`. Closed ⇒ the
 //!    tick idles with ZERO network calls (not even the claim), and **warns
 //!    once** naming the flag. This governs EVERY kind: claiming an
 //!    `embedding` job pulls tenant content onto this device exactly as a
@@ -224,7 +224,7 @@ struct ClaimResponse {
 /// and is surfaced for tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollOutcome {
-    /// The user's consent (`cloud_sync_enabled`) is off — no calls made.
+    /// The user's consent (`coord_sync_enabled`) is off — no calls made.
     ConsentOff,
     /// The tenant's `egress_transcript_sync` switch is off — no calls made.
     EgressOff,
@@ -276,7 +276,7 @@ impl std::fmt::Debug for MemoryJobPoller {
 
 impl MemoryJobPoller {
     /// Production constructor: consent from [`crate::egress::transcript_sync_permitted`]
-    /// (the user's `Settings.cloud_sync_enabled` AND the tenant's `egress_transcript_sync`),
+    /// (the user's `Settings.coord_sync_enabled` AND the tenant's `egress_transcript_sync`),
     /// bearer from the default device-JWT slot, synthesizer = warm Claude,
     /// embedder = the local embedding service.
     pub fn new() -> Self {
@@ -348,7 +348,7 @@ impl MemoryJobPoller {
             self.warned_consent_off.call_once(|| {
                 self.consent_warns.fetch_add(1, Ordering::Relaxed);
                 warn!(
-                    "memory_jobs: cloud_sync_enabled is false — job poller idle \
+                    "memory_jobs: coord_sync_enabled is false — job poller idle \
                      (no jobs will be claimed). Enable it in Settings, or write it \
                      into this instance's settings.json."
                 );
@@ -808,7 +808,7 @@ fn render_poller_health(spawned: bool, code: u8, last_tick_unix_ms: u64) -> Json
     // "the work succeeded": `disabled` and `retry` both got through the gates.
     let (last_outcome, gates_open, blocked_by): (Option<&str>, Option<bool>, Option<&str>) =
         match code {
-            OUTCOME_CONSENT_OFF => (Some("consent_off"), Some(false), Some("cloud_sync_enabled")),
+            OUTCOME_CONSENT_OFF => (Some("consent_off"), Some(false), Some("coord_sync_enabled")),
             OUTCOME_EGRESS_OFF => (
                 Some("egress_off"),
                 Some(false),
@@ -1203,7 +1203,7 @@ mod tests {
         assert_eq!(h["spawned"], json!(true));
         assert_eq!(h["lastOutcome"], json!("consent_off"));
         assert_eq!(h["gatesOpen"], json!(false));
-        assert_eq!(h["blockedBy"], json!("cloud_sync_enabled"));
+        assert_eq!(h["blockedBy"], json!("coord_sync_enabled"));
         assert_eq!(h["lastTickUnixMs"], json!(1_700_000_000_000u64));
     }
 

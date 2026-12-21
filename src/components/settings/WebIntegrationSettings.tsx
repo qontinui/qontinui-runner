@@ -165,24 +165,24 @@ interface WebIntegrationSettingsProps {
   onLog: LogFunction;
 }
 
-/** Shape of `get_cloud_sync_settings` / `save_cloud_sync_settings` data. */
-interface CloudSyncSettingsData {
-  cloud_sync_enabled: boolean;
+/** Shape of `get_coord_sync_settings` / `save_coord_sync_settings` data. */
+interface CoordSyncSettingsData {
+  coord_sync_enabled: boolean;
 }
 
 /**
  * Shape of `get_session_metadata_sync_settings` /
  * `save_session_metadata_sync_settings` data — a separate command pair from
- * `CloudSyncSettingsData` above (gate 2 of the consent model, split off by
+ * `CoordSyncSettingsData` above (gate 2 of the consent model, split off by
  * plan 2026-07-10-split-cloud-sync-consent). Kept as an independent type
- * rather than extending `CloudSyncSettingsData`, matching the two systems'
+ * rather than extending `CoordSyncSettingsData`, matching the two systems'
  * independent commands.
  */
 interface SessionMetadataSyncSettingsData {
   session_metadata_sync_enabled: boolean;
 }
 
-interface CloudSyncTauriResult<T> {
+interface CoordSyncTauriResult<T> {
   success: boolean;
   data?: T;
   message?: string;
@@ -431,7 +431,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
 
   // --- AI content sync consent (plan 2026-07-09) ------------------------------
   // Independent of the web-integration form: reads/writes the runner-global
-  // `cloud_sync_enabled` settings.json flag via its own command pair, and
+  // `coord_sync_enabled` settings.json flag via its own command pair, and
   // saves immediately on toggle (no shared Save button involvement).
   //
   // NO-DOWNGRADE: `null` means UNKNOWN (the load has not resolved, or it
@@ -439,9 +439,9 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
   // capability as disabled is exactly the silent downgrade this audit is
   // about, and the load failure used to be swallowed with `console.error`
   // while every other load in this file routes through `onLog`.
-  const [cloudSyncEnabled, setCloudSyncEnabled] = useState<boolean | null>(null);
-  const [cloudSyncSaving, setCloudSyncSaving] = useState(false);
-  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [coordSyncEnabled, setCoordSyncEnabled] = useState<boolean | null>(null);
+  const [coordSyncSaving, setCoordSyncSaving] = useState(false);
+  const [coordSyncError, setCoordSyncError] = useState<string | null>(null);
 
   // --- Session metadata sync consent (plan 2026-07-10-split-cloud-sync-
   // consent) --------------------------------------------------------------
@@ -557,65 +557,65 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
   useEffect(() => {
     // Load the cloud session sync consent flag once on mount.
     let cancelled = false;
-    const loadCloudSync = async () => {
+    const loadCoordSync = async () => {
       try {
         const result =
-          await invoke<CloudSyncTauriResult<CloudSyncSettingsData>>("get_cloud_sync_settings");
+          await invoke<CoordSyncTauriResult<CoordSyncSettingsData>>("get_coord_sync_settings");
         if (cancelled) return;
         if (result?.success && result.data) {
-          setCloudSyncEnabled(result.data.cloud_sync_enabled);
-          setCloudSyncError(null);
+          setCoordSyncEnabled(result.data.coord_sync_enabled);
+          setCoordSyncError(null);
         } else {
           // A non-success result is still a failure to READ — leave the state
           // UNKNOWN rather than rendering the toggle as off.
           const msg = "backend reported failure";
-          setCloudSyncError(msg);
+          setCoordSyncError(msg);
           onLog("error", `Failed to load AI content sync setting: ${msg}`);
         }
       } catch (err) {
         if (cancelled) return;
-        console.error("Failed to load cloud sync settings:", err);
-        setCloudSyncError(String(err));
+        console.error("Failed to load coord sync settings:", err);
+        setCoordSyncError(String(err));
         onLog("error", `Failed to load AI content sync setting: ${err}`);
       }
     };
-    void loadCloudSync();
+    void loadCoordSync();
     return () => {
       cancelled = true;
     };
   }, [onLog]);
 
-  const handleToggleCloudSync = useCallback(async () => {
+  const handleToggleCoordSync = useCallback(async () => {
     // Guard: never let a click on an UNKNOWN toggle write a guessed value.
-    if (cloudSyncEnabled === null) return;
-    const newValue = !cloudSyncEnabled;
-    setCloudSyncEnabled(newValue);
-    setCloudSyncSaving(true);
+    if (coordSyncEnabled === null) return;
+    const newValue = !coordSyncEnabled;
+    setCoordSyncEnabled(newValue);
+    setCoordSyncSaving(true);
     try {
-      const result = await invoke<CloudSyncTauriResult<null>>("save_cloud_sync_settings", {
-        cloudSyncEnabled: newValue,
+      const result = await invoke<CoordSyncTauriResult<null>>("save_coord_sync_settings", {
+        coordSyncEnabled: newValue,
       });
       if (result?.success) {
-        onLog("success", `Cloud session sync ${newValue ? "enabled" : "disabled"}`);
+        onLog("success", `Coord session sync ${newValue ? "enabled" : "disabled"}`);
       } else {
         onLog("error", "Failed to save cloud session sync setting");
-        setCloudSyncEnabled(!newValue);
+        setCoordSyncEnabled(!newValue);
       }
     } catch (err) {
-      console.error("Failed to save cloud sync setting:", err);
+      console.error("Failed to save coord sync setting:", err);
       onLog("error", `Failed to save cloud session sync setting: ${err}`);
-      setCloudSyncEnabled(!newValue);
+      setCoordSyncEnabled(!newValue);
     } finally {
-      setCloudSyncSaving(false);
+      setCoordSyncSaving(false);
     }
-  }, [cloudSyncEnabled, onLog]);
+  }, [coordSyncEnabled, onLog]);
 
   useEffect(() => {
     // Load the session metadata sync consent flag once on mount.
     let cancelled = false;
     const loadSessionMetadataSync = async () => {
       try {
-        const result = await invoke<CloudSyncTauriResult<SessionMetadataSyncSettingsData>>(
+        const result = await invoke<CoordSyncTauriResult<SessionMetadataSyncSettingsData>>(
           "get_session_metadata_sync_settings",
         );
         if (cancelled) return;
@@ -647,7 +647,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
     setSessionMetadataSyncEnabled(newValue);
     setSessionMetadataSyncSaving(true);
     try {
-      const result = await invoke<CloudSyncTauriResult<null>>(
+      const result = await invoke<CoordSyncTauriResult<null>>(
         "save_session_metadata_sync_settings",
         { sessionMetadataSyncEnabled: newValue },
       );
@@ -703,7 +703,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
   const handleToggleShareOutput = useCallback(async () => {
     // Guard: never let a click before the read resolves write a guessed value.
     if (perfCapsLoadState !== "loaded") return;
-    // Deliberately NOT optimistic (unlike handleToggleCloudSync /
+    // Deliberately NOT optimistic (unlike handleToggleCoordSync /
     // handleToggleSessionMetadataSync above, which flip local `useState`
     // immediately and roll back on error): `perfCaps` is the SHARED
     // `@/lib/perfCaps` store, read synchronously by other consumers
@@ -1465,12 +1465,12 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       <EgressPrivacyPanel webAppUrl={status?.webBaseUrl?.trim() || webAppUrl} />
 
       {/* Session metadata sync — independent consent toggle (gate 2 of the
-          session-history cloud-sync consent model, split off by plan
+          session-history coord-sync consent model, split off by plan
           2026-07-10-split-cloud-sync-consent). Saves immediately. */}
       <div className="space-y-4 rounded-lg bg-card/50 p-4">
         <label className="flex items-center justify-between cursor-pointer p-3 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors">
           <div className="space-y-1 pr-4">
-            <div className="text-sm font-medium">Session metadata sync</div>
+            <div className="text-sm font-medium">Coord sync — session metadata</div>
             <div className="text-sm text-muted-foreground">
               <strong className="font-medium text-foreground">On by default.</strong> Shares session
               lifecycle info (provider, working directory, last command) with your coord tenant so a
@@ -1520,11 +1520,11 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       </div>
 
       {/* AI content sync — independent consent toggle (gate 1 of the
-          session-history cloud-sync consent model). Saves immediately. */}
+          session-history coord-sync consent model). Saves immediately. */}
       <div className="space-y-4 rounded-lg bg-card/50 p-4">
         <label className="flex items-center justify-between cursor-pointer p-3 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors">
           <div className="space-y-1 pr-4">
-            <div className="text-sm font-medium">AI content sync</div>
+            <div className="text-sm font-medium">Coord sync — AI content</div>
             <div className="text-sm text-muted-foreground">
               <strong className="font-medium text-foreground">On by default.</strong> Syncs AI
               conversation transcripts and tenant agentic memory (task outcomes, reflection fixes)
@@ -1537,38 +1537,38 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
               defense-in-depth, not a security boundary.
             </div>
           </div>
-          {cloudSyncEnabled === null ? (
+          {coordSyncEnabled === null ? (
             <span
-              id="label-cloud-session-sync-unknown"
+              id="label-coord-session-sync-unknown"
               className="shrink-0 text-[10px] text-amber-500 flex items-center gap-1"
-              title={cloudSyncError ?? "loading"}
+              title={coordSyncError ?? "loading"}
             >
               <AlertTriangle className="w-3 h-3" />
-              {cloudSyncError ? "unknown" : "loading…"}
+              {coordSyncError ? "unknown" : "loading…"}
             </span>
           ) : (
             <button
               type="button"
-              id="button-toggle-cloud-session-sync"
-              onClick={handleToggleCloudSync}
-              disabled={cloudSyncSaving}
+              id="button-toggle-coord-session-sync"
+              onClick={handleToggleCoordSync}
+              disabled={coordSyncSaving}
               className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
-                cloudSyncEnabled ? "bg-primary" : "bg-muted"
+                coordSyncEnabled ? "bg-primary" : "bg-muted"
               }`}
-              aria-pressed={cloudSyncEnabled}
+              aria-pressed={coordSyncEnabled}
               aria-label="Toggle AI content sync"
             >
               <span
                 className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                  cloudSyncEnabled ? "translate-x-4" : "translate-x-1"
+                  coordSyncEnabled ? "translate-x-4" : "translate-x-1"
                 }`}
               />
             </button>
           )}
         </label>
-        {cloudSyncError && (
+        {coordSyncError && (
           <p className="text-[10px] text-destructive px-3">
-            Could not read this setting ({truncate(cloudSyncError, 100)}). It has NOT been turned
+            Could not read this setting ({truncate(coordSyncError, 100)}). It has NOT been turned
             off — the runner is still using whatever you last saved.
           </p>
         )}
