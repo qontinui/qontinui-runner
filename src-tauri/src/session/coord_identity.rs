@@ -17,7 +17,7 @@
 //! | `hook`              | the SessionStart hook (`/control/session-open`)     |
 //! | `rung2`             | the anchor's own argv (`--session-id` / `--resume`) |
 //! | `provider_registry` | `<config>/sessions/<pid>.json` (Phase 1b)           |
-//! | `r2_resume`         | an R2 pane resume re-keyed to the pane's pin        |
+//! | `r2_resume`         | an R2 pane resume, re-keyed to a CONFIRMED pin only |
 //!
 //! Only pid-exact evidence may re-key a row (D5): a rung-3 transcript
 //! correlation or a rung-4 guess never reaches this seam.
@@ -34,14 +34,20 @@
 //!
 //! `confirm_claude_code_session_id` moves the local record before coord answers,
 //! and the idempotence check reads that record. So a declined re-key is RESTORED
-//! here (the record goes back to what coord last accepted), and then RETRIED,
+//! here (the record goes back to what coord last accepted — unless that id is
+//! one the harness never confirmed running while the refused id is the one it
+//! runs NOW, see [`restore_target`]), and then RETRIED,
 //! because evidence is not generally re-supplied: `run_reconcile` answers
 //! `LeaveAlone` for a confirmed record, so a confirmed rung-2 bind, like a hook
 //! or an R2 resume, happens once. Only `provider_registry` is read afresh every
-//! tick. A `refused` re-key retries every tick until the competing row lapses; a
-//! `rejected` one retries [`REJECTED_RETRY_LIMIT`] times and then only after
-//! [`REJECTED_COOLDOWN`], so a row coord will never accept costs one PATCH an
-//! hour rather than one a tick. Evidence that arrives before the pane has a coord
+//! tick. A `refused` re-key (another active row holds the id) is held: the same
+//! id is not re-keyed onto the same row again for [`ALREADY_BOUND_HOLD`], and
+//! the evidence is deferred and retried once the hold ends, so a competing row
+//! that never lapses costs one PATCH and one log line per hold rather than one
+//! a tick (it used to restore-and-retry every 45 s for as long as the other
+//! row lived). A `rejected` one retries [`REJECTED_RETRY_LIMIT`] times and then
+//! only after [`REJECTED_COOLDOWN`], so a row coord will never accept costs one
+//! PATCH an hour rather than one a tick. Evidence that arrives before the pane has a coord
 //! row is parked the same way, and is retried once the row exists.
 //!
 //! The drain never calls back into the registry: it writes the ledger, and this
@@ -69,6 +75,13 @@ pub const REJECTED_RETRY_LIMIT: u32 = 40;
 /// than a give-up.
 pub const REJECTED_COOLDOWN: Duration = Duration::from_secs(3600);
 
+/// How long a re-key coord refused with `409 harness_session_already_bound`
+/// (another ACTIVE row on the device holds the id) is held before the same id
+/// is tried on the same row again. coord accepts it only once the other row
+/// lapses, which nothing here can observe, so the hold trades up to this much
+/// delay after a lapse for not re-PATCHing on every tick while it lives.
+pub const ALREADY_BOUND_HOLD: Duration = Duration::from_secs(30 * 60);
+
 /// How many ticks parked evidence waits for its terminal's coord row. A pane's
 /// row is bound within seconds of the spawn, so a terminal still without one
 /// after about 30 minutes is gone.
@@ -84,9 +97,13 @@ pub enum RekeySource {
     /// Rung 2: the id the anchor claude's own argv names.
     Rung2,
     /// The provider's `<config>/sessions/<pid>.json` for the anchor pid
-    /// (Phase 1b; no caller on this build).
+    /// (Phase 1b; called from every reconcile tick and the boot pass through
+    /// `apply_reconcile_tick_in_app`).
     ProviderRegistry,
-    /// An R2 pane resume, re-keyed to the pane's current pin (Phase 2).
+    /// An R2 pane resume, re-keyed only to an id harness evidence CONFIRMED
+    /// the pane runs ([`crate::session::ResumePin::Confirmed`] — an adopted
+    /// pane's confirmed lifecycle record, which need not be its spawn pin); an
+    /// unconfirmed spawn pin re-keys nothing (Phase 2).
     R2Resume,
 }
 
@@ -110,8 +127,9 @@ impl RekeySource {
 
     /// Whether this source reports the id the pane's process runs NOW — the
     /// provider's registry file for the pid, or its SessionStart hook — as
-    /// opposed to the id the pane was SPAWNED with (rung 2's argv, the R2
-    /// pane resume's pin), which a `/clear` or an in-pane `/resume` leaves
+    /// opposed to an id fixed when the pane's `claude` was launched or the
+    /// pane was resumed (rung 2's argv or typed line, the confirmed id an R2
+    /// pane resume re-keys to), which a `/clear` or an in-pane `/resume` leaves
     /// behind. Only these may advance the registrar's pane-row owner (plan
     /// `2026-11-12-transcript-autobind-adopts-a-previous-boot-row-that-a-live-pane-has-replaced`).
     pub fn observes_running_id(self) -> bool {
@@ -167,6 +185,10 @@ pub enum RekeyOutcome {
     /// coord keeps rejecting this id, so it waits out [`REJECTED_COOLDOWN`] and
     /// is retried then.
     CoolingDown,
+    /// coord refused this id on this row as bound to another active row
+    /// (`harness_session_already_bound`): it is held for
+    /// [`ALREADY_BOUND_HOLD`] and retried then, not re-sent every tick.
+    BoundElsewhere,
 }
 
 /// How coord declined a re-key.
@@ -207,6 +229,14 @@ pub struct SourceCounts {
     pub rejected: u64,
 }
 
+/// A `harness_session_already_bound` refusal of one id on one session, held
+/// until `until`.
+#[derive(Debug)]
+struct BoundHold {
+    id: String,
+    until: Instant,
+}
+
 /// `rejected` answers for one id on one session.
 #[derive(Debug)]
 struct RejectedStreak {
@@ -220,10 +250,14 @@ struct SessionRekeyState {
     /// The `claude_code_session_id` coord last ACCEPTED (2xx) on a
     /// `state_change` for this session.
     last_landed: Option<String>,
+    /// The evidence source that queued [`Self::last_landed`].
+    last_landed_source: Option<RekeySource>,
     /// An unsettled decline, newest wins.
     declined: Option<Decline>,
     rejected: Option<RejectedStreak>,
-    /// Evidence that arrived during a cooldown, retried when it ends.
+    /// The id coord last refused as bound to another active row, held.
+    bound_elsewhere: Option<BoundHold>,
+    /// Evidence that arrived during a cooldown or a hold, retried when it ends.
     deferred: Option<(String, RekeySource)>,
 }
 
@@ -322,16 +356,20 @@ impl RekeyLedger {
             l.counts[source.index()].landed += 1;
             let s = l.sessions.entry(session).or_default();
             s.last_landed = Some(id.to_string());
+            s.last_landed_source = Some(source);
             s.rejected = None;
             // A decline of THIS id is moot once a later push of it landed.
             if s.declined.as_ref().is_some_and(|r| r.refused_id == id) {
                 s.declined = None;
             }
+            if s.bound_elsewhere.as_ref().is_some_and(|h| h.id == id) {
+                s.bound_elsewhere = None;
+            }
         });
     }
 
     /// The drain saw `409 harness_session_already_bound` on a `state_change`
-    /// carrying `id`.
+    /// carrying `id`. The pair is held for [`ALREADY_BOUND_HOLD`].
     pub(crate) fn note_refused(
         &self,
         session: Uuid,
@@ -339,14 +377,25 @@ impl RekeyLedger {
         previous: Option<String>,
         source: RekeySource,
     ) {
+        self.note_refused_at(session, id, previous, source, Instant::now());
+    }
+
+    fn note_refused_at(
+        &self,
+        session: Uuid,
+        id: &str,
+        previous: Option<String>,
+        source: RekeySource,
+        now: Instant,
+    ) {
         self.with(|l| {
             l.counts[source.index()].refused += 1;
-            l.sessions.entry(session).or_default().record_decline(
-                id,
-                previous,
-                source,
-                DeclineKind::AlreadyBound,
-            );
+            let s = l.sessions.entry(session).or_default();
+            s.record_decline(id, previous, source, DeclineKind::AlreadyBound);
+            s.bound_elsewhere = Some(BoundHold {
+                id: id.to_string(),
+                until: now + ALREADY_BOUND_HOLD,
+            });
         });
     }
 
@@ -396,6 +445,18 @@ impl RekeyLedger {
         self.with(|l| l.sessions.get(&session).and_then(|s| s.last_landed.clone()))
     }
 
+    /// [`Self::last_landed`] with the evidence source that queued it.
+    fn last_landed_with_source(&self, session: Uuid) -> Option<(String, RekeySource)> {
+        self.with(|l| {
+            l.sessions.get(&session).and_then(|s| {
+                let id = s.last_landed.clone()?;
+                // A landing always records its source; `Hook` is the
+                // pre-module default `from_payload` answers too.
+                Some((id, s.last_landed_source.unwrap_or(RekeySource::Hook)))
+            })
+        })
+    }
+
     fn take_decline(&self, session: Uuid) -> Option<Decline> {
         self.with(|l| l.sessions.get_mut(&session).and_then(|s| s.declined.take()))
     }
@@ -416,6 +477,16 @@ impl RekeyLedger {
                 .get(&session)
                 .and_then(|s| s.rejected.as_ref())
                 .is_some_and(|r| r.id == id && r.cooldown_until.is_some_and(|until| until > now))
+        })
+    }
+
+    /// Is `id` on `session` held after a `harness_session_already_bound`
+    /// refusal?
+    fn bound_elsewhere(&self, session: Uuid, id: &str, now: Instant) -> bool {
+        self.with(|l| {
+            l.sessions
+                .get(&session)
+                .is_some_and(|s| s.bound_held(id, now))
         })
     }
 
@@ -445,7 +516,7 @@ impl RekeyLedger {
                     .rejected
                     .as_ref()
                     .is_some_and(|r| r.id == id && r.cooldown_until.is_some_and(|u| u > now));
-                if !cooling {
+                if !cooling && !s.bound_held(&id, now) {
                     s.deferred = None;
                     due.push((*session, id, source));
                 }
@@ -454,8 +525,9 @@ impl RekeyLedger {
         })
     }
 
-    /// End every running cooldown now, so a test can cross a cooldown's end
-    /// without waiting [`REJECTED_COOLDOWN`].
+    /// End every running cooldown and already-bound hold now, so a test can
+    /// cross their end without waiting [`REJECTED_COOLDOWN`] /
+    /// [`ALREADY_BOUND_HOLD`].
     #[cfg(test)]
     pub(crate) fn end_cooldowns_for_test(&self) {
         self.with(|l| {
@@ -463,6 +535,7 @@ impl RekeyLedger {
                 if let Some(r) = s.rejected.as_mut() {
                     r.cooldown_until = None;
                 }
+                s.bound_elsewhere = None;
             }
         });
     }
@@ -546,6 +619,13 @@ impl RekeyLedger {
 }
 
 impl SessionRekeyState {
+    /// Whether `id` is still held after coord refused it as bound elsewhere.
+    fn bound_held(&self, id: &str, now: Instant) -> bool {
+        self.bound_elsewhere
+            .as_ref()
+            .is_some_and(|h| h.id == id && h.until > now)
+    }
+
     /// Record a decline, newest wins. When the pending decline's id is the one
     /// this re-key moved the record away from, coord never held that id either,
     /// so the earlier `previous` is what a restore has to go back to.
@@ -577,25 +657,63 @@ struct Restored {
     restored_to: Option<String>,
 }
 
-/// Restore a declined re-key on `session`: move the local record back to what
-/// coord holds (the last-landed id, else the row's id before the declined
-/// re-key) — only if the record still holds the declined id; a newer re-key has
-/// otherwise superseded it.
+/// What a declined re-key's local record goes back to.
+///
+/// Ordinarily what coord holds: the last-landed id, else the row's id before
+/// the declined re-key. But when the REFUSED id came from a source that
+/// observes the id the pane's process runs NOW (the SessionStart hook, the
+/// provider's `sessions/<pid>.json`), an id no such source ever confirmed is
+/// not restored: it is a spawn-time id the harness is proven NOT to run — on
+/// 2026-12-12 the spawn pin of a pane the restore then typed `claude --resume
+/// <id>` into, which the lifecycle store had already evicted as a phantom
+/// sibling, and the record was restored onto it and kept there for the whole
+/// [`ALREADY_BOUND_HOLD`]. The record then names no harness id (`None`), which
+/// is honest, and which still differs from the refused id, so the deferred
+/// retry re-keys the row once the hold ends (a record restored ONTO the refused
+/// id would answer `AlreadyCurrent` and never re-PATCH).
+fn restore_target(landed: Option<(String, RekeySource)>, decline: &Decline) -> Option<String> {
+    let refused_runs_now = decline.source.observes_running_id();
+    match landed {
+        Some((id, source)) if !refused_runs_now || source.observes_running_id() => Some(id),
+        // Landed only by a spawn-time source (rung 2's argv, an R2 resume).
+        Some(_) => None,
+        // Nothing landed this process: `previous` is the register-time pin,
+        // the resumed record's ambient id, or an unlanded re-key — none of
+        // them confirmed running.
+        None if refused_runs_now => None,
+        None => decline.previous.clone(),
+    }
+}
+
+/// Restore a declined re-key on `session`: move the local record back to
+/// [`restore_target`] — only if the record still holds the declined id; a newer
+/// re-key has otherwise superseded it.
 fn settle_session_decline(registry: &SessionRegistry, session: Uuid) -> Option<Restored> {
     let ledger = registry.coord_sync().rekeys();
     let decline = ledger.take_decline(session)?;
-    let restored_to = ledger
-        .last_landed(session)
+    let landed = ledger.last_landed_with_source(session);
+    let coord_holds = landed
+        .as_ref()
+        .map(|(id, _)| id.clone())
         .or_else(|| decline.previous.clone());
+    let restored_to = restore_target(landed, &decline);
     match registry.restore_claude_code_session_id(session, &decline.refused_id, restored_to.clone())
     {
         Ok(true) => {
+            // A `harness_session_already_bound` refusal is held, so this line
+            // prints once per hold, not once per tick.
+            let held_for_secs =
+                (decline.kind == DeclineKind::AlreadyBound).then_some(ALREADY_BOUND_HOLD.as_secs());
             tracing::info!(
                 coord_session_id = %session,
                 refused = %decline.refused_id,
                 restored_to = ?restored_to,
+                // Differs from `restored_to` only when that id was withheld as
+                // never confirmed running (see `restore_target`).
+                coord_holds = ?coord_holds,
                 source = decline.source.as_str(),
                 kind = decline.kind.as_str(),
+                held_for_secs = ?held_for_secs,
                 "coord identity: coord declined the re-key — local record restored"
             );
             Some(Restored {
@@ -720,6 +838,17 @@ fn confirm_inner(
         );
         return RekeyOutcome::CoolingDown;
     }
+    if ledger.bound_elsewhere(coord_session_id, claude_id, Instant::now()) {
+        ledger.defer(coord_session_id, claude_id, source);
+        tracing::debug!(
+            terminal_id = ?terminal_id,
+            coord_session_id = %coord_session_id,
+            session_id = %claude_id,
+            source = source.as_str(),
+            "coord identity: coord refused this id as bound to another active row — held, not re-sent"
+        );
+        return RekeyOutcome::BoundElsewhere;
+    }
 
     match registry.confirm_claude_code_session_id(coord_session_id, claude_id, source) {
         Ok(true) => {
@@ -730,7 +859,11 @@ fn confirm_inner(
                 session_id = %claude_id,
                 coord_session_id = %coord_session_id,
                 source = source.as_str(),
-                "coord row re-keyed to the CONFIRMED harness session id (queued)"
+                // `true`: the hook / provider registry named the id the process
+                // runs now. `false`: a spawn-time id (rung 2's argv, an R2
+                // resume's confirmed pin).
+                observes_running_id = source.observes_running_id(),
+                "coord row re-keyed to the harness session id the evidence names (queued)"
             );
             // Outside every registry lock: `confirm_claude_code_session_id`
             // has returned and released its record-move guard.
@@ -1654,16 +1787,14 @@ pub(crate) mod tests {
             confirm_for_terminal(&reg, "t1", Some(row), LIVE, RekeySource::ProviderRegistry),
             RekeyOutcome::Queued
         );
-        // coord declines; the next tick restores the record to the pin.
+        // coord declines; the next tick restores the record — to no id, since
+        // the pin was never confirmed running (`restore_target`).
         let ledger = reg.coord_sync().rekeys();
         ledger.note_refused(row, LIVE, Some(PIN.into()), RekeySource::ProviderRegistry);
         assert!(settle_session_decline(&reg, row).is_some());
         assert_eq!(
-            reg.describe_by_id(row)
-                .unwrap()
-                .claude_code_session_id
-                .as_deref(),
-            Some(PIN),
+            reg.describe_by_id(row).unwrap().claude_code_session_id,
+            None,
             "precondition: the decline restored the record"
         );
 
@@ -1720,6 +1851,154 @@ pub(crate) mod tests {
             RekeyOutcome::NoCoordRow
         );
         assert!(take().is_empty());
+    }
+
+    /// D3 (primary.log, runner e8ed487f0): coord refuses a provider-registry
+    /// re-key with `409 harness_session_already_bound`. The next tick restores
+    /// the record, and the provider row names the same id again on every tick
+    /// after it; none of those ticks re-sends the re-key while the hold runs.
+    /// Once the hold ends the evidence is tried once more.
+    #[test]
+    fn an_already_bound_refusal_is_not_resent_on_the_following_ticks() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let (reg, outbox) = registry(dir.path());
+        let row = reg
+            .register_external_with_lineage(intent(), None, Some(PIN.into()))
+            .unwrap();
+        let rows = valid_rows("t1", LIVE);
+        let lookup = |t: &str| (t == "t1").then_some(row);
+        let local = || reg.describe_by_id(row).unwrap().claude_code_session_id;
+
+        let first = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+        assert_eq!(first, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+        assert_eq!(rekeys_for(&outbox, row).len(), 1);
+        // The drain's answer.
+        let ledger = reg.coord_sync().rekeys();
+        ledger.note_refused(row, LIVE, Some(PIN.into()), RekeySource::ProviderRegistry);
+
+        for tick in 0..3 {
+            let out = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+            assert_eq!(
+                out,
+                vec![("t1".to_string(), RekeyOutcome::BoundElsewhere)],
+                "tick {tick}"
+            );
+            assert_eq!(
+                rekeys_for(&outbox, row).len(),
+                1,
+                "tick {tick}: the refused re-key is not re-sent"
+            );
+            // Restored to no id: the register-time pin was never confirmed
+            // running, and the refused id is the one the process runs now.
+            assert_eq!(local(), None, "tick {tick}");
+        }
+        assert_eq!(ledger.counts(RekeySource::ProviderRegistry).queued, 1);
+        assert!(
+            ledger.bound_elsewhere(row, LIVE, Instant::now()),
+            "the pair is held"
+        );
+        assert!(
+            !ledger.bound_elsewhere(row, VALID, Instant::now()),
+            "another id is not held"
+        );
+        assert!(!ledger.bound_elsewhere(row, LIVE, Instant::now() + ALREADY_BOUND_HOLD));
+
+        // The hold ends: one more attempt.
+        ledger.end_cooldowns_for_test();
+        let out = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+        assert_eq!(out, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+        assert_eq!(rekeys_for(&outbox, row).len(), 2);
+        assert_eq!(local().as_deref(), Some(LIVE));
+    }
+
+    /// `restore_target`: a refusal of the id the process runs NOW (hook /
+    /// provider registry) never restores the record onto an id only a
+    /// spawn-time source (an R2 resume's pin, rung 2's argv) ever landed, nor
+    /// onto an unlanded `previous`; every other pairing restores what coord
+    /// holds, as before.
+    #[test]
+    fn a_running_id_refusal_never_restores_an_unconfirmed_id() {
+        const X: &str = "55555555-0000-4000-8000-000000000005";
+        let decline = |source| Decline {
+            refused_id: LIVE.into(),
+            previous: Some(PIN.into()),
+            source,
+            kind: DeclineKind::AlreadyBound,
+        };
+        for refused in [RekeySource::Hook, RekeySource::ProviderRegistry] {
+            for spawn_time in [RekeySource::R2Resume, RekeySource::Rung2] {
+                assert_eq!(
+                    restore_target(Some((PIN.into(), spawn_time)), &decline(refused)),
+                    None,
+                    "{refused:?} refused, {spawn_time:?} landed"
+                );
+            }
+            for running in [RekeySource::Hook, RekeySource::ProviderRegistry] {
+                assert_eq!(
+                    restore_target(Some((X.into(), running)), &decline(refused)).as_deref(),
+                    Some(X),
+                    "{refused:?} refused, {running:?} landed"
+                );
+            }
+            assert_eq!(restore_target(None, &decline(refused)), None, "{refused:?}");
+        }
+        for refused in [RekeySource::Rung2, RekeySource::R2Resume] {
+            assert_eq!(
+                restore_target(Some((PIN.into(), RekeySource::R2Resume)), &decline(refused))
+                    .as_deref(),
+                Some(PIN),
+                "{refused:?}: a spawn-time refusal restores what coord holds"
+            );
+            assert_eq!(
+                restore_target(None, &decline(refused)).as_deref(),
+                Some(PIN),
+                "{refused:?}: nothing landed — the row's id before the re-key"
+            );
+        }
+    }
+
+    /// primary.log 2026-12-12 (terminals `5c76baf4` / `ab3dddf7`): the row's
+    /// last landing is a spawn pin P an R2 resume queued (a typed `claude
+    /// --resume` then ran LIVE, and the lifecycle store evicted P as a phantom);
+    /// the provider registry's LIVE is refused `harness_session_already_bound`.
+    /// The record is NOT restored onto P: it names no id while the hold runs,
+    /// is not re-sent during it, and re-keys to LIVE once it ends.
+    #[test]
+    fn an_already_bound_refusal_never_restores_the_record_onto_a_phantom_pin() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempfile::tempdir().unwrap();
+        let (reg, outbox) = registry(dir.path());
+        let row = reg
+            .register_external_with_lineage(intent(), None, Some(PIN.into()))
+            .unwrap();
+        let ledger = reg.coord_sync().rekeys();
+        ledger.note_landed(row, PIN, RekeySource::R2Resume);
+        let rows = valid_rows("t1", LIVE);
+        let lookup = |t: &str| (t == "t1").then_some(row);
+        let local = || reg.describe_by_id(row).unwrap().claude_code_session_id;
+
+        let first = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+        assert_eq!(first, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+        ledger.note_refused(row, LIVE, Some(PIN.into()), RekeySource::ProviderRegistry);
+
+        let restored = settle_session_decline(&reg, row).expect("the record held LIVE");
+        assert_eq!(restored.restored_to, None, "never the phantom pin");
+        assert_eq!(local(), None);
+
+        let held = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+        assert_eq!(held, vec![("t1".to_string(), RekeyOutcome::BoundElsewhere)]);
+        assert_eq!(rekeys_for(&outbox, row).len(), 1, "held, not re-sent");
+        assert_eq!(local(), None);
+
+        ledger.end_cooldowns_for_test();
+        let after = apply_reconcile_tick_with(&reg, &[], &rows, lookup);
+        assert_eq!(after, vec![("t1".to_string(), RekeyOutcome::Queued)]);
+        let sent = rekeys_for(&outbox, row);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].payload["claude_code_session_id"], json!(LIVE));
+        assert_eq!(sent[1].payload["rekey_previous"], JsonValue::Null);
+        assert_eq!(local().as_deref(), Some(LIVE));
     }
 
     /// A then B declined in one drain window: coord never held A, so a restore

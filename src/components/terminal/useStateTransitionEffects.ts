@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { deliverApprovals } from "./approveAll";
+import { deliverApprovals, type ApprovalWriteTarget } from "./approveAll";
 import { evaluateTransitions } from "./transitionAutomation";
 import { instanceStorage } from "@/lib/instance-storage";
 import type { SessionState } from "./useZoneLayout";
@@ -20,7 +20,7 @@ export interface UseStateTransitionEffectsParams {
    * `2026-07-28-runner-many-sessions-performance` §0 A1).
    */
   getLastOutputLines: (tabId: string) => string[];
-  terminalRefs: Map<string, React.RefObject<{ writeToTerminal: (data: string) => void } | null>>;
+  terminalRefs: Map<string, React.RefObject<ApprovalWriteTarget | null>>;
   stateEntryTimeRef: React.MutableRefObject<Record<string, number>>;
   stateTimeAccumRef: React.MutableRefObject<Record<SessionState, number>>;
   setFocusedZone: (z: number) => void;
@@ -30,6 +30,12 @@ export interface UseStateTransitionEffectsParams {
 
 export interface UseStateTransitionEffectsReturn {
   flashingTabs: Set<string>;
+  /**
+   * Flash one pane's border once — the `zone-flash` a needs-input transition
+   * shows — so a "take me to it" action visibly lands (the resume-live
+   * dialog's "Go to the existing pane").
+   */
+  flashTab: (tabId: string) => void;
   unseenNeedsInput: Set<string>;
   setUnseenNeedsInput: React.Dispatch<React.SetStateAction<Set<string>>>;
   autoApprovePatterns: string[];
@@ -47,6 +53,9 @@ export interface UseStateTransitionEffectsReturn {
   pendingRestarts: Record<number, number>;
   cancelPendingRestart: (zoneIndex: number) => void;
 }
+
+/** How long a {@link UseStateTransitionEffectsReturn.flashTab} flash lasts. */
+const FOCUS_FLASH_MS = 1600;
 
 export function useStateTransitionEffects(
   params: UseStateTransitionEffectsParams,
@@ -103,6 +112,20 @@ export function useStateTransitionEffects(
 
   const setAutoApprovePatterns = useCallback((patterns: string[]) => {
     setAutoApprovePatternsState(patterns);
+  }, []);
+
+  const flashTab = useCallback((tabId: string) => {
+    setFlashingTabs((old) => (old.has(tabId) ? old : new Set(old).add(tabId)));
+    // Longer than the needs-input flash's 1 s: the pane may be on a page that
+    // is still being switched to, and must still be flashing when it paints.
+    setTimeout(() => {
+      setFlashingTabs((old) => {
+        if (!old.has(tabId)) return old;
+        const next = new Set(old);
+        next.delete(tabId);
+        return next;
+      });
+    }, FOCUS_FLASH_MS);
   }, []);
 
   const cancelPendingRestart = useCallback((zoneIndex: number) => {
@@ -188,8 +211,7 @@ export function useStateTransitionEffects(
     // Dwell-time accounting + history, in observation order.
     for (const change of stateChanges) {
       if (change.from && stateEntryTimeRef.current[change.tabId]) {
-        stateTimeAccumRef.current[change.from] +=
-          now - stateEntryTimeRef.current[change.tabId];
+        stateTimeAccumRef.current[change.from] += now - stateEntryTimeRef.current[change.tabId];
       }
       stateEntryTimeRef.current[change.tabId] = now;
 
@@ -254,7 +276,9 @@ export function useStateTransitionEffects(
     // is still waiting.
     for (const tabId of approvals) {
       const tab = tabs.find((t) => t.id === tabId);
-      void deliverApprovals([tabId], terminalRefs, "y\r").then((report) => {
+      // `auto_approve`: the rule answered, not a person — the runner records
+      // no operator input for it.
+      void deliverApprovals([tabId], terminalRefs, "y\r", "auto_approve").then((report) => {
         if (report.delivered === 0) return;
         setAutoApproveCount((c) => c + report.delivered);
         addHistoryEvent("Auto-approved", tab?.title ?? tabId, undefined, "#9ece6a");
@@ -357,6 +381,7 @@ export function useStateTransitionEffects(
 
   return {
     flashingTabs,
+    flashTab,
     unseenNeedsInput,
     setUnseenNeedsInput,
     autoApprovePatterns,

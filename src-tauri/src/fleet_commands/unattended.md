@@ -399,7 +399,66 @@ Write `(no_agent_door)` after the state, so a reader can tell owed agent work
 from a hand-off that really needs the operator.
 
 **A commit on a pushed branch that is not on `origin/main` by content cannot be
-WATCHED unless a PR carries it.** Whether one does is decided by
+WATCHED unless a PR carries it — or a plan lane holds it released.** The lane
+arm is served `planning-and-scope`
+`a-released-lane-plan-is-watched-by-its-read-back-lane-close-gate` (plan
+`2026-12-12-plans-land-in-lanes-so-one-pr-carries-several-plans`, POLICY_GAP 2;
+`/implement-plan` "Lane mode (`--lane`)" L5). Read the clause live; it governs
+over this summary. A commit this session released into a plan lane is WATCHED,
+and does not hold the session open, only when ALL of these were read back:
+1. `lane.sh status --lane <owner/repo>/<name>` (exit 0, a `STATUS` line)
+   naming the plan in `stems=`, and the lane branch tip on origin containing
+   the plan's commits, identified by their `Plan:` trailers (a close's rebase
+   changes their hashes);
+2. while no lane PR exists, BOTH the batch's lane close gate (a `time_elapsed`
+   gate no later than the batch's close trigger, whose `run_skill`
+   continuation closes the batch) AND its backstop `time_elapsed` gate at the
+   trigger + 2 h, each read back with `armed && will_dispatch` and its gate id
+   in full; once the batch has closed, the lane PR's `pr_merged` gate naming
+   the plan, read back the same way — from then on the ordinary PR rule below
+   governs;
+3. the lane ledger — in the LANE repo on origin, `refs/lanes/<name>/ledger` —
+   carrying this plan's release row (its commit range and review id) AND the
+   batch's `gates` row that `lane.sh record-gates` writes AFTER both gates of
+   item 2 were read back, naming those same gate ids. Gates read back but not
+   recorded (`record-gates` answered `UNKNOWN`, or was never run) are not yet
+   the watch.
+
+A gate other than the batch's own close and backstop gates never satisfies
+item 2, and a gate that cannot be read back is not a watch. A RELEASED lane
+commit that fails only item 3 (both gates read back, `record-gates` still
+`UNKNOWN`) is `IMPEDED (environment)` with the coord finding `/implement-plan`
+L5 item 3 posts. It is never DROPPED and never sent down the fresh-branch path:
+the batch already carries it, and a PR of its own would land it twice. A `lane.sh` verdict
+other than `STATUS` (`UNKNOWN`, a usage exit, an absent script) is not evidence
+either way. Unreleased lane work, a branch with no ledger row, and a lane
+outside the clause's bounds (qontinui/qontinui-coord lanes of that plan only,
+until the clause expires) are NOT covered: such a commit is DROPPED unless the
+PR arm holds.
+
+A commit evicted to `lane-evict/<stem>/…` is out of the lane. An evict ref
+never gets a PR of its own, and is never sent down the fresh-branch path:
+`/implement-plan` L6 replays its commits onto a fresh allocation instead.
+Judge the evict ref as ONE unit:
+- **Carried**: a PR carrying the plan's `Plan: <stem>` marker, whose head is
+  not a `lane/<name>/*` branch, was opened after the evict by the replay run.
+  The lane PR never counts: it lists every stem released into the batch. Judge
+  that PR by the PR arm below.
+  `git patch-id --stable` only corroborates, and a miss there is not a miss.
+  The replay recommits the wip commit's contents and may resolve conflicts,
+  so its patches change.
+- **Replay waiting or running**: WATCHED when `coord_watch_verdict` reads
+  `watched` on any of the plan's `lane-evict <stem> replay*` gates, open or
+  cleared. A cleared gate whose replay run is live reads `watched` too. An
+  open `lane-evict <stem> replay hold` gate is `IMPEDED (environment)`
+  instead, with the finding id L6 posted and the hold's gate id.
+- **A regeneration evict** (`/implement-plan` L6 defines it): RECORDED by the
+  closer's finding, and never replayed. The next close regenerates the
+  inventory, and that regeneration is only correct on top of the lane batch.
+- **Otherwise**: DROPPED. Step 2 registers L2's 60 s replay gate for the plan
+  and reads it back. It never replays the ref inline.
+
+For the PR arm, whether a PR carries the commit is decided by
 `knowledge-base/qontinui-specific/coord-ff-lands.md` → "Pushing to a branch
 whose PR may already have landed":
 - An OPEN PR is necessary but not sufficient (phantom-open).
@@ -760,6 +819,8 @@ Independently of capture, audit this session against `planning-and-scope`
 >
 > Where no census tool is reachable at all, a route negative cannot be
 > settled and is UNVERIFIED.
+> Your deployment's reference documentation names where these tools are
+> installed and how to invoke them.
 >
 > A stamp counts only when the tool EMITTED it on this box; a line you typed,
 > however well-formed, is not evidence. It counts only beside the negative it
@@ -997,6 +1058,40 @@ literal and the code works — which is why review misses it — and filled, the
 field reference vanishes. `/unattended` takes an argument, so this is live.
 Check #18's harness-placeholder guard refuses it, and it refused exactly these
 helpers twice during authoring.
+
+#### Run it — one command, these fences verbatim
+
+Where the fleet config checkout is present, do not retype the two
+fences below into a tool call. Run them through its reap script, which pulls
+them out of this file at run time and executes them unchanged. It keeps no
+copy of its own, and it finds both fences with check #101's own locator, so
+the Enumerate fence it runs is the one #101 lints and runs against a fixture.
+No lint executes the Kill fence; it runs verbatim. It reads this file from
+its own checkout's working tree, so on every run that gets that far (not `--print-fence`) its first line
+names the file and the git blob id it ran. A retyped scan is not this step: a recipe protects only
+the run that pastes it in whole.
+
+```bash
+bash <workspace-root>/qontinui-claude-config/scripts/unattended-process-reap.sh [--kill <pid>:<starttime>]...
+```
+
+A run with no `--kill` enumerates and retains every candidate, which is the
+default. For each candidate that one of the four staleness proofs above
+covers, read its
+artifact first, then run the script again with
+`--kill <pid>:<starttime>` (one per pid). The script never decides that
+anything is stale. If any pair it is given is not a `candidate` row of its own
+fresh enumeration, it signals none of them. It also refuses (UNKNOWN) on
+output that a process's command line could have forged. Its last line is
+`HEADLINE <h>`, where `<h>` is spelled as "Reporting it" below spells it.
+Paste `<h>` verbatim as the Step 4 item. Exit codes: 0 `REAPED` or `NO CANDIDATES`, 1
+`STALE PROCESSES LEFT`, 3 `PROCESS REAP UNKNOWN` (including a fence it could
+not find in this file), and 2 for a usage error. A `--kill` run enumerates
+again, so its counts describe that run.
+
+Where the script is absent (a runner-bundled copy of this command on a device
+with no fleet config checkout), run the two fences below yourself,
+each one whole and unaltered.
 
 #### Enumerate
 
@@ -1629,6 +1724,8 @@ the census trailer is part of the body, or the finding is not posted.
 >
 > Where no census tool is reachable at all, a route negative cannot be
 > settled and is UNVERIFIED.
+> Your deployment's reference documentation names where these tools are
+> installed and how to invoke them.
 >
 > A stamp counts only when the tool EMITTED it on this box; a line you typed,
 > however well-formed, is not evidence. It counts only beside the negative it
@@ -3403,8 +3500,12 @@ lives there, once; do not copy it here. That step's own skip rule covers
 subproject tools, then coord's `unknown tool` error until its build serves
 them), a `schema_migration_pending`, a `caller_session_unproven`, a
 `subproject_is_a_scheduler_bucket` (this session sits in a coord producer's
-standing `scheduled:<label>` bucket, whose note no member may write), an
-`origin_unknown`, `note_moved` (after the one retry) or a dead transport records its code and moves on to Step 5.
+standing `scheduled:<label>` bucket, whose note no member may write; coord
+refuses it 422 as well), an `origin_unknown`, a `note_moved` that survived the
+one retry `/finish-session` allows (another closer is writing the same
+subproject), or a dead transport records its code and moves on to Step 5. An
+`if_note_at: UNKNOWN` suffix (a coord predating the precondition) is reported
+beside the written line, never as a failure.
 On the bucket arm the paragraph is still owed to its work: put it in Step 2's
 durable stores (the plan's status block, or a gate with a continuation), as
 `/finish-session` Part A step 4's bucket arm says. None of them changes the
@@ -3482,7 +3583,8 @@ So, per PR this session opened:
 
 - **Pushed, not yet merged** (checks still running or queued on the last push,
   green, queued for land, BEHIND, or UNSTABLE because `main` moved — a
-  textual conflict is the owed case below, not this one)
+  textual conflict and an uncleared agent escalate hit are the owed cases
+  below, not this one)
   → **WATCHED**, once Step 1's evidence holds: a read-back `pr_merged` gate
   (register one if none exists). It never holds the session open.
 - **Red, but not a code error** → also **WATCHED**, not IMPEDED, when EVERY
@@ -3508,10 +3610,43 @@ So, per PR this session opened:
   `mergeable: false` alone decides nothing. When the branch's author session is
   gone, adopt by route-around [policy: `git-operations`
   `abandoned-pr-branch-is-adoptable-by-route-around`].
+- **Agent-clearable escalate hit not yet cleared for the current head** — the
+  PR's `coord_pr_status` `blockers` carry an `escalate-path hits` entry with an
+  `agent:` disposition (read it even when it is "pending behind `<code>`"; do
+  NOT route by `rebase_block_disposition`, which reads `none` here) → owed,
+  **not** watched: no fixer lane acts on it, so no `pr_merged` gate can fire.
+  A current coord never shows the line beside a passing verdict (`none`); an
+  entry still reading "pending behind `none`" is the older build's display
+  defect `/babysit-prs` describes: re-evaluate once (`coord_reevaluate`) and
+  treat the hits as owed only if the fresh code is `escalate-path-matched`. The
+  PR is **clear of the hit** only when the card carries no such entry, or when
+  `~/.qontinui/review-arm/<session-id>.json` holds an `escalate_evidence[]` row
+  for that PR whose `head_sha` equals the card's current `head_sha`, whose
+  `evidence_ref` and `cleared` are non-empty and whose `not_cleared` is empty or
+  absent (`/implement-plan` Step 4.8 writes
+  it). While another tier masks the escalate one, the card keeps listing a hit
+  after its evidence is accepted, so the artifact row, not the card line, is the
+  proof; a head that moved (including
+  coord's own back-merge) voids it. Owed: run `/implement-plan` Step 4.8's
+  submission now (a session that did not run `/implement-plan` follows
+  `/babysit-prs`'s `escalate-path-matched` recipe directly, reads the
+  registry's `code-reviewer` row and takes its arm per `/implement-plan`
+  Step 4.4 item 3's arm table, then takes its independence evidence per
+  `/implement-plan` Step 4.8 item 2's arm-to-independence mapping, and records the
+  receipt through the recorder call `/implement-plan` Step 4.8 item 3 shows, an
+  `escalate_evidence` patch)
+  and the PR is then classified again by these bullets. A refusal that survives
+  the fixes it names is classified by `/implement-plan` Step 4.8 item 4 — `IMPEDED
+  (environment)` or `IMPEDED (operator_reserved)`, each with that cause's evidence
+  from the Step 1 table above — and a PR whose uncleared hits are all
+  `operator:` is `IMPEDED (operator_reserved)`, not WATCHED
+  [policy: `finished-criteria` `an-agent-clearable-escalate-hit-is-owed-not-watched`].
+  With no session id the receipt cannot be kept: the PR stays owed (UNKNOWN,
+  never cleared) and ends DROPPED at close.
 
 **An owed PR is never WATCHED.** A `pr_merged` gate on it does not make it
-WATCHED: on a conflict no land can fire it, and on a code-red head it waits on
-work nobody else owes. An owed PR still unfixed at close is **DROPPED**, and so
+WATCHED: on a conflict or an uncleared escalate hit no land can fire it, and on
+a code-red head it waits on work nobody else owes. An owed PR still unfixed at close is **DROPPED**, and so
 holds the session open through the gate below. Step 2 cannot convert it either:
 no gate, finding, memory or plan discharges an owed PR. Only the fix or the
 rebase does, or an IMPEDED row that meets Step 1's own evidence rules.
@@ -3638,7 +3773,9 @@ hold, which is box-global and has twice been measured pointing at a live peer.
 An unscoped call is refused outright (`harness_session_id_required`); there is no
 device-wide fallback left to reach for, and there must not be — falling back to
 the device-wide pick would mark somebody else's session done and remove it from
-their resume set.
+their resume set. The write takes `claude_code_session_id` and `session_status`,
+not `session_id` / `status`. When the tool's schema is not in your prompt, load
+it first.
 
 **When that scoped write is refused, read WHICH refusal you got.** Since
 `qontinui-coord#2052` there are two strings with two different remedies:
@@ -3659,6 +3796,34 @@ coord half owed, a runner-hosted session does NOT create a row — `/finish-sess
 Part A step 1b's runner-hosted arm is the terminal state. An operator-launched
 session **binds its own row, then re-issues the write** — the same step 1b. Both strings are expanded, with the remedy and
 the terminal state that remains, in the two-failure split at the end of this step.
+
+**Where you read that the session is finished: the work axis, by any of three doors.**
+This is served policy `finished-criteria` `a-finish-is-read-back-from-the-work-axis`;
+`ux-priorities` `a-status-signal-must-observe-the-state-it-names` is why. The
+doors are:
+
+- over HTTP, `GET /coord/sessions/work-status?claude_code_session_ids=<id>`
+  (`statuses[<id>].session_status`);
+- over MCP only, `coord_orient {claude_code_session_id: <your own harness id>,
+  session_only: true}`. Check `your_session.session_status == "finished"`, with
+  `last_progress_at` / `state_started_at` for when it was recorded. A
+  `reason: session_not_active` still carries the row's `session_status`, so a
+  finished session that has since gone stale or closed reads `finished` there;
+- the write's own reply. `coord_report_status` returns `session_outcome
+  {result, reason, session_status, last_progress_at, state_started_at,
+  read_back}`, and its `session_status: "finished"` is sufficient by itself.
+  `result: restamped` (reason `finish_restamped`) is a finish over an
+  already-finished row, not a failure.
+
+Two things are **not** that read:
+
+- `coord_resolve_session`'s `liveness` (and its legacy top-level `status`) is
+  heartbeat state, and a finished session that is still running reads `live`.
+- The runner's `finishSynced` is its local ACK flag. **`false` is not evidence
+  coord is unfinished** (a finish written straight over MCP never moves it), and
+  `true` is not proof coord is finished.
+
+`/finish-session`'s *Read back before you report* spells out each read.
 
 ### What this step is NOT
 
@@ -3774,7 +3939,8 @@ line: branch on `$QONTINUI_RUNNER_CONTEXT` (empty: call
 `coord_bind_self_session` with `create_if_absent: true`, read `unbound_sibling_rows`
 in the answer and name a non-zero value as a possible fork; non-empty: do NOT
 create — the runner binds its own row, as Step 4.9 says — and report the session
-not finished, runner-hosted, own row unbound, unless Step 1 answered `"none"` /
+not finished, runner-hosted, own row unbound (or `runner-hosted, own row not active`
+when the refusal is `session_not_active`), unless Step 1 answered `"none"` /
 `"reason_only"` with `finishSynced: true` to the finish POST itself, where step 1b
 says what to report).
 Never bind a row picked out of
@@ -3809,6 +3975,9 @@ On the runner-hosted arm, where no bind is attempted, the line is instead:
 > finish write was refused `<reason>`, and the runner's own row is not bound to
 > this harness id. No row was created (Step 4.9's rule).
 > Dossier `finish-session-no-safe-rung-for-unregistered-session`.
+> When the refusal was `session_not_active`, the headline reads `runner-hosted, own
+> row not active` and the body says the row exists but is not active (name its
+> `state` as `/finish-session` Step 4 reports it); still no row was created.
 
 A bind that succeeded on the operator-launched arm but reported a non-zero
 `unbound_sibling_rows` is not a terminal state — it is a finished session with a

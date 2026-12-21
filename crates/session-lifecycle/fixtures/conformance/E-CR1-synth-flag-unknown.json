@@ -1,0 +1,116 @@
+{
+ "id": "E-CR1",
+ "cell": "synth-flag-unknown",
+ "title": "E-CR1 CR-1, synthetic: an unreadable keepalive flag leaves S Unknown for a declining fired loop tick, gating the close until overdue",
+ "source": {
+  "kind": "synthetic",
+  "row": "E-CR1.md §4 **CR-1. The keepalive is gated, and the gate is host-readable.** Arm `Keepalive` only for a tick a loop cron FIRED (the user record's `wakeupSource: \"loop_wakeup\"`, never a typed `/loop`) that ends with no `ScheduleWakeup`, and only when (a) `CLAUDE_CODE_LOOP_KEEPALIVE` is set in that `claude`'s environment (`/proc/<pid>/environ` on Linux; any set value is used as given), else (b) the account's `<CLAUDE_CONFIG_DIR>/.claude.json` `cachedGrowthBookFeatures.tengu_kairos_loop_keepalive` is true (ABSENT = false, the bundle's own default), or (c) the tick ended on an API error (`isApiErrorMessage`), which arms it whatever the flag says. With the flag unreadable the axis is `Unknown` for that window (gating, no close), never armed or empty by default. Otherwise the loop has ENDED. Source, 2.1.332 bundle (`useScheduledTasks`): `if((z8a()||h)&&!h0())K8a(g,T)`, where `z8a()` returns `CLAUDE_CODE_LOOP_KEEPALIVE` if set, else `w(\"tengu_kairos_loop_keepalive\",!1)`; `h` is the last message's `isApiErrorMessage`; `g` is the tick in flight, which only a loop cron's fire sets. Arm (c) was not exercised live; it is read from the bundle only.",
+  "note": "synthetic: keep4's record shape with the keepalive flag unreadable. CR-1: with the flag unreadable the axis is Unknown for that window (gating, no close), never armed or empty by default; past the keepalive time + OVERDUE it reads empty and the finished, attended session closes. The keepalive time is the declining tick's end + 1,200 s rounded up to the minute (23.67 min here), so the window closes at 33.67 min.",
+  "files": [
+   {
+    "path": "experiments/E-CR1.md",
+    "sha256": "5b892273860ad5e199e0e361cf0abe9537111a90fc37dfad895bf4f9f52aea1e"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "now": 3.0,
+   "expect": {
+    "action": "observe",
+    "observe": "Unknown(Unk { probe: \"keepalive_flag\"",
+    "axes": {
+     "selfcont": "Unknown"
+    }
+   }
+  },
+  {
+   "now": 20.0,
+   "expect": {
+    "action": "observe",
+    "observe": "Unknown(Unk { probe: \"keepalive_flag\"",
+    "axes": {
+     "selfcont": "Unknown"
+    }
+   }
+  },
+  {
+   "now": 28.0,
+   "expect": {
+    "action": "observe",
+    "observe": "Unknown(Unk { probe: \"keepalive_flag\"",
+    "axes": {
+     "selfcont": "Unknown"
+    }
+   }
+  },
+  {
+   "now": 35.0,
+   "expect": {
+    "rule": "D20",
+    "action": "close"
+   }
+  }
+ ],
+ "t0_ms": 1795738219886,
+ "state": {
+  "mode": "attended"
+ },
+ "readers": {
+  "transcript": {
+   "instance": [
+    11,
+    111,
+    -1
+   ],
+   "keepalive_flag": "unknown",
+   "emit": [
+    "selfcont"
+   ],
+   "records": [
+    {
+     "r": "open",
+     "at": 1.0,
+     "origin": "human"
+    },
+    {
+     "r": "wakeup",
+     "at": 1.039567,
+     "target": 2.668567,
+     "stop": false
+    },
+    {
+     "r": "turn_end",
+     "at": 1.058083,
+     "loop": true
+    },
+    {
+     "r": "wakeup_fired",
+     "at": 2.675967
+    },
+    {
+     "r": "open",
+     "at": 2.676883,
+     "origin": "scheduled"
+    },
+    {
+     "r": "turn_end",
+     "at": 2.691983,
+     "loop": true
+    }
+   ]
+  }
+ },
+ "partners": [
+  {
+   "mutations": [
+    "UnknownFlagReadsFalse"
+   ],
+   "why": "an unreadable flag reads as off: the ended loop reads empty and the session closes inside the unknown window"
+  }
+ ],
+ "widening": {
+  "reviewed_against": "architecture §2.4 keepalive row and §2.1 S; the 2.1.332 bundle's useScheduledTasks arming (CR-1)",
+  "evidence": "E-CR1 keep, keep2, keep4 (typed or flag-off declines arm nothing; mutations typed_tick_arms, no_flag_gate caught); E-CR1-synth-flag-unknown (cell #3, the now=35 step: the overdue close of a declining fired tick with the flag unreadable, which the reconstructed 0.1.0's ungated keepalive held)"
+ }
+}

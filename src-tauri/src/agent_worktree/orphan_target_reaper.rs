@@ -1072,8 +1072,14 @@ fn cargo_lock_held(target_root: &Path) -> LockState {
 }
 
 /// Whether a `.cargo-lock` under any profile dir of `target_root` is held by a
-/// live cargo invocation (Windows: a write-open fails with a sharing violation).
-/// Mirrors [`super::reclaim`]'s `cargo_lock_held`, but tri-state.
+/// live cargo invocation. Mirrors [`super::reclaim`]'s `cargo_lock_held`, but
+/// tri-state.
+///
+/// **Windows:** cargo holds its lock with an exclusive `LockFileEx` byte-range
+/// lock, not a sharing mode, so a write-open of a held `.cargo-lock` SUCCEEDS.
+/// The probe is [`super::cargo_locks::lock_file_held`] (`File::try_lock`),
+/// which answers `WouldBlock` while cargo holds it; the old write-open test
+/// stays as a second signal for a holder that denies write sharing.
 ///
 /// **Fail-closed, without fabricating an observation.** Every failed READ
 /// answers [`LockState::Unknown`], which the caller refuses exactly like `Held`
@@ -1082,11 +1088,11 @@ fn cargo_lock_held(target_root: &Path) -> LockState {
 /// blip under `skipped_live` ("a build is in flight here") on the very line the
 /// arming decision is reviewed from.
 ///
-/// The write-open failure stays `Held` on purpose: it is not an incidental read
-/// error, it IS the sharing-violation probe. Windows reports the violation with
-/// the same `ErrorKind` a permissions denial would, so the two are not
-/// separable here — and a lock file that exists and cannot be opened for write
-/// is the positive signal this function is built around.
+/// A lock file that exists but cannot be opened, lock-probed or write-opened
+/// stays `Held` on purpose: a sharing-mode holder answers with the same
+/// `ErrorKind` a permissions denial would, so the two are not separable here,
+/// and the existing lock file is itself evidence a build took it. A lock whose
+/// existence cannot be re-established after a failed probe is `Unknown`.
 #[cfg(not(target_os = "linux"))]
 fn cargo_lock_held(target_root: &Path) -> LockState {
     let mut profile_dirs: Vec<PathBuf> =
@@ -1114,6 +1120,19 @@ fn cargo_lock_held(target_root: &Path) -> LockState {
             Err(_) => return LockState::Unknown,
             Ok(_) => {}
         }
+        match super::cargo_locks::lock_file_held(&lock) {
+            Some(true) => return LockState::Held,
+            Some(false) => {}
+            None => match lock.try_exists() {
+                // Vanished since the stat → nothing holds it.
+                Ok(false) => continue,
+                // Present but unopenable/un-probeable: a sharing-mode holder.
+                Ok(true) => return LockState::Held,
+                // Its existence could not be established.
+                Err(_) => return LockState::Unknown,
+            },
+        }
+        // Second signal: a holder that denies write sharing.
         match std::fs::OpenOptions::new().write(true).open(&lock) {
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -4642,6 +4661,35 @@ mod tests {",
             LockState::Held,
             "an exclusively-held lock reads as building"
         );
+    }
+
+    // ---- Windows: cargo's LockFileEx lock, which a write-open cannot see ----
+    #[cfg(windows)]
+    #[test]
+    fn cargo_lock_held_detects_a_lockfileex_lock_an_open_cannot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tgt = tmp.path().join("t");
+        mk_target_root(&tgt);
+        let lock = tgt.join("debug/.cargo-lock");
+        fs::write(&lock, b"").unwrap();
+        assert_eq!(cargo_lock_held(&tgt), LockState::Free);
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+        holder.lock().expect("exclusive lock, as cargo takes it");
+        // The old probe's premise is false: a write-open of the held lock succeeds.
+        assert!(std::fs::OpenOptions::new().write(true).open(&lock).is_ok());
+        assert_eq!(
+            cargo_lock_held(&tgt),
+            LockState::Held,
+            "a LockFileEx-held lock reads as building"
+        );
+        // Release explicitly: Windows may delay an unlock-on-close.
+        holder.unlock().unwrap();
+        drop(holder);
+        assert_eq!(cargo_lock_held(&tgt), LockState::Free);
     }
 
     // ---- Linux: the live-build lock guard reads cargo's flock ----

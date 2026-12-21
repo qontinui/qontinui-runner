@@ -216,7 +216,10 @@ const fn default_probe_safe() -> bool {
 pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "get_web_integration_status",
-        dispatch: Dispatch::Frontend,
+        // In-process: answers over HTTP even when the webview IPC is wedged
+        // (plan 2026-10-11-runner-coord-credential-self-renewal-land-and-close-the-dark-gap,
+        // Phase 5). See `in_process_get_web_integration_status`.
+        dispatch: Dispatch::InProcess,
         description: "Return the persisted web-integration settings plus live registration state (runner id, last heartbeat, last registration error). `settingsFault` is non-null when settings.json could not be read — every other field is then a placeholder, not the user's saved configuration.",
         args_schema: "{}",
         response_schema: "{ \"enabled\": boolean, \"backendUrl\": string, \"webBaseUrl\": string, \"runnerTokenMasked\": string, \"runnerId\": string | null, \"lastHeartbeatAt\": string | null, \"registrationError\": string | null, \"wsConnected\": boolean, \"settingsFault\": { \"path\": string, \"error\": string, \"detectedAtUnix\": number } | null }",
@@ -477,7 +480,7 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "terminal_set_title",
         dispatch: Dispatch::Frontend,
-        description: "Update a terminal session's display title. Mirrors OSC 0/2 titles emitted by the PTY into TerminalSession.title and broadcasts terminal-title-changed to other webviews / WS subscribers. Pair to ZoneGrid's onTitleChange handler.",
+        description: "Record a terminal session's current-activity title (the OSC 0/2 title the PTY child emits) as TerminalSession.activity_title and broadcast terminal-title-changed {id, activityTitle} to other webviews / WS subscribers. Never rewrites the session's display title or the lifecycle record's conversation title. Pair to ZoneGrid's onTitleChange handler.",
         args_schema: r#"{"type":"object","required":["terminalId","title"],"properties":{"terminalId":{"type":"string"},"title":{"type":"string"}},"additionalProperties":false}"#,
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":["object","null"]}}}"#,
         // Required `terminalId` + `title`; empty-args probe would always
@@ -695,6 +698,15 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
         description: "Return the remote identity (target device / session) of every remote-attached terminal tab, keyed by terminal id (already registered in Tauri; this entry only allowlists it over HTTP). READ-ONLY. A terminal absent from `data` is a local tab, or one that never attached remotely. This exists because `terminal_list`'s shared-schema `TerminalInfo` cannot carry the remote identity.",
         args_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"object","description":"map of terminalId -> remote identity"}}}"#,
+        probe_with_empty_args: true,
+        observe_projection: None,
+    },
+    ProxyableCommand {
+        name: "terminal_holder_states",
+        dispatch: Dispatch::Frontend,
+        description: "Return what backs every open terminal's PTY, keyed by terminal id (plan 2026-11-24-runner-upgrades-itself-daily D7). READ-ONLY. Each value is `{holder, upgradeSafe, notUpgradeSafe}`: `holder: false` is an in-process pane, with `notUpgradeSafe.reason` `holder_disabled` (terminal.pty_holder off) or `holder_spawn_failed` (a fallback; `kind` names the failure, e.g. `child_enoent`, `child_emfile`, `holder_silent`), and `unprotected_cgroup` marks a holder that dies with the runner's unit, `cgroup_unknown` an adopted holder whose cgroup could not be read (not upgrade-safe: unknown, not safe). `null` is a remote mirror tab, whose holder question belongs to its own device. A poisoned registry is an invoke error, never an empty map.",
+        args_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"object","description":"map of terminalId -> holder state or null"}}}"#,
         probe_with_empty_args: true,
         observe_projection: None,
     },

@@ -120,7 +120,16 @@ impl ScannerRun {
             interval.tick().await;
             hb.tick();
 
-            let devices = usb_transport.scan_devices().await;
+            // One adb listing per pass; its outcome (answered or not, the
+            // ready count) is published for the heartbeat's `device:android`
+            // token before the list drives registration.
+            let listing = crate::mcp::adb_helper::list_devices_checked().await;
+            crate::fleet::android_device_probe::record_scan(&listing, std::time::Instant::now());
+            let devices: Vec<(String, String, Option<String>)> = listing
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| (d.serial, d.state, d.model))
+                .collect();
 
             // Register newly connected physical devices.
             //

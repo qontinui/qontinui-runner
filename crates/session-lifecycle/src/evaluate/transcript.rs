@@ -482,10 +482,16 @@ pub fn selfconts_from(
                     && !mutated(Mutation::DropKeepaliveRule);
                 if candidate {
                     let at = keepalive_time(r.at);
-                    let gate = if turn_api_error || mutated(Mutation::NoKeepaliveFlagGate) {
+                    let api_error_arm =
+                        turn_api_error && !mutated(Mutation::NoApiErrorKeepaliveArm);
+                    let gate = if api_error_arm || mutated(Mutation::NoKeepaliveFlagGate) {
                         Tri::True
                     } else {
                         keepalive_flag.clone()
+                    };
+                    let gate = match gate {
+                        Tri::Unknown(_) if mutated(Mutation::UnknownFlagReadsFalse) => Tri::False,
+                        g => g,
                     };
                     match gate {
                         Tri::True => keepalive = Some((at, r.at)),

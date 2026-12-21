@@ -26,6 +26,10 @@ name = "qontinui-pty-holder"
 path = "src/main.rs"
 
 [dependencies]
+# The error type portable-pty's spawn returns; named directly so a spawn
+# failure's OS code can be read from its cause chain (`pty::attempt_error_from_spawn`).
+# Already in the build through portable-pty.
+anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Phase 2: the holder OWNS its pane's PTY. The same version src-tauri uses

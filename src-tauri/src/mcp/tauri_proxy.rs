@@ -36,6 +36,10 @@ pub const ALLOWED_PROXIED_COMMANDS: &[&str] = &[
     "terminal_write",
     "terminal_close",
     "list_terminals",
+    // Read-only: each remote tab's identity plus its last reattach arm, so an
+    // acceptance harness can assert A5 on the SOURCE (plan
+    // `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`).
+    "terminal_remote_identities",
     "get_claude_config_dirs",
     "check_accounts_usage",
     // The remote-interactivity probe sweep (plan
@@ -217,6 +221,30 @@ impl TauriInvokeResponse {
             None => Self::err(error),
         }
     }
+    /// A loaded machine (`unattended_spawn_gate`): a typed 409 `machine_loaded`
+    /// whose `data` carries the `retry_after_ms` hint.
+    fn machine_loaded(loaded: &crate::unattended_spawn_gate::MachineLoaded) -> Self {
+        Self {
+            success: false,
+            data: Some(serde_json::json!({ "retry_after_ms": loaded.retry_after_ms })),
+            error: Some(loaded.reason.clone()),
+            code: Some(loaded.code().to_string()),
+            status: Some(StatusCode::CONFLICT),
+        }
+    }
+    /// A proxied `remote_session_end` with `force: true`: a typed 400
+    /// `force_requires_operator`, answered before anything is sent (plan
+    /// `2026-10-28-one-session-lifecycle-authority`, Phase 16 (c) step 3).
+    fn force_requires_operator() -> Self {
+        Self {
+            success: false,
+            data: None,
+            error: Some(crate::commands::remote_end::force_requires_operator_message()),
+            code: Some(crate::commands::remote_end::FORCE_REQUIRES_OPERATOR.to_string()),
+            status: Some(StatusCode::BAD_REQUEST),
+        }
+    }
+
     /// A refused `editSiblings` input: a typed 400 `invalid_edit_sibling`,
     /// answered before any allocation (vet V9).
     fn edit_sibling_refusal(
@@ -334,19 +362,34 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
             // Coord device drain (plan `2026-09-13-drained-runner-never-reaches-idle`,
             // D3): this is the HTTP proxy of `terminal_create`, not the runner UI,
             // so its caller is autonomous and is deferred while the drain holds.
+            // Caller-supplied title — BOUNDED (review N4): a caller must not be
+            // able to grow the banner's deferred set.
+            let work_key = crate::coord_drain_state::bounded_work_key(
+                "proxy_terminal",
+                a.title.as_deref().unwrap_or("untitled"),
+            );
             if let crate::coord_drain_state::DrainGate::Defer { reason, .. } =
                 crate::coord_drain_state::drain_gate_for_work(
                     crate::coord_drain_state::SpawnOrigin::Unknown,
-                    // Caller-supplied title — BOUNDED (review N4): a caller
-                    // must not be able to grow the banner's deferred set.
-                    &crate::coord_drain_state::bounded_work_key(
-                        "proxy_terminal",
-                        a.title.as_deref().unwrap_or("untitled"),
-                    ),
+                    &work_key,
                 )
             {
                 return TauriInvokeResponse::err(reason);
             }
+            // Unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-
+            // the-box, D1). A request door: decided ONCE, never held, refused with
+            // the typed code `machine_loaded` (409) and `data.retry_after_ms` —
+            // beside the drain arm, before the worktree allocation a refusal would
+            // otherwise leak. Committed immediately before the PTY create; a tenant
+            // or edit-sibling refusal in between drops the slot, which refunds it.
+            let unattended_slot = match crate::unattended_spawn_gate::check_request(
+                crate::coord_drain_state::SpawnOrigin::Unknown,
+                "proxied terminal",
+                &work_key,
+            ) {
+                Ok(slot) => slot,
+                Err(loaded) => return TauriInvokeResponse::machine_loaded(&loaded),
+            };
             let spawn_tenant = match spawn_tenant_or_invoke_error(a.tenant_id.as_deref()) {
                 Ok(tenant) => tenant,
                 Err(refusal) => return refusal,
@@ -417,6 +460,9 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
                 isolated_ctx.as_ref(),
                 spawn_tenant_key.as_deref(),
             );
+            // The PTY opens next: keep the unattended gate's slot (paced to this moment).
+            unattended_slot.commit().await;
+
             // What the post-create coord wiring needs, kept before the spawn
             // consumes them.
             let created = ProxyTerminalCreated {
@@ -621,6 +667,11 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
                 Ok(v) => v,
                 Err(e) => return TauriInvokeResponse::err(format!("bad args: {}", e)),
             };
+            // A forced end is the operator's own act (Phase 16 (c) step 3):
+            // refused here, typed, with nothing sent.
+            if a.force {
+                return TauriInvokeResponse::force_requires_operator();
+            }
             let tm: Arc<TerminalManager> = state
                 .app_handle
                 .state::<Arc<TerminalManager>>()
@@ -630,10 +681,14 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
             match crate::commands::remote_end::end_remote_session(
                 &tm,
                 &base,
-                &a.device_id,
-                &a.session_id,
-                a.force,
-                a.tenant,
+                crate::commands::remote_end::EndRequest {
+                    device_id: a.device_id,
+                    session_id: a.session_id,
+                    force: false,
+                    tenant: a.tenant,
+                    terminal_id: None,
+                },
+                crate::commands::remote_end::EndDoor::HttpProxy,
             )
             .await
             {
@@ -642,6 +697,20 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
                     Err(e) => TauriInvokeResponse::err(format!("serialize: {}", e)),
                 },
                 Err(e) => TauriInvokeResponse::err(e),
+            }
+        }
+
+        "terminal_remote_identities" => {
+            let tm: Arc<TerminalManager> = state
+                .app_handle
+                .state::<Arc<TerminalManager>>()
+                .inner()
+                .clone();
+            // The same map the Tauri command returns as its `data`: remote
+            // identities keyed by LOCAL terminal id.
+            match serde_json::to_value(tm.remote_identities()) {
+                Ok(map) => TauriInvokeResponse::ok(map),
+                Err(e) => TauriInvokeResponse::err(e.to_string()),
             }
         }
 
@@ -1405,5 +1474,34 @@ mod session_migration_proxy_tests {
         assert_eq!(plan.dst, b);
         assert!(plan.explicit_target);
         assert_eq!(plan.record.claude_session_id, "csid-proxy-3");
+    }
+}
+
+#[cfg(test)]
+mod operator_end_door_tests {
+    use super::*;
+
+    /// Phase 16 (c) step 3: a proxied `force` is a typed 400, nothing sent.
+    #[test]
+    fn the_proxy_refuses_force_with_a_typed_400() {
+        let r = TauriInvokeResponse::force_requires_operator();
+        assert!(!r.success);
+        assert_eq!(r.status, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(r.code.as_deref(), Some("force_requires_operator"));
+        assert!(r.data.is_none());
+        let body = serde_json::to_value(&r).unwrap();
+        assert_eq!(body["code"], "force_requires_operator");
+    }
+
+    /// The twin is on neither UI-Bridge borrow route: not proxy-safelisted,
+    /// not an invoke-allowlist entry, not observe-allowed.
+    #[test]
+    fn the_operator_twin_is_off_both_borrow_routes() {
+        let twin = "operator_remote_session_end";
+        assert!(!ALLOWED_PROXIED_COMMANDS.contains(&twin));
+        assert!(!crate::ui_bridge_invoke::is_allowlisted(twin));
+        assert!(!crate::ui_bridge_invoke::UI_BRIDGE_OBSERVE_COMMANDS
+            .iter()
+            .any(|c| c.name == twin));
     }
 }

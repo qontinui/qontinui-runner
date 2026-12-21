@@ -27,29 +27,34 @@ name = "qontinui_runner_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.5", features = [] }
+tauri-build = { version = "2.7.4", features = [] }
 # build.rs parses `dist/provenance.json` (plan 2026-08-23-build-provenance-assertion,
 # Phase 2). Already in the dependency graph, so this costs no new crate.
 serde_json = "1"
 
 [dependencies]
-tauri = { version = "2.5", features = ["protocol-asset"] }
-tauri-plugin-opener = "2.5"
-tauri-plugin-dialog = "2.5"
-tauri-plugin-fs = "2"
-tauri-plugin-updater = "2.5"
-tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
-tauri-plugin-window-state = "2"
-tauri-plugin-notification = "2"
+# The tauri 2.12 line: `tauri-runtime-wry ~2.12.3` needs `tao ^0.37` (the
+# vendored `vendor/tao-0.37.2` patch in the workspace Cargo.toml) and
+# `wry ^0.57`. Every plugin floor below is its first tauri-^2.12 release line.
+tauri = { version = "2.12.5", features = ["protocol-asset"] }
+tauri-plugin-opener = "2.7.2"
+tauri-plugin-dialog = "2.8.4"
+tauri-plugin-fs = "2.7.1"
+# >= 2.14.1 is load-bearing: it is the first updater on `zip ^9`. Older
+# releases pull `zip 4.x` (RUSTSEC-2026-0367/-0368/-0369/-0429), which the
+# `security` CI job no longer ignores.
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
+tauri-plugin-window-state = "2.5.0"
+tauri-plugin-notification = "2.8.0"
 # Phase F.1 — Wake-from-web custom URL scheme + system-startup autostart.
 # `qontinui://wake?intent=<id>&task_id=<id>` triggers an immediate scheduler
 # tick from a remote-dispatch payload, and the autostart toggle gives users a
 # durable solution for overnight scheduled tasks without leaving the runner
 # running. Both plugins are part of the official Tauri 2.x plugin family.
-tauri-plugin-deep-link = "2"
-tauri-plugin-autostart = "2"
+tauri-plugin-deep-link = "2.6.3"
+tauri-plugin-autostart = "2.7.0"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_jcs = "0.1"
 serde_json = "1"
 serde_yaml = "0.9"
 erased-serde = "0.4"
@@ -297,6 +302,15 @@ windows-sys = { version = "0.59", features = [
     # now ci_node). Physical-available is the wrong number on Windows: builds
     # die at ~90% commit while free-physical still looks healthy.
     "Win32_System_SystemInformation",
+    # NtQueryInformationProcess(ProcessBasicInformation) → PEB →
+    # RTL_USER_PROCESS_PARAMETERS.CommandLine — the ONLY way Windows exposes
+    # another process's command line, which the renderer-memory watchdog
+    # (`renderer_watchdog::process_command_line`) reads to label a WebView2 pid
+    # `--type=renderer` / `gpu-process` / `utility`. Deliberately not a
+    # `Get-CimInstance Win32_Process` shell-out: that probe class accumulated
+    # 512 stuck processes on this fleet, and the watchdog runs on a 30s timer.
+    # Plan 2026-06-09-runner-renderer-memory-watchdog-and-twin-slo §1.1.
+    "Wdk_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -330,13 +344,16 @@ winreg = "0.55"
 # *same* `ICoreWebView2Controller` type (a version skew would be a hard type
 # mismatch). The capture path needs `Microsoft::Web::WebView2::Win32`
 # (re-exported by webview2-com as `Microsoft`) plus a few `windows`-crate COM
-# helpers (`IStream`, `SHCreateMemStream`). webview2-com 0.38 links against
-# `windows 0.61` (NOT our direct `windows = 0.58`), so the COM helpers must
-# come from a renamed 0.61 dep — using 0.58 here would yield an `IStream` type
-# that `CapturePreview`'s generic bound rejects. See
+# helpers (`IStream`, `SHCreateMemStream`). webview2-com 0.39 (what wry 0.57 /
+# tauri-runtime-wry 2.12 resolve) links against `windows 0.62` (NOT our direct
+# `windows = 0.58`), so the COM helpers must come from a renamed 0.62 dep —
+# using 0.58 here would yield an `IStream` type that `CapturePreview`'s generic
+# bound rejects. Bump BOTH in lockstep with wry: two coexisting webview2-com
+# versions raise no lock error and break only the Windows build, with a type
+# mismatch in `screenshots.rs` (`cargo tree -i webview2-com` must show one). See
 # `reference_runner_modules_in_bin_not_lib.md` (capture lives in the BIN).
-webview2-com = "0.38"
-windows-capture = { package = "windows", version = "0.61", features = [
+webview2-com = "0.39"
+windows-capture = { package = "windows", version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_UI_Shell",
@@ -378,10 +395,6 @@ debug-hooks = []
 # spec-check v1.0 ship; the user-facing `--enable-spec-authoring` alias
 # maps to this feature in the runner CLI/env layer.
 spec-authoring = []
-# PG-bound integration tests for the proposals subsystem (Stream E).
-# Off by default; enable with `--features spec-authoring,pg_integration_tests`
-# when a live PG (canonical or local) is available.
-pg_integration_tests = []
 # DEVELOPER-ONLY tokio-console wiring (Phase 5 of
 # `2026-08-30-runner-blocking-pool-exhaustion-and-wedge-diagnostics`). Layers
 # `console_subscriber` alongside the existing logging stack so a developer can
@@ -407,22 +420,30 @@ debug-tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 [[bin]]
 name = "mock_claude_cli"
 path = "src/bin/mock_claude_cli.rs"
+test = false
 
 [[bin]]
 name = "export_schemas"
 path = "src/bin/export_schemas.rs"
+test = false
 
 [[bin]]
 name = "wrappers_mcp"
 path = "src/bin/wrappers_mcp.rs"
 
+# `test = false`: this bin `#[path]`-includes spec_api/distinctness.rs, so its
+# harness ran the same 10 tests the `qontinui-runner` bin harness already runs
+# from the identical source (spec_api::distinctness::tests). Plan
+# 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 3.
 [[bin]]
 name = "scan_spec_distinctness"
 path = "src/bin/scan_spec_distinctness.rs"
+test = false
 
 [[bin]]
 name = "qontinui_specs"
 path = "src/bin/qontinui_specs.rs"
+test = false
 
 [[bin]]
 name = "qontinui-git-credential"
@@ -448,6 +469,7 @@ path = "src/bin/qontinui_cli.rs"
 [[bin]]
 name = "coord_doctor"
 path = "src/bin/coord_doctor.rs"
+test = false
 
 # `config report` headless dump of the effective configuration by layer, with
 # per-value provenance (plan
@@ -459,6 +481,7 @@ path = "src/bin/coord_doctor.rs"
 [[bin]]
 name = "config_report"
 path = "src/bin/config_report.rs"
+test = false
 
 # Install-interception Windows `.exe` shadow stub (plan §6). The materializer
 # copies this binary into the per-terminal shim dir as cargo.exe/pip.exe/pip3.exe
@@ -536,6 +559,14 @@ mut_range_bound = { level = "allow", priority = 2 }
 
 [dev-dependencies]
 tempfile = "3"
+# Load-time hook that marks every runner test binary as a test process, so
+# `auth::AuthManager` never reaches the developer's real OS keychain from a
+# unit test (lib.rs / main.rs `deny_os_keychain_in_tests`). ctor itself is already
+# in the lock via tauri-utils (1.x since the tauri 2.12 upgrade; keep this major in
+# step with it so no second ctor is resolved); the default `proc_macro`/`priority`
+# features add only linktime-proc-macro and link-section. Plan
+# 2026-10-05-runner-unit-tests-write-to-the-real-os-keychain.
+ctor = "1"
 # Plan-adapter metadata contract tests (`plan_workunit_adapter::metadata`): the
 # coord model resolves each patch with the same RFC 7396 crate and major version
 # coord uses. Already in Cargo.lock via tauri-build/codegen/utils, so this edge

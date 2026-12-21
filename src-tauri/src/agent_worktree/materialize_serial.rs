@@ -34,8 +34,8 @@ use super::{
 
 /// The in-process lock that serialises worktree materialisation against one
 /// shared checkout. Keyed by [`worktree_resource_key`], so two spellings of one
-/// path share a lock. Also taken by the allocation-exclude restore and
-/// `remove_unspawned`, through the re-export in `agent_worktree`.
+/// path share a lock. Other `agent_worktree` modules (`isolated_edit`,
+/// `remove_unspawned`) take it through the parent module's private import.
 pub(super) fn checkout_materialize_lock(canonical: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: once_cell::sync::Lazy<
         std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,

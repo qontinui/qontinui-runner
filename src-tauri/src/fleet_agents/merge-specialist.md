@@ -485,14 +485,23 @@ red, establish main's state first. Coord first, `gh` last (plan
 the failing workflow's free ci-baseline row, `curl -sS` of
 `GET /coord/ci-baseline/<owner%2Frepo>/<workflow_name>` (`.failure_pattern.conclusion`; the
 door table under **Input** has the status semantics). One row answers whether THAT workflow's
-newest completed main run is red; it is not the last five runs. When the row is absent, stale
-or unreachable (stale: its `updated_at` is older than the failing PR run, or its
-`last_main_run_id` is not the run you are judging), or you need the run list, run this
-fallback and say so in `rationale` (it spends the shared user token):
+newest conclusive PUSH-event main run is red; it is not the last five runs. The row is written
+only from push runs, so it cannot see a `workflow_dispatch` run, and the row itself carries no
+event: whether a dispatched run is newer than the row's run can only be learned from GitHub.
+So run this read whenever the row says main is green or is absent, stale or unreachable (stale:
+its `updated_at` is older than the failing PR run, or its `last_main_run_id` is not the run you
+are judging), and say so in `rationale` (it spends the shared user token):
 
 ```bash
-gh run list --branch main --limit 5 --repo "$REPO" --json conclusion,headSha,status
+gh run list --branch main --status completed --limit 10 --repo "$REPO" \
+  --workflow "<the failing workflow's file>" --json conclusion,event,headSha,databaseId
 ```
+
+Skip `cancelled`, `stale` and `skipped` conclusions. If no row remains, main's state is UNKNOWN:
+raise `--limit`, never read it as green. If the first remaining row is a `workflow_dispatch` run
+whose `headSha` is main's current tip, its conclusion is main's state for that workflow. A
+`schedule` run, or a dispatched run at an older sha, never decides it: coord deliberately keeps
+out-of-band runs from reddening the train, and the ci-baseline row stands.
 
 If main itself is red on the same workflow, the PR isn't the problem —
 the right action is `wait`, with `next_check_at` set ~15 min ahead and
@@ -501,8 +510,8 @@ a PR-CI-red whose cause is main-red. **Nothing precomputes
 `main_status.main_red` for you any more** — that field arrived on the deleted
 specialist-input route (see **Input**), so it is present only if your caller
 assembled it. Respect it when it is there. When it is absent, establish main's
-state yourself (the ci-baseline row above first, `gh run list --branch main --limit 5` only
-as its fallback) and say in `rationale`
+state yourself (the ci-baseline row above first, then the `gh run list` read above, which
+decides only when it finds a `workflow_dispatch` run at main's tip) and say in `rationale`
 that you did: an absent `main_red` is UNKNOWN, and reading it as "main is green"
 is what turns this rule into the `reject` it exists to prevent.
 

@@ -14,7 +14,10 @@
 //! On every pending-list pass (a WS connect, the periodic backstop tick, the
 //! runtime-ready catch-up and a freed continuation slot — every trigger of
 //! [`super::request_pending_replay`]) the runner pulls
-//! `GET {coord}/coord/agents/pending-launches` and hands each row to the SAME
+//! `GET {coord}/coord/agents/pending-launches` ([`fetch_pending_launches`]),
+//! merges the rows with the pass's other two pulls by coord's precedence rank
+//! (plan `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns`
+//! Phase 4), and hands each, in that order, to the SAME
 //! seam a live frame reaches from `handle_message`: [`super::spawn_run_task`],
 //! which dedupes by `agent_id` ([`super::deliver_launch`]), authorizes, admits
 //! under machine load and runs the launch through `run_agent_subprocess` and its
@@ -112,7 +115,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use super::{ConsumedAnswer, LaunchDelivery, LaunchPayload, PendingListFetchError, PENDING_REPLAY};
+use super::{ConsumedAnswer, LaunchDelivery, LaunchPayload, PendingListFetchError};
 
 /// The replay route, relative to the coord HTTP base.
 const PENDING_LAUNCHES_PATH: &str = "/coord/agents/pending-launches";
@@ -134,6 +137,28 @@ struct PendingLaunchesWire {
 pub(super) struct PendingLaunchRow {
     pub(super) agent_id: uuid::Uuid,
     pub(super) payload: LaunchPayload,
+    /// coord's spawn precedence stamped on the row ([`super::precedence`]);
+    /// wins over the payload's own block in the pass's merge.
+    #[serde(default, deserialize_with = "super::deserialize_lenient_precedence")]
+    pub(super) precedence: Option<super::Precedence>,
+}
+
+impl PendingLaunchRow {
+    /// The rank this row launches in within a pass (row block, else payload).
+    pub(super) fn rank(&self) -> Option<u32> {
+        super::precedence::effective_rank(
+            self.precedence.as_ref(),
+            self.payload.precedence.as_ref(),
+        )
+    }
+
+    /// The class beside that rank, for the pass's log line.
+    pub(super) fn class(&self) -> Option<&str> {
+        super::precedence::effective_class(
+            self.precedence.as_ref(),
+            self.payload.precedence.as_ref(),
+        )
+    }
 }
 
 /// Decode the `pending-launches` envelope into its rows, skipping (and
@@ -182,19 +207,22 @@ pub(super) fn replayable_payload(
     Ok(row.payload)
 }
 
-/// Pull coord's pending agent launches for this device and replay each one
-/// through the live frame's seam. Best-effort and warn-and-continue: no coord
-/// base, no client, a failed or non-2xx pull, or an unparseable envelope all
-/// return, and the next pass retries. A `404` (coord predates the route) is
-/// logged at debug only.
-pub(super) async fn poll_pending_launches(device_id: uuid::Uuid) {
+/// Pull coord's pending agent launches for this device. Best-effort and
+/// warn-and-continue: no coord base, no client, a failed or non-2xx pull, or an
+/// unparseable envelope all answer an empty list, and the next pass retries. A
+/// `404` (coord predates the route) is logged at debug only.
+///
+/// Fetch only: [`super::pending_list_pass`] merges these rows with the other
+/// two pulls by coord's rank and hands each to [`replay_launch_row`] in that
+/// order.
+pub(super) async fn fetch_pending_launches(device_id: uuid::Uuid) -> Vec<PendingLaunchRow> {
     let Some(base) = super::connected_coord_base() else {
-        return;
+        return Vec::new();
     };
     let url = format!("{base}{PENDING_LAUNCHES_PATH}");
     let Some(client) = crate::coord_http::coord_client() else {
         warn!("agent_runtime: pending-launches: no shared coord client");
-        return;
+        return Vec::new();
     };
     // coord-tenant-scope(device): the ledger rows are keyed by target_device_id and coord answers this route from the bearer's OWN device (the paired-device principal), with no tenant or device named in the request; the default binding's device JWT names that device by construction.
     let request = crate::auth::attach_device_auth(client.get(&url));
@@ -206,18 +234,18 @@ pub(super) async fn poll_pending_launches(device_id: uuid::Uuid) {
                     "agent_runtime: pending-launches GET 404 (coord predates the launch \
                      ledger; no agent-launch backstop available, continuing)"
                 );
-                return;
+                return Vec::new();
             }
             Err(why) => {
                 warn!("agent_runtime: pending-launches {why} (continuing)");
-                return;
+                return Vec::new();
             }
         };
     let (rows, skipped) = match parse_pending_launches(wire) {
         Ok(parsed) => parsed,
         Err(why) => {
             warn!("agent_runtime: pending-launches {why} (continuing)");
-            return;
+            return Vec::new();
         }
     };
     for why in &skipped {
@@ -225,23 +253,30 @@ pub(super) async fn poll_pending_launches(device_id: uuid::Uuid) {
     }
     if rows.is_empty() {
         debug!("agent_runtime: pending-launches poll: none pending for device_id={device_id}");
-        return;
+    } else {
+        info!(
+            "agent_runtime: pending-launches poll: {} pending for device_id={device_id} — replaying",
+            rows.len()
+        );
     }
-    info!(
-        "agent_runtime: pending-launches poll: {} pending for device_id={device_id} — replaying",
-        rows.len()
-    );
-    // One outbox read for the whole pass (not one per row).
-    let spooled = spooled_ack_agents_now();
-    for row in rows {
-        match replayable_payload(row, device_id) {
-            Ok(payload) => {
-                let ack_spooled = spooled.contains(&payload.agent_id);
-                super::spawn_run_task(payload, LaunchDelivery::PendingReplay, ack_spooled);
-            }
-            Err(why) => warn!("agent_runtime: pending-launches: {why}; not launched"),
+    rows
+}
+
+/// Replay one pulled launch row through the live frame's seam
+/// ([`super::spawn_run_task`]), which registers it and takes its machine-load
+/// admission synchronously, before returning. `spooled` is the pass's one read
+/// of the outbox ([`spooled_ack_agents_now`]).
+pub(super) fn replay_launch_row(
+    row: PendingLaunchRow,
+    device_id: uuid::Uuid,
+    spooled: &HashSet<uuid::Uuid>,
+) {
+    match replayable_payload(row, device_id) {
+        Ok(payload) => {
+            let ack_spooled = spooled.contains(&payload.agent_id);
+            super::spawn_run_task(payload, LaunchDelivery::PendingReplay, ack_spooled);
         }
-        PENDING_REPLAY.note_progress();
+        Err(why) => warn!("agent_runtime: pending-launches: {why}; not launched"),
     }
 }
 
@@ -1295,13 +1330,15 @@ mod tests {
         assert!(started.is_empty());
     }
 
-    /// The launch poll runs only inside `pending_list_pass` (asserted from
-    /// `agent_runtime.rs`) and notes a replay step per row, so the backstop's
-    /// wedge check reads a long pass as slow, not stuck.
+    /// The launch pull runs only inside `pending_list_pass` (asserted from
+    /// `agent_runtime.rs`, whose own pin checks the per-row step), and this
+    /// module only fetches: it neither loops over rows nor dispatches one, so
+    /// every pulled launch reaches the seam in the pass's merged order.
     ///
-    /// Mutant killed: move the per-row note after the loop.
+    /// Mutant killed: dispatch the rows here again (`spawn_run_task` inside
+    /// the fetch).
     #[test]
-    fn the_launch_poll_steps_once_per_row_inside_the_pass() {
+    fn the_launch_pull_only_fetches_and_the_pass_replays_it() {
         let runtime = include_str!("../agent_runtime.rs");
         let prod = runtime
             .split_once("#[cfg(test)]\nmod tests")
@@ -1314,24 +1351,28 @@ mod tests {
             .split_once("\n}\n")
             .expect("its body ends")
             .0;
-        assert!(pass.contains("pending_launches::poll_pending_launches(device_id).await"));
+        assert!(pass.contains("pending_launches::fetch_pending_launches(device_id).await"));
+        assert!(pass.contains("pending_launches::replay_launch_row(row, device_id, &spooled)"));
         let own = include_str!("pending_launches.rs");
         let own = own
             .split_once("#[cfg(test)]\nmod tests")
             .expect("this module's test marker")
             .0;
         assert_eq!(
-            own.matches("poll_pending_launches(").count(),
+            own.matches("fetch_pending_launches(").count(),
             1,
-            "only the definition names the poll here"
+            "only the definition names the pull here"
         );
-        let (_, rows) = own
-            .split_once("    for row in rows {")
-            .expect("poll_pending_launches loops over its rows");
-        let (row_loop, _) = rows.split_once("\n    }\n").expect("its row loop ends");
+        let fetch = own
+            .split_once("pub(super) async fn fetch_pending_launches(")
+            .expect("the pull")
+            .1
+            .split_once("\n}\n")
+            .expect("its body ends")
+            .0;
         assert!(
-            row_loop.contains("PENDING_REPLAY.note_progress();"),
-            "a step per row: {row_loop}"
+            !fetch.contains("spawn_run_task(") && !fetch.contains("for row in"),
+            "the pull dispatches nothing: {fetch}"
         );
     }
 }

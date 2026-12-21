@@ -45,6 +45,8 @@ struct State {
     bodies: HashMap<&'static str, Vec<serde_json::Value>>,
     paths: HashMap<&'static str, Vec<String>>,
     authorizations: HashMap<&'static str, Vec<Option<String>>>,
+    /// How long a route waits before it answers (a slow but alive coord).
+    delays: Vec<(&'static str, std::time::Duration)>,
 }
 
 /// One request as the double read it off the socket.
@@ -55,12 +57,12 @@ struct Request {
 }
 
 /// The ambient fixture every test against this double holds: the env lock, a
-/// temp `QONTINUI_HOME`, the keychain off (so no operator credential is read or
-/// sent to the double), and worktree mode forced on. Both keys are on the
-/// fixture's capture list and are restored on drop.
+/// temp `QONTINUI_HOME`, and worktree mode forced on (restored on drop: the key
+/// is on the fixture's capture list). No operator credential is read or sent to
+/// the double: a test binary never reaches the OS keychain
+/// (`auth::deny_os_keychain_for_this_test_process`).
 pub(crate) fn isolate() -> crate::test_env::IsolatedAmbient {
     let amb = crate::test_env::isolated_ambient();
-    std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
     std::env::set_var("QONTINUI_AGENT_WORKTREE_MODE", "1");
     amb
 }
@@ -126,7 +128,7 @@ impl CoordFixture {
 }
 
 /// Satisfy the publishers' three prerequisites inside an isolated ambient:
-/// - [`isolate`] (the env lock, an empty `QONTINUI_HOME`, the keychain off);
+/// - [`isolate`] (the env lock, an empty `QONTINUI_HOME`, worktree mode on);
 /// - a `machine.json` stating [`FIXTURE_DEVICE_ID`] and [`FIXTURE_HOSTNAME`],
 ///   which `fleet::load_device_file` requires both of;
 /// - an unexpired device JWT stored in the fixture's secure storage, which
@@ -164,10 +166,20 @@ pub(crate) struct ScriptedCoord {
 
 impl ScriptedCoord {
     pub(crate) async fn start(script: Script) -> Self {
+        Self::start_with_delays(script, Vec::new()).await
+    }
+
+    /// [`Self::start`], with each listed route prefix answering only after its
+    /// delay.
+    pub(crate) async fn start_with_delays(
+        script: Script,
+        delays: Vec<(&'static str, std::time::Duration)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let state = Arc::new(Mutex::new(State {
             queues: script,
+            delays,
             ..State::default()
         }));
         let st = state.clone();
@@ -181,6 +193,16 @@ impl ScriptedCoord {
                     let Some(req) = read_request(&mut sock).await else {
                         return;
                     };
+                    let delay = {
+                        let st = st.lock().unwrap();
+                        st.delays
+                            .iter()
+                            .find(|(p, _)| req.path.starts_with(p))
+                            .map(|(_, d)| *d)
+                    };
+                    if let Some(d) = delay {
+                        tokio::time::sleep(d).await;
+                    }
                     let (status, text) = respond(&st, req);
                     let resp = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\

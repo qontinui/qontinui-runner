@@ -31,11 +31,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const repoRoot = resolve(__dirname, "..", "..");
+// This checkout, whatever its directory is named, and the directory holding
+// it, where the ui-bridge sibling is checked out (`$GITHUB_WORKSPACE/..` in CI).
+const runnerRoot = resolve(__dirname, "..");
+const repoRoot = resolve(runnerRoot, "..");
 
 const sdkClientPath = resolve(
-  repoRoot,
-  "qontinui-runner",
+  runnerRoot,
   "src-tauri",
   "src",
   "mcp",
@@ -90,22 +92,111 @@ export function extractRunnerActions(src) {
   return out;
 }
 
-// Match the wrapper-SDK relay vocabulary. Three call shapes coexist in
+// Match the wrapper-SDK relay vocabulary. Four call shapes coexist in
 // relay-handlers.ts:
 //   relayCommand('<name>'[, ...])
 //   relay.queueCommand<...>('<name>'[, ...])
 //   relayWithFallback('<name>'[, ...])
+//   liveRelayRead<...>('<name>'[, ...])  (reads routed like relayCommand,
+//     answered by `liveRead`; ui-bridge 39409c71)
+//
+// Each callee is followed directly by `(` or by a type-argument list, and the
+// type arguments may nest to any depth and span lines:
+//   relayCommand<NonNullable<StateSummary['idleSignals']>>('getIdleStatus', …)
+//   relayCommand<{
+//     observedState: { state: Record<string, unknown> | null } | null;
+//   }>('expectElement', …)
+// A `<[^>]*>` pattern stops at the first `>`, so it missed both of those (real
+// sites in relay-handlers.ts). Only expectElement dropped out of the
+// vocabulary: getIdleStatus is also called plainly there, which hid the miss.
+// `skipTypeArguments` walks the list instead. Whitespace is admitted between the list's `>` and the `(`.
+const WRAPPER_CALLEE =
+  /(?:\b(?:relayCommand|liveRelayRead|relayWithFallback)|\.queueCommand)(?=[<(])/g;
+const WRAPPER_ACTION_ARG = /\s*\(\s*['"]([A-Za-z0-9_]+)['"]/y;
+
 export function extractWrapperActions(src) {
-  const patterns = [
-    /\brelayCommand(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
-    /\.queueCommand(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
-    /\brelayWithFallback(?:<[^>]*>)?\(\s*['"]([A-Za-z0-9_]+)['"]/g,
-  ];
   const out = new Set();
-  for (const re of patterns) {
-    for (const m of src.matchAll(re)) out.add(m[1]);
+  for (const m of src.matchAll(WRAPPER_CALLEE)) {
+    let at = m.index + m[0].length;
+    if (src[at] === "<") {
+      at = skipTypeArguments(src, at);
+      if (at < 0) continue;
+    }
+    WRAPPER_ACTION_ARG.lastIndex = at;
+    const arg = WRAPPER_ACTION_ARG.exec(src);
+    if (arg) out.add(arg[1]);
   }
   return out;
+}
+
+const OPENER_OF = new Map([
+  [">", "<"],
+  [")", "("],
+  ["]", "["],
+  ["}", "{"],
+]);
+
+// `src[start]` is the `<` that opens a type-argument list. Return the index
+// just past the `>` that closes it, or -1 when the `<` opens no balanced list
+// (a comparison, or an unbalanced fragment). Every bracket kind is tracked, so
+// a closer that does not match the innermost opener ends the scan as -1, and
+// so does a `;` anywhere but inside an object type's `{ … }`, which is where a
+// statement would end. `=>` is an arrow: its `>` closes nothing. String
+// literals (a type may be `'a>b'`) and comments are skipped whole. Not handled:
+// a template literal type whose `${…}` holds another backtick.
+function skipTypeArguments(src, start) {
+  const open = [];
+  let i = start;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "'" || c === '"' || c === "`") {
+      i = skipQuoted(src, i);
+      if (i < 0) return -1;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "/") {
+      const eol = src.indexOf("\n", i);
+      if (eol < 0) return -1;
+      i = eol + 1;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end < 0) return -1;
+      i = end + 2;
+      continue;
+    }
+    if (c === "=" && src[i + 1] === ">") {
+      i += 2;
+      continue;
+    }
+    if (c === "<" || c === "(" || c === "[" || c === "{") {
+      open.push(c);
+    } else if (OPENER_OF.has(c)) {
+      if (open.pop() !== OPENER_OF.get(c)) return -1;
+      if (open.length === 0) return i + 1;
+    } else if (c === ";" && open[open.length - 1] !== "{") {
+      return -1;
+    }
+    i++;
+  }
+  return -1;
+}
+
+// `src[start]` opens a string literal; return the index just past its close,
+// or -1 if it never closes (a '…' or "…" literal also ends at a newline).
+function skipQuoted(src, start) {
+  const quote = src[start];
+  for (let i = start + 1; i < src.length; i++) {
+    if (src[i] === "\\") {
+      i++;
+    } else if (src[i] === quote) {
+      return i + 1;
+    } else if (src[i] === "\n" && quote !== "`") {
+      return -1;
+    }
+  }
+  return -1;
 }
 
 // Build an (action, method, path, handler, description) table from
@@ -119,39 +210,53 @@ export function extractWrapperActions(src) {
 //   }
 //
 // We pair each `/// METHOD /path — desc` doc line and the `async fn handle_X`
-// signature it documents with the FIRST dispatch site inside the handler body
-// — any of the entry points `extractRunnerActions` matches — refusing to
-// cross into the next `async fn`. Handlers without a dispatch site (e.g.
-// IPC-only handlers) are skipped intentionally — they don't belong in the
-// action vocabulary table.
+// signature it documents with EVERY dispatch site inside the handler body —
+// any of the entry points `extractRunnerActions` matches — and emit one row
+// per DISTINCT action. A handler with several arms (e.g. handle_element_state,
+// whose projection arm dispatches getElementState before its default arm's
+// getElementReactState) yields one row per action it can dispatch; pairing
+// with only the first site dropped the later arms' actions from the doc.
+// Handlers without a dispatch site (e.g. IPC-only handlers) are skipped
+// intentionally — they don't belong in the action vocabulary table.
 export function extractRouteTable(src) {
   // `(?:\/\/\/[^\n]*\n)*` admits further `///` lines between the route line
   // and the signature; `VIS` admits `pub ` / `pub(crate) ` in front of
-  // `async fn`. The negative lookahead `(?!\n${VIS}async fn )` prevents the
-  // lazy `[\s\S]*?` from running past the handler's closing brace into the
-  // next handler.
+  // `async fn`. The body runs from the signature to whichever comes first:
+  // the handler's column-0 closing `\n}`, or the next column-0 item start
+  // (`fn`, `async fn`, `mod`, `impl`, `#[`, `///`). So a handler whose close
+  // is not at column 0 is still scanned, bounded by the next item, rather
+  // than dropped. A column-0 `}` inside a multi-line string literal would end
+  // the body early (none occur in sdk_client.rs today).
   //
   // Not admitted (none occur in sdk_client.rs today; a handler using one is
-  // silently left out of the table): `pub(in path)` visibility, and a `#[...]`
-  // attribute between the doc comment and the signature.
+  // silently left out of the table): `pub(in path)` visibility, a `#[...]`
+  // attribute between the doc comment and the signature, and a handler
+  // indented inside an `impl`/`mod` (the header must start at column 0).
   const VIS = String.raw`(?:pub(?:\([a-z]+\))? )?`;
   const re = new RegExp(
     String.raw`\/\/\/\s+(GET|POST|PUT|DELETE|PATCH)\s+(\S+)(?:\s+—\s+([^\n]+))?\n` +
       String.raw`(?:\/\/\/[^\n]*\n)*` +
-      String.raw`${VIS}async fn (handle_[a-z0-9_]+)\b` +
-      String.raw`((?:(?!\n${VIS}async fn )[\s\S])*?)` +
-      DISPATCH_SITE,
+      String.raw`${VIS}async fn (handle_[a-z0-9_]+)\b`,
     "g",
   );
+  const nextItem = new RegExp(String.raw`\n(?:${VIS}(?:async fn |fn |mod |impl\b)|#\[|\/\/\/)`);
+  const site = new RegExp(DISPATCH_SITE, "g");
   const rows = [];
   for (const m of src.matchAll(re)) {
-    rows.push({
-      method: m[1],
-      path: m[2],
-      desc: (m[3] ?? "").trim(),
-      handler: m[4],
-      action: m[6],
-    });
+    const rest = src.slice(m.index + m[0].length);
+    const ends = [rest.indexOf("\n}"), rest.search(nextItem)].filter((i) => i >= 0);
+    const body = ends.length ? rest.slice(0, Math.min(...ends)) : rest;
+    const actions = new Set();
+    for (const d of body.matchAll(site)) actions.add(d[1]);
+    for (const action of actions) {
+      rows.push({
+        method: m[1],
+        path: m[2],
+        desc: (m[3] ?? "").trim(),
+        handler: m[4],
+        action,
+      });
+    }
   }
   // Sort by action, then path, for stable output.
   rows.sort((a, b) => a.action.localeCompare(b.action) || a.path.localeCompare(b.path));

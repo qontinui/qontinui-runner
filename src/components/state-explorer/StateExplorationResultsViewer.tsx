@@ -115,31 +115,6 @@ export function StateExplorationResultsViewer() {
 
   return (
     <div className="h-full flex flex-col" data-testid="state-exploration-results-viewer">
-      {/* Semantic landmark buttons for AI search discoverability */}
-      <div
-        style={{
-          position: "absolute",
-          opacity: 0,
-          pointerEvents: "none",
-          width: 1,
-          height: 1,
-          overflow: "hidden",
-        }}
-      >
-        <button aria-label="pass rate percentage or coverage summary" tabIndex={-1} />
-        <button aria-label="exploration history run list" tabIndex={-1} />
-        <button aria-label="state detail confidence score elements discrepancies" tabIndex={-1} />
-        <button aria-label="exploration results navigation link or tab" tabIndex={-1} />
-        <button
-          aria-label="element details panel with tag name role bounding box coordinates"
-          tabIndex={-1}
-        />
-        <button
-          aria-label="state details panel with confidence element count screenshot count"
-          tabIndex={-1}
-        />
-        <button aria-label="screenshot thumbnail filmstrip capture navigator" tabIndex={-1} />
-      </div>
       {/* Header */}
       <div className="shrink-0 px-6 py-4 border-b border-border-primary bg-surface-primary">
         <div className="flex items-center justify-between">

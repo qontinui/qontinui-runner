@@ -90,6 +90,7 @@ use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 /// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`;
 /// the re-key: plan `2026-11-27-coord-message-to-cross-account-pane-never-pushed`).
 pub mod identity_repair;
+pub mod resume_adoption;
 
 /// One live PTY the reconcile considers, projected from
 /// [`crate::terminal::manager::TerminalManager::list`].
@@ -119,6 +120,24 @@ pub struct LivePty {
     /// correlation then degrades to the shell `pid`'s start, and failing that
     /// to the uniqueness gate alone.
     pub ai_start_unix: Option<i64>,
+}
+
+impl LivePty {
+    /// Project one terminal-manager row into the reconcile's view — the ONE
+    /// `TerminalInfo` → `LivePty` mapping. The claude anchor (`ai_pid` /
+    /// `ai_start_unix`) is left `None`: [`run_reconcile_pass`] and
+    /// [`run_at_boot`] resolve it from the snapshot they are handed.
+    pub fn from_info(info: &crate::terminal::types::TerminalInfo) -> Self {
+        LivePty {
+            terminal_id: info.id.clone(),
+            pid: info.pid,
+            working_dir: info.working_dir.clone(),
+            page_id: info.page_id.clone(),
+            title: info.title.clone(),
+            ai_pid: None,
+            ai_start_unix: None,
+        }
+    }
 }
 
 /// A transcript candidate discovered on disk for a `(config_dir, project_path)`.
@@ -480,6 +499,7 @@ fn bind_record(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     }
 }
 
@@ -738,6 +758,14 @@ impl DiskTranscriptIndex {
         Self {
             config_dirs: crate::terminal::transcript::find_claude_config_dirs(),
         }
+    }
+
+    /// An index over an explicit config-dir set, so a test can point the real
+    /// on-disk stat at a temp dir without touching the process-global
+    /// `CLAUDE_CONFIG_DIR`.
+    #[cfg(test)]
+    pub(crate) fn with_config_dirs(config_dirs: Vec<PathBuf>) -> Self {
+        Self { config_dirs }
     }
 }
 
@@ -1025,10 +1053,15 @@ pub trait ProviderSessionIndex {
 ///
 /// ## Why this file and not the transcript
 ///
-/// An in-Claude `/rename` sets the session's name but emits NO OSC-0 title, so
-/// the runner's existing rename sink
-/// ([`SessionLifecycleStore::update_title_by_terminal`]) — which is driven by
-/// terminal title escapes — is never called for it, and the registry keeps the
+/// An in-Claude `/rename` sets the session's name. The OSC-0/2 title a current
+/// CLI emits has been observed to carry its current ACTIVITY (e.g. the last
+/// subagent's description) rather than that name — and whatever a title escape
+/// carries, since plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+/// D3 it lands on `TerminalSession::activity_title` and never reaches the record.
+/// So the record's rename sink
+/// ([`SessionLifecycleStore::update_title_by_terminal`]) has no writer for the
+/// name but [`refresh_titles`] — without it the registry would keep the
 /// spawn-time title forever. The obvious alternative source, a `summary` record
 /// in the transcript JSONL, **does not exist**: a sweep of every transcript
 /// under every config root found zero `{"type":"summary"}` records, and
@@ -1151,20 +1184,25 @@ pub struct TitleRefresh {
 }
 
 /// Refresh each live PTY's registry title from the provider's own session name,
-/// routing through the EXISTING rename sink
+/// routing through the record's rename sink
 /// ([`SessionLifecycleStore::update_title_by_terminal`]) rather than adding a
 /// parallel title writer — so an in-Claude `/rename` converges on the registry
-/// within one reconcile tick, exactly like an OSC-0 rename does immediately.
+/// within one reconcile tick.
 ///
 /// Only terminals with a bound open record are considered: the title belongs to
 /// a record, and an unbound PTY has none to update.
 ///
-/// Precedence note: the other writer into the same sink is `terminal_set_title`
-/// (xterm.js's OSC-0 `onTitleChange`). These do not fight in practice — the very
-/// symptom this fixes is that a provider session emits no OSC-0 title, so the
-/// registry title sits frozen at its spawn-time value. Were a PTY to emit OSC-0
-/// titles continuously, the two would alternate at one write per tick; the
-/// `info!` below makes that visible rather than silent.
+/// Precedence note: this is the record title's ONLY writer. The OSC-0/2 title (xterm.js `onTitleChange` →
+/// `terminal_set_title` → `TerminalManager::set_title`) does NOT write here.
+/// An earlier note assumed a provider session "emits no OSC-0 title", so the
+/// two writers would not fight. That premise is false: current Claude Code CLIs
+/// emit their current activity (e.g. the description of the last subagent
+/// launched, "Fix Phase 5b round 11") as the OSC title, and mirroring it into
+/// the record erased the conversation's name. Since plan
+/// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`
+/// D3 the OSC title lives on `TerminalSession::activity_title` and is never
+/// persisted, so the record's `title` names the conversation and this refresh
+/// is the authority on it.
 pub fn refresh_titles<N: ProviderSessionIndex>(
     store: &SessionLifecycleStore,
     live: &[LivePty],
@@ -1545,7 +1583,7 @@ pub async fn run_at_boot(
     // restore read, so the read itself is made collision-immune independently by
     // the one-live-session-per-terminal dedupe inside
     // `SessionLifecycleStore::restorable_records` (both rank the same contenders
-    // — open rows bound to a terminal — by `open_authority_key`, so they agree on
+    // — unfinished open rows bound to a terminal — by `open_authority_key`, so they agree on
     // which row to keep; a row held for an account choice is unbound, so it is a
     // contender in neither). Idempotent — a healthy registry closes
     // nothing. Runs before the nothing-to-do fast path so a registry that holds
@@ -1601,9 +1639,15 @@ pub struct SessionBoundPayload {
     /// runner PREDICTED and passed in, so it is worth nothing as a correction:
     /// letting it overwrite would clobber a true id with the guess.
     ///
-    /// Only `POST /control/session-open` — the provider's own SessionStart hook,
-    /// reporting the id it actually adopted — sets this `true`. Everything this
-    /// module produces is an inference and leaves it `false`.
+    /// Three writers set this `true`: `POST /control/session-open` — the provider's
+    /// own SessionStart hook, reporting the id it actually adopted — the identity
+    /// repair's re-key ([`identity_repair`], for a re-key only), and the
+    /// resume adoption ([`resume_adoption`]); the last two read the id from the
+    /// provider's own `<config>/sessions/<pid>.json` for the pane's claude
+    /// process, i.e. what the provider says that process runs NOW (after an
+    /// in-pane `/resume`, which the runner never typed and so never predicted).
+    /// Everything else this module produces is an inference and leaves it
+    /// `false` — including the rung-2 bind and a config-dir-only repair.
     pub provider_reported: bool,
 }
 
@@ -1921,6 +1965,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -2119,6 +2164,66 @@ mod tests {
         assert!(
             refresh_titles(&store, &live, &index).is_empty(),
             "a converged title does not re-write every tick"
+        );
+    }
+
+    /// Review W8: the poll tick builds its rows with `LivePty::from_info` (the
+    /// one `TerminalInfo` projection), leaves the claude anchor to the
+    /// snapshot, and `refresh_titles` still adopts a provider rename on them.
+    #[test]
+    fn refresh_titles_adopts_a_rename_on_rows_projected_by_from_info() {
+        let info = crate::terminal::types::TerminalInfo {
+            id: "term-1".into(),
+            title: "Terminal 1".into(),
+            pid: Some(4241),
+            cols: 80,
+            rows: 24,
+            working_dir: "C:/repo".into(),
+            is_alive: true,
+            exit_code: None,
+            created_at: 0,
+            total_bytes_produced: 0,
+            page_id: "page-1".into(),
+        };
+        let pty = LivePty::from_info(&info);
+        assert_eq!(pty.terminal_id, "term-1");
+        assert_eq!(pty.pid, Some(4241));
+        assert_eq!(pty.working_dir, "C:/repo");
+        assert_eq!(pty.page_id, "page-1");
+        assert_eq!(pty.title, "Terminal 1");
+        assert_eq!((pty.ai_pid, pty.ai_start_unix), (None, None));
+
+        // A fresh read: `ProcessSnapshot::default()` is `stale` (UNKNOWN),
+        // and an unknown snapshot anchors nothing.
+        let mut snap = ProcessSnapshot {
+            stale: false,
+            ..Default::default()
+        };
+        snap.parent_map.insert(4241, vec![4242]);
+        snap.names.insert(4241, "pwsh.exe".into());
+        snap.names.insert(4242, "claude.exe".into());
+        snap.creation_times.insert(4241, 1_000);
+        snap.creation_times.insert(4242, 1_001);
+        let anchored = anchor_live_ptys(
+            &[pty],
+            &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+        );
+        assert_eq!(anchored[0].ai_pid, Some(4242));
+
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        store.record_open(title_rec("sess-1", "term-1", Some("maxim")));
+        let index = FakeProviderIndex(
+            [(4242, meta("sess-1", Some("maxim renamed")))]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            refresh_titles(&store, &anchored, &index),
+            vec![TitleRefresh {
+                terminal_id: "term-1".into(),
+                title: "maxim renamed".into(),
+            }]
         );
     }
 
@@ -2442,6 +2547,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         };
         store.record_open(phantom);
 
@@ -2618,6 +2724,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         });
 
         let live = vec![pty_anchored("live-term", 4242, 1_000, "C:/repo")];
@@ -2714,6 +2821,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         });
 
         let live = vec![pty_anchored("live-term", 4242, 1_000, "C:/repo")];

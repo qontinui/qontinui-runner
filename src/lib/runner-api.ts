@@ -41,10 +41,11 @@ function injectedApiPort(): number {
 
 /**
  * The ONE host the runner's HTTP API listens on: the IPv4 loopback
- * (`RUNNER_API_BIND_IP` in `src-tauri/src/mcp/types.rs`, which `try_bind_port`
- * binds). Never `localhost`: Windows resolves it to `::1` first, where nothing
- * listens, so a client without happy-eyeballs pays a failed IPv6 connect on
- * every new connection. Plan
+ * (`RUNNER_API_BIND_IP` in `src-tauri/src/mcp/types.rs`, which
+ * `mcp_api::serve::api_addr` names as the listener address). Never
+ * `localhost`: Windows resolves it to `::1` first, where nothing listens, so a
+ * client without happy-eyeballs pays a failed IPv6 connect on every new
+ * connection. Plan
  * `2026-10-25-runner-self-calls-dial-localhost-and-pay-a-doomed-ipv6-connect`.
  */
 export const RUNNER_API_HOST = "127.0.0.1";

@@ -69,6 +69,27 @@ describe("applySessionBound", () => {
   });
 
   /**
+   * The in-tab `/resume` shape (plan 2026-11-27-in-tab-resume-leaves-the-tab-
+   * record-on-its-startup-id): the tab holds the id the runner pinned at
+   * startup, the provider's own pid file now names the resumed conversation,
+   * and the runner's resume adoption emits that id provider-reported. The tab
+   * moves to it. The same payload NOT provider-reported (what every runner
+   * inference emits) leaves the startup id alone.
+   */
+  it("an in-tab /resume adoption re-keys the tab from its startup id", () => {
+    const tabs = [
+      { id: "term-1", claudeSessionId: "startup-pin", claudeConfigDir: "C:/claude/.claude-gmail" },
+    ];
+    const adoption = payload({ sessionId: "resumed-x", origin: "authoritative" });
+    expect(applySessionBound(tabs, { ...adoption, providerReported: true })).toEqual({
+      tabId: "term-1",
+      claudeSessionId: "resumed-x",
+      claudeConfigDir: "C:/claude/.claude-gmail",
+    });
+    expect(applySessionBound(tabs, { ...adoption, providerReported: false })).toBeNull();
+  });
+
+  /**
    * The account must survive the correction. `record_session_open_into` keeps a
    * known `config_dir` when the provider's hook omits one — the hook does not
    * always report an account — so a bind can legitimately arrive with an empty

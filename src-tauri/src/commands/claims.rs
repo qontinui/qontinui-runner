@@ -13,13 +13,19 @@
 //!
 //! All three commands resolve the coord HTTP base through the shared
 //! String-family door `profiles::coord_base_with_source`: env `COORD_HTTP_URL`
-//! → profile `coord_url` (ws→http) → tier-aware default. JWT is
-//! NOT applied here — `/claims/acquire` is gated behind no auth on
-//! coord today (Phase 2 spec §1.1); `/coord/claims/steal` accepts
-//! either an admin-secret header or a Bearer JWT, with the JWT path
-//! reserved for runner-internal use (commands invoked from the webview
-//! always go through the originator-machine-id pathway, not the
-//! operator pathway, which is correct for in-product UX).
+//! → profile `coord_url` (ws→http) → tier-aware default.
+//!
+//! Every command presents the device JWT. `claims_acquire` and
+//! `claims_release` attach it through [`crate::claim_auth::attach_claim_auth`]:
+//! the owning session's tenant slot when the registry can name it (and the
+//! body then declares that `tenant_id`), otherwise the default binding's slot
+//! as device proof, on every device shape (plan
+//! `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a; coord
+//! is moving to refuse claim writes that do not prove the device they name).
+//! `claims_steal` presents the default binding's slot through
+//! `attach_device_auth`: coord's `/coord/claims/steal` matches the bearer's
+//! device against the originator `machine_id`, so the bearer is an
+//! authorization input there, not a tenancy one.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -154,7 +160,7 @@ pub async fn claims_acquire(args: AcquireArgs) -> Result<AcquireResultDto, Strin
     }
 
     let client = http_client()?;
-    let resp = crate::auth::attach_device_auth_for(client.post(&url).json(&body), scope)
+    let resp = crate::claim_auth::attach_claim_auth(client.post(&url).json(&body), scope)
         .send()
         .await
         .map_err(|e| format!("POST {url}: {e}"))?;
@@ -212,7 +218,7 @@ pub async fn claims_release(args: ReleaseArgs) -> Result<ReleaseResultDto, Strin
     }
 
     let client = http_client()?;
-    let resp = crate::auth::attach_device_auth_for(client.post(&url).json(&body), scope)
+    let resp = crate::claim_auth::attach_claim_auth(client.post(&url).json(&body), scope)
         .send()
         .await
         .map_err(|e| format!("POST {url}: {e}"))?;

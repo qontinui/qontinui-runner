@@ -9,7 +9,10 @@ import { SessionManagerPanel, type SessionPanelView } from "./SessionManagerPane
 import { SinceRestartProvider } from "./SinceRestartContext";
 import { SinceRestartStrip } from "./SinceRestartStrip";
 import type { PastSession } from "./usePastSessions";
-import { pastSessionResumeNotice, retryResumeArgs } from "./resumeInNewTab";
+import { pastSessionResumeTarget, retryResumeArgs } from "./resumeInNewTab";
+import { runGatedRetry } from "./resumeGate";
+import { fetchLiveClaudeHolders } from "./liveClaudeSessions";
+import { ResumeGateHost } from "./ResumeGateHost";
 import { requestTerminalView } from "./sinceRestart";
 import { ZoneGrid } from "./ZoneGrid";
 import { useTerminalWindowActions } from "./useTerminalWindowActions";
@@ -54,6 +57,8 @@ import { UnzonedChip } from "./UnzonedChip";
 import { HiddenWorkersChip } from "./HiddenWorkersChip";
 import { computeQuickLaunchLayoutId } from "./useZoneLayout";
 import { buildCreatePlainTerminalAction } from "./createPlainTerminalAction";
+import { buildRosterResyncStatsAction } from "./rosterResyncAction";
+import { readWindowLabel } from "@/lib/windowLabel";
 import {
   planMaximizeZone,
   planToggleMaximizeZone,
@@ -70,6 +75,7 @@ import { ResultCardProvider, ResultCardMount, useResultCard } from "./result-car
 
 import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
 import { callRegistry, textArg, useTerminalCommands } from "./commands";
+import { fetchTenantSlugs } from "./commands/tenantSlugs";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 import { buildTerminalLaunchMenuActions } from "./terminalLaunchMenuActions";
 import {
@@ -622,6 +628,10 @@ function TerminalPageInner({
         signature: LIST_RUNNER_WINDOWS_SIGNATURE,
         handler: async () => invoke("list_runner_windows"),
       },
+      // How this window's cross-window roster resyncs ended (D3 of plan
+      // 2026-11-23-runner-terminal-page-popout-ui-bridge-and-resync-lag).
+      // Read from a pop-out with `?windowLabel=term-N`.
+      buildRosterResyncStatsAction(readWindowLabel),
       // P2 (orphan sweep) — operator-initiated cleanup of empty pop-out windows
       // (no live tab). Reuses the same backend sweep the boot-restore path uses.
       // Returns the labels swept.
@@ -1052,20 +1062,24 @@ function TerminalPageInner({
 
   const { workflowGen, sessionManager, shellIntegration } = session;
 
-  // Resume a historical (Previous Sessions) record — THE resume path
-  // (`resumeTarget` → `resumeInNewTab`), shared with the "Since restart" bulk
-  // resume. Under the session's RESOLVED account only: the card disables
-  // Resume when that account is unknown, and this re-checks, because a resume
-  // under the default account fails as "No conversation found".
-  const { resumeTarget } = shellIntegration;
+  // Resume a historical (Previous Sessions) record — through THE click gate
+  // (`resumeClick` → `resumeGate.runClickResume` → `resumeInNewTab`), which
+  // reads liveness first and says when the resume did not come back. Under
+  // the session's RESOLVED account only: the card disables Resume when that
+  // account is unknown, and this re-checks, because a resume under the
+  // default account fails as "No conversation found".
+  const { resumeTarget, resumeClick, askResumeGate } = shellIntegration;
   const { setNotification } = workflowGen;
   const handleResumePastSession = useCallback(
     (ps: PastSession) => {
-      void pastSessionResumeNotice(ps, resumeTarget).then((notice) => {
-        if (notice) setNotification({ message: notice, type: "error" });
-      });
+      const resolved = pastSessionResumeTarget(ps);
+      if (resolved.kind === "refused") {
+        setNotification({ message: resolved.notice, type: "error" });
+        return;
+      }
+      void resumeClick(resolved.target, { conversationName: resolved.conversationName });
     },
-    [resumeTarget, setNotification],
+    [resumeClick, setNotification],
   );
 
   // The session sidebar's view, owned here so the "Since restart" strip's
@@ -1151,16 +1165,34 @@ function TerminalPageInner({
         pageId,
       });
       if (!retry) return;
-      updateTab(tabId, { resumeFailed: false, isReconnecting: true });
-      void runVerifiedResume({
-        terminalRefs: terminalRefs.current,
-        tabId,
-        ...retry,
-        updateTab,
-      });
+      // Gated like every click-resume (`runGatedRetry`): the Retry types into
+      // this tab and would otherwise put a second writer on a conversation a
+      // live process already holds. A live id opens the resume-live dialog, an
+      // unreadable registry its UNKNOWN form; nothing is typed before a choice.
+      void runGatedRetry(
+        {
+          readLive: fetchLiveClaudeHolders,
+          ask: askResumeGate,
+          onInFlight: () =>
+            setNotification({
+              message: `"${tab.title}" is already being resumed in this window — wait for it`,
+              type: "error",
+            }),
+          retry: () => {
+            updateTab(tabId, { resumeFailed: false, isReconnecting: true });
+            return runVerifiedResume({
+              terminalRefs: terminalRefs.current,
+              tabId,
+              ...retry,
+              updateTab,
+            });
+          },
+        },
+        { tabId, claudeSessionId: retry.claudeSessionId, conversationName: tab.title },
+      );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [updateTab, pageId],
+    [updateTab, pageId, askResumeGate, setNotification],
   );
 
   // Dismiss the informational "fresh conversation" (terminal-only) restore note
@@ -1286,8 +1318,10 @@ function TerminalPageInner({
     surfaceRef: pageRootRef,
   });
 
+  // Every line this wrapper types is a launch: the auto-command, launch
+  // command line or initial context of a pane this page just created.
   const writeWhenReady = (tabId: string, text: string, maxWaitMs = 5000) =>
-    writeWhenReadyHelper(terminalRefs.current, tabId, text, {
+    writeWhenReadyHelper(terminalRefs.current, tabId, text, "launch", {
       maxWaitMs,
       onTimeout: (id) => console.warn(`[LaunchAI] terminal ref for ${id} never became ready`),
     });
@@ -1481,7 +1515,7 @@ function TerminalPageInner({
 
   // Prefill (NO trailing \r — the operator reviews before submitting).
   const insertPromptText = (tabId: string, text: string): void => {
-    writeToTerminalById(terminalRefs.current, tabId, text);
+    writeToTerminalById(terminalRefs.current, tabId, text, "operator_action");
   };
 
   /*
@@ -1538,13 +1572,14 @@ function TerminalPageInner({
    * rather than intentions and an offscreen pane is actually approvable.
    */
   const approveAll = (tabIds: readonly string[], text: string) =>
-    deliverApprovals(tabIds, terminalRefs.current, text);
+    deliverApprovals(tabIds, terminalRefs.current, text, "operator_action");
 
   useTerminalCommands({
     spawnPlain: handleQuickLaunch,
     spawnAi: handleLaunchAiSession,
     accounts: spawnAccounts,
     tenantCandidates,
+    tenantSlugs: fetchTenantSlugs,
     approveAll,
     sortZones: handleSortZones,
     exportAll: handleExportOutput,
@@ -1566,7 +1601,7 @@ function TerminalPageInner({
     spawnWithText: spawnWithPromptText,
     insertIntoFocused: (text) => {
       if (!activeId) return false;
-      writeToTerminalById(terminalRefs.current, activeId, text);
+      writeToTerminalById(terminalRefs.current, activeId, text, "operator_action");
       return true;
     },
   });
@@ -1934,6 +1969,11 @@ function TerminalPageInner({
 
             <TerminalRightPanel />
           </div>
+
+          {/* The resume-live dialog (plan 2026-10-27, Phase 3): opened by the
+            click gate when a Resume names a conversation a live process holds,
+            or when liveness could not be read. */}
+          <ResumeGateHost />
 
           <TerminalOverlays onSortZones={handleSortZones} onExport={handleExportOutput} />
 

@@ -11745,6 +11745,77 @@ pub(crate) fn provision_coord_mcp_for_session(
     provision_coord_mcp_with_jwt(workdir, &jwt, bound_port, session_tenant)
 }
 
+/// [`provision_coord_mcp_for_session`] run on the blocking pool: the door for
+/// every ASYNC spawn path.
+///
+/// The pass is synchronous and can block well past a poll: before it writes
+/// `.mcp.json`, `AuthManager::get_access_token` reads and decrypts the secure
+/// store and can fall back to a bounded OS-keychain call (a D-Bus round trip on
+/// Linux). Run inline, that holds the async worker it runs on, which is the
+/// burst failure [`crate::spawn_off_worker`] exists to prevent. Its pin test
+/// (`coord_mcp_provisioning_sites_all_run_off_the_async_workers`) names every
+/// async caller.
+///
+/// Fail-soft like the pass itself: a pass that does not complete (it panicked)
+/// is logged by [`crate::spawn_off_worker::run_provisioning_off_worker`] and
+/// answers [`CoordMcpDelivery::Unprovisioned`], because the runner cannot say
+/// that it wrote anything. The spawn goes on. Dropping the returned future does
+/// not cancel the blocking pass, which runs to its end.
+pub(crate) async fn provision_coord_mcp_for_session_off_worker(
+    workdir: &str,
+    bound_port: Option<u16>,
+    session_tenant: Option<Uuid>,
+) -> CoordMcpDelivery {
+    let owned = workdir.to_string();
+    coord_mcp_delivery_off_worker(workdir, move || {
+        provision_coord_mcp_for_session(&owned, bound_port, session_tenant)
+    })
+    .await
+}
+
+/// The mapping half of [`provision_coord_mcp_for_session_off_worker`], with the
+/// pass injected so a test can drive it without the live credential store: a
+/// pass that completes answers its own verdict, and one that does not complete
+/// answers [`CoordMcpDelivery::Unprovisioned`] — never a verdict claiming a
+/// config the runner cannot say it wrote.
+async fn coord_mcp_delivery_off_worker<F>(workdir: &str, pass: F) -> CoordMcpDelivery
+where
+    F: FnOnce() -> CoordMcpDelivery + Send + 'static,
+{
+    crate::spawn_off_worker::run_provisioning_off_worker(workdir, pass)
+        .await
+        .unwrap_or(CoordMcpDelivery::Unprovisioned)
+}
+
+#[cfg(test)]
+mod off_worker_tests {
+    use super::{coord_mcp_delivery_off_worker, CoordMcpDelivery};
+
+    /// Mutation check: change the fallback to any other variant, and this fails.
+    #[tokio::test]
+    async fn a_pass_that_does_not_complete_answers_unprovisioned() {
+        let verdict = coord_mcp_delivery_off_worker("/tmp/never-written", || {
+            panic!("provisioning pass panicked")
+        })
+        .await;
+        assert_eq!(verdict, CoordMcpDelivery::Unprovisioned);
+    }
+
+    /// Mutation check: answer a constant instead of the pass's verdict, and
+    /// this fails.
+    #[tokio::test]
+    async fn a_completed_pass_answers_its_own_verdict() {
+        for want in [
+            CoordMcpDelivery::Provisioned,
+            CoordMcpDelivery::WorkdirDeclared,
+            CoordMcpDelivery::Unprovisioned,
+        ] {
+            let got = coord_mcp_delivery_off_worker("/tmp/never-written", move || want).await;
+            assert_eq!(got, want);
+        }
+    }
+}
+
 /// Apply an already-resolved bearer to `workdir`'s `.mcp.json`, enforcing the two
 /// guards: the bearer must decode `sub_type ∈ {device, agent}` (never write a
 /// non-coord-verifying token), and the non-clobber / no-downgrade guard
@@ -14888,36 +14959,81 @@ pub(crate) fn sweep_stale_breadcrumbs_once(bound_port: u16) -> usize {
     reprobed
 }
 
-/// Start the periodic stale-breadcrumb sweep (Phase 3b).
+/// The `worker_supervisor` registry name of the loop
+/// [`spawn_stale_breadcrumb_sweep`] starts, as `GET /health`
+/// `supervised_workers` lists it.
+pub const STALE_BREADCRUMB_SWEEP_WORKER: &str = "coord_mcp.stale_breadcrumb_sweep";
+
+/// Start the periodic stale-breadcrumb sweep (Phase 3b), one pass every
+/// `interval` ([`STALE_BREADCRUMB_SWEEP_INTERVAL`] in production).
 ///
 /// `fallback_port` is the port the caller bound, used only when
 /// [`resolve_bound_api_port`] cannot answer on a given tick (no managed
 /// AppState). A tick with no resolvable port at all is SKIPPED — probing a
 /// guessed port would manufacture exactly the false verdict this whole change
 /// exists to remove.
-pub(crate) fn start_stale_breadcrumb_sweep(fallback_port: u16) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(STALE_BREADCRUMB_SWEEP_INTERVAL);
-        // Burn the immediate first tick: the boot heal in
-        // `reconcile_session_configs` has just covered the same ground.
-        ticker.tick().await;
-        loop {
+///
+/// The loop runs under the panic supervisor, so a panic is logged, counted on
+/// `/health` and the loop rebuilt after a backoff; it ticks its heartbeat once
+/// per pass, skipped or not. A rebuilt run burns its first tick as the boot run
+/// does, so it sweeps one `interval` after the restart; the sweep holds no state
+/// between passes, so that is all a restart changes.
+pub(crate) fn spawn_stale_breadcrumb_sweep(
+    fallback_port: u16,
+    interval: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    crate::worker_supervisor::spawn_supervised_with_heartbeat(
+        STALE_BREADCRUMB_SWEEP_WORKER,
+        move |hb| async move {
+            let mut ticker = tokio::time::interval(interval);
+            // Burn the immediate first tick: the boot heal in
+            // `reconcile_session_configs` has just covered the same ground.
             ticker.tick().await;
-            let port = resolve_bound_api_port().unwrap_or(fallback_port);
-            if port == 0 {
-                continue;
+            loop {
+                ticker.tick().await;
+                hb.tick();
+                let port = resolve_bound_api_port().unwrap_or(fallback_port);
+                if port == 0 {
+                    continue;
+                }
+                let reprobed =
+                    tokio::task::spawn_blocking(move || sweep_stale_breadcrumbs_once(port))
+                        .await
+                        .unwrap_or(0);
+                if reprobed > 0 {
+                    info!(
+                        "coord_mcp: stale-breadcrumb sweep re-probed {reprobed} session workdir(s) \
+                         on port :{port} (clear on LIVE, re-date otherwise; never creates one)"
+                    );
+                }
             }
-            let reprobed = tokio::task::spawn_blocking(move || sweep_stale_breadcrumbs_once(port))
-                .await
-                .unwrap_or(0);
-            if reprobed > 0 {
-                info!(
-                    "coord_mcp: stale-breadcrumb sweep re-probed {reprobed} session workdir(s) \
-                     on port :{port} (clear on LIVE, re-date otherwise; never creates one)"
-                );
-            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod stale_breadcrumb_sweep_door_tests {
+    use super::*;
+
+    /// The door `create_router` calls registers the sweep with the panic
+    /// supervisor under its `/health` name. The interval is long and the first
+    /// tick is burned, so no sweep runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spawn_stale_breadcrumb_sweep_registers_with_the_panic_supervisor() {
+        let handle = spawn_stale_breadcrumb_sweep(0, std::time::Duration::from_secs(3600));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !crate::worker_supervisor::snapshot()
+            .iter()
+            .any(|row| row.name == STALE_BREADCRUMB_SWEEP_WORKER)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawn_stale_breadcrumb_sweep never registered {STALE_BREADCRUMB_SWEEP_WORKER}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    });
+        handle.abort();
+    }
 }
 
 /// How deep under the workspace root [`census_on_disk_mcp_configs`] walks.
@@ -27095,13 +27211,10 @@ mod spawn_tenant_credential_tests {
     fn the_tenancy_report_names_a_row_credential_divergence_and_an_unknown() {
         use crate::commands::session_info::{project_tenancy, TENANCY_RESOLVED, TENANCY_UNKNOWN};
         let amb = crate::test_env::isolated_ambient();
-        // The UNKNOWN half needs a device JWT with no tenant claim, and
-        // `AuthManager::get_access_token` falls back to the OS keychain, which
-        // the fixture does not isolate: on a paired dev box that slot holds the
-        // operator's real token, whose tenant then resolves instead of the
-        // refusal. CI already runs with the keychain off; so does this test.
-        // Restored on drop: the key is in `ambient::AMBIENT_ENV_KEYS`.
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
+        // The UNKNOWN half needs a device JWT with no tenant claim. The
+        // keychain fallback in `AuthManager::get_access_token` cannot hand it
+        // the operator's real token: a test binary never reaches the OS
+        // keychain (`auth::deny_os_keychain_for_this_test_process`).
         amb.write_active_tenant_id(tenant_a());
         let (wd, term) = (workdir(&amb, "report"), terminal());
         let _ = provision_coord_mcp_config_file(&wd, Some(&term), None, Some(PORT))

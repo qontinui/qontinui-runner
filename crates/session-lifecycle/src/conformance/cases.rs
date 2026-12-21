@@ -357,7 +357,7 @@ pub(crate) const CASES: &[Case] = &[
     Case {
         file: "T43-exit-residue",
         json: include_str!("../../fixtures/conformance/T43-exit-residue.json"),
-        ignore: Some("decision surface lands in Phase 40: the interim CLI's journal-driven residue clear (session-lifecycle-cli)"),
+        ignore: Some("not a kernel decision: the interim host's journal-driven residue clear, pinned by session-lifecycle-cli's T43 cell (act::residue::tests::t43_*)"),
         deferred_test: false,
     },
     Case {
@@ -645,6 +645,18 @@ pub(crate) const CASES: &[Case] = &[
     Case {
         file: "E-CR1-keep4",
         json: include_str!("../../fixtures/conformance/E-CR1-keep4.json"),
+        ignore: None,
+        deferred_test: false,
+    },
+    Case {
+        file: "E-CR1-synth-api-error",
+        json: include_str!("../../fixtures/conformance/E-CR1-synth-api-error.json"),
+        ignore: None,
+        deferred_test: false,
+    },
+    Case {
+        file: "E-CR1-synth-flag-unknown",
+        json: include_str!("../../fixtures/conformance/E-CR1-synth-flag-unknown.json"),
         ignore: None,
         deferred_test: false,
     },
@@ -1154,7 +1166,7 @@ fn t42_own_exit_record() {
 }
 
 #[test]
-#[ignore = "decision surface lands in Phase 40: the interim CLI's journal-driven residue clear (session-lifecycle-cli)"]
+#[ignore = "not a kernel decision: the interim host's journal-driven residue clear, pinned by session-lifecycle-cli's T43 cell (act::residue::tests::t43_*)"]
 fn t43_exit_residue() {
     super::check("T43-exit-residue");
 }
@@ -1438,6 +1450,16 @@ fn e_cr1_keep3() {
 #[test]
 fn e_cr1_keep4() {
     super::check("E-CR1-keep4");
+}
+
+#[test]
+fn e_cr1_synth_api_error() {
+    super::check("E-CR1-synth-api-error");
+}
+
+#[test]
+fn e_cr1_synth_flag_unknown() {
+    super::check("E-CR1-synth-flag-unknown");
 }
 
 #[test]

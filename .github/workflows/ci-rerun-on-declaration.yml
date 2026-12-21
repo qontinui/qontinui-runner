@@ -225,8 +225,8 @@ jobs:
     # on `main-merge-gates` and must never become one — see the "never fail the
     # PR on this" note at the bottom of each step.
     name: Re-fire required CI (sibling declaration, base retarget)
-    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
-    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI_RERUN_ON_DECLARATION || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI_RERUN_ON_DECLARATION || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     # A cancel can take a short while to settle before a re-run is accepted;
     # everything else here is a handful of API calls. Nothing in this job
     # compiles. 20, not 15: the cancel poll alone is up to 10 min, plus the
@@ -235,6 +235,33 @@ jobs:
     timeout-minutes: 20
 
     steps:
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them. The action is loaded from
+      # main (no PR code runs with this job's token), or, only while main does
+      # not carry it yet, from this event's commit.
+      # Gated on the consumer steps' own conditions (copied verbatim), so a
+      # no-op event downloads nothing and a transient fetch cannot red it.
+      - name: Check out main's ensure-gh-jq (no PR code)
+        if: (startsWith(github.event.label.name, 'coord:downstream-of=') || startsWith(github.event.label.name, 'coord:upstream-of=')) || (github.event.action == 'edited' && github.event.changes.base != null)
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted-actions
+          persist-credentials: false
+          sparse-checkout: .github/actions/ensure-gh-jq
+
+      - name: Bootstrap only - main has no ensure-gh-jq yet, take this commit's copy
+        if: ((startsWith(github.event.label.name, 'coord:downstream-of=') || startsWith(github.event.label.name, 'coord:upstream-of=')) || (github.event.action == 'edited' && github.event.changes.base != null)) && hashFiles('trusted-actions/.github/actions/ensure-gh-jq/action.yml') == ''
+        uses: actions/checkout@v5
+        with:
+          path: trusted-actions
+          persist-credentials: false
+          sparse-checkout: .github/actions/ensure-gh-jq
+
+      - name: Ensure gh and jq
+        if: (startsWith(github.event.label.name, 'coord:downstream-of=') || startsWith(github.event.label.name, 'coord:upstream-of=')) || (github.event.action == 'edited' && github.event.changes.base != null)
+        uses: ./trusted-actions/.github/actions/ensure-gh-jq
+
       # The guard is a STEP-level `if:`, not a job-level one, and that is
       # load-bearing. A job-level `if:` would publish this job's check run as
       # `skipped`; a step-level one leaves the job `success` in ~5 s. That

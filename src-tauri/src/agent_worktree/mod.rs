@@ -124,6 +124,12 @@ pub struct ClaimSpawnContext {
     pub intent: Option<String>,
     pub plan_id: Option<String>,
     pub phase: Option<String>,
+    /// The checkout path a `worktree` claim names, as the caller held it —
+    /// NOT rebuilt from `resource_key`, which is lowercased for the guard and
+    /// so names no directory on a case-sensitive filesystem. Lets
+    /// [`crate::claim_auth::claim_scope_for_resource`] resolve the repo's
+    /// owning tenant. `None` for every other kind.
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 /// Normalize a canonical checkout path into the exact `resource_key` form
@@ -162,6 +168,7 @@ impl ClaimSpawnContext {
             intent: intent.map(|s| s.to_string()),
             plan_id: None,
             phase: None,
+            repo_path: Some(canonical.to_path_buf()),
         }
     }
 
@@ -182,6 +189,7 @@ impl ClaimSpawnContext {
             intent: intent.map(|s| s.to_string()),
             plan_id: None,
             phase: None,
+            repo_path: None,
         }
     }
 
@@ -209,6 +217,7 @@ impl ClaimSpawnContext {
                     intent: intent_s,
                     plan_id: Some(p.to_string()),
                     phase: Some(n.to_string()),
+                    repo_path: None,
                 });
             }
         }
@@ -225,6 +234,7 @@ impl ClaimSpawnContext {
                     intent: intent_s,
                     plan_id: None,
                     phase: None,
+                    repo_path: None,
                 });
             }
         }
@@ -318,9 +328,16 @@ async fn pre_allocate_claim(
     // D1's rule apply: declare the tenant in the body AND present that tenant's
     // slot. `agent_session_id` is a loose id space here (some callers pass an
     // orchestration `task_run_id`, the operator's own terminal passes `None`),
-    // so `Unresolved` is the common and honest answer — default slot on a
-    // single-bound device, unauthenticated on a multi-bound one.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // so `Unresolved` is the common answer; a `worktree` key then takes its
+    // repo's owning tenant when the resolver can name a bound one. Whatever
+    // the scope, the claim presents device proof (`claim_auth`, plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a).
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        ctx.kind,
+        ctx.repo_path.as_deref(),
+    )
+    .await;
     let body = claim_request_body(
         ctx.kind,
         &ctx.resource_key,
@@ -333,7 +350,7 @@ async fn pre_allocate_claim(
     let client = crate::coord_http::coord_client()
         .ok_or_else(|| ClaimCallError::Final("no shared coord client".to_string()))?;
     let resp =
-        crate::auth::attach_device_auth_for(client.post(&url).timeout(timeout).json(&body), scope)
+        crate::claim_auth::attach_claim_auth(client.post(&url).timeout(timeout).json(&body), scope)
             .send()
             .await
             .map_err(|e| {
@@ -444,6 +461,7 @@ async fn acquire_one_claim(
                 resource_key: ctx.resource_key.clone(),
                 ttl_seconds,
                 agent_session_id,
+                repo_path: ctx.repo_path.clone(),
             })
         }
         Ok(AcquireOutcome::Held(conflict)) => {
@@ -473,6 +491,7 @@ async fn release_all_claims_best_effort(
             c.agent_session_id,
             &c.kind,
             &c.resource_key,
+            c.repo_path.as_deref(),
         )
         .await;
     }
@@ -552,6 +571,9 @@ pub struct ClaimHeartbeatHandle {
     pub coord_http_base: String,
     /// Same value carried so the release POST matches the acquire's owner token.
     pub agent_session_id: Option<uuid::Uuid>,
+    /// The claim's checkout path, for the release's repo-tenant resolution
+    /// (see [`ClaimSpawnContext::repo_path`]).
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 impl Drop for ClaimHeartbeatHandle {
@@ -593,6 +615,7 @@ pub fn spawn_heartbeat_task<F>(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: String,
+    repo_path: Option<std::path::PathBuf>,
     ttl_seconds: i64,
     on_stolen: F,
 ) -> ClaimHeartbeatHandle
@@ -613,6 +636,7 @@ where
         agent_session_id,
         kind_owned,
         resource_clone,
+        repo_path.clone(),
         interval_secs,
         cancel_clone,
         on_stolen,
@@ -626,6 +650,7 @@ where
         machine_id,
         coord_http_base,
         agent_session_id,
+        repo_path,
     }
 }
 
@@ -640,6 +665,7 @@ async fn heartbeat_loop<F>(
     agent_session_id: Option<uuid::Uuid>,
     kind_owned: String,
     resource_clone: String,
+    repo_path: Option<std::path::PathBuf>,
     interval_secs: u64,
     cancel_clone: CancellationToken,
     on_stolen: F,
@@ -680,6 +706,7 @@ async fn heartbeat_loop<F>(
                     agent_session_id,
                     &kind_owned,
                     &resource_clone,
+                    repo_path.as_deref(),
                 ) => res,
             };
             match outcome {
@@ -729,12 +756,20 @@ async fn heartbeat_once(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: &str,
+    repo_path: Option<&std::path::Path>,
 ) -> Result<HeartbeatTickOutcome, String> {
     let url = format!("{}/claims/heartbeat", coord_http_base.trim_end_matches('/'));
     // Phase 5 — same rule as the acquire this renews: declare the tenant and
     // present its slot. Resolved per tick rather than captured at spawn so a
     // session that registers after the heartbeat loop starts is picked up.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // Presented through `claim_auth`, so an unresolved scope still proves the
+    // device.
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        kind,
+        repo_path,
+    )
+    .await;
     let body = claim_request_body(
         kind,
         resource_key,
@@ -745,7 +780,7 @@ async fn heartbeat_once(
     );
     let client =
         crate::coord_http::coord_client().ok_or_else(|| "no shared coord client".to_string())?;
-    let resp = crate::auth::attach_device_auth_for(
+    let resp = crate::claim_auth::attach_claim_auth(
         client
             .post(&url)
             .timeout(Duration::from_secs(5))
@@ -794,12 +829,19 @@ pub async fn release_claim_best_effort(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: &str,
+    repo_path: Option<&std::path::Path>,
 ) {
     let url = format!("{}/claims/release", coord_http_base.trim_end_matches('/'));
     // Phase 5 — the release verb matches the acquire's owner token, and coord
     // stamps `metadata.tenant_id` on the release audit row too, so it states
-    // the same scope rather than defaulting.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // the same scope rather than defaulting, and presents device proof through
+    // `claim_auth` like the acquire.
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        kind,
+        repo_path,
+    )
+    .await;
     let body = claim_request_body(
         kind,
         resource_key,
@@ -812,7 +854,7 @@ pub async fn release_claim_best_effort(
         warn!("release_claim_best_effort: no shared coord client");
         return;
     };
-    match crate::auth::attach_device_auth_for(
+    match crate::claim_auth::attach_claim_auth(
         client
             .post(&url)
             .timeout(Duration::from_secs(5))
@@ -1077,6 +1119,11 @@ pub struct ActiveClaim {
     /// identically on acquire/heartbeat/release. Plan
     /// 2026-06-03-coord-session-scoped-claim-owner follow-up.
     pub agent_session_id: Option<uuid::Uuid>,
+    /// [`ClaimSpawnContext::repo_path`], carried so the heartbeat and the
+    /// release resolve the same repo tenant the acquire did. Runner-local:
+    /// never serialized to the webview.
+    #[serde(skip)]
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 // =============================================================================
@@ -1221,6 +1268,22 @@ pub struct SharedBranchRepo {
 /// orchestration worker (`orchestration_loop::ai_session_executor`). Stable,
 /// like [`canonical_paths::WORKDIR_NOT_A_CHECKOUT`].
 pub const NO_ISOLATED_WORKTREE: &str = "no_isolated_worktree";
+
+/// The leading token of a gate continuation's `spawn_failed` detail when it
+/// asked for isolation and coord's `/agents/allocate` kept failing transiently
+/// until the acquire's retry budget ran out ([`AllocateError::Unavailable`]).
+/// Gate continuations only: such a continuation is refused rather than run in
+/// the shared workspace root, and coord re-offers the gate on its bounded
+/// spawn-retry schedule; a work-unit continuation keeps the fallback and its
+/// note, since it posts no outcome to be re-offered from
+/// (plan
+/// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+/// D2). Stable, because coord must match it: the re-offer REQUIRES coord's
+/// `classify_spawn_failure` to class this head as retriable (the qontinui-coord
+/// half, plan Phase 1; landed as qontinui-coord `d316bf690`). A coord build
+/// predating it treats the refusal as deterministic and raises a spawn-failed
+/// alert instead of re-offering.
+pub const WORKTREE_ALLOCATE_UNAVAILABLE: &str = "worktree_allocate_unavailable";
 
 /// Whether an allocate may honor coord's `shared_branch` directive, which
 /// checks the agent's branch out IN the canonical checkout instead of cutting
@@ -1517,6 +1580,18 @@ pub enum AllocateError {
     /// today treat it like any other allocate error, and a retry goes back
     /// through coord, so it is never a runner-side fall-back to main.
     StackedParentUnavailable(StackedParentUnavailable),
+    /// `/agents/allocate` failed transiently (transport error, timeout, 5xx)
+    /// on every attempt until a NON-ZERO retry budget ran out, or a retry was
+    /// answered `client_allocation_id_duplicate` (an earlier attempt committed
+    /// and only its answer was lost). Coord was there but could not answer in
+    /// time; nothing was materialized and the claims are released. Only a
+    /// budgeted (unattended) acquire produces it — a zero-budget caller's
+    /// single transient failure stays [`AllocateError::Other`], as before. A
+    /// gate continuation that asked for isolation refuses its fallback cwd on
+    /// it (plan
+    /// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+    /// D2).
+    Unavailable(String),
     /// Anything else — config errors, transport failures, coord 5xx,
     /// `git worktree add` failures, etc.
     Other(String),
@@ -1546,7 +1621,7 @@ impl std::fmt::Display for AllocateError {
                  back to main",
                 u.repo, u.pr_number, u.parent_sha, u.detail
             ),
-            AllocateError::Other(s) => f.write_str(s),
+            AllocateError::Unavailable(s) | AllocateError::Other(s) => f.write_str(s),
         }
     }
 }
@@ -1798,6 +1873,23 @@ fn allocate_request_body(
     body
 }
 
+/// Declare the gate continuation an allocate is made for: `continuation_gate_id`
+/// on the body when there is one, the key ABSENT otherwise. coord's intake hold
+/// passes a held repo's allocate that names a continuation its own gate row
+/// shows dispatched to the requesting device (plan
+/// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns` D3,
+/// Phase 1); an older coord ignores the unknown key (`AllocateRequest` has no
+/// `deny_unknown_fields`).
+fn with_continuation_gate_id(
+    mut body: serde_json::Value,
+    continuation_gate_id: Option<uuid::Uuid>,
+) -> serde_json::Value {
+    if let Some(gate_id) = continuation_gate_id {
+        body["continuation_gate_id"] = serde_json::json!(gate_id);
+    }
+    body
+}
+
 /// The tenant an allocate is made under: the owning session's registry tenant,
 /// else the tenant the spawn chose.
 ///
@@ -1811,21 +1903,45 @@ fn allocate_request_body(
 /// The registry wins whenever it answers: a registered session's stamped tenant
 /// is the authority, and a spawn tenant that disagreed with it would be a
 /// runner-side drift this must not paper over.
+///
+/// The spawn tenant is DECLARED in the allocate body (`tenant_id`), so it goes
+/// through the gated [`crate::auth::TenantScope::for_bound_session`]: `Owned`
+/// only when this device can present that tenant's credential, else
+/// `Unbacked` — which declares nothing and presents nothing, rather than a
+/// body naming a tenant the bearer lookup will not back.
 fn allocate_tenant_scope(
     registry: crate::auth::TenantScope,
     spawn_tenant: Option<uuid::Uuid>,
 ) -> crate::auth::TenantScope {
+    allocate_tenant_scope_with(
+        registry,
+        spawn_tenant,
+        &crate::auth::device_holds_usable_binding,
+    )
+}
+
+/// [`allocate_tenant_scope`] with the binding predicate injected, so a test
+/// can pin it without a credential store on disk.
+fn allocate_tenant_scope_with(
+    registry: crate::auth::TenantScope,
+    spawn_tenant: Option<uuid::Uuid>,
+    device_is_bound_to: &dyn Fn(&uuid::Uuid) -> bool,
+) -> crate::auth::TenantScope {
     match (registry, spawn_tenant) {
-        (crate::auth::TenantScope::Unresolved, Some(t)) => crate::auth::TenantScope::Owned(t),
+        (crate::auth::TenantScope::Unresolved, Some(t)) => {
+            crate::auth::TenantScope::for_bound_session(Some(t), device_is_bound_to)
+        }
         (scope, _) => scope,
     }
 }
 
 /// How long `POST /agents/allocate` may take, from connect to the end of the
 /// response body, before the allocate fails. This route runs git on coord's
-/// side, and an allocate that fails here sends the session to its fallback cwd
-/// with no isolation, so a bound a busy coord can exceed would trade a hang for
-/// unisolated work. 80 s leaves room for that work. It also ends under the 90 s
+/// side, and an allocate that fails here sends an interactive session to its
+/// fallback cwd with no isolation (an isolated gate continuation is refused
+/// instead, `worktree_allocate_unavailable`), so a bound a busy coord can
+/// exceed would trade a hang for unisolated or refused work. A budgeted
+/// caller's attempts use it too, capped by the remaining budget. 80 s leaves room for that work. It also ends under the 90 s
 /// TTL of a `file_glob` claim taken before this POST, though the materialisation
 /// that follows can still outlast that TTL. Short under test, where the bound's
 /// effect is what is pinned.
@@ -1896,7 +2012,11 @@ const ALLOCATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// edit sibling is a requested repo, so its canonical checkout gets the lease
 /// and the branch switch like any requested repo (a declared sibling would not).
 ///
-/// On success returns `AllocateResult`. On any non-claim error,
+/// On success returns `AllocateResult`. When a non-zero `deadline` runs out on
+/// transient allocate failures, returns `Err(AllocateError::Unavailable)`.
+/// Whenever the allocate fails after an attempt carrying the run's
+/// `client_allocation_id` went unanswered, it hands back by that id anything
+/// such an attempt committed. On any other non-claim error,
 /// returns `Err(AllocateError::Other(String))`. Partial failure is
 /// handled at the boundary: if anything fails after coord has minted rows (a
 /// claim, a refused placement, a `git worktree add`), the materialization
@@ -1921,6 +2041,7 @@ pub async fn allocate_and_materialize_with_claim(
     spawn_tenant: Option<uuid::Uuid>,
     shared_branch: SharedBranchPolicy,
     edit_siblings: &[String],
+    continuation_gate_id: Option<uuid::Uuid>,
     deadline: acquire_retry::RetryDeadline,
 ) -> Result<MaterializeOutcome, AllocateError> {
     if !worktree_mode_enabled() {
@@ -1968,23 +2089,48 @@ pub async fn allocate_and_materialize_with_claim(
         crate::session::session_tenant_scope(agent_session_id),
         spawn_tenant,
     );
-    let body = allocate_request_body(
-        machine_id,
-        agent_session_id,
-        repos,
-        intent,
-        declared_overlap_paths,
-        scope,
-        edit_siblings,
+    let body = with_continuation_gate_id(
+        allocate_request_body(
+            machine_id,
+            agent_session_id,
+            repos,
+            intent,
+            declared_overlap_paths,
+            scope,
+            edit_siblings,
+        ),
+        continuation_gate_id,
     );
 
     let url = format!("{}/agents/allocate", coord_http_base.trim_end_matches('/'));
+    // One id for this allocation run, sent unchanged on every retry, so a
+    // timed-out attempt coord DID commit can be found and handed back (plan
+    // 2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root
+    // D4). coord requires a UUIDv7.
+    let client_allocation_id = uuid::Uuid::now_v7();
     // Claims already held are released only once the allocate is FINAL: a
     // retried attempt keeps them (plan 2026-10-31 Phase 1).
-    let coord_resp = match post_allocate(&url, &body, scope, deadline).await {
+    let (posted, hand_back) =
+        post_allocate(&url, &body, scope, deadline, client_allocation_id).await;
+    let coord_resp = match posted {
         Ok(r) => r,
         Err(e) => {
             release_all_claims_best_effort(coord_http_base, machine_id, &active_claims).await;
+            if hand_back {
+                // An attempt that carried the id went unanswered (a timeout, a
+                // transport error, a 5xx), or answered 2xx with a body that
+                // did not decode, so it may have committed rows no response
+                // named: hand back whatever this run's id holds.
+                // Gated on the id having been SENT, not on the error's type, so
+                // an interactive single-attempt timeout hands back too and a
+                // run that dropped the id hands back nothing.
+                retire_abandoned::spawn_retire_client_allocation(
+                    coord_http_base,
+                    *machine_id,
+                    client_allocation_id,
+                    &e,
+                );
+            }
             return Err(e);
         }
     };
@@ -2472,23 +2618,168 @@ async fn materialize_allocation(
 /// `deadline` has room (plan 2026-10-31 Phase 1). Releases nothing: the
 /// caller unwinds its claims only on the final answer.
 ///
-/// A retry after a transport error may mint a second allocation when the
-/// first one committed and only its response was lost. That row names the
-/// session that goes on to run, so it lives as long as today's stranded row;
-/// the allocate has no idempotency key to prevent it (plan D3, accepted).
+/// Each attempt is bounded by `min(ALLOCATE_REQUEST_TIMEOUT, remaining
+/// budget)`, never by the claims' 10 s `PER_ATTEMPT_TIMEOUT`: under a burst
+/// coord's allocate legitimately waits up to its 20 s mirror-refresh cap, and a
+/// slow but alive answer must count (plan
+/// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+/// D3). With no budget the single attempt keeps the same 80 s bound.
+///
+/// Every attempt carries the same `client_allocation_id` (D4), coord's
+/// idempotency key for one allocation run. A retry after an attempt that
+/// committed but whose answer was lost is therefore answered 409
+/// `client_allocation_id_duplicate` instead of minting a second allocation;
+/// that answer carries no token, so it ends this acquire as
+/// [`AllocateError::Unavailable`] and the caller hands the committed rows back
+/// by the id. A coord that cannot store the id (503 `schema_migration_pending`
+/// naming it) or refuses it as invalid (400 `client_allocation_id_invalid`, a
+/// skewed clock) is re-sent at once WITHOUT the id, and the rest of this run
+/// goes without it, rather than failing every allocate on it.
+///
+/// Exhausting a NON-ZERO budget on transient failures is
+/// [`AllocateError::Unavailable`]; a zero budget's single failure stays
+/// [`AllocateError::Other`].
+///
+/// The second value says whether the caller must hand the run back by its id
+/// on failure: true when an attempt CARRYING the id may have committed rows no
+/// usable answer named, and the id was never dropped (a coord that refused it
+/// stores no row under it). Two outcomes say so: an unanswered attempt (a
+/// transient outcome, which may have committed), and a 2xx whose body does not
+/// decode, after which coord has almost certainly committed (coord finding
+/// `c939c5a0-690b-49d4-8436-d813a53d018d`). The undecodable 2xx is handed back
+/// rather than retried: a retry with the same id is answered
+/// `client_allocation_id_duplicate`, which carries no token either.
 async fn post_allocate(
     url: &str,
     body: &serde_json::Value,
     scope: crate::auth::TenantScope,
     deadline: acquire_retry::RetryDeadline,
-) -> Result<CoordAllocateResponse, AllocateError> {
-    acquire_retry::retry_transient(
+    client_allocation_id: uuid::Uuid,
+) -> (Result<CoordAllocateResponse, AllocateError>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut with_id = body.clone();
+    with_id["client_allocation_id"] = serde_json::json!(client_allocation_id);
+    let send_id = AtomicBool::new(true);
+    let id_attempt_may_have_committed = AtomicBool::new(false);
+    let budgeted = deadline.is_active();
+    let result = acquire_retry::retry_transient_within(
         "agents/allocate",
         deadline,
-        |timeout| post_allocate_once(url, body, scope, timeout),
-        AllocateError::Other,
+        ALLOCATE_REQUEST_TIMEOUT,
+        |timeout| {
+            let (with_id, send_id, may_have_committed) =
+                (&with_id, &send_id, &id_attempt_may_have_committed);
+            async move {
+                let sending_id = send_id.load(Ordering::Relaxed);
+                let b = if sending_id { with_id } else { body };
+                match post_allocate_once(url, b, scope, timeout).await {
+                    AllocateAttempt::Answer(a) => {
+                        if sending_id && matches!(*a, acquire_retry::Attempt::Transient(_)) {
+                            may_have_committed.store(true, Ordering::Relaxed);
+                        }
+                        *a
+                    }
+                    AllocateAttempt::UndecodableSuccess(msg) => {
+                        // Coord answered 2xx, so it has almost certainly
+                        // committed rows under the id this attempt carried; no
+                        // token came back to name them. Final, and handed back
+                        // by the id.
+                        if sending_id {
+                            may_have_committed.store(true, Ordering::Relaxed);
+                        }
+                        acquire_retry::Attempt::Done(Err(AllocateError::Other(msg)))
+                    }
+                    AllocateAttempt::IdRefused(msg) => {
+                        // Nothing was allocated. Re-send at once without the
+                        // id, inside this same attempt, so a zero-budget caller
+                        // is not failed by a coord that predates the column.
+                        warn!(
+                            %client_allocation_id,
+                            "agents/allocate: coord refused client_allocation_id; \
+                             re-sending this run without it: {msg}"
+                        );
+                        send_id.store(false, Ordering::Relaxed);
+                        // Bounded by what is left of the budget, not by a fresh
+                        // full bound (None with no budget: the 80 s default).
+                        let resend = deadline.attempt_timeout_within(
+                            ALLOCATE_REQUEST_TIMEOUT,
+                            tokio::time::Instant::now(),
+                        );
+                        match post_allocate_once(url, body, scope, resend).await {
+                            AllocateAttempt::Answer(a) => *a,
+                            // Sent without the id: there is no id to hand
+                            // the rows back by.
+                            AllocateAttempt::UndecodableSuccess(m)
+                            | AllocateAttempt::IdRefused(m)
+                            | AllocateAttempt::IdDuplicate(m) => {
+                                acquire_retry::Attempt::Done(Err(AllocateError::Other(m)))
+                            }
+                        }
+                    }
+                    AllocateAttempt::IdDuplicate(msg) => {
+                        acquire_retry::Attempt::Done(Err(AllocateError::Unavailable(format!(
+                            "{msg} (an earlier attempt of this run committed and its answer \
+                             was lost)"
+                        ))))
+                    }
+                }
+            }
+        },
+        |msg| {
+            if budgeted {
+                AllocateError::Unavailable(msg)
+            } else {
+                AllocateError::Other(msg)
+            }
+        },
     )
-    .await
+    .await;
+    let hand_back = result.is_err()
+        && id_attempt_may_have_committed.load(Ordering::Relaxed)
+        && send_id.load(Ordering::Relaxed);
+    (result, hand_back)
+}
+
+/// One allocate attempt's result, with the two `client_allocation_id`
+/// refusals and the undecodable 2xx [`post_allocate`] handles itself split
+/// out.
+enum AllocateAttempt {
+    /// Boxed: the coord response is large, and the other arms carry only
+    /// a message (clippy `large_enum_variant`).
+    Answer(Box<acquire_retry::Attempt<CoordAllocateResponse, AllocateError>>),
+    /// Coord cannot store the id (503 `schema_migration_pending`) or refused it
+    /// (400 `client_allocation_id_invalid`); nothing was allocated.
+    IdRefused(String),
+    /// 409 `client_allocation_id_duplicate`: this device already holds rows
+    /// made with this id; nothing new was allocated and no token came back.
+    IdDuplicate(String),
+    /// A 2xx whose body does not decode as [`CoordAllocateResponse`]: coord
+    /// has almost certainly committed the allocation, but no token came back to
+    /// name its rows.
+    UndecodableSuccess(String),
+}
+
+/// Which `client_allocation_id` refusal, if any, a non-2xx allocate answer is.
+/// Read from coord's typed `error` code (and, for the schema arm, the `column`
+/// it names), never from free text.
+fn client_allocation_id_refusal(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Option<fn(String) -> AllocateAttempt> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let code = v.get("error").and_then(|e| e.as_str())?;
+    match (status.as_u16(), code) {
+        (409, "client_allocation_id_duplicate") => Some(AllocateAttempt::IdDuplicate),
+        (400, "client_allocation_id_invalid") => Some(AllocateAttempt::IdRefused),
+        (503, "schema_migration_pending")
+            if v.get("column")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c.ends_with("client_allocation_id")) =>
+        {
+            Some(AllocateAttempt::IdRefused)
+        }
+        _ => None,
+    }
 }
 
 /// Apply `timeout` to a request when one is given; leave it unbounded when not.
@@ -2504,8 +2795,10 @@ fn with_optional_timeout(
 
 /// One allocate attempt. Transient: a transport error, a body that could not
 /// be READ (distinct from one read in full that does not parse, which is
-/// final), and a 5xx. Final: a `repo_not_registered` 409, any other non-2xx,
-/// and an unparseable body.
+/// final), and a 5xx. Final: a `repo_not_registered` 409 and any other
+/// non-2xx. The two `client_allocation_id` refusals and a 2xx whose body does
+/// not decode come back split out ([`AllocateAttempt`]) for [`post_allocate`]
+/// to handle.
 ///
 /// Every attempt goes through the shared coord client and is bounded: with a
 /// budget, by the attempt's timeout, because a hung send never returns and
@@ -2520,8 +2813,11 @@ async fn post_allocate_once(
     body: &serde_json::Value,
     scope: crate::auth::TenantScope,
     timeout: Option<Duration>,
-) -> acquire_retry::Attempt<CoordAllocateResponse, AllocateError> {
+) -> AllocateAttempt {
     use acquire_retry::Attempt;
+    fn answer(a: Attempt<CoordAllocateResponse, AllocateError>) -> AllocateAttempt {
+        AllocateAttempt::Answer(Box::new(a))
+    }
     // The client is chosen first so the `.post(` stays inside the
     // `attach_device_auth_for(` statement (the coord-auth pin test reads it
     // there).
@@ -2543,10 +2839,10 @@ async fn post_allocate_once(
             } else {
                 String::new()
             };
-            return Attempt::Transient(format!(
+            return answer(Attempt::Transient(format!(
                 "POST {url}: {timed_out}{}",
                 acquire_retry::describe_reqwest_error(&e)
-            ));
+            )));
         }
     };
     let status = resp.status();
@@ -2556,11 +2852,11 @@ async fn post_allocate_once(
         // failure. Any other status is already a final answer; its body is
         // only detail, as before.
         Err(e) if status.is_success() || acquire_retry::status_is_transient(status) => {
-            return Attempt::Transient(format!(
+            return answer(Attempt::Transient(format!(
                 "read /agents/allocate body ({}): {}",
                 status.as_u16(),
                 acquire_retry::describe_reqwest_error(&e)
-            ))
+            )))
         }
         Err(_) => Vec::new(),
     };
@@ -2571,8 +2867,14 @@ async fn post_allocate_once(
             status.as_u16(),
             body_text
         );
+        // The id's own refusals first: a 503 `schema_migration_pending` naming
+        // it must not be retried WITH the id, and a 409 duplicate is not a
+        // `repo_not_registered`.
+        if let Some(refusal) = client_allocation_id_refusal(status, &body_text) {
+            return refusal(msg);
+        }
         if acquire_retry::status_is_transient(status) {
-            return Attempt::Transient(msg);
+            return answer(Attempt::Transient(msg));
         }
         // Coord's `decide_parent_sha` → RepoNotRegistered surfaces as a
         // 409 with body `{"error":"repo_not_registered","repo":<repo>}`.
@@ -2588,16 +2890,17 @@ async fn post_allocate_once(
                         .map(|s| s.to_string())
                 })
             {
-                return Attempt::Done(Err(AllocateError::RepoNotRegistered(repo)));
+                return answer(Attempt::Done(Err(AllocateError::RepoNotRegistered(repo))));
             }
         }
-        return Attempt::Done(Err(AllocateError::Other(msg)));
+        return answer(Attempt::Done(Err(AllocateError::Other(msg))));
     }
     match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
-        Ok(r) => Attempt::Done(Ok(r)),
-        Err(e) => Attempt::Done(Err(AllocateError::Other(format!(
-            "decode coord response: {e}"
-        )))),
+        Ok(r) => answer(Attempt::Done(Ok(r))),
+        Err(e) => AllocateAttempt::UndecodableSuccess(format!(
+            "decode coord response ({}): {e}",
+            status.as_u16()
+        )),
     }
 }
 
@@ -3380,6 +3683,7 @@ mod tests {
             None,
             "phase".to_string(),
             "plan:test:phase:1".to_string(),
+            None,
             3600,
             cancel.clone(),
             |_, _| {},
@@ -3812,6 +4116,38 @@ mod tests {
         assert!(body2["agent_session_id"].is_null());
     }
 
+    /// Plan 2026-12-12-merge-train-sessions-take-precedence-over-other-spawns
+    /// Phase 4 (D3): a gate continuation's allocate names its gate as
+    /// `continuation_gate_id`; any other allocate omits the key entirely.
+    #[test]
+    fn a_gate_continuations_allocate_names_its_gate_and_no_other_does() {
+        let machine = uuid::Uuid::now_v7();
+        let repos = vec![RepoRequest {
+            repo: "qontinui-runner".to_string(),
+            parent_sha: None,
+        }];
+        let body = || {
+            allocate_request_body(
+                &machine,
+                None,
+                &repos,
+                None,
+                None,
+                crate::auth::TenantScope::Unresolved,
+                &[],
+            )
+        };
+        let gate = uuid::Uuid::now_v7();
+        let named = with_continuation_gate_id(body(), Some(gate));
+        assert_eq!(named["continuation_gate_id"], serde_json::json!(gate));
+        let omitted = with_continuation_gate_id(body(), None);
+        assert!(
+            omitted.get("continuation_gate_id").is_none(),
+            "absent, not null, when there is no gate: {omitted}"
+        );
+        assert_eq!(omitted, body(), "nothing else changes");
+    }
+
     /// Plan 2026-10-10 Phase 2: `edit_siblings` is always on the wire — an
     /// empty array when the session declares none, the names verbatim when it
     /// does.
@@ -4033,7 +4369,7 @@ mod tests {
         }];
 
         // The pre-session interactive spawn: no registry tenant, spawn chose B.
-        let scope = allocate_tenant_scope(TenantScope::Unresolved, Some(b));
+        let scope = allocate_tenant_scope_with(TenantScope::Unresolved, Some(b), &|_| true);
         assert_eq!(scope, TenantScope::Owned(b));
         let body = allocate_request_body(&machine, None, &repos, None, None, scope, &[]);
         assert_eq!(body["tenant_id"], b.to_string());
@@ -4079,6 +4415,13 @@ mod tests {
             allocate_tenant_scope(TenantScope::Owned(a), Some(b)),
             TenantScope::Owned(a)
         );
+
+        // A spawn tenant this device cannot present is NOT declared: the scope
+        // is `Unbacked`, so the body carries no `tenant_id`.
+        let unbacked = allocate_tenant_scope_with(TenantScope::Unresolved, Some(b), &|_| false);
+        assert_eq!(unbacked, TenantScope::Unbacked(b));
+        let body = allocate_request_body(&machine, None, &repos, None, None, unbacked, &[]);
+        assert!(body.get("tenant_id").is_none(), "got: {body}");
     }
 
     #[test]
@@ -4839,6 +5182,7 @@ mod tests {
                     resource_key: ctx.resource_key,
                     ttl_seconds: default_ttl_seconds_for(ctx.kind),
                     agent_session_id: Some(session),
+                    repo_path: None,
                 })
             })
             .collect();
@@ -4872,6 +5216,7 @@ mod tests {
             resource_key: first_ctx.resource_key,
             ttl_seconds: default_ttl_seconds_for(first_ctx.kind),
             agent_session_id: Some(session),
+            repo_path: None,
         };
         let conflict = ClaimConflict {
             kind: "canonical_checkout".to_string(),
@@ -4912,8 +5257,11 @@ mod tests {
     ///
     /// Driven with NO retry budget, the arm that used to send with no timeout
     /// (interactive and worker allocates). A budgeted caller — the gate
-    /// continuation — is bounded per attempt by `acquire_retry`'s
-    /// `PER_ATTEMPT_TIMEOUT` instead, which this bound does not change.
+    /// continuation — is bounded per attempt by the SAME bound, capped by its
+    /// remaining budget (`min(ALLOCATE_REQUEST_TIMEOUT, remaining)`, plan
+    /// `2026-11-26-allocate-under-a-continuation-burst-sends-isolated-continuations-to-the-shared-workspace-root`
+    /// D3), and no longer by `acquire_retry`'s `PER_ATTEMPT_TIMEOUT`, which
+    /// stays the bound of the claims alone.
     ///
     /// Mutation check: in `post_allocate_once`, pass `timeout` (not
     /// `Some(bound)`) to `with_optional_timeout`. Then the allocate is still
@@ -4952,6 +5300,7 @@ mod tests {
                 None,
                 SharedBranchPolicy::Honor,
                 &[],
+                None,
                 acquire_retry::RetryDeadline::none(),
             ),
         )

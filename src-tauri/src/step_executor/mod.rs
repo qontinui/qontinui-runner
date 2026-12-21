@@ -40,6 +40,7 @@ pub mod executor_types;
 pub(crate) mod legacy_steps;
 pub mod log_events;
 pub mod log_watch;
+pub(crate) mod spec_check_phase_result;
 pub mod verification_context;
 pub(crate) mod verification_execution;
 

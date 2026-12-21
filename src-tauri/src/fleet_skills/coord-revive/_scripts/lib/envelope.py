@@ -159,6 +159,12 @@ class EnvelopeUnknown(Exception):
     level where it failed (so the author sees the wrong-key case at once),
     and the provenance of the body. `str()` is the `UNKNOWN:` line the CLI
     prints on stderr.
+
+    `tool_text` is the tool's own error text, uncut, when the tool answered
+    `isError` (None otherwise). `detail` keeps only its first 300 characters
+    for display, which can end before the part a caller needs: coord sorts a
+    refusal's keys, so a long `accepted_fields` precedes the `detail` naming
+    the refused field.
     """
 
     def __init__(
@@ -169,6 +175,7 @@ class EnvelopeUnknown(Exception):
         provenance: Provenance,
         detail: str = "",
         state: str = "absent",
+        tool_text: Optional[str] = None,
     ) -> None:
         self.door = door
         self.state = state
@@ -176,6 +183,7 @@ class EnvelopeUnknown(Exception):
         self.present_keys = list(present_keys)
         self.provenance = provenance
         self.detail = detail
+        self.tool_text = tool_text
         super().__init__(self.__str__())
 
     def __str__(self) -> str:
@@ -390,7 +398,7 @@ def unwrap_mcp_text(
             text = str(content[0].get("text", ""))
         raise EnvelopeUnknown(door, "isError", _present_keys(cur), prov,
                               f"the tool answered an error, not a body: {text[:300]!r}",
-                              state="is true")
+                              state="is true", tool_text=text)
     if "content" not in cur:
         return cur
     content = cur["content"]

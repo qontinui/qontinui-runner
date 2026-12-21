@@ -51,7 +51,7 @@
 //! after `spawn()` returns), and git2's own time (a declined question's CLI
 //! fallback excluded). Run with `--nocapture` to see the table.
 
-use super::tests::{checkout_with_bundle, git, line_for};
+use super::tests::{checkout_with_bundle, git, line_for, TEST_PROBE_BUDGET};
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -442,9 +442,6 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
     },
 ];
 
-/// Ample for every fixture, so no CLI answer is a deadline UNKNOWN.
-const PARITY_BUDGET: Duration = Duration::from_secs(120);
-
 /// The tokens D1 compares.
 const TOKENS: [&str; 3] = ["checkout", "bundle", "cwd"];
 
@@ -482,8 +479,8 @@ fn cli_env(extra: &[(&str, &str)]) -> Env {
 fn parity_git(env: &Env) -> Git<'static> {
     Git::until(
         OsStr::new("git"),
-        PARITY_BUDGET,
-        Instant::now() + PARITY_BUDGET,
+        TEST_PROBE_BUDGET,
+        Instant::now() + TEST_PROBE_BUDGET,
         std::process::Command::spawn,
     )
     .with_env(env.clone())
@@ -1658,11 +1655,34 @@ fn owner_mismatch_with_injected_safe_directory_is_declined() {
     );
 }
 
+/// How many times [`large_tree_whole_tree_cwd`] renders each state through
+/// each back end, reporting the fastest. One by default: every assertion
+/// holds on each rendering alone (the loop in [`check_timed`] only keeps the
+/// fastest one's line), so a repeat buys a steadier timing ROW and nothing
+/// else, while each repeat re-reads the whole ~20k-file tree through both
+/// back ends. A single rendering is also the stricter check: best-of-N
+/// asserts parity only on the fastest rendering and never looks at the
+/// others. Measured by plan
+/// `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests` Phase 8a
+/// (test-timings run 48025475608): this test alone took 360.4 s on windows at
+/// best-of-3 against 3.1 s on ubuntu, and ci.yml's `Run Rust tests` bound
+/// names it as the tail of the windows bin. Set `GIT2_PARITY_TIMING_RUNS=3`
+/// (any integer >= 1) to take the best-of-N timing table this case printed
+/// before.
+fn large_tree_timing_runs() -> usize {
+    std::env::var("GIT2_PARITY_TIMING_RUNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
+
 /// The timing case: a `[cwd: …]` checkout of >= 20k tracked files, measured
 /// over its whole tree twice — first as a fresh checkout leaves it (every
 /// entry written in the same second as the index, so racily clean and
 /// re-read by content), then aged past the index and refreshed, the
-/// day-to-day state. Each row is the best of three runs per back end.
+/// day-to-day state. Each row is the best of [`large_tree_timing_runs`] runs
+/// per back end.
 #[test]
 fn large_tree_whole_tree_cwd() {
     let case = "large_tree_20k_whole_tree_cwd";
@@ -1691,10 +1711,11 @@ fn large_tree_whole_tree_cwd() {
         Ok(wd) => wd,
         Err(why) => return unproducible(case, &why),
     };
-    check_timed(&format!("{case}/fresh"), &wd, &[], Expect::Answer, 3);
+    let runs = large_tree_timing_runs();
+    check_timed(&format!("{case}/fresh"), &wd, &[], Expect::Answer, runs);
     std::thread::sleep(Duration::from_millis(1100));
     // A refresh re-stats every entry and writes the index; it stages nothing,
     // so the one edit stays changed.
     let _ = try_git(dir, &["update-index", "-q", "--refresh"]);
-    check_timed(&format!("{case}/aged"), &wd, &[], Expect::Answer, 3);
+    check_timed(&format!("{case}/aged"), &wd, &[], Expect::Answer, runs);
 }

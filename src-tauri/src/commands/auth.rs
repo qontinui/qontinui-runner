@@ -209,7 +209,7 @@ fn no_bearer_error(reason: BearerReason) -> AppError {
 pub(crate) async fn web_backend_user_bearer_classified(
     auth_manager: &AuthManager,
 ) -> Result<String, BearerReason> {
-    let (bearer, class) = refresh_cognito_bearer(auth_manager).await;
+    let (bearer, class) = refresh_cognito_bearer(auth_manager, false).await;
     bearer_reason_code(bearer.as_deref(), class)
 }
 
@@ -1144,6 +1144,12 @@ pub struct CognitoSignInResponse {
     pub tenant_id: Option<String>,
     /// The paired device id.
     pub device_id: String,
+    /// `true` only when secure storage holds the device machine key (`dmk_`)
+    /// the pair returned, confirmed by read-back
+    /// (`pair::PairingPersisted::dmk_stored`). The same observable the
+    /// pair-code door (`redeem_pair_code`) and the CLI door
+    /// (`qontinui_profile device pair`) report.
+    pub dmk_stored: bool,
 }
 
 /// Sign in to the runner with a **Cognito** account via RFC 8252 (system
@@ -1384,18 +1390,19 @@ async fn finalize_signed_in(
     // 5. Persist the device JWT + paired-user file.
     //    Blocking file + lock I/O (it may wait on a heartbeat reconcile): off the runtime.
     let pair_resp_for_persist = pair_resp.clone();
-    spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
-        .await
-        .map_err(|e| {
-            error!("finalize_signed_in: persist_pairing task panicked: {e}");
-            AppError::Raw(format!("persist pairing task panicked: {e}"))
-        })?
-        .map_err(|e| {
-            error!(
+    let persisted =
+        spawn_blocking_tracked(move || persist_pairing(&pair_resp_for_persist, tenant_id))
+            .await
+            .map_err(|e| {
+                error!("finalize_signed_in: persist_pairing task panicked: {e}");
+                AppError::Raw(format!("persist pairing task panicked: {e}"))
+            })?
+            .map_err(|e| {
+                error!(
                 "finalize_signed_in: step 5 (persist_pairing) failed AFTER a successful pair: {e}"
             );
-            AppError::Raw(format!("persist pairing: {e}"))
-        })?;
+                AppError::Raw(format!("persist pairing: {e}"))
+            })?;
     crate::commands::web_integration::notify_tenant_bindings_changed();
 
     // 5a. A NEW credential is in `tenant_id`'s slot (and in the legacy slot when
@@ -1486,8 +1493,8 @@ async fn finalize_signed_in(
 
     let resp_device_id = pair_resp.device_id.clone().unwrap_or(device_id);
     info!(
-        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}) — Tier 2 active",
-        login.sub
+        "finalize_signed_in: signed in + device bound (sub={}, device={resp_device_id}, dmk_stored={}) — Tier 2 active",
+        login.sub, persisted.dmk_stored
     );
 
     Ok(CognitoSignInResponse {
@@ -1495,6 +1502,7 @@ async fn finalize_signed_in(
         email: login.email,
         tenant_id: tenant_id_str,
         device_id: resp_device_id,
+        dmk_stored: persisted.dmk_stored,
     })
 }
 
@@ -1939,7 +1947,7 @@ fn miss_saw_dead_slots(cause: &crate::auth::NoCredential) -> (bool, bool) {
         N::Slot(s) => (dead(s), false),
         N::DefaultBindingFallback { own, legacy } => (dead(own), dead(legacy)),
         N::DefaultBindingClaimMismatch { own, .. } => (dead(own), false),
-        N::UnresolvedOnMultiBound { .. } => (false, false),
+        N::UnresolvedOnMultiBound { .. } | N::Unbacked { .. } => (false, false),
     }
 }
 
@@ -2229,6 +2237,22 @@ pub async fn get_coord_credential_posture() -> Option<serde_json::Value> {
     crate::mcp::device_jwt_refresher::coord_credential_posture().map(|s| s.to_json())
 }
 
+/// The "no automatic recovery is left" warning, or `null` when there is none
+/// or no refresher pass has concluded yet.
+///
+/// A runner that holds a credential but neither a Cognito session nor a device
+/// machine key works today and needs a human after the next outage longer than
+/// the device-JWT lifetime. `/health` carries that only as the answering
+/// posture's `detail`, and the credential banner renders nothing while the
+/// posture answers; this is what lets it warn BEFORE the outage (plan
+/// `2026-11-15-headless-runner-recovers-its-coord-credential-without-a-human`,
+/// E2). The PULL half: `autonomy-recovery-warning` nudges a re-read, and has
+/// no replay.
+#[tauri::command]
+pub fn get_recovery_warning() -> Option<crate::mcp::device_jwt_refresher::RecoveryWarning> {
+    crate::mcp::device_jwt_refresher::recovery_warning()
+}
+
 /// Read the OPEN binding-gap asks — one per bound tenant this device holds no
 /// credential for, recorded once per lapse by the device-JWT refresher.
 ///
@@ -2300,6 +2324,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             get_coord_device_token,
             kick_device_jwt_refresher_cmd,
             get_coord_credential_posture,
+            get_recovery_warning,
             get_binding_gap_asks,
         ])
         .build()
@@ -2337,6 +2362,22 @@ mod tests {
                 "a remote base is accepted at is_debug={is_debug}"
             );
         }
+    }
+
+    /// `finalize_signed_in`'s result reaches the FE and the UI-Bridge through
+    /// serde; `dmk_stored` must cross as `dmkStored`, like the pair-code door's.
+    #[test]
+    fn cognito_sign_in_response_serializes_dmk_stored_camel_case() {
+        let v = serde_json::to_value(CognitoSignInResponse {
+            user_id: "u".into(),
+            email: None,
+            tenant_id: None,
+            device_id: "d".into(),
+            dmk_stored: false,
+        })
+        .unwrap();
+        assert_eq!(v["dmkStored"], serde_json::json!(false));
+        assert_eq!(v["deviceId"], serde_json::json!("d"));
     }
 
     /// Every [`RefreshClass`], as an array the tests iterate.
@@ -2632,31 +2673,11 @@ mod device_token_door_tests {
         )
     }
 
-    /// Never the real OS keychain: `AuthManager::new()` keys it on the fixed
-    /// real `SERVICE_NAME`, and `store_tokens` writes that entry unless
-    /// `QONTINUI_DISABLE_KEYCHAIN` is set — so on a paired Windows box these
-    /// tests would overwrite the runner's own keychain backup, the documented
-    /// recovery when the `.enc` store will not decrypt. On Linux the keyring
-    /// call fails and is swallowed as `debug!`, which is why it stays invisible
-    /// until Windows. `isolated_ambient` now sets the key itself
-    /// (`ambient::test_support::KEYS_SET_TO_ONE`), so this `set_var` is
-    /// redundant belt-and-braces. Call this ONLY while a fixture is held: the
-    /// fixture holds `env_lock` and has captured the key for restore, and
-    /// outside one this write would leak to every later test.
-    ///
-    /// Every `AuthManager` in this module comes from here, so the ordering
-    /// (guard BEFORE the first `store_tokens`) is enforced rather than
-    /// remembered.
-    fn hermetic_auth_manager() -> AuthManager {
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
-        AuthManager::new()
-    }
-
     /// A runner paired for A (the default binding, in the legacy slot and — by
     /// the mirror — its own slot) and for B.
     fn two_slot_runner() -> (AuthManager, uuid::Uuid, uuid::Uuid) {
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         am.store_tokens(&jwt_for(a), "").unwrap();
         am.store_tenant_device_jwt(&b, &jwt_for(b)).unwrap();
         assert_eq!(am.try_list_tenant_device_jwt_tenants().unwrap().len(), 2);
@@ -2758,7 +2779,7 @@ mod device_token_door_tests {
     #[test]
     fn a_single_slot_runner_is_unchanged() {
         let _amb = crate::test_env::isolated_ambient();
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         assert_eq!(
             coord_device_token_for(&am, None, &held(&am, None), false),
             Ok(None)
@@ -2779,7 +2800,7 @@ mod device_token_door_tests {
     fn a_legacy_only_default_plus_one_slot_is_two_tenants_and_refuses() {
         let _amb = crate::test_env::isolated_ambient();
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         am.store_tokens(&jwt_for(a), "").unwrap();
         am.clear_tenant_device_jwt(&a).unwrap(); // the mirror's copy gone: legacy only
         am.store_tenant_device_jwt(&b, &jwt_for(b)).unwrap();
@@ -2808,7 +2829,7 @@ mod device_token_door_tests {
     fn a_named_tenant_never_gets_a_legacy_token_that_names_another_tenant() {
         let _amb = crate::test_env::isolated_ambient();
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         // The legacy slot holds B's token while the binding file says A.
         am.store_tokens(&jwt_for(b), "").unwrap();
         am.clear_tenant_device_jwt(&b).unwrap();
@@ -2892,7 +2913,7 @@ mod device_token_door_tests {
     fn a_claim_mismatch_on_an_unreadable_store_is_the_unreadable_error() {
         let _amb = crate::test_env::isolated_ambient();
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         am.store_tokens(&jwt_for(b), "").unwrap();
         am.clear_tenant_device_jwt(&b).unwrap();
         let held = crate::auth::HeldDeviceTenants {
@@ -2913,7 +2934,7 @@ mod device_token_door_tests {
     fn a_claimless_token_is_not_handed_out_beside_an_unreadable_slot_store() {
         let _amb = crate::test_env::isolated_ambient();
         let a = tenant(0xA1);
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         let exp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3037,7 +3058,7 @@ mod device_token_door_tests {
         use crate::mcp::device_jwt_refresher::CoordCredentialPosture as P;
         let _amb = crate::test_env::isolated_ambient();
         let a = tenant(0xA1);
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         let exp = now() - 12 * 3_600;
         let dead = jwt_with_exp(a, exp);
         am.store_tokens(&dead, "").unwrap();
@@ -3064,7 +3085,7 @@ mod device_token_door_tests {
     fn the_websocket_door_refuses_the_same_slot() {
         let _amb = crate::test_env::isolated_ambient();
         let a = tenant(0xA1);
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         let dead = jwt_with_exp(a, now() - 12 * 3_600);
         am.store_tokens(&dead, "").unwrap();
         let err = websocket_token_from(&am, None, Some(a))
@@ -3086,7 +3107,7 @@ mod device_token_door_tests {
         use crate::mcp::device_jwt_refresher::CoordCredentialPosture as P;
         let _amb = crate::test_env::isolated_ambient();
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         // Slot store readable and empty: nothing to select.
         assert!(am.try_list_tenant_device_jwt_tenants().unwrap().is_empty());
         let held = held(&am, Some(a));
@@ -3121,7 +3142,7 @@ mod device_token_door_tests {
         use crate::mcp::device_jwt_refresher::CoordCredentialPosture as P;
         let _amb = crate::test_env::isolated_ambient();
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         let held = held(&am, Some(a));
         assert_eq!(
             coord_device_token_with_posture(&am, Some(a), &held, false, None),
@@ -3168,7 +3189,7 @@ mod device_token_door_tests {
         use crate::mcp::device_jwt_refresher::CoordCredentialPosture as P;
         let _amb = crate::test_env::isolated_ambient();
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         am.store_tokens(&jwt_for(a), "").unwrap();
         let exp_b = now() - 7_200;
         let dead_b = jwt_with_exp(b, exp_b);
@@ -3218,7 +3239,7 @@ mod device_token_door_tests {
         use crate::mcp::device_jwt_refresher::CoordCredentialPosture as P;
         let _amb = crate::test_env::isolated_ambient();
         let t = tenant(0xA1);
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         let exp = now() - 3_600;
         let dead = jwt_with_exp(t, exp);
         am.store_tokens(&dead, "").unwrap();
@@ -3244,7 +3265,7 @@ mod device_token_door_tests {
         use crate::mcp::device_jwt_refresher::CoordCredentialPosture as P;
         let _amb = crate::test_env::isolated_ambient();
         let (a, b) = (tenant(0xA1), tenant(0xB2));
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         let dead = jwt_with_exp(a, now() - 3_600);
         am.store_tokens(&dead, "").unwrap();
         let about_b = status(P::Unrefreshable, Some(b), None);
@@ -3269,7 +3290,7 @@ mod device_token_door_tests {
         use crate::mcp::device_jwt_refresher::CoordCredentialPosture as P;
         let _amb = crate::test_env::isolated_ambient();
         let a = tenant(0xA1);
-        let am = hermetic_auth_manager();
+        let am = AuthManager::new();
         // Even beside an alarming posture: the token, not the posture, decides
         // on the legacy arm.
         let posture = status(P::Expired, Some(a), None);

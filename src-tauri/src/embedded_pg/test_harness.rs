@@ -7,7 +7,7 @@
 //! # Why
 //!
 //! Until this existed, the runner's `DATABASE_URL`-backed tests were
-//! `#[ignore]`d, or compiled only under the `pg_integration_tests` feature, most
+//! `#[ignore]`d, or compiled only under an off-by-default test feature, most
 //! behind a silent localhost fallback, so no CI lane ran them and SQL verified
 //! by hand was retained nowhere. The harness boots the
 //! runner's OWN bundled server — the end user's production database — inside
@@ -145,7 +145,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     apply_canonical_schema, apply_schema_sql, canonical_schema_sql, free_loopback_port,
-    VectorColumns, POSTMASTER_PID,
+    is_port_collision, log_len, log_tail, VectorColumns, POSTMASTER_PID, START_ATTEMPTS, START_LOG,
 };
 
 /// Relocates the whole harness — template cache and per-process roots — away
@@ -226,8 +226,6 @@ const TEMPLATE_PREFIX: &str = "tpl-";
 const DATA_DIR: &str = "pg-data";
 const INSTALL_DIR: &str = "pg-install";
 const PASSWORD_FILE: &str = "pg-pass";
-/// The server log `postgresql_embedded`'s `start()` points `pg_ctl -l` at.
-const START_LOG: &str = "start.log";
 /// The per-command timeout handed to `postgresql_embedded` for `initdb` and
 /// `pg_ctl`, which today bounds NOTHING: the crate reads `Settings::timeout`
 /// only in the `execute_command` its `tokio` feature compiles in, this crate
@@ -245,10 +243,6 @@ const START_LOG: &str = "start.log";
 /// Generous for that day: a cold `initdb` on a saturated box takes tens of
 /// seconds, and a timeout here fails every database test in the binary.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-/// `pg_ctl start` attempts, each on a fresh port, before a bind collision is a
-/// boot failure. The port comes from binding port 0 and releasing it, so another
-/// process can take it in between.
-const START_ATTEMPTS: usize = 3;
 /// How long a `pg_ctl stop -m immediate` ([`stop_immediately`]) waits for the
 /// server, where a postmaster is ended that way ([`end_postmaster`]).
 #[cfg(unix)]
@@ -279,8 +273,6 @@ const TEMPLATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const TEMPLATE_STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// How often the peak-connection sampler counts client backends.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
-/// How much of a server log a boot error quotes.
-const LOG_TAIL_BYTES: usize = 2048;
 /// How long a removal keeps retrying a root whose files are still held open (on
 /// Windows, by postgres processes that are exiting).
 const REMOVE_RETRY_WINDOW: Duration = Duration::from_secs(10);
@@ -1671,11 +1663,6 @@ where
         }
     }
     Err(last_failure)
-}
-
-/// Whether a start attempt's server log says the port was already taken.
-fn is_port_collision(log: &str) -> bool {
-    log.contains("could not bind") || log.contains("could not create any TCP")
 }
 
 async fn boot_external(raw: String) -> Result<Server, String> {
@@ -3512,31 +3499,6 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a panic with no message".to_string())
 }
 
-/// How long a server log is now, in bytes: where whatever is written to it next
-/// begins. A log that does not exist yet is empty.
-fn log_len(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
-}
-
-/// The end of what a server log gained after its first `from` bytes
-/// ([`log_len`]), on one line, for a boot error. A log shorter than `from` was
-/// replaced rather than appended to, so it is read whole.
-fn log_tail(path: &Path, from: u64) -> String {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let written = usize::try_from(from)
-                .ok()
-                .and_then(|from| bytes.get(from..))
-                .unwrap_or(&bytes);
-            let start = written.len().saturating_sub(LOG_TAIL_BYTES);
-            String::from_utf8_lossy(&written[start..])
-                .trim()
-                .replace(['\r', '\n'], " | ")
-        }
-        Err(e) => format!("<{} unreadable: {e}>", path.display()),
-    }
-}
-
 /// One line straight to the stderr HANDLE. libtest captures `eprintln!` from a
 /// passing test; it does not capture the handle, so these reach the CI log.
 fn say(line: impl AsRef<str>) {
@@ -4007,6 +3969,66 @@ mod tests {
     /// How long a postmaster may take to disappear after its process ended (on
     /// Windows the job's kill lands asynchronously).
     const DEATH_WAIT: Duration = Duration::from_secs(30);
+    const _: () = assert!(
+        DEATH_WAIT.as_millis() > REMOVE_RETRY_WINDOW.as_millis(),
+        "a root's wait must outlast a concurrent remover's retry window"
+    );
+
+    /// Whether `root` is gone within `limit`. A sweep that finds a root another
+    /// process is still removing skips it (its `owner` file is already gone, so
+    /// it reads as a young ownerless root) and leaves the removal to that
+    /// process, so the end state is eventual, not instant. Pass [`DEATH_WAIT`],
+    /// which outlasts a concurrent remover's [`REMOVE_RETRY_WINDOW`].
+    fn root_swept_within(root: &Path, limit: Duration) -> bool {
+        wait_for(|| !root.exists(), limit)
+    }
+
+    /// Pins the two halves of the race the sweep self-tests meet, with planted
+    /// state rather than a hook in the product sweep: a sweep that finds a
+    /// dead root part-way through another sweeper's removal (its `owner` file
+    /// already deleted, the rest still there) takes nothing and leaves the
+    /// root present (production `sweep_dead_roots`), and [`root_swept_within`]
+    /// waits for that removal to finish instead of reading once. The other
+    /// sweeper's finish is played by a thread here.
+    #[test]
+    fn a_root_another_sweeper_is_removing_is_swept_within_the_wait() {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let dir = scratch.path();
+        let root = dir.join(format!("{RUN_PREFIX}being-removed"));
+        std::fs::create_dir(&root).expect("plant a root");
+        // This process's pid in a scratch directory marks a dead predecessor's
+        // root (see `a_root_owned_from_another_pid_namespace_is_presumed_live`).
+        write_owner(&root, &Owner::this_process("being-removed", None))
+            .expect("record its dead owner");
+        let data = root.join("pg-data").join("base");
+        std::fs::create_dir_all(&data).expect("plant its data directory");
+        std::fs::write(data.join("1"), "planted\n").expect("plant a data file");
+        // The other sweeper has stopped the postmaster and begun removing:
+        // `owner` is gone, the rest is not.
+        std::fs::remove_file(root.join(OWNER_FILE)).expect("remove the owner record");
+
+        let swept = sweep_dead_roots(dir);
+        let shown = root.display().to_string();
+        assert!(
+            !swept.iter().any(|line| line.contains(&shown)),
+            "a young ownerless root is not this sweep's to take: {swept:?}"
+        );
+        assert!(root.exists(), "the other sweeper has not finished yet");
+
+        let remover = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(350));
+                remove_dir_all_retrying(&root).expect("the other sweeper finishes");
+            })
+        };
+        let gone = root_swept_within(&root, DEATH_WAIT);
+        remover.join().expect("remover");
+        assert!(
+            gone,
+            "the root {shown} was still there after the other sweeper finished"
+        );
+    }
 
     /// The libtest name of [`child_helper`] in this binary.
     fn child_test_name() -> String {
@@ -4417,7 +4439,7 @@ mod tests {
             .expect("a root lives in the harness directory");
         let swept = sweep_dead_roots(dir);
         assert!(
-            !facts.root.exists(),
+            root_swept_within(&facts.root, DEATH_WAIT),
             "the failed child's root {} survived the sweep ({swept:?}):\n{}",
             facts.root.display(),
             run.output
@@ -4604,7 +4626,7 @@ mod tests {
             facts.postmaster_pid
         );
         assert!(
-            !facts.root.exists(),
+            root_swept_within(&facts.root, DEATH_WAIT),
             "the killed child's root {root} survived the sweep ({swept:?})"
         );
         for line in swept.iter().filter(|line| line.contains(&root)) {

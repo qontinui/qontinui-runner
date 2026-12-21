@@ -204,7 +204,7 @@ use qontinui_runner_lib::wind_down::{self, WindDownView};
 /// What the subtree cross-reference structurally cannot see. Emitted verbatim
 /// on every response so a reader is never invited to infer omniscience from a
 /// confident-looking count.
-pub const BOUNDARY: &str = "counts `claude` PROCESSES in this runner's inclusive process subtree and in every PTY holder pane's process tree (see `holder_sessions`) — each process, so a nested subagent counts alongside the agent that spawned it (`nestedUnderClaude` marks those, and `root_count` excludes them); a session doing non-`claude` work, or a child that escaped the subtree, is not represented; `cwd` is read from `/proc/<pid>/cwd` and is null on Windows and for any pid whose link could not be resolved; `hasLiveChildren` is a hint that a child process signalling WORK is attached right now (a shell, a nested `claude`, an unreadable image, or any child spawned after the session's first 60 s — a stdio MCP server the session started at boot is infrastructure and does not count), never a verdict that a session is busy or idle, and is null when the snapshot never enumerated that pid — null means UNCOMPUTABLE, never \"no children\"; `sessionStatus` is the coord WORK axis (`coord.sessions.session_status`), read fresh per request from `GET /coord/sessions/work-status` — a session marked `finished` is DISCOUNTED from `blocking` but its `claude` PROCESS IS STILL RUNNING, still holds memory, and will still be killed by a restart, so `finished` means \"no work worth protecting\", NEVER \"not running\"; `sessionStatusSince` is when coord's row entered that `sessionStatus` (coord's `state_started_at`, served as `since`), in unix MILLISECONDS — for `finished` it is coord's finish time, which a later finish moves again ONLY on a coord build carrying plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2 (an older coord moves it only when the status actually changes, so after a re-finish of a row coord still reads `finished` it can lag the runner's `finishedAt`) — and it is null wherever `sessionStatus` is null and wherever coord served no `since`, null meaning UNKNOWN, never \"now\"; it is coord's time BESIDE the runner's own `finishedAt` marker, never a replacement for it; every other status, an unreadable coord, an absent row, an unset axis, an unrecognised value, an ambiguous process->session mapping and every non-terminal-hosted process all count as BLOCKING; a NESTED subagent `claude` is never discounted by its ancestor's declaration (nobody declared IT finished), and a live `claude` whose own lifecycle record has no live terminal at all is invisible to this join and is attributed to whichever live terminal's subtree contains it, or to none; `windDown` (on each top-level terminal-hosted process) and `windDownCandidates` are a wind-down eligibility report — THIS ENDPOINT closes nothing, but the wind-down executor acts on the same verdict in two arms: its drain arm closes any `eligible` session WHILE COORD HOLDS THIS DEVICE DRAINED, and its `finished_close` arm closes a finished TERMINAL session after grace with NO drain at all, once every worktree that session touched is clean and pushed AND every item coord's session obligations attributes to it is watched, an unreadable answer being UNKNOWN and never closing (looping agents and stewards are closed only under a drain); they are computed whether or not the runner is drained, the executor's own extra gates (the drain, the `finished_close` switch and its custody gate, a wall-clock-jump quarantine, the arm's census cadence, and a per-tick close budget) are NOT reflected in `eligibility`, so `eligible` is a candidacy and never a prediction; `windDown.custody` appears only when the `finished_close` arm judged that session on its latest pass and is that pass's verdict (`clean` / `dirty` / `unknown`, with the worktree it is about), never a probe made by this request — absent means \"not judged\", never \"clean\"; `windDown.custody.worktrees` (present only when the pass resolved a coord ledger path) names, per ledger path, the worktree roots tried, the paths that exist under them and the outcome (`found` / `ambiguous` / `absent_from_every_root` / `root_unreadable` / `reaped_retired` / `probe_error` / `absolute`) — `absent_from_every_root` is custody reason `worktree_absent_from_every_root`, an UNKNOWN and never \"reaped\", and a closeGuard `undelivered_messages_page_full` means coord did not apply the per-session `session` filter (an older coord); `windDown.obligations` is the same for the remote half (`watched` / `unwatched` / `unknown`, with the item it is about), read from coord by the arm and only for a session whose custody was clean — absent means \"not read\", never \"watched\"; `windDown.closeGuard` is the arm's close guard for that session from its latest close batch (`would_mint` / `held` / `unknown`, the input that decided it, and every input's own verdict: eligibility, custody, obligations, first_verdict, revival, undelivered_messages) — `would_mint` is the guard answering `Close`, which is what the arm mints its close authority from, so a `would_mint` session may be closed — only while the arm is `on` (not `shadow`), within the per-tick budget, and unless the graceful exit's own refusals (a child process, a nested `claude`, a screen not at an empty prompt) stop it; any other verdict mints nothing and the session is not closed — and absent means \"not judged\", never \"would mint\"; and a grid-idle window is only as old as the first observation that saw the pane idle with no grid change since; `live_claude.by_activity` classifies the same `total` processes as working / idle / stale / unknown from the pane observation where decisive, else Claude Code's internal `sessions/<pid>.json` record (a `busy`/`shell` status is `working` only with a transcript message in the last 30 min, else `stale`) — it is REPORT-ONLY, the verdict never reads it, an `idle` session still dies on a restart, and a missing, unparseable, ambiguous or unrecognised record is `unknown`, never `idle`; `holder_sessions` adds what the PTY-holder census sees — a pane's `claude` is counted even when its holder has left this runner's subtree, a holder that holds its lock but does not answer within the census deadline is `unknown` and one with no common protocol version is `incompatible`, and each such PANE blocks a restart whatever processes it shows (`live_claude.holder_unresolved_panes`); `safe_to_restart` (unchanged) does NOT treat a holder pane as surviving a restart — the ONE exception is a HANDOFF restart (a graceful close that DETACHES holder panes instead of killing them), reported separately as `safe_with_handoff`: each pane's `handoff` is `survivable` only for a live, answering holder whose `protection` was OBSERVED as `protected` (Linux: its own `qontinui-pty-holder-*.scope` or no systemd unit; Windows and macOS: by spawn-route construction), `killed` with `handoffReason` `unprotected_cgroup` for a holder inside a systemd unit cgroup and `holder_dead` for a dead holder's still-running child, `unknown` (`unresolved_holder` / `protection_unknown`) whenever nothing proves it, and an unknown is NEVER counted survivable; `safe_with_handoff` is `true` when `safe_to_restart` is, or when every holder pane is survivable (or has no process), `terminal_sessions.killed_by_handoff_blocking` (the in-process panes' `claude`s whose session is not `finished` — discounted exactly as `blocking` discounts; `terminal_sessions.killed_by_handoff` is the full count of in-process `claude`s, which no handoff can keep) is 0, and the headless, AI and unclassified planes are empty and no process is `live_claude.undecided` — `null` whenever the verdict is UNKNOWN; it describes a handoff restart ONLY: an ordinary restart, a crash, or a supervisor kill still takes every pane down, and a handed-off pane is kept only if the next build adopts it; a `claude` is a process whose image is `claude` OR one Claude Code's session registry (`sessions/<pid>.json`) names, whatever its image, so an npm-installed `claude` (`node … cli.js`) counts — and a process whose image could be one (`node`, `nodejs`, `bun`, or unreadable) that the registry could not settle is `live_claude.undecided`: counted in `total` and `blocking`, in no plane, and never read as absent; an npm-installed `claude` NESTED under a native `claude` is not looked up in the registry (that skip spares an environment read for every `npx` server under every native `claude`), so it is not counted as a process of its own — its native ancestor is, and still blocks a restart unless its session is `finished`";
+pub const BOUNDARY: &str = "counts `claude` PROCESSES in this runner's inclusive process subtree and in every PTY holder pane's process tree (see `holder_sessions`) — each process, so a nested subagent counts alongside the agent that spawned it (`nestedUnderClaude` marks those, and `root_count` excludes them); a session doing non-`claude` work, or a child that escaped the subtree, is not represented; `cwd` is read from `/proc/<pid>/cwd` and is null on Windows and for any pid whose link could not be resolved; `hasLiveChildren` is a hint that a child process signalling WORK is attached right now (a shell, a nested `claude`, an unreadable image, or any child spawned after the session's first 60 s — a stdio MCP server the session started at boot is infrastructure and does not count), never a verdict that a session is busy or idle, and is null when the snapshot never enumerated that pid — null means UNCOMPUTABLE, never \"no children\"; `sessionStatus` is the coord WORK axis (`coord.sessions.session_status`), read fresh per request from `GET /coord/sessions/work-status` — a session marked `finished` is DISCOUNTED from `blocking` but its `claude` PROCESS IS STILL RUNNING, still holds memory, and will still be killed by a restart, so `finished` means \"no work worth protecting\", NEVER \"not running\"; `sessionStatusSince` is when coord's row entered that `sessionStatus` (coord's `state_started_at`, served as `since`), in unix MILLISECONDS — for `finished` it is coord's finish time, which a later finish moves again ONLY on a coord build carrying plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2 (an older coord moves it only when the status actually changes, so after a re-finish of a row coord still reads `finished` it can lag the runner's `finishedAt`) — and it is null wherever `sessionStatus` is null and wherever coord served no `since`, null meaning UNKNOWN, never \"now\"; it is coord's time BESIDE the runner's own `finishedAt` marker, never a replacement for it; every other status, an unreadable coord, an absent row, an unset axis, an unrecognised value, an ambiguous process->session mapping and every non-terminal-hosted process all count as BLOCKING; a NESTED subagent `claude` is never discounted by its ancestor's declaration (nobody declared IT finished), and a live `claude` whose own lifecycle record has no live terminal at all is invisible to this join and is attributed to whichever live terminal's subtree contains it, or to none; `windDown` (on each top-level terminal-hosted process) and `windDownCandidates` are a wind-down eligibility report — THIS ENDPOINT closes nothing, but the wind-down executor acts on the same verdict in two arms: its drain arm closes any `eligible` session WHILE COORD HOLDS THIS DEVICE DRAINED, and its `finished_close` arm closes a finished TERMINAL session after grace with NO drain at all, once every worktree that session touched is clean and pushed AND every item coord's session obligations attributes to it is watched, an unreadable answer being UNKNOWN and never closing (looping agents and stewards are closed only under a drain); they are computed whether or not the runner is drained, the executor's own extra gates (the drain, the `finished_close` switch and its custody gate, a wall-clock-jump quarantine, the arm's census cadence, and a per-tick close budget) are NOT reflected in `eligibility`, so `eligible` is a candidacy and never a prediction; `windDown.custody` appears only when the `finished_close` arm judged that session on its latest pass and is that pass's verdict (`clean` / `dirty` / `unknown`, with the worktree it is about), never a probe made by this request — absent means \"not judged\", never \"clean\"; `windDown.custody.worktrees` (present only when the pass resolved a coord ledger path) names, per ledger path, the worktree roots tried, the paths that exist under them and the outcome (`found` / `ambiguous` / `absent_from_every_root` / `root_unreadable` / `reaped_retired` / `probe_error` / `absolute`) — `absent_from_every_root` is custody reason `worktree_absent_from_every_root`, an UNKNOWN and never \"reaped\", and a closeGuard `undelivered_messages_page_full` means coord did not apply the per-session `session` filter (an older coord); `windDown.obligations` is the same for the remote half (`watched` / `unwatched` / `unknown`, with the item it is about), read from coord by the arm and only for a session whose custody was clean — absent means \"not read\", never \"watched\"; `windDown.closeGuard` is the arm's close guard for that session from its latest close batch (`would_mint` / `held` / `unknown`, the input that decided it, and every input's own verdict: eligibility, custody, obligations, first_verdict, revival, undelivered_messages) — `would_mint` is the guard answering `Close`, which is what the arm mints its close authority from, so a `would_mint` session may be closed — only while the arm is `on` (not `shadow`), within the per-tick budget, and unless the graceful exit's own refusals (a child process, a nested `claude`, a screen not at an empty prompt) stop it; any other verdict mints nothing and the session is not closed — and absent means \"not judged\", never \"would mint\"; and a grid-idle window is only as old as the first observation that saw the pane idle with no grid change since; `live_claude.by_activity` classifies the same `total` processes as working / idle / stale / unknown from the pane observation where decisive, else Claude Code's internal `sessions/<pid>.json` record (a `busy`/`shell` status is `working` only with a transcript message in the last 30 min, else `stale`) — it is REPORT-ONLY, the verdict never reads it, an `idle` session still dies on a restart, and a missing, unparseable, ambiguous or unrecognised record is `unknown`, never `idle`; `holder_sessions` adds what the PTY-holder census sees — a pane's `claude` is counted even when its holder has left this runner's subtree, a holder that holds its lock but does not answer within the census deadline is `unknown` and one with no common protocol version is `incompatible`, and each such PANE blocks a restart whatever processes it shows (`live_claude.holder_unresolved_panes`); `safe_to_restart` (unchanged) does NOT treat a holder pane as surviving a restart — the ONE exception is a HANDOFF restart (a graceful close that DETACHES holder panes instead of killing them), reported separately as `safe_with_handoff`: each pane's `handoff` is `survivable` only for a live, answering holder whose `protection` was OBSERVED as `protected` (Linux: its own `qontinui-pty-holder-*.scope` or no systemd unit; Windows and macOS: by spawn-route construction), `killed` with `handoffReason` `unprotected_cgroup` for a holder inside a systemd unit cgroup and `holder_dead` for a dead holder's still-running child, `unknown` (`unresolved_holder` / `protection_unknown`) whenever nothing proves it, and an unknown is NEVER counted survivable; `safe_with_handoff` is `true` when `safe_to_restart` is, or when every holder pane is survivable (or has no process), `terminal_sessions.killed_by_handoff_blocking` (the in-process panes' `claude`s whose session is not `finished` — discounted exactly as `blocking` discounts; `terminal_sessions.killed_by_handoff` is the full count of in-process `claude`s, which no handoff can keep) is 0, and the headless, AI and unclassified planes are empty and no process is `live_claude.undecided` — `null` whenever the verdict is UNKNOWN; it describes a handoff restart ONLY: an ordinary restart, a crash, or a supervisor kill still takes every pane down, and a handed-off pane is kept only if the next build adopts it; a `claude` is a process whose image is `claude` OR one Claude Code's session registry (`sessions/<pid>.json`) names, whatever its image, so an npm-installed `claude` (`node … cli.js`) counts — and a process whose image could be one (`node`, `nodejs`, `bun`, or unreadable) that the registry could not settle is `live_claude.undecided`: counted in `total` and `blocking`, in no plane, and never read as absent; an npm-installed `claude` NESTED under a native `claude` is not looked up in the registry (that skip spares an environment read for every `npx` server under every native `claude`), so it is not counted as a process of its own — its native ancestor is, and still blocks a restart unless its session is `finished`; `unattendedGateHeld` counts unattended spawns waiting inside the unattended spawn gate right now, held for load or for their pace slot (nothing waits there for coord's drain: every site reads the drain before the gate, and work coord already dispatched runs through a drain that arms while it waits) — work waiting to spawn (a continuation already holds its coord claim and often a worktree) that is not a session yet and so appears in no plane above — and blocks a restart while it is above 0, making `safe_with_handoff` false too (a handoff restart drops it as well)";
 
 /// `drain.covers` — the constant, honest scope of `POST /drain`.
 ///
@@ -238,6 +238,25 @@ pub struct SessionEntry {
     pub terminal_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The pane's conversation label, `<name> · <id8>` (plan
+    /// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`,
+    /// Phase 4), composed by `session::pane_label`. Terminal plane only; `None`
+    /// on the AI plane, which shares this struct.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_label: Option<String>,
+    /// The pane's OSC-0/2 current-activity title, when its child emitted one.
+    /// Never the identity: that is `id` / `conversation_label`. Terminal plane
+    /// only; `None` on the AI plane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_title: Option<String>,
+    /// What backs this session's pane, when its terminal is open here and
+    /// recorded one (plan
+    /// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`
+    /// D7): `holder: false` with the machine-readable reason for an
+    /// in-process pane. Absent = no open local pane (or a remote mirror),
+    /// never "holder-backed".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<crate::terminal::daemon_pane_io::HolderState>,
 }
 
 /// The terminal-hosted agent-session plane — the population in the incident.
@@ -590,6 +609,17 @@ pub struct RestartReadiness {
     /// `0`.
     #[serde(rename = "windDownCandidates")]
     pub wind_down_candidates: Option<usize>,
+    /// Unattended spawns waiting inside the unattended spawn gate right now
+    /// (plan `2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap`,
+    /// Phase 2): held for load or for their pace slot — never for coord's drain,
+    /// which every site reads before the gate and which dispatched work runs
+    /// through.
+    /// Each is work waiting to spawn (a continuation already holds its coord
+    /// claim and often a worktree) that is not a session yet, so no plane above
+    /// counts it, and a restart drops it before it spawns. Blocks the verdict
+    /// while above 0 ([`fold_unattended_gate`]).
+    #[serde(rename = "unattendedGateHeld")]
+    pub unattended_gate_held: usize,
     /// Whether a HANDOFF restart (holder panes detached, not killed) would
     /// lose no work worth protecting (plan
     /// `2026-10-21-graceful-runner-restart-detaches-holder-panes-instead-of-killing-them`,
@@ -598,9 +628,92 @@ pub struct RestartReadiness {
     /// has no process), no in-process terminal pane runs a `claude`, no holder
     /// pane is unresolved, and the headless, AI and unclassified planes are
     /// empty. `null` whenever any input is unknown — never a default.
+    /// [`fold_unattended_gate`] also turns a `true` into `false` while any
+    /// spawn is held in the unattended gate (a handoff restart drops it too).
     /// `safe_to_restart` itself is unchanged. See [`safe_with_handoff`].
     pub safe_with_handoff: Option<bool>,
+    /// The open LOCAL panes that would not survive a runner upgrade, with the
+    /// machine-readable reason for each (plan
+    /// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`
+    /// D7). REPORT-ONLY: the verdict above does not read it (a fallback pane's
+    /// `claude` is already counted in `terminal_sessions`). `null` when the
+    /// terminal registry could not be read — never an empty block.
+    pub not_upgrade_safe_panes: Option<NotUpgradeSafePanes>,
     pub boundary: &'static str,
+}
+
+/// `not_upgrade_safe_panes`: every open local pane whose
+/// [`HolderState`](crate::terminal::daemon_pane_io::HolderState) is not
+/// upgrade-safe.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NotUpgradeSafePanes {
+    /// Panes not upgrade-safe, for any reason.
+    pub count: usize,
+    /// Of `count`, the panes with NO holder (`holder: false`): in-process
+    /// PTYs, by configuration or by fallback.
+    pub non_holder_count: usize,
+    /// `count` split by reason token (`holder_disabled`,
+    /// `holder_spawn_failed`, `unprotected_cgroup`, `cgroup_unknown`).
+    pub by_reason: std::collections::BTreeMap<&'static str, usize>,
+    /// Per pane, ordered by terminal id.
+    pub panes: Vec<NotUpgradeSafePane>,
+}
+
+/// One pane in [`NotUpgradeSafePanes`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NotUpgradeSafePane {
+    pub terminal_id: String,
+    pub holder: bool,
+    pub reason: crate::terminal::daemon_pane_io::NotUpgradeSafe,
+}
+
+/// Build [`NotUpgradeSafePanes`] from the registry's holder states, and stamp
+/// each terminal-plane session whose terminal is open here with its pane's
+/// state. PURE over its inputs. `Err` (an unreadable registry) leaves the
+/// sessions unstamped and the block `null`.
+pub fn attach_holder_states(
+    verdict: &mut RestartReadiness,
+    states: Result<
+        &std::collections::HashMap<String, Option<crate::terminal::daemon_pane_io::HolderState>>,
+        &str,
+    >,
+) {
+    let Ok(states) = states else {
+        verdict.not_upgrade_safe_panes = None;
+        return;
+    };
+    if let Some(t) = verdict.terminal_sessions.as_mut() {
+        for entry in &mut t.sessions {
+            entry.holder = entry
+                .terminal_id
+                .as_ref()
+                .and_then(|id| states.get(id))
+                .cloned()
+                .flatten();
+        }
+    }
+    let mut panes: Vec<NotUpgradeSafePane> = states
+        .iter()
+        .filter_map(|(id, st)| {
+            let st = st.as_ref()?;
+            Some(NotUpgradeSafePane {
+                terminal_id: id.clone(),
+                holder: st.holder,
+                reason: st.not_upgrade_safe.clone()?,
+            })
+        })
+        .collect();
+    panes.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
+    let mut by_reason = std::collections::BTreeMap::new();
+    for p in &panes {
+        *by_reason.entry(p.reason.as_str()).or_insert(0) += 1;
+    }
+    verdict.not_upgrade_safe_panes = Some(NotUpgradeSafePanes {
+        count: panes.len(),
+        non_holder_count: panes.iter().filter(|p| !p.holder).count(),
+        by_reason,
+        panes,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -640,9 +753,13 @@ fn oldest_process(procs: &[LiveClaudeProcess]) -> Option<i64> {
 /// called them terminal-hosted. The total is emitted separately by
 /// [`live_claude_totals_from`]; the verdict reads that, so the change is
 /// labelling only.
+///
+/// `activity_by_terminal` is `TerminalManager::activity_titles` (terminal id →
+/// OSC activity title); it only labels entries and never changes a count.
 pub fn terminal_plane_from(
     report: &TrackingHealthReport,
     open_records: &[TerminalSessionRecord],
+    activity_by_terminal: &HashMap<String, String>,
     now_ms: i64,
 ) -> TerminalPlane {
     let dead: std::collections::HashSet<&str> = report
@@ -660,6 +777,13 @@ pub fn terminal_plane_from(
             state: r.state.clone(),
             terminal_id: Some(r.terminal_id.clone()),
             title: r.title.clone(),
+            conversation_label: Some(
+                crate::session::pane_label::identity_of_record(Some(r)).conversation_label,
+            ),
+            activity_title: crate::session::pane_label::clean_activity_title(
+                activity_by_terminal.get(&r.terminal_id).map(String::as_str),
+            ),
+            holder: None,
         })
         .collect();
 
@@ -1011,6 +1135,9 @@ pub fn ai_plane_from(
             state: e.state.clone(),
             terminal_id: None,
             title: None,
+            conversation_label: None,
+            activity_title: None,
+            holder: None,
         })
         .collect();
 
@@ -1131,8 +1258,10 @@ pub fn build_verdict(
             census,
             session_status_source: status_source,
             wind_down_candidates,
+            unattended_gate_held: 0,
             // Any unknown input: the handoff verdict is unknown too.
             safe_with_handoff: None,
+            not_upgrade_safe_panes: None,
             boundary: BOUNDARY,
         };
     }
@@ -1324,9 +1453,43 @@ pub fn build_verdict(
         census,
         session_status_source: status_source,
         wind_down_candidates,
+        unattended_gate_held: 0,
         safe_with_handoff,
+        not_upgrade_safe_panes: None,
         boundary: BOUNDARY,
     }
+}
+
+/// Fold the unattended spawn gate's held work into a verdict: `held` spawns
+/// waiting inside the gate are live work no plane counts (see
+/// [`RestartReadiness::unattended_gate_held`]), so any of them makes the
+/// verdict unsafe, named in `reason`. PURE; `held == 0` changes nothing but the
+/// reported count.
+pub fn fold_unattended_gate(mut readiness: RestartReadiness, held: usize) -> RestartReadiness {
+    readiness.unattended_gate_held = held;
+    if held == 0 {
+        return readiness;
+    }
+    let clause = format!(
+        "{held} unattended spawn{} {} waiting in the unattended spawn gate (held for load or \
+         its pace slot) — work waiting to spawn (a continuation already holds its coord claim \
+         and often a worktree) that is not a session yet, so a restart drops it before it \
+         spawns; see `unattendedGateHeld`",
+        if held == 1 { "" } else { "s" },
+        if held == 1 { "is" } else { "are" },
+    );
+    readiness.reason = if readiness.safe_to_restart {
+        clause
+    } else {
+        format!("{}; {clause}", readiness.reason)
+    };
+    readiness.safe_to_restart = false;
+    // A handoff restart drops a spawn still waiting in the gate just as a
+    // plain restart does: no holder pane carries it yet.
+    if readiness.safe_with_handoff == Some(true) {
+        readiness.safe_with_handoff = Some(false);
+    }
+    readiness
 }
 
 /// The handoff verdict over RESOLVED planes (D6). `build_verdict` reports
@@ -1425,6 +1588,16 @@ fn rfc3339_to_millis(s: &str) -> Option<i64> {
 pub async fn restart_readiness_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Json<RestartReadiness> {
+    Json(compute_restart_readiness(&state).await)
+}
+
+/// The verdict `GET /restart-readiness` serves, computed fresh. Shared with
+/// the upgrade preflight (`crate::runner_upgrade::preflight`), which reads
+/// the session and holder census from THIS verdict rather than deriving a
+/// second one (plan
+/// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`,
+/// D3.1: one census, one verdict).
+pub async fn compute_restart_readiness(state: &Arc<ApiState>) -> RestartReadiness {
     use tauri::Manager;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1577,9 +1750,18 @@ pub async fn restart_readiness_handler(
         None => ActivityEvidence::default(),
     };
 
+    // Activity titles label the terminal-plane entries (Phase 4 of plan
+    // 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-
+    // its-identity). `TerminalInfo` from `list()` carries no activity title, so
+    // the manager's own map is read. An unresolved manager labels nothing and
+    // changes no count.
+    let activity_by_terminal: HashMap<String, String> = app
+        .try_state::<Arc<crate::terminal::TerminalManager>>()
+        .map(|tm| tm.activity_titles())
+        .unwrap_or_default();
     let terminal = pass
         .as_ref()
-        .map(|p| terminal_plane_from(&p.report, &p.open_records, now_ms));
+        .map(|p| terminal_plane_from(&p.report, &p.open_records, &activity_by_terminal, now_ms));
     let headless = pass.as_ref().map(|p| headless_plane_from(&p.report));
     let holder = pass.as_ref().map(|p| holder_plane_from(&p.report));
     let totals = pass
@@ -1622,21 +1804,38 @@ pub async fn restart_readiness_handler(
 
     let census = census_info(tracking_health::latest().as_ref(), now_ms);
 
-    let verdict = build_verdict(
-        terminal,
-        headless,
-        holder,
-        ai,
-        totals,
-        unknowns,
-        drain,
-        census,
-        status_source,
+    let verdict = fold_unattended_gate(
+        build_verdict(
+            terminal,
+            headless,
+            holder,
+            ai,
+            totals,
+            unknowns,
+            drain,
+            census,
+            status_source,
+        ),
+        crate::unattended_spawn_gate::held_now(),
     );
+    // Which open panes would not survive an upgrade, and why (plan
+    // 2026-11-24 D7) — report-only, read from the registry, not the census.
+    let mut verdict = verdict;
+    {
+        use tauri::Manager;
+        // `try_state`: an unmanaged TerminalManager reports UNKNOWN through
+        // the same fail-closed path as an unreadable registry, never panics.
+        let holder_states =
+            match app.try_state::<std::sync::Arc<crate::terminal::TerminalManager>>() {
+                Some(tm) => tm.holder_states(),
+                None => Err("terminal manager is not managed by this app".to_string()),
+            };
+        attach_holder_states(&mut verdict, holder_states.as_ref().map_err(String::as_str));
+    }
     // Fresher than the 600 s background census: the systemd watchdog gate
     // reads the newest published verdict (plan 2026-10-19 Phase 2b).
     crate::sd_notify::publish_readiness_verdict(&verdict, observed_at);
-    Json(verdict)
+    verdict
 }
 
 // ---------------------------------------------------------------------------
@@ -1716,6 +1915,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -1757,6 +1957,90 @@ mod tests {
         assert_eq!(json["coordDrain"]["reason"], "rebuild");
     }
 
+    /// Phase 4 (plan 2026-10-27-click-resume-forks-a-live-conversation-and-
+    /// pane-titles-hide-its-identity): each terminal-plane entry carries the
+    /// pane's conversation label and, when its child emitted one, the OSC
+    /// activity title — and the activity never replaces the identity.
+    #[test]
+    fn restart_readiness_terminal_entries_carry_the_conversation_label() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut lead = record(
+            "9b40e22d-deec-415c-9379-5f85ae994ad8",
+            "t-lead",
+            now_ms - 1_000,
+        );
+        lead.title = Some("maxim".to_string());
+        let mut unnamed = record(
+            "3da13dea-0000-4000-8000-000000000000",
+            "t-other",
+            now_ms - 1_000,
+        );
+        unnamed.title = None;
+        let activity: HashMap<String, String> = [
+            ("t-lead".to_string(), "Fix Phase 5b round 11".to_string()),
+            ("t-other".to_string(), "   ".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        let t = terminal_plane_from(&empty_report(now_ms), &[lead, unnamed], &activity, now_ms);
+        let lead = &t.sessions[0];
+        assert_eq!(lead.id, "9b40e22d-deec-415c-9379-5f85ae994ad8");
+        assert_eq!(lead.conversation_label.as_deref(), Some("maxim · 9b40e22d"));
+        assert_eq!(
+            lead.activity_title.as_deref(),
+            Some("Fix Phase 5b round 11")
+        );
+        assert_eq!(
+            lead.title.as_deref(),
+            Some("maxim"),
+            "the record title is the name"
+        );
+
+        let other = &t.sessions[1];
+        assert_eq!(
+            other.conversation_label.as_deref(),
+            Some("(unnamed) · 3da13dea")
+        );
+        assert_eq!(
+            other.activity_title, None,
+            "a blank activity is not a title"
+        );
+
+        let wire = serde_json::to_value(&t).unwrap();
+        assert_eq!(
+            wire["sessions"][0]["conversation_label"],
+            "maxim · 9b40e22d"
+        );
+        assert_eq!(
+            wire["sessions"][0]["activity_title"],
+            "Fix Phase 5b round 11"
+        );
+        assert!(wire["sessions"][1].get("activity_title").is_none());
+    }
+
+    /// The AI plane shares `SessionEntry` but has no pane: both new fields are
+    /// `None` and absent from the wire.
+    #[test]
+    fn restart_readiness_ai_plane_entries_carry_no_pane_label() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ai = ai_plane_from(
+            &[AiSessionInput {
+                id: "run-1".to_string(),
+                state: "processing".to_string(),
+                has_worktree: false,
+                created_at_ms: None,
+            }],
+            &[],
+            now_ms,
+        );
+        assert_eq!(ai.sessions[0].conversation_label, None);
+        assert_eq!(ai.sessions[0].activity_title, None);
+        let wire = serde_json::to_value(&ai.sessions[0]).unwrap();
+        assert!(wire.get("conversation_label").is_none());
+        assert!(wire.get("activity_title").is_none());
+    }
+
     /// A census pass with every class empty — an idle box.
     fn empty_report(now_ms: i64) -> TrackingHealthReport {
         TrackingHealthReport {
@@ -1779,6 +2063,80 @@ mod tests {
         census_info(Some(&empty_report(now_ms - 60_000)), now_ms)
     }
 
+    /// Plan 2026-11-24 D7: `/restart-readiness` names every open pane that
+    /// would not survive an upgrade, per pane and as counts by reason, and
+    /// stamps each terminal-plane session with its pane's state. An
+    /// unreadable registry is `null`, never an empty block.
+    #[test]
+    fn not_upgrade_safe_panes_are_counted_by_reason_and_stamped_per_session() {
+        use crate::terminal::daemon_pane_io::{HolderState, NotUpgradeSafe};
+        let now_ms = 1_800_000_000_000;
+        let records = vec![
+            record("sid-fallback", "t-fallback", now_ms - 1000),
+            record("sid-holder", "t-holder", now_ms - 1000),
+        ];
+        let mut v = verdict_from(
+            &empty_report(now_ms),
+            &records,
+            Some(ai_plane_from(&[], &[], now_ms)),
+            vec![],
+            idle_drain(),
+            fresh_census(now_ms),
+            now_ms,
+        );
+        assert_eq!(v.not_upgrade_safe_panes, None, "unset until attached");
+        let fallback = HolderState::in_process(NotUpgradeSafe::HolderSpawnFailed {
+            kind: "child_enoent".into(),
+            detail: "PTY holder spawn failed".into(),
+        });
+        let states = HashMap::from([
+            ("t-fallback".to_string(), Some(fallback.clone())),
+            ("t-holder".to_string(), Some(HolderState::holder(None))),
+            (
+                "t-plain".to_string(),
+                Some(HolderState::in_process(NotUpgradeSafe::HolderDisabled)),
+            ),
+            (
+                "t-cgroup".to_string(),
+                Some(HolderState::holder(Some(
+                    &qontinui_runner_lib::pty_holder::spawn::Unprotected::Cgroup {
+                        fallback_reason: None,
+                    },
+                ))),
+            ),
+            ("t-remote".to_string(), None),
+        ]);
+        attach_holder_states(&mut v, Ok(&states));
+        let block = v.not_upgrade_safe_panes.clone().expect("attached");
+        assert_eq!(block.count, 3);
+        assert_eq!(block.non_holder_count, 2);
+        assert_eq!(block.by_reason.get("holder_spawn_failed"), Some(&1));
+        assert_eq!(block.by_reason.get("holder_disabled"), Some(&1));
+        assert_eq!(block.by_reason.get("unprotected_cgroup"), Some(&1));
+        let ids: Vec<&str> = block.panes.iter().map(|p| p.terminal_id.as_str()).collect();
+        assert_eq!(ids, ["t-cgroup", "t-fallback", "t-plain"]);
+        let sessions = &v.terminal_sessions.as_ref().unwrap().sessions;
+        let by_tid = |tid: &str| {
+            sessions
+                .iter()
+                .find(|e| e.terminal_id.as_deref() == Some(tid))
+                .unwrap()
+                .holder
+                .clone()
+        };
+        assert_eq!(by_tid("t-fallback"), Some(fallback));
+        assert_eq!(by_tid("t-holder"), Some(HolderState::holder(None)));
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["not_upgrade_safe_panes"]["count"], 3);
+        assert_eq!(
+            json["not_upgrade_safe_panes"]["panes"][1]["reason"]["kind"],
+            "child_enoent"
+        );
+
+        attach_holder_states(&mut v, Err("terminal registry lock poisoned"));
+        assert_eq!(v.not_upgrade_safe_panes, None, "unreadable is null");
+    }
+
     /// `build_verdict` over ONE pass, shaping every census-derived plane from
     /// the same report — exactly what the handler does, so a test can never
     /// hand the verdict a set of planes the handler could not produce.
@@ -1792,7 +2150,12 @@ mod tests {
         now_ms: i64,
     ) -> RestartReadiness {
         build_verdict(
-            Some(terminal_plane_from(report, open_records, now_ms)),
+            Some(terminal_plane_from(
+                report,
+                open_records,
+                &HashMap::new(),
+                now_ms,
+            )),
             Some(headless_plane_from(report)),
             Some(holder_plane_from(report)),
             ai,
@@ -2047,8 +2410,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn compute_over_the_real_table_counts_an_npm_claude_and_blocks_the_restart() {
-        use crate::session::npm_claude_fixture::{NpmClaudeFixture, FIXTURE_LOCK};
-        let _serial = FIXTURE_LOCK.lock().await;
+        use crate::session::npm_claude_fixture::NpmClaudeFixture;
         let fixture = NpmClaudeFixture::spawn().await;
         let pid = fixture.pid();
         // The PID-reuse guard reads the runner's boot: before the child began,
@@ -2096,8 +2458,7 @@ mod tests {
         let report = &dropped.report;
         assert!(
             !classified(report) && !undecided(report),
-            "a `node` no record names is not a claude (any other unlistable sessions dir on \
-             this box would make it undecided instead): {report:?}"
+            "a `node` no record names is not a claude: {report:?}"
         );
         assert!(report.partition_covers_total(), "{report:?}");
 
@@ -2155,6 +2516,167 @@ mod tests {
             None
         );
         assert_eq!(v.ai_sessions.as_ref().unwrap().count, 0);
+    }
+
+    /// Round-3 review B1 (with round-4 W1): under an armed coord drain nothing
+    /// waits in the unattended spawn gate FOR the drain. Every site reads the
+    /// drain before its gate call, so drain-deferred work never enters the gate,
+    /// and work coord already dispatched — a continuation, a condition check —
+    /// runs through a drain that arms while it waits. A remembered deferral is
+    /// not waiting either. So once the only gate entries left were deferred, the
+    /// verdict is safe; parking dispatched work in the queue for the drain would
+    /// keep it unsafe until the drain lifted.
+    #[tokio::test(start_paused = true)]
+    async fn readiness_is_safe_once_the_only_gate_entries_left_were_drain_deferred() {
+        use crate::coord_drain_state::{CoordDrainState, SpawnOrigin};
+        use crate::resource_guard::SpawnGate;
+        use crate::unattended_spawn_gate::{
+            admit_or_defer_with, admit_with, GateConfig, GateState,
+        };
+        use std::sync::Arc;
+
+        let gate = Arc::new(GateState::new());
+        // A respawn deferred earlier for load: remembered, not waiting.
+        let respawn = admit_or_defer_with(
+            SpawnOrigin::Respawn,
+            "respawned session",
+            "respawn:1",
+            std::time::Duration::ZERO,
+            &GateConfig::DEFAULT,
+            || {
+                SpawnGate::Warn(crate::resource_guard::GateObservation {
+                    lane: "threads".to_string(),
+                    metric: crate::resource_guard::LaneMetric::ThreadCount,
+                    observed: 262,
+                    limit: 256,
+                })
+            },
+            &gate,
+        )
+        .await;
+        assert!(respawn.is_err(), "fixture: the respawn deferred");
+        // A continuation and a condition check, admitted while the drain reads
+        // deferring.
+        let admitted: Vec<_> = [
+            (SpawnOrigin::GateContinuation, "gate:1"),
+            (SpawnOrigin::CoordDispatch, "condition_run:1"),
+        ]
+        .into_iter()
+        .map(|(origin, key)| {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                admit_with(
+                    origin,
+                    "unattended terminal",
+                    key,
+                    &GateConfig::DEFAULT,
+                    || SpawnGate::Proceed,
+                    || Some("coord has drained this device".to_string()),
+                    &gate,
+                )
+                .await
+            })
+        })
+        .collect();
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let held = gate.held();
+        for task in admitted {
+            task.abort();
+        }
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let drain = DrainInfo {
+            coord_drain: crate::coord_drain_state::snapshot_fixture(&CoordDrainState::Drained {
+                until: None,
+                reason: Some("rebuild".into()),
+            }),
+            ..idle_drain()
+        };
+        let v = fold_unattended_gate(
+            verdict_from(
+                &empty_report(now_ms),
+                &[],
+                Some(ai_plane_from(&[], &[], now_ms)),
+                vec![],
+                drain,
+                fresh_census(now_ms),
+                now_ms,
+            ),
+            held,
+        );
+        assert_eq!(v.unattended_gate_held, 0, "nothing waits for the drain");
+        assert!(v.safe_to_restart, "{}", v.reason);
+    }
+
+    /// Round-3 N1: a continuation waiting inside the unattended spawn gate holds
+    /// a coord claim (often a worktree) and is not a session yet, so no plane
+    /// sees it. An otherwise idle runner with work held in the gate is UNSAFE,
+    /// with the count reported and named; an empty gate leaves the verdict alone.
+    #[test]
+    fn work_held_in_the_unattended_spawn_gate_blocks_a_restart() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let idle = || {
+            verdict_from(
+                &empty_report(now_ms),
+                &[],
+                Some(ai_plane_from(&[], &[], now_ms)),
+                vec![],
+                idle_drain(),
+                fresh_census(now_ms),
+                now_ms,
+            )
+        };
+        assert!(
+            idle().safe_to_restart,
+            "fixture: the runner is otherwise idle"
+        );
+
+        let held = fold_unattended_gate(idle(), 2);
+        assert!(!held.safe_to_restart, "{held:?}");
+        assert_eq!(held.unattended_gate_held, 2);
+        assert!(
+            held.reason
+                .starts_with("2 unattended spawns are waiting in the unattended spawn gate"),
+            "{}",
+            held.reason
+        );
+        let json = serde_json::to_value(&held).expect("serializes");
+        assert_eq!(json["unattendedGateHeld"], 2);
+        assert_eq!(json["safe_to_restart"], false);
+        // A handoff restart drops a held spawn too: it is in no holder pane.
+        assert_eq!(idle().safe_with_handoff, Some(true), "fixture");
+        assert_eq!(held.safe_with_handoff, Some(false));
+
+        // An already-unsafe verdict keeps its own reason and gains the clause.
+        let unknown = build_verdict(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec!["the terminal-session plane could not be determined".to_string()],
+            idle_drain(),
+            fresh_census(now_ms),
+            clean_status_source(),
+        );
+        let both = fold_unattended_gate(unknown, 1);
+        assert!(
+            both.reason.starts_with("UNKNOWN, so treated as unsafe"),
+            "{}",
+            both.reason
+        );
+        assert!(
+            both.reason.contains("; 1 unattended spawn is waiting"),
+            "{}",
+            both.reason
+        );
+
+        // Nothing held: the verdict is untouched apart from the reported 0.
+        let empty = fold_unattended_gate(idle(), 0);
+        assert!(empty.safe_to_restart);
+        assert_eq!(empty.reason, "no live agent sessions in any plane");
+        assert_eq!(empty.unattended_gate_held, 0);
+        assert_eq!(empty.safe_with_handoff, Some(true));
     }
 
     /// Fail-closed: an unreadable process table (empty `parent_map`) is the
@@ -2395,7 +2917,7 @@ mod tests {
             now_ms,
             &crate::session::tracking_health::HolderCensus::default(),
         );
-        let t = terminal_plane_from(&report, &records, now_ms);
+        let t = terminal_plane_from(&report, &records, &HashMap::new(), now_ms);
 
         // POST-SPLIT: `count` is terminal-hosted ONLY — pid 10. The untracked
         // stray (pid 20) is no longer folded in here; it stays in
@@ -2784,7 +3306,7 @@ mod tests {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let report = empty_report(now_ms);
         let v = build_verdict(
-            Some(terminal_plane_from(&report, &[], now_ms)),
+            Some(terminal_plane_from(&report, &[], &HashMap::new(), now_ms)),
             None,
             None,
             Some(ai_plane_from(&[], &[], now_ms)),
@@ -2901,8 +3423,13 @@ mod tests {
 
         // `root_count` IS correct: it lives on TerminalPlane, which has no
         // `rename_all`.
-        let plane =
-            serde_json::to_value(terminal_plane_from(&empty_report(now_ms), &[], now_ms)).unwrap();
+        let plane = serde_json::to_value(terminal_plane_from(
+            &empty_report(now_ms),
+            &[],
+            &HashMap::new(),
+            now_ms,
+        ))
+        .unwrap();
         assert!(plane.get("root_count").is_some(), "{plane}");
         assert!(BOUNDARY.contains("`root_count`"));
 
@@ -3385,7 +3912,12 @@ mod tests {
         let (snap, records, tpids) = three_terminal_sessions(now_ms);
         let report = evaluate_with_status(&snap, &records, &tpids, &HashMap::new(), now_ms);
         let v = build_verdict(
-            Some(terminal_plane_from(&report, &records, now_ms)),
+            Some(terminal_plane_from(
+                &report,
+                &records,
+                &HashMap::new(),
+                now_ms,
+            )),
             Some(headless_plane_from(&report)),
             Some(holder_plane_from(&report)),
             Some(ai_plane_from(&[], &[], now_ms)),
@@ -3437,7 +3969,7 @@ mod tests {
             ]),
             now_ms,
         );
-        let t = terminal_plane_from(&report, &records, now_ms);
+        let t = terminal_plane_from(&report, &records, &HashMap::new(), now_ms);
         let json = serde_json::to_value(&t).unwrap();
         let procs = json["processes"].as_array().expect("processes");
         assert_eq!(procs.len(), 3);
@@ -3859,7 +4391,7 @@ mod tests {
         let totals = live_claude_totals_observed(&one, &idle_everywhere);
         assert_eq!(totals.by_activity.idle, 1);
         let v = build_verdict(
-            Some(terminal_plane_from(&one, &[], ACT_NOW)),
+            Some(terminal_plane_from(&one, &[], &HashMap::new(), ACT_NOW)),
             Some(headless_plane_from(&one)),
             Some(holder_plane_from(&one)),
             Some(ai_plane_from(&[], &[], ACT_NOW)),
@@ -3876,7 +4408,7 @@ mod tests {
     fn by_activity_serializes_under_live_claude_in_the_modules_snake_case() {
         let report = activity_report();
         let v = build_verdict(
-            Some(terminal_plane_from(&report, &[], ACT_NOW)),
+            Some(terminal_plane_from(&report, &[], &HashMap::new(), ACT_NOW)),
             Some(headless_plane_from(&report)),
             Some(holder_plane_from(&report)),
             Some(ai_plane_from(&[], &report.ai_plane, ACT_NOW)),
@@ -4487,7 +5019,7 @@ mod tests {
 
         let empty = empty_report(now_ms);
         let v = build_verdict(
-            Some(terminal_plane_from(&empty, &[], now_ms)),
+            Some(terminal_plane_from(&empty, &[], &HashMap::new(), now_ms)),
             Some(headless_plane_from(&empty)),
             None,
             Some(ai_plane_from(&[], &[], now_ms)),
@@ -4856,7 +5388,7 @@ mod tests {
         // An absent holder plane is unknown too.
         let empty = empty_report(now_ms);
         let v = build_verdict(
-            Some(terminal_plane_from(&empty, &[], now_ms)),
+            Some(terminal_plane_from(&empty, &[], &HashMap::new(), now_ms)),
             Some(headless_plane_from(&empty)),
             None,
             Some(ai_plane_from(&[], &[], now_ms)),

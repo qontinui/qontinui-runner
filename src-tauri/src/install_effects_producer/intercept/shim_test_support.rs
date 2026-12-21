@@ -101,12 +101,14 @@ pub(crate) fn identity_shim_cmd(shim_dir: &Path, args: &[&str], path: &str, wait
     cmd
 }
 
-/// `claude --version` through the identity shim with the real-tool dir, then
-/// the system dirs, on PATH — the resolve-wait tests' shape.
+/// `claude hi` through the identity shim with the real-tool dir, then the
+/// system dirs, on PATH — the resolve-wait tests' shape. A session launch,
+/// not `--version`: that is a non-session passthrough, which sends no beacon
+/// and reports no launch failure, so it would not exercise the session path.
 pub(crate) fn identity_cmd(shim_dir: &Path, real_dir: &Path, wait: &str) -> Command {
     identity_shim_cmd(
         shim_dir,
-        &["--version"],
+        &["hi"],
         &format!(
             "{}:{}:/usr/bin:/bin",
             shim_dir.display(),

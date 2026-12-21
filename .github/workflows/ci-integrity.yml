@@ -76,8 +76,10 @@
 #     AND a line in the PR body naming each altered item —
 #     `Gate-Change: <stem>#<job-key>` or `Gate-Removal: <stem>#<job-key>`, and
 #     `<stem>#workflow` for a change outside `jobs:`, and
-#     `check_untimed_subprocess#file` for scripts/check_untimed_subprocess.py, the
-#     one non-YAML gating path (WHOLE_FILE_GATES; compared as a whole file, so any
+#     `<token>#file` for each non-YAML gating path in WHOLE_FILE_GATES
+#     (scripts/check_untimed_subprocess.py -> `check_untimed_subprocess#file`,
+#     scripts/ci-pnpm-audit-gate.mjs -> `ci-pnpm-audit-gate#file`, its unit tests
+#     -> `ci-pnpm-audit-gate-test#file`; each compared as a whole file, so any
 #     edit to it counts). Matched
 #     WHOLE-LINE, so a body cannot satisfy it by containing the token inside a
 #     longer name, an HTML comment, or a pasted CI log.
@@ -181,6 +183,17 @@ on:
       # one: scripts/tests/ci-integrity/test-surface.py section 7 fails when they
       # disagree, and it compares the globs above the same way.
       - 'scripts/check_untimed_subprocess.py'
+      # The same argument for ci.yml's `security` job: its `pnpm audit gate` step
+      # delegates its whole verdict to this script, and runs these unit tests
+      # first. A PR that edits only them (dropping an arm, widening the grace
+      # window, deleting the test that pins it) would otherwise stay green here.
+      # NOT listed, deliberately: scripts/pnpm-audit-waivers.json. Adding a
+      # waiver is routine dependency work, not a gate edit, and the script
+      # itself bounds every entry (an expiry at most 30 days out, a GHSA id, a
+      # package and a reason, else the gate fails), so the script is the gate
+      # and the waivers file is data it judges.
+      - 'scripts/ci-pnpm-audit-gate.mjs'
+      - 'scripts/__tests__/ci-pnpm-audit-gate.test.mjs'
 
 permissions:
   contents: read
@@ -297,6 +310,9 @@ jobs:
               # whole verdict lives in it. Kept in step with the `paths:`
               # trigger above — either half alone guards nothing.
               scripts/check_untimed_subprocess.py) ;;
+              # ci.yml `security`'s pnpm audit gate: its whole verdict, and the
+              # unit tests that step runs before it. Same rule as above.
+              scripts/ci-pnpm-audit-gate.mjs|scripts/__tests__/ci-pnpm-audit-gate.test.mjs) ;;
               *) continue ;;
             esac
             if grep -qxF "${f}" <<< "${NON_GATING}"; then continue; fi
@@ -838,11 +854,11 @@ jobs:
               # lines in the posted record.
               leaf = " ".join(str(leaf).split())[:120]
               return f"{stem}#{leaf}"
-          #: The ONLY non-YAML gating path. Matched EXACTLY: every other path the
+          #: The non-YAML gating paths. Matched EXACTLY: every other path the
           #: trigger hits is a workflow or action file and must parse as YAML, so a
           #: non-YAML file there (a composite action's run.sh, a README) still fails
           #: CLOSED as `!PARSE` rather than being waved through a whole-file compare.
-          WHOLE_FILE_GATES = {"scripts/check_untimed_subprocess.py": "check_untimed_subprocess#file"}
+          WHOLE_FILE_GATES = {"scripts/check_untimed_subprocess.py": "check_untimed_subprocess#file", "scripts/ci-pnpm-audit-gate.mjs": "ci-pnpm-audit-gate#file", "scripts/__tests__/ci-pnpm-audit-gate.test.mjs": "ci-pnpm-audit-gate-test#file"}
           def file_findings(path, base_text, head_text):
               """[(kind, token)] for a WHOLE_FILE_GATES path.
 

@@ -876,6 +876,14 @@ fn seam_reports(fp: &EnvFingerprinter, config_dir: Option<&str>) -> Vec<SeamEnvR
     let mut ai_child = std::process::Command::new("claude");
     crate::ai_provider::process::prepare_ai_child_env(&mut ai_child);
 
+    // A bare `claude` with no arguments holds none of the characters the
+    // builder refuses, so this builds; were it ever refused, the bare command
+    // below reports a seam that clears nothing (which the seam test reddens)
+    // rather than panicking inside the report.
+    let scorer = crate::ai_provider::claude_cli::build_scorer_command("claude", config_dir)
+        // console-ok: fallback built only to fingerprint the env, never spawned.
+        .unwrap_or_else(|_| std::process::Command::new("claude"));
+
     vec![
         pty_seam(fp, config_dir),
         tokio_seam(
@@ -900,7 +908,7 @@ fn seam_reports(fp: &EnvFingerprinter, config_dir: Option<&str>) -> Vec<SeamEnvR
             // program is chosen per-platform by
             // `launch_spec::render_program_and_argv`; do not read this literal as
             // the report asserting what gets spawned.
-            &crate::claude_session::runner::build_inline_child_command("cmd.exe", &[], "."),
+            &crate::claude_session::runner::build_inline_child_command("cmd.exe", &[], ".", None),
         ),
         std_seam(
             fp,
@@ -912,7 +920,7 @@ fn seam_reports(fp: &EnvFingerprinter, config_dir: Option<&str>) -> Vec<SeamEnvR
             fp,
             "ai_provider::claude_cli::build_scorer_command",
             "scrub_credential_env_std",
-            &crate::ai_provider::claude_cli::build_scorer_command("claude", config_dir),
+            &scorer,
         ),
         tokio_seam(
             fp,
@@ -2470,6 +2478,14 @@ mod tests {
             ),
             (
                 (
+                    Some("C:/claude/acct-e".to_string()),
+                    ClaudeConfigDirSource::PickedForThisSpawn,
+                ),
+                "C:/claude/acct-e",
+                "picked_for_this_spawn",
+            ),
+            (
+                (
                     Some("C:/q/model-gateway/claude-config".to_string()),
                     ClaudeConfigDirSource::ModelGateway,
                 ),
@@ -2551,7 +2567,11 @@ mod tests {
         }
 
         // Layer 11 — always KNOWN from the runner app: "no account" is a
-        // reading, not an unreadable layer.
+        // reading, not an unreadable layer. `picked_for_this_spawn` is
+        // deliberately NOT allowed: the report resolves through
+        // `get_effective_config_dir`, which carries no spawn's `AccountChoice`,
+        // so that arm here would mean the report claimed a per-spawn pick it
+        // never had.
         match &report
             .row("claude_config_dir")
             .expect("row present")

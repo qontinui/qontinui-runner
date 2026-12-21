@@ -26,7 +26,7 @@
 # ceiling case, (10 loopback + 1 acting-bearer) × 2 × 20s + 11 × 3s ≈ 8 minutes.
 # That is the same ceiling as before — stalls simply moved from the floor to it —
 # so callers wrapping this script in their own timeout must budget the ceiling,
-# not the floor.
+# not the floor, plus one shim run per distinct refused stdio credential.
 
 set -euo pipefail
 
@@ -1065,7 +1065,8 @@ call_door() {
 # ----- 1) runner loopback proxy (injects a live device JWT) -------------------
 # Discover the proxy door the way the rest of the fleet does: sweep the
 # runner-written `.mcp.json` candidates (own cwd → workspace root → sibling
-# repos) and use the first whose coord-mcp entry is proxy-shaped and answers.
+# repos) and use the first whose coord-mcp entry, proxy-shaped or a stdio shim,
+# answers.
 # This previously read `$HOME/.qontinui/coord-mcp-proxy-key`, a file NOTHING in
 # any repo writes (grep-verified: this reader was its only mention fleet-wide),
 # so door 1 was dead by construction and every /pr-status fallback fell through
@@ -1114,6 +1115,197 @@ else
   }
   mcp_expand_env_ref_for_url() { mcp_expand_env_ref_to "$1" "$3"; }
 fi
+
+# ----- the STDIO door ---------------------------------------------------------
+# The runner provisions `.mcp.json` as a STDIO entry: {"command": <python>,
+# "args": [<...>/coord-mcp-shim.py, "--credential", <file>]}. It carries no url
+# and no nonce, so the proxy-shape read below sees nothing in it. Without this
+# arm the sweep "probed 0 doors" on a runner-provisioned session, which is the
+# session that reaches this fallback when its native coord-mcp fails to connect.
+# Same door as `coord-revive.sh call`
+# (plan 2026-10-01-coord-revive-call-cannot-ride-a-stdio-shim-mcp-json), and the
+# same three rules:
+#   - .mcp.json supplies only the credential PATH. The shim's own --print-door
+#     parses the file, so there is one credential grammar, and it is re-read here
+#     so a nonce rotated since the session started is picked up.
+#   - Only the shim THIS script resolves is executed, NEVER the path the entry
+#     names: a candidate comes from whatever directory the sweep reached, and
+#     running a file it names would run code from an arbitrary clone.
+#   - The nonce never reaches argv or stdout: --print-door writes the headers to
+#     $HDRFILE and prints the url alone.
+# STATED LIMIT, inherited from coord-revive.sh: the bundled `_scripts/` render
+# does not carry coord-mcp-shim.py, so a device with no config checkout reads
+# STDIO_SHIM_PARSER_ABSENT here.
+
+# read_stdio_cred <cfg> -> the `--credential` value when the file's coord-mcp entry
+# is a stdio shim entry, else nothing. The shape test is coord-revive.sh's
+# parse_mcp_cfg: a command, an args list, an arg ending coord-mcp-shim.py. Config
+# on STDIN for the MSYS_NO_PATHCONV reason the sweep's own reads spell out.
+read_stdio_cred() {
+  if [ "$JSON_READER" = jq ]; then
+    jq -r 'try (
+        .mcpServers["coord-mcp"] as $c
+        | if ($c | type) != "object" or (($c.command // "") | tostring) == ""
+             or (($c.args // null) | type) != "array" then ""
+          else ($c.args | map(tostring)) as $a
+            | if any($a[]; test("coord-mcp-shim\\.py$"))
+              then ([range(0; ($a | length) - 1) | select($a[.] == "--credential") | $a[. + 1]][0] // "")
+              else "" end
+          end) catch ""' < "$1" 2>/dev/null | tr -d '\r' || true
+  else
+    "$JSON_READER" -c 'import json,sys
+try:
+    c=json.load(sys.stdin)["mcpServers"]["coord-mcp"]
+    a=[str(x) for x in c["args"]] if c.get("command") and isinstance(c.get("args"),list) else []
+    if any(x.endswith("coord-mcp-shim.py") for x in a):
+        print(next((a[i+1] for i in range(len(a)-1) if a[i]=="--credential"),""))
+except Exception:
+    pass' < "$1" 2>/dev/null | tr -d '\r' || true
+  fi
+}
+
+# stdio_python -> sets STDIO_PY to a Python >= 3.6, or returns 1. The JSON reader
+# is re-probed rather than trusted: it may be jq, or a Python 2 that reads JSON
+# fine and dies importing the shim, which would then read as a credential verdict.
+STDIO_PY=""
+stdio_python() {
+  [[ -n "$STDIO_PY" ]] && return 0
+  local c
+  for c in "$JSON_READER" python3 python; do
+    [[ "$c" == jq ]] && continue
+    if command -v "$c" >/dev/null 2>&1 \
+       && [[ "$("$c" -c 'import sys;print(1 if sys.version_info>=(3,6) else 0)' </dev/null 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
+      STDIO_PY="$c"; return 0
+    fi
+  done
+  return 1
+}
+
+# The same function as coord-revive.sh's, which says why each line is as it is.
+# --print-door leaves this header to its caller, as the shim's own rung 1 does;
+# `--mine` is answered from the caller's session.
+caller_session_id() {
+  local _c
+  for _c in "${QONTINUI_AGENT_SESSION_ID:-}" "${CLAUDE_CODE_SESSION_ID:-}"; do
+    case "$_c" in
+      [0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF]-[0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF]-[0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF]-[0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF]-[0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF][0123456789abcdefABCDEF])
+        printf '%s' "$_c"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# native_path <path> -> the spelling a native Windows python can open, as
+# stage_header does for curl; the path unchanged off Windows.
+native_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
+# stdio_note <class> <detail> -> note a local stdio fault, once per class per run.
+# Each note names its own file, so note_fail's dedup cannot collapse them, and a
+# dozen stale siblings must not bury the one that explains the failure. Per class,
+# not per run: a stale credential noted first must not hide a full disk behind it.
+STDIO_NOTED="|"
+stdio_note() {
+  case "$STDIO_NOTED" in *"|$1|"*) return 0 ;; esac
+  STDIO_NOTED="${STDIO_NOTED}$1|"
+  note_fail "$1 ($2)"
+  return 0
+}
+
+# shim_stderr -> the shim's stderr as one line, keeping the END: a traceback's
+# cause is its last line, and an install path can fill the budget before it.
+shim_stderr() { tr -d '\r' < "$CURLERR" 2>/dev/null | tr '\n' ' ' | tail -c 300; }
+
+# try_stdio_door <cfg> -> probes the door when the entry is a stdio shim entry, and
+# does not return on success (call_door exits). Returns 1 only to stop the sweep.
+#
+# DOORS counts requests, shared with the proxy arm. A refused credential sends none,
+# so it spends none: otherwise a run of refused siblings would stop the sweep before
+# a live door behind them. A refused credential still costs one shim run, bounded by
+# the number of configs the sweep finds. No second cap: one would bound those shim
+# runs' wall-clock, but at the price of hiding a live stdio door behind refused ones,
+# which is the worse failure. No python or no shim cannot change during a run, so
+# either ends the stdio arm; the proxy arm keeps sweeping.
+STDIO_OFF=0
+try_stdio_door() {
+  local cfg="$1" cred door_url rc=0 session shim_arg hdr_arg cred_arg
+  (( STDIO_OFF == 0 )) || return 0
+  cred="$(read_stdio_cred "$cfg")"
+  [[ -n "$cred" ]] || return 0
+  case "$SEEN" in *"|stdio:$cred|"*) return 0 ;; esac
+  SEEN="${SEEN}|stdio:$cred|"
+  CANDIDATES=$((CANDIDATES + 1))
+  if (( DOORS >= MAX_DOORS )); then
+    note_fail "stopped after $MAX_DOORS doors (more candidates exist under $ROOT)"
+    return 1
+  fi
+  if ! stdio_python; then
+    STDIO_OFF=1
+    stdio_note STDIO_DOOR_NO_PYTHON "$cfg is a stdio coord-mcp-shim entry; reading its credential needs the shim, and no Python >= 3.6 was found - LOCAL fault, not a coord verdict"
+    return 0
+  fi
+  __resolve_fleet_script "coord-mcp-shim.py"
+  if [[ -z "$__RFS_PATH" ]] || ! grep -q -- '--print-door' "$__RFS_PATH" 2>/dev/null; then
+    STDIO_OFF=1
+    stdio_note STDIO_SHIM_PARSER_ABSENT "$cfg is a stdio coord-mcp-shim entry, and no coord-mcp-shim.py carrying --print-door was found: ${__RFS_PATH:-none resolved}; nothing was sent"
+    return 0
+  fi
+  if ! shim_arg="$(native_path "$__RFS_PATH")" || ! hdr_arg="$(native_path "$HDRFILE")" \
+     || ! cred_arg="$(native_path "$cred")"; then
+    stdio_note AUTH_HEADER_STAGING_FAILED "cygpath could not spell a path for the shim - LOCAL fault, says nothing about coord or the credential named by $cfg"
+    return 0
+  fi
+  # Empty the header file first, as stage_header does, so a shim that exits 0
+  # without writing it cannot send the previous door's nonce to this URL.
+  if ! { : > "$HDRFILE"; } 2>/dev/null; then
+    stdio_note AUTH_HEADER_STAGING_FAILED "could not empty the header file under ${TMPDIR:-/tmp} - LOCAL fault, says nothing about coord or the credential named by $cfg"
+    return 0
+  fi
+  : > "$CURLERR"
+  door_url="$("$STDIO_PY" "$shim_arg" --credential "$cred_arg" \
+    --print-door "$hdr_arg" 2>"$CURLERR" </dev/null | tr -d '\r\n'; exit "${PIPESTATUS[0]}")" || rc=$?
+  # The shim's DOCUMENTED exits: 2 usage (including an unreadable --credential
+  # path), 3 refused, 4 could not write its output. Anything else means it did not
+  # run, which says nothing about the credential.
+  case "$rc" in
+    0) ;;
+    2|3)
+      stdio_note STDIO_CREDENTIAL_UNUSABLE "the credential named by $cfg, shim exit $rc: $(shim_stderr); nothing was sent - a LOCAL fact, not a coord verdict"
+      return 0 ;;
+    4)
+      stdio_note AUTH_HEADER_STAGING_FAILED "the shim could not write its header file under ${TMPDIR:-/tmp} - LOCAL fault, says nothing about coord or the credential named by $cfg"
+      return 0 ;;
+    *)
+      stdio_note STDIO_SHIM_FAILED "$__RFS_PATH failed to run under $STDIO_PY, exit $rc: $(shim_stderr); the credential named by $cfg was never judged - LOCAL fault, not a coord verdict"
+      return 0 ;;
+  esac
+  # Belt and braces over the shim's own refusal. The port is DIGITS ONLY: a `*`
+  # there would accept http://127.0.0.1:1@evil.example/coord-mcp, whose host is
+  # evil.example. The refused url is not echoed: userinfo in it may be a secret.
+  if [[ "$door_url" == *@* || "$door_url" == *provision-session* ]] \
+     || ! printf '%s' "$door_url" | grep -Eq '^http://(127\.0\.0\.1|\[::1\]):[0-9]+/coord-mcp(/[^[:space:]]*)?$'; then
+    : > "$HDRFILE"
+    stdio_note STDIO_CREDENTIAL_UNUSABLE "the shim printed a door this script refuses for $cfg - non-loopback, not a digits-port http url, carrying userinfo, or provision-session; nothing was sent"
+    return 0
+  fi
+  # Verified for the reason stage_header gives: curl -H @<empty file> sends the
+  # request with NO credential, and reads as a dead door.
+  if [[ ! -s "$HDRFILE" ]]; then
+    stdio_note AUTH_HEADER_STAGING_FAILED "the shim wrote no header file under ${TMPDIR:-/tmp} - LOCAL fault, says nothing about coord or the credential named by $cfg"
+    return 0
+  fi
+  if session="$(caller_session_id)"; then
+    if ! { printf 'X-Coord-Caller-Session: %s\n' "$session" >> "$HDRFILE"; } 2>/dev/null; then
+      note_fail "could not stage the caller-session header under ${TMPDIR:-/tmp} (LOCAL fault)"
+      return 1
+    fi
+  fi
+  HDRPATH="$hdr_arg"
+  DOORS=$((DOORS + 1))
+  call_door "$door_url" || true
+  return 0
+}
 
 MAX_DOORS=10
 SEEN=""
@@ -1170,12 +1362,16 @@ print("Authorization" if authz else "X-Coord-Mcp-Proxy-Key")' < "$CFG" 2>/dev/nu
     KEYHDR="$(printf '%s\n' "$_triple" | sed -n '3p' | tr -d '\r')"
     [[ -n "$KEYHDR" ]] || KEYHDR="X-Coord-Mcp-Proxy-Key"
   fi
-  case "$URL" in *"/coord-mcp"*) ;; *) continue ;; esac
+  case "$URL" in
+    *"/coord-mcp"*) ;;
+    *) try_stdio_door "$CFG" || break; continue ;;
+  esac
   [[ -n "$KEY" ]] || continue
   # Expand BEFORE the (url, key) dedup below, so an env-ref config and its
   # literal twin naming the same nonce are one door, not two. The _for_url form
-  # reads the environment only for a strictly-loopback $URL (else the default),
-  # so no environment value is sent off-box even ahead of the loopback check.
+  # reads the environment only for 127.0.0.1 on this terminal's hosting-runner
+  # port ($QONTINUI_RUNNER_API_PORT; else the default), so no environment value
+  # is sent off-box, or to another runner, even ahead of the loopback check.
   if ! mcp_expand_env_ref_for_url KEY "$URL" "$KEY" 2>"$CURLERR"; then
     note_fail "$CFG: $(head -n 1 "$CURLERR" 2>/dev/null)"
     continue
@@ -1225,7 +1421,7 @@ done
 # loopback half of the cascade was tried and lost, when it never ran at all.
 # coord-revive.sh reports the same fact as its DOORS_PROBED count.
 if (( CANDIDATES == 0 )); then
-  note_fail "no proxy-shaped coord-mcp door found under $ROOT (loopback sweep probed 0 doors — set \$QONTINUI_ROOT, or no runner has written an .mcp.json here)"
+  note_fail "no proxy-shaped or stdio-shim coord-mcp door found under $ROOT (loopback sweep probed 0 doors — set \$QONTINUI_ROOT, or no runner has written an .mcp.json here)"
 fi
 
 # ----- 2) direct coord MCP with an acting-bearer token ------------------------

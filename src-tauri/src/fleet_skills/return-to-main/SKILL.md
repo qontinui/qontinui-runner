@@ -194,7 +194,7 @@ wrapper.
 | `CENSUS` empty | Step 4 registers and reconciles nothing and says so: every snapshot this run wrote is reported `retention gate NOT registered -- recovery-ref-census.sh missing`. |
 | `REAP` empty | Reap mode reports UNKNOWN, deletes nothing, and posts `work_abandoned: unknown: reap-restore-snapshot.sh missing`. |
 | `RUN_DIR` fell back to `mktemp -d` | Say so: the private bin, the per-pass logs and the evidence files are not durable. |
-| a helper resolved from the `scripts/` rung exits 2 with `canonical copy missing` | The rung copied an exec WRAPPER (it contains `exec bash "$_w_real"`), which means `RTM_SKILL_DIR` was substituted wrongly — the skill directory is where the real helper lives. Fix the placeholder and re-run Step 0 in a fresh run directory; do not sweep on a wrapper-only bin. |
+| a helper resolved from the `scripts/` rung prints `canonical copy missing` and exits 3 (`land-evidence.sh`, `classify-branch-state.sh`: their own UNKNOWN / INCOMPLETE, since their 2 is a decided NONE / MIXED) or 2 (the other wrappers) | The rung copied an exec WRAPPER (it contains `exec bash "$_w_real"`), which means `RTM_SKILL_DIR` was substituted wrongly — the skill directory is where the real helper lives. Fix the placeholder and re-run Step 0 in a fresh run directory; do not sweep on a wrapper-only bin. |
 
 Also confirm `RTM_WS` is the right directory: at least one `"$RTM_WS"/*/.git`
 must be a directory. If none is, the placeholder was substituted wrongly — stop

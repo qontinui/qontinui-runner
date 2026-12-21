@@ -386,10 +386,35 @@ export async function probeClaudeInPane(
 export type ResumeOutcome = "verified" | "failed";
 
 /**
- * ESC clears any partially-typed line in PSReadLine / readline before a
- * retry retype, so a half-landed first attempt can't corrupt the second.
+ * The keystrokes that clear a partially-typed line before a retry retype, so a
+ * half-landed first attempt (or terminal-query replies such as a DA1
+ * `ESC[?1;2c` that a just-exited CLI left in the shell's input) can't corrupt
+ * the second.
+ *
+ * PSReadLine (Windows) binds a bare ESC to RevertLine. GNU readline and zsh
+ * do NOT: there ESC is the META PREFIX, so it combines with the NEXT key
+ * typed — the `C` of `CLAUDE_…` became `M-C` (capitalize-word) and the retype
+ * ran as `LAUDE_CODE_RESUME_TOKEN_THRESHOLD=…` (reported 2026-10-08 on a Linux
+ * runner's restored panes, in the commit message of qontinui-runner#2088). On
+ * those shells Ctrl-E (end of line) then Ctrl-U
+ * (bash: discard to line start; zsh: kill the whole line) empties the buffer
+ * with no prefix state left behind. Pure + exported for unit tests.
+ *
+ * Keyed on the HOST OS, not the pane's shell: a Git Bash / WSL bash pane on a
+ * Windows runner still gets the bare ESC, and a REMOTE (ssh) pane gets the
+ * runner host's sequence whatever shell answers at the far end. Those cases
+ * are unchanged by this fix (they had the same bug before) and are narrower
+ * than the Linux/macOS default.
  */
-const CLEAR_LINE = "\x1b";
+export function clearLineSequence(isWindows: boolean): string {
+  return isWindows ? "\x1b" : "\x05\x15";
+}
+
+function platformIsWindows(): boolean {
+  // WebView2 (and Node's own navigator) report `Win32`; matched
+  // case-insensitively so a differently-cased runtime still counts.
+  return typeof navigator !== "undefined" && /^win/i.test(navigator.platform ?? "");
+}
 
 export interface TypeAndVerifyOptions extends HandshakeWaitOptions {
   /** Total attempts (initial type + retries). Spec: retry ONCE → 2. */
@@ -397,7 +422,16 @@ export interface TypeAndVerifyOptions extends HandshakeWaitOptions {
   /** Delay between typing and the first probe, and before a retry retype. */
   settleMs?: number;
   /**
-   * Injectable writer (tests); defaults to {@link writeWhenReady}.
+   * Whether the host is Windows, which picks the retry's line-clear
+   * ({@link clearLineSequence}). Defaults to the platform the runner runs on;
+   * injectable so tests do not depend on the box they run on.
+   */
+  isWindows?: boolean;
+  /**
+   * Injectable writer (tests); defaults to {@link writeWhenReady} declaring
+   * the `launch` source: every line this loop types — the resume command, a
+   * picker answer, a line clear — is the runner restoring a pane, never a
+   * person at the keyboard.
    *
    * Resolving a {@link TerminalWriteResult} is what lets this loop tell a
    * write that reached the PTY from one refused with `TERMINAL_EXITED` /
@@ -475,7 +509,9 @@ export async function typeResumeAndVerify(
   const {
     attempts = 2,
     settleMs = 500,
-    write = writeWhenReady,
+    isWindows = platformIsWindows(),
+    write = (refs: TerminalRefsMap, tab: string, text: string) =>
+      writeWhenReady(refs, tab, text, "launch"),
     pickerAnswer,
     onProbe,
     onWriteFailure,
@@ -538,7 +574,7 @@ export async function typeResumeAndVerify(
     }
     if (attempt > 1) {
       // Clear any half-typed line from the failed attempt, then retype.
-      void write(terminalRefs, tabId, CLEAR_LINE);
+      void write(terminalRefs, tabId, clearLineSequence(isWindows));
       await new Promise((r) => setTimeout(r, settleMs));
     }
     const refusal = await typeAndCheck(resumeCmd);

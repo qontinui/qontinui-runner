@@ -65,8 +65,10 @@ pub fn default_ts_scope() -> Option<Scope> {
 /// Pure core of [`default_ts_scope`] with the workspace root injected, so the
 /// layout rule is unit-testable against a synthetic tree instead of whatever
 /// this machine happens to resolve to. Same wrapper/core split as
-/// [`repo_dir`] / [`repo_dir_with`].
-fn default_ts_scope_in(root: Option<&Path>) -> Option<Scope> {
+/// [`repo_dir`] / [`repo_dir_with`]. `pub(crate)` so a live test can resolve
+/// the scope from [`crate::workspace_paths::workspace_root_readonly`] rather
+/// than through the settings door [`default_ts_scope`] uses.
+pub(crate) fn default_ts_scope_in(root: Option<&Path>) -> Option<Scope> {
     let tsconfig = root?.join(RUNNER_REPO_DIR).join("tsconfig.json");
     if tsconfig.exists() {
         Some(Scope::ts(&tsconfig))

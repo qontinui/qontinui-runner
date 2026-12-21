@@ -141,8 +141,8 @@ jobs:
   # wedge, not a saving.
   scope:
     name: Fast lane scope
-    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
-    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_STACKED_PR_FASTLANE || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_STACKED_PR_FASTLANE || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     # A checkout plus a git diff. 5 minutes is a floor, not a multiple: a
     # sub-minute job does not want a sub-minute cap, since network jitter on the
     # checkout alone would flake it. Same reasoning as ci.yml's `seam-gate`.
@@ -360,18 +360,19 @@ jobs:
 
   # Frontend arm. Mirrors ci.yml's standalone `frontend-tests` job — which is
   # green on main and deliberately clones no sibling repos, because the vitest
-  # suite imports @qontinui/* exclusively from npm — and adds the lint and
-  # typecheck steps ci.yml otherwise only runs inside its heavy `test` matrix.
-  # Neither addition needs a sibling checkout (tsconfig.json includes `src`
-  # only; its sole path alias is `@/* -> src/*`).
+  # suite imports @qontinui/* exclusively from npm. That job owns the Linux
+  # lint, effect-fixture, typecheck (`pnpm run build`) and vitest checks; this
+  # arm runs lint, typecheck and vitest. None needs a sibling checkout
+  # (tsconfig.json includes `src` only; its sole path alias is `@/* -> src/*`).
   frontend-fast:
     name: Fast lane - frontend (lint, typecheck, vitest)
     needs: scope
     if: needs.scope.outputs.frontend == 'true'
     runs-on: ubuntu-latest
-    # ci.yml's `frontend-tests` observes p50 1-2 min against a 15-min cap; three
-    # steps instead of one still lands well inside 10, and 10 keeps the lane's
-    # ceiling arithmetic honest.
+    # ci.yml's `frontend-tests` (lint, fixture, build, vitest on the light
+    # lane) measured job p50 249 s / p99 446 s over 2026-12-12..18, against
+    # its own 35-min cap; these three steps on a hosted VM still land well
+    # inside 10, and 10 keeps the lane's ceiling arithmetic honest.
     timeout-minutes: 10
 
     steps:
@@ -398,7 +399,7 @@ jobs:
         run: pnpm run lint
 
       # Cheap fail-fast on consumer-side camelCase / deny_unknown_fields drift
-      # from qontinui-schemas, same rationale as ci.yml's typecheck step.
+      # from qontinui-schemas (ci.yml gets the same `tsc` from `pnpm run build`).
       - name: Typecheck frontend code
         run: pnpm run typecheck
 

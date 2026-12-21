@@ -61,6 +61,11 @@ pub mod debug_graceful_exit;
 /// module docs for why the gate is load-bearing.
 #[cfg(debug_assertions)]
 pub mod debug_wedge;
+/// Debug-profile wire hold on a remote tab's source (plan
+/// `2026-09-26-a5-reattach-acceptance-has-no-drivable-trigger-so-have-offset-ships-unexercised`
+/// Phase 2). Present in every dev-profile runner; see the module docs.
+#[cfg(debug_assertions)]
+pub mod debug_wire_hold;
 pub mod decision_trail_api;
 pub mod development_intelligence;
 pub mod device_jwt_refresher;
@@ -81,6 +86,7 @@ pub mod extraction;
 pub mod file_browser;
 pub mod file_registry;
 pub mod findings_api;
+pub mod finished_close_door; // POST /terminals/{id}/graceful-exit — an on-demand pass of the wind-down executor's finished_close arm over one pane (plan 2026-10-01 overlord Phase 6)
 pub mod fleet_capacity_api;
 pub mod fleet_policy_poller;
 pub mod generation_rules_api;
@@ -110,6 +116,7 @@ pub mod models;
 pub mod monitors;
 pub mod observations_api;
 pub mod online_learning_api;
+pub mod operator_touches; // GET /operator-touches/idle-at-prompt — the idle_at_prompt touch keys this runner emitted (plan 2026-10-01 overlord Phase 4)
 pub mod orchestration_loop_api;
 pub mod orchestration_report;
 pub mod orchestration_run_api;

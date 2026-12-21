@@ -69,7 +69,7 @@
 
 # ── the graceful-exit primitive's callers — all refused `no_close_authority` on a live claude (R0a)
 session/wind_down_executor.rs | wind_down_exit | helper | wind_down_exit(
-session/wind_down_executor.rs | wind_down_one | product | the wind-down executor's ONE pane reach, for both arms — the drain arm and runner#2426's finished_close — through `TerminalManager::graceful_exit`; the finished_close arm presents a CloseAuthority minted from a guard Close, the drain arm presents none and is refused on a live claude
+session/wind_down_executor.rs | wind_down_one | product | the wind-down executor's ONE pane reach, for both arms — the drain arm and runner#2426's finished_close — through `TerminalManager::graceful_exit`; the finished_close arm presents a CloseAuthority minted from a guard Close, the drain arm presents none and is refused on a live claude; `POST /terminals/{id}/graceful-exit` (`close_one_now`, the finished_close arm over one pane) reaches the same close, on request
 mcp/steward.rs | stop_at_boundary | helper | stop_at_boundary(
 mcp/steward.rs | steward_stop_handler | agent | POST /steward/{kind}/stop: the default arm is the `TerminalManager::close` kill; `?at=boundary` is the graceful exit (`stop_at_boundary`), refused `no_close_authority` on a live claude
 mcp/debug_graceful_exit.rs | graceful_exit_door | helper | graceful_exit_door(
@@ -90,10 +90,13 @@ mcp/backend_relay.rs | terminal_gone_after_confirm | exempt | closes the coord r
 
 # ── the source side of a relay end (the `remote_terminal_end` frame)
 mcp/remote_terminal.rs | end | helper | client().end(
+commands/remote_end.rs | end_over_device_socket | helper | end_over_device_socket(
 commands/remote_end.rs | end_remote_session | helper | end_remote_session(
+commands/operator_remote_end.rs | end_as_operator | helper | end_as_operator(
+commands/operator_remote_end.rs | operator_remote_session_end | operator | the operator twin `operator_remote_session_end` (Phase 16 (c)): `RemoteSessionEndFlow` alone calls it; its end goes through the web backend's user-session path under the operator's Cognito token and arrives at the target stamped `origin: user_session`; absent from the invoke allowlist, the tauri proxy list and the observe tier
 commands/remote_end.rs | remote_session_end | webview | the plain `remote_session_end` Tauri command (the single-session end flow and the bulk "Close all finished"); its end arrives at the target as a `relay` end (`handle_terminal_end`), where a graceful end is refused `no_close_authority` on a live claude
 commands/remote_create.rs | terminal_create_remote | webview | the plain `terminal_create_remote` Tauri command: on an attach-stage failure it sends one forced `remote_terminal_end` under the create grant it just spent (`EndGrant::Create`), closing the orphan it spawned; it arrives at the target as a `relay` end (`end_under_create_grant`), refused unless the tombstone binds that terminal and nothing ever attached
-mcp/tauri_proxy.rs | dispatch | agent | POST /ui-bridge/tauri/invoke, which any local process reaches: its `terminal_close` arm (`tm.close`), its `remote_session_end` arm (`end_remote_session`, force passed through), and its `terminal_migrate_session_account` arm, which reaches the Migrator's closes in `terminal/respawn_liveness.rs` — `hand_off`, `retire` and `end_failed` (exempt), `abort_for_closed_old` and `drop` (product) through `run_session_migration` → `migrate_session_off_runtime`
+mcp/tauri_proxy.rs | dispatch | agent | POST /ui-bridge/tauri/invoke, which any local process reaches: its `terminal_close` arm (`tm.close`), its `remote_session_end` arm (`end_remote_session`, door HttpProxy: a graceful end only — `force: true` is refused `force_requires_operator` and nothing is sent), and its `terminal_migrate_session_account` arm, which reaches the Migrator's closes in `terminal/respawn_liveness.rs` — `hand_off`, `retire` and `end_failed` (exempt), `abort_for_closed_old` and `drop` (product) through `run_session_migration` → `migrate_session_off_runtime`
 
 # ── local closes
 commands/terminal.rs | terminal_close | webview | the plain `terminal_close` Tauri command — every webview close today, gestures included, until R0b-1's `operator_terminal_close` twin splits off the operator's
@@ -118,6 +121,7 @@ session/transport/pty.rs | close | helper | transport.close(
 session/transport/claude_cli.rs | close | helper | transport.close(
 session/mod.rs | close_by_id | helper | close_by_id(
 agent_runtime.rs | run_continuation_terminal | exempt | a never-started gate-continuation pane: closes its coord registry row after the start verdict saw no session start; an External row (terminal panes register external), so it reaches no terminal
+agent_runtime.rs | close_stalled_pane_blocking | exempt | a runner-spawned continuation pane (gate continuation or condition check) whose claude recorded no turn: the start verdict saw the PTY alive and output-quiet (no bytes produced for CONTINUATION_STALL_QUIET) with the pinned session's transcript KNOWN absent from the pinned account's projects dir past the start window (`StartTick::Stalled` — never on an UNKNOWN location, never on a pane still producing output), re-read just before the close by its only caller close_stalled_continuation_pane; it ends no session's work, and a transcript appearing across the close is reported as a started session, not retried
 agent_runtime.rs | run_condition_check_terminal | exempt | a never-started condition-check pane: closes its coord registry row after the start verdict saw no session start; External row — reaches no terminal
 commands/terminal/coord_wiring.rs | close_session | exempt | `SessionRegistry`'s `CoordExitTarget` arm: the ONE coord exit hook every terminal create door installs (Tauri command, invoke proxy, POST /terminals, steward start, backend spawn, relay remote create) and the boot sweep's holder-pane adoption closes the pane's coord registry row once the PTY has really exited — never on a handoff detach; External row — reaches no terminal
 commands/terminal/coord_wiring.rs | wire_coord_session_decided | exempt | closes the pane's coord registry row when its PTY exited between the create's liveness read and the bind's on-exit hook; External row — reaches no terminal

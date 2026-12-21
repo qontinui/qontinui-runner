@@ -47,6 +47,15 @@ USAGE
                       under a credential for the tenant PROVEN to own the
                       repo's origin.
   --json              one JSON document on stdout instead of the line report.
+                      Each `files[]` entry also carries `transient`: for an
+                      unknown, whether its reason is TRANSIENT (true: a fact
+                      about this device or this moment, so a later run may
+                      answer) or DURABLE (false: a fact about the repository
+                      or the change); false for the other two verdicts. Read
+                      off UNKNOWN_REASONS, the one classification of every
+                      unknown reason; null only for a reason it does not
+                      classify, which a reader must never default to either
+                      arm (the suite's registry section fails on one).
 
 VERDICTS -- one per changed path
   non_executable  proven: the change cannot alter what the repo does.
@@ -545,6 +554,115 @@ except ImportError as _exc:  # a broken install: lib/ did not travel with the sk
 EXIT_OK, EXIT_EXECUTABLE, EXIT_UNKNOWN, EXIT_USAGE = 0, 4, 5, 2
 
 NON_EXECUTABLE, EXECUTABLE, UNKNOWN = "non_executable", "executable", "unknown"
+
+#: Every reason an `unknown` verdict can carry, by prefix, and its class: True
+#: is TRANSIENT, False is DURABLE. This is the ONE place that vocabulary is
+#: classified (plan
+#: 2026-11-27-followup-sweep-skill-defects-found-reviewing-its-runner-carry,
+#: Phase 1 step 1). `--json` carries the class per file as `transient`, and the
+#: follow-up sweep acts on it through `followup-sweep-select.py --attempt`: a
+#: transient unknown leaves the follow-up for a later sweep to try again, a
+#: durable one classifies it out of every later sweep.
+#:   TRANSIENT: a fact about this device or this moment. That covers coord's
+#:     answer, the grammar pack installed here, a code_paths oracle that could
+#:     not be read or is not declared, attribute files on this machine only,
+#:     the working tree, this interpreter's parser, and the checker's own fault
+#:     paths. Another run, later or elsewhere, may answer.
+#:   DURABLE: a fact about the repository or the change. No re-run changes it.
+#: A key ending in `:` or `_` is a FAMILY and matches every reason that starts
+#: with it; any other key matches only itself; the longest matching key wins.
+#: A reason no key matches is UNCLASSIFIED: `unknown_is_transient` answers
+#: None and `--json` says `"transient": null`, never either arm by default.
+#: exec-equivalence-test.sh's `registry` section scans every unknown mint site
+#: in this file and fails on a reason prefix no key classifies, and on a key no
+#: mint site reaches. Two choices that are not the obvious reading:
+#: `doctest_rule_unparseable` is TRANSIENT because the client-side `>>>` rule
+#: runs only after coord's proof has accepted the source, so this interpreter's
+#: `ast` failing on it is a fact about this interpreter, such as an older
+#: grammar. `local_attributes_source:` is TRANSIENT because those files are this
+#: machine's, never the commit's. `code_paths_wild:` and
+#: `code_paths_oracle_incomplete` are DURABLE although they come from the
+#: oracle: CodePaths.classify mints both from the served globs and the
+#: repository's own names, so every run on every device gives the same answer
+#: while `code_paths.state` reads `declared`, and no health block stops the
+#: repo. Classed transient, such a follow-up would be attempted and reverted on
+#: every sweep. `code_paths_undeclared` stays TRANSIENT because the
+#: `code_paths.state` stop catches it, and `code_paths_unreadable:` because it
+#: is a fact about the moment.
+UNKNOWN_REASONS = {
+    # coord's Python proof could not be asked, or did not answer usably
+    "no_coord_credential:": True,
+    "coord_unreachable:": True,
+    "coord_http_": True,
+    "coord_bad_answer": True,
+    # the grammar pack on this device (TreeSitter.load), and one parse of it
+    "tree_sitter_pack_missing:": True,
+    "tree_sitter_pack_unreadable:": True,
+    "tree_sitter_pack_version:": True,
+    "tree_sitter_pack_import_failed:": True,
+    "grammar_missing:": True,
+    "tree_sitter_failed:": True,
+    # the code_paths oracle coord serves could not be read, or is not declared
+    "code_paths_unreadable:": True,
+    "code_paths_undeclared": True,
+    # attribute files on this machine, which no diff shows
+    "local_attributes_source:": True,
+    # the working tree's head side could not be rebuilt
+    "worktree_reconstruction_failed": True,
+    # this interpreter's `ast` could not read what coord's proof accepted
+    "doctest_rule_unparseable": True,
+    # the checker's own fault paths: a fixed checker answers
+    "not evaluated": True,
+    "rust_doc_parent_module_unread": True,
+    # DURABLE: the Python side itself
+    "python_side_over_1MiB": False,
+    "python_side_not_utf8": False,
+    # DURABLE: the declared globs against the repository's names (CodePaths.classify)
+    "code_paths_oracle_incomplete": False,
+    "code_paths_wild:": False,
+    # DURABLE: the pinned grammar parses neither side
+    "parse_error_both": False,
+    # DURABLE: what the repository holds outside code_paths
+    "symlink_outside_code_paths": False,
+    "submodule_outside_code_paths": False,
+    "doctest_marker_in_text:": False,
+    # DURABLE: a file type inside code_paths with no grammar
+    "inside_code_paths:no_grammar:": False,
+    # DURABLE: the committed git attributes, or a change to them
+    "attributes_source_changed:": False,
+    "checkout_attribute:": False,
+    "checkout_attribute_differs:": False,
+    # DURABLE: the repository's names (apply_fold_twins, wild_kind)
+    "fold_twin:": False,
+    "fold_twin_dir:": False,
+    "unassigned_codepoint:": False,
+    "undecodable:": False,
+    "short_name:": False,
+    # DURABLE: what reads the file (apply_symlink_aliases, apply_rust_includes)
+    "aliased_by_symlink:": False,
+    "included_by_rust_opaque:": False,
+    "compile_time_reader:": False,
+}
+UNKNOWN_FAMILY_ENDS = (":", "_")
+
+
+def unknown_reason_key(reason: str) -> Optional[str]:
+    """The UNKNOWN_REASONS key that classifies `reason`, or None: the longest
+    key that is the reason itself, or a family (ending in `:` or `_`) the
+    reason starts with."""
+    best = None
+    for key in UNKNOWN_REASONS:
+        if reason == key or (key.endswith(UNKNOWN_FAMILY_ENDS) and reason.startswith(key)):
+            if best is None or len(key) > len(best):
+                best = key
+    return best
+
+
+def unknown_is_transient(reason: str) -> Optional[bool]:
+    """True when an unknown with this reason is TRANSIENT, False when it is
+    DURABLE, None when UNKNOWN_REASONS does not classify it."""
+    key = unknown_reason_key(reason)
+    return None if key is None else UNKNOWN_REASONS[key]
 
 #: The pinned grammar pack. 0.13.0 BUNDLES its grammars in the wheel; the 1.x
 #: line downloads grammar libraries at first use, which would make a verifier
@@ -5659,6 +5777,7 @@ def run(argv: list) -> tuple:
         "base": base_sha,
         "head": head_sha or "WORKTREE",
         "files": [{"path": c.path, "status": c.status, "verdict": c.verdict, "reason": c.reason,
+                   "transient": unknown_is_transient(c.reason) if c.verdict == UNKNOWN else False,
                    "arm": c.arm, "language": c.lang} for c in changes],
         "counts": counts,
         "code_paths": {"source": cp.source, "state": cp.state, "globs": cp.globs,

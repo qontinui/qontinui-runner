@@ -153,11 +153,23 @@ const _: () = assert!(BURST_WINDOW.as_secs() <= HANDOFF_WINDOW.as_secs());
 /// `WeightedRandom`, the default); falls back to first-non-cooled
 /// (cold start), then to the soonest-to-expire cooldown when every account is
 /// rate-limited. Full key: the module doc.
-pub fn pick_best_account() {
+///
+/// Returns the dir it chose — THIS caller's pick, which a spawn carries as
+/// [`AccountChoice::Picked`](super::config::AccountChoice::Picked) into
+/// [`get_effective_config_dir_for`](super::config::get_effective_config_dir_for)
+/// instead of reading `RESOLVED_CONFIG_DIR` back. The global is still written
+/// for the display and status readers that want "the latest pick", but under
+/// `WeightedRandom` a concurrent sibling's pick can overwrite it between this
+/// pick and any later read, so a spawn must never take its account from there.
+///
+/// Returns `None`, publishing nothing, when a model gateway is declared, the
+/// effective mode is `Manual`, no dirs are configured, or no account is
+/// credential-valid.
+pub fn pick_best_account() -> Option<String> {
     // Subscription accounts are off while a model gateway is declared: there
     // is nothing to pick between (`crate::model_gateway`).
     if crate::model_gateway::gateway_declared() {
-        return;
+        return None;
     }
     // The EFFECTIVE mode — the local roster/settings mode resolved against the
     // fleet's `account_selection_mode` policy and this machine's pin — never
@@ -166,12 +178,12 @@ pub fn pick_best_account() {
     // cannot rotate under one mode while the spawn honours another.
     let mode = crate::claude_accounts::effective_selection_mode();
     if mode == AccountSelectionMode::Manual {
-        return;
+        return None;
     }
 
     let config_dirs = settings::get_claude_config_dirs();
     if config_dirs.is_empty() {
-        return;
+        return None;
     }
 
     let chosen = match mode {
@@ -214,13 +226,25 @@ pub fn pick_best_account() {
         AccountSelectionMode::Manual => unreachable!("returned above"),
     };
 
-    if let Some(dir) = chosen {
-        let current = super::config::get_resolved_config_dir();
-        if current.as_deref() != Some(dir.as_str()) {
-            info!("pick_best_account: selecting '{}'", short_label(&dir));
-            super::config::set_resolved_config_dir(Some(dir));
-        }
-    }
+    publish_pick(chosen)
+}
+
+/// Publish one pick to `RESOLVED_CONFIG_DIR` and hand the SAME value back to
+/// the caller — the seam that makes "the returned value is the published
+/// value" true by construction rather than by a second read of the global.
+///
+/// Logs every pick, naming the dir it returns. It used to log only when the
+/// pick differed from the global, so under `WeightedRandom` a repeated draw
+/// was silent and a spread count taken from the log undercounted.
+fn publish_pick(chosen: Option<String>) -> Option<String> {
+    let dir = chosen?;
+    info!(
+        config_dir = %dir,
+        "pick_best_account: selecting '{}'",
+        short_label(&dir)
+    );
+    super::config::set_resolved_config_dir(Some(dir.clone()));
+    Some(dir)
 }
 
 /// Pure selection core, parameterised over the cooldown/usage/expiry lookups
@@ -393,7 +417,11 @@ fn pick_from_highest_expected<'a>(
 /// therefore runs over [`spread_pool`]: the usable targets with fewer than
 /// [`BURST_CAP`] handoffs inside [`BURST_WINDOW`], or, once every usable
 /// target is at the cap, the least-loaded ones — so a burst round-robins
-/// rather than strands. Traffic under the cap is unaffected.
+/// rather than strands. Traffic under the cap is unaffected. When the pool
+/// holds no under-pace account, the fallback ranking below orders it by
+/// `usage_rank` (how far over its pace each account runs), so the account
+/// furthest over pace is the last RANKED one a burst reaches; an account
+/// with no fresh usage sample is reached only after every ranked one.
 pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
     let all_dirs: Vec<String> = settings::get_claude_config_dirs()
         .into_iter()
@@ -404,28 +432,31 @@ pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
     let now = Instant::now();
     prune_handoffs(&mut ledger, now);
     let loads = burst_loads(&ledger, now);
-    let config_dirs = spread_pool(
-        &all_dirs,
-        |d| {
+    // One usability read per dir, shared by the spreading, the under-pace
+    // pick and the fallback ranking.
+    let usable: std::collections::HashSet<&str> = all_dirs
+        .iter()
+        .map(String::as_str)
+        .filter(|d| {
             super::oauth_refresh::has_valid_credentials(d)
                 && !super::config::is_account_cooled_down(d)
                 && !super::config::account_known_exhausted(d)
-        },
+        })
+        .collect();
+    let config_dirs = spread_pool(
+        &all_dirs,
+        |d| usable.contains(d),
         |d| loads.get(d).copied().unwrap_or(0),
         BURST_CAP,
     );
-    if config_dirs.len() < all_dirs.len() {
+    if !usable.is_empty() && config_dirs.len() < usable.len() {
         info!(
             pool = config_dirs.len(),
-            roster = all_dirs.len(),
+            usable = usable.len(),
             "pick_migration_target: burst spreading narrowed the target pool"
         );
     }
-    let under = under_pace_candidates(&config_dirs, |d| {
-        super::oauth_refresh::has_valid_credentials(d)
-            && !super::config::is_account_cooled_down(d)
-            && !super::config::account_known_exhausted(d)
-    });
+    let under = under_pace_candidates(&config_dirs, |d| usable.contains(d));
     let chosen = choose_handoff_target(
         crate::claude_accounts::effective_selection_mode(),
         &under,
@@ -433,12 +464,15 @@ pub fn pick_migration_target(exclude_dir: &str) -> Option<String> {
         rand::random::<f64>(),
     )
     .or_else(|| {
+        // Rank over the same usability read the pool was built from: a
+        // re-read here could find every pool member flipped unusable and
+        // refuse while capped usable targets outside the pool remain.
         pick_target_from(
             &config_dirs,
-            |d| super::oauth_refresh::has_valid_credentials(d),
-            |d| super::config::is_account_cooled_down(d),
-            |d| super::config::usage_rank(d),
-            |d| super::config::account_known_exhausted(d),
+            |d| usable.contains(d),
+            |_| false,
+            super::config::usage_rank,
+            |_| false,
         )
     });
     if let Some(dir) = &chosen {
@@ -865,6 +899,30 @@ mod tests {
             .collect()
     }
 
+    /// What `pick_best_account` returns IS what it published: a spawn carrying
+    /// the returned value as `AccountChoice::Picked` holds exactly the account
+    /// the display readers see as "the latest pick" at that instant. A pick of
+    /// nothing returns nothing and leaves the global untouched.
+    #[test]
+    fn the_returned_pick_is_the_published_pick() {
+        let _fleet = crate::mcp::fleet_policy_poller::pin_account_selection_for_test(None);
+        let _restore = super::super::config::ResolvedConfigDirRestore::capture();
+        let earlier = "/qontinui-test/publish-pick/earlier".to_string();
+        let drawn = "/qontinui-test/publish-pick/drawn".to_string();
+        super::super::config::set_resolved_config_dir(Some(earlier));
+
+        let returned = publish_pick(Some(drawn.clone()));
+        assert_eq!(returned, Some(drawn));
+        assert_eq!(returned, super::super::config::get_resolved_config_dir());
+
+        assert_eq!(publish_pick(None), None);
+        assert_eq!(
+            super::super::config::get_resolved_config_dir(),
+            returned,
+            "a pick of nothing publishes nothing"
+        );
+    }
+
     #[test]
     fn alternating_pick_follows_the_one_two_one_three_sequence() {
         let cands = ranked_under_pace(&[
@@ -1021,8 +1079,13 @@ mod tests {
             picks.push(pick);
         }
         let count = |d: &str| picks.iter().filter(|p| *p == d).count();
-        // The first 3 * 4 picks fill every target to the cap, ben first.
-        assert_eq!(&picks[..3], &dirs(&["ben", "ben", "ben"])[..]);
+        // The first 3 * 4 picks fill every target to the cap, ben first,
+        // then each other target in roster order.
+        let mut fill = Vec::new();
+        for d in ["ben", "lukas", "paktis", "iris"] {
+            fill.extend(std::iter::repeat(d.to_string()).take(BURST_CAP));
+        }
+        assert_eq!(&picks[..12], &fill[..]);
         for d in ["ben", "lukas", "paktis", "iris"] {
             assert_eq!(count(d), 5, "{d} got {}", count(d));
         }

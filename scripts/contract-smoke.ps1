@@ -13,6 +13,10 @@
 #       /control/component/:id -- mounts its own `settings-panel` fixture via
 #       activate-tab and FAILS (never SKIPs) when the annotation is absent
 #   3.  /control/element/:id/expect returns 422 on timeout
+#   5.  /control/batch-execute runs a `componentAction` step instead of
+#       answering "Unknown step type", and refuses one that carries a `tabId`
+#       of its own (read from the step's own answer: the route answers 200 for
+#       a batch that ran, so its status cannot say)
 #
 # Two launch modes:
 #
@@ -143,6 +147,16 @@ if (-not (Test-Path $InstalledRunnerLib)) {
 }
 . $InstalledRunnerLib
 
+# ConvertFrom-ParityProcStat: the /proc/<pid>/stat parser Stop-ProcessTree uses
+# on Linux, shared with published-parity.ps1 so both harnesses read the process
+# table the same way.
+$ParityDiffLib = Join-Path $PSScriptRoot "lib/parity-diff.ps1"
+if (-not (Test-Path $ParityDiffLib)) {
+    Write-Host "ERROR: missing $ParityDiffLib -- contract-smoke cannot walk the Linux process table." -ForegroundColor Red
+    exit 1
+}
+. $ParityDiffLib
+
 # ---------------------------------------------------------------------------
 # Resolve the exe under test, BEFORE anything boots.
 #   -UseInstalledExe : locate the published install (never a fallback).
@@ -157,6 +171,10 @@ if ($UseInstalledExe) {
     }
     try {
         $DirectExe = Find-InstalledRunnerExe -InstallRoot $InstallRoot
+        # On Linux an unpacked AppImage is LAUNCHED through its AppRun, the way
+        # a user's launch is; the located binary is still the one the guard
+        # checked (lib/installed-runner.ps1 Get-PublishedLinuxLaunchPath).
+        if ($IsLinux) { $DirectExe = Get-PublishedLinuxLaunchPath -BinaryPath $DirectExe }
     } catch {
         Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
         exit 1
@@ -289,6 +307,11 @@ $SKIP_ROUTES = @{
 # longer declares -- is refused before any probe, -DryRun included.
 # ---------------------------------------------------------------------------
 $SDK_AHEAD_ROUTES = @{
+    # ui-bridge 0.57.0 declares element/component capture; the runner has not
+    # wired either handler. Mirrors sdk_only_baseline in
+    # src-tauri/src/mcp/ui_bridge/mod.rs. Delete both when the handlers land.
+    "GET /control/element/:id/capture"       = "SDK declares it (0.57.0); the runner has not wired the handler"
+    "GET /control/component/:id/capture"     = "SDK declares it (0.57.0); the runner has not wired the handler"
 }
 
 # ---------------------------------------------------------------------------
@@ -354,7 +377,6 @@ if ($Profile -eq "ci") {
 $BODY_FIXTURES = @{
     "POST /control/element/:id/action"        = '{"action":"click"}'
     "POST /control/element/:id/expect"        = '{"state":"visible","timeoutMs":200,"pollMs":50}'
-    "POST /control/actions/batch"             = '{"actions":[]}'
     "POST /control/elements/rank"             = '{"ids":[]}'
     "POST /control/component/:id/action/:actionId" = '{}'
     "POST /control/find"                      = '{"query":"smoke"}'
@@ -388,9 +410,14 @@ $BODY_FIXTURES = @{
     "POST /control/error-baselines/capture"   = '{"name":"smoke"}'
     "POST /control/error-baselines/compare"   = '{"name":"smoke"}'
     "POST /design/element/:id/state-styles"   = '{"states":[]}'
-    "POST /design/responsive"                 = '{"viewports":[]}'
+    # `{}` takes the default viewports. An empty `viewports` list is refused by
+    # ui-bridge's shared design runtime with INVALID_REQUEST (HTTP 400), so it
+    # would probe only the refusal.
+    "POST /design/responsive"                 = '{}'
     "POST /control/viewport-constraints"      = '{"width":1024,"height":768}'
     "POST /design/style-guide/load"           = '{"guide":{}}'
+    "POST /design/style-guide/infer"          = '{}'
+    "POST /design/tokens/drift"               = '{"customProperties":{"--smoke":"1px"}}'
     "POST /control/fill"                      = '{"fields":{}}'
     "POST /control/forms/diff"                = '{}'
     "POST /control/clipboard"                 = '{"text":"smoke"}'
@@ -410,7 +437,14 @@ $BODY_FIXTURES = @{
     # into something this probe can see at all. The step itself fails --
     # `dummy-id` is not registered -- and the handler still answers 200, which
     # is the pass condition here.
-    "POST /control/batch-execute"             = '{"actions":[{"type":"action","elementId":"dummy-id","action":"click"}]}'
+    #
+    # A `componentAction` step rides in the same body, after the element step,
+    # which is why `stop_on_error` is false: the dummy element's failure must not
+    # end the loop before the second step runs. The twin answered that step
+    # `Unknown step type: componentAction` INSIDE a 200, so this status-only walk
+    # could not tell a recognised step from an unrecognised one; Probe 5 below
+    # reads the step's own answer.
+    "POST /control/batch-execute"             = '{"actions":[{"type":"action","elementId":"dummy-id","action":"click"},{"type":"componentAction","componentId":"dummy-component","actionId":"dummy-action"}],"stop_on_error":false}'
     "POST /control/page/click-by-text"        = '{"text":"smoke"}'
     "POST /control/page/click-by-selector"    = '{"selector":"#smoke"}'
     "POST /control/page/type-into"            = '{"selector":"#smoke","text":"x"}'
@@ -642,6 +676,12 @@ function Start-DirectRunner {
     New-Item -ItemType Directory -Force -Path $configDir  | Out-Null
     New-Item -ItemType Directory -Force -Path $webviewDir | Out-Null
     New-Item -ItemType Directory -Force -Path $logDir     | Out-Null
+    # Per-leg embedded-PostgreSQL root: without it the runner provisions or
+    # ATTACHES to the machine-shared cluster under dirs::data_local_dir(), and a
+    # second leg on the same box would read the first leg's database --
+    # published-parity.ps1's Start-ParityRunner records the measured incident.
+    $pgDir = Join-Path $tmpRoot "embedded-pg"
+    New-Item -ItemType Directory -Force -Path $pgDir      | Out-Null
 
     # Capture the runner's own stdout/stderr so an early hard-exit isn't a
     # black box. Start-Process needs distinct files for each stream.
@@ -672,6 +712,19 @@ function Start-DirectRunner {
         # log lands in %LOCALAPPDATA%\qontinui-runner\dev-logs -- outside the
         # temp dir we dump on failure -- so the crash cause stays invisible.
         "QONTINUI_RUNNER_LOG_DIR"     = $logDir
+        "QONTINUI_EMBEDDED_PG_DIR"    = $pgDir
+    }
+    # WEBVIEW2_USER_DATA_FOLDER isolates nothing on Linux: WebKitGTK and every
+    # dirs::data_local_dir()/cache_dir()/config_dir() path resolve under XDG, so
+    # each leg gets its own data, cache and config homes there. (config_dir()
+    # call sites such as claude_accounts.rs ignore QONTINUI_CONFIG_DIR.)
+    if ($IsLinux) {
+        $toSet["XDG_CONFIG_HOME"] = (Join-Path $tmpRoot "xdg-config")
+        New-Item -ItemType Directory -Force -Path $toSet["XDG_CONFIG_HOME"] | Out-Null
+        $toSet["XDG_DATA_HOME"] = (Join-Path $tmpRoot "xdg-data")
+        $toSet["XDG_CACHE_HOME"] = (Join-Path $tmpRoot "xdg-cache")
+        New-Item -ItemType Directory -Force -Path $toSet["XDG_DATA_HOME"]  | Out-Null
+        New-Item -ItemType Directory -Force -Path $toSet["XDG_CACHE_HOME"] | Out-Null
     }
     foreach ($k in $toSet.Keys) {
         $prev[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process")
@@ -717,6 +770,11 @@ function Start-DirectRunner {
 # processes and embedded CLI outlive the run and keep the temp WebView2 profile
 # locked. We therefore walk Win32_Process.ParentProcessId ourselves.
 #
+# On Linux the same four fields come from /proc/<pid>/stat
+# (ConvertFrom-ParityProcStat, lib/parity-diff.ps1), with the kernel's starttime
+# standing in for CreationDate. WebKitGTK spawns its web and network processes
+# as children of the runner, so the downward walk is needed there too.
+#
 # The walk is strictly DOWNWARD from $RootPid -- it can never climb to an
 # ancestor, which is why this does not use a tree-kill flag (`taskkill /T`):
 # on this box a mis-aimed tree kill would take out live editor/agent sessions.
@@ -727,8 +785,22 @@ function Start-DirectRunner {
 function Stop-ProcessTree {
     param([int]$RootPid)
 
-    $all = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop |
-        Select-Object ProcessId, ParentProcessId, Name, CreationDate)
+    if ($IsLinux) {
+        $all = @(Get-ChildItem -LiteralPath '/proc' -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+$' } |
+            ForEach-Object {
+                $line = Get-Content -LiteralPath (Join-Path $_.FullName 'stat') -Raw -ErrorAction SilentlyContinue
+                ConvertFrom-ParityProcStat -Line $line
+            } |
+            Where-Object { $null -ne $_ })
+        if ($all.Count -eq 0) {
+            Write-Host "  WARNING: read no processes from /proc -- stopping only the root pid $RootPid; its children were NOT walked."
+            try { Stop-Process -Id $RootPid -Force -ErrorAction Stop; return 1 } catch { return 0 }
+        }
+    } else {
+        $all = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop |
+            Select-Object ProcessId, ParentProcessId, Name, CreationDate)
+    }
 
     $root = $all | Where-Object { $_.ProcessId -eq $RootPid } | Select-Object -First 1
     if (-not $root) { return 0 }
@@ -996,8 +1068,13 @@ if ($DirectExe) {
         Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
         # Stop the process FIRST so its redirected stdout/stderr handles are
         # released and fully flushed before we read them back.
+        # The whole tree, not just the root: an orphaned WebView/WebKit child
+        # would otherwise outlive this leg into the next one.
         if ($directRunner.Process -and -not $directRunner.Process.HasExited) {
-            try { Stop-Process -Id $directRunner.Process.Id -Force -ErrorAction SilentlyContinue } catch { }
+            try { $null = Stop-ProcessTree -RootPid $directRunner.Process.Id } catch {
+                # The table read failed: never kill LESS than the root.
+                try { Stop-Process -Id $directRunner.Process.Id -Force -ErrorAction SilentlyContinue } catch { }
+            }
         }
         # Dump captured output + any panic/log files so the failure (early-exit
         # OR ready-timeout) is diagnosable in CI logs instead of a bare
@@ -1508,6 +1585,85 @@ try {
         }
     } catch {
         Record "FAIL" "POST" "/vision/capture (shape)" "exception: $($_.Exception.Message)"
+        $exitCode = 1
+    }
+
+    # Probe 5: /control/batch-execute understands a `componentAction` step.
+    # The route answers 200 for a batch that RAN, whatever its steps said, so the
+    # route walk above is green whether or not the step is understood: the twin's
+    # `unknown =>` arm used to answer it `Unknown step type: componentAction`
+    # inside that same 200, which contradicts ui-bridge core's `controlBatch`
+    # (one body has to work on either surface). This probe reads each STEP's own
+    # answer out of the body. Three steps, `stop_on_error` false so all run:
+    #   [0] names a component that is not registered. It must FAIL, because there
+    #       is nothing to run, but with a dispatch or component refusal, never
+    #       with the grammar's "Unknown step type", and its result is the arm's
+    #       own: `type: componentAction` (the `unknown =>` arm sets no `type`).
+    #   [1] names no component. The twin refuses it before dispatching anything,
+    #       as that step, with ui-bridge core's code `UB-VALIDATION-ERROR` and
+    #       `failureDetails.errorCode` INVALID_REQUEST -- an answer that exists
+    #       only if the arm itself ran.
+    #   [2] carries a `tabId` of its own. A step runs in the tab its batch was
+    #       sent to, so the twin refuses it the same way -- as that step, never
+    #       run -- and names the key. Dropping the key instead would run the
+    #       action in the batch's own tab and report success.
+    $stepProbeName = "/control/batch-execute (componentAction step)"
+    try {
+        $body = '{"actions":[{"type":"componentAction","componentId":"smoke-no-such-component","actionId":"smoke-no-such-action"},{"type":"componentAction","actionId":"smoke-no-such-action"},{"type":"componentAction","componentId":"smoke-no-such-component","actionId":"smoke-no-such-action","tabId":"smoke-tab"}],"stop_on_error":false}'
+        # 30s: the unregistered component is dispatched to the webview, and an
+        # unanswered dispatch waits out the UI Bridge IPC timeout (10s by default).
+        $batchRes = Invoke-Probe -Method "POST" -Url "$runnerBase/control/batch-execute" -Body $body -TimeoutSec 30
+        if ($batchRes[0] -eq 404) {
+            Record "FAIL" "POST" $stepProbeName "404 -- route not registered"
+            $exitCode = 1
+        } elseif ($batchRes[0] -ne 200) {
+            Record "FAIL" "POST" $stepProbeName "$($batchRes[0]) -- expected 200 (a batch that ran)"
+            $exitCode = 1
+        } else {
+            $obj = $batchRes[1] | ConvertFrom-Json
+            $stepResults = @($obj.data.results)
+            $errs = @()
+            if ($stepResults.Count -ne 3) {
+                $errs += "expected 3 step results, got $($stepResults.Count)"
+            } else {
+                foreach ($i in 0..2) {
+                    if ("$($stepResults[$i].error)" -match 'Unknown step type') {
+                        $errs += "step $i answered '$($stepResults[$i].error)' -- the twin does not know the step"
+                    }
+                }
+                if ("$($stepResults[0].type)" -ne 'componentAction') {
+                    $errs += "step 0 carried type '$($stepResults[0].type)', expected componentAction (the arm's own result)"
+                }
+                $nameless = $stepResults[1]
+                if ($nameless.success -ne $false) {
+                    $errs += "step 1 (no componentId) reported success=$($nameless.success), expected false"
+                } elseif ("$($nameless.code)" -ne 'UB-VALIDATION-ERROR') {
+                    $errs += "step 1 (no componentId) was not refused with code UB-VALIDATION-ERROR: code='$($nameless.code)' error='$($nameless.error)'"
+                } elseif ("$($nameless.data.failureDetails.errorCode)" -ne 'INVALID_REQUEST') {
+                    $errs += "step 1 (no componentId) answered failureDetails.errorCode '$($nameless.data.failureDetails.errorCode)', expected INVALID_REQUEST"
+                } elseif ("$($nameless.error)" -notmatch '"componentId" is missing') {
+                    $errs += "step 1 (no componentId) did not say which id is missing: '$($nameless.error)'"
+                }
+                $tabbed = $stepResults[2]
+                if ($tabbed.success -ne $false) {
+                    $errs += "step 2 (a tabId of its own) reported success=$($tabbed.success), expected false"
+                } elseif ("$($tabbed.code)" -ne 'UB-VALIDATION-ERROR') {
+                    $errs += "step 2 (a tabId of its own) was not refused with code UB-VALIDATION-ERROR: code='$($tabbed.code)' error='$($tabbed.error)'"
+                } elseif ("$($tabbed.data.failureDetails.errorCode)" -ne 'INVALID_REQUEST') {
+                    $errs += "step 2 (a tabId of its own) answered failureDetails.errorCode '$($tabbed.data.failureDetails.errorCode)', expected INVALID_REQUEST"
+                } elseif ("$($tabbed.error)" -notmatch '"tabId" is not accepted on a componentAction step: a step runs in the tab its batch was sent to') {
+                    $errs += "step 2 (a tabId of its own) did not name the key it refuses: '$($tabbed.error)'"
+                }
+            }
+            if ($errs.Count -gt 0) {
+                Record "FAIL" "POST" $stepProbeName ($errs -join "; ")
+                $exitCode = 1
+            } else {
+                Record "PASS" "POST" $stepProbeName "step recognised: unregistered component -> '$($stepResults[0].error)'; nameless step and tabId step refused (UB-VALIDATION-ERROR)"
+            }
+        }
+    } catch {
+        Record "FAIL" "POST" $stepProbeName "exception: $($_.Exception.Message)"
         $exitCode = 1
     }
 } catch {

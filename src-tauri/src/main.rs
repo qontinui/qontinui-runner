@@ -76,6 +76,7 @@ mod capability_manifest;
 mod check_executor;
 mod check_generation;
 mod ci_node;
+mod claim_auth; // Which credential a coord claim write presents (plan 2026-10-15-main-merge-claims-are-takeable-by-any-caller Phase 4a)
 mod claude_accounts;
 mod claude_cli_spawn;
 mod claude_cli_update;
@@ -139,6 +140,9 @@ mod runner_close_sites;
 mod runner_spawn_sites;
 #[cfg(test)]
 mod spawn_key_guard;
+// The runner upgrades itself: preflight, executor, rollback guard, probation
+// (plan 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, Phase 5).
+mod runner_upgrade;
 // `embedded_pg` lives in the LIB crate as of P4 (lib-side consumers need it).
 // Re-bound here as `pub(crate)` so every existing `crate::embedded_pg::...`
 // path in this binary - including mcp_api.rs's /health reporting - keeps
@@ -266,8 +270,18 @@ mod provision_exclude;
 mod provision_guard;
 mod rag;
 mod recording;
+// The coord recurring-agent reconciler (plan
+// 2026-10-29-recurring-agents-declared-in-coord-reconciled-by-runner Phase 4b),
+// started beside the scheduler on the primary runner only.
+mod recurring_agent_reconciler;
 mod reflection;
 mod regression_api;
+/// Renderer-memory self-watchdog (plan
+/// `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`, Phase 1 + the
+/// Phase 3.1 producer): samples the WebView2 subtree's working set, self-heals
+/// through `webview_recovery`'s pong-verified ladder before a hard OOM, and
+/// publishes the memory/reload telemetry the device heartbeat reports.
+mod renderer_watchdog;
 mod repo_detection;
 /// Spawn-time resource gate (plan
 /// `2026-08-07-runner-resource-guard-and-session-protection` §Part D). Top-level
@@ -283,6 +297,7 @@ mod safe_lock;
 mod saved_api_requests;
 mod scenarios;
 mod scheduler;
+mod scheduler_command;
 mod scheduler_limit_relaunch;
 mod scheduler_probe;
 mod scheduler_remote_agent;
@@ -293,6 +308,7 @@ mod schema_registry;
 mod screen;
 mod sd_notify; // Plan 2026-10-19 ci-node Phase 2b — systemd READY/WATCHDOG, readiness-gated
 mod sdk_features;
+mod shutdown_signals; // SIGTERM/SIGHUP run the graceful quit (clean marker + request_force_close) off a self-pipe watcher; a kernel alarm backstop keeps a wedged runner dying
 pub(crate) use qontinui_runner_lib::secure_storage;
 mod security;
 mod semantic_conventions;
@@ -366,6 +382,7 @@ mod ui_bridge_plugin;
 mod ui_error;
 mod ui_ping;
 mod ui_thread_probe;
+mod unattended_spawn_gate; // Plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box Phase 2 — pace + hold unattended PTY spawns
 mod unified_ai_session;
 mod unified_workflow_executor;
 mod unified_workflows;
@@ -792,6 +809,39 @@ pub(crate) mod test_env {
     }
 }
 
+/// Marks this bin test binary as a test process at load time, before any test
+/// runs, so `auth::AuthManager` never reaches the developer's real OS keychain
+/// (Windows Credential Manager, macOS Keychain, Secret Service) from a unit
+/// test — whether or not the run set `QONTINUI_DISABLE_KEYCHAIN`. The test
+/// below fails if the hook did not run, so a linker that dropped it cannot
+/// silently re-open the keychain. Plan
+/// `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
+#[cfg(test)]
+mod bin_keychain_test_guard {
+    // While this bin compiles its own `mod auth;`, the test binary holds TWO
+    // copies of the marker: this crate's and the linked lib's, which bin code
+    // reaches through `qontinui_runner_lib::auth` (e.g. `credential_helper`,
+    // `coord_http`). Mark both. Once the bin re-exports the lib's module the
+    // two paths name one static and the second call is a no-op.
+    #[ctor::ctor]
+    unsafe fn deny_os_keychain_in_tests() {
+        crate::auth::deny_os_keychain_for_this_test_process();
+        qontinui_runner_lib::auth::deny_os_keychain_for_this_test_process();
+    }
+
+    #[test]
+    fn this_test_binary_is_marked_before_any_test_runs() {
+        assert!(
+            crate::auth::os_keychain_denied_for_this_test_process(),
+            "the load-time hook did not run: AuthManager could reach the real OS keychain"
+        );
+        assert!(
+            qontinui_runner_lib::auth::os_keychain_denied_for_this_test_process(),
+            "the linked lib's AuthManager is not marked: bin code reaching it could hit the keychain"
+        );
+    }
+}
+
 /// Test-only: the scripted loopback coord double and the fixture that
 /// satisfies every fleet publisher's prerequisites against it.
 #[cfg(test)]
@@ -826,8 +876,8 @@ fn emit_session_bound(handle: &tauri::AppHandle, actions: &[session::reconcile::
     emit_session_bound_payloads(handle, session::reconcile::session_bound_payloads(actions));
 }
 
-/// Emit already-built `session-bound` payloads (the binds' and the config-dir
-/// repairs'). One emitter, so both log a failed emit the same way.
+/// Emit already-built `session-bound` payloads (the binds', the config-dir
+/// repairs' and the resume adoptions'). One emitter, so both log a failed emit the same way.
 fn emit_session_bound_payloads(
     handle: &tauri::AppHandle,
     payloads: Vec<session::reconcile::SessionBoundPayload>,
@@ -1408,7 +1458,8 @@ static APP_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::On
 ///
 /// ## What it is capping
 ///
-/// `tauri::async_runtime::default_runtime()` (tauri 2.11.1) builds the app's
+/// `tauri::async_runtime::default_runtime()` (tauri 2.12.5
+/// `src/async_runtime.rs:243-250`) builds the app's
 /// global runtime as `tokio::runtime::Runtime::new()`, which takes EVERY tokio
 /// default: one worker per CPU, and the thread name `tokio-rt-worker`. Tokio's
 /// BLOCKING POOL takes the same name (`runtime/blocking/pool.rs` names each
@@ -1773,6 +1824,15 @@ fn main() {
         std::process::exit(code as i32);
     }
 
+    // The upgrade's headless doors (`--provenance`, `--upgrade-guard <record>`)
+    // — same posture and the same reason as the manifest above: before the
+    // single-instance plugin, so the guard and a candidate's identity read
+    // never reach a running GUI. A bare launch, a deep link and
+    // `--upgrade-successor` fall through.
+    if let Some(code) = runner_upgrade::cli::try_headless_upgrade_door() {
+        std::process::exit(code);
+    }
+
     // Pre-GUI CLI mode (Phase 1a — devenv enrollment). `qontinui-runner env
     // <sub> …` runs the enrollment CLI (enroll / capture / show) and exits
     // BEFORE any Tauri/GUI init, so the installed runner binary doubles as the
@@ -1919,6 +1979,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // monitor's `allocator` line carries the arena count that shows it holds.
     qontinui_runner_lib::malloc_tuning::log_startup_attempt();
 
+    // A self-managed upgrade's successor (`--upgrade-successor <record>`)
+    // waits for its predecessor to exit BEFORE it adopts the inherited API
+    // listener (two processes accepting on one socket would split clients
+    // between a booting successor and a runner that may yet abort the
+    // upgrade) and BEFORE the single-instance plugin registers: while the
+    // predecessor lives, the plugin would forward this launch to it and exit
+    // (plan
+    // 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, D1).
+    match runner_upgrade::cli::wait_for_predecessor_if_successor() {
+        Ok(true) => {
+            info!("runner upgrade: the predecessor has exited; this successor continues its boot")
+        }
+        Ok(false) => {}
+        Err(e) => {
+            error!("runner upgrade: not starting as the successor: {e}");
+            std::process::exit(1);
+        }
+    }
+
     // What `main` took from LISTEN_FDS before logging existed, then — when an
     // `api` listener was inherited — start answering it NOW, on the dedicated
     // API runtime, with 503 RUNNER_BOOTING until `mcp_api::start_server`
@@ -1937,6 +2016,19 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // covered by the boot-harvest below (`crash_observability::
     // harvest_boot_crash_evidence`, wired into Tauri `.setup`).
     crash_observability::install_live_crash_writer();
+
+    // A SIGTERM / SIGHUP is a shutdown request: from here on it runs the
+    // graceful quit (clean marker + `request_force_close` in handoff mode,
+    // which leaves holder panes running exactly as a signal death did) instead
+    // of reading as a crash. Installed this EARLY, synchronously, so no
+    // boot-time await (the fleet publish's coord backoff ladder) can leave a
+    // service stop on the default disposition. It is safe before setup: until
+    // this boot has classified the previous marker, the watcher ends the
+    // process at once WITHOUT stamping (so a prior crash is still read as
+    // one); after the classification but before the app handle exists, it
+    // stamps clean (a requested stop is a planned stop) and then ends at once.
+    // A raw signal handler, NOT a runtime listener: see the module.
+    shutdown_signals::install();
 
     // Start health monitoring to detect resource exhaustion
     health_monitor::start_health_monitor();
@@ -2221,6 +2313,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // `fleet::spawn_budget_republisher` for why a one-shot boot
                 // publish left a clobbered capacity column stuck for six days.
                 fleet::spawn_budget_republisher(fleet::MachineRole::Agent);
+                // Pressure-stop delivery rides this thread too, but UNGATED:
+                // every instance's guard refuses its own spawns and queues
+                // its own stops, so every instance flushes its own queue
+                // (plan 2026-12-09-pressure-stops-from-secondary-runners-
+                // never-reach-coord). The republisher above stays primary-only.
+                pressure_stop::spawn_flusher();
                 // The `runner_database` report rides this thread too: it must
                 // keep reporting when the box is in trouble, which is exactly
                 // when the publishers runtime is blocked.
@@ -3071,6 +3169,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::auth::get_runner_tier,
             commands::auth::kick_device_jwt_refresher_cmd,
             commands::auth::get_coord_credential_posture,
+            commands::auth::get_recovery_warning,
             commands::auth::get_binding_gap_asks,
             commands::auth::logout,
             commands::auth::qontinui_sign_out,
@@ -3162,6 +3261,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::remote_attach::terminal_remote_interactivity,
             commands::remote_attach::remote_interactivity_probe,
             commands::remote_end::remote_session_end,
+            commands::operator_remote_end::operator_remote_session_end,
             commands::sessions_settings::finished_session_close_get,
             commands::sessions_settings::finished_session_close_set,
             commands::remote_create::remote_create_preference_get,
@@ -3642,6 +3742,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // Plan 2026-05-22-coord-native-session-coordination §D12 / Phase 4 —
             // active tenant resolver for the frontend TenantContext.
             commands::tenant::get_active_tenant,
+            commands::tenant::get_tenant_slugs,
             commands::tenant::set_active_tenant,
             commands::setup_wizard::check_setup_completed,
             commands::setup_wizard::complete_setup,
@@ -3755,6 +3856,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_grid_search,
             commands::terminal::terminal_grid_text,
             commands::terminal::terminal_list,
+            commands::terminal::terminal_holder_states,
             commands::terminal::terminal_migrate_session_account,
             commands::terminal::terminal_report_tree_reset,
             commands::terminal::terminal_report_bridge_registration_failure,
@@ -4215,6 +4317,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                          handle (a second OutboxWriter over one file would collide)"
                     );
                 }
+                // Gate-continuation outcome outbox (plan
+                // 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume,
+                // Phase 2) — `agent_runtime::post_continuation_outcome` writes a
+                // consume outcome here before its direct post, and the
+                // `CoordSync` drain retries whatever coord did not confirm. Same
+                // `registrar_outbox` Arc as the closeout spool, for the same
+                // collision reason. `agent_runtime::spawn_runtime` starts long
+                // before this point; an outcome posted in that window is held
+                // in the module's bounded pre-install buffer and written to the
+                // outbox by this install, not lost.
+                if !session::continuation_outcome_outbox::install(
+                    registrar_outbox.clone(),
+                    machine_id,
+                ) {
+                    tracing::warn!(
+                        "session: continuation-outcome outbox was already installed — keeping \
+                         the first handle (a second OutboxWriter over one file would collide)"
+                    );
+                }
                 // Transport-rung recorder (plan
                 // 2026-09-07-no-per-session-record-of-which-transport-rung-
                 // carried-a-coord-read, Phase 1) — the `/coord-mcp` proxy
@@ -4302,6 +4423,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                 );
                 session_transcript_tailer.start_coverage_reporter();
+                // Token usage per session x model (plan
+                // `2026-10-09-kpi-telemetry-and-dashboards` Phase 1): a
+                // periodic `usage_totals` flush, plus a final one queued from
+                // the registrar's close path ahead of the `Closed` row.
+                session_transcript_tailer.start_usage_flusher();
+                session_transcript_tailer.attach_usage_close_hook();
                 app.manage(session_transcript_tailer);
 
                 // R2 (session-lifecycle-cleanup) — pane → coord-session-id
@@ -4530,6 +4657,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                 report.gate_id,
                                 report.consuming_device_id,
                                 report.detail,
+                                report.dispatched_at,
                             ));
                         }
                     });
@@ -5621,19 +5749,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // tick", never a panic that would break the liveness loop.
                         // The tick's live PTYs, projected once for the bind
                         // pass, the provider-registry read and the title pass.
+                        // Each pass resolves the claude anchor from the
+                        // snapshot it is handed.
                         let live_ptys: Vec<session::reconcile::LivePty> = live
                             .iter()
-                            .map(|i| session::reconcile::LivePty {
-                                terminal_id: i.id.clone(),
-                                pid: i.pid,
-                                working_dir: i.working_dir.clone(),
-                                page_id: i.page_id.clone(),
-                                title: i.title.clone(),
-                                // Each pass resolves the claude anchor from
-                                // the snapshot it is handed.
-                                ai_pid: None,
-                                ai_start_unix: None,
-                            })
+                            .map(session::reconcile::LivePty::from_info)
                             .collect();
                         // The provider's own `<pid>.json` rows for every live
                         // anchor, read ONCE per tick on the blocking pool (plan
@@ -5644,10 +5764,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // The config-dir repair below decides from the store as
                         // it stood BEFORE this evidence was read, and writes only
                         // while a record still matches that read.
+                        //
+                        // The terminal manager is re-read AFTER the store, so a
+                        // record the snapshot puts on a pane absent from that
+                        // read is on a pane that is really gone: the re-key may
+                        // evict it (a resumed pane over a dead pane's record).
                         let pre_evidence =
                             session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                                 &poll_lifecycle_store,
-                            );
+                            )
+                            .with_live_terminals(poll_tm.list().into_iter().map(|i| i.id));
                         let provider_rows =
                             session::reconcile::compute_provider_rows(&live_ptys, &look).await;
                         let actions = if needs_reconcile {
@@ -5672,12 +5798,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             &provider_rows,
                         );
 
-                        // Title convergence (phantom-id plan B6). An in-Claude
-                        // `/rename` emits NO OSC-0 title, so the runner's rename
-                        // sink never fires for it and the registry keeps the
-                        // spawn-time name forever (a restore then reopens the
-                        // pane mislabelled). This adopts the provider's own
-                        // session name from its live-session index.
+                        // Title convergence (phantom-id plan B6). The OSC title
+                        // has been observed to carry the CLI's current ACTIVITY,
+                        // not an in-Claude `/rename` — and whatever it carries,
+                        // since plan 2026-10-27-click-resume-forks-a-live-
+                        // conversation-and-pane-titles-hide-its-identity D3 it
+                        // never reaches the record. So this pass is the record
+                        // title's only automatic writer — without it the
+                        // registry keeps the spawn-time name forever (a restore
+                        // then reopens the pane mislabelled). It adopts the
+                        // provider's own session name from its live-session
+                        // index.
                         //
                         // Deliberately OUTSIDE the `needs_reconcile` guard: that
                         // guard is false precisely when every live PTY is bound
@@ -5720,6 +5851,31 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             session::reconcile::identity_repair::repair_bound_payloads(&repairs),
                         );
 
+                        // Resume adoption (plan 2026-11-27-in-tab-resume-leaves-
+                        // the-tab-record-on-its-startup-id, Phase 1): an in-tab
+                        // `/resume` swaps the conversation inside the running
+                        // `claude`, the provider's pid file follows, and only a
+                        // best-effort hook POST told the store. Open, confirm and
+                        // stamp the id each pane's OWN valid provider row names,
+                        // by compare-and-set against `pre_evidence`. Outside the
+                        // `needs_reconcile` guard for the repair's reason (the
+                        // pane's row is confirmed, which that guard skips), from
+                        // the same rows and argv read. Each adoption re-keys its
+                        // tab: the payload is provider-reported.
+                        let adoptions = session::reconcile::resume_adoption::adopt_running_ids(
+                            &poll_lifecycle_store,
+                            &pre_evidence,
+                            &provider_rows,
+                            &anchor_argv,
+                            &live_ptys,
+                        );
+                        emit_session_bound_payloads(
+                            &poll_app_handle,
+                            session::reconcile::resume_adoption::adoption_bound_payloads(
+                                &adoptions,
+                            ),
+                        );
+
                         poll_lifecycle_store.prune(
                             chrono::Utc::now().timestamp_millis(),
                             &live_terminal_ids,
@@ -5742,20 +5898,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 let reconcile_app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    // run_at_boot enriches the claude anchor itself from its
+                    // own fresh snapshot.
                     let live: Vec<session::reconcile::LivePty> = reconcile_tm
                         .list()
-                        .into_iter()
-                        .map(|i| session::reconcile::LivePty {
-                            terminal_id: i.id,
-                            pid: i.pid,
-                            working_dir: i.working_dir,
-                            page_id: i.page_id,
-                            title: i.title,
-                            // run_at_boot enriches the claude anchor itself from
-                            // its own fresh snapshot.
-                            ai_pid: None,
-                            ai_start_unix: None,
-                        })
+                        .iter()
+                        .map(session::reconcile::LivePty::from_info)
                         .collect();
                     // The boot pass reads the provider rows too, so a pane whose
                     // claude was resumed before this runner started is re-keyed
@@ -5765,14 +5913,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     let pre_evidence =
                         session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                             &reconcile_lifecycle_store,
-                        );
+                        )
+                        .with_live_terminals(reconcile_tm.list().into_iter().map(|i| i.id));
                     let boot_roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
                     let boot_look =
                         crate::terminal::graceful_exit::PaneLook::take(&boot_roots).await;
                     let provider_rows =
                         session::reconcile::compute_provider_rows(&live, &boot_look).await;
                     let actions =
-                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live).await;
+                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live.clone())
+                            .await;
                     // Config-dir repair (D2), from the same provider rows. A
                     // record the boot bind (or a migration racing it) wrote is
                     // past `pre_evidence`, so it waits for the periodic tick.
@@ -5787,10 +5937,24 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         &provider_rows,
                         &anchor_argv,
                     );
+                    // Resume adoption, from the same rows and argv read: a pane
+                    // resumed in-tab before this runner started is the same
+                    // stranded shape (see the periodic tick).
+                    let adoptions = session::reconcile::resume_adoption::adopt_running_ids(
+                        &reconcile_lifecycle_store,
+                        &pre_evidence,
+                        &provider_rows,
+                        &anchor_argv,
+                        &live,
+                    );
                     emit_session_bound(&reconcile_app_handle, &actions);
                     emit_session_bound_payloads(
                         &reconcile_app_handle,
                         session::reconcile::identity_repair::repair_bound_payloads(&repairs),
+                    );
+                    emit_session_bound_payloads(
+                        &reconcile_app_handle,
+                        session::reconcile::resume_adoption::adoption_bound_payloads(&adoptions),
                     );
                     session::coord_identity::apply_reconcile_tick_in_app(
                         &reconcile_app_handle,
@@ -5829,6 +5993,18 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // finished recorded. Its OWN ticker — it must run on an
                 // undrained box, where the wind-down executor does nothing.
                 session::continuation_finish_relay::start();
+
+                // Renderer-memory self-watchdog (plan
+                // `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`,
+                // Phase 1). Started unconditionally, including in server mode:
+                // the sampler and the Phase 3.1 heartbeat telemetry are worth
+                // having on every runner, and the self-heal gates itself —
+                // `webview_recovery::trigger_ui_recovery` answers
+                // `Skipped { why: "server_mode" | "no_main_window" }`, which the
+                // watchdog latches so it stops attempting and keeps sampling.
+                // Its first sample is one tick (30s default) away, so it does
+                // not race the main-window build below.
+                renderer_watchdog::start(app.handle().clone());
 
                 // Session-tracking health check (plan 2026-07-03-runner-
                 // session-tracking-drift-and-guardrails Phase 3 item 2): every
@@ -6124,7 +6300,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
 
                             // Cache the main window's HWND ONCE, here, on the UI
                             // thread. `Window::hwnd()` is an unbounded event-loop
-                            // getter (`tauri-2.11.1/src/window/mod.rs:1656` →
+                            // getter (`tauri-2.12.5/src/window/mod.rs:1765` →
                             // `getter!` → `rx.recv()` with no timeout) — harmless
                             // on this thread, where `send_user_message`
                             // short-circuits to a direct inline call, and fatal
@@ -6207,6 +6383,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => error!("MCP API server error: {}", e),
                 }
             });
+
+            // Upgrade probation (plan 2026-11-24-runner-upgrades-itself-daily-
+            // keeping-sessions-alive-with-no-outage-and-automatic-rollback,
+            // Phase 5): when an in-flight upgrade names THIS build as its
+            // to-sha, prove it before the rollback guard fires; then report
+            // any concluded upgrade coord has not heard about. A no-op when
+            // no upgrade record exists.
+            runner_upgrade::probation::spawn_at_boot(app.handle().clone(), api_port);
 
             // The 3s `ui-bridge-ping` emitter, on its OWN OS thread — never a
             // tokio task. It used to be a `tokio::spawn` in
@@ -6399,6 +6583,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                     scheduler_service::start_scheduler_service(scheduler_pg, scheduler_app_state)
                         .await;
+                });
+                // Same gate as the scheduler: only the primary turns coord's
+                // recurring-agent declarations into managed scheduler tasks
+                // (plan 2026-10-29-recurring-agents-declared-in-coord-reconciled-by-runner D5).
+                let reconciler_pg = app.state::<Arc<commands::AppState>>().pg_db.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    recurring_agent_reconciler::start(reconciler_pg);
                 });
             }
 
@@ -7302,7 +7494,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // per-window queries go through `send_user_message`, which
                 // short-circuits to a direct inline Win32 call when it is
                 // already on the main thread
-                // (`tauri-runtime-wry-2.11.2/src/lib.rs:239-247`). From a
+                // (`tauri-runtime-wry-2.12.3/src/lib.rs:263-280`). From a
                 // worker thread the very same calls become `rx.recv()` with NO
                 // timeout and can park forever. They are safe here and only
                 // here. All three are O(1)-ish and non-blocking.
