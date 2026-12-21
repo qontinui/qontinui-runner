@@ -508,6 +508,7 @@ fn original_action_facts(
 ///   re-run) reads it from either server;
 /// - a 5xx stays without `data`: its verdict is unknown, and a fact stated
 ///   beside an unknown verdict would read as a verdict.
+#[allow(clippy::result_large_err)] // the crate's shared handler-error tuple, as in mcp/terminals.rs
 fn recovery_route_answer(
     result: Result<
         Json<ApiResponse<serde_json::Value>>,

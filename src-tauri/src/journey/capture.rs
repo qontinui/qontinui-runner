@@ -1572,11 +1572,16 @@ mod tests {
     #[test]
     fn an_action_failed_400_from_execute_action_is_an_error_edge() {
         use crate::mcp::types::ApiResponse;
+        use crate::mcp::ui_bridge::types::classify_transport_error;
         use axum::http::StatusCode;
         use axum::Json;
+        let msg = "TERMINAL_EXITED: pane 3 exited";
         let dispatched: ControlResult = Err((
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<()>::error("TERMINAL_EXITED: pane 3 exited")),
+            Json(ApiResponse::<()>::error_detailed(
+                msg,
+                classify_transport_error(msg),
+            )),
         ));
         let result = crate::mcp::ui_bridge::elements::as_action_failure(
             dispatched,
@@ -1776,7 +1781,10 @@ mod tests {
         );
         let refused: ControlResult = Err((
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<()>::error("batch_size_exceeded")),
+            Json(ApiResponse::<()>::error_detailed(
+                "batch_size_exceeded",
+                crate::mcp::ui_bridge::types::classify_transport_error("batch_size_exceeded"),
+            )),
         ));
         assert_eq!(
             control_action_verdict_with(&refused, ActionOutcome::Succeeded),
