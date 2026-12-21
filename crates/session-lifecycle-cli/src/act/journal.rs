@@ -100,6 +100,25 @@ enum Access {
 #[derive(Debug, Clone)]
 pub struct Journal {
     path: PathBuf,
+    lock_wait: LockWait,
+}
+
+/// How a journal waits for its lock: how long a waiter gives a holder that
+/// makes NO progress (the journal's size does not change), and the longest
+/// pause between two `try_lock` polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LockWait {
+    pub(crate) stall: std::time::Duration,
+    pub(crate) max_poll: std::time::Duration,
+}
+
+impl Default for LockWait {
+    fn default() -> Self {
+        LockWait {
+            stall: LOCK_STALL,
+            max_poll: std::time::Duration::from_millis(20),
+        }
+    }
 }
 
 /// `<device>` allow-list: 1..=64 of `[A-Za-z0-9._-]`, no leading `.` or `-`.
@@ -126,7 +145,15 @@ impl Journal {
         check_device(device)?;
         Ok(Journal {
             path: dir.join(format!("journal-{device}.jsonl")),
+            lock_wait: LockWait::default(),
         })
+    }
+
+    /// The same journal under another lock-wait policy (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_lock_wait(mut self, lock_wait: LockWait) -> Journal {
+        self.lock_wait = lock_wait;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -145,7 +172,7 @@ impl Journal {
         detail: Value,
     ) -> Result<Entry, JournalError> {
         let mut f = self.open(Access::Append)?;
-        lock_exclusive(&f)?;
+        wait_for_lock(&f, self.lock_wait, File::try_lock)?;
         let result = (|| {
             let mut raw = Vec::new();
             f.read_to_end(&mut raw)?;
@@ -203,7 +230,7 @@ impl Journal {
             Ok(_) => {}
         }
         let mut f = self.open(Access::Read)?;
-        f.lock_shared()?;
+        wait_for_lock(&f, self.lock_wait, File::try_lock_shared)?;
         let mut raw = Vec::new();
         let r = f.read_to_end(&mut raw);
         let _ = f.unlock();
@@ -247,22 +274,44 @@ fn open_error(e: OpenRefused) -> JournalError {
     }
 }
 
-/// How long an append waits for another writer: a stuck lock holder must
-/// fail an actuator closed, never hang it mid-operation.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a waiter gives a lock holder that has stopped advancing the
+/// journal: a stuck live holder must fail an actuator closed, never hang it
+/// mid-operation. A DEAD holder needs no bound: the lock is the OS advisory
+/// lock (`flock` / `LockFileEx`), released with the process.
+const LOCK_STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn lock_exclusive(f: &File) -> Result<(), JournalError> {
-    let start = std::time::Instant::now();
+/// Poll `try_lock` (exclusive for an append, shared for a read) until it is
+/// granted. The bound is per hold, not total: every poll reads the file's
+/// size through the waiter's own handle, and a change resets the deadline, so
+/// a waiter behind a queue of writers that keep appending waits for them. It
+/// fails with the named error only after `wait.stall` with no advance. The
+/// size is metadata: the file's bytes are never read while waiting, because
+/// on Windows a read through another handle fails under a held `LockFileEx`
+/// range lock (see `crates/pty-holder/src/lock.rs`).
+fn wait_for_lock(
+    f: &File,
+    wait: LockWait,
+    try_lock: fn(&File) -> Result<(), std::fs::TryLockError>,
+) -> Result<(), JournalError> {
+    let size = || f.metadata().ok().map(|m| m.len());
+    let mut seen = size();
+    let mut deadline = std::time::Instant::now() + wait.stall;
+    let mut poll = std::time::Duration::from_millis(1);
     loop {
-        match f.try_lock() {
+        match try_lock(f) {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
-                if start.elapsed() >= LOCK_WAIT {
+                let now = size();
+                if now != seen {
+                    seen = now;
+                    deadline = std::time::Instant::now() + wait.stall;
+                } else if std::time::Instant::now() >= deadline {
                     return Err(JournalError::Io(
                         "journal lock held by another writer".into(),
                     ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(wait.max_poll);
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
@@ -558,6 +607,160 @@ pub(crate) mod tests {
             fs::read(&victim).expect("read"),
             b"",
             "nothing was written through the link"
+        );
+    }
+
+    /// Run `op` on its own thread and give it `limit`: a hang reds the test
+    /// instead of stalling the suite.
+    fn within<T: Send + 'static>(
+        limit: std::time::Duration,
+        op: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(op());
+        });
+        match rx.recv_timeout(limit) {
+            Ok(v) => v,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the journal call did not return within {limit:?}")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the journal call panicked")
+            }
+        }
+    }
+
+    /// What a [`hold_lock`] holder does while it holds the lock.
+    enum Hold {
+        /// Append a well-formed entry every 100 ms for this long, then unlock.
+        Advancing(std::time::Duration),
+        /// Write nothing, and unlock only when the returned sender fires (or
+        /// after 10 s), so the waiter's verdict never races the release.
+        Stalled,
+    }
+
+    /// A second writer on its own handle: takes the exclusive lock, signals,
+    /// then holds it as `hold` says, and unlocks.
+    fn hold_lock(
+        path: PathBuf,
+        hold: Hold,
+    ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .expect("holder open");
+            f.lock().expect("holder lock");
+            tx.send(()).expect("signal");
+            let write_for = match hold {
+                Hold::Advancing(d) => d,
+                Hold::Stalled => {
+                    let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+                    std::time::Duration::ZERO
+                }
+            };
+            let start = std::time::Instant::now();
+            let mut seq = 0u64;
+            while start.elapsed() < write_for {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                seq += 1;
+                let e = Entry {
+                    seq,
+                    at_unix: 0,
+                    kind: "held".into(),
+                    op_id: "holder".into(),
+                    terminal_id: None,
+                    session_id: None,
+                    detail: json!({}),
+                };
+                let mut line = serde_json::to_vec(&e).expect("encode");
+                line.push(b'\n');
+                f.seek(SeekFrom::End(0)).expect("seek");
+                f.write_all(&line).expect("holder write");
+                f.sync_all().expect("holder sync");
+            }
+            f.unlock().expect("holder unlock");
+        });
+        rx.recv().expect("the holder took the lock");
+        (h, release)
+    }
+
+    fn short_stall() -> LockWait {
+        LockWait {
+            stall: std::time::Duration::from_millis(300),
+            ..LockWait::default()
+        }
+    }
+
+    #[test]
+    fn an_append_waits_while_the_holder_keeps_advancing_the_journal() {
+        let j = j("advancing").with_lock_wait(short_stall());
+        let (holder, _release) = hold_lock(
+            j.path().to_path_buf(),
+            Hold::Advancing(std::time::Duration::from_secs(1)),
+        );
+        let jj = j.clone();
+        let e = within(std::time::Duration::from_secs(5), move || {
+            jj.append(1, "late", "waiter", None, None, json!({}))
+        })
+        .expect("an append whose holder keeps writing waits for it");
+        holder.join().expect("holder");
+        let r = j.read().expect("read");
+        let held = r.entries.iter().filter(|e| e.kind == "held").count() as u64;
+        assert!(
+            held >= 5,
+            "the holder advanced the journal ({held} entries)"
+        );
+        assert_eq!(e.seq, held + 1, "the waiter got the next seq");
+        assert_eq!(r.entries.last().map(|e| e.seq), Some(e.seq));
+    }
+
+    #[test]
+    fn an_append_fails_closed_when_the_holder_stalls() {
+        let j = j("append-stall").with_lock_wait(short_stall());
+        let (holder, release) = hold_lock(j.path().to_path_buf(), Hold::Stalled);
+        let jj = j.clone();
+        let started = std::time::Instant::now();
+        let r = within(std::time::Duration::from_secs(5), move || {
+            jj.append(1, "late", "waiter", None, None, json!({}))
+        });
+        let took = started.elapsed();
+        let _ = release.send(());
+        holder.join().expect("holder");
+        assert!(
+            matches!(&r, Err(JournalError::Io(m)) if m == "journal lock held by another writer"),
+            "an append behind a stalled holder fails closed, got {r:?}"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "it failed in {took:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_fails_closed_when_the_holder_stalls() {
+        let j = j("read-stall").with_lock_wait(short_stall());
+        j.append(1, "a", "o", None, None, json!({})).expect("a");
+        let (holder, release) = hold_lock(j.path().to_path_buf(), Hold::Stalled);
+        let jj = j.clone();
+        let started = std::time::Instant::now();
+        let r = within(std::time::Duration::from_secs(5), move || jj.read());
+        let took = started.elapsed();
+        let _ = release.send(());
+        holder.join().expect("holder");
+        assert!(
+            matches!(&r, Err(JournalError::Io(m)) if m == "journal lock held by another writer"),
+            "a reader behind a stalled holder fails closed, got {r:?}"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "it failed in {took:?}"
         );
     }
 

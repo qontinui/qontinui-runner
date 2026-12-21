@@ -424,7 +424,7 @@ pub(crate) fn spawn_child_with_retry(
     delays: &[Duration],
     sleep: impl FnMut(Duration),
 ) -> Result<Box<dyn portable_pty::Child + Send + Sync>, crate::transient::SpawnFailure> {
-    use crate::transient::{retry_transient_sync, AttemptError};
+    use crate::transient::retry_transient_sync;
     retry_transient_sync(
         delays,
         || {
@@ -433,21 +433,34 @@ pub(crate) fn spawn_child_with_retry(
             resolve_program(spec)?;
             slave
                 .spawn_command(build_command(spec))
-                .map_err(|e| match e.downcast::<io::Error>() {
-                    // A failed exec (`ENOENT` / `ETXTBSY` / `ENOEXEC`, reported
-                    // through std's exec-error pipe — the vendored
-                    // portable-pty patch keeps it open) or a failed fork/pipe
-                    // (`EMFILE`): typed, so it is classified.
-                    Ok(io) => AttemptError::from(io),
-                    // portable-pty's own refusals carry no errno.
-                    Err(other) => AttemptError {
-                        error: io::Error::other(other.to_string()),
-                        text: other.to_string(),
-                    },
-                })
+                .map_err(attempt_error_from_spawn)
         },
         sleep,
     )
+}
+
+/// Classify a portable-pty spawn error by the OS error ANYWHERE in its
+/// cause chain, not only at the top: a failed exec (`ENOENT` / `ETXTBSY` /
+/// `ENOEXEC`, reported through std's exec-error pipe — the vendored
+/// portable-pty patch keeps it open), a failed fork/pipe, a descriptor dup
+/// that arrives as `filedescriptor::Error::Dup { source: EMFILE }`, and a
+/// Windows `CreateProcessW` failure (returned as the `io::Error` with the
+/// message as context by the vendored patch) all carry their raw code, so
+/// `transient_kind` / `is_fd_exhaustion` see it. portable-pty's own refusals
+/// carry no OS error and classify as `other`.
+fn attempt_error_from_spawn(e: anyhow::Error) -> crate::transient::AttemptError {
+    let text = format!("{e:#}");
+    let typed = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .map(|io| match io.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(io.kind(), io.to_string()),
+        });
+    crate::transient::AttemptError {
+        error: typed.unwrap_or_else(|| io::Error::other(text.clone())),
+        text,
+    }
 }
 
 /// The program this attempt will exec, looked up NOW the way portable-pty
@@ -501,7 +514,8 @@ fn resolve_program(
         .as_deref()
         .map(PathBuf::from)
         .filter(|d| d.is_dir())
-        .or_else(|| env("HOME").map(PathBuf::from));
+        .or_else(|| env("HOME").map(PathBuf::from))
+        .or_else(passwd_home);
     if let Some(base) = base {
         let candidate = base.join(exe_path);
         if candidate.exists() {
@@ -526,13 +540,31 @@ fn resolve_program(
     })
 }
 
+/// The home directory portable-pty falls back to when the child's
+/// environment carries no `HOME` (`cmdbuilder.rs` `get_home_dir`): the passwd
+/// entry's `pw_dir`, else `/`. Mirrored so the relative lookup above starts
+/// from the same directory portable-pty will.
+#[cfg(unix)]
+fn passwd_home() -> Option<std::path::PathBuf> {
+    // SAFETY: getpwuid returns NULL or a pointer to a static passwd entry,
+    // read immediately, before any other getpw* call; portable-pty makes the
+    // same call on this same thread (`get_home_dir`), and nothing else in the
+    // holder calls getpw* concurrently.
+    let ent = unsafe { libc::getpwuid(libc::getuid()) };
+    if ent.is_null() {
+        return Some(std::path::PathBuf::from("/"));
+    }
+    // SAFETY: a non-NULL entry's `pw_dir` is a valid NUL-terminated string.
+    let dir = unsafe { std::ffi::CStr::from_ptr((*ent).pw_dir) };
+    dir.to_str().ok().map(std::path::PathBuf::from)
+}
+
 /// Windows: portable-pty's own lookup (PATHEXT, `.exe` suffixing) is kept.
-/// A failed `CreateProcessW` does NOT arrive typed: the vendored portable-pty
-/// formats `last_os_error()` into a string and `bail!`s
-/// (`vendor/portable-pty-0.8.1/src/win/psuedocon.rs`), so the downcast in
-/// `spawn_child_with_retry` fails, the cause reads `other`, and the
-/// reinstall-window retry does not fire on Windows. The retry is unix-only
-/// until that error is returned typed.
+/// A failed `CreateProcessW` arrives typed: the vendored portable-pty returns
+/// the `io::Error` with its message as context
+/// (`vendor/portable-pty-0.8.1/src/win/psuedocon.rs`), and
+/// [`attempt_error_from_spawn`] reads its raw code, so the reinstall-window
+/// retry fires on `ERROR_FILE_NOT_FOUND` / `ERROR_SHARING_VIOLATION`.
 #[cfg(not(unix))]
 fn resolve_program(
     _spec: &ChildSpec,
@@ -1786,6 +1818,84 @@ mod tests {
         let other = drain_refusal(true, false).unwrap();
         assert!(other.contains("cannot be drained without risking silent input loss"));
         assert!(other.contains("Linux only"));
+    }
+
+    /// A spawn error's OS code is read from anywhere in its cause chain: a
+    /// context-wrapped `io::Error` (the Windows `CreateProcessW` patch) and a
+    /// `#[source]`-wrapped one (`filedescriptor::Error::Dup` on EMFILE) both
+    /// keep their raw code; an errno-less refusal stays unclassified.
+    #[test]
+    fn pty_holder_spawn_error_is_classified_through_its_cause_chain() {
+        #[derive(Debug)]
+        struct Dup(io::Error);
+        impl std::fmt::Display for Dup {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "failed to dup fd")
+            }
+        }
+        impl std::error::Error for Dup {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        #[cfg(unix)]
+        let (not_found, emfile) = (libc::ENOENT, libc::EMFILE);
+        #[cfg(windows)]
+        let (not_found, emfile) = (2, 4); // ERROR_FILE_NOT_FOUND, ERROR_TOO_MANY_OPEN_FILES
+
+        let ctx = attempt_error_from_spawn(
+            anyhow::Error::new(io::Error::from_raw_os_error(not_found))
+                .context("CreateProcessW `claude.exe` failed"),
+        );
+        assert_eq!(ctx.error.raw_os_error(), Some(not_found));
+        assert_eq!(crate::transient::transient_kind(&ctx.error), Some("enoent"));
+        assert!(ctx.text.contains("CreateProcessW"));
+
+        let dup = attempt_error_from_spawn(anyhow::Error::new(Dup(io::Error::from_raw_os_error(
+            emfile,
+        ))));
+        assert_eq!(dup.error.raw_os_error(), Some(emfile));
+        #[cfg(unix)]
+        assert!(crate::transient::is_fd_exhaustion(&dup.error));
+
+        let bare = attempt_error_from_spawn(anyhow::anyhow!("no such pty"));
+        assert_eq!(bare.error.raw_os_error(), None);
+        assert_eq!(crate::transient::transient_kind(&bare.error), None);
+    }
+
+    /// The Windows half of D7 (2a): a `CreateProcessW` on a missing program
+    /// reaches the retry typed, so every back-off is taken before the failure
+    /// is reported `enoent` (before the vendored patch it was one attempt,
+    /// cause `other`).
+    #[cfg(windows)]
+    #[test]
+    fn pty_holder_windows_missing_program_is_retried() {
+        // The directory exists and the file does not, so CreateProcessW
+        // answers ERROR_FILE_NOT_FOUND (2), the reinstall window's code.
+        let dir = std::env::temp_dir().join(format!("ptyh-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut spec = ChildSpec::new(vec![dir.join("claude.exe").into()]);
+        spec.cwd = Some(std::env::temp_dir().into());
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut slept = Vec::new();
+        let failure = match spawn_child_with_retry(
+            pair.slave.as_ref(),
+            &spec,
+            &crate::transient::SPAWN_RETRY_DELAYS,
+            |d| slept.push(d),
+        ) {
+            Ok(_) => panic!("a missing program must not spawn"),
+            Err(f) => f,
+        };
+        assert_eq!(failure.cause, "enoent", "{}", failure.last.text);
+        assert_eq!(slept.len(), crate::transient::SPAWN_RETRY_DELAYS.len());
     }
 
     /// Plan 2026-11-24 D7 (2a): the child's program missing at the first

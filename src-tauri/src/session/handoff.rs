@@ -2050,7 +2050,10 @@ pub(super) async fn reacquire_claim(
     if let Some(t) = tenant.declared_tenant() {
         body["tenant_id"] = json!(t);
     }
-    let resp = crate::auth::attach_device_auth_for(http.post(&url).json(&body), tenant)
+    // Presented through `claim_auth`: `tenant`'s slot when it is `Owned`,
+    // otherwise the default binding's slot as device proof (plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a).
+    let resp = crate::claim_auth::attach_claim_auth(http.post(&url).json(&body), tenant)
         .send()
         .await
         .map_err(|e| HandoffError::Http(format!("POST {url}: {e}")))?;

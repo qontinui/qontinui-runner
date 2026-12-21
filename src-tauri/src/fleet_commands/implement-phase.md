@@ -6,6 +6,16 @@ Implement a single phase from an approved plan, then automatically trigger revie
 
 ## Arguments
 - `$ARGUMENTS` - Description of the phase to implement
+- `--lane <owner/repo>/<name>` - Passed through VERBATIM: this command takes
+  no lane lease, runs no `lane.sh` verb and opens no PR. It goes unchanged into the
+  `args` of every `/implement-plan` or `/implement-phase` continuation this run
+  registers. When `/implement-plan` launched this run in lane mode
+  (`/implement-plan` "Lane mode (`--lane`)" L3), commit in the lane worktree
+  you were given, put `Plan: <plan-stem> phases: <n>` on EVERY commit, and
+  never push, rebase or open a PR — the parent's `lane.sh release` does that.
+  Run standalone with `--lane`, hand the phase to
+  `/implement-plan <plan> --phase <N> --lane <owner/repo>/<name>` instead: only
+  that command holds the lease.
 
 ## Instructions
 

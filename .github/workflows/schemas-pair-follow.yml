@@ -81,13 +81,40 @@ jobs:
   detect:
     name: Dispatch pair-follow for a stripped schemas declaration
     if: github.event_name == 'pull_request'
-    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
-    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_SCHEMAS_PAIR_FOLLOW || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_SCHEMAS_PAIR_FOLLOW || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
       actions: write # gh workflow run; same scope ci-rerun-on-declaration.yml uses
     steps:
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them. The action is loaded from
+      # main (no PR code runs with this job's token), or, only while main does
+      # not carry it yet, from this event's commit.
+      # Gated on the consumer steps' own conditions (copied verbatim), so a
+      # no-op event downloads nothing and a transient fetch cannot red it.
+      - name: Check out main's ensure-gh-jq (no PR code)
+        if: startsWith(github.event.label.name, 'coord:downstream-of=') && github.event.sender.login == 'qontinui-merge-orchestrator[bot]' && github.event.pull_request.head.repo.full_name == github.repository && vars.SCHEMAS_PAIR_FOLLOW != 'off'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted-actions
+          persist-credentials: false
+          sparse-checkout: .github/actions/ensure-gh-jq
+
+      - name: Bootstrap only - main has no ensure-gh-jq yet, take this commit's copy
+        if: (startsWith(github.event.label.name, 'coord:downstream-of=') && github.event.sender.login == 'qontinui-merge-orchestrator[bot]' && github.event.pull_request.head.repo.full_name == github.repository && vars.SCHEMAS_PAIR_FOLLOW != 'off') && hashFiles('trusted-actions/.github/actions/ensure-gh-jq/action.yml') == ''
+        uses: actions/checkout@v5
+        with:
+          path: trusted-actions
+          persist-credentials: false
+          sparse-checkout: .github/actions/ensure-gh-jq
+
+      - name: Ensure gh and jq
+        if: startsWith(github.event.label.name, 'coord:downstream-of=') && github.event.sender.login == 'qontinui-merge-orchestrator[bot]' && github.event.pull_request.head.repo.full_name == github.repository && vars.SCHEMAS_PAIR_FOLLOW != 'off'
+        uses: ./trusted-actions/.github/actions/ensure-gh-jq
+
       # Step-level guards, so this job's check reports success rather than
       # `skipped`. A fork PR's GITHUB_TOKEN is read-only, so the dispatch would 403.
       - name: Dispatch the follow run from main
@@ -342,8 +369,8 @@ jobs:
     name: Pair-follow verdict
     needs: [plan, compute, push]
     if: always() && github.event_name != 'pull_request'
-    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
-    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_SCHEMAS_PAIR_FOLLOW || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_SCHEMAS_PAIR_FOLLOW || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
       - name: Red on UNKNOWN or a failed leg; warn on TRANSIENT

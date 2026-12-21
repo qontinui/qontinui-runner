@@ -89,15 +89,21 @@ use crate::session::session_lifecycle_store::{
 use qontinui_runner_lib::session_archive::discovery::config_dir_compare_key;
 
 /// Every open record's `(terminal_id, config_dir)`, read BEFORE the tick's
-/// provider evidence. The repair decides from it and writes only while the
-/// record still matches it.
+/// provider evidence, plus the id ranked first among each terminal's open rows.
+/// The repair decides from the first and writes only while the record still
+/// matches it; the resume adoption
+/// ([`super::resume_adoption::adopt_running_ids`]) decides from both.
 #[derive(Debug, Clone, Default)]
 pub struct PreEvidenceSnapshot {
-    by_session: HashMap<String, (String, Option<String>)>,
+    pub(super) by_session: HashMap<String, (String, Option<String>)>,
     /// The terminal manager's live terminal ids, read AFTER the store (so a
     /// pane created before the read is in it). `None` = not read: every
     /// terminal counts as live, and an occupied re-key is refused.
     live_terminals: Option<HashSet<String>>,
+    /// Terminal id -> the open row ranked first on it
+    /// ([`SessionLifecycleStore::ranked_open_ids_by_terminal`]). A terminal with
+    /// no open row is absent.
+    pub(super) ranked_by_terminal: HashMap<String, String>,
 }
 
 impl PreEvidenceSnapshot {
@@ -111,6 +117,7 @@ impl PreEvidenceSnapshot {
                 .map(|r| (r.claude_session_id, (r.terminal_id, r.config_dir)))
                 .collect(),
             live_terminals: None,
+            ranked_by_terminal: store.ranked_open_ids_by_terminal(),
         }
     }
 
@@ -125,7 +132,7 @@ impl PreEvidenceSnapshot {
     /// Whether `terminal_id` is positively gone: the live set was read and
     /// does not hold it. A blank id (a record held for an account choice,
     /// detached from any pane) is never "gone".
-    fn is_dead_terminal(&self, terminal_id: &str) -> bool {
+    pub(super) fn is_dead_terminal(&self, terminal_id: &str) -> bool {
         !terminal_id.trim().is_empty()
             && self
                 .live_terminals
@@ -162,10 +169,13 @@ pub enum AnchorArgvIds {
 impl AnchorArgvIds {
     /// Read the argv of every anchor `rows` holds (valid row or not), in ONE
     /// targeted command-line query on the blocking pool. No query at all when
-    /// no record is a repair candidate this tick, so a settled fleet pays
-    /// nothing.
+    /// no record is a repair, re-key or adoption candidate this tick, so a settled fleet
+    /// pays nothing.
     pub async fn read(snapshot: &PreEvidenceSnapshot, rows: &ProviderRows) -> Self {
-        if plan_repairs(snapshot, rows).is_empty() && plan_rekeys(snapshot, rows).is_empty() {
+        if plan_repairs(snapshot, rows).is_empty()
+            && plan_rekeys(snapshot, rows).is_empty()
+            && super::resume_adoption::plan_adoptions(snapshot, rows).is_empty()
+        {
             return Self::Known(HashMap::new());
         }
         let mut terminals_by_pid: HashMap<u32, Vec<String>> = HashMap::new();

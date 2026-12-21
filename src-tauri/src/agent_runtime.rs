@@ -16971,9 +16971,12 @@ async fn heartbeat_once(payload: &LaunchPayload) -> anyhow::Result<()> {
     // apply, so the owning session supplies the declared `tenant_id` AND the
     // bearer slot. `payload.agent_session_id` is coord's id for the agent's
     // session and is only a registry id when this runner started it, so the
-    // common answer here is `Unresolved` — which keeps today's default slot on
-    // a single-bound device and degrades on a multi-bound one rather than
-    // renewing another tenant's claim under its credential.
+    // common answer here is `Unresolved`. The body then declares no tenant,
+    // and the request still presents the default slot as DEVICE proof through
+    // `claim_auth` on every device shape (plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a, D4:
+    // at the claim doors a paired-device bearer proves the device, not the
+    // tenant).
     let scope = crate::session::session_tenant_scope(payload.agent_session_id);
     let body = ClaimHeartbeat {
         kind: "phase".to_string(),
@@ -16984,12 +16987,14 @@ async fn heartbeat_once(payload: &LaunchPayload) -> anyhow::Result<()> {
     };
     let client = crate::coord_http::coord_client()
         .ok_or_else(|| anyhow::anyhow!("no shared coord client"))?;
-    let resp =
-        crate::auth::attach_device_auth_for(client.post(format!("{base}/claims/heartbeat")), scope)
-            .timeout(Duration::from_secs(5))
-            .json(&body)
-            .send()
-            .await?;
+    let resp = crate::claim_auth::attach_claim_auth(
+        client.post(format!("{base}/claims/heartbeat")),
+        scope,
+    )
+    .timeout(Duration::from_secs(5))
+    .json(&body)
+    .send()
+    .await?;
     if !resp.status().is_success() {
         return Err(anyhow::anyhow!(
             "claims heartbeat returned {}",
@@ -19605,6 +19610,68 @@ mod tests {
         .await;
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].contains("(drain_unreadable)"), "{reports:?}");
+    }
+
+    /// Source pin for the production wiring behind the test above. That test
+    /// drives `authorize_condition_check` with injected closures, so it would
+    /// stay green if `run_condition_check_terminal` stopped waiting for the
+    /// drain's boot read (for example, an empty `await_boot` closure) or
+    /// authorized before calling the helper. This pins the real call site: the
+    /// first closure waits on `coord_drain_state::await_boot_read`, the second
+    /// calls `authorize_spawn`, and nothing in the function authorizes before
+    /// that call (runner-spawn-bursts Phase 2 "known limits", #2467 / #3514).
+    #[test]
+    fn the_condition_check_waits_for_the_drain_boot_read_before_it_authorizes() {
+        let prod = replay_prod_source();
+        let body = replay_prod_fn_body(prod, "async fn run_condition_check_terminal(");
+        // Code only: the body carries long comments that cite fns with parens,
+        // and a comment must neither satisfy nor trip a pin.
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+
+        let (before_call, from_call) = code
+            .split_once("let authz = authorize_condition_check(")
+            .expect("run_condition_check_terminal authorizes through authorize_condition_check");
+        // The statement's own `.await;` at its indentation, so an `.await` inside
+        // a closure does not cut the call short.
+        let (call, after_call) = from_call
+            .split_once("\n    .await;\n")
+            .expect("the authorize_condition_check call is awaited as one statement");
+
+        let first_arg = call.trim_start();
+        assert!(
+            first_arg
+                .starts_with("|| crate::coord_drain_state::await_boot_read(Duration::from_secs("),
+            "the FIRST closure is exactly the bounded boot-read wait, returned to be \
+             awaited: {call}"
+        );
+        assert!(
+            call.contains("crate::agent_authorization::authorize_spawn("),
+            "the second closure authorizes the spawn: {call}"
+        );
+
+        for early in ["authorize_spawn(", "decide_drain(", "await_boot_read("] {
+            assert!(
+                !before_call.contains(early),
+                "nothing before the authorize_condition_check call may run `{early}`: \
+                 the authorization must be judged after the boot read"
+            );
+        }
+        assert_eq!(
+            code.matches("authorize_spawn(").count(),
+            1,
+            "the only authorization in run_condition_check_terminal is the one the \
+             boot read precedes"
+        );
+        assert!(
+            after_call
+                .trim_start()
+                .starts_with("if !authz.allows_spawn()"),
+            "the spawn is gated on that authorization's verdict, right after it"
+        );
     }
 
     /// The rung that exists today: coord ships the token only inside the
