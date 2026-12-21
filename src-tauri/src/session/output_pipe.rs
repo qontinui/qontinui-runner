@@ -78,9 +78,28 @@ use super::coord_sync::drain_body;
 use super::coord_sync::CoordSync;
 
 /// Flush the coalescing buffer at least this often, even if it hasn't hit
-/// the byte threshold. Keeps live-tail latency low (sub-100ms) while still
-/// batching bursts. Plan §Phase 8 "rate-limited".
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+/// the byte threshold. Plan §Phase 8 "rate-limited".
+///
+/// One second, not the 50 ms this started at. A Claude Code pane repaints its
+/// spinner and status line several times a second, so at 50 ms nearly every
+/// repaint became its own POST: on prod coord on 2026-12-21 the PTY chunks of
+/// the last day had a median of 74 bytes and a mean of 126 (218k rows), and the
+/// fleet's few devices drove up to ~40 `POST /sessions/:id/output` per second.
+/// Each POST costs coord a session lookup, a policy read, an egress read and a
+/// counter read before the insert. A second of live-tail latency on a shared
+/// mirror buys roughly a tenfold cut in requests, which is what turning coord
+/// sync on for every computer needs.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// After coord refuses a chunk with a 429 (`warm_quota_exceeded`, a
+/// `transcript_sync_disabled` egress refusal, or an edge rate limit), stop
+/// posting for this long. Output produced meanwhile is dropped exactly as the
+/// refused chunk was — the refusal says it would be dropped anyway — instead of
+/// re-asking coord on every tick. Before this, every live session re-posted on
+/// every flush while its tenant sat at quota (~324k refusals in 6 h on prod,
+/// 2026-12-21). Coord's warm-pressure reclaim runs every 60 s, so a refusal
+/// caused by a full quota clears within about one back-off.
+const REFUSAL_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Flush early once the buffer reaches this many bytes, so a burst doesn't
 /// wait the full interval. 16 KiB comfortably under coord's 1 MiB
@@ -148,6 +167,9 @@ async fn run_pipe(
     let mut next_offset: i64 = 0;
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Set by a 429 refusal; while it is in the future, buffered output is
+    // dropped instead of posted (see [`REFUSAL_BACKOFF`]).
+    let mut backoff = RefusalBackoff::default();
 
     loop {
         tokio::select! {
@@ -164,9 +186,9 @@ async fn run_pipe(
                                 };
                                 buffer.extend_from_slice(&processed);
                                 if buffer.len() >= FLUSH_BYTES {
-                                    flush(
+                                    flush_or_drop(
                                         &http, &url, session_id, &mut buffer,
-                                        &mut next_offset, tenant,
+                                        &mut next_offset, tenant, &mut backoff,
                                     )
                                     .await;
                                 }
@@ -178,9 +200,9 @@ async fn run_pipe(
                                         len = buffer.len(),
                                         "session output_pipe: buffer over hard cap — force flush"
                                     );
-                                    flush(
+                                    flush_or_drop(
                                         &http, &url, session_id, &mut buffer,
-                                        &mut next_offset, tenant,
+                                        &mut next_offset, tenant, &mut backoff,
                                     )
                                     .await;
                                 }
@@ -208,9 +230,9 @@ async fn run_pipe(
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         // Terminal closed. Final flush + exit.
-                        flush(
+                        flush_or_drop(
                             &http, &url, session_id, &mut buffer, &mut next_offset,
-                            tenant,
+                            tenant, &mut backoff,
                         )
                         .await;
                         tracing::info!(
@@ -225,14 +247,73 @@ async fn run_pipe(
             // stays low even on a trickle of output.
             _ = ticker.tick() => {
                 if !buffer.is_empty() {
-                    flush(
+                    flush_or_drop(
                         &http, &url, session_id, &mut buffer, &mut next_offset,
-                        tenant,
+                        tenant, &mut backoff,
                     )
                     .await;
                 }
             }
         }
+    }
+}
+
+/// What one [`flush`] call learned about coord's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    /// Stored, rejected for another reason, transport failure, egress off at
+    /// the source, or nothing to send: keep posting.
+    Continue,
+    /// Coord answered 429: back off for [`REFUSAL_BACKOFF`].
+    Refused,
+}
+
+/// The per-pipe 429 back-off window.
+#[derive(Debug, Default)]
+struct RefusalBackoff {
+    until: Option<tokio::time::Instant>,
+    /// Bytes dropped unsent during the current window, logged when it ends.
+    dropped_bytes: usize,
+}
+
+impl RefusalBackoff {
+    /// PURE given `now`: is the pipe inside a back-off window?
+    fn active(&self, now: tokio::time::Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    fn start(&mut self, now: tokio::time::Instant) {
+        self.until = Some(now + REFUSAL_BACKOFF);
+    }
+}
+
+/// [`flush`], unless a 429 back-off window is open — then the buffer is dropped
+/// unsent and counted.
+async fn flush_or_drop(
+    http: &reqwest::Client,
+    url: &str,
+    session_id: Uuid,
+    buffer: &mut Vec<u8>,
+    next_offset: &mut i64,
+    tenant: TenantScope,
+    backoff: &mut RefusalBackoff,
+) {
+    let now = tokio::time::Instant::now();
+    if backoff.active(now) {
+        backoff.dropped_bytes += buffer.len();
+        buffer.clear();
+        return;
+    }
+    if backoff.until.take().is_some() && backoff.dropped_bytes > 0 {
+        tracing::info!(
+            session = %session_id,
+            dropped_bytes = backoff.dropped_bytes,
+            "session output_pipe: refusal back-off ended — output produced during it was not sent"
+        );
+    }
+    backoff.dropped_bytes = 0;
+    if flush(http, url, session_id, buffer, next_offset, tenant).await == FlushOutcome::Refused {
+        backoff.start(now);
     }
 }
 
@@ -251,9 +332,9 @@ async fn flush(
     buffer: &mut Vec<u8>,
     next_offset: &mut i64,
     tenant: TenantScope,
-) {
+) -> FlushOutcome {
     if buffer.is_empty() {
-        return;
+        return FlushOutcome::Continue;
     }
     // The tenant's `egress_terminal_stream` switch, checked on EVERY flush so a
     // flip takes effect on the next coalesced chunk (plan
@@ -268,7 +349,7 @@ async fn flush(
             "session output_pipe: terminal streaming is off for this tenant — dropping chunk"
         );
         buffer.clear();
-        return;
+        return FlushOutcome::Continue;
     }
     let payload_b64 = crate::terminal::transport_stats::pipe_reencode(&buffer[..]);
     let offset = *next_offset;
@@ -278,6 +359,7 @@ async fn flush(
         "payload_b64": payload_b64,
     });
 
+    let mut outcome = FlushOutcome::Continue;
     match crate::auth::attach_device_auth_for(http.post(url).json(&body), tenant)
         .send()
         .await
@@ -295,8 +377,9 @@ async fn flush(
                 tracing::info!(
                     session = %session_id,
                     reason = %reason,
-                    "session output_pipe: coord refused chunk (429 {reason}) — dropping chunk"
+                    "session output_pipe: coord refused chunk (429 {reason}) — dropping chunk, backing off"
                 );
+                outcome = FlushOutcome::Refused;
                 // Drop the chunk (don't advance offset — but also don't
                 // resend; the bytes are gone for the shared tail). Clearing
                 // below handles it.
@@ -318,6 +401,7 @@ async fn flush(
         }
     }
     buffer.clear();
+    outcome
 }
 
 /// The reason a 429 on `POST /sessions/:id/output` is logged under: coord's
@@ -330,7 +414,28 @@ fn refusal_log_reason(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::refusal_log_reason;
+    use super::{refusal_log_reason, RefusalBackoff, FLUSH_INTERVAL, REFUSAL_BACKOFF};
+    use std::time::Duration;
+
+    #[test]
+    fn a_refusal_opens_a_backoff_window_that_ends() {
+        let now = tokio::time::Instant::now();
+        let mut b = RefusalBackoff::default();
+        assert!(!b.active(now), "no window before any refusal");
+        b.start(now);
+        assert!(b.active(now));
+        assert!(b.active(now + REFUSAL_BACKOFF - Duration::from_millis(1)));
+        assert!(!b.active(now + REFUSAL_BACKOFF));
+    }
+
+    #[test]
+    fn the_flush_interval_batches_repaints_and_the_backoff_outlasts_it() {
+        assert!(
+            FLUSH_INTERVAL >= Duration::from_millis(500),
+            "a sub-second tick posts most TUI repaints as their own chunk"
+        );
+        assert!(REFUSAL_BACKOFF > FLUSH_INTERVAL);
+    }
 
     #[test]
     fn a_429_is_logged_under_coords_parsed_reason() {
