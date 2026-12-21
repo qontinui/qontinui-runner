@@ -2140,10 +2140,16 @@ mod coord_sync_tests {
         assert!(s.coord_sync_enabled);
         assert!(s.session_metadata_sync_enabled);
         assert!(s.coord_sync_default_on_applied);
-        assert!(s.coord_sync_marker_pending, "the first load must persist it");
+        assert!(
+            s.coord_sync_marker_pending,
+            "the first load must persist it"
+        );
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"coord_sync_default_on_applied\":true"));
-        assert!(!json.contains("marker_pending"), "the pending flag is never written");
+        assert!(
+            !json.contains("marker_pending"),
+            "the pending flag is never written"
+        );
         // What that persist writes reloads as migrated, with nothing pending.
         let again = load_migrated(&json);
         assert!(again.coord_sync_enabled);
@@ -2175,7 +2181,10 @@ mod coord_sync_tests {
         assert!(!s.coord_sync_enabled);
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"coord_sync_enabled\":false"));
-        assert!(!json.contains("cloud_sync_enabled"), "only the new key is written");
+        assert!(
+            !json.contains("cloud_sync_enabled"),
+            "only the new key is written"
+        );
 
         let both = load_migrated(
             r#"{"cloud_sync_enabled": false, "coord_sync_enabled": true, "coord_sync_default_on_applied": true}"#,
@@ -4113,7 +4122,10 @@ pub struct Settings {
     /// [`migrate_coord_sync_default_on`]; the primary runner's first load
     /// persists the marker as `true` (a secondary keeps it in memory, like
     /// every load migration), after which an explicit `false` is honoured
-    /// again as a real choice. Defaults to `true` so a fresh install (whose
+    /// again as a real choice. Limit: a build older than this marker that
+    /// saves the same settings.json drops it (and a pre-rename build drops
+    /// `coord_sync_enabled`), so after a downgrade or a mixed-build share
+    /// the next load here re-migrates to ON. Defaults to `true` so a fresh install (whose
     /// sync flags are already on) never runs the migration and a user who
     /// turns sync off on a fresh install keeps that choice.
     #[serde(default = "default_true")]
@@ -5539,7 +5551,7 @@ pub fn load_settings_full() -> LoadedSettings {
         LOGGED.call_once(|| first = true);
         if first {
             info!(
-                "Skipping tier/local_user_id migration persist for secondary runner \
+                "Skipping tier/local_user_id/coord-sync-marker migration persist for secondary runner \
                  (instance={:?}) — would clobber the primary's shared settings.json; \
                  keeping the migration in-memory only (tier={:?}). Logged once per process.",
                 crate::instance::instance_name(),
@@ -5547,7 +5559,7 @@ pub fn load_settings_full() -> LoadedSettings {
             );
         } else {
             tracing::debug!(
-                "Skipping tier/local_user_id migration persist for secondary runner (tier={:?})",
+                "Skipping tier/local_user_id/coord-sync-marker migration persist for secondary runner (tier={:?})",
                 settings.tier
             );
         }
@@ -5663,8 +5675,9 @@ fn persist_load_migration(on_disk: &Settings, migrated: &Settings, tier_migratio
         error!("Failed to persist tier/local_user_id migration: {}", e);
     } else {
         info!(
-            "Persisted tier/local_user_id migration (tier={:?}, local_user_id set)",
-            to_persist.tier
+            "Persisted load migration (tier={:?}, local_user_id set, coord-sync marker written={})",
+            to_persist.tier,
+            on_disk.coord_sync_marker_pending
         );
     }
 }
@@ -7481,12 +7494,12 @@ pub fn save_helper_tasks_settings(helper_tasks: HelperTasksSettings) -> Result<(
 // Cloud Session Sync accessors
 // ============================================================================
 
-/// Get the cloud session sync consent flag (gate 1). Default false.
+/// Get the coord session sync consent flag (gate 1). Default true.
 pub fn get_coord_sync_enabled() -> bool {
     load_settings().coord_sync_enabled
 }
 
-/// Persist the cloud session sync consent flag.
+/// Persist the coord session sync consent flag.
 pub fn save_coord_sync_enabled(enabled: bool) -> Result<(), String> {
     update_settings(|settings| settings.coord_sync_enabled = enabled)
 }

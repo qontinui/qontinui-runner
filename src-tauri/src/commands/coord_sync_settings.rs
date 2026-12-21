@@ -21,7 +21,7 @@ use tracing::info;
 
 use super::CommandResponse;
 
-/// Get the current cloud session sync settings.
+/// Get the current coord session sync settings.
 #[tauri::command]
 pub fn get_coord_sync_settings() -> Result<CommandResponse, String> {
     let enabled = crate::settings::get_coord_sync_enabled();
@@ -32,7 +32,7 @@ pub fn get_coord_sync_settings() -> Result<CommandResponse, String> {
     })
 }
 
-/// Save the cloud session sync consent flag.
+/// Save the coord session sync consent flag.
 #[tauri::command]
 pub fn save_coord_sync_settings(coord_sync_enabled: bool) -> Result<CommandResponse, String> {
     info!(
