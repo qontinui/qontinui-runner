@@ -1531,7 +1531,7 @@ pub(crate) const COORD_EGRESS_REFUSAL_429: &str = r#"{"error":"transcript_sync_d
 /// parsed field, not a substring, so a `detail` string or an intermediary's
 /// page that merely mentions a reason does not turn a retryable 429 into a
 /// drop.
-fn output_chunk_terminal_429_reason(body: &str) -> Option<&'static str> {
+pub(crate) fn output_chunk_terminal_429_reason(body: &str) -> Option<&'static str> {
     parse_output_chunk_429(body)?.terminal_reason()
 }
 

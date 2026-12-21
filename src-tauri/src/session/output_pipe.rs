@@ -93,6 +93,140 @@ const FLUSH_BYTES: usize = 16 * 1024;
 /// buffer.
 const MAX_BUFFER_BYTES: usize = 512 * 1024;
 
+/// First pause after coord answers a STANDING refusal (a 429 whose `error` is
+/// `warm_quota_exceeded` or `transcript_sync_disabled`, see
+/// [`crate::session::coord_sync::output_chunk_terminal_429_reason`]). Retrying
+/// such an answer every [`FLUSH_INTERVAL`] cannot succeed until the tenant's
+/// state changes. Measured on spaceship 2026-12-20 (coord finding d37296f1),
+/// a busy box did it about 2.7 million times a day: one refused POST to coord
+/// per flush per session, plus one INFO line each. So the pipe stops posting
+/// for a while instead.
+const STANDING_REFUSAL_BACKOFF_START: Duration = Duration::from_secs(30);
+
+/// The cap the doubling pause grows to. A tenant that frees quota or turns
+/// sync back on is mirrored again within this long, which is fine for a
+/// courtesy mirror.
+const STANDING_REFUSAL_BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// What one [`flush`] observed: only a standing refusal changes the pipe's
+/// pacing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    /// Nothing posted (empty buffer, or the egress switch is off), or an
+    /// answer that does not pace the pipe (stored, 5xx, transport error,
+    /// retryable 429).
+    Neutral,
+    /// coord stored the chunk.
+    Stored,
+    /// coord answered a standing 429 (`error` verbatim).
+    StandingRefusal(&'static str),
+}
+
+/// Per-pipe pause after a standing refusal. While paused, buffered output is
+/// dropped locally (no POST, so coord answers nothing). That is the same loss a
+/// refused POST already caused, because a refused chunk is never re-sent.
+#[derive(Debug)]
+struct RefusalBackoff {
+    paused_until: Option<tokio::time::Instant>,
+    next_pause: Duration,
+    /// Chunks dropped locally during the current pause, reported by the first
+    /// flush after it ends (or when the pipe exits).
+    dropped_chunks: u64,
+    dropped_bytes: u64,
+}
+
+impl RefusalBackoff {
+    fn new() -> Self {
+        Self {
+            paused_until: None,
+            next_pause: STANDING_REFUSAL_BACKOFF_START,
+            dropped_chunks: 0,
+            dropped_bytes: 0,
+        }
+    }
+
+    /// Whether a flush at `now` must be skipped (and the buffer dropped).
+    fn paused(&self, now: tokio::time::Instant) -> bool {
+        self.paused_until.is_some_and(|until| now < until)
+    }
+
+    /// Record a standing refusal at `now`. Returns the pause just started.
+    fn on_refusal(&mut self, now: tokio::time::Instant) -> Duration {
+        let pause = self.next_pause;
+        self.paused_until = Some(now + pause);
+        self.next_pause = (pause * 2).min(STANDING_REFUSAL_BACKOFF_MAX);
+        pause
+    }
+
+    /// A stored chunk ends any backoff: the next refusal starts small again.
+    fn on_stored(&mut self) {
+        self.paused_until = None;
+        self.next_pause = STANDING_REFUSAL_BACKOFF_START;
+    }
+
+    fn count_drop(&mut self, bytes: usize) {
+        self.dropped_chunks += 1;
+        self.dropped_bytes += bytes as u64;
+    }
+
+    /// Take (and reset) the drop counters for the pause that just ended.
+    fn take_drops(&mut self) -> (u64, u64) {
+        let out = (self.dropped_chunks, self.dropped_bytes);
+        self.dropped_chunks = 0;
+        self.dropped_bytes = 0;
+        out
+    }
+}
+
+/// Flush through the backoff: skip the POST while paused (dropping the
+/// buffer), otherwise post and update the backoff from the answer. Logs one
+/// INFO line per pause started, never one per chunk.
+#[allow(clippy::too_many_arguments)]
+async fn paced_flush(
+    http: &reqwest::Client,
+    url: &str,
+    session_id: Uuid,
+    buffer: &mut Vec<u8>,
+    next_offset: &mut i64,
+    tenant: TenantScope,
+    backoff: &mut RefusalBackoff,
+) {
+    if buffer.is_empty() {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    if backoff.paused(now) {
+        backoff.count_drop(buffer.len());
+        buffer.clear();
+        return;
+    }
+    let (dropped_chunks, dropped_bytes) = backoff.take_drops();
+    if dropped_chunks > 0 {
+        tracing::info!(
+            session = %session_id,
+            dropped_chunks,
+            dropped_bytes,
+            "session output_pipe: mirror pause ended — {dropped_chunks} chunks \
+             ({dropped_bytes} bytes) were dropped locally during it"
+        );
+    }
+    match flush(http, url, session_id, buffer, next_offset, tenant).await {
+        FlushOutcome::Stored => backoff.on_stored(),
+        FlushOutcome::StandingRefusal(reason) => {
+            let pause = backoff.on_refusal(now);
+            tracing::info!(
+                session = %session_id,
+                reason,
+                pause_secs = pause.as_secs(),
+                "session output_pipe: coord refused chunk (429 {reason}) — pausing the mirror \
+                 for {}s; output in the pause is dropped locally",
+                pause.as_secs()
+            );
+        }
+        FlushOutcome::Neutral => {}
+    }
+}
+
 // Secret redaction moved to the shared [`super::redact`] module (plan
 // `2026-07-09-runner-session-history-cloud-sync` Phase 3) so the transcript
 // emitter and this pipe run the exact same sweep. Tests live there too.
@@ -148,6 +282,7 @@ async fn run_pipe(
     let mut next_offset: i64 = 0;
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut backoff = RefusalBackoff::new();
 
     loop {
         tokio::select! {
@@ -164,9 +299,9 @@ async fn run_pipe(
                                 };
                                 buffer.extend_from_slice(&processed);
                                 if buffer.len() >= FLUSH_BYTES {
-                                    flush(
+                                    paced_flush(
                                         &http, &url, session_id, &mut buffer,
-                                        &mut next_offset, tenant,
+                                        &mut next_offset, tenant, &mut backoff,
                                     )
                                     .await;
                                 }
@@ -178,9 +313,9 @@ async fn run_pipe(
                                         len = buffer.len(),
                                         "session output_pipe: buffer over hard cap — force flush"
                                     );
-                                    flush(
+                                    paced_flush(
                                         &http, &url, session_id, &mut buffer,
-                                        &mut next_offset, tenant,
+                                        &mut next_offset, tenant, &mut backoff,
                                     )
                                     .await;
                                 }
@@ -208,13 +343,16 @@ async fn run_pipe(
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         // Terminal closed. Final flush + exit.
-                        flush(
+                        paced_flush(
                             &http, &url, session_id, &mut buffer, &mut next_offset,
-                            tenant,
+                            tenant, &mut backoff,
                         )
                         .await;
+                        let (dropped_chunks, dropped_bytes) = backoff.take_drops();
                         tracing::info!(
                             session = %session_id,
+                            dropped_chunks,
+                            dropped_bytes,
                             "session output_pipe: transport closed — pipe exiting"
                         );
                         return;
@@ -225,9 +363,9 @@ async fn run_pipe(
             // stays low even on a trickle of output.
             _ = ticker.tick() => {
                 if !buffer.is_empty() {
-                    flush(
+                    paced_flush(
                         &http, &url, session_id, &mut buffer, &mut next_offset,
-                        tenant,
+                        tenant, &mut backoff,
                     )
                     .await;
                 }
@@ -239,11 +377,11 @@ async fn run_pipe(
 /// POST the buffered bytes as one coalesced chunk + advance the offset.
 /// Best-effort: a coord-side failure (network, 429 quota, 5xx) is logged
 /// and the buffer is cleared — output streaming is a courtesy mirror, so
-/// we never block the operator's session or retry-storm coord. A 429 is
-/// logged at info naming coord's parsed reason (`warm_quota_exceeded`,
-/// `transcript_sync_disabled`, … — see [`refusal_log_reason`]) and treated
-/// as "stop trying for now"; the next flush simply tries again on fresh
-/// output (coord re-checks its policy each call).
+/// we never block the operator's session or retry-storm coord. A STANDING 429
+/// (`warm_quota_exceeded`, `transcript_sync_disabled`) is returned as
+/// [`FlushOutcome::StandingRefusal`] so [`paced_flush`] can pause the mirror
+/// and log it once. Any other 429 is logged at info under coord's parsed
+/// reason ([`refusal_log_reason`]), as before, and the next flush tries again.
 async fn flush(
     http: &reqwest::Client,
     url: &str,
@@ -251,9 +389,9 @@ async fn flush(
     buffer: &mut Vec<u8>,
     next_offset: &mut i64,
     tenant: TenantScope,
-) {
+) -> FlushOutcome {
     if buffer.is_empty() {
-        return;
+        return FlushOutcome::Neutral;
     }
     // The tenant's `egress_terminal_stream` switch, checked on EVERY flush so a
     // flip takes effect on the next coalesced chunk (plan
@@ -268,7 +406,7 @@ async fn flush(
             "session output_pipe: terminal streaming is off for this tenant — dropping chunk"
         );
         buffer.clear();
-        return;
+        return FlushOutcome::Neutral;
     }
     let payload_b64 = crate::terminal::transport_stats::pipe_reencode(&buffer[..]);
     let offset = *next_offset;
@@ -278,7 +416,7 @@ async fn flush(
         "payload_b64": payload_b64,
     });
 
-    match crate::auth::attach_device_auth_for(http.post(url).json(&body), tenant)
+    let outcome = match crate::auth::attach_device_auth_for(http.post(url).json(&body), tenant)
         .send()
         .await
     {
@@ -290,16 +428,24 @@ async fn flush(
                 // on coord). On success, the bytes are durably in warm.
                 *next_offset += len;
                 drain_body(resp).await;
+                FlushOutcome::Stored
             } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let reason = refusal_log_reason(&resp.text().await.unwrap_or_default());
-                tracing::info!(
-                    session = %session_id,
-                    reason = %reason,
-                    "session output_pipe: coord refused chunk (429 {reason}) — dropping chunk"
-                );
                 // Drop the chunk (don't advance offset — but also don't
                 // resend; the bytes are gone for the shared tail). Clearing
                 // below handles it.
+                let body = resp.text().await.unwrap_or_default();
+                match crate::session::coord_sync::output_chunk_terminal_429_reason(&body) {
+                    Some(reason) => FlushOutcome::StandingRefusal(reason),
+                    None => {
+                        let reason = refusal_log_reason(&body);
+                        tracing::info!(
+                            session = %session_id,
+                            reason = %reason,
+                            "session output_pipe: coord refused chunk (429 {reason}) — dropping chunk"
+                        );
+                        FlushOutcome::Neutral
+                    }
+                }
             } else {
                 drain_body(resp).await;
                 tracing::debug!(
@@ -307,6 +453,7 @@ async fn flush(
                     %status,
                     "session output_pipe: coord rejected chunk — dropping"
                 );
+                FlushOutcome::Neutral
             }
         }
         Err(e) => {
@@ -315,9 +462,11 @@ async fn flush(
                 error = %e,
                 "session output_pipe: POST failed — dropping chunk (courtesy mirror)"
             );
+            FlushOutcome::Neutral
         }
-    }
+    };
     buffer.clear();
+    outcome
 }
 
 /// The reason a 429 on `POST /sessions/:id/output` is logged under: coord's
@@ -448,5 +597,150 @@ mod drain_tests {
             .await;
             probe.assert_all_drained().await;
         }
+    }
+}
+
+/// A standing 429 pauses the mirror instead of re-posting every flush tick
+/// (the 2.7M-refused-POSTs-a-day shape measured on spaceship 2026-12-20).
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+    use crate::egress::test_support::pin;
+    use crate::egress::{Flow, Level};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_pause_doubles_to_its_cap_and_a_store_resets_it() {
+        let mut b = RefusalBackoff::new();
+        let t0 = tokio::time::Instant::now();
+        assert!(!b.paused(t0), "a fresh pipe is not paused");
+        assert_eq!(b.on_refusal(t0), STANDING_REFUSAL_BACKOFF_START);
+        assert!(b.paused(t0 + Duration::from_secs(1)));
+        assert!(!b.paused(t0 + STANDING_REFUSAL_BACKOFF_START));
+        let seq: Vec<u64> = (0..6).map(|_| b.on_refusal(t0).as_secs()).collect();
+        assert_eq!(seq, vec![60, 120, 240, 480, 600, 600], "doubles, then capped");
+        b.on_stored();
+        assert!(!b.paused(t0));
+        assert_eq!(b.on_refusal(t0), STANDING_REFUSAL_BACKOFF_START);
+    }
+
+    /// A loopback coord answering every POST with `status` and `body`, counting
+    /// requests.
+    async fn refusing_coord(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    async fn paced_flushes(status: u16, body: &'static str, n: usize) -> (usize, RefusalBackoff) {
+        let _amb = crate::test_env::isolated_ambient();
+        let _pin = pin(Flow::TerminalStream, Level::On);
+        let (base, hits) = refusing_coord(status, body).await;
+        let url = format!("{base}/sessions/{}/output", Uuid::nil());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut backoff = RefusalBackoff::new();
+        let mut offset = 0i64;
+        for _ in 0..n {
+            let mut buffer = b"terminal bytes".to_vec();
+            paced_flush(
+                &http,
+                &url,
+                Uuid::nil(),
+                &mut buffer,
+                &mut offset,
+                TenantScope::Unresolved,
+                &mut backoff,
+            )
+            .await;
+            assert!(buffer.is_empty(), "a flush always clears the buffer");
+            assert_eq!(offset, 0, "a refused or dropped chunk never advances the offset");
+        }
+        (hits.load(Ordering::SeqCst), backoff)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standing_refusal_posts_once_then_drops_locally() {
+        let (hits, mut backoff) =
+            paced_flushes(429, r#"{"error":"warm_quota_exceeded","quota":5}"#, 5).await;
+        assert_eq!(hits, 1, "one POST, then the pause drops output locally");
+        assert_eq!(backoff.take_drops(), (4, 4 * 14));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_chunk_after_the_pause_resumes_and_resets_the_backoff() {
+        let _amb = crate::test_env::isolated_ambient();
+        let _pin = pin(Flow::TerminalStream, Level::On);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            let h = h.clone();
+            async move {
+                let n = h.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = if n == 0 {
+                    (429, r#"{"error":"warm_quota_exceeded","quota":5}"#)
+                } else {
+                    (200, "{}")
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}/sessions/{}/output", Uuid::nil());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut backoff = RefusalBackoff::new();
+        let mut offset = 0i64;
+        for i in 0..3 {
+            if i == 2 {
+                // End the pause without sleeping.
+                backoff.paused_until =
+                    Some(tokio::time::Instant::now() - Duration::from_millis(1));
+            }
+            let mut buffer = b"terminal bytes".to_vec();
+            paced_flush(
+                &http,
+                &url,
+                Uuid::nil(),
+                &mut buffer,
+                &mut offset,
+                TenantScope::Unresolved,
+                &mut backoff,
+            )
+            .await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "refused, dropped locally, then posted");
+        assert_eq!(offset, 14, "the stored chunk advances the offset");
+        assert_eq!(backoff.next_pause, STANDING_REFUSAL_BACKOFF_START, "a store resets");
+        assert!(backoff.paused_until.is_none());
+        assert_eq!(backoff.take_drops(), (0, 0), "the ended pause's drops were reported");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retryable_429_does_not_pause() {
+        let (hits, _) = paced_flushes(429, r#"{"error":"rate_limited"}"#, 3).await;
+        assert_eq!(hits, 3, "an edge/pacing 429 keeps posting");
     }
 }
