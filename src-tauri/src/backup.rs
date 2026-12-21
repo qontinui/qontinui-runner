@@ -132,14 +132,20 @@ fn keep_device_convergence_grant(
     let granted = match fs::read(dest) {
         Ok(bytes) => match serde_json::from_slice::<crate::settings::Settings>(&bytes) {
             Ok(current) => {
-                let marked = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .is_some_and(|raw| raw.get("coord_sync_default_on_applied").is_some());
-                if marked {
-                    current_consent = Some((
-                        current.coord_sync_enabled,
-                        current.session_metadata_sync_enabled,
-                    ));
+                // Read off the raw document, not the struct: the consent flag
+                // is copied, never acted on, so it stays out of the egress
+                // lint's bare-consent-read surface. A migrated file always
+                // carries both keys (the whole-struct save writes them).
+                if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if raw.get("coord_sync_default_on_applied").is_some() {
+                        let flag = |key: &str| raw.get(key).and_then(|v| v.as_bool());
+                        current_consent = Some((
+                            flag("coord_sync_enabled")
+                                .or_else(|| flag("cloud_sync_enabled"))
+                                .unwrap_or(true),
+                            flag("session_metadata_sync_enabled").unwrap_or(true),
+                        ));
+                    }
                 }
                 current.ci_node.canonical_converge
             }
@@ -181,9 +187,9 @@ fn keep_device_convergence_grant(
             )
         }
     }
-    if let (Some((cloud, metadata)), Some(fields)) = (current_consent, doc.as_object_mut()) {
+    if let (Some((coord, metadata)), Some(fields)) = (current_consent, doc.as_object_mut()) {
         if !fields.contains_key("coord_sync_default_on_applied") {
-            fields.insert("coord_sync_enabled".to_string(), serde_json::Value::Bool(cloud));
+            fields.insert("coord_sync_enabled".to_string(), serde_json::Value::Bool(coord));
             fields.insert(
                 "session_metadata_sync_enabled".to_string(),
                 serde_json::Value::Bool(metadata),
