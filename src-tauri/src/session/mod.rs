@@ -1718,6 +1718,54 @@ impl SessionRegistry {
         Ok(id)
     }
 
+    /// Post the coord row a terminal create WITHHELD because its tenant was
+    /// [`NewSessionTenant::Undetermined`], now that a later read decided it.
+    ///
+    /// A create whose tenant decision missed its budget registers locally with
+    /// no tenant and sends a `started` row carrying an explicit null tenant,
+    /// which coord refuses — so the pane has no `coord.sessions` row, and every
+    /// heartbeat, output chunk and close it emits for its life is answered
+    /// `404 session_not_found` (spaceship, 2026-12-20: 1039 heartbeats from one
+    /// gate-continuation pane in five hours). This stamps `tenant` on the live
+    /// record and records a fresh `started` row of the shape
+    /// [`Self::write_external_started`] writes, under the SAME id, so the drain
+    /// creates the row coord never had and the pane's later rows land on it.
+    ///
+    /// Returns `Ok(false)`, writing nothing, when the session is unknown,
+    /// closed, or already carries a tenant: a stamped tenant was decided by a
+    /// create or a caller, and only the withheld shape is ever re-posted.
+    pub fn post_withheld_row_with_tenant(
+        &self,
+        id: Uuid,
+        tenant: Uuid,
+    ) -> Result<bool, SessionError> {
+        let payload = {
+            let mut sessions = self.sessions.lock().expect("session registry poisoned");
+            let Some(rec) = sessions.get_mut(&id) else {
+                return Ok(false);
+            };
+            if matches!(rec.state, SessionState::Closed) || rec.intent.tenant_id.is_some() {
+                return Ok(false);
+            }
+            rec.intent.tenant_id = Some(tenant);
+            rec.row_tenant = RowTenant::Authored;
+            json!({
+                "id": id,
+                "kind": rec.intent.kind.as_str(),
+                "intent": rec.intent,
+                "state": rec.state.as_str(),
+                "started_at": rec.started_at,
+                "parent_session_id": rec.parent_session_id,
+                "claude_code_session_id": rec.claude_code_session_id,
+            })
+        };
+        self.coord_sync
+            .outbox()
+            .record(self.machine_id, id, SessionEventKind::Started, payload)
+            .map_err(|e| SessionError::Outbox(e.to_string()))?;
+        Ok(true)
+    }
+
     /// [`SessionRegistry::register_external_with_lineage`], but the id is
     /// reported only once COORD has confirmed the row.
     ///
@@ -3546,6 +3594,77 @@ mod tests {
             desc.parent_session_id, None,
             "a fresh spawn has no coord parent"
         );
+    }
+
+    /// A create whose tenant was `Undetermined` sent a `started` row coord
+    /// refuses; once a later read decides the tenant, the SAME id gets a fresh
+    /// `started` row carrying it, exactly once, and never for a closed
+    /// session or one that already carries a tenant.
+    #[test]
+    fn post_withheld_row_with_tenant_reposts_started_once_under_the_same_id() {
+        let (reg, _fx) = make_registry();
+        let id = reg
+            .register_external_with_lineage_decided(
+                shell_intent(),
+                None,
+                Some("33333333-3333-4333-8333-333333333333".to_string()),
+                Some(NewSessionTenant::Undetermined),
+            )
+            .unwrap();
+        let started = |reg: &Arc<SessionRegistry>| -> Vec<serde_json::Value> {
+            reg.coord_sync
+                .outbox()
+                .pending()
+                .unwrap()
+                .into_iter()
+                .filter(|r| {
+                    r.event_kind == SessionEventKind::Started.as_str() && r.session_id == id
+                })
+                .map(|r| r.payload)
+                .collect()
+        };
+        let first = started(&reg);
+        assert_eq!(first.len(), 1);
+        assert!(
+            first[0]["tenant_id"].is_null(),
+            "the withheld create names no tenant"
+        );
+
+        let tenant = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+        assert!(reg.post_withheld_row_with_tenant(id, tenant).unwrap());
+        let rows = started(&reg);
+        assert_eq!(rows.len(), 2, "one fresh started row");
+        let again = &rows[1];
+        assert_eq!(again["id"], id.to_string());
+        assert_eq!(again["intent"]["tenant_id"], tenant.to_string());
+        assert!(
+            again.get("tenant_id").is_none(),
+            "no explicit null on the re-post"
+        );
+        assert_eq!(
+            again["claude_code_session_id"],
+            "33333333-3333-4333-8333-333333333333"
+        );
+        assert_eq!(reg.describe(id).unwrap().intent.tenant_id, Some(tenant));
+
+        // Already stamped: a second decision writes nothing.
+        assert!(!reg.post_withheld_row_with_tenant(id, tenant).unwrap());
+        assert_eq!(started(&reg).len(), 2);
+
+        // Closed and unknown sessions write nothing either.
+        let other = reg
+            .register_external_with_lineage_decided(
+                shell_intent(),
+                None,
+                None,
+                Some(NewSessionTenant::Undetermined),
+            )
+            .unwrap();
+        reg.close_by_id(other).unwrap();
+        assert!(!reg.post_withheld_row_with_tenant(other, tenant).unwrap());
+        assert!(!reg
+            .post_withheld_row_with_tenant(Uuid::new_v4(), tenant)
+            .unwrap());
     }
 
     /// Phase 2b of plan
