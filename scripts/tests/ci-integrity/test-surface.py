@@ -493,8 +493,12 @@ for name, text in [("a !!merge SEQUENCE key", SEQ_MERGE_KEY),
                    ("a plain `<<` flow key", FLOW_PLAIN_MERGE)]:
     parsed = jobs_of(text)
     if parsed is None and text in NON_SCALAR_MERGE_KEYS:
-        eq(name + " is a hard parse error on this PyYAML (%s), never 'unchanged'"
-           % yaml.__version__, None, surface(text))
+        # Only a PyYAML newer than 6.0.2 may refuse these: 6.0.2 merges them,
+        # so a parse failure there is a regression, not version drift.
+        eq(name + " is refused at parse only on PyYAML > 6.0.2 (here %s)"
+           % yaml.__version__, True,
+           tuple(int(p) for p in re.findall(r"\d+", yaml.__version__)[:3])
+           > (6, 0, 2))
     else:
         eq(name + " DOES digest like the plain job (hence the refusal)", True,
            parsed is not None
