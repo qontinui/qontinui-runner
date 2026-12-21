@@ -584,7 +584,30 @@ jobs:
 
           echo "scanning tree: $(git rev-parse HEAD) (PR head merged with live ${BASE_REF})"
 
+      # SELF-HOSTED: prefer the host's own Python 3.12+. actions/setup-python
+      # has no CPython build for Debian 13 ("The version '3.12' with
+      # architecture 'x64' was not found for Debian 13."), so on a nawa runner
+      # whose `_work/_tool` holds no 3.12 the step failed before the gate ran,
+      # and coord read the red
+      # merge candidate as content (qontinui-runner#3744's jobs 156337833064
+      # and 156387616690 on nawa-coord-1/-2, #3707's 156410606124 on
+      # nawa-coord-3, 2026-12-20). The host's python3 is used
+      # only when it is 3.12 or newer; otherwise setup-python still provisions
+      # one, exactly as on a hosted VM.
+      - id: host-python
+        name: "Self-hosted: use the host's Python 3.12+ when it has one"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+            echo "python-version=$(python3 -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+            echo "using the host's $(command -v python3) ($(python3 --version 2>&1))"
+          else
+            echo "the host's python3 is absent or older than 3.12; setup-python provisions one"
+          fi
+
       - uses: actions/setup-python@v5
+        if: steps.host-python.outputs.python-version == ''
         with:
           python-version: "3.12"
 
