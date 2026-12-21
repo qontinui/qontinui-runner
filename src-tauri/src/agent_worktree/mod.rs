@@ -124,6 +124,12 @@ pub struct ClaimSpawnContext {
     pub intent: Option<String>,
     pub plan_id: Option<String>,
     pub phase: Option<String>,
+    /// The checkout path a `worktree` claim names, as the caller held it —
+    /// NOT rebuilt from `resource_key`, which is lowercased for the guard and
+    /// so names no directory on a case-sensitive filesystem. Lets
+    /// [`crate::claim_auth::claim_scope_for_resource`] resolve the repo's
+    /// owning tenant. `None` for every other kind.
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 /// Normalize a canonical checkout path into the exact `resource_key` form
@@ -162,6 +168,7 @@ impl ClaimSpawnContext {
             intent: intent.map(|s| s.to_string()),
             plan_id: None,
             phase: None,
+            repo_path: Some(canonical.to_path_buf()),
         }
     }
 
@@ -182,6 +189,7 @@ impl ClaimSpawnContext {
             intent: intent.map(|s| s.to_string()),
             plan_id: None,
             phase: None,
+            repo_path: None,
         }
     }
 
@@ -209,6 +217,7 @@ impl ClaimSpawnContext {
                     intent: intent_s,
                     plan_id: Some(p.to_string()),
                     phase: Some(n.to_string()),
+                    repo_path: None,
                 });
             }
         }
@@ -225,6 +234,7 @@ impl ClaimSpawnContext {
                     intent: intent_s,
                     plan_id: None,
                     phase: None,
+                    repo_path: None,
                 });
             }
         }
@@ -318,9 +328,16 @@ async fn pre_allocate_claim(
     // D1's rule apply: declare the tenant in the body AND present that tenant's
     // slot. `agent_session_id` is a loose id space here (some callers pass an
     // orchestration `task_run_id`, the operator's own terminal passes `None`),
-    // so `Unresolved` is the common and honest answer — default slot on a
-    // single-bound device, unauthenticated on a multi-bound one.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // so `Unresolved` is the common answer; a `worktree` key then takes its
+    // repo's owning tenant when the resolver can name a bound one. Whatever
+    // the scope, the claim presents device proof (`claim_auth`, plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a).
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        ctx.kind,
+        ctx.repo_path.as_deref(),
+    )
+    .await;
     let body = claim_request_body(
         ctx.kind,
         &ctx.resource_key,
@@ -333,7 +350,7 @@ async fn pre_allocate_claim(
     let client = crate::coord_http::coord_client()
         .ok_or_else(|| ClaimCallError::Final("no shared coord client".to_string()))?;
     let resp =
-        crate::auth::attach_device_auth_for(client.post(&url).timeout(timeout).json(&body), scope)
+        crate::claim_auth::attach_claim_auth(client.post(&url).timeout(timeout).json(&body), scope)
             .send()
             .await
             .map_err(|e| {
@@ -444,6 +461,7 @@ async fn acquire_one_claim(
                 resource_key: ctx.resource_key.clone(),
                 ttl_seconds,
                 agent_session_id,
+                repo_path: ctx.repo_path.clone(),
             })
         }
         Ok(AcquireOutcome::Held(conflict)) => {
@@ -473,6 +491,7 @@ async fn release_all_claims_best_effort(
             c.agent_session_id,
             &c.kind,
             &c.resource_key,
+            c.repo_path.as_deref(),
         )
         .await;
     }
@@ -552,6 +571,9 @@ pub struct ClaimHeartbeatHandle {
     pub coord_http_base: String,
     /// Same value carried so the release POST matches the acquire's owner token.
     pub agent_session_id: Option<uuid::Uuid>,
+    /// The claim's checkout path, for the release's repo-tenant resolution
+    /// (see [`ClaimSpawnContext::repo_path`]).
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 impl Drop for ClaimHeartbeatHandle {
@@ -593,6 +615,7 @@ pub fn spawn_heartbeat_task<F>(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: String,
+    repo_path: Option<std::path::PathBuf>,
     ttl_seconds: i64,
     on_stolen: F,
 ) -> ClaimHeartbeatHandle
@@ -613,6 +636,7 @@ where
         agent_session_id,
         kind_owned,
         resource_clone,
+        repo_path.clone(),
         interval_secs,
         cancel_clone,
         on_stolen,
@@ -626,6 +650,7 @@ where
         machine_id,
         coord_http_base,
         agent_session_id,
+        repo_path,
     }
 }
 
@@ -640,6 +665,7 @@ async fn heartbeat_loop<F>(
     agent_session_id: Option<uuid::Uuid>,
     kind_owned: String,
     resource_clone: String,
+    repo_path: Option<std::path::PathBuf>,
     interval_secs: u64,
     cancel_clone: CancellationToken,
     on_stolen: F,
@@ -680,6 +706,7 @@ async fn heartbeat_loop<F>(
                     agent_session_id,
                     &kind_owned,
                     &resource_clone,
+                    repo_path.as_deref(),
                 ) => res,
             };
             match outcome {
@@ -729,12 +756,20 @@ async fn heartbeat_once(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: &str,
+    repo_path: Option<&std::path::Path>,
 ) -> Result<HeartbeatTickOutcome, String> {
     let url = format!("{}/claims/heartbeat", coord_http_base.trim_end_matches('/'));
     // Phase 5 — same rule as the acquire this renews: declare the tenant and
     // present its slot. Resolved per tick rather than captured at spawn so a
     // session that registers after the heartbeat loop starts is picked up.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // Presented through `claim_auth`, so an unresolved scope still proves the
+    // device.
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        kind,
+        repo_path,
+    )
+    .await;
     let body = claim_request_body(
         kind,
         resource_key,
@@ -745,7 +780,7 @@ async fn heartbeat_once(
     );
     let client =
         crate::coord_http::coord_client().ok_or_else(|| "no shared coord client".to_string())?;
-    let resp = crate::auth::attach_device_auth_for(
+    let resp = crate::claim_auth::attach_claim_auth(
         client
             .post(&url)
             .timeout(Duration::from_secs(5))
@@ -794,12 +829,19 @@ pub async fn release_claim_best_effort(
     agent_session_id: Option<uuid::Uuid>,
     kind: &str,
     resource_key: &str,
+    repo_path: Option<&std::path::Path>,
 ) {
     let url = format!("{}/claims/release", coord_http_base.trim_end_matches('/'));
     // Phase 5 — the release verb matches the acquire's owner token, and coord
     // stamps `metadata.tenant_id` on the release audit row too, so it states
-    // the same scope rather than defaulting.
-    let scope = crate::session::session_tenant_scope(agent_session_id);
+    // the same scope rather than defaulting, and presents device proof through
+    // `claim_auth` like the acquire.
+    let scope = crate::claim_auth::claim_scope_for_resource(
+        crate::session::session_tenant_scope(agent_session_id),
+        kind,
+        repo_path,
+    )
+    .await;
     let body = claim_request_body(
         kind,
         resource_key,
@@ -812,7 +854,7 @@ pub async fn release_claim_best_effort(
         warn!("release_claim_best_effort: no shared coord client");
         return;
     };
-    match crate::auth::attach_device_auth_for(
+    match crate::claim_auth::attach_claim_auth(
         client
             .post(&url)
             .timeout(Duration::from_secs(5))
@@ -1077,6 +1119,11 @@ pub struct ActiveClaim {
     /// identically on acquire/heartbeat/release. Plan
     /// 2026-06-03-coord-session-scoped-claim-owner follow-up.
     pub agent_session_id: Option<uuid::Uuid>,
+    /// [`ClaimSpawnContext::repo_path`], carried so the heartbeat and the
+    /// release resolve the same repo tenant the acquire did. Runner-local:
+    /// never serialized to the webview.
+    #[serde(skip)]
+    pub repo_path: Option<std::path::PathBuf>,
 }
 
 // =============================================================================
@@ -1826,6 +1873,23 @@ fn allocate_request_body(
     body
 }
 
+/// Declare the gate continuation an allocate is made for: `continuation_gate_id`
+/// on the body when there is one, the key ABSENT otherwise. coord's intake hold
+/// passes a held repo's allocate that names a continuation its own gate row
+/// shows dispatched to the requesting device (plan
+/// `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns` D3,
+/// Phase 1); an older coord ignores the unknown key (`AllocateRequest` has no
+/// `deny_unknown_fields`).
+fn with_continuation_gate_id(
+    mut body: serde_json::Value,
+    continuation_gate_id: Option<uuid::Uuid>,
+) -> serde_json::Value {
+    if let Some(gate_id) = continuation_gate_id {
+        body["continuation_gate_id"] = serde_json::json!(gate_id);
+    }
+    body
+}
+
 /// The tenant an allocate is made under: the owning session's registry tenant,
 /// else the tenant the spawn chose.
 ///
@@ -1977,6 +2041,7 @@ pub async fn allocate_and_materialize_with_claim(
     spawn_tenant: Option<uuid::Uuid>,
     shared_branch: SharedBranchPolicy,
     edit_siblings: &[String],
+    continuation_gate_id: Option<uuid::Uuid>,
     deadline: acquire_retry::RetryDeadline,
 ) -> Result<MaterializeOutcome, AllocateError> {
     if !worktree_mode_enabled() {
@@ -2024,14 +2089,17 @@ pub async fn allocate_and_materialize_with_claim(
         crate::session::session_tenant_scope(agent_session_id),
         spawn_tenant,
     );
-    let body = allocate_request_body(
-        machine_id,
-        agent_session_id,
-        repos,
-        intent,
-        declared_overlap_paths,
-        scope,
-        edit_siblings,
+    let body = with_continuation_gate_id(
+        allocate_request_body(
+            machine_id,
+            agent_session_id,
+            repos,
+            intent,
+            declared_overlap_paths,
+            scope,
+            edit_siblings,
+        ),
+        continuation_gate_id,
     );
 
     let url = format!("{}/agents/allocate", coord_http_base.trim_end_matches('/'));
@@ -2050,8 +2118,9 @@ pub async fn allocate_and_materialize_with_claim(
             release_all_claims_best_effort(coord_http_base, machine_id, &active_claims).await;
             if hand_back {
                 // An attempt that carried the id went unanswered (a timeout, a
-                // transport error, a 5xx), so it may still have committed rows
-                // no response named: hand back whatever this run's id holds.
+                // transport error, a 5xx), or answered 2xx with a body that
+                // did not decode, so it may have committed rows no response
+                // named: hand back whatever this run's id holds.
                 // Gated on the id having been SENT, not on the error's type, so
                 // an interactive single-attempt timeout hands back too and a
                 // run that dropped the id hands back nothing.
@@ -2572,9 +2641,14 @@ async fn materialize_allocation(
 /// [`AllocateError::Other`].
 ///
 /// The second value says whether the caller must hand the run back by its id
-/// on failure: true when an attempt CARRYING the id went unanswered (a
-/// transient outcome, which may have committed), and the id was never dropped
-/// (a coord that refused it stores no row under it).
+/// on failure: true when an attempt CARRYING the id may have committed rows no
+/// usable answer named, and the id was never dropped (a coord that refused it
+/// stores no row under it). Two outcomes say so: an unanswered attempt (a
+/// transient outcome, which may have committed), and a 2xx whose body does not
+/// decode, after which coord has almost certainly committed (coord finding
+/// `c939c5a0-690b-49d4-8436-d813a53d018d`). The undecodable 2xx is handed back
+/// rather than retried: a retry with the same id is answered
+/// `client_allocation_id_duplicate`, which carries no token either.
 async fn post_allocate(
     url: &str,
     body: &serde_json::Value,
@@ -2586,23 +2660,34 @@ async fn post_allocate(
     let mut with_id = body.clone();
     with_id["client_allocation_id"] = serde_json::json!(client_allocation_id);
     let send_id = AtomicBool::new(true);
-    let id_attempt_unanswered = AtomicBool::new(false);
+    let id_attempt_may_have_committed = AtomicBool::new(false);
     let budgeted = deadline.is_active();
     let result = acquire_retry::retry_transient_within(
         "agents/allocate",
         deadline,
         ALLOCATE_REQUEST_TIMEOUT,
         |timeout| {
-            let (with_id, send_id, unanswered) = (&with_id, &send_id, &id_attempt_unanswered);
+            let (with_id, send_id, may_have_committed) =
+                (&with_id, &send_id, &id_attempt_may_have_committed);
             async move {
                 let sending_id = send_id.load(Ordering::Relaxed);
                 let b = if sending_id { with_id } else { body };
                 match post_allocate_once(url, b, scope, timeout).await {
                     AllocateAttempt::Answer(a) => {
                         if sending_id && matches!(*a, acquire_retry::Attempt::Transient(_)) {
-                            unanswered.store(true, Ordering::Relaxed);
+                            may_have_committed.store(true, Ordering::Relaxed);
                         }
                         *a
+                    }
+                    AllocateAttempt::UndecodableSuccess(msg) => {
+                        // Coord answered 2xx, so it has almost certainly
+                        // committed rows under the id this attempt carried; no
+                        // token came back to name them. Final, and handed back
+                        // by the id.
+                        if sending_id {
+                            may_have_committed.store(true, Ordering::Relaxed);
+                        }
+                        acquire_retry::Attempt::Done(Err(AllocateError::Other(msg)))
                     }
                     AllocateAttempt::IdRefused(msg) => {
                         // Nothing was allocated. Re-send at once without the
@@ -2622,7 +2707,11 @@ async fn post_allocate(
                         );
                         match post_allocate_once(url, body, scope, resend).await {
                             AllocateAttempt::Answer(a) => *a,
-                            AllocateAttempt::IdRefused(m) | AllocateAttempt::IdDuplicate(m) => {
+                            // Sent without the id: there is no id to hand
+                            // the rows back by.
+                            AllocateAttempt::UndecodableSuccess(m)
+                            | AllocateAttempt::IdRefused(m)
+                            | AllocateAttempt::IdDuplicate(m) => {
                                 acquire_retry::Attempt::Done(Err(AllocateError::Other(m)))
                             }
                         }
@@ -2646,15 +2735,16 @@ async fn post_allocate(
     )
     .await;
     let hand_back = result.is_err()
-        && id_attempt_unanswered.load(Ordering::Relaxed)
+        && id_attempt_may_have_committed.load(Ordering::Relaxed)
         && send_id.load(Ordering::Relaxed);
     (result, hand_back)
 }
 
 /// One allocate attempt's result, with the two `client_allocation_id`
-/// refusals [`post_allocate`] handles itself split out.
+/// refusals and the undecodable 2xx [`post_allocate`] handles itself split
+/// out.
 enum AllocateAttempt {
-    /// Boxed: the coord response is large, and the two refusal arms carry only
+    /// Boxed: the coord response is large, and the other arms carry only
     /// a message (clippy `large_enum_variant`).
     Answer(Box<acquire_retry::Attempt<CoordAllocateResponse, AllocateError>>),
     /// Coord cannot store the id (503 `schema_migration_pending`) or refused it
@@ -2663,6 +2753,10 @@ enum AllocateAttempt {
     /// 409 `client_allocation_id_duplicate`: this device already holds rows
     /// made with this id; nothing new was allocated and no token came back.
     IdDuplicate(String),
+    /// A 2xx whose body does not decode as [`CoordAllocateResponse`]: coord
+    /// has almost certainly committed the allocation, but no token came back to
+    /// name its rows.
+    UndecodableSuccess(String),
 }
 
 /// Which `client_allocation_id` refusal, if any, a non-2xx allocate answer is.
@@ -2701,9 +2795,10 @@ fn with_optional_timeout(
 
 /// One allocate attempt. Transient: a transport error, a body that could not
 /// be READ (distinct from one read in full that does not parse, which is
-/// final), and a 5xx. Final: a `repo_not_registered` 409, any other non-2xx,
-/// and an unparseable body. The two `client_allocation_id` refusals come back
-/// split out ([`AllocateAttempt`]) for [`post_allocate`] to handle.
+/// final), and a 5xx. Final: a `repo_not_registered` 409 and any other
+/// non-2xx. The two `client_allocation_id` refusals and a 2xx whose body does
+/// not decode come back split out ([`AllocateAttempt`]) for [`post_allocate`]
+/// to handle.
 ///
 /// Every attempt goes through the shared coord client and is bounded: with a
 /// budget, by the attempt's timeout, because a hung send never returns and
@@ -2800,14 +2895,13 @@ async fn post_allocate_once(
         }
         return answer(Attempt::Done(Err(AllocateError::Other(msg))));
     }
-    answer(
-        match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
-            Ok(r) => Attempt::Done(Ok(r)),
-            Err(e) => Attempt::Done(Err(AllocateError::Other(format!(
-                "decode coord response: {e}"
-            )))),
-        },
-    )
+    match serde_json::from_slice::<CoordAllocateResponse>(&bytes) {
+        Ok(r) => answer(Attempt::Done(Ok(r))),
+        Err(e) => AllocateAttempt::UndecodableSuccess(format!(
+            "decode coord response ({}): {e}",
+            status.as_u16()
+        )),
+    }
 }
 
 /// One row of a `worktree` allocation, resolved before anything touches disk.
@@ -3589,6 +3683,7 @@ mod tests {
             None,
             "phase".to_string(),
             "plan:test:phase:1".to_string(),
+            None,
             3600,
             cancel.clone(),
             |_, _| {},
@@ -4019,6 +4114,38 @@ mod tests {
             "agent_session_id key must always be present on the wire"
         );
         assert!(body2["agent_session_id"].is_null());
+    }
+
+    /// Plan 2026-12-12-merge-train-sessions-take-precedence-over-other-spawns
+    /// Phase 4 (D3): a gate continuation's allocate names its gate as
+    /// `continuation_gate_id`; any other allocate omits the key entirely.
+    #[test]
+    fn a_gate_continuations_allocate_names_its_gate_and_no_other_does() {
+        let machine = uuid::Uuid::now_v7();
+        let repos = vec![RepoRequest {
+            repo: "qontinui-runner".to_string(),
+            parent_sha: None,
+        }];
+        let body = || {
+            allocate_request_body(
+                &machine,
+                None,
+                &repos,
+                None,
+                None,
+                crate::auth::TenantScope::Unresolved,
+                &[],
+            )
+        };
+        let gate = uuid::Uuid::now_v7();
+        let named = with_continuation_gate_id(body(), Some(gate));
+        assert_eq!(named["continuation_gate_id"], serde_json::json!(gate));
+        let omitted = with_continuation_gate_id(body(), None);
+        assert!(
+            omitted.get("continuation_gate_id").is_none(),
+            "absent, not null, when there is no gate: {omitted}"
+        );
+        assert_eq!(omitted, body(), "nothing else changes");
     }
 
     /// Plan 2026-10-10 Phase 2: `edit_siblings` is always on the wire — an
@@ -5055,6 +5182,7 @@ mod tests {
                     resource_key: ctx.resource_key,
                     ttl_seconds: default_ttl_seconds_for(ctx.kind),
                     agent_session_id: Some(session),
+                    repo_path: None,
                 })
             })
             .collect();
@@ -5088,6 +5216,7 @@ mod tests {
             resource_key: first_ctx.resource_key,
             ttl_seconds: default_ttl_seconds_for(first_ctx.kind),
             agent_session_id: Some(session),
+            repo_path: None,
         };
         let conflict = ClaimConflict {
             kind: "canonical_checkout".to_string(),
@@ -5171,6 +5300,7 @@ mod tests {
                 None,
                 SharedBranchPolicy::Honor,
                 &[],
+                None,
                 acquire_retry::RetryDeadline::none(),
             ),
         )

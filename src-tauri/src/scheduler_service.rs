@@ -267,6 +267,14 @@ pub struct SchedulerService {
     /// fresh on each call, so a policy tightened after a task was registered
     /// reaches it; a test injects a fixed one.
     command_policy: CommandPolicySource,
+    /// The tasks the last pass HELD under the drain gate (keyed by task id and
+    /// the gate's defer class), so a hold
+    /// is logged at info once per episode (when a task enters it) rather than
+    /// at debug on every tick. Measured 2026-12-18 on nilan: a role-closed
+    /// agent lane held every AI task for ~16 days and the only per-task trace
+    /// was a debug line that also blamed "the coord device drain" while the
+    /// drain state was `clear`.
+    held_task_ids: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Where [`SchedulerService`] reads the fire-time `Command` policy from.
@@ -329,6 +337,7 @@ impl SchedulerService {
             #[cfg(test)]
             next_run_write_stub: None,
             command_policy: production_command_policy(),
+            held_task_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -346,6 +355,7 @@ impl SchedulerService {
             #[cfg(test)]
             next_run_write_stub: None,
             command_policy: production_command_policy(),
+            held_task_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -564,21 +574,46 @@ impl SchedulerService {
         // spawns are paused. Nothing about them is recorded — no execution row,
         // no `next_run` change — so they stay due and run on the first tick
         // after the drain lifts. Tasks that spawn nothing keep running.
-        let (due_tasks, held) = partition_for_drain(
-            due_tasks,
-            &crate::coord_drain_state::drain_gate(crate::coord_drain_state::SpawnOrigin::Scheduler),
-            |task: &ScheduledTask| task_spawns_ai_session(&task.task),
-        );
+        let gate =
+            crate::coord_drain_state::drain_gate(crate::coord_drain_state::SpawnOrigin::Scheduler);
+        let (due_tasks, held) = partition_for_drain(due_tasks, &gate, |task: &ScheduledTask| {
+            task_spawns_ai_session(&task.task)
+        });
+        let (gate_reason, gate_class) = match &gate {
+            crate::coord_drain_state::DrainGate::Defer { reason, class } => {
+                (reason.as_str(), format!("{class:?}"))
+            }
+            crate::coord_drain_state::DrainGate::Allow => ("", String::new()),
+        };
+        // Keyed by task AND the gate's CLASS, so a hold whose cause changes (a
+        // drain giving way to a role-closed lane) is logged again at info. Not
+        // by the reason text: an unknown drain state's reason carries its age
+        // in seconds and would re-log every tick.
+        let hold_key = |id: &str| format!("{id}\u{0}{gate_class}");
+        let held_keys: Vec<String> = held.iter().map(|t| hold_key(&t.id)).collect();
+        let newly_held = {
+            let mut prev = self.held_task_ids.lock().unwrap_or_else(|e| e.into_inner());
+            hold_transitions(&mut prev, &held_keys)
+        };
         for task in &held {
             crate::coord_drain_state::record_deferral(
                 crate::coord_drain_state::SpawnOrigin::Scheduler,
                 &format!("scheduled_task:{}", task.id),
             );
-            debug!(
-                "Scheduler: holding task '{}' — it spawns an AI session and the coord device \
-                 drain has paused autonomous spawns",
-                task.name
-            );
+            if newly_held.contains(&hold_key(&task.id)) {
+                // The gate's own reason names the cause: the dispatch role, a
+                // drain, or an unknown role.
+                info!(
+                    "Scheduler: holding task '{}' (it spawns an AI session) until autonomous \
+                     spawns are allowed: {}",
+                    task.name, gate_reason
+                );
+            } else {
+                debug!(
+                    "Scheduler: still holding task '{}': {}",
+                    task.name, gate_reason
+                );
+            }
         }
         // Check concurrent task limit
         let running = self.running_tasks.read().await;
@@ -3633,6 +3668,20 @@ fn task_spawns_ai_session(task: &ScheduledTaskType) -> bool {
     }
 }
 
+/// PURE: replace `prev` (the ids held by the previous pass) with `held` and
+/// return the ids that are held now but were not before — the ones to log. A
+/// pass that holds nothing clears `prev`, so the next hold episode logs again.
+fn hold_transitions(prev: &mut std::collections::HashSet<String>, held: &[String]) -> Vec<String> {
+    let newly: Vec<String> = held
+        .iter()
+        .filter(|id| !prev.contains(*id))
+        .cloned()
+        .collect();
+    prev.clear();
+    prev.extend(held.iter().cloned());
+    newly
+}
+
 /// PURE: split due items into `(runnable, held)` under the drain gate. Under
 /// `Allow` nothing is held; under `Defer` every item for which `spawns_ai` is
 /// true is held. Order is preserved within each half.
@@ -4011,6 +4060,29 @@ mod tests {
         );
         assert_eq!((runnable.len(), held.len()), (4, 4));
         assert!(!runnable.iter().any(task_spawns_ai_session));
+    }
+
+    #[test]
+    fn a_hold_is_logged_once_per_episode() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut prev = std::collections::HashSet::new();
+        // First pass: both tasks enter the hold.
+        assert_eq!(
+            hold_transitions(&mut prev, &ids(&["a", "b"])),
+            ids(&["a", "b"])
+        );
+        // Same hold on the next tick: nothing new to log.
+        assert!(hold_transitions(&mut prev, &ids(&["a", "b"])).is_empty());
+        // A third task joins: only it is new.
+        assert_eq!(
+            hold_transitions(&mut prev, &ids(&["a", "b", "c"])),
+            ids(&["c"])
+        );
+        // The gate opens (nothing held): the episode ends...
+        assert!(hold_transitions(&mut prev, &[]).is_empty());
+        assert!(prev.is_empty());
+        // ...so the next hold logs again.
+        assert_eq!(hold_transitions(&mut prev, &ids(&["a"])), ids(&["a"]));
     }
 
     // ========================================================================
@@ -6544,6 +6616,8 @@ mod command_task_tests {
         assert!(svc.try_mark_running(&task.id).await);
         let spec =
             crate::scheduler_command::CommandSpec::from_task(&task.name, &task.task).unwrap();
+        // Kills the detached sleeper even if an assert below fails first.
+        let mut reaper = crate::scheduler_command::tests::PidFileReaper::new(&pidfile);
         let settled = svc
             .clone()
             .launch_and_await_command(task.id.clone(), task.name.clone(), false, None, spec)
@@ -6553,10 +6627,13 @@ mod command_task_tests {
             .await
             .unwrap();
         assert!(settled.rows[0].success, "{:?}", settled.rows[0]);
-        assert_eq!(
-            settled.rows[0].error_message.as_deref(),
-            Some(crate::scheduler_command::DETACHED_LAUNCH_MESSAGE),
-            "history must tell a detached launch from an observed exit 0"
+        assert!(
+            settled.rows[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with(crate::scheduler_command::DETACHED_LAUNCH_MESSAGE)),
+            "history must tell a detached launch from an observed exit 0: {:?}",
+            settled.rows[0].error_message
         );
         assert!(!svc.is_task_running(&task.id).await);
         assert!(wait_until(|| pidfile.exists(), Duration::from_secs(10)).await);
@@ -6565,9 +6642,10 @@ mod command_task_tests {
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: signal 0 checks existence; SIGKILL cleans up this test's child.
+        reaper.pid = Some(pid);
+        // SAFETY: signal 0 only checks existence.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        drop(reaper);
         assert!(
             alive,
             "the detached child is still running after settlement"

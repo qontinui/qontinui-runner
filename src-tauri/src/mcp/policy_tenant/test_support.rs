@@ -40,12 +40,11 @@ pub(crate) fn two_tenant_runner(
     ambient
 }
 
-/// An EMPTY credential store inside an isolated ambient, with the OS keychain
-/// disabled — what a "no usable credential" test must run in, so it can never
-/// read (or be satisfied by) the real store. Hold the guard for the test's life;
-/// it also holds the process-wide env lock.
+/// An EMPTY credential store inside an isolated ambient — what a "no usable
+/// credential" test must run in, so it can never read (or be satisfied by) the
+/// real store; a test binary never reaches the OS keychain
+/// (`auth::deny_os_keychain_for_this_test_process`). Hold the guard for the
+/// test's life; it also holds the process-wide env lock.
 pub(crate) fn isolated_store() -> qontinui_runner_lib::ambient::test_support::IsolatedAmbient {
-    let ambient = crate::test_env::isolated_ambient();
-    std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
-    ambient
+    crate::test_env::isolated_ambient()
 }

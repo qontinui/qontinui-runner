@@ -49,11 +49,20 @@ concurrency:
 jobs:
   selftest:
     name: schemas pair-follow selftest
-    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
-    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_SCHEMAS_PAIR_FOLLOW_TESTS || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_SCHEMAS_PAIR_FOLLOW_TESTS || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them.
+      - name: Ensure gh and jq
+        uses: ./.github/actions/ensure-gh-jq
+
+      # PyYAML per job (same plan, D4): run.sh and the inline step below import yaml.
+      - name: Ensure PyYAML
+        uses: ./.github/actions/ensure-pyyaml
 
       - name: Test the pair-follow decisions, build and push (fixtures, no network)
         shell: bash

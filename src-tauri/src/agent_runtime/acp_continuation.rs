@@ -219,10 +219,11 @@ pub(crate) async fn acp_launch_env(
     let account = match &agent.env_account_var {
         None => None,
         Some(var) => {
-            let _ = super::spawn_blocking_tracked(crate::ai_provider::pick_best_account).await;
-            let ai = crate::settings::get_ai_settings();
-            crate::ai_provider::get_effective_config_dir(&ai.claude_cli)
-                .0
+            // This spawn's own pick, resolved once — never the shared
+            // resolved dir a concurrent sibling's pick can rewrite.
+            super::resolve_account_for_spawn(None)
+                .await
+                .dir
                 .map(|dir| (var.clone(), dir))
         }
     };
@@ -734,7 +735,9 @@ pub(crate) async fn run_continuation_acp(
     };
 
     let bound_port = headless_continuation_bound_port(crate::coord_mcp::resolve_bound_api_port);
-    let coord_mcp = crate::coord_mcp::provision_coord_mcp_for_session(&workdir, bound_port, None);
+    let coord_mcp =
+        crate::coord_mcp::provision_coord_mcp_for_session_off_worker(&workdir, bound_port, None)
+            .await;
     let served = crate::served_corpus::probe_async(&workdir).await;
     let briefing =
         crate::terminal::runner_context(crate::terminal::spawn_seam_api_port(), coord_mcp, &served);

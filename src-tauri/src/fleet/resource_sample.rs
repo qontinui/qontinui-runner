@@ -16,7 +16,7 @@
 //! runner's samples would be indistinguishable from the primary's while
 //! describing a different workload. On 2026-07-28 exactly that shape (a temp
 //! runner writing the shared device row) left coord's shadow lane electing no
-//! device for six days; the write-up is on `fleet::budget_publish_allowed`.
+//! device for six days; the write-up is on `fleet::machine_state_publish_allowed`.
 //! Hanging the sampler off the already-gated loop inherits the gate rather than
 //! restating it — a rule keyed in one place is the whole point of that helper.
 //!
@@ -42,6 +42,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use qontinui_runner_lib::wedge_diagnostics::{spawn_blocking_tracked, tracked_blocking_by_thread};
+
+use crate::fleet::workload_census::{self, WorkloadEntry};
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
@@ -62,11 +64,24 @@ const SAMPLE_MIN_SECS: u64 = 10;
 /// Bound on the `wsl.exe` probe. A wedged or starting-up WSL VM must not stall
 /// the sampler loop — it just costs that tick's `wsl` lane.
 #[cfg(windows)]
-const WSL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const WSL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// HTTP timeout for one sample POST. Short on purpose: a sample that arrives
 /// after the next one was taken is worse than no sample.
-const POST_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const POST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The most this sampler's own work adds to one tick of the loop beyond its
+/// sleep: the `wsl` lane's one probe, its bound grown by the workload census's
+/// in-guest budget (where this host has a `wsl` lane), and the sample POST.
+/// The loop's other work per tick ([`crate::fleet::spawn_budget_republisher`])
+/// is not counted here.
+pub(crate) fn tick_work_bound() -> Duration {
+    #[cfg(windows)]
+    let probe = WSL_PROBE_TIMEOUT + workload_census::GUEST_CENSUS_BUDGET;
+    #[cfg(not(windows))]
+    let probe = Duration::ZERO;
+    probe + POST_TIMEOUT
+}
 
 /// Resolve the sample cadence, applying the [`SAMPLE_MIN_SECS`] floor.
 /// Overridable via `COORD_RESOURCE_SAMPLE_SECS`.
@@ -596,6 +611,18 @@ pub(crate) struct ResourceSample {
     /// publishes `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) slice_source: Option<String>,
+    /// The DYNAMIC per-GPU axes — an array of `{index, util_pct,
+    /// mem_used_bytes, power_w, temp_c}`, or the string `"not_supported"` on a
+    /// host with no NVIDIA tooling ([`crate::fleet::gpu_sample`]; plan
+    /// `2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware`
+    /// Decision 3). **Host lane only** — set through [`Self::set_gpu`], which
+    /// refuses every other lane, because coord nulls `gpu` off the host lane
+    /// and counts a decline. `None` (absent from the wire, NULL in coord) is
+    /// UNKNOWN: a failed or malformed reading, the census kill switch, a runner
+    /// inside a WSL guest. Never 0, and no `measured` entry — see the
+    /// `gpu_sample` module docs for why coord cannot take one yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) gpu: Option<crate::fleet::gpu_sample::GpuWire>,
     /// Kernel pool, kernel objects and OS spawn latency (plan
     /// `2026-10-19-fleet-is-blind-to-kernel-object-leaks-and-os-process-creation-latency`
     /// D2): `kernel_paged_bytes` … `kernel_source`, flattened so each is its own
@@ -606,6 +633,21 @@ pub(crate) struct ResourceSample {
     /// documented on [`crate::os_health::OsHealthSampleFields`].
     #[serde(flatten)]
     pub(crate) os_health: crate::os_health::OsHealthSampleFields,
+    /// The lane's workload class census —
+    /// [`crate::fleet::workload_census`], one `{class, cpu_pct, rss_bytes,
+    /// gpu_mem_bytes, proc_count, root_count}` per non-empty class, at most
+    /// [`crate::fleet::workload_census::MAX_WORKLOAD_ENTRIES`].
+    ///
+    /// **Both lanes, and they are not summable.** The host lane's `wsl_vm`
+    /// entry is the whole VM as the host sees it; the `wsl` lane breaks the
+    /// same load down from inside the guest. Adding them counts the VM twice.
+    ///
+    /// `None` — absent from the wire, NULL in coord — when the census is
+    /// switched off (`QONTINUI_WORKLOAD_CENSUS=0` or the tenant's
+    /// `workload_census_enabled = false`) or the lane could not take one. Never
+    /// `Some(vec![])`: an empty census reads as "measured, nothing running".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) workloads: Option<Vec<WorkloadEntry>>,
     /// `'runner' | 'supervisor' | 'ci-step'`. Distinguishes this row from the
     /// supervisor's host-lane row for the same device.
     pub(crate) source: String,
@@ -924,9 +966,22 @@ impl ResourceSample {
             cgroup_slices: None,
             psi: None,
             slice_source: None,
+            gpu: None,
             os_health: crate::os_health::OsHealthSampleFields::default(),
+            workloads: None,
             source: "runner".to_string(),
         }
+    }
+
+    /// Write the dynamic GPU reading — the only way [`Self::gpu`] is set. On
+    /// any lane but `host` it writes nothing: the one-writer rule
+    /// (`gpu_sample` module docs) is enforced here, not at the call site.
+    fn set_gpu(&mut self, reading: Option<crate::fleet::gpu_sample::GpuWire>) {
+        self.gpu = if self.lane == Lane::Host.as_str() {
+            reading
+        } else {
+            None
+        };
     }
 
     /// Write a saturation reading onto this sample — **the only way the five
@@ -1621,6 +1676,22 @@ fn collect_host_lane() -> ResourceSample {
     // `wsl` lane is a different kernel.
     s.os_health = crate::os_health::sample_fields();
 
+    // The dynamic GPU axes (plan
+    // `2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware`,
+    // Decision 3): one bounded, single-flight `nvidia-smi` per tick through the
+    // inventory's own runner. Forks, which is why it is HERE — this function
+    // runs under `spawn_blocking_tracked` (see `collect`), never on an async
+    // worker. Host lane only (one writer per GPU); `set_gpu` enforces it.
+    s.set_gpu(crate::fleet::gpu_sample::host_gpu());
+
+    // The workload axis (plan
+    // `2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware`,
+    // Phase 2): which class of workload the CPU and memory above is spent on.
+    // One long-lived process table refreshed once per tick, so the tick is the
+    // CPU diff window; the census logs its own duration against its ≤ 50 ms
+    // p95 budget.
+    s.workloads = workload_census::host_workloads();
+
     s
 }
 
@@ -1716,8 +1787,21 @@ pub(crate) fn spawn_gate_reading() -> (&'static str, Option<u64>, Option<u64>) {
     )
 }
 
-/// Run one bounded `wsl.exe` probe, reaping the child **and its tree** on
-/// expiry.
+/// Run one `wsl.exe` probe bounded by [`WSL_PROBE_TIMEOUT`], reaping the child
+/// **and its tree** on expiry — [`wsl_probe_within`] at the default bound, the
+/// door every caller but the census-carrying `wsl` lane uses.
+#[cfg(windows)]
+pub(crate) async fn wsl_probe(args: &[&str]) -> Option<std::process::Output> {
+    wsl_probe_within(args, WSL_PROBE_TIMEOUT).await
+}
+
+/// Run one `wsl.exe` probe bounded by `limit`, reaping the child **and its
+/// tree** on expiry.
+///
+/// The bound is a parameter because the `wsl` lane's one `cat` carries the
+/// workload census when it is on, and that probe's bound grows by the census's
+/// in-guest budget ([`workload_census::GUEST_CENSUS_BUDGET`]) — see
+/// [`collect_wsl_lane`].
 ///
 /// `tokio::time::timeout` only drops the output-future, and tokio does *not*
 /// kill on drop by default — so a bare `timeout(Command::output())` orphans a
@@ -1733,7 +1817,7 @@ pub(crate) fn spawn_gate_reading() -> (&'static str, Option<u64>, Option<u64>) {
 /// `wsl.exe` (98k handles, 23% of all system handles) over ~3h — jamming the
 /// very distro it was trying to read, and outliving the fault that started it.
 #[cfg(windows)]
-pub(crate) async fn wsl_probe(args: &[&str]) -> Option<std::process::Output> {
+async fn wsl_probe_within(args: &[&str], limit: Duration) -> Option<std::process::Output> {
     let mut cmd = crate::process_helpers::tokio_no_window("wsl.exe");
     cmd.args(args)
         .kill_on_drop(true)
@@ -1754,7 +1838,7 @@ pub(crate) async fn wsl_probe(args: &[&str]) -> Option<std::process::Output> {
         job
     };
 
-    tokio::time::timeout(WSL_PROBE_TIMEOUT, child.wait_with_output())
+    tokio::time::timeout(limit, child.wait_with_output())
         .await
         .ok()?
         .ok()
@@ -1858,21 +1942,41 @@ const WSL_PROC_FILES: &[&str] = &[
 async fn collect_wsl_lane() -> Option<ResourceSample> {
     let distro = wsl_distro().await?;
     // Scoped so the `&distro` borrow ends before the name is moved below.
+    // The workload census rides the same fork: its words are appended to the
+    // one `cat` only while the census is on, and its output follows a marker
+    // the memory and saturation parsers never see. Each of its reads is
+    // bounded in the guest, and the whole section is killed in the guest at
+    // the sum of those bounds plus a slack for its few unbounded steps; the
+    // probe's own bound grows by `GUEST_CENSUS_BUDGET` (that whole-section
+    // bound plus the longest single read, which can outlive the kill), so a
+    // slow census is killed in the guest and published as no census rather
+    // than timing the probe out and costing the lane its memory and
+    // saturation.
+    let census_on = workload_census::census_enabled();
     let out = {
         let mut args = vec!["-d", distro.as_str(), "--", "cat"];
         args.extend_from_slice(WSL_PROC_FILES);
-        wsl_probe(&args).await?
+        let mut limit = WSL_PROBE_TIMEOUT;
+        if census_on {
+            args.extend_from_slice(workload_census::GUEST_PROBE_WORDS);
+            limit += workload_census::GUEST_CENSUS_BUDGET;
+        }
+        wsl_probe_within(&args, limit).await?
     };
     // procfs is plain ASCII even though `wsl --list` is UTF-16.
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut sample = parse_meminfo(&text, distro)?;
-    sample.set_saturation(parse_proc_saturation(&text));
+    // Everything after the census marker is the census's; every procfs parser
+    // below reads only what precedes it.
+    let (procfs, census) = workload_census::split_guest_output(&text);
+    let mut sample = parse_meminfo(procfs, distro)?;
+    sample.set_saturation(parse_proc_saturation(procfs));
     // `/proc/loadavg` already rides this one `cat`; PSI, vmstat and boot_id
     // do not (three PSI files share one line shape and could not be told
     // apart without markers), so this lane's manifest names only the load
     // axes it actually attempted.
-    sample.set_wsl_load(crate::fleet::host_axes::parse_loadavg(&text));
+    sample.set_wsl_load(crate::fleet::host_axes::parse_loadavg(procfs));
     attach_wsl_disk(&mut sample);
+    sample.workloads = workload_census::guest_workloads(census.filter(|_| census_on));
     Some(sample)
 }
 
@@ -2508,6 +2612,26 @@ pub(crate) fn sample_ack_problems(body: &str) -> Option<Vec<String>> {
     {
         out.push("coord saw a body device_id that disagrees with the path (the path won)".into());
     }
+    // Census content (`gpu`, `workloads`) coord stored only in part, as
+    // `<column>.<reason>` -> count (qontinui-coord#3473's `census_declined`).
+    // The rows persisted; entries were dropped, fields or a column nulled.
+    // Rendered `<column>.<reason> <n>` so the count is its own token and a
+    // steady decline keys the same in `ack_problems_key`.
+    if let Some(declined) = v
+        .get("census_declined")
+        .and_then(serde_json::Value::as_object)
+    {
+        let parts: Vec<String> = declined
+            .iter()
+            .filter_map(|(k, n)| n.as_u64().filter(|n| *n > 0).map(|n| format!("{k} {n}")))
+            .collect();
+        if !parts.is_empty() {
+            out.push(format!(
+                "coord did not store census content as sent (the rows persisted): {}",
+                parts.join(", ")
+            ));
+        }
+    }
     Some(out)
 }
 
@@ -2775,6 +2899,45 @@ mod tests {
         );
         assert_eq!(transport_failure_class(false, true), "transport:timeout");
         assert_eq!(transport_failure_class(false, false), "transport:other");
+    }
+
+    /// coord#3473 stores `gpu` / `workloads` content in part and says so in
+    /// `census_declined` (`<column>.<reason>` -> count) while the row persists.
+    /// The ack names it, a steady decline keys the same whatever its count,
+    /// and an empty map (or a zero count) is a clean ack.
+    #[test]
+    fn a_200_ack_names_census_content_coord_did_not_store() {
+        let declined = r#"{"received":1,"accepted":1,"persisted":1,"rejected":[],"census_declined":{"gpu.extra_key":2,"workloads.duplicate":1}}"#;
+        let p = sample_ack_problems(declined).unwrap();
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("gpu.extra_key 2"), "{p:?}");
+        assert!(p[0].contains("workloads.duplicate 1"), "{p:?}");
+
+        for clean in [
+            r#"{"accepted":1,"persisted":1,"census_declined":{}}"#,
+            r#"{"accepted":1,"persisted":1,"census_declined":{"gpu.duplicate":0}}"#,
+            r#"{"accepted":1,"persisted":1}"#,
+        ] {
+            assert_eq!(sample_ack_problems(clean), Some(vec![]), "{clean}");
+        }
+
+        let ack = |m: &str| {
+            sample_ack_problems(&format!(
+                r#"{{"accepted":1,"persisted":1,"census_declined":{m}}}"#
+            ))
+            .unwrap()
+        };
+        let (a, b, c) = (
+            ack(r#"{"gpu.extra_key":2}"#),
+            ack(r#"{"gpu.extra_key":5}"#),
+            ack(r#"{"gpu.duplicate":2}"#),
+        );
+        assert_eq!(ack_problems_key(&a), ack_problems_key(&b));
+        assert_ne!(
+            ack_problems_key(&a),
+            ack_problems_key(&c),
+            "a new column.reason is a new loss"
+        );
     }
 
     #[test]
@@ -3628,8 +3791,10 @@ MemAvailable:   15335424 kB
             .map(|i| i + 1)
             .unwrap_or(body.len());
         let body = &body[..end];
+        // Both doors fork: `wsl_probe` is `wsl_probe_within` at the default
+        // bound, and the lane takes the bounded one so the census can widen it.
         assert_eq!(
-            body.matches("wsl_probe(").count(),
+            body.matches("wsl_probe(").count() + body.matches("wsl_probe_within(").count(),
             1,
             "collect_wsl_lane must fork `wsl.exe` exactly once — every file it \
              reads rides WSL_PROC_FILES on that one `cat`"
@@ -4455,6 +4620,238 @@ MemAvailable:   15335424 kB
         );
     }
 
+    /// The dynamic GPU axes ride the HOST lane under coord's `gpu` key with
+    /// coord's exact entry shape; `not_supported` is the exact string; an
+    /// unmeasured reading is absent from the wire (never `0`, never `[]`);
+    /// and no other lane ever serializes `gpu` (coord nulls it there and
+    /// counts a decline). Plan 2026-10-01 Decision 3 / amendment 2026-10-23.
+    #[test]
+    fn the_gpu_axes_ride_the_host_lane_only_under_coords_key() {
+        use crate::fleet::gpu_sample::{GpuAxes, GpuWire};
+        let reading = || {
+            Some(GpuWire::Gpus(vec![
+                GpuAxes {
+                    index: 0,
+                    util_pct: Some(0.0),
+                    mem_used_bytes: Some(3561 * 1024 * 1024),
+                    power_w: Some(25.43),
+                    temp_c: Some(45.0),
+                },
+                GpuAxes {
+                    index: 1,
+                    util_pct: None,
+                    mem_used_bytes: None,
+                    power_w: None,
+                    temp_c: None,
+                },
+            ]))
+        };
+
+        let mut host = ResourceSample::empty(Lane::Host, None);
+        host.set_gpu(reading());
+        let v = serde_json::to_value(&host).unwrap();
+        let gpu = v["gpu"].as_array().expect("an array under `gpu`");
+        assert_eq!(gpu.len(), 2);
+        for e in gpu {
+            let mut keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["index", "mem_used_bytes", "power_w", "temp_c", "util_pct"]
+            );
+            assert!(e["index"].is_u64(), "index is a JSON integer: {e}");
+        }
+        assert!(
+            gpu[0]["mem_used_bytes"].is_u64(),
+            "bytes are a JSON integer"
+        );
+        assert_eq!(gpu[0]["mem_used_bytes"], 3_733_979_136_u64);
+        assert_eq!(gpu[0]["util_pct"], 0.0, "an idle GPU is a measured zero");
+        for k in ["util_pct", "mem_used_bytes", "power_w", "temp_c"] {
+            assert!(gpu[1][k].is_null(), "{k} must stay null, never 0: {v}");
+        }
+
+        host.set_gpu(Some(GpuWire::NotSupported));
+        let v = serde_json::to_value(&host).unwrap();
+        assert_eq!(v["gpu"], "not_supported");
+
+        host.set_gpu(None);
+        let v = serde_json::to_value(&host).unwrap();
+        assert!(
+            !v.as_object().unwrap().contains_key("gpu"),
+            "an unmeasured GPU reading is absent from the wire, never 0 or []"
+        );
+
+        // The `wsl` lane never carries `gpu`, even when handed a reading.
+        let mut wsl = parse_meminfo("MemTotal: 2048 kB\n", "Ubuntu".into()).expect("lane");
+        assert!(!serde_json::to_value(&wsl)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("gpu"));
+        wsl.set_gpu(reading());
+        assert_eq!(wsl.gpu, None);
+        assert!(!serde_json::to_value(&wsl)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("gpu"));
+    }
+
+    /// coord's `validate_measured` refuses an axis outside its
+    /// `MEASURED_AXES` (`crates/coord/src/device_resource_samples.rs`), and
+    /// `validate_item` then drops the WHOLE row. That list carries no `gpu`
+    /// (nor does coord#3473), so the host lane must not name one — the GPU
+    /// reading's absence is carried by the `gpu` value itself. Revisit both
+    /// sides together: extend this list only when coord's does.
+    #[test]
+    fn the_host_lane_manifest_names_only_axes_coord_accepts() {
+        const COORD_MEASURED_AXES: &[&str] = &[
+            "load_1m",
+            "load_5m",
+            "load_15m",
+            "psi_memory",
+            "psi_cpu",
+            "psi_io",
+            "oom_kill_total",
+            "boot_id",
+        ];
+        let accepted = |s: &ResourceSample| {
+            for axis in s.measured.iter().flat_map(|m| m.keys()) {
+                assert!(
+                    COORD_MEASURED_AXES.contains(&axis.as_str()),
+                    "coord would drop the whole row for measured axis {axis:?}"
+                );
+            }
+        };
+        let mut s = ResourceSample::empty(Lane::Host, None);
+        s.set_host_axes(&crate::fleet::host_axes::windows_axes());
+        s.set_gpu(Some(crate::fleet::gpu_sample::GpuWire::NotSupported));
+        accepted(&s);
+        assert!(!s.measured.as_ref().unwrap().contains_key("gpu"));
+        // The real host lane, GPU reading included.
+        accepted(&collect_host_lane());
+    }
+
+    /// The GPU reading forks `nvidia-smi`, so it must be taken inside
+    /// `collect_host_lane` — which `collect` runs on the blocking pool — and
+    /// never from the `wsl` lane's collector, which runs on the async worker.
+    #[test]
+    fn the_gpu_reading_is_taken_on_the_blocking_host_lane_only() {
+        assert!(
+            collect_host_lane_src().contains("s.set_gpu(crate::fleet::gpu_sample::host_gpu());"),
+            "the host lane must take the dynamic GPU reading"
+        );
+        const SRC: &str = include_str!("resource_sample.rs");
+        let prod = SRC.split_once("\n#[cfg(test)]").map_or(SRC, |(a, _)| a);
+        let (_, collect) = prod
+            .split_once("pub(crate) async fn collect()")
+            .expect("collect is defined");
+        let (collect, _) = collect.split_once("\n}\n").expect("collect ends");
+        assert!(
+            collect.contains("spawn_blocking_tracked(collect_host_lane)"),
+            "the host lane (and its nvidia-smi fork) must run on the blocking pool"
+        );
+        assert_eq!(
+            prod.matches("gpu_sample::host_gpu()").count(),
+            1,
+            "the GPU reading has exactly one call site, in collect_host_lane"
+        );
+    }
+
+    /// The POPULATION seam of the dynamic GPU axes: the host-lane sample that
+    /// `collect` publishes carries coord's `gpu` key. The test enters through
+    /// `collect_host_lane` itself, the function `collect` runs on the blocking
+    /// pool, and reads only the serialized wire value. So a GPU reading that is
+    /// built but never written onto the published sample fails here.
+    ///
+    /// What the host owes depends on the box, so each arm is exact:
+    /// * census kill switch engaged, or a runner inside a WSL guest: no `gpu`;
+    /// * no `nvidia-smi` on PATH nor at WSL's fallback: exactly
+    ///   `"not_supported"`;
+    /// * `nvidia-smi` installed: a 1..=16-entry array, or absent when the run
+    ///   failed (UNKNOWN is legal; `0` and `[]` never are).
+    ///
+    /// Retried briefly, because the reading is single-flight: a concurrent test
+    /// inside `collect_host_lane` can leave one call's key off.
+    ///
+    /// Mutation: drop the GPU write from `collect_host_lane`. On a host with no
+    /// NVIDIA tooling the `"not_supported"` arm then fails.
+    ///
+    /// `owned` reads only the local switch and the WSL check: the tenant
+    /// control `workload_census_enabled`, which `host_gpu` also honours
+    /// (through `workload_census::census_enabled`), is written only by the
+    /// fleet-policy poll loop, which no test runs, so it is always on here.
+    #[test]
+    fn the_published_host_lane_sample_carries_coords_gpu_key() {
+        let owned = std::env::var("QONTINUI_WORKLOAD_CENSUS")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+            && crate::fleet::computer::identity::host_kind() != "wsl_guest";
+        let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        if cfg!(target_os = "linux") {
+            dirs.push("/usr/lib/wsl/lib".into());
+        }
+        let bin = if cfg!(windows) {
+            "nvidia-smi.exe"
+        } else {
+            "nvidia-smi"
+        };
+        let installed = dirs.iter().any(|d| d.join(bin).is_file());
+
+        let gpu_of = || {
+            serde_json::to_value(collect_host_lane())
+                .expect("the host lane serializes")
+                .get("gpu")
+                .cloned()
+        };
+        let mut gpu = gpu_of();
+        for _ in 0..40 {
+            // Retry only where `None` is illegal: an owned reading on a host
+            // with no nvidia-smi. Elsewhere `None` is already an answer.
+            if gpu.is_some() || !owned || installed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            gpu = gpu_of();
+        }
+
+        if !owned {
+            assert_eq!(
+                gpu, None,
+                "a disowned GPU reading (kill switch or WSL guest) sends no `gpu`"
+            );
+            return;
+        }
+        match gpu {
+            None => assert!(
+                installed,
+                "with no nvidia-smi installed the host lane must send \"not_supported\", \
+                 never leave `gpu` off"
+            ),
+            Some(serde_json::Value::String(s)) => {
+                assert_eq!(s, "not_supported");
+                assert!(
+                    !installed,
+                    "an installed nvidia-smi yields a reading or UNKNOWN, never not_supported"
+                );
+            }
+            Some(serde_json::Value::Array(a)) => {
+                assert!(installed, "a GPU array needs an installed nvidia-smi");
+                assert!(
+                    (1..=16).contains(&a.len()),
+                    "1..=16 entries, never []: {a:?}"
+                );
+                for e in &a {
+                    assert!(e["index"].is_u64(), "index is a JSON integer: {e}");
+                }
+            }
+            Some(other) => panic!("`gpu` must be an array or \"not_supported\": {other}"),
+        }
+    }
+
     /// The production body of [`collect_host_lane`], for the structural pins
     /// above and below. Split off the test module first, so a call site written
     /// inside a test cannot satisfy a pin that production code fails — the same
@@ -4804,6 +5201,89 @@ MemAvailable:   15335424 kB
                 "{k} present with an empty os-health cell: {v}"
             );
         }
+    }
+
+    /// The workload census is wired into both lanes under coord's exact key,
+    /// and an unmeasured census is absent from the wire — never `[]`.
+    #[test]
+    fn the_workload_census_rides_the_sample_under_coords_key() {
+        let empty = ResourceSample::empty(Lane::Wsl, Some("d".to_string()));
+        let v = serde_json::to_value(&empty).expect("serializes");
+        assert!(
+            !v.as_object().expect("object").contains_key("workloads"),
+            "no census is NULL in coord, never an empty array"
+        );
+
+        let mut s = ResourceSample::empty(Lane::Host, None);
+        s.workloads = Some(vec![WorkloadEntry {
+            class: workload_census::WorkloadClass::CargoBuild.as_str(),
+            cpu_pct: None,
+            rss_bytes: Some(1),
+            gpu_mem_bytes: None,
+            proc_count: Some(1),
+            root_count: None,
+        }]);
+        let v = serde_json::to_value(&s).expect("serializes");
+        assert_eq!(v["workloads"][0]["class"], "cargo_build");
+        assert!(v["workloads"][0]["cpu_pct"].is_null());
+
+        assert!(
+            collect_host_lane_src().contains("workload_census::host_workloads()"),
+            "the host lane must take the census"
+        );
+    }
+
+    /// The census words ride the WSL lane's ONE probe, and its output is split
+    /// off before the procfs parsers read the rest.
+    #[test]
+    fn the_wsl_lane_takes_its_census_on_the_same_fork() {
+        const SRC: &str = include_str!("resource_sample.rs");
+        let prod = SRC
+            .split_once("\n#[cfg(test)]")
+            .map(|(a, _)| a)
+            .unwrap_or(SRC);
+        // The first (cfg(windows)) collector, up to the next cfg-gated item —
+        // split, not byte-sliced, so the string_slice ratchet does not grow.
+        let (_, after) = prod
+            .split_once("async fn collect_wsl_lane()")
+            .expect("the WSL lane collector must exist");
+        let lane = after.split_once("\n#[cfg(").map_or(after, |(lane, _)| lane);
+        // Code only: a comment naming a call must not satisfy a pin on it.
+        let body: String = lane
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("GUEST_PROBE_WORDS"));
+        assert!(body.contains("split_guest_output("));
+        assert!(body.contains("guest_workloads("));
+        assert!(
+            body.contains("limit += workload_census::GUEST_CENSUS_BUDGET"),
+            "the probe's bound must grow by the census's in-guest budget, or a slow \
+             census times out the memory and saturation readings with it"
+        );
+
+        // The procfs parsers read the same lines with the census appended.
+        let probe = "MemTotal: 2048 kB\nMemAvailable: 1024 kB\n192146\n0.5 0.4 0.3 2/900 77\n\
+             @@qontinui-workload-census@@\n4096\ncpu  1 2 3 4 5 6 7 8 0 0\n\
+             1 (init) S 0 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 1 1000 10\n";
+        let (procfs, census) = workload_census::split_guest_output(probe);
+        let sample = parse_meminfo(procfs, "d".to_string()).expect("lane");
+        assert_eq!(sample.mem_total_bytes, Some(2048 * 1024));
+        assert!(parse_proc_saturation(procfs).is_some());
+        assert!(
+            crate::fleet::host_axes::parse_loadavg(procfs).is_some(),
+            "the lane's load axes read the same procfs half"
+        );
+        assert!(
+            !procfs.contains("@@qontinui-workload-census@@"),
+            "no census line may reach a procfs parser"
+        );
+        assert!(census.is_some());
+        assert!(
+            body.contains("parse_loadavg(procfs)"),
+            "the load parser must read the procfs half, not the whole probe output"
+        );
     }
 }
 

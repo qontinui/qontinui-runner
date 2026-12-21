@@ -1386,12 +1386,45 @@ A returned success is necessary, not sufficient. Confirm by read:
   an armed status hook reporting this session's own tool calls. Issue Step 2
   once (unless this finish has already issued Step 2's or Step 3's write), read back once more, and report what that read says. Do not retry again.
 
+  **Its MCP twin, for a session whose only door is MCP:** `coord_orient
+  {claude_code_session_id: <your own harness id>, session_only: true}`. It
+  returns only `{your_session, caller_self, cursor}` and picks the row in the
+  same order as `work-status`. Check `your_session.session_status ==
+  "finished"`, and read `your_session.last_progress_at` and
+  `state_started_at` for *when* coord recorded it. `reason:
+  session_not_active` still comes WITH the row's `session_status` (and its
+  `state`): a session that finished and then went `stale` or `closed` reads
+  `finished` there, which settles it; `state` only says whether it is still
+  heartbeating. `session_not_owned_by_caller` and
+  `caller_owns_no_active_session` come with no row. They are the answer to act
+  on (Part B Step 4). A null `session_status` is UNKNOWN, not "not finished";
+  `read_back: "unknown"` beside it says the row could not be loaded. The
+  write itself answers too: Step 2's `coord_report_status` reply carries
+  `session_outcome {result, reason, session_status, last_progress_at,
+  state_started_at, read_back}`, read back after the write. Its
+  `session_status: "finished"` is enough by itself. `result: restamped`
+  (reason `finish_restamped`) is a finish over a row that was already
+  finished, which moves `state_started_at`. It is not a failure. The write
+  takes `claude_code_session_id` and `session_status`, not `session_id` /
+  `status`. Load its schema first when it is not in your prompt.
+
+- **Not the work axis: `coord_resolve_session`'s `liveness` (and its legacy
+  top-level `status`).** `live` / `stale` / `closed` say whether the session is
+  heartbeating. A finished session that is still running reads `live`. On that
+  card the finish is `work.session_status`. Served policy `finished-criteria`
+  `a-finish-is-read-back-from-the-work-axis` names the work-axis doors above as
+  the ones a finish is read from.
+
 - **runner — the local half, when Step 1 carried a FINISH.** The `-d '{}'`
   re-POST that Step 1's read-back describes. Never after an `--undo`, where it
   would re-finish the session. Its `session.finishSynced` says whether the
   runner counted coord's answer as an ACK — not that coord's row moved; the
   coord bullet above decides that. Its `changed: "none"` says the local mark
-  holds.
+  holds. `finishSynced` is the runner-local mark's ACK flag, and it becomes
+  `true` only when the runner's own outbox delivered the finish. **`false` is
+  not evidence coord is unfinished** (a finish written straight over MCP never
+  passes through that outbox), and `true` is not proof coord is finished. Only
+  the coord read-back settles it.
 
 > **`GET http://127.0.0.1:9876/sessions/history` is not a read-back of coord.**
 > On a runner build carrying `44870ff25` its rows carry `finished`, `finishedAt`

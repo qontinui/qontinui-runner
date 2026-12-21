@@ -1401,7 +1401,16 @@ at the land seam** is the same case seen from the train. One PR can carry hits w
   itself. Refusals name the failed check: `head_moved` (re-submit against
   `current_head`), `review_not_for_head` (add the trailer), `disclosure_not_grounded`
   (quote the diff as step 3 says), `dependency_not_audited`, `reversal_gate_not_green`
-  (retryable once the gate runs green), `reversal_gate_untrusted` (the head
+  (retryable once the gate runs green — but when coord could not READ the gate
+  (the Unknown arm) read the cause before retrying: over MCP it is in the prose,
+  `(cause: job.read http_status=403)`; over HTTP it is the body's `cause` /
+  `http_status` when present; and it is structured on `coord_pr_status`
+  `last_escalate_refusal` (`null` = UNKNOWN). Do NOT loop: on "not retryable"
+  / `needs: coord_fix` (the same cause recurred across re-read windows) report
+  the coord defect instead of resubmitting; on a wait — the prose "after
+  <time>", a `coord_query_outbound_budget` pointer or `retry_after_secs=<n>`, the body's
+  `cooldown_until` / `retry_after_secs` — wait that long before one retry),
+  `reversal_gate_untrusted` (the head
   also changes the gate's definition — land that separately first),
   `migration_not_singular` (split the migrations, one per head),
   `not_agent_clearable` (an `operator` hit was named), `notification_failed`
@@ -2031,7 +2040,15 @@ Then:
    owner (`/handoff-stuck-pr` exit 3, or exit 4 with no successor) is NOT
    handed off — the clause names that shape an escalation dressed as a
    hand-off (read its wording from the served document, not from here) — it
-   is **adopted by route-around**, per "Adopting a foreign branch" below. The working
+   is **adopted by route-around**, per "Adopting a foreign branch" below.
+   **Exit 6 `AUTHOR_UNKNOWN` is neither — and nothing below applies to it,
+   the working recovery included.** Some door did not answer with absence
+   (every arm is in `/handoff-stuck-pr`'s exit table), so a live owner is not
+   ruled out: it is **never** adoption ground, the branch is not yours to
+   rebase, and `Adoption-Ownership-Evidence` may not rest on it
+   (`adoption-disclosure-check.sh` refuses evidence citing exit 6 unless an answered verdict follows its last mention).
+   Re-run the exact command its `NEXT:` line prints once coord answers
+   (served policy `verification-and-evidence` `silent-empty-is-unknown`). The working
    recovery: run `landed-since.sh check` (Step 4a.5), then rebase the branch onto current `origin/main` (in a worktree,
    `--force-with-lease` push — a push to the PR's branch, so Step 3's
    carries-the-push check runs before and after it, re-testing the PRE-rebase
@@ -2145,7 +2162,7 @@ Then:
 
    ```
    Adoption-Supersedes: <owner/repo#N> at <original head sha, 40 hex>
-   Adoption-Ownership-Evidence: <what proved the owner absent — the /handoff-stuck-pr exit code and its DOOR/RESOLVER lines, or the PARKED probe>
+   Adoption-Ownership-Evidence: <what proved the owner absent — the /handoff-stuck-pr exit code and its DOOR/RESOLVER lines, or the PARKED probe, quoting its receipt's `no live holder for 'resource:…'`>
    Adoption-Original-Untouched: <the original branch's sha as it stands now, 40 hex — verified AFTER your work, never before>
    Adoption-Credit: <who authored the content — the Session-Id/Claude-Session trailers or `unknown`>
    ```

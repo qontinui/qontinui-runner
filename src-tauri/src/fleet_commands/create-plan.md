@@ -466,6 +466,13 @@ deviation with its reason; any `POLICY_GAP`; or `Policy review: UNKNOWN (<what f
 
 **Phase 1 — <name>**
 - Concrete steps, each citing `file:line` where it applies.
+- Requirements: <REQ ids this phase builds, or none — <reason>>
+  <!-- REQUIRED when a repo in Repo(s) carries requirements/registry.yaml; omit it otherwise.
+       Each REQ id's criterion text exists before the phase that builds it: a behaviour criterion
+       with the domain_spec behaviour, a surface criterion at the surface's audience-first
+       derivation. An earlier phase, or this phase before its first numbered step, may write it as a
+       list item or numbered step whose FIRST token is the AC id followed by `:`
+       (`- AC-<P>-<n>.<k>: <text>`), or as a table row whose first cell is the AC id. /vet-plan §3 refuses the rest. -->
 - Gate: <the repo's actual test/CI command, e.g. `cargo test -p qontinui-coord`>
 - Arming: <seam_class> | <what is observed to change> | <entry point the population uses>
   (or `Arming: none — <reason>`)
