@@ -574,9 +574,357 @@ fn shell_pane_prompt_env_from(
     }
 }
 
+// ===========================================================================
+// Command-line budget: spill over-long argv text to files
+// ===========================================================================
+
+/// Windows `CreateProcessW`'s `lpCommandLine` ceiling, in UTF-16 code units
+/// including the terminating NUL. Past it the spawn fails with
+/// `os error 206` ("The filename or extension is too long") before `claude`
+/// ever runs — finding `5ee03a46`: the Merge Shepherd's ~27 KB playbook as the
+/// trailing positional prompt failed every spawn on Windows while the same
+/// argv ran on Linux.
+pub const WINDOWS_COMMAND_LINE_MAX: usize = 32_767;
+
+/// The estimated command-line length past which [`fit_argv_to_command_line`]
+/// moves text off argv. Well under [`WINDOWS_COMMAND_LINE_MAX`]: the estimate
+/// is already a conservative upper bound on quoting, and the headroom absorbs
+/// what the estimate does not see (the PTY layer's own program quoting, and
+/// any future token appended after the launch seam renders).
+/// The rule applies on every OS, so a spawn behaves the same on Linux as on
+/// Windows and the Windows case is testable on any CI host.
+pub const ARGV_SPILL_BUDGET: usize = 24_000;
+
+/// An upper bound on the length `arg` contributes to a Windows command line:
+/// its UTF-16 length, plus one escape per `"` or `\` (the worst case of the
+/// MSVC quoting rules), plus the surrounding quotes and the separating space.
+fn windows_arg_cost(arg: &str) -> usize {
+    let escapes = arg.chars().filter(|c| *c == '"' || *c == '\\').count();
+    arg.encode_utf16().count() + escapes + 3
+}
+
+/// The conservative Windows command-line length estimate for `argv`
+/// (program included).
+pub fn estimated_command_line_len(argv: &[String]) -> usize {
+    argv.iter().map(|a| windows_arg_cost(a)).sum()
+}
+
+/// The short positional prompt that replaces an initial prompt spilled to
+/// `path`. It names the file and tells the session to read ALL of it first,
+/// because the file IS the session's first message.
+pub fn spilled_prompt_pointer(path: &Path, chars: usize) -> String {
+    format!(
+        "The runner delivered this session's initial instructions in a file, because \
+         they are {chars} characters long — too long for a process command line \
+         (Windows caps one at {WINDOWS_COMMAND_LINE_MAX}). Before doing anything else, \
+         read the WHOLE file with the Read tool (in offset/limit chunks if one read \
+         is truncated), then follow it exactly, as if its text had been this message:\n\n{}",
+        path.display()
+    )
+}
+
+/// [`fit_argv_to_command_line_in`] over [`claude_hook::session_restore_dir`].
+pub fn fit_argv_to_command_line(argv: Vec<String>) -> Vec<String> {
+    fit_argv_to_command_line_in(&claude_hook::session_restore_dir(), argv)
+}
+
+/// A text shorter than this is never spilled: its pointer (or file path)
+/// would cost about as much argv as the text itself.
+const MIN_SPILL_CHARS: usize = 2_048;
+
+/// One spillable text in a spawn argv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spillable {
+    /// The caller's positional prompt: the token right after the FIRST `--`
+    /// (launch-template words salvaged by the seam may follow it).
+    Prompt(usize),
+    /// `--append-system-prompt <text>` — the flag at this index, text after.
+    InlineSystemPrompt(usize),
+    /// `--append-system-prompt=<text>` — one attached token at this index.
+    AttachedSystemPrompt(usize),
+}
+
+/// The spillable texts in `argv` with their command-line cost, largest first.
+fn spillable_texts(argv: &[String]) -> Vec<(Spillable, usize)> {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let has_file_flag = argv[..end].iter().any(|a| {
+        a == APPEND_SYSTEM_PROMPT_FILE_FLAG
+            || a.starts_with(&format!("{APPEND_SYSTEM_PROMPT_FILE_FLAG}="))
+    });
+    let attached = format!("{APPEND_SYSTEM_PROMPT_FLAG}=");
+    let mut out = Vec::new();
+    if let Some(p) = argv.get(end + 1) {
+        out.push((Spillable::Prompt(end + 1), windows_arg_cost(p)));
+    }
+    // A file flag already present means a second one would be refused.
+    if !has_file_flag {
+        for (i, a) in argv[..end].iter().enumerate() {
+            if a == APPEND_SYSTEM_PROMPT_FLAG && i + 1 < end {
+                out.push((
+                    Spillable::InlineSystemPrompt(i),
+                    windows_arg_cost(&argv[i + 1]),
+                ));
+                break;
+            }
+            if a.starts_with(&attached) {
+                out.push((Spillable::AttachedSystemPrompt(i), windows_arg_cost(a)));
+                break;
+            }
+        }
+    }
+    out.sort_by(|x, y| y.1.cmp(&x.1));
+    out
+}
+
+/// Keep a `claude` spawn argv under [`ARGV_SPILL_BUDGET`] by moving its
+/// unbounded texts into content-addressed files in
+/// `base_dir/`[`SPAWN_PROMPTS_DIR`] (same naming, reuse and age prune as
+/// [`compose_spawn_prompt_in`]). Largest first, re-checking the budget after
+/// each, and never a text under [`MIN_SPILL_CHARS`]:
+///
+/// - the positional prompt (the token after the first `--`) becomes
+///   [`spilled_prompt_pointer`];
+/// - an inline `--append-system-prompt <text>` (or `=<text>`) becomes
+///   `--append-system-prompt-file <path>` — one flag still, never both
+///   (Claude Code refuses the pair), and never when a file flag is present.
+///
+/// An argv already within budget is returned unchanged, byte for byte, so
+/// every ordinary spawn keeps its exact historical shape. A write failure
+/// leaves that text inline and logs at `warn`: the spawn then fails exactly as
+/// it would have, and the log names why.
+pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Vec<String> {
+    if estimated_command_line_len(&argv) <= ARGV_SPILL_BUDGET {
+        return argv;
+    }
+
+    for (which, _) in spillable_texts(&argv) {
+        if estimated_command_line_len(&argv) <= ARGV_SPILL_BUDGET {
+            break;
+        }
+        match which {
+            Spillable::Prompt(i) => {
+                let chars = argv[i].chars().count();
+                if chars < MIN_SPILL_CHARS {
+                    continue;
+                }
+                match compose_spawn_prompt_in(base_dir, None, &argv[i]) {
+                    Ok(path) => {
+                        tracing::info!(
+                            chars,
+                            file = %path.display(),
+                            "spawn-prompt: initial prompt is too long for a command line — \
+                             delivered via a file, the positional prompt points at it"
+                        );
+                        argv[i] = spilled_prompt_pointer(&path, chars);
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        chars,
+                        "spawn-prompt: could not write the over-long initial prompt to a \
+                         file — leaving it on argv, where the spawn may fail (Windows os \
+                         error 206)"
+                    ),
+                }
+            }
+            Spillable::InlineSystemPrompt(i) | Spillable::AttachedSystemPrompt(i) => {
+                let attached = matches!(which, Spillable::AttachedSystemPrompt(_));
+                let text = if attached {
+                    argv[i]
+                        .split_once('=')
+                        .map(|(_, t)| t.to_string())
+                        .unwrap_or_default()
+                } else {
+                    argv[i + 1].clone()
+                };
+                if text.chars().count() < MIN_SPILL_CHARS {
+                    continue;
+                }
+                match compose_spawn_prompt_in(base_dir, None, &text) {
+                    Ok(path) => {
+                        tracing::info!(
+                            file = %path.display(),
+                            "spawn-prompt: inline system prompt moved to \
+                             --append-system-prompt-file to fit the command line"
+                        );
+                        let path = path.to_string_lossy().into_owned();
+                        if attached {
+                            argv[i] = format!("{APPEND_SYSTEM_PROMPT_FILE_FLAG}={path}");
+                        } else {
+                            argv[i] = APPEND_SYSTEM_PROMPT_FILE_FLAG.to_string();
+                            argv[i + 1] = path;
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "spawn-prompt: could not write the inline system prompt to a file — \
+                         leaving it on argv"
+                    ),
+                }
+            }
+        }
+    }
+
+    let len = estimated_command_line_len(&argv);
+    if len > ARGV_SPILL_BUDGET {
+        tracing::warn!(
+            estimated = len,
+            budget = ARGV_SPILL_BUDGET,
+            "spawn-prompt: argv is still over the command-line budget after spilling — \
+             on Windows the spawn may fail with os error 206"
+        );
+    }
+    argv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    /// A >32K positional prompt — the Merge Shepherd's shape in finding
+    /// `5ee03a46` — never lands on argv: it goes to a file holding its exact
+    /// bytes, and the positional is a short pointer naming that file.
+    #[test]
+    fn an_over_long_positional_prompt_is_spilled_to_a_file_not_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prompt = format!(
+            "# Playbook\n{}",
+            "do the thing \"quoted\" \\ ".repeat(2_000)
+        );
+        assert!(prompt.len() > WINDOWS_COMMAND_LINE_MAX);
+        let mut argv = s(&[
+            "C:/bin/claude.exe",
+            "--dangerously-skip-permissions",
+            "--append-system-prompt-file",
+            "C:/rt/spawn-prompts/spawn-1.md",
+            "--",
+        ]);
+        argv.push(prompt.clone());
+
+        let out = fit_argv_to_command_line_in(tmp.path(), argv.clone());
+
+        assert!(estimated_command_line_len(&out) < WINDOWS_COMMAND_LINE_MAX);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert!(!out.iter().any(|a| a.contains("do the thing")));
+        // Every flag before the positional is untouched, `--` included.
+        assert_eq!(out[..out.len() - 1], argv[..argv.len() - 1]);
+        let pointer = out.last().unwrap();
+        let file = tmp
+            .path()
+            .join(SPAWN_PROMPTS_DIR)
+            .join(spawn_prompt_file_name(&prompt));
+        assert!(pointer.contains(&file.display().to_string()), "{pointer}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), prompt);
+    }
+
+    #[test]
+    fn an_argv_within_budget_is_returned_unchanged_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = s(&[
+            "claude",
+            "--append-system-prompt",
+            "brief",
+            "--",
+            "run /babysit-prs",
+        ]);
+        assert_eq!(fit_argv_to_command_line_in(tmp.path(), argv.clone()), argv);
+        assert!(!tmp.path().join(SPAWN_PROMPTS_DIR).exists());
+    }
+
+    /// When the positional alone does not bring it under budget, an inline
+    /// system prompt moves to the FILE flag — one flag, never both.
+    #[test]
+    fn an_over_long_inline_system_prompt_moves_to_the_file_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brief = "x".repeat(30_000);
+        let argv = vec![
+            "claude".to_string(),
+            APPEND_SYSTEM_PROMPT_FLAG.to_string(),
+            brief.clone(),
+            "--".to_string(),
+            "short prompt".to_string(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert!(!out.iter().any(|a| a == APPEND_SYSTEM_PROMPT_FLAG));
+        assert_eq!(out[1], APPEND_SYSTEM_PROMPT_FILE_FLAG);
+        assert_eq!(std::fs::read_to_string(&out[2]).unwrap(), brief);
+        assert_eq!(out[4], "short prompt");
+    }
+
+    #[test]
+    fn a_failed_spill_leaves_the_argv_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(SPAWN_PROMPTS_DIR), "not a dir").unwrap();
+        let mut argv = s(&["claude", "--"]);
+        argv.push("y".repeat(40_000));
+        assert_eq!(fit_argv_to_command_line_in(tmp.path(), argv.clone()), argv);
+    }
+
+    /// The prompt is the token after the FIRST `--`, even when the launch
+    /// seam appended salvaged template words after it.
+    #[test]
+    fn the_prompt_is_found_after_the_first_terminator_even_with_trailing_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prompt = "z".repeat(40_000);
+        let argv = vec![
+            "claude".to_string(),
+            "--".to_string(),
+            prompt.clone(),
+            "template".to_string(),
+            "words".to_string(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert_eq!(out[3..], ["template".to_string(), "words".to_string()]);
+        let path = out[2].lines().last().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);
+    }
+
+    #[test]
+    fn an_attached_inline_system_prompt_moves_to_the_attached_file_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brief = "b".repeat(30_000);
+        let argv = vec![
+            "claude".to_string(),
+            format!("{APPEND_SYSTEM_PROMPT_FLAG}={brief}"),
+            "--".to_string(),
+            "go".to_string(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        let path = out[1]
+            .strip_prefix(&format!("{APPEND_SYSTEM_PROMPT_FILE_FLAG}="))
+            .expect("attached file flag");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), brief);
+        assert_eq!(out[3], "go");
+    }
+
+    /// A file carrier already present is never joined by a second one.
+    #[test]
+    fn no_second_system_prompt_flag_is_added_beside_a_file_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = vec![
+            "claude".to_string(),
+            APPEND_SYSTEM_PROMPT_FILE_FLAG.to_string(),
+            "/x/spawn-1.md".to_string(),
+            APPEND_SYSTEM_PROMPT_FLAG.to_string(),
+            "c".repeat(30_000),
+            "--".to_string(),
+            "go".to_string(),
+        ];
+        assert_eq!(fit_argv_to_command_line_in(tmp.path(), argv.clone()), argv);
+    }
+
+    #[test]
+    fn the_estimate_counts_utf16_units_and_worst_case_escapes() {
+        assert_eq!(estimated_command_line_len(&s(&["ab"])), 5);
+        assert_eq!(estimated_command_line_len(&s(&["a\"b\\"])), 4 + 2 + 3);
+        // One astral char is two UTF-16 units.
+        assert_eq!(estimated_command_line_len(&s(&["\u{1F600}"])), 2 + 3);
+    }
 
     fn tenant() -> uuid::Uuid {
         uuid::Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap()

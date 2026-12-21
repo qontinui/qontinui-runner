@@ -10313,7 +10313,17 @@ pub(crate) fn build_continuation_claude_command(
         extra_required,
         ..Default::default()
     };
-    render_argv(&spec, launch_cfg, &claude_bin)
+    // The command-line budget (finding 5ee03a46): every caller here is a direct
+    // `CreateProcessW` exec on Windows, where a command line past 32767 UTF-16
+    // units fails the spawn with os error 206 before `claude` runs. A trailing
+    // prompt (the Merge Shepherd's ~27 KB playbook) or an inline system prompt
+    // that would cross the budget is moved to a file; an argv within budget is
+    // returned byte for byte, so every ordinary spawn keeps its shape.
+    crate::session::spawn_prompt::fit_argv_to_command_line(render_argv(
+        &spec,
+        launch_cfg,
+        &claude_bin,
+    ))
 }
 
 /// Run a gate continuation as a VISIBLE terminal session (Decision 1/2/3).
@@ -20408,6 +20418,41 @@ mod tests {
         let mut stripped = with.clone();
         stripped.drain(n..n + 2);
         assert_eq!(stripped, without);
+    }
+
+    /// Finding 5ee03a46: the looping-agent and gate-continuation spawns are a
+    /// direct `CreateProcessW` exec on Windows, and a >32K initial prompt on
+    /// argv failed every Merge Shepherd spawn with os error 206. The builder
+    /// must hand the prompt over via a file and keep the command line short.
+    #[test]
+    fn continuation_command_keeps_an_over_32k_prompt_off_argv() {
+        // The builder writes under the ambient session-restore dir: own it.
+        let _amb = crate::test_env::isolated_ambient();
+        let prompt = format!("# Merge Shepherd\n{}", "playbook line\n".repeat(3_000));
+        assert!(prompt.len() > crate::session::spawn_prompt::WINDOWS_COMMAND_LINE_MAX);
+        let cmd = build_continuation_claude_command(
+            "claude".to_string(),
+            "abc-123",
+            Some("loop-Merge Shepherd"),
+            Vec::new(),
+            prompt.clone(),
+            None,
+            Vec::new(),
+            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            None,
+            None,
+        );
+        let len = crate::session::spawn_prompt::estimated_command_line_len(&cmd);
+        assert!(
+            len <= crate::session::spawn_prompt::ARGV_SPILL_BUDGET,
+            "{len}"
+        );
+        assert!(!cmd.iter().any(|a| a.contains("playbook line")));
+        // Still flags, then `--`, then ONE positional prompt.
+        assert_eq!(cmd[cmd.len() - 2], "--");
+        let pointer = cmd.last().unwrap();
+        let path = pointer.lines().last().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);
     }
 
     #[test]

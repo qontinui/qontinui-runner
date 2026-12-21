@@ -2633,7 +2633,11 @@ async fn spawn_looping_agent_terminal(
     // runner-context briefing rides `--append-system-prompt` (same as gate
     // continuations); the playbook itself goes in the visible initial prompt
     // so it lives in scrollback and is re-sent verbatim on every fresh
-    // relaunch.
+    // relaunch — UNLESS it would push the command line past the budget (the
+    // Merge Shepherd's playbook does: os error 206 on Windows, finding
+    // 5ee03a46), in which case the builder writes it to a file and the
+    // positional prompt points the session at it
+    // (`spawn_prompt::fit_argv_to_command_line`).
     //
     // The ABSOLUTE binary, as the gate-continuation twin in `agent_runtime`
     // resolves it: this argv is the PTY child's program (direct
