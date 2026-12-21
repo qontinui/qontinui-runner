@@ -1865,8 +1865,10 @@ pub(crate) fn spec_proposals_app_id_heal_sql(schema: &str) -> String {
         "DO $$
          BEGIN
            IF EXISTS (
-             SELECT 1 FROM information_schema.tables
-             WHERE table_schema = '{schema}' AND table_name = 'spec_proposals'
+             SELECT 1 FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = '{schema}' AND c.relname = 'spec_proposals'
+               AND c.relkind IN ('r', 'p')
            ) AND (
              NOT EXISTS (
                SELECT 1 FROM information_schema.columns

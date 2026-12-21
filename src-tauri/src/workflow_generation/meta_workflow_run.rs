@@ -1,8 +1,8 @@
 //! Running a spec-authoring meta-workflow: the flywheel's execute path.
 //!
 //! Plan `2026-11-06-what-the-fleet-records-and-advertises-matches-what-actually-ran`,
-//! Phase 3. `spec_authoring` builds a meta-workflow and hands it to a
-//! [`MetaWorkflowExecutor`](super::spec_authoring::MetaWorkflowExecutor). The
+//! Phase 3. `spec_api::authoring` builds a meta-workflow and hands it to a
+//! [`MetaWorkflowExecutor`](crate::spec_api::authoring::MetaWorkflowExecutor). The
 //! production executor used to persist the workflow, insert a task-run row as
 //! `running` and poll that row for 120 s. Nothing ever executed the row, so
 //! every execute that got that far timed out into `authoring-failed` and left a
