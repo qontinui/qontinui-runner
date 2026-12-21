@@ -5676,8 +5676,7 @@ fn persist_load_migration(on_disk: &Settings, migrated: &Settings, tier_migratio
     } else {
         info!(
             "Persisted load migration (tier={:?}, local_user_id set, coord-sync marker written={})",
-            to_persist.tier,
-            on_disk.coord_sync_marker_pending
+            to_persist.tier, on_disk.coord_sync_marker_pending
         );
     }
 }
