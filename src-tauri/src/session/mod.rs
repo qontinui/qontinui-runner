@@ -1727,7 +1727,8 @@ impl SessionRegistry {
     /// which coord refuses — so the pane has no `coord.sessions` row, and every
     /// heartbeat, output chunk and close it emits for its life is answered
     /// `404 session_not_found` (one gate-continuation pane on spaceship,
-    /// 2026-12-20; coord finding topic `autodispatch`). This stamps `tenant` on the live
+    /// 2026-12-20; coord finding
+    /// `fa18d14c-7fdf-440c-be65-cfa2a4b773fa`). This stamps `tenant` on the live
     /// record and records a fresh `started` row of the shape
     /// [`Self::write_external_started`] writes, under the SAME id, so the drain
     /// creates the row coord never had and the pane's later rows land on it.
@@ -1765,9 +1766,11 @@ impl SessionRegistry {
             .record(self.machine_id, id, SessionEventKind::Started, payload)
             .map_err(|e| SessionError::Outbox(e.to_string()))?;
         // The sessions lock is not held across the record, so a `close_by_id`
-        // in that window queued its `closed` row BEFORE this `started` one,
-        // and coord would create a row nothing ever closes. Re-check, and
-        // follow the `started` with a `closed` of its own when that happened.
+        // can mark the record Closed in that window. It queues its own `closed`
+        // row only after `transport.close` returns, so that row usually lands
+        // AFTER this `started` and this re-check adds a duplicate `closed`
+        // (harmless: coord's close is an idempotent PATCH). Only when it landed
+        // first would coord otherwise create a row nothing ever closes.
         let closed_at = {
             let sessions = self.sessions.lock().expect("session registry poisoned");
             sessions
@@ -3657,8 +3660,9 @@ mod tests {
         };
         let first = started(&reg);
         assert_eq!(first.len(), 1);
-        assert!(
-            first[0]["tenant_id"].is_null(),
+        assert_eq!(
+            first[0].get("tenant_id"),
+            Some(&serde_json::Value::Null),
             "the withheld create names no tenant"
         );
 
