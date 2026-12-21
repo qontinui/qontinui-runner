@@ -2525,6 +2525,188 @@ async fn do_spawn(
     }
 }
 
+/// The largest spawn prompt passed inline as `claude`'s trailing positional
+/// argument. Anything longer is written to a file in the agent's home and the
+/// argv carries a short pointer to it instead.
+///
+/// Why a budget at all: on Windows the PTY child is started by a direct
+/// `CreateProcessW`, whose whole command line is capped at 32,767
+/// UTF-16 units. The playbook is coord-served and
+/// web-edited, so it grows without a runner release; on 2026-12-20 the served
+/// Merge Shepherd playbook pushed the command line to 42,190 chars and EVERY
+/// spawn failed with `The filename or extension is too long. (os error 206)`,
+/// backing off forever while session-restore left a bare shell in the agent's
+/// tab. The budget sits well under the cap because the same command line also
+/// carries the binary path, the flags, the system-prompt carrier and the hook
+/// settings path, and argv quoting can expand embedded quotes.
+const ARGV_PROMPT_BUDGET_CHARS: usize = 8_000;
+
+/// `CreateProcessW`'s command-line ceiling, in UTF-16 units including the
+/// terminating NUL.
+#[cfg(test)]
+const WINDOWS_COMMAND_LINE_MAX: usize = 32_767;
+
+/// The pointer prompt that replaces an oversized spawn prompt on the argv.
+fn spawn_prompt_pointer(path: &std::path::Path, chars: usize) -> String {
+    format!(
+        "Your complete instructions for this launch — the playbook, your deployment \
+         config and the one-cycle contract — are in the file {} ({chars} characters, too \
+         long to pass on a command line). Read that ENTIRE file now with the Read tool (in \
+         parts if it is cut off) and follow it exactly, as if its text were this message. \
+         Do nothing else before you have read all of it.",
+        path.display()
+    )
+}
+
+/// The prompt to put on the argv: `prompt` itself when it fits
+/// [`ARGV_PROMPT_BUDGET_CHARS`], otherwise a pointer to a copy written under
+/// `home`.
+///
+/// The copy goes through [`crate::session::spawn_prompt::compose_spawn_prompt_in`]:
+/// content-addressed (a later spawn, from this runner or another instance
+/// sharing the agent home, can never rewrite the bytes an earlier pane is about
+/// to read), written by temp + rename, and age-pruned with the other composed
+/// spawn files. A failed write is an error, never a silent fall-back to the
+/// inline prompt that is known not to fit.
+fn argv_prompt(prompt: String, home: &std::path::Path) -> Result<String, String> {
+    let chars = prompt.chars().count();
+    if chars <= ARGV_PROMPT_BUDGET_CHARS {
+        return Ok(prompt);
+    }
+    let path = crate::session::spawn_prompt::compose_spawn_prompt_in(home, None, &prompt).map_err(
+        |e| {
+            format!(
+                "spawn prompt is {chars} chars (over the {ARGV_PROMPT_BUDGET_CHARS}-char argv \
+                 budget) and writing it under {} failed: {e}",
+                home.display()
+            )
+        },
+    )?;
+    info!(
+        chars,
+        budget = ARGV_PROMPT_BUDGET_CHARS,
+        path = %path.display(),
+        "looping_agent_supervisor: spawn prompt over the argv budget — passed by file"
+    );
+    Ok(spawn_prompt_pointer(&path, chars))
+}
+
+/// The looping agent's `claude` argv: [`argv_prompt`] applied to `prompt`, then
+/// the shared continuation recipe. The ONE place the spawn builds its argv, so
+/// the whole-command-line test below covers the real composition rather than a
+/// helper the spawn could stop calling.
+#[allow(clippy::too_many_arguments)]
+fn looping_agent_argv(
+    claude_bin: String,
+    pinned_session_id: &str,
+    spawn_name: Option<&str>,
+    prompt: String,
+    home: &std::path::Path,
+    prompt_carrier: Option<crate::session::spawn_prompt::SystemPromptCarrier>,
+    hook_settings_args: Vec<String>,
+    launch_cfg: &crate::claude_session::launch_spec::LaunchConfig,
+) -> Result<Vec<String>, String> {
+    let prompt = argv_prompt(prompt, home)?;
+    Ok(crate::agent_runtime::build_continuation_claude_command(
+        claude_bin,
+        pinned_session_id,
+        spawn_name,
+        Vec::new(),
+        prompt,
+        prompt_carrier,
+        hook_settings_args,
+        launch_cfg,
+        None,
+        None,
+    ))
+}
+
+#[cfg(test)]
+mod argv_prompt_tests {
+    use super::*;
+    use crate::session::spawn_prompt::SPAWN_PROMPTS_DIR;
+
+    fn composed_files(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(home.join(SPAWN_PROMPTS_DIR))
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_prompt_within_the_budget_stays_inline_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = "x".repeat(ARGV_PROMPT_BUDGET_CHARS);
+        assert_eq!(argv_prompt(p.clone(), dir.path()).unwrap(), p);
+        assert!(composed_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn an_oversized_prompt_is_written_verbatim_and_replaced_by_a_short_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        // The 2026-12-20 shape: a ~42 KB playbook with non-ASCII text in it.
+        let p = format!("# Merge Shepherd — Tier-1\n{}", "é".repeat(42_000));
+        let argv = argv_prompt(p.clone(), dir.path()).unwrap();
+        let files = composed_files(dir.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), p);
+        assert!(argv.contains(&files[0].display().to_string()));
+        assert!(argv.contains("Read that ENTIRE file"));
+        assert!(argv.chars().count() < 1_000, "pointer must stay small");
+    }
+
+    #[test]
+    fn two_different_prompts_never_share_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = argv_prompt("a".repeat(9_000), dir.path()).unwrap();
+        let b = argv_prompt("b".repeat(9_000), dir.path()).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(composed_files(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn the_whole_command_line_fits_with_the_real_playbook() {
+        // The regression itself: the real bundled playbook, padded to the
+        // served size that broke it, through the spawn's own argv builder.
+        let dir = tempfile::tempdir().unwrap();
+        let playbook = format!(
+            "{}{}",
+            playbook::MERGE_SHEPHERD_PLAYBOOK,
+            "\"quoted\" ".repeat(2_000)
+        );
+        let prompt = playbook::relaunch_prompt(&playbook, "C:/j.jsonl", &[], None);
+        assert!(prompt.chars().count() > WINDOWS_COMMAND_LINE_MAX);
+        let argv = looping_agent_argv(
+            r"C:\Users\someone\.local\bin\claude.exe".to_string(),
+            "2386dffa-ea5d-4f52-9443-45808232ff11",
+            Some("loop-Merge Shepherd"),
+            prompt,
+            dir.path(),
+            None,
+            Vec::new(),
+            &crate::claude_session::launch_spec::LaunchConfig::default(),
+        )
+        .unwrap();
+        // Worst case for quoting: every char doubled, plus a space and two
+        // quotes per argument.
+        let utf16: usize = argv.iter().map(|a| 2 * a.encode_utf16().count() + 3).sum();
+        assert!(
+            utf16 < WINDOWS_COMMAND_LINE_MAX,
+            "command line could reach {utf16} UTF-16 units"
+        );
+        assert_eq!(composed_files(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn an_unwritable_home_is_an_error_not_an_inline_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        // A FILE where the home dir should be: nothing can be created under it.
+        let not_a_dir = dir.path().join("home");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let err = argv_prompt("y".repeat(ARGV_PROMPT_BUDGET_CHARS + 1), &not_a_dir).unwrap_err();
+        assert!(err.contains("argv budget"));
+    }
+}
+
 /// The spawn recipe itself (mirrors `run_condition_check_terminal`, which is
 /// the minimal sibling of `run_continuation_terminal`): visible docked tab,
 /// interactive `claude` as the PTY child with the prompt as the trailing
@@ -2633,7 +2815,8 @@ async fn spawn_looping_agent_terminal(
     // runner-context briefing rides `--append-system-prompt` (same as gate
     // continuations); the playbook itself goes in the visible initial prompt
     // so it lives in scrollback and is re-sent verbatim on every fresh
-    // relaunch.
+    // relaunch — unless it is over the argv budget, when the initial prompt
+    // is a pointer to the file holding it (`argv_prompt`).
     //
     // The ABSOLUTE binary, as the gate-continuation twin in `agent_runtime`
     // resolves it: this argv is the PTY child's program (direct
@@ -2682,21 +2865,36 @@ async fn spawn_looping_agent_terminal(
     let spawn_name =
         crate::claude_session::launch_spec::sanitize_session_name(&format!("loop-{}", def.name));
     let tab_title = spawn_name.clone().unwrap_or_else(|| def.name.clone());
-    let argv = crate::agent_runtime::build_continuation_claude_command(
-        claude_bin,
-        &pinned_session_id,
-        spawn_name.as_deref(),
-        Vec::new(),
-        prompt,
-        prompt_carrier,
+    // A playbook too long for a process command line rides a file instead
+    // (os error 206 — see `ARGV_PROMPT_BUDGET_CHARS`); the write runs on the
+    // blocking pool.
+    let argv = {
+        let (bin, sid, name, home) = (
+            claude_bin,
+            pinned_session_id.clone(),
+            spawn_name.clone(),
+            home.clone(),
+        );
         // Direct exec — no identity shim in the chain to append `--settings`,
         // so the hook carrier has to be spelled out here or this session runs
         // with no SessionStart/PreCompact/Stop hook at all.
-        crate::session::claude_hook::direct_spawn_settings_args(),
-        &launch_cfg,
-        None,
-        None,
-    );
+        let hooks = crate::session::claude_hook::direct_spawn_settings_args();
+        let cfg = launch_cfg.clone();
+        spawn_blocking_tracked(move || {
+            looping_agent_argv(
+                bin,
+                &sid,
+                name.as_deref(),
+                prompt,
+                &home,
+                prompt_carrier,
+                hooks,
+                &cfg,
+            )
+        })
+        .await
+        .map_err(|e| format!("spawn argv build task failed: {e}"))??
+    };
     // Withheld when an operator template adds a replacement prompt.
     let policy_delivery =
         crate::session::spawn_prompt::delivery_unless_replacement(policy_delivery, &argv);
