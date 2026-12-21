@@ -15440,6 +15440,7 @@ async fn add_planned_worktrees(
             );
             continue;
         }
+        ensure_parent_commit(&repo_root, &wt.repo, &wt.parent_sha).await;
         let out = crate::process_helpers::tokio_no_window("git")
             .args([
                 "-C",
@@ -15478,6 +15479,72 @@ async fn add_planned_worktrees(
         });
     }
     Ok(())
+}
+
+/// How long [`ensure_parent_commit`] waits for its one `git fetch` before
+/// giving up and letting `git worktree add` report the absent commit.
+const PARENT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Make sure the coord-served `parent_sha` is a commit in `repo_root` before
+/// `git worktree add` cuts a branch from it, fetching it ONCE from `origin`
+/// when it is absent.
+///
+/// coord serves the parent from its own mirror of the repo's default branch,
+/// which is routinely ahead of a box's primary checkout: nothing else on the
+/// launch path fetches, so a checkout that has not been pulled since that
+/// commit landed refused every launch with `fatal: invalid reference: <sha>`
+/// (coord finding `5ee03a46`: seven of seven admission-stall responders on one
+/// device, and `pending_launches.rs` records the same refusal as 12 of 21
+/// launch failures in an earlier census). The allocate path and the sibling
+/// store already fetch an absent commit this way (`ensure_stacked_parent`,
+/// `sibling_store::ensure_commit`); this is the launch path's twin.
+///
+/// Best effort by contract: a failed or timed-out fetch is logged and the
+/// caller's `git worktree add` then fails with git's own message, exactly as
+/// before, so this can only turn a failure into a success, never the reverse.
+/// The fetch names the sha alone (no refspec), so it writes no ref.
+async fn ensure_parent_commit(repo_root: &Path, repo: &str, parent_sha: &str) {
+    let Some(root) = repo_root.to_str() else {
+        return;
+    };
+    let probe = format!("{parent_sha}^{{commit}}");
+    let present = |out: std::io::Result<std::process::Output>| {
+        out.map(|o| o.status.success()).unwrap_or(false)
+    };
+    let has_commit = present(
+        crate::process_helpers::tokio_no_window("git")
+            .args(["-C", root, "cat-file", "-e", &probe])
+            .output()
+            .await,
+    );
+    if has_commit {
+        return;
+    }
+    info!(
+        "agent_runtime: parent {parent_sha} of {repo} is absent from {}; fetching it from origin \
+         before the worktree add",
+        repo_root.display()
+    );
+    let mut fetch = crate::process_helpers::tokio_no_window("git");
+    fetch
+        .args(["-C", root, "fetch", "--no-tags", "origin", parent_sha])
+        .kill_on_drop(true);
+    match tokio::time::timeout(PARENT_FETCH_TIMEOUT, fetch.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            info!("agent_runtime: fetched parent {parent_sha} of {repo}");
+        }
+        Ok(Ok(out)) => warn!(
+            "agent_runtime: fetch of parent {parent_sha} of {repo} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Ok(Err(e)) => {
+            warn!("agent_runtime: fetch of parent {parent_sha} of {repo} did not run: {e}")
+        }
+        Err(_) => warn!(
+            "agent_runtime: fetch of parent {parent_sha} of {repo} timed out after {}s",
+            PARENT_FETCH_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 /// Provision the named-subagent definitions (`.claude/agents/*.md`) into a
@@ -32450,6 +32517,69 @@ mod unspawned_door_tests {
             }
         );
         assert!(fresh.join("README.md").exists());
+    }
+
+    /// A coord-served parent that landed upstream AFTER the box's checkout was
+    /// last fetched is fetched once and the worktree is cut from it, instead of
+    /// `git worktree add` refusing with `invalid reference` (coord finding
+    /// `5ee03a46`). MUTATION: drop the `ensure_parent_commit` call and the add
+    /// fails with `fatal: invalid reference`.
+    #[tokio::test]
+    async fn a_parent_absent_from_the_checkout_is_fetched_before_the_add() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let upstream = tmp.path().join("upstream");
+        std::fs::create_dir_all(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "-b", "main"]);
+        git(
+            &upstream,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        std::fs::write(upstream.join("README.md"), "hi\n").unwrap();
+        git(&upstream, &["add", "README.md"]);
+        git(&upstream, &["commit", "-q", "-m", "init"]);
+        let canonical = tmp.path().join("canon");
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                &upstream.to_string_lossy(),
+                &canonical.to_string_lossy(),
+            ],
+        );
+        std::fs::write(upstream.join("LATER.md"), "later\n").unwrap();
+        git(&upstream, &["add", "LATER.md"]);
+        git(&upstream, &["commit", "-q", "-m", "later"]);
+        let later = git(&upstream, &["rev-parse", "HEAD"]);
+        let probe = format!("{later}^{{commit}}");
+        assert!(
+            !std::process::Command::new("git")
+                .args(["-C", &canonical.to_string_lossy(), "cat-file", "-e", &probe])
+                .status()
+                .expect("git runs")
+                .success(),
+            "precondition: the checkout does not hold the newer parent"
+        );
+
+        let fresh = tmp.path().join("wt").join(ID).join("canon");
+        let row = AllocatedWorktree {
+            repo: "canon".to_string(),
+            branch: "agent/fetched-parent".to_string(),
+            parent_sha: later.clone(),
+            worktree_path: fresh.to_string_lossy().into_owned(),
+            status: "allocated".to_string(),
+            push_ref: None,
+            parent_sha_provenance: Default::default(),
+        };
+        let mut added = Vec::new();
+        add_planned_worktrees(vec![(&row, canonical.clone())], &mut added)
+            .await
+            .expect("the absent parent is fetched and the worktree is cut from it");
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(
+            fresh.join("LATER.md").exists(),
+            "cut from the fetched parent"
+        );
     }
 }
 
