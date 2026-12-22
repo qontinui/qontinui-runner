@@ -1127,7 +1127,7 @@ pub async fn retire_many_for_finish(
             }
         };
     // No client-level timeout: every request carries its own [`CALL_CAP`].
-    let client = match reqwest::Client::builder().build() {
+    let client = match qontinui_runner_lib::outbound_net::client_builder().build() {
         Ok(c) => c,
         Err(e) => return all_unknown(format!("no HTTP client: {e}")),
     };
@@ -1695,7 +1695,7 @@ pub(crate) mod tests {
         let io = HttpNetsCoord {
             base: format!("http://{addr}"),
             jwt: Some("test-jwt".to_string()),
-            client: reqwest::Client::new(),
+            client: qontinui_runner_lib::outbound_net::client(),
         };
         let started = Instant::now();
         let out = retire_nets_with(&io, &single(), TARGET, "test", DOOR_BUDGET).await;
@@ -1874,7 +1874,7 @@ pub(crate) mod tests {
         HttpNetsCoord {
             base: format!("http://{addr}"),
             jwt: Some("test-jwt".to_string()),
-            client: reqwest::Client::new(),
+            client: qontinui_runner_lib::outbound_net::client(),
         }
     }
 

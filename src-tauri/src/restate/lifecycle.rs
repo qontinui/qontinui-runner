@@ -163,7 +163,9 @@ async fn download_restate_binary(
 
     let dest_path = binary_dir.join(RESTATE_BINARY_NAME);
 
-    let response = reqwest::get(&url)
+    let response = qontinui_runner_lib::outbound_net::client()
+        .get(&url)
+        .send()
         .await
         .map_err(|e| format!("Failed to download Restate binary: {}", e))?;
 
@@ -318,7 +320,7 @@ pub async fn is_restate_healthy_for(config: &RestateSettings) -> bool {
 
 async fn probe_health(admin_base_url: &str) -> bool {
     let url = format!("{}/health", admin_base_url.trim_end_matches('/'));
-    match reqwest::Client::new()
+    match qontinui_runner_lib::outbound_net::client()
         .get(&url)
         .timeout(Duration::from_secs(2))
         .send()
@@ -347,7 +349,7 @@ pub async fn register_service_endpoint(
         admin_url, service_url
     );
 
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     let response = client
         .post(&admin_url)
         .json(&serde_json::json!({

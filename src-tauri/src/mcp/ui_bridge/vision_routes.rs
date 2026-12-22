@@ -5046,7 +5046,7 @@ async fn fetch_device_capture(
         "{base}/ui-bridge{}",
         super::misc::capture_path("component", component, props)
     );
-    let http = reqwest::Client::builder()
+    let http = qontinui_runner_lib::outbound_net::client_builder()
         .timeout(COMPONENT_CAPTURE_HTTP_TIMEOUT)
         .connect_timeout(std::time::Duration::from_secs(3))
         .build()
