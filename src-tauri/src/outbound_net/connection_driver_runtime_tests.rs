@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 /// A loopback HTTP/1.1 server on plain threads (no tokio, so no runtime under
@@ -70,12 +70,12 @@ fn settled_accepts(accepts: &AtomicUsize) -> usize {
     accepts.load(Ordering::SeqCst)
 }
 
-/// A 2-worker test runtime built as a LOCAL, so the disallowed `Runtime` type
+/// A 1-worker test runtime built as a LOCAL, so the disallowed `Runtime` type
 /// is never named (clippy.toml `disallowed-types`; `expect_ratchet.rs`).
 macro_rules! runtime {
     ($name:expr) => {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .thread_name($name)
             .enable_all()
             .build()
@@ -83,17 +83,18 @@ macro_rules! runtime {
     };
 }
 
-/// Park every worker of a 2-worker runtime; returns once both are parked.
-fn park_both_workers(rt: &tokio::runtime::Handle, for_: Duration) {
-    let barrier = Arc::new(Barrier::new(3));
-    for _ in 0..2 {
-        let b = barrier.clone();
-        rt.spawn(async move {
-            b.wait();
-            std::thread::sleep(for_);
-        });
-    }
-    barrier.wait();
+/// Park the only worker of a 1-worker runtime; returns once it is parked.
+/// One worker, not two: with two, tokio may strand the second parker in a
+/// queue with no worker woken to run it.
+fn park_the_worker(rt: &tokio::runtime::Handle, for_: Duration) {
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    rt.spawn(async move {
+        let _ = parked_tx.send(());
+        std::thread::sleep(for_);
+    });
+    parked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the only worker must pick up the parking task");
 }
 
 async fn get(client: &reqwest::Client, url: &str) -> Result<String, String> {
@@ -135,7 +136,7 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
         "fixture error — the second request did not reuse A's pooled connection"
     );
 
-    park_both_workers(rt_a.handle(), Duration::from_secs(6));
+    park_the_worker(rt_a.handle(), Duration::from_secs(6));
 
     // Control (ii): a client used only from B is unaffected by A.
     let b_only = super::os_dns::client_builder().build().expect("client");
