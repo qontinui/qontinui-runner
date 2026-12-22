@@ -368,7 +368,10 @@ for want in \
     crates/spec-check \
     crates/runner-stats \
     crates/runner-win32 \
+    crates/pty-holder \
+    crates/session-lifecycle \
     "$tao_patch_dir" \
+    vendor/portable-pty-0.8.1 \
     src/components/app/tab-types.ts \
     src/components/app/useAppNavigation.ts \
     Cargo.toml \
