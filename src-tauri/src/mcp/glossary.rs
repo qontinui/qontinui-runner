@@ -44,10 +44,10 @@
 //! `build_id` here is ALWAYS a string — this binary's `RUNNER_BUILD_ID`, the
 //! same value `/health` serves as `buildId` (an unstamped build says so as
 //! `unstamped-<sha>`) — never `null`, so there is no `build_id_unknown_reason`
-//! field; the echoed `discriminator` is truncated to 128 characters and then
-//! marked with a trailing `…` (the `detail` states the original length), where
-//! coord echoes the id unbounded; and the 404's `detail` text lists the ids
-//! this version defines.
+//! field; both cap the echoed `discriminator` at 128 characters, but this door
+//! marks the cut with a trailing `…` (and the `detail` states the original
+//! length) where coord appends `…[truncated]`; and the 404's `detail` text
+//! lists the ids this version defines.
 //!
 //! # The 404 body is not an `ApiResponse`
 //!
@@ -425,8 +425,7 @@ mod tests {
                 "code",
                 "detail",
                 "discriminator",
-                // The schemas `Refusal` envelope's own field (qontinui-types
-                // 6.2.0, the version Cargo.lock pins, serializes it); it rides the
+                // The schemas `Refusal` envelope's own field; it rides the
                 // flatten unchanged.
                 "glossary_terms",
                 "known_version",
