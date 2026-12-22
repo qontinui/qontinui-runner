@@ -517,10 +517,7 @@ fn build_tunnel_request(
     backend_url: &str,
     device_id: &str,
     auth_token: &str,
-) -> Result<
-    tokio_tungstenite::tungstenite::handshake::client::Request,
-    TransportError,
-> {
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, TransportError> {
     let mut request = build_ws_url(backend_url, device_id)
         .into_client_request()
         .map_err(|e| TransportError::PairingError(format!("invalid relay URL: {e}")))?;
