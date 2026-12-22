@@ -614,6 +614,9 @@ export function firstPublished(db, ids, spawn = spawnSync) {
 const AUDIT_TIMEOUT_MS = 3 * 60 * 1000;
 export const AUDIT_RETRY_DELAY_MS = 15 * 1000;
 
+/** The advisory DB, always named: a `$CARGO_HOME/audit.toml` `[database] url` would otherwise redirect the fetch. */
+export const ADVISORY_DB_URL = "https://github.com/RustSec/advisory-db.git";
+
 /** The `cargo audit` argv for one run. */
 export function cargoAuditArgs({ db, lockPath, fetch, ignores }) {
   return [
@@ -623,7 +626,7 @@ export function cargoAuditArgs({ db, lockPath, fetch, ignores }) {
     db,
     "--file",
     lockPath,
-    ...(fetch ? [] : ["--no-fetch", "--no-yanked"]),
+    ...(fetch ? ["--url", ADVISORY_DB_URL] : ["--no-fetch", "--no-yanked"]),
     ...ignores.flatMap((id) => ["--ignore", id]),
   ];
 }
