@@ -114,7 +114,34 @@ jobs:
         with:
           path: ${{ runner.temp }}/qontinui-schemas
 
-      - uses: actions/setup-python@v5
+      # SELF-HOSTED: prefer the host's own Python 3.12+. actions/setup-python
+      # has no CPython build for Debian 13 ("The version '3.12' with
+      # architecture 'x64' was not found for Debian 13."), so on a nawa runner
+      # whose `_work/_tool` holds no 3.12 the step failed before the gate ran,
+      # and coord read the red run as content (this workflow: job
+      # 156459392513 on nawa-coord-2, 2026-12-21). The host's python3 is used
+      # only when it is a version the bridge accepts and can build a venv;
+      # otherwise setup-python still provisions one, exactly as on a hosted VM.
+      - id: host-python
+        name: "Self-hosted: use the host's Python 3.12+ when it has one"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # The bridge's pyproject allows >=3.12,<3.15 minus 3.14.1, and both
+          # jobs build a venv with pip, so the host must pass both checks.
+          if python3 -c 'import sys; v = sys.version_info[:3]; sys.exit(0 if (3, 12) <= v < (3, 15) and v != (3, 14, 1) else 1)' 2>/dev/null \
+             && python3 -m venv "$RUNNER_TEMP/venv-probe" >/dev/null 2>&1; then
+            rm -rf "$RUNNER_TEMP/venv-probe"
+            echo "python-version=$(python3 -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+            echo "using the host's $(command -v python3) ($(python3 --version 2>&1))"
+          else
+            rm -rf "$RUNNER_TEMP/venv-probe"
+            echo "the host's python3 is absent, outside 3.12-3.14 or cannot build a venv; setup-python provisions one"
+          fi
+
+      - id: setup-python
+        if: steps.host-python.outputs.python-version == ''
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -124,7 +151,7 @@ jobs:
       # would leave these packages behind for every later job on the runner.
       - name: Install test dependencies
         run: |
-          python -m venv "$RUNNER_TEMP/venv"
+          python3 -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/venv/bin/python" -m pip install pytest numpy pillow \
             "opencv-python-headless==4.13.0.92" "requests==2.34.2" "truststore==0.10.4" \
@@ -197,7 +224,33 @@ jobs:
         with:
           path: ${{ github.workspace }}/qontinui-schemas
 
+      # SELF-HOSTED: prefer the host's own Python 3.12+. actions/setup-python
+      # has no CPython build for Debian 13 ("The version '3.12' with
+      # architecture 'x64' was not found for Debian 13."), so on a nawa runner
+      # whose `_work/_tool` holds no 3.12 the step failed before the gate ran,
+      # and coord read the red run as content (this workflow: job
+      # 156459392513 on nawa-coord-2, 2026-12-21). The host's python3 is used
+      # only when it is a version the bridge accepts and can build a venv;
+      # otherwise setup-python still provisions one, exactly as on a hosted VM.
+      - id: host-python
+        name: "Self-hosted: use the host's Python 3.12+ when it has one"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # The bridge's pyproject allows >=3.12,<3.15 minus 3.14.1, and both
+          # jobs build a venv with pip, so the host must pass both checks.
+          if python3 -c 'import sys; v = sys.version_info[:3]; sys.exit(0 if (3, 12) <= v < (3, 15) and v != (3, 14, 1) else 1)' 2>/dev/null \
+             && python3 -m venv "$RUNNER_TEMP/venv-probe" >/dev/null 2>&1; then
+            rm -rf "$RUNNER_TEMP/venv-probe"
+            echo "python-version=$(python3 -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+            echo "using the host's $(command -v python3) ($(python3 --version 2>&1))"
+          else
+            rm -rf "$RUNNER_TEMP/venv-probe"
+            echo "the host's python3 is absent, outside 3.12-3.14 or cannot build a venv; setup-python provisions one"
+          fi
+
       - id: setup-python
+        if: steps.host-python.outputs.python-version == ''
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -226,7 +279,7 @@ jobs:
       # outlives the job.
       - name: Install Poetry
         run: |
-          python -m venv "$RUNNER_TEMP/poetry-venv"
+          python3 -m venv "$RUNNER_TEMP/poetry-venv"
           "$RUNNER_TEMP/poetry-venv/bin/pip" install poetry==2.4.1
           echo "$RUNNER_TEMP/poetry-venv/bin" >> "$GITHUB_PATH"
 
@@ -234,7 +287,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: qontinui-runner/python-bridge/.venv
-          key: bridge-test-venv-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('qontinui-runner/python-bridge/poetry.lock') }}
+          key: bridge-test-venv-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-py${{ steps.host-python.outputs.python-version || steps.setup-python.outputs.python-version }}-${{ hashFiles('qontinui-runner/python-bridge/poetry.lock') }}
 
       - name: Install from the lock
         working-directory: qontinui-runner/python-bridge

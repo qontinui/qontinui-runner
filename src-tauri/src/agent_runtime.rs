@@ -5983,6 +5983,36 @@ pub(crate) fn notify_continuation_terminal_exit(
     request_pending_replay(device_id, ReplayTrigger::CapacityFreed, handle);
 }
 
+/// The finished mark of the session in `terminal_id` changed. If it is now set
+/// (an unmark releases nothing) and that terminal hosts a
+/// registered continuation, its anchor slot is now released
+/// ([`finished_holder_predicate`]) although no terminal exited, so ask for a
+/// replay: a row deferred as its duplicate is admitted now instead of at the
+/// next backstop tick. Any other terminal is a no-op. Must run on a tokio
+/// runtime, and not under the lifecycle store's locks.
+pub(crate) fn notify_continuation_holder_finished(terminal_id: &str, finished_at: Option<i64>) {
+    if !finish_releases_a_continuation(terminal_id, finished_at) {
+        return;
+    }
+    let Some(device_id) = load_local_device_id() else {
+        return;
+    };
+    request_pending_replay(
+        device_id,
+        ReplayTrigger::HolderFinished,
+        &tokio::runtime::Handle::current(),
+    );
+}
+
+/// Whether a finished mark of `finished_at` on `terminal_id` releases a
+/// registered continuation's anchor slot.
+fn finish_releases_a_continuation(terminal_id: &str, finished_at: Option<i64>) -> bool {
+    finished_at.is_some()
+        && lock_recover(continuation_sessions(), "continuation_sessions")
+            .live
+            .contains_key(terminal_id)
+}
+
 /// Fire the runner-side work-outcome fallback for one ended continuation, if it
 /// had a gate to report to.
 ///
@@ -7363,6 +7393,9 @@ enum ReplayTrigger {
     CapacityFreed,
     /// The presentation runtime became ready ([`spawn_runtime_ready_catch_up`]).
     RuntimeReady,
+    /// A live continuation marked itself finished and so released its anchor
+    /// slot ([`notify_continuation_holder_finished`]).
+    HolderFinished,
 }
 
 impl ReplayTrigger {
@@ -7372,6 +7405,7 @@ impl ReplayTrigger {
             Self::Backstop => "backstop",
             Self::CapacityFreed => "capacity-freed",
             Self::RuntimeReady => "runtime-ready",
+            Self::HolderFinished => "holder-finished",
         }
     }
 }
@@ -7590,7 +7624,7 @@ const REPLAY_WEDGED_AFTER: Duration =
 /// A coalesced request is served under the running replay's `device_id`. Every
 /// trigger names this runner's one device: [`spawn_runtime`] reads
 /// `machine.json` once for the pump, the backstop and the catch-up, and the
-/// capacity-freed trigger reads the same file.
+/// capacity-freed and holder-finished triggers read the same file.
 fn request_pending_replay(
     device_id: uuid::Uuid,
     trigger: ReplayTrigger,
@@ -9581,8 +9615,8 @@ async fn run_gate_continuation_inner(
             // The holder of the anchor (the live session, or the dispatch about
             // to spawn one) owns its own claim+outcome; the deduped gate stays
             // pending on coord (its work IS that session) until cancelled or it
-            // expires. Once the anchor's session exits — or the reservation is
-            // released without a spawn — a re-delivery of this same gate_id must
+            // expires. Once the anchor's session exits or marks itself finished —
+            // or the reservation is released without a spawn — a re-delivery of this same gate_id must
             // be able to dispatch, which is what the release inside
             // `defer_continuation_unclaimed` buys.
             defer_continuation_unclaimed(
@@ -18663,6 +18697,16 @@ mod tests {
             "the capacity-freed trigger asks for a replay: {exit}"
         );
         assert!(!exit.contains("pending_list_pass("), "{exit}");
+        let finished =
+            replay_prod_fn_body(prod, "pub(crate) fn notify_continuation_holder_finished(");
+        assert!(
+            finished.contains("ReplayTrigger::HolderFinished"),
+            "the finish mark asks for a replay: {finished}"
+        );
+        assert!(
+            include_str!("main.rs").contains("agent_runtime::notify_continuation_holder_finished("),
+            "the lifecycle store's finish observer is what calls it"
+        );
         let catch_up = replay_prod_fn_body(prod, "fn spawn_runtime_ready_catch_up(");
         for wiring in [
             "ReplayTrigger::RuntimeReady",
@@ -27362,6 +27406,10 @@ mod tests {
             evaluate_continuation_guard(Some(anchor), Some(WORK_A), &live_all, &calm_reading);
         assert_eq!(v1, ContinuationGuard::Proceed);
         p1.handed_to_registry("term-finished".to_string(), None, None);
+        // Its finish mark asks for a replay; another terminal's does not.
+        assert!(finish_releases_a_continuation("term-finished", Some(1)));
+        assert!(!finish_releases_a_continuation("term-finished", None));
+        assert!(!finish_releases_a_continuation("term-other", Some(1)));
 
         // Still working: the same work is deferred against it.
         let none_released = |_id: &str| false;

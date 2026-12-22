@@ -2340,7 +2340,7 @@ pub async fn agent_requests_once() -> Result<(), String> {
         "{}/coord/maintenance/agent-requests?limit=1",
         base.trim_end_matches('/')
     );
-    let client = reqwest::Client::builder()
+    let client = qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("build maintenance agent http client: {e}"))?;

@@ -306,13 +306,7 @@ $SKIP_ROUTES = @{
 # expire -- one also in $SKIP_ROUTES (checked first), or one the pinned SDK no
 # longer declares -- is refused before any probe, -DryRun included.
 # ---------------------------------------------------------------------------
-$SDK_AHEAD_ROUTES = @{
-    # ui-bridge 0.57.0 declares element/component capture; the runner has not
-    # wired either handler. Mirrors sdk_only_baseline in
-    # src-tauri/src/mcp/ui_bridge/mod.rs. Delete both when the handlers land.
-    "GET /control/element/:id/capture"       = "SDK declares it (0.57.0); the runner has not wired the handler"
-    "GET /control/component/:id/capture"     = "SDK declares it (0.57.0); the runner has not wired the handler"
-}
+$SDK_AHEAD_ROUTES = @{}
 
 # ---------------------------------------------------------------------------
 # Routes whose handler can legitimately exceed the default 10s probe timeout.
