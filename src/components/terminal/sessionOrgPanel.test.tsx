@@ -331,7 +331,7 @@ describe("the control table", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it("exactly the closing controls are destructive", () => {
+  it("only the closing controls and the org reset are destructive", () => {
     expect(
       Object.entries(SESSION_ORG_CONTROLS)
         .filter(([, c]) => c.effect === "destructive")
@@ -344,6 +344,8 @@ describe("the control table", () => {
       "closeConfirm",
       "forceCloseConfirm",
       "groupMenuCloseGroup",
+      // Abandons the unreadable organization file (renamed aside).
+      "orgResetConfirm",
       "readyToCloseReview",
       "sessionMenuClose",
     ]);
