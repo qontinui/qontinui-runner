@@ -1172,7 +1172,7 @@ class = "os_bound_tooling"
 file = "src/fleet/top_consumers.rs"
 symbol = "windows_image_name"
 disposition = "fallback_correct"
-note = "Leaf of the Windows read_process (QueryFullProcessImageNameW on the opened handle). Its only caller is cfg(windows); off Windows the Linux /proc reader names processes from comm, and other OSes omit the field."
+note = "Leaf of the Windows read_process (QueryFullProcessImageNameW on the opened handle). Its only caller is cfg(windows); off Windows the Linux /proc reader names processes from the /proc/<pid>/exe leaf (comm only as a fallback), and other OSes omit the field."
 reviewed = [
     "cfg(windows)-only fn `windows_image_name` has no cfg(not(windows)) sibling in this file",
 ]
