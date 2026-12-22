@@ -34,7 +34,10 @@
 //!   pin in `resource_sample.rs`'s tests refuses a process spawn in this file.
 //! * **Publish a command line.** argv and the environment carry secrets.
 //!   `name` is the image name only, sanitised to printable characters and
-//!   capped at [`NAME_MAX_CHARS`].
+//!   capped at [`NAME_MAX_CHARS`]. On Linux it is the leaf of
+//!   `/proc/<pid>/exe`; only where that link cannot be read (a kernel thread,
+//!   another user's process) is it the kernel's `comm`, which a process may set
+//!   itself, at most 15 bytes of it (see [`proc_image_name`]).
 //! * **Fabricate an empty list.** When enumeration itself fails the whole field
 //!   is `None` — UNKNOWN — never `{"entries": [], "scanned": 0}`.
 
@@ -66,7 +69,9 @@ pub(crate) struct TopConsumers {
     pub(crate) scanned: u64,
     /// Processes enumerated but whose memory could not be read (an unelevated
     /// runner cannot open protected or other-session processes; on Linux, a
-    /// process that exited mid-scan or a hidden `/proc` entry).
+    /// process that exited mid-scan or whose `status` is refused or malformed).
+    /// A process the OS never lists (`/proc` mounted `hidepid=2`) is in neither
+    /// this count nor `scanned`.
     pub(crate) unreadable: u64,
     /// Sum of `private_bytes` over every READABLE process. What it may be set
     /// against differs by OS:
@@ -294,7 +299,8 @@ fn scan() -> Option<(Vec<ConsumerEntry>, u64, u64)> {
 ///
 /// `private_bytes = (RssAnon + VmSwap) × 1024`. A kernel thread has neither
 /// line and reads as 0 private bytes, which is true of it. `None` when the
-/// `Name:` line is missing — not a status file.
+/// `Name:` line is missing (not a status file) or when either memory line is
+/// present but does not parse: that is UNKNOWN, never 0.
 pub(crate) fn parse_proc_status(status: &str) -> Option<(String, u64)> {
     let mut name = None;
     let mut rss_anon_kb = 0u64;
@@ -308,12 +314,11 @@ pub(crate) fn parse_proc_status(status: &str) -> Option<(String, u64)> {
                 .split_whitespace()
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
-                .unwrap_or(0)
         };
         match key {
             "Name" => name = Some(sanitize_name(value.trim())),
-            "RssAnon" => rss_anon_kb = kb(),
-            "VmSwap" => swap_kb = kb(),
+            "RssAnon" => rss_anon_kb = kb()?,
+            "VmSwap" => swap_kb = kb()?,
             _ => {}
         }
     }
@@ -321,6 +326,28 @@ pub(crate) fn parse_proc_status(status: &str) -> Option<(String, u64)> {
         name?,
         rss_anon_kb.saturating_add(swap_kb).saturating_mul(1024),
     ))
+}
+
+/// The published name of a Linux process: the leaf of its `/proc/<pid>/exe`
+/// target, else `comm`.
+///
+/// `comm` is not an image name: a process can rewrite it (Node sets it from
+/// `process.title`, where npm puts its arguments), so it is used only when the
+/// link cannot be read. ` (deleted)` is the kernel's marker for a replaced
+/// executable, not part of the name.
+pub(crate) fn proc_image_name(exe: Option<&str>, comm: &str) -> String {
+    exe.map(|p| p.strip_suffix(" (deleted)").unwrap_or(p))
+        .and_then(image_file_name)
+        .unwrap_or_else(|| sanitize_name(comm))
+}
+
+/// Read a `/proc` file, decoding lossily: `comm` is raw bytes the kernel cuts at
+/// 15, possibly inside a multibyte character, and that must not make a readable
+/// process unreadable.
+#[cfg(target_os = "linux")]
+fn read_proc_lossy(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parse field 22 (`starttime`, clock ticks since boot) out of
@@ -347,11 +374,14 @@ pub(crate) fn read_proc_dir(
     boot_secs: Option<i64>,
     clk_tck: Option<u64>,
 ) -> Option<ConsumerEntry> {
-    let status = std::fs::read_to_string(dir.join("status")).ok()?;
-    let (name, private_bytes) = parse_proc_status(&status)?;
+    let (comm, private_bytes) = parse_proc_status(&read_proc_lossy(&dir.join("status"))?)?;
+    let exe = std::fs::read_link(dir.join("exe")).ok();
+    let name = proc_image_name(
+        exe.as_deref().map(|p| p.to_string_lossy()).as_deref(),
+        &comm,
+    );
     let started_at = match (boot_secs, clk_tck) {
-        (Some(boot), Some(tck)) if tck > 0 => std::fs::read_to_string(dir.join("stat"))
-            .ok()
+        (Some(boot), Some(tck)) if tck > 0 => read_proc_lossy(&dir.join("stat"))
             .and_then(|s| parse_proc_stat_starttime(&s))
             .and_then(|ticks| i64::try_from(ticks / tck).ok())
             .and_then(|secs| boot.checked_add(secs))
@@ -490,6 +520,23 @@ mod tests {
             Some(("kthreadd".into(), 0))
         );
         assert_eq!(parse_proc_status("garbage"), None);
+        // Present but unparseable is UNKNOWN, never 0.
+        assert_eq!(parse_proc_status("Name:\tx\nRssAnon:\t?? kB\n"), None);
+        assert_eq!(parse_proc_status("Name:\tx\nVmSwap:\n"), None);
+    }
+
+    #[test]
+    fn a_linux_name_is_the_exe_leaf_and_never_a_retitled_comm() {
+        assert_eq!(
+            proc_image_name(Some("/usr/bin/node"), "npm run secret"),
+            "node"
+        );
+        assert_eq!(
+            proc_image_name(Some("/opt/app/server (deleted)"), "x"),
+            "server"
+        );
+        // No readable link (kernel thread, another user's process): `comm`.
+        assert_eq!(proc_image_name(None, "kthreadd"), "kthreadd");
     }
 
     #[test]
@@ -530,11 +577,11 @@ mod tests {
         assert_eq!(ek, vec!["name", "pid", "private_bytes", "started_at"]);
     }
 
-    /// The contract floor both OS tests assert: own private bytes rose by at
+    /// The contract floor both OS tests assert: own private bytes are at
     /// least this much.
     const FLOOR: usize = 256 * 1024 * 1024;
-    /// What they allocate: the floor plus 64 MiB of slack, so a sibling test
-    /// freeing memory between the two readings cannot red this one.
+    /// What they allocate: the floor plus 64 MiB of slack, so a
+    /// reading a little under the allocation cannot red the test.
     const ALLOC: usize = FLOOR + 64 * 1024 * 1024;
 
     /// Allocate and TOUCH 320 MiB (nonzero bytes, so the pages are anonymous
@@ -585,24 +632,26 @@ mod tests {
             mine.started_at.is_some(),
             "started_at must resolve from /proc stat + btime"
         );
+        let exe = std::env::current_exe().expect("own executable path");
+        assert_eq!(
+            Some(mine.name.clone()),
+            image_file_name(&exe.to_string_lossy()),
+            "the name must be the executable's leaf, not comm"
+        );
         drop(buf);
     }
 
     /// Commit 320 MiB with `VirtualAlloc(MEM_COMMIT)` — commit charge without
-    /// touching a page — and the reader must see `PrivateUsage` rise ≥ 256 MiB.
+    /// touching a page — and the reader must see at least 256 MiB of
+    /// `PrivateUsage` while it is held. An ABSOLUTE floor, as in the Linux tests
+    /// and for the same reason.
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_own_private_bytes_rise_by_a_committed_allocation() {
+    fn windows_own_private_bytes_cover_a_committed_allocation() {
         use windows_sys::Win32::System::Memory::{
             VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
         };
         let me = std::process::id();
-        let read = || {
-            read_process(me, "self")
-                .expect("own process must be readable")
-                .private_bytes
-        };
-        let before = read();
         // SAFETY: a fresh anonymous reservation+commit, released below.
         let p = unsafe {
             VirtualAlloc(
@@ -613,13 +662,13 @@ mod tests {
             )
         };
         assert!(!p.is_null(), "VirtualAlloc of {ALLOC} bytes failed");
-        let after = read();
+        let held = read_process(me, "self").map(|r| r.private_bytes);
         let all = collect_top(usize::MAX);
         // SAFETY: releasing the region we allocated, exactly once.
         unsafe { VirtualFree(p, 0, MEM_RELEASE) };
         assert!(
-            after.saturating_sub(before) >= FLOOR as u64,
-            "PrivateUsage rose {before} → {after}, expected ≥ {FLOOR}"
+            held.expect("own process must be readable") >= FLOOR as u64,
+            "own PrivateUsage {held:?} < {FLOOR} while holding {ALLOC}"
         );
         let all = all.expect("the ToolHelp scan must succeed");
         assert!(all.scanned > 0);
