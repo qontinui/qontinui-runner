@@ -111,6 +111,14 @@ pub(super) const ENTRY_POINTS: &[EntryPoint] = &[
         At(4),
         At(5),
     ),
+    // (dispatcher, app, ws_payload, path, body): action and method are its own
+    wrapper(
+        "named_element_action_with",
+        5,
+        Fixed("executeElementAction"),
+        Fixed("POST"),
+        At(3),
+    ),
     // (state, method, path, body): HTTP only
     wrapper("sdk_request", 4, Absent, At(1), At(2)),
     // (dispatcher, sdk_connection, action, method, payloads): the path is its own
