@@ -79,7 +79,10 @@
 #     `<token>#file` for each non-YAML gating path in WHOLE_FILE_GATES
 #     (scripts/check_untimed_subprocess.py -> `check_untimed_subprocess#file`,
 #     scripts/ci-pnpm-audit-gate.mjs -> `ci-pnpm-audit-gate#file`, its unit tests
-#     -> `ci-pnpm-audit-gate-test#file`; each compared as a whole file, so any
+#     -> `ci-pnpm-audit-gate-test#file`, scripts/ci-cargo-audit-gate.mjs ->
+#     `ci-cargo-audit-gate#file`, its unit tests -> `ci-cargo-audit-gate-test#file`,
+#     and the BASE resolution both gates import, scripts/lib/ci-audit-base.mjs ->
+#     `ci-audit-base#file`; each compared as a whole file, so any
 #     edit to it counts). Matched
 #     WHOLE-LINE, so a body cannot satisfy it by containing the token inside a
 #     longer name, an HTML comment, or a pasted CI log.
@@ -194,6 +197,14 @@ on:
       # and the waivers file is data it judges.
       - 'scripts/ci-pnpm-audit-gate.mjs'
       - 'scripts/__tests__/ci-pnpm-audit-gate.test.mjs'
+      # The same for its `Run security audit on Rust dependencies` step, which
+      # delegates its whole verdict to the cargo audit gate after running its
+      # unit tests, and for the module both gates take BASE from (a wrong BASE
+      # makes an introduced advisory look pre-existing). The ignore list is on
+      # ci.yml's command line, which this guard already reads.
+      - 'scripts/ci-cargo-audit-gate.mjs'
+      - 'scripts/__tests__/ci-cargo-audit-gate.test.mjs'
+      - 'scripts/lib/ci-audit-base.mjs'
 
 permissions:
   contents: read
@@ -313,6 +324,9 @@ jobs:
               # ci.yml `security`'s pnpm audit gate: its whole verdict, and the
               # unit tests that step runs before it. Same rule as above.
               scripts/ci-pnpm-audit-gate.mjs|scripts/__tests__/ci-pnpm-audit-gate.test.mjs) ;;
+              # Its cargo audit gate, that gate's unit tests, and the BASE
+              # resolution the two gates share. Same rule as above.
+              scripts/ci-cargo-audit-gate.mjs|scripts/__tests__/ci-cargo-audit-gate.test.mjs|scripts/lib/ci-audit-base.mjs) ;;
               *) continue ;;
             esac
             if grep -qxF "${f}" <<< "${NON_GATING}"; then continue; fi
@@ -858,7 +872,7 @@ jobs:
           #: trigger hits is a workflow or action file and must parse as YAML, so a
           #: non-YAML file there (a composite action's run.sh, a README) still fails
           #: CLOSED as `!PARSE` rather than being waved through a whole-file compare.
-          WHOLE_FILE_GATES = {"scripts/check_untimed_subprocess.py": "check_untimed_subprocess#file", "scripts/ci-pnpm-audit-gate.mjs": "ci-pnpm-audit-gate#file", "scripts/__tests__/ci-pnpm-audit-gate.test.mjs": "ci-pnpm-audit-gate-test#file"}
+          WHOLE_FILE_GATES = {"scripts/check_untimed_subprocess.py": "check_untimed_subprocess#file", "scripts/ci-pnpm-audit-gate.mjs": "ci-pnpm-audit-gate#file", "scripts/__tests__/ci-pnpm-audit-gate.test.mjs": "ci-pnpm-audit-gate-test#file", "scripts/ci-cargo-audit-gate.mjs": "ci-cargo-audit-gate#file", "scripts/__tests__/ci-cargo-audit-gate.test.mjs": "ci-cargo-audit-gate-test#file", "scripts/lib/ci-audit-base.mjs": "ci-audit-base#file"}
           def file_findings(path, base_text, head_text):
               """[(kind, token)] for a WHOLE_FILE_GATES path.
 
