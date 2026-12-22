@@ -679,7 +679,7 @@ mod tests {
     /// `<reqwest::Client as Default>::default()` and `<reqwest::Client>::new()`;
     /// `Client` reached through `use reqwest::*`, a `type` alias, a re-export
     /// or a parent file's import under `use super::*`; a path assembled inside
-    /// a macro; and C strings (`c"…"`), which the lexer does not model.
+    /// a macro; and C strings (`c"…"`), which the lexer does not model. Also a bare `get(…)` under `use reqwest::get;`.
     #[test]
     fn no_raw_async_reqwest_constructor_outside_the_door() {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
