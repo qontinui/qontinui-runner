@@ -3556,8 +3556,8 @@ jobs:
   # The generated style guide (plan
   # 2026-11-19-the-visual-system-is-prose-no-build-step-compiles-and-the-project-template-ships-no-design
   # Phase 8). src/design-system/qontinui-runner.styleguide.uibridge.json and
-  # its siblings (tokens.css, tokens.ts, theme.css, compile-report.json,
-  # design-budgets.json, visual-system.thresholds.json) are `design-kit
+  # its siblings (tokens.css, tokens.ts, theme.css, conditions.css,
+  # compile-report.json, design-budgets.json, visual-system.thresholds.json) are `design-kit
   # compile` output of design/language.dtcg.json; until this job the guide was
   # hand-written and evaluated by nothing. Mirrors qontinui-web frontend-ci.yml
   # job `design-guide` (qontinui-web#2302).
@@ -3589,8 +3589,9 @@ jobs:
           package-manager-cache: false
 
       # The kit is installed OUTSIDE the app from design/kit/package-lock.json
-      # (the git tag v0.1.1 resolved to its commit, plus the EXACT ui-bridge
-      # peers validate-guide drives), never through the app's pnpm tree:
+      # (the git tag v0.4.1 resolved to its commit, plus the EXACT ui-bridge
+      # peers validate-guide drives and the typescript `index` needs), never
+      # through the app's pnpm tree:
       # `--root` points validate-guide at the tool directory, where it finds
       # its own wrapper.
       - name: Install design-kit (pinned by design/kit/package-lock.json)
@@ -3603,6 +3604,27 @@ jobs:
           cp design/kit/package.json design/kit/package-lock.json "$kit"/
           npm ci --prefix "$kit" --no-audit --no-fund
           echo "DESIGN_KIT_DIR=$kit" >> "$GITHUB_ENV"
+
+      # The New Project scaffold's first `npm install` must resolve: render the
+      # react-ui-bridge template's package.json and resolve it, peers included.
+      # The Rust check `template_tool_and_kit_peer_pins_agree` only implies
+      # this; here it is observed (an ERESOLVE against the kit's peer range
+      # once shipped every scaffold broken).
+      - name: Scaffold install resolves (rendered react-ui-bridge package.json)
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          scaffold="$RUNNER_TEMP/scaffold"
+          mkdir -p "$scaffold"
+          sed -e 's/{{app_id}}/ci-scaffold/g' -e 's/{{name}}/ci-scaffold/g' \
+            src-tauri/src/commands/new_project_templates/react-ui-bridge/package.json.tmpl \
+            > "$scaffold/package.json"
+          if grep -q '{{' "$scaffold/package.json"; then
+            echo "::error::unrendered placeholder in the rendered template package.json"
+            exit 1
+          fi
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --prefix "$scaffold"
 
       # APT half and CDN half split, so an apt hang is never misread as a CDN
       # or a validation failure. The Playwright version that matters is the kit
@@ -3672,6 +3694,67 @@ jobs:
             exit 1
           fi
           echo "validate-guide: conforming fixture passes; the seeded fixture fails each of its four rules, as it must."
+
+      # The react-ui-bridge template commits compiled outputs too (src/design/,
+      # specimen.html, the component index in CLAUDE.md), and every scaffold's
+      # own `npm run build` checks them, so stale ones break a new project on
+      # its first build. Render the whole template and run the same checks here
+      # with the kit installed above. The build does not notice a token the kit
+      # reads and the template never declares (AppShell once shipped broken that
+      # way), so compare tokens.css with the kit's own token contract too.
+      - name: New Project template's committed design outputs are current
+        timeout-minutes: 3
+        shell: bash
+        env:
+          DESIGN_KIT_CACHE: ${{ runner.temp }}/design-kit-cache
+        run: |
+          set -euo pipefail
+          dk="$DESIGN_KIT_DIR/node_modules/.bin/design-kit"
+          template="$PWD/src-tauri/src/commands/new_project_templates/react-ui-bridge"
+          app="$RUNNER_TEMP/template-app"
+          mkdir -p "$app"
+          (cd "$template" && find . -type f -name '*.tmpl' -print0) |
+            while IFS= read -r -d '' f; do
+              mkdir -p "$app/$(dirname "$f")"
+              sed -e 's/{{app_id}}/ci-scaffold/g' -e 's/{{name}}/ci-scaffold/g' \
+                "$template/$f" > "$app/${f%.tmpl}"
+            done
+          cd "$app"
+          failed=""
+          for check in compile specimen index; do
+            rc=0
+            "$dk" "$check" --check || rc=$?
+            [ "$rc" -eq 0 ] || failed="$failed $check(exit $rc)"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error file=src-tauri/src/commands/new_project_templates/react-ui-bridge/design/language.dtcg.json.tmpl::the react-ui-bridge template's committed design outputs failed:$failed. Exit 1 is drift: render the template, run 'npm run design:compile' in it and copy src/design/* and specimen.html back to their .tmpl files; from CLAUDE.md copy only the block between the design-kit-index markers, because the rest holds {{name}}. Any other exit is not a drift verdict; read the lines above."
+            exit 1
+          fi
+          "$dk" lint-classes src
+          # Run from the kit directory so the bare import resolves there.
+          cd "$DESIGN_KIT_DIR"
+          DESIGN_OUT="$app/src/design" node --input-type=module -e '
+            import fs from "node:fs";
+            import { kitTokenContract } from "@qontinui/design-kit";
+            const css = fs.readFileSync(`${process.env.DESIGN_OUT}/tokens.css`, "utf8");
+            const declared = new Set([...css.matchAll(/(--dk-[a-z0-9-]+)\s*:/g)].map((m) => m[1]));
+            const contract = kitTokenContract();
+            const missing = contract.filter((t) => !declared.has(t));
+            if (contract.length === 0 || missing.length > 0) {
+              console.log(`::error::the react-ui-bridge template declares ${contract.length - missing.length} of the ${contract.length} tokens the kit reads; missing: ${missing.join(" ") || "(empty contract)"}. Declare them in design/language.dtcg.json.tmpl and recompile.`);
+              process.exit(1);
+            }
+            // A condition with an undeclared input emits no rule, and its input
+            // need not be a CSS token (budgets.shell.max_pinned_share is not).
+            const report = JSON.parse(fs.readFileSync(`${process.env.DESIGN_OUT}/compile-report.json`, "utf8"));
+            const conditions = Object.entries(report.conditions);
+            const off = conditions.filter(([, c]) => c.state !== "declared");
+            if (conditions.length === 0 || off.length > 0) {
+              console.log(`::error::the react-ui-bridge template leaves kit conditions without rules: ${off.map(([n, c]) => `${n} (${c.state}: ${c.undeclared.join(" ")})`).join(", ") || "(no conditions reported)"}. Declare their inputs in design/language.dtcg.json.tmpl and recompile.`);
+              process.exit(1);
+            }
+            console.log(`template declares all ${contract.length} tokens the kit reads and the inputs of all ${conditions.length} conditions`);
+          '
 
   security:
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI).
