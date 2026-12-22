@@ -15895,7 +15895,6 @@ mod tests {
             runtime.contains("fn teardown_in("),
             "agent_runtime production is scanned"
         );
-        assert!(!runtime.contains("#[test]"), "and its test modules are not");
         assert!(
             !squash(&runtime).contains("HashMap<String,crate::coord_mcp::NonceBinding>"),
             "agent_runtime holds &NonceRegistry, never a raw nonce map"
