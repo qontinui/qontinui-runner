@@ -638,8 +638,20 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "HOME -> $job_home, CARGO_HOME -> $RUNNER_TEMP/cargo-home (persistent home $HOME kept for the target cache only)"
 
-      # The Windows twin of the step above and of `Self-hosted: system packages,
-      # compile caps and the persistent target` below. Both of those are linux
+      # The HOME above hides a PyYAML that lives in the account's user site
+      # (~/.local), which is where the nilan-org-py312-* hosts have it: the
+      # guard step before it imports yaml, and the package check after it used
+      # to fail the job as `lacks: python3-yaml`. Provision it per job instead;
+      # a no-op where the system python3 already has it. A host with no PyYAML
+      # at all still fails earlier, at that guard step's own probe.
+      - name: "Self-hosted: PyYAML for the job's own HOME"
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        timeout-minutes: 10
+        uses: ./.github/actions/ensure-pyyaml
+
+      # The Windows twin of `Self-hosted: clear the previous job's sibling
+      # checkouts and give the job its own HOME` above and of `Self-hosted: system
+      # packages, compile caps and the persistent target` below. Both of those are linux
       # bash (pkg-config webkit, /proc/meminfo, cgroups, `ln -s`) and
       # `runner.environment == 'self-hosted'` is ALSO true on a self-hosted
       # Windows runner, so they are gated `runner.os == 'Linux'` and this ONE
