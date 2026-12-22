@@ -1070,10 +1070,13 @@ mod tests {
         assert!(gauges.iter().all(|n| n == THREAD_NAME), "{gauges:?}");
     }
 
-    /// The collector must not need ANY tokio runtime. Two workers, both
-    /// parked on a blocking wait, starve a test-local runtime completely —
+    /// The collector must not need ANY tokio runtime. A test-local runtime
+    /// whose only worker is parked on a blocking wait is starved completely —
     /// the shape `mcp-api-rt` was in during the incident — and the real
     /// production probe still delivers.
+    ///
+    /// One worker, not two: with two, tokio may strand the second blocker in a
+    /// queue with no worker woken to run it, and the setup then times out.
     ///
     /// What this does NOT prove: it starves a TEST-LOCAL runtime, not
     /// `mcp-api-rt` itself (that runtime exists only inside
@@ -1085,33 +1088,20 @@ mod tests {
     #[test]
     fn probe_results_arrive_while_every_tokio_worker_is_blocked() {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
         let (blocked_tx, blocked_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        for _ in 0..2 {
-            let blocked_tx = blocked_tx.clone();
-            let release_rx = Arc::clone(&release_rx);
-            rt.spawn(async move {
-                blocked_tx.send(()).unwrap();
-                // Deliberately blocking a worker: this IS the starvation.
-                let _ = release_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(120));
-            });
-        }
-        // Only one task can hold the receiver lock; the other blocks on the
-        // lock itself — both workers are parked either way. Wait until both
-        // tasks have started, i.e. both workers are taken.
-        for _ in 0..2 {
-            blocked_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("both workers must pick up a blocking task");
-        }
+        rt.spawn(async move {
+            blocked_tx.send(()).unwrap();
+            // Deliberately blocking the worker: this IS the starvation.
+            let _ = release_rx.recv_timeout(Duration::from_secs(120));
+        });
+        blocked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the only worker must pick up the blocking task");
         // Proof the runtime is starved: a canary task cannot run.
         let (canary_tx, canary_rx) = mpsc::channel::<()>();
         rt.spawn(async move {
@@ -1141,8 +1131,8 @@ mod tests {
             s.spawn_probe.is_some_and(|p| p.count >= 2)
         });
         stop_and_join(&stop, handle);
-        // Release the workers before asserting, so a failure does not leave
-        // them parked.
+        // Release the worker before asserting, so a failure does not leave
+        // it parked.
         drop(release_tx);
         rt.shutdown_background();
 

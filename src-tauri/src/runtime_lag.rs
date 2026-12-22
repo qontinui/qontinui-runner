@@ -680,7 +680,6 @@ pub fn debug_block_workers_from_env(_handle: &tokio::runtime::Handle, _workers: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
 
     fn probe_at(last_tick_ms: u64) -> RuntimeProbe {
         let p = RuntimeProbe::new("test-rt", 2);
@@ -762,9 +761,9 @@ mod tests {
     /// A test runtime built as a LOCAL, so the disallowed `Runtime` type is
     /// never named (clippy.toml `disallowed-types`; `expect_ratchet.rs`).
     macro_rules! runtime {
-        ($workers:expr) => {
+        () => {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads($workers)
+                .worker_threads(1)
                 .thread_name("lag-test-rt")
                 .enable_all()
                 .build()
@@ -772,16 +771,18 @@ mod tests {
         };
     }
 
-    fn park_every_worker(rt: &tokio::runtime::Handle, workers: usize, for_: Duration) {
-        let barrier = Arc::new(Barrier::new(workers + 1));
-        for _ in 0..workers {
-            let b = barrier.clone();
-            rt.spawn(async move {
-                b.wait();
-                std::thread::sleep(for_);
-            });
-        }
-        barrier.wait();
+    /// Park the only worker of a 1-worker runtime; returns once it is parked.
+    /// One worker, not two: with two, tokio may strand the second parker in a
+    /// queue with no worker woken to run it.
+    fn park_the_worker(rt: &tokio::runtime::Handle, for_: Duration) {
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        rt.spawn(async move {
+            let _ = parked_tx.send(());
+            std::thread::sleep(for_);
+        });
+        parked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the only worker must pick up the parking task");
     }
 
     /// Watch `probe` for `window`; the instant a starvation episode was first
@@ -807,8 +808,8 @@ mod tests {
     /// synchronous work is reported starved by a watcher on an OS thread.
     #[test]
     fn a_fully_parked_runtime_is_reported_starved_by_the_os_thread_watcher() {
-        let rt = runtime!(2);
-        let probe = Arc::new(RuntimeProbe::new("lag-test-rt", 2));
+        let rt = runtime!();
+        let probe = Arc::new(RuntimeProbe::new("lag-test-rt", 1));
         spawn_tick_task(rt.handle(), probe.clone(), Duration::from_millis(50));
         std::thread::sleep(Duration::from_millis(200));
         assert!(
@@ -816,10 +817,10 @@ mod tests {
             "the tick task never ran"
         );
         let park = Duration::from_millis(1_500);
-        // Taken BEFORE the park: the workers start sleeping only once the
-        // barrier releases, so the park ends no earlier than `park_floor`.
+        // Taken BEFORE the park: the worker starts sleeping only once it
+        // runs the parking task, so the park ends no earlier than `park_floor`.
         let park_floor = Instant::now() + park;
-        park_every_worker(rt.handle(), 2, park);
+        park_the_worker(rt.handle(), park);
         let p = probe.clone();
         let seen_at =
             std::thread::spawn(move || observed_starvation(&p, 400, Duration::from_millis(1_200)))
@@ -843,15 +844,15 @@ mod tests {
     /// it is happening.
     #[test]
     fn a_watcher_on_the_measured_runtime_cannot_see_its_starvation() {
-        let rt = runtime!(2);
-        let probe = Arc::new(RuntimeProbe::new("lag-test-rt", 2));
+        let rt = runtime!();
+        let probe = Arc::new(RuntimeProbe::new("lag-test-rt", 1));
         spawn_tick_task(rt.handle(), probe.clone(), Duration::from_millis(50));
         std::thread::sleep(Duration::from_millis(200));
         let park = Duration::from_millis(1_500);
-        // Taken BEFORE the park: the workers start sleeping only once the
-        // barrier releases, so the park cannot end before `park_floor`.
+        // Taken BEFORE the park: the worker starts sleeping only once it
+        // runs the parking task, so the park cannot end before `park_floor`.
         let park_floor = Instant::now() + park;
-        park_every_worker(rt.handle(), 2, park);
+        park_the_worker(rt.handle(), park);
         // When the on-runtime watcher ran, and whether it saw an episode start.
         let ran: Arc<Mutex<Option<(Instant, bool)>>> = Arc::new(Mutex::new(None));
         let (p, r) = (probe.clone(), ran.clone());
@@ -887,15 +888,15 @@ mod tests {
     }
 
     /// End to end through the production path: `register_runtime` (its tick
-    /// task and the real watch thread running `watch_once`) on a 2-worker
-    /// runtime, every worker parked, and `runtime_lag_report()` read from
+    /// task and the real watch thread running `watch_once`) on a 1-worker
+    /// runtime, that worker parked, and `runtime_lag_report()` read from
     /// this OS thread shows the row starved — with the watcher's episode open
     /// — WHILE the runtime is parked.
     #[test]
     fn a_registered_runtime_reads_starved_on_the_report_while_parked() {
         const NAME: &str = "lag-test-registered-rt";
-        let rt = runtime!(2);
-        register_runtime(NAME, rt.handle(), 2);
+        let rt = runtime!();
+        register_runtime(NAME, rt.handle(), 1);
         let find = || {
             runtime_lag_report()
                 .into_iter()
@@ -915,7 +916,7 @@ mod tests {
         // Taken BEFORE the park, so the deadline is a lower bound on the
         // park's end: every sample before it is a sample while parked.
         let park_floor = Instant::now() + park;
-        park_every_worker(rt.handle(), 2, park);
+        park_the_worker(rt.handle(), park);
         let deadline = park_floor - Duration::from_millis(500);
         let mut seen = None;
         while Instant::now() < deadline {
