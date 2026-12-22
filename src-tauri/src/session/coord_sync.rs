@@ -6680,7 +6680,6 @@ mod tests {
     /// Give the device ONE binding with a stored device JWT, so the drain
     /// presents a bearer for rows owned by the returned tenant.
     fn install_one_tenant_bearer(amb: &crate::test_env::IsolatedAmbient) -> Uuid {
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
         let storage = std::path::PathBuf::from(
             std::env::var("QONTINUI_SECURE_STORAGE_DIR")
@@ -6803,7 +6802,6 @@ mod tests {
     #[tokio::test]
     async fn session_run_401_unresolved_on_a_multi_bound_device_is_dropped_and_counted() {
         let amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
         let storage = std::path::PathBuf::from(
             std::env::var("QONTINUI_SECURE_STORAGE_DIR")
@@ -6843,7 +6841,6 @@ mod tests {
     #[tokio::test]
     async fn session_run_401_with_an_expired_slot_is_retained() {
         let amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
         let storage = std::path::PathBuf::from(
             std::env::var("QONTINUI_SECURE_STORAGE_DIR")
