@@ -1472,6 +1472,13 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
          wire body.",
     ),
     (
+        "commands/pr_ci_state.rs",
+        1,
+        "the Session Manager's PR CI READ: a `/mcp` `tools/call` of \
+         `coord_pr_status` whose arguments are `{repo, number}` only, so the body \
+         carries no tenant; the door's pin only selects the bearer it presents.",
+    ),
+    (
         "coord_outside_observer.rs",
         1,
         "the outside observer's `/mcp` probe: a `tools/call` of `WORKERS_TOOL` \
@@ -1636,9 +1643,9 @@ fn every_ungated_tenant_scope_construction_is_a_reviewed_exception() {
 
     let total: usize = found.values().sum();
     assert_eq!(
-        total, 28,
-        "expected 28 ungated `TenantScope` spellings in production code — 5 in auth.rs \
-         (the type's own module) and 23 reviewed exceptions, every one of them a route whose \
+        total, 29,
+        "expected 29 ungated `TenantScope` spellings in production code — 5 in auth.rs \
+         (the type's own module) and 24 reviewed exceptions, every one of them a route whose \
          body carries no tenant, a caller-named read, a gate's own internals, or a match \
          pattern over an already-resolved scope. Found \
          {total}. It goes DOWN when a site adopts a gated \
