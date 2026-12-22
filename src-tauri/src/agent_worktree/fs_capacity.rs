@@ -134,6 +134,7 @@ pub(super) fn capacity_unknown(reason: &'static str) -> FsCapacity {
 /// 2026-09-01 was 987,519 files, and counting them by walking would have cost
 /// more than the outage.
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // These fields are u64 on Linux, but several are u32 on macOS.
 pub fn fs_capacity(path: &Path) -> FsCapacity {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
