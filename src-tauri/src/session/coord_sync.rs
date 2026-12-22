@@ -6042,7 +6042,7 @@ mod tests {
         .await;
     }
 
-    /// Transcript cloud sync (plan 2026-07-09) — an `output_chunk` outbox
+    /// Transcript coord sync (plan 2026-07-09) — an `output_chunk` outbox
     /// row drains to `POST /sessions/:id/output` carrying
     /// `{chunk_offset, payload_b64, stream}` and is ACKed on 2xx.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

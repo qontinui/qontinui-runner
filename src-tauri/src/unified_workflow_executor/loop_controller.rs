@@ -173,7 +173,7 @@ impl LoopController {
     ///
     /// Before the workflow body runs, the execution is registered with the
     /// [`crate::claude_session::coord_register::AiCoordRegistrar`] (the
-    /// task_run_id → coord-session binding the transcript cloud-sync
+    /// task_run_id → coord-session binding the transcript coord-sync
     /// emitter resolves through — plan
     /// `2026-07-09-runner-session-history-cloud-sync` §3.2), and closed
     /// again when the body returns. This is the single choke point every
@@ -1549,7 +1549,7 @@ impl LoopController {
                             .pg_db
                             .append_task_output_ex(&config.execution_id, &output_text, true, false)
                             .await;
-                        // Cloud session sync (opt-in, plan 2026-07-09):
+                        // Coord session sync (opt-in, plan 2026-07-09):
                         // mirror the agentic iteration block (header +
                         // output) into the session outbox as a
                         // transcript-stream chunk. Gated inside `emit`;
@@ -3350,7 +3350,7 @@ impl LoopController {
                     .pg_db
                     .append_task_output_ex(&config.execution_id, &output_text, true, false)
                     .await;
-                // Cloud session sync (opt-in, plan 2026-07-09): mirror the
+                // Coord session sync (opt-in, plan 2026-07-09): mirror the
                 // completion-sweep block into the session outbox as a
                 // transcript-stream chunk. Gated inside `emit`; best-effort.
                 if let Some(emitter) = tauri::Manager::try_state::<

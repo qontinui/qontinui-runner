@@ -131,7 +131,7 @@
 //! ingest. The callers, one per flow:
 //!
 //! - transcript sync: [`transcript_sync_permitted`] / [`transcript_sync_gate_for`],
-//!   replacing every egress-path read of the user's `cloud_sync_enabled`
+//!   replacing every egress-path read of the user's `coord_sync_enabled`
 //!   (getter or field), plus the outbox drain
 //!   (`session::coord_sync::push_record`) as the last line;
 //! - terminal stream: `session::output_pipe::flush`, the drain, the relay's
@@ -1376,7 +1376,7 @@ pub(crate) fn transcript_sync_gate_session_verdict(
 ) -> (TranscriptGate, EgressVerdict) {
     let tenant = permit_session(Flow::TranscriptSync, scope);
     (
-        transcript_gate_with(tenant.allowed, crate::settings::get_cloud_sync_enabled),
+        transcript_gate_with(tenant.allowed, crate::settings::get_coord_sync_enabled),
         tenant,
     )
 }
@@ -1391,7 +1391,7 @@ pub(crate) fn global_state() -> &'static EgressState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TranscriptGate {
     Open,
-    /// The user's own `cloud_sync_enabled` toggle is off.
+    /// The user's own `coord_sync_enabled` toggle is off.
     UserConsentOff,
     /// The tenant's `egress_transcript_sync` switch is off (or UNKNOWN).
     TenantSwitchOff,
@@ -1421,14 +1421,14 @@ pub(crate) fn transcript_gate_with(
 
 /// Transcript sync's gate for a session of `tenant` (`None` = the default
 /// scope): the tenant's `egress_transcript_sync` AND the user's own
-/// `cloud_sync_enabled`. Every egress path of the transcript / tenant-memory
+/// `coord_sync_enabled`. Every egress path of the transcript / tenant-memory
 /// family reads this (or [`transcript_sync_permitted`]), never the user's
-/// toggle bare — `no_bare_cloud_sync_reads_outside_the_allowed_files`
+/// toggle bare — `no_bare_coord_sync_reads_outside_the_allowed_files`
 /// enforces it.
 pub(crate) fn transcript_sync_gate_for(tenant: Option<Uuid>) -> TranscriptGate {
     transcript_gate_with(
         permit_for(Flow::TranscriptSync, tenant).allowed,
-        crate::settings::get_cloud_sync_enabled,
+        crate::settings::get_coord_sync_enabled,
     )
 }
 
@@ -2523,17 +2523,17 @@ mod tests {
     }
 
     /// 1-based lines of `src` that read the user's transcript-sync consent
-    /// bare: the getter; the `cloud_sync_enabled` identifier anywhere in code
+    /// bare: the getter; the `coord_sync_enabled` identifier anywhere in code
     /// (a field read, a destructuring, a struct carrying the raw toggle); a
-    /// JSON index `x["cloud_sync_enabled"]`; and the settings command
-    /// `get_cloud_sync_settings(…)` outside the module that defines it
+    /// JSON index `x["coord_sync_enabled"]`; and the settings command
+    /// `get_coord_sync_settings(…)` outside the module that defines it
     /// (`owns_settings_getter`). Comments never count, nor does the word inside
     /// an ordinary string (a log line, a schema).
     fn consent_read_lines(src: &str, owns_settings_getter: bool) -> Vec<usize> {
         let (code, bare) = strip_rust(src);
         let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         let mut offsets = Vec::new();
-        let word = "cloud_sync_enabled";
+        let word = "coord_sync_enabled";
         for (i, _) in bare.match_indices(word) {
             let before = i.checked_sub(1).map(|j| bare.as_bytes()[j]);
             let after = bare.as_bytes().get(i + word.len()).copied();
@@ -2541,7 +2541,7 @@ mod tests {
                 offsets.push(i);
             }
         }
-        // The getters as whole words: `in_process_get_cloud_sync_settings` is a
+        // The getters as whole words: `in_process_get_coord_sync_settings` is a
         // different function.
         let whole = |needle: &str| -> Vec<usize> {
             bare.match_indices(needle)
@@ -2553,11 +2553,11 @@ mod tests {
                 .map(|(i, _)| i)
                 .collect()
         };
-        offsets.extend(whole("get_cloud_sync_enabled"));
+        offsets.extend(whole("get_coord_sync_enabled"));
         if !owns_settings_getter {
-            offsets.extend(whole("get_cloud_sync_settings("));
+            offsets.extend(whole("get_coord_sync_settings("));
         }
-        for (i, _) in code.match_indices("[\"cloud_sync_enabled\"]") {
+        for (i, _) in code.match_indices("[\"coord_sync_enabled\"]") {
             let before = i.checked_sub(1).map(|j| code.as_bytes()[j]);
             if before.is_some_and(|c| ident(c) || c == b')' || c == b']') {
                 offsets.push(i);
@@ -2879,13 +2879,13 @@ mod tests {
     #[test]
     fn the_consent_scanner_sees_through_strings_and_catches_every_read_shape() {
         let src = r##"
-let url = "http://x"; let on = s.cloud_sync_enabled;
-let Settings { cloud_sync_enabled, .. } = load();
-let v = body["cloud_sync_enabled"];
-let r = crate::commands::cloud_sync_settings::get_cloud_sync_settings(); in_process_get_cloud_sync_settings(&a);
-// a comment naming cloud_sync_enabled is fine
-let schema = r#"{"required":["cloud_sync_enabled"]}"#;
-let label = "blocked by cloud_sync_enabled";
+let url = "http://x"; let on = s.coord_sync_enabled;
+let Settings { coord_sync_enabled, .. } = load();
+let v = body["coord_sync_enabled"];
+let r = crate::commands::coord_sync_settings::get_coord_sync_settings(); in_process_get_coord_sync_settings(&a);
+// a comment naming coord_sync_enabled is fine
+let schema = r#"{"required":["coord_sync_enabled"]}"#;
+let label = "blocked by coord_sync_enabled";
 "##;
         assert_eq!(consent_read_lines(src, false), vec![2, 3, 4, 5]);
         assert_eq!(
@@ -2900,11 +2900,11 @@ let label = "blocked by cloud_sync_enabled";
     /// [`transcript_sync_permitted`], so a new egress path cannot skip the
     /// tenant switch.
     #[test]
-    fn no_bare_cloud_sync_reads_outside_the_allowed_files() {
+    fn no_bare_coord_sync_reads_outside_the_allowed_files() {
         const ALLOWED: &[&str] = &[
             "settings.rs",
             "egress.rs",
-            "commands/cloud_sync_settings.rs",
+            "commands/coord_sync_settings.rs",
         ];
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
@@ -2930,7 +2930,7 @@ let label = "blocked by cloud_sync_enabled";
                     continue;
                 }
                 let src = std::fs::read_to_string(&path).unwrap();
-                let module_owns_settings_getter = rel == "commands/cloud_sync_settings.rs";
+                let module_owns_settings_getter = rel == "commands/coord_sync_settings.rs";
                 for n in consent_read_lines(&src, module_owns_settings_getter) {
                     offenders.push(format!("{rel}:{n}"));
                 }
@@ -2942,7 +2942,7 @@ let label = "blocked by cloud_sync_enabled";
         );
         assert!(
             offenders.is_empty(),
-            "bare get_cloud_sync_enabled reads outside the allowed files — use \
+            "bare get_coord_sync_enabled reads outside the allowed files — use \
              crate::egress::transcript_sync_permitted(): {offenders:?}"
         );
     }

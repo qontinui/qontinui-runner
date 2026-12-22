@@ -1007,12 +1007,7 @@ pub(super) fn probe_building_for_census(worktree: &Path) -> CensusBuild {
     #[cfg(target_os = "linux")]
     {
         let snap = super::cargo_locks::build_snapshot(CENSUS_BUILD_SNAPSHOT_MAX_AGE);
-        let wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-        let mut observed = attribute_build(&wt, snap.as_deref(), &is_checkout_root);
-        observed.target_dir = observed
-            .target_dir
-            .map(|dir| relexicalize(&dir, &wt, worktree));
-        observed
+        census_build_from_snapshot(worktree, snap.as_deref())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1021,6 +1016,28 @@ pub(super) fn probe_building_for_census(worktree: &Path) -> CensusBuild {
             target_dir: None,
         }
     }
+}
+
+/// The Linux census answer for `worktree` from an already-read build
+/// snapshot: canonicalize, [`attribute_build`], then re-express an observed
+/// in-tree target in the worktree's own spelling ([`relexicalize`]).
+///
+/// Split out of [`probe_building_for_census`] so a test can hand the row
+/// builder a snapshot of ONLY the build processes it spawned: the live
+/// snapshot is box-wide, and any other build on a shared CI host whose dir
+/// cannot be read makes every row UNKNOWN (finding `b583b390`, job
+/// 156399650579 on nawa-sup-3).
+#[cfg(target_os = "linux")]
+pub(super) fn census_build_from_snapshot(
+    worktree: &Path,
+    snap: Option<&super::cargo_locks::BuildSnapshot>,
+) -> CensusBuild {
+    let wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let mut observed = attribute_build(&wt, snap, &is_checkout_root);
+    observed.target_dir = observed
+        .target_dir
+        .map(|dir| relexicalize(&dir, &wt, worktree));
+    observed
 }
 
 /// How long one build snapshot serves the census walk's rows. A walk visits

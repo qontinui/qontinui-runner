@@ -28,7 +28,7 @@
 //!   file is compacted once the delivered bytes are worth reclaiming.
 //! - **Self-bounding at the writer** — compaction alone is not a bound: it
 //!   only runs *after an ack batch*, so an outbox whose drainer never acks
-//!   (coord unreachable, cloud-sync disabled, the drain loop never started)
+//!   (coord unreachable, coord-sync disabled, the drain loop never started)
 //!   grows without limit. Observed in the field at 355 MB on a box with a
 //!   documented disk-full history. [`OutboxWriter::record`] therefore enforces
 //!   [`DEFAULT_MAX_BYTES`] itself, dropping acked rows first and then the

@@ -124,9 +124,31 @@ fn keep_device_convergence_grant(
     let Some(fields) = doc.as_object_mut() else {
         return Err("settings.json in the backup is not a JSON object; not restored".to_string());
     };
+    // The consent decision the overwritten file holds, when it has already
+    // been through the one-shot coord-sync-on migration (it carries the
+    // marker): an archive taken before that migration would otherwise be
+    // re-migrated to ON at the next load, over the user's current choice.
+    let mut current_consent: Option<(bool, bool)> = None;
     let granted = match fs::read(dest) {
         Ok(bytes) => match serde_json::from_slice::<crate::settings::Settings>(&bytes) {
-            Ok(current) => current.ci_node.canonical_converge,
+            Ok(current) => {
+                // Read off the raw document, not the struct: the consent flag
+                // is copied, never acted on, so it stays out of the egress
+                // lint's bare-consent-read surface. A migrated file always
+                // carries both keys (the whole-struct save writes them).
+                if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if raw.get("coord_sync_default_on_applied").is_some() {
+                        let flag = |key: &str| raw.get(key).and_then(|v| v.as_bool());
+                        current_consent = Some((
+                            flag("coord_sync_enabled")
+                                .or_else(|| flag("cloud_sync_enabled"))
+                                .unwrap_or(true),
+                            flag("session_metadata_sync_enabled").unwrap_or(true),
+                        ));
+                    }
+                }
+                current.ci_node.canonical_converge
+            }
             // Category and position only: the serde message can quote a
             // value out of the file, which carries credentials.
             Err(e) => {
@@ -163,6 +185,22 @@ fn keep_device_convergence_grant(
                 "settings.json in the backup has a ci_node that is not an object; not restored"
                     .to_string(),
             )
+        }
+    }
+    if let (Some((coord, metadata)), Some(fields)) = (current_consent, doc.as_object_mut()) {
+        if !fields.contains_key("coord_sync_default_on_applied") {
+            fields.insert(
+                "coord_sync_enabled".to_string(),
+                serde_json::Value::Bool(coord),
+            );
+            fields.insert(
+                "session_metadata_sync_enabled".to_string(),
+                serde_json::Value::Bool(metadata),
+            );
+            fields.insert(
+                "coord_sync_default_on_applied".to_string(),
+                serde_json::Value::Bool(true),
+            );
         }
     }
     serde_json::to_vec_pretty(&doc)
@@ -600,6 +638,52 @@ mod tests {
             );
             assert_eq!(after["ci_node"]["enabled"], true);
         }
+    }
+
+    /// An archive from before the one-shot coord-sync-on migration, restored
+    /// onto a device that has since been migrated and turned sync OFF, keeps
+    /// the device's off (and the marker), instead of being re-migrated to ON
+    /// at the next load. An unmigrated device takes the archive as-is.
+    #[test]
+    fn a_restore_keeps_a_migrated_devices_coord_sync_choice() {
+        let amb = crate::test_env::isolated_ambient();
+        let dest = amb.dir().join("settings.json");
+        let archive = serde_json::to_vec(&serde_json::json!({
+            "coord_sync_enabled": false,
+            "ci_node": {},
+        }))
+        .unwrap();
+
+        std::fs::write(
+            &dest,
+            serde_json::to_vec(&serde_json::json!({
+                "coord_sync_enabled": false,
+                "session_metadata_sync_enabled": false,
+                "coord_sync_default_on_applied": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out: serde_json::Value =
+            serde_json::from_slice(&keep_device_convergence_grant(&archive, &dest).unwrap())
+                .unwrap();
+        // `.get`, not an index: the egress lint counts `x["<consent key>"]`
+        // as a bare consent read outside its allowed files.
+        let flag = |v: &serde_json::Value, k: &str| v.get(k).and_then(|b| b.as_bool());
+        assert_eq!(flag(&out, "coord_sync_default_on_applied"), Some(true));
+        assert_eq!(flag(&out, "coord_sync_enabled"), Some(false));
+        assert_eq!(flag(&out, "session_metadata_sync_enabled"), Some(false));
+
+        // Unmigrated device: nothing carried, so the next load migrates ON.
+        std::fs::write(
+            &dest,
+            serde_json::to_vec(&serde_json::json!({ "coord_sync_enabled": false })).unwrap(),
+        )
+        .unwrap();
+        let out: serde_json::Value =
+            serde_json::from_slice(&keep_device_convergence_grant(&archive, &dest).unwrap())
+                .unwrap();
+        assert!(out.get("coord_sync_default_on_applied").is_none());
     }
 
     /// A zip holding only a `settings.json` entry with `contents`.

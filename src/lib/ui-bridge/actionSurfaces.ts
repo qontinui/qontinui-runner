@@ -98,7 +98,7 @@
  * and a PROCESS STARTS.
  *
  * `settings-panel.reset` is deliberately NOT in that list. It does invoke —
- * `get_cloud_sync_settings`, `get_session_metadata_sync_settings`,
+ * `get_coord_sync_settings`, `get_session_metadata_sync_settings`,
  * `get_web_integration_status` — but all three are READS, and counting a read
  * as an effect would inflate the residual in the same direction this paragraph
  * exists to correct. An earlier revision of this comment said EIGHT and

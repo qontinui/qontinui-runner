@@ -2571,16 +2571,27 @@ fn capture_worktree(repo: &str, worktree: &Path) -> WorktreeCensus {
     // Run provenance: WHICH dir this worktree's builds write to, and whether
     // that dir is a shared pool slot. Filesystem-only + cheap (a couple of
     // `is_file` probes plus at most one small TOML parse) — no git spawn.
-    capture_worktree_with_build_target(repo, worktree, resolve_build_target_live(worktree))
+    capture_worktree_with(
+        repo,
+        worktree,
+        resolve_build_target_live(worktree),
+        &super::reclaim::probe_building_for_census,
+    )
 }
 
-/// [`capture_worktree`] with the build target already resolved, so a test can
-/// drive the whole row builder without the live `CARGO_TARGET_DIR` (which a
-/// `cargo-guard.sh` test run sets for itself) leaking into the row.
-fn capture_worktree_with_build_target(
+/// [`capture_worktree`] with the build target already resolved and the
+/// in-flight-build probe supplied, so a test can drive the whole row builder
+/// without the live `CARGO_TARGET_DIR` (which a `cargo-guard.sh` test run sets
+/// for itself) leaking into the row, and without the HOST's process table
+/// deciding `building`: production passes
+/// [`super::reclaim::probe_building_for_census`], whose Linux snapshot is
+/// box-wide, so another build on a shared CI host whose dir cannot be read
+/// turns every row's `building` into UNKNOWN (finding `b583b390`).
+fn capture_worktree_with(
     repo: &str,
     worktree: &Path,
     build_target: BuildTarget,
+    probe_build: &dyn Fn(&Path) -> super::reclaim::CensusBuild,
 ) -> WorktreeCensus {
     let branch =
         git_capture(worktree, &["symbolic-ref", "--short", "HEAD"]).filter(|s| !s.is_empty());
@@ -2666,7 +2677,7 @@ fn capture_worktree_with_build_target(
     // `plans/2026-06-08-coord-build-slot-budget-saturation-fix.md`. On Linux it
     // OBSERVES the build: a confirmed `.cargo-lock` holder running in this
     // worktree, and the target root it locks.
-    let census_build = super::reclaim::probe_building_for_census(worktree);
+    let census_build = probe_build(worktree);
     let building = census_build.building;
 
     // Run provenance: WHICH dir this worktree's builds write to, and whether
@@ -4902,8 +4913,8 @@ mod tests {",
     }
 
     /// ARMING test for the plan: the production row builder
-    /// ([`capture_worktree_with_build_target`], which `capture_worktree` calls
-    /// with the live `CARGO_TARGET_DIR`) run on a cargo worktree reached
+    /// ([`capture_worktree_with`], which `capture_worktree` calls with the live
+    /// `CARGO_TARGET_DIR` and the production build probe, as this test does) run on a cargo worktree reached
     /// through a symlinked `agent-worktrees/<id>`. BOTH volume fields must land
     /// under the symlink TARGET, while the identity fields (`path`,
     /// `build_target_dir`) stay spelled through the link.
@@ -4921,10 +4932,11 @@ mod tests {",
         std::os::unix::fs::symlink(&real_id, &link_id).unwrap();
         let worktree = link_id.join("qontinui-runner");
 
-        let row = capture_worktree_with_build_target(
+        let row = capture_worktree_with(
             "qontinui-runner",
             &worktree,
             resolve_build_target(&worktree, None),
+            &super::super::reclaim::probe_building_for_census,
         );
 
         let canon_data = comparable_path(&std::fs::canonicalize(tmp.path().join("data")).unwrap());
@@ -6703,6 +6715,19 @@ mod tests {",
         // A plain dir (no git) → branch/sha/age None, not dirty, no nm,
         // no target.
         let dir = tempfile::tempdir().unwrap();
+        // Linux: the build probe reads the real `/proc`, restricted to the
+        // builds THIS test spawned (none) — the box-wide snapshot answers
+        // UNKNOWN whenever an unrelated build on a shared host is unreadable.
+        #[cfg(target_os = "linux")]
+        let row = capture_worktree_with(
+            "qontinui-runner",
+            dir.path(),
+            resolve_build_target_live(dir.path()),
+            &probe_builds_spawned_by_this_test(&[]),
+        );
+        // Elsewhere the probe is a lock test on `<dir>/target`, already
+        // confined to the tempdir.
+        #[cfg(not(target_os = "linux"))]
         let row = capture_worktree("qontinui-runner", dir.path());
         assert_eq!(row.repo, "qontinui-runner");
         assert!(row.branch.is_none());
@@ -6717,18 +6742,51 @@ mod tests {",
         assert!(row.landed_in_main.is_none());
         // The census `building` probe is now held-cargo-lock-only
         // (`probe_building_for_census`): a freshly-created tempdir has no
-        // `target/*/.cargo-lock` held by a live cargo, so it is NOT building.
+        // `target/*/.cargo-lock` held by a live cargo, so it is NOT building
+        // — observed idle, never UNKNOWN, when the snapshot reads cleanly.
         // (The dropped root-mtime-recency heuristic is what over-reported the
         // fleet `count_building` gauge — see this plan's Phase 2.)
         assert_eq!(row.building, Some(false));
+
+        // The production wiring (`capture_worktree` -> the cached box-wide
+        // snapshot) on the same dir. The host decides only between idle and
+        // UNKNOWN here (a neighbour's unreadable build is UNKNOWN for every
+        // row), but no state of the box makes an empty tempdir BUILDING.
+        #[cfg(target_os = "linux")]
+        assert_ne!(
+            capture_worktree("qontinui-runner", dir.path()).building,
+            Some(true),
+            "an empty tempdir is never reported building"
+        );
     }
 
-    /// The census reuses one build snapshot for 10 s; a fresh reading
-    /// replaces it (an older one never does), so a test makes the reading it
-    /// asserts on current — the production path, not a test twin.
+    /// A HERMETIC census build probe: a fresh, real `/proc` reading
+    /// ([`super::super::cargo_locks::build_snapshot_now`], the reader the
+    /// production snapshot uses) restricted to the build processes `pids` —
+    /// the ones the calling test spawned — then attributed exactly as
+    /// production does ([`super::super::reclaim::census_build_from_snapshot`]).
+    ///
+    /// Why not the box-wide snapshot: [`super::super::reclaim::attribute_build`]
+    /// answers UNKNOWN for EVERY worktree while any build process on the box
+    /// has an unreadable dir. On a shared self-hosted CI host (several runner
+    /// instances under one user) another job's cargo is routinely in that
+    /// state, which failed these tests `None` vs `Some(false)` SOLO-RED 3/3
+    /// (job 156399650579, nawa-sup-3; finding `b583b390`). The UNKNOWN rule
+    /// itself is pinned by `attribute_build_reports_the_locked_target_and_every_unknown`.
+    /// An unreadable `/proc/locks` still yields `None` here — the test then
+    /// fails on its own box's fault, never on a neighbour's.
     #[cfg(target_os = "linux")]
-    fn refresh_build_snapshot() {
-        let _ = super::super::cargo_locks::build_snapshot(Duration::ZERO);
+    fn probe_builds_spawned_by_this_test(
+        pids: &[u32],
+    ) -> impl Fn(&Path) -> super::super::reclaim::CensusBuild + '_ {
+        move |worktree: &Path| {
+            let snap = super::super::cargo_locks::build_snapshot_now().map(|mut s| {
+                s.procs.retain(|p| pids.contains(&p.pid));
+                s.foreign_unattributable_uids.clear();
+                s
+            });
+            super::super::reclaim::census_build_from_snapshot(worktree, snap.as_ref())
+        }
     }
 
     /// A linked worktree (`.git` FILE, a `Cargo.toml`) and a `.cargo-lock`
@@ -6767,10 +6825,24 @@ mod tests {",
         let (wt, target, lock) = linux_build_fixture(tmp.path(), false);
 
         let fake = super::super::cargo_locks::tests::spawn_fake_build(&lock, &wt.join("src-tauri"));
-        refresh_build_snapshot();
-        let row = capture_worktree("qontinui-runner", &wt);
+        let pids = [fake.pid()];
+        let probe = probe_builds_spawned_by_this_test(&pids);
+        let row = capture_worktree_with(
+            "qontinui-runner",
+            &wt,
+            resolve_build_target_live(&wt),
+            &probe,
+        );
         drop(fake);
-        refresh_build_snapshot();
+        // The release is visible in an UNFILTERED reading too: the reader no
+        // longer lists the fake's pid at all, so the idle row below is the
+        // reader seeing the build end, not only the filter dropping a pid.
+        let after =
+            super::super::cargo_locks::build_snapshot_now().expect("/proc/locks reads on Linux");
+        assert!(
+            !after.procs.iter().any(|p| p.pid == pids[0]),
+            "a released build must leave the snapshot: {after:?}"
+        );
 
         assert_eq!(row.building, Some(true), "{row:?}");
         assert_eq!(
@@ -6780,7 +6852,14 @@ mod tests {",
         assert_eq!(row.build_slot, None);
 
         // Released → idle again, and the row falls back to the predicted dir.
-        let idle = capture_worktree("qontinui-runner", &wt);
+        // The same probe: the fake's pid has exited, so a clean reading of
+        // the box finds no build of this worktree.
+        let idle = capture_worktree_with(
+            "qontinui-runner",
+            &wt,
+            resolve_build_target_live(&wt),
+            &probe,
+        );
         assert_eq!(idle.building, Some(false));
         assert_eq!(idle.build_target_dir, resolve_build_target_live(&wt).dir);
         assert_ne!(idle.build_target_dir, row.build_target_dir);
@@ -6795,10 +6874,14 @@ mod tests {",
         let (wt, target, lock) = linux_build_fixture(tmp.path(), true);
 
         let fake = super::super::cargo_locks::tests::spawn_fake_build(&lock, &wt);
-        refresh_build_snapshot();
-        let row = capture_worktree("qontinui-runner", &wt);
+        let pids = [fake.pid()];
+        let row = capture_worktree_with(
+            "qontinui-runner",
+            &wt,
+            resolve_build_target_live(&wt),
+            &probe_builds_spawned_by_this_test(&pids),
+        );
         drop(fake);
-        refresh_build_snapshot();
 
         assert_eq!(row.building, Some(true), "{row:?}");
         assert_eq!(

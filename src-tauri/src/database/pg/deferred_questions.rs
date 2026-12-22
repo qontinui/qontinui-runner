@@ -138,7 +138,7 @@ impl PgDb {
         // verdict into the tenant agentic-memory store as a `feedback` record
         // so future runs learn from human review. Best-effort — a lookup or
         // enqueue failure must NEVER break the verdict path, and the enqueue
-        // is itself a no-op when cloud sync is disabled.
+        // is itself a no-op when coord sync is disabled.
         if let Err(e) = self
             .emit_review_feedback(id, status, reviewer_comment)
             .await
@@ -189,7 +189,7 @@ impl PgDb {
             reviewer_comment,
         );
         // Consent gate + redaction are applied inside enqueue_memory_record;
-        // a no-op when `cloud_sync_enabled` is off.
+        // a no-op when `coord_sync_enabled` is off.
         enqueue_memory_record(record);
         Ok(())
     }

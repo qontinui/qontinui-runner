@@ -167,7 +167,7 @@
 //! - **Aligned.** A tail that starts inside a line (a file that ended in an
 //!   unterminated fragment when the tail began) is first tracked from the next
 //!   line boundary; the floor covers the straddling line, sent whole by a bind.
-//! - **Consent.** A batch the watcher DELIVERS while `Settings.cloud_sync_enabled`
+//! - **Consent.** A batch the watcher DELIVERS while `Settings.coord_sync_enabled`
 //!   is off moves a tracked session's mark past it (`withhold_batch`), so no
 //!   later gap fill or bind sends it; a gap already open below it is skipped
 //!   too and counted as a `transcript_hole`. The mark is validated first: if
@@ -852,7 +852,7 @@ impl SessionTranscriptTailer {
     /// since its last row, then forget sessions idle past [`USAGE_IDLE_EVICT`].
     ///
     /// `sync_permitted` is the transcript-bytes gate
-    /// ([`crate::egress::transcript_sync_permitted`]: `Settings.cloud_sync_enabled`
+    /// ([`crate::egress::transcript_sync_permitted`]: `Settings.coord_sync_enabled`
     /// AND the tenant's `egress_transcript_sync`): when it is closed nothing is queued and the totals stay pending
     /// (they are cumulative, so the first row after consent returns carries
     /// everything). An unbound session produces no row — it is the KPI
@@ -1057,7 +1057,7 @@ impl SessionTranscriptTailer {
     /// lock.
     ///
     /// The gate ([`crate::egress::transcript_sync_permitted`]: the user's
-    /// `Settings.cloud_sync_enabled` AND the tenant's `egress_transcript_sync`)
+    /// `Settings.coord_sync_enabled` AND the tenant's `egress_transcript_sync`)
     /// is resolved by the caller rather
     /// than inside the emitter because the coverage summary needs its value —
     /// "off" and "on but reaching nobody" are different diagnoses. The emit

@@ -1608,11 +1608,11 @@ async fn materialize(
     // the mirror afterwards.
     let close_attempt = attempt_close(http, coord_url, handoff.source_session_id, tenant).await;
 
-    // Phase 4 (session-history cloud sync §3.4) — materialize a local
+    // Phase 4 (session-history coord sync §3.4) — materialize a local
     // restore-registry record from the source's newest mirrored
     // `restore-record` event, so the EXISTING restore flow can resurrect
     // the session on THIS machine. Best-effort: a session with no mirror
-    // (cloud sync off at the source, no linked terminal) simply has no
+    // (coord sync off at the source, no linked terminal) simply has no
     // record to materialize, and no failure here aborts the handoff. Runs
     // regardless of the close outcome so a failed close doesn't also cost
     // the registry record.
@@ -1867,6 +1867,7 @@ fn registry_record_from_restore_payload(
     };
 
     TerminalSessionRecord {
+        resume_flags: None,
         claude_session_id,
         config_dir: None,
         working_dir: cwd,

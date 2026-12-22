@@ -206,6 +206,7 @@ mod tests {
             spawn: None,
             run: Default::default(),
             gate_dispatched_at: None,
+            resume_flags: None,
         }
     }
 
