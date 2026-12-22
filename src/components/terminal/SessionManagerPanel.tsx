@@ -35,6 +35,7 @@ import { sessionOrgControlAttrs } from "./sessionOrgControls";
 import { RAIL_WIDTH, useSessionPanelLayout } from "./sessionPanelLayout";
 import { useSessionPanelOrg, type NewSessionInGroupRequest } from "./useSessionPanelOrg";
 import { memberOf } from "./useSessionOrg";
+import { SessionOrgUnavailable } from "./SessionOrgUnavailable";
 import { useWindowAssignments } from "./contexts/WindowAssignmentsContext";
 import type { PastSession } from "./usePastSessions";
 import type { UseSessionManagerReturn, UnifiedSession } from "./useSessionManager";
@@ -124,6 +125,7 @@ export function SessionManagerPanel({
     factsById,
     unseenOf,
     applyOrg,
+    applyOrgChecked,
     groupBy,
     setGroupBy,
     sortBy,
@@ -399,6 +401,9 @@ export function SessionManagerPanel({
           </div>
         );
       case "org-unavailable":
+        if (org.phase === "unknown") {
+          return <SessionOrgUnavailable title={section.title} apply={applyOrgChecked} />;
+        }
         return (
           <div
             data-org-phase={org.phase}
@@ -426,7 +431,7 @@ export function SessionManagerPanel({
 
   // The group lens shows its groups (empty ones included) even when no row
   // matches; the other lenses fall back to the empty-state line.
-  const showSections = sessions.length > 0 || (groupLens && knownOrg !== null);
+  const showSections = sessions.length > 0 || (groupLens && org.phase !== "loading");
 
   return (
     <div
