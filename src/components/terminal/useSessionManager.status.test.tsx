@@ -184,7 +184,11 @@ async function flush() {
 
 async function mount(
   transcripts: TranscriptSession[],
-  opts: { tabs?: TerminalTab[]; visible?: string[] } = {},
+  opts: {
+    tabs?: TerminalTab[];
+    visible?: string[];
+    onCloseSessionTab?: (tabId: string) => void;
+  } = {},
 ): Promise<() => UseSessionManagerReturn> {
   let manager: UseSessionManagerReturn | null = null;
   const visible = new Set(opts.visible ?? []);
@@ -201,6 +205,7 @@ async function mount(
       onSelectSession: () => {},
       onFocusSessionTab: () => {},
       visibleTabIds: visible,
+      onCloseSessionTab: opts.onCloseSessionTab as never,
     });
     return null;
   }
@@ -334,5 +339,37 @@ describe("useSessionManager → sessionStatusModel wiring", () => {
     const row = (id: string) => get().sessions.find((s) => s.sessionId === id)!;
     expect(row("s-50").lastMessagePreview).toBe("digest of s-50");
     expect(row("s-199").lastMessagePreview).toBe("digest of s-199");
+  });
+
+  it("a dead tab whose lost holder may have left claude running is Unknown, and neither close removes it", async () => {
+    serve({ registry: [], externalPids: [] });
+    const lost = (reason: "holder-unreachable" | "still-hosted"): TerminalTab => ({
+      id: `t-${reason}`,
+      title: reason,
+      pid: 1,
+      isAlive: false,
+      exitCode: null,
+      claudeSessionId: `s-${reason}`,
+      relaunchWithheld: { sessionId: `s-${reason}`, pageId: null, reason },
+    });
+    const onCloseSessionTab = vi.fn();
+    const get = await mount([transcript("s-holder-unreachable"), transcript("s-still-hosted", 1)], {
+      tabs: [lost("holder-unreachable"), lost("still-hosted")],
+      onCloseSessionTab,
+    });
+    const row = (id: string) => get().sessions.find((s) => s.sessionId === id)!;
+    const held = row("s-holder-unreachable");
+    expect(held.status.activity).toBe("unknown");
+    for (const close of [get().closeSessions, get().forceCloseSessions]) {
+      expect((await close([held]))[0].state).toBe("not-closed");
+    }
+    expect(onCloseSessionTab).not.toHaveBeenCalled();
+    // The registry answered in full without this one: its host is gone.
+    const gone = row("s-still-hosted");
+    expect(gone.status.activity).toBe("exited");
+    await act(async () => {
+      expect((await get().closeSessions([gone]))[0].state).toBe("closed");
+    });
+    expect(onCloseSessionTab).toHaveBeenCalledWith("t-still-hosted");
   });
 });
