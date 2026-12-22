@@ -4761,6 +4761,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             Some(r) => r.forward_finish_change(rec),
                             None => FinishSync::LocalOnly(LocalOnlyReason::NoForwarder),
                         };
+                        // A finished continuation releases its anchor slot
+                        // without exiting, so replay what was deferred against
+                        // it. Detached: the store holds `finish_forward` here.
+                        let (terminal_id, finished_at) = (rec.terminal_id.clone(), rec.finished_at);
+                        tauri::async_runtime::spawn(async move {
+                            agent_runtime::notify_continuation_holder_finished(
+                                &terminal_id,
+                                finished_at,
+                            );
+                        });
                         // Unfinished-resume phase 2: a mark for a session no
                         // runner plane has a coord row for used to stay
                         // local-only forever. Bind it through phase 1's binder
