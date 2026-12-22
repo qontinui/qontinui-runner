@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * ci-audit-ignore-review.mjs — say when a `cargo audit --ignore` in ci.yml's
- * `security` job needs someone to look at it again.
+ * ci-audit-ignore-review.mjs — say when a `--ignore` on ci.yml's cargo audit
+ * gate line (`node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-…`, job
+ * `security`) needs someone to look at it again.
  *
  * Two things go wrong with an ignore, and neither reds anything:
  *
@@ -48,35 +49,47 @@ export const ISSUE_TITLE = "cargo-audit ignores need review";
 const ADVISORY_ID = /^RUSTSEC-\d{4}-\d{4}$/;
 const ADVISORY_ID_IN_TEXT = /\bRUSTSEC-\d{4}-\d{4}\b/g;
 
+/** The gate invocation that carries the ignore list (ci.yml job `security`). */
+export const GATE_COMMAND = "node scripts/ci-cargo-audit-gate.mjs";
+
 function isCommandLine(line) {
+  return /^\s*node scripts\/ci-cargo-audit-gate\.mjs(\s|$)/.test(line);
+}
+
+/** A live raw `cargo audit` command: its ignores would never be reviewed. */
+function isRawCargoAudit(line) {
   return /^\s*cargo audit(\s|$)/.test(line);
 }
 
 /**
- * The ids on the `cargo audit` command line. Comment lines never match, so a
- * commented-out command cannot stand in for the real one. Only `--file Cargo.lock`
- * (the lock the workflow audits) and `--ignore <id>` are understood, and anything
- * else is refused: an id this cannot see (a `$VAR`, a wrapped line) is an id never
- * checked. No ignores at all is a fine answer, and is what the list looks like once
- * the last one goes.
+ * The ids on the cargo audit gate's command line. Comment lines never match, so
+ * a commented-out command cannot stand in for the real one. Only `--ignore <id>`
+ * is understood, and anything else is refused: an id this cannot see (a `$VAR`,
+ * a wrapped line) is an id never checked. A live raw `cargo audit` line anywhere
+ * in the file is refused too, since its ignores would bypass this review. No
+ * ignores at all is a fine answer, and is what the list looks like once the last
+ * one goes.
  */
 export function parseIgnores(ciYaml) {
   const all = ciYaml.split("\n");
+  const raw = all.filter(isRawCargoAudit);
+  if (raw.length) {
+    throw new Error(`found ${raw.length} raw \`cargo audit\` line(s); the ignore list lives only on the \`${GATE_COMMAND}\` line`);
+  }
   const lines = all.filter(isCommandLine);
   if (lines.length !== 1) {
-    throw new Error(`expected exactly one \`cargo audit\` line, found ${lines.length}`);
+    throw new Error(`expected exactly one \`${GATE_COMMAND}\` line, found ${lines.length}`);
   }
   // A folded `run: >-` carries the command on across lines with no trailing `\`.
   if (/^\s*--/.test(all[all.indexOf(lines[0]) + 1] ?? "")) {
-    throw new Error("the `cargo audit` command continues onto the next line; keep it on one line");
+    throw new Error("the cargo audit gate command continues onto the next line; keep it on one line");
   }
   const tokens = lines[0].trim().split(/\s+/).slice(2);
   const ids = [];
   for (let i = 0; i < tokens.length; i += 2) {
     const [flag, value] = [tokens[i], tokens[i + 1]];
-    if (flag === "--file" && value === "Cargo.lock") continue;
     if (flag !== "--ignore") {
-      throw new Error(`cannot read \`${flag} ${value ?? ""}\` on the \`cargo audit\` line; only --file Cargo.lock and --ignore <id> are understood`);
+      throw new Error(`cannot read \`${flag} ${value ?? ""}\` on the cargo audit gate line; only --ignore <id> is understood`);
     }
     if (!ADVISORY_ID.test(value ?? "")) {
       throw new Error(`\`--ignore\` is followed by \`${value}\`, not a RUSTSEC id`);
@@ -103,7 +116,7 @@ function isRealDate(text) {
 export function parseReviewDates(ciYaml) {
   const lines = ciYaml.split("\n");
   const command = lines.findIndex(isCommandLine);
-  if (command < 0) throw new Error("no `cargo audit` line");
+  if (command < 0) throw new Error(`no \`${GATE_COMMAND}\` line`);
   const start = lines.slice(0, command).findLastIndex((l) => /^\s*- \w+:/.test(l)) + 1;
   const refuse = (i) =>
     new Error(`ci.yml:${i + 1} mentions a review date but not as \`REVIEW BY YYYY-MM-DD\` under a \`# --ignore\` heading`);
