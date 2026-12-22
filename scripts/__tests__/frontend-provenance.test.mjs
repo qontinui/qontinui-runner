@@ -85,7 +85,7 @@ test("every in-repo path dependency and [patch] of the runner is a provenance in
   const seen = new Set();
   const walk = (dir) => {
     const manifest = readFileSync(path.join(repoRoot, dir, "Cargo.toml"), "utf8");
-    for (const [, value] of manifest.matchAll(/^[^#\n]*\bpath\s*=\s*"([^"]+)"/gm)) {
+    for (const [, value] of manifest.matchAll(/^[^#\n]*\bpath\s*=\s*["']([^"']+)["']/gm)) {
       const dep = path.posix.normalize(path.posix.join(dir, value));
       if (dep.startsWith("../") || seen.has(dep)) continue;
       if (!existsSync(path.join(repoRoot, dep, "Cargo.toml"))) continue;
