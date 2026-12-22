@@ -528,8 +528,8 @@ pub async fn merge_worktree_force_handler(
         );
         let stash_note = result.stash_ref.as_ref().map(|s| {
             format!(
-                "Your dirty changes were stashed before merge. Recover with: git stash apply {}",
-                s
+                "Your dirty changes were stashed before merge. {}",
+                worktree::stash_recovery_hint(s)
             )
         });
         return Ok(Json(ApiResponse::success(json!({
