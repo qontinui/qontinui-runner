@@ -18492,6 +18492,14 @@ mod coord_mcp_body_gate_tests {
                 "coord_glossary must be callable through the proxy"
             );
         }
+        assert_eq!(
+            crate::session::coord_transport_rung::operation_for_call(
+                "tools/call",
+                Some("coord_glossary")
+            ),
+            crate::session::coord_transport_rung::OPERATION_READ,
+            "a glossary read must not be recorded as a write"
+        );
     }
 
     /// Both membership tables are sorted — `binary_search` correctness.
