@@ -60,6 +60,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::session::observation_epoch::{ObservationEpoch, Observed};
 use crate::session::restore_record_emitter::RestoreRecordEmitter;
+use crate::session::run_record_emitter::{RunAccounting, SpawnFacts};
 use crate::session::snapshot_history::{SnapshotHistory, SnapshotSession, TranscriptProbe};
 
 mod identity_cas;
@@ -1265,6 +1266,23 @@ pub struct TerminalSessionRecord {
     /// which `record_open` preserves across a restore. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_bound_boot_ms: Option<i64>,
+    /// Why this session was launched, as the launcher knew it — the run
+    /// ledger's raw spawn facts (plan
+    /// `2026-10-23-session-duration-by-work-type-and-per-device-session-load`,
+    /// Phase 4 / D2). Stamped by the launch site through
+    /// [`SessionLifecycleStore::record_spawn_facts`] right after its terminal
+    /// is created; a brand-new record binding a terminal inherits the facts an
+    /// open record on that terminal already carries (the account launcher's
+    /// typed `claude --session-id` row inherits the seam row's facts, as it
+    /// inherits [`Self::spawn_device_default`]). `None` = no launcher stated
+    /// one, which coord classifies `unknown` — never a default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<SpawnFacts>,
+    /// The record's run counter (same plan). Every open→close interval that
+    /// is confirmed is one run; a re-open after a close is `seq + 1`.
+    /// Persisted so `seq` survives a restart. See [`RunAccounting`].
+    #[serde(default, skip_serializing_if = "RunAccounting::is_empty")]
+    pub run: RunAccounting,
     /// The dispatch EPISODE [`Self::gate_id`] was claimed under — the
     /// `dispatched_at` coord served in `pending-continuations`, verbatim
     /// (`continuation_outcome_outbox::remember_episode`). The in-memory
@@ -1494,6 +1512,8 @@ impl TerminalSessionRecord {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
             pane_native_terminal: None,
             resume_flags: None,
@@ -8656,6 +8676,8 @@ pub(crate) fn test_open_record(id: &str) -> TerminalSessionRecord {
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at: None,
     }
 }
@@ -8894,6 +8916,8 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
         }
     }
@@ -14338,6 +14362,8 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
         }
     }

@@ -1849,6 +1849,8 @@ pub(crate) fn record_session_open(
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
@@ -4222,6 +4224,8 @@ async fn poll_and_record_session<F>(
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
                 pane_native_terminal: None,
+                spawn: None,
+                run: Default::default(),
                 gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
@@ -4330,6 +4334,8 @@ pub(crate) fn pinned_session_record(
         gate_consuming_device_id,
         gate_bound_boot_ms,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at,
     }
 }
@@ -5582,6 +5588,8 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
         }
     }
