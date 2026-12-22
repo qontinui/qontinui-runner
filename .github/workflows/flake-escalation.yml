@@ -375,7 +375,7 @@ jobs:
       # placeholder when none exists (touch-if-absent), and no Rust test reads
       # the built bundle.
       #
-      # ⚠️ THIS IS THE ONLY CARGO TEST INVOCATION IN THIS JOB. An earlier cut let
+      # ⚠️ THIS IS THE ONLY CARGO TEST BUILD IN THIS JOB. An earlier cut let
       # the census script resolve executables itself with `cargo test --no-run
       # --message-format=json` "as a cache hit against this build" — and on
       # this crate a second cargo invocation is NEVER a cache hit: tauri-codegen
@@ -384,10 +384,10 @@ jobs:
       # input to itself and every subsequent invocation sees it Dirty and
       # recompiles (ci.yml's run half documents both, measured on run
       # 35477464051). That would have been a second ~45-min cold build inside
-      # a job whose bound was sized for one. So `--verbose` here (cargo then
-      # prints one ``Executable `<path>` `` line per test target, the same
-      # form ci.yml's build half relies on), teed to a log the next step
-      # recovers the paths from.
+      # a job whose bound was sized for one. So one JSON build here, piped
+      # through scripts/ci/cargo-test-executables.mjs (which writes one
+      # ``Executable `<path>` `` line per test target; `cargo build` prints
+      # none itself), teed to a log the next step recovers the paths from.
       - name: Build the test executables (ci.yml's build commands)
         shell: bash
         run: |

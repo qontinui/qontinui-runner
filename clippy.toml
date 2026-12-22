@@ -1,6 +1,6 @@
 # Repo-root clippy config: clippy resolves this file by walking up from
-# CARGO_MANIFEST_DIR, so it reaches `src-tauri` (the only member that depends on
-# tokio-postgres). Plan 2026-09-03-coord-row-get-panic-class-closed-by-lint-and-supervisor,
+# CARGO_MANIFEST_DIR, so it reaches `src-tauri` and `crates/runner-repo-tests`
+# (the members that depend on tokio-postgres). Plan 2026-09-03-coord-row-get-panic-class-closed-by-lint-and-supervisor,
 # Phase 3. The lint level (`deny`) lives in the root `Cargo.toml` `[workspace.lints.clippy]`;
 # `src-tauri/src/expect_ratchet.rs` asserts this entry is still present.
 disallowed-methods = [

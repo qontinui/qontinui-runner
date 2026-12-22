@@ -41,8 +41,8 @@
 #
 # TWO DELIBERATE DIFFERENCES FROM THE `test` JOB, both forced by the tool:
 #   - The build is `cargo nextest list --list-type binaries-only`, not
-#     `cargo test --no-run --verbose`. It runs that same `cargo test --no-run`
-#     for the same three packages (nextest drives cargo), but also records the
+#     ci.yml's `cargo build --tests`. It builds the test binaries of the same
+#     five packages (nextest drives cargo), but also records the
 #     binaries as JSON so the run step can hand them to nextest with
 #     `--binaries-metadata` and invoke NO cargo build. A second cargo build
 #     would recompile qontinui-runner from scratch: the package is an input to

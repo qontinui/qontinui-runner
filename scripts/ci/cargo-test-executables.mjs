@@ -6,8 +6,9 @@
 //
 // Why the build is a `cargo build --tests` at all (plan
 // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4):
-// the runner's integration tests moved to `crates/runner-repo-tests`, and two
-// of them run runner bins (`mock_claude_cli`, `qontinui-pr`). `cargo test
+// the runner's integration tests moved to `crates/runner-repo-tests`, and three
+// of them run runner bins (`mock_claude_cli`, `qontinui-pr`,
+// `qontinui_specs`). `cargo test
 // --no-run` cannot build a NON-test bin (`--bin` there means "the bin's test
 // harness"), and a separate `cargo build --bin ...` resolves features without
 // the dev-dependencies, so it compiles the runner lib a second time under a

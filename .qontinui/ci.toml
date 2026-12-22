@@ -171,8 +171,9 @@ cargo_build_jobs = 1
 #   break — and on a Windows CI node it is where the pty-holder's named-pipe /
 #   DACL / LockFileEx code executes. Both are small crates, seconds to build.
 #
-# - "Build Rust tests" + "Run Rust tests" (the `cargo test --no-run` / run-
-#   the-recovered-binaries split) are ONE `cargo test` below. Same pass/fail
+# - "Build Rust tests" + "Run Rust tests" (the `cargo build --tests` / run-
+#   the-recovered-binaries split) are `rust-test-bins` (the runner bins the
+#   tests execute) then ONE `cargo test` below. Same pass/fail
 #   meaning (fail-fast on the first failing binary), without the per-phase
 #   bounds; and `cargo test` also runs the doctests the split drops. The
 #   split exists to attribute an Actions-timeout expiry, which this lane's
