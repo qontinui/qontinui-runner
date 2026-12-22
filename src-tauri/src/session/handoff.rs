@@ -1475,6 +1475,21 @@ async fn materialize(
             "deferred by the coord device drain: {reason}"
         )));
     }
+    // The unattended spawn gate's load-only pre-check (plan 2026-10-28-runner-spawn-
+    // bursts-overwhelm-the-box, D1): on a loaded machine the gate below would only
+    // defer, so defer now — before the coord fetch, claiming no slot. The session
+    // kind is not known until that fetch, so this applies to every handoff; the
+    // pending handoff replays on the next catch-up.
+    if let Err(loaded) = crate::unattended_spawn_gate::load_precheck(
+        crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+        "handoff session",
+        &format!("handoff:{}", handoff.source_session_id),
+    ) {
+        return Err(HandoffError::Session(format!(
+            "deferred by the unattended spawn gate: {}",
+            loaded.reason
+        )));
+    }
     let state = fetch_state(http, coord_url, handoff.source_session_id).await?;
 
     let intent = build_child_intent(&state, HANDOFF_CONTINUATION_NOTE)?;
@@ -1488,10 +1503,54 @@ async fn materialize(
     let tenant =
         TenantScope::for_bound_session(intent.tenant_id, &crate::auth::device_holds_usable_binding);
 
+    // Unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box,
+    // D1): a terminal handoff opens a PTY (`start_with_parent` -> the PTY / claude_cli
+    // transport -> `TerminalManager::create`). This runs INLINE on the `/ws` read
+    // loop, so it never HOLDS: it waits inline at most one pace slot and otherwise
+    // defers, as the drain arm above does — the pending handoff replays on the next
+    // catch-up tick, and the key keeps its place in the gate's queue for that
+    // retry. Nothing has been started or marked. Only the two PTY kinds pass it; a
+    // workflow or agentic child opens no PTY here.
+    //
+    // The drain is NOT read again after the gate: a handoff carries a lineage
+    // coord already admitted (the source session's), and such work runs through
+    // coord's drain (round-3 review B1). The drain arm at the top is this door's
+    // dispatch filter, and the gate waits at most one pace slot.
+    let released = if matches!(
+        intent.kind,
+        SessionKind::TerminalShell | SessionKind::TerminalClaude
+    ) {
+        match crate::unattended_spawn_gate::admit_or_defer(
+            crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+            "handoff session",
+            &format!("handoff:{}", handoff.source_session_id),
+            crate::unattended_spawn_gate::UNATTENDED_SPAWN_SPACING,
+        )
+        .await
+        {
+            Ok(released) => Some(released),
+            Err(loaded) => {
+                return Err(HandoffError::Session(format!(
+                    "deferred by the unattended spawn gate: {}",
+                    loaded.reason
+                )))
+            }
+        }
+    } else {
+        None
+    };
+
     // Start the child session locally with lineage back to the source.
     let child = registry
         .start_with_parent(intent, handoff.source_session_id)
-        .map_err(|e| HandoffError::Session(e.to_string()))?;
+        .map_err(|e| {
+            // No PTY opened (the seam's CRITICAL refusal after a `hold_deadline`
+            // release among the causes): give the gate's slot back.
+            if let Some(released) = released {
+                released.refund();
+            }
+            HandoffError::Session(e.to_string())
+        })?;
     let child_id = child.id();
     // Marked the moment the child EXISTS — before the close below, whose
     // failure is exactly what makes this source get sighted again.
@@ -1549,11 +1608,11 @@ async fn materialize(
     // the mirror afterwards.
     let close_attempt = attempt_close(http, coord_url, handoff.source_session_id, tenant).await;
 
-    // Phase 4 (session-history cloud sync §3.4) — materialize a local
+    // Phase 4 (session-history coord sync §3.4) — materialize a local
     // restore-registry record from the source's newest mirrored
     // `restore-record` event, so the EXISTING restore flow can resurrect
     // the session on THIS machine. Best-effort: a session with no mirror
-    // (cloud sync off at the source, no linked terminal) simply has no
+    // (coord sync off at the source, no linked terminal) simply has no
     // record to materialize, and no failure here aborts the handoff. Runs
     // regardless of the close outcome so a failed close doesn't also cost
     // the registry record.
@@ -1808,6 +1867,7 @@ fn registry_record_from_restore_payload(
     };
 
     TerminalSessionRecord {
+        resume_flags: None,
         claude_session_id,
         config_dir: None,
         working_dir: cwd,
@@ -1850,6 +1910,7 @@ fn registry_record_from_restore_payload(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     }
 }
 
@@ -1990,7 +2051,10 @@ pub(super) async fn reacquire_claim(
     if let Some(t) = tenant.declared_tenant() {
         body["tenant_id"] = json!(t);
     }
-    let resp = crate::auth::attach_device_auth_for(http.post(&url).json(&body), tenant)
+    // Presented through `claim_auth`: `tenant`'s slot when it is `Owned`,
+    // otherwise the default binding's slot as device proof (plan
+    // `2026-10-15-main-merge-claims-are-takeable-by-any-caller` Phase 4a).
+    let resp = crate::claim_auth::attach_claim_auth(http.post(&url).json(&body), tenant)
         .send()
         .await
         .map_err(|e| HandoffError::Http(format!("POST {url}: {e}")))?;
@@ -2367,7 +2431,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn close_source_posts_handoff_complete_with_the_source_tenant_slot() {
         let amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
         let storage = std::path::PathBuf::from(
             std::env::var("QONTINUI_SECURE_STORAGE_DIR")
@@ -2789,7 +2852,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_catchup_resends_a_due_close_even_when_the_pending_list_get_fails() {
         let _amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         let (base, seen) = spawn_scripted_fake_coord(vec![
             (500, r#"{"error":"boom"}"#),
             (200, r#"{"closed":true,"already_closed":false}"#),
@@ -2835,7 +2897,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_push_frame_revives_a_not_handoff_target_refusal_and_closes_the_source() {
         let _amb = crate::test_env::isolated_ambient();
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         let (base, seen) = spawn_fake_coord(200, r#"{"closed":true,"already_closed":false}"#).await;
         let (registry, store, _dir) = inert_registry(&base);
         let sources = MaterializedSources::default();
@@ -2943,7 +3004,6 @@ mod tests {
     /// device JWT in its slot; returns the tenant and the JWT a close under
     /// `TenantScope::Owned(tenant)` must present as its bearer.
     fn pair_one_tenant_slot(amb: &crate::test_env::IsolatedAmbient) -> (Uuid, String) {
-        std::env::set_var("QONTINUI_DISABLE_KEYCHAIN", "1");
         amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
         let storage = std::path::PathBuf::from(
             std::env::var("QONTINUI_SECURE_STORAGE_DIR")

@@ -1606,6 +1606,7 @@ mod tests {
         provider: &str,
     ) -> crate::session::session_lifecycle_store::TerminalSessionRecord {
         let mut rec = crate::session::session_lifecycle_store::TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: csid.to_string(),
             config_dir: None,
             working_dir: None,
@@ -1647,6 +1648,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         };
         rec.working_dir = Some("/w".into());
         rec

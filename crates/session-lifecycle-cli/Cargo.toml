@@ -9,7 +9,9 @@ license = "AGPL-3.0-or-later"
 # of 4: the skeleton, the I1 allow-list, the dated actuator backstop and the VT
 # composer witness. The remaining PRs add the file/proc adapters and the
 # registry-gated paste (2), the journal and the typed exit (3), and the coord
-# adapter and run loop (4).
+# adapter and run loop (4; split 4a-4d, 4b adding the coord adapter and the
+# `lease` subcommand; 4c the `verdict --at-stop` subcommand; 4d the shadow
+# `run` loop).
 #
 # A separate binary that talks to a running runner over its loopback HTTP
 # doors only: no Tauri, no tokio, no dependency on the src-tauri crate (the
@@ -39,7 +41,19 @@ unicode-width = "0.2"
 unicode-normalization = "0.1"
 # Plain-HTTP blocking client for http://127.0.0.1:<port> only: no TLS feature,
 # so it adds no crate the lock does not already carry.
-ureq = { version = "2", default-features = false }
+# Plain HTTP for the runner's loopback, and the platform TLS stack for coord
+# (PR 4b's coord adapter). `native-tls` is the feature the lock's ureq already
+# carries, and native-tls 0.2 is already in the lock, so neither adds a crate.
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+# The at-stop verdict's transcript stamp identifies a last record that carries
+# no `uuid` by its sha256 (sha2 0.10 is already in the lock via src-tauri).
+sha2 = "0.10"
+
+# `O_NOFOLLOW | O_NONBLOCK` for the FIFO-safe open in src/adapters/files.rs
+# (already in the lock: crates/pty-holder and src-tauri link it).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # crates/session-lifecycle's tiered policy, verbatim (itself pty-holder's,
 # itself the src-tauri/Cargo.toml [lints] of plan

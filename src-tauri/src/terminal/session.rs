@@ -1611,6 +1611,16 @@ pub(crate) trait WaiterEffects: Send {
     fn push_mobile_exited(&self, terminal_id: &str, title: &str, code: Option<i32>);
     /// The clean-exit pop-out window close.
     fn close_pop_out_if_empty(&self, terminal_id: &str, code: Option<i32>);
+    /// Tier 2 (plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+    /// Phase 6, D11): the pane ended because its PTY HOLDER was lost. Hand
+    /// the session it hosted back for a `--resume` relaunch
+    /// ([`crate::terminal::holder_relaunch::on_holder_lost`]).
+    fn relaunch_after_holder_loss(
+        &self,
+        terminal_id: &str,
+        reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+        loss: crate::terminal::pane_io::HolderLoss,
+    );
 }
 
 /// Production [`WaiterEffects`].
@@ -1645,6 +1655,15 @@ impl WaiterEffects for TauriWaiterEffects {
             );
         }
     }
+    fn relaunch_after_holder_loss(
+        &self,
+        terminal_id: &str,
+        reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+        loss: crate::terminal::pane_io::HolderLoss,
+    ) {
+        // Fire-and-forget; gated inside on no live process still hosting it.
+        crate::terminal::holder_relaunch::on_holder_lost(&self.app, terminal_id, reported, loss);
+    }
 }
 
 /// Everything the waiter thread reads and writes once `wait` settles — the
@@ -1660,6 +1679,10 @@ struct Waiter {
     on_exit: Arc<Mutex<Option<Box<dyn Fn(uuid::Uuid, PaneExitFacts) + Send + Sync>>>>,
     close_intent: Arc<AtomicU8>,
     io: Arc<dyn PaneIo>,
+    /// The PTY-reported SessionStart id + argv ([`TerminalSession::session_start_report`]),
+    /// read when the pane's holder is lost to pick the session to relaunch.
+    session_start_report:
+        Arc<Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>>,
 }
 
 /// What [`Waiter::settled`] concluded.
@@ -1740,6 +1763,17 @@ impl Waiter {
 
         info!(terminal_id = %self.id, exit_code = ?code, "Terminal process exited");
 
+        // Tier 2 (plan Phase 6, D11): the pane ended because its PTY HOLDER
+        // was lost — not because its child exited, a close killed it, or the
+        // runner detached. Hand the session it hosted back for a `--resume`
+        // relaunch, gated on no live process still hosting it (or tell the
+        // operator why not).
+        crate::terminal::holder_relaunch::after_pane_exit(
+            self.io.as_ref(),
+            &self.session_start_report,
+            |loss, reported| effects.relaunch_after_holder_loss(&self.id, reported, loss),
+        );
+
         // "The child process ended" — the Tauri event plus its WS
         // re-broadcast. NOT the only notice a pane sends: the tear-down path
         // sends a second one when the SESSION goes away, which is a different
@@ -1788,10 +1822,17 @@ impl Waiter {
 pub struct TerminalSession {
     /// Unique identifier for this terminal.
     id: TerminalId,
-    /// Display title. Mutated post-spawn by [`Self::set_title`] (Phase 2 of
-    /// the bi-directional title sync — frontend OSC 0 observers in xterm.js
-    /// call back via `terminal_set_title` Tauri command).
-    title: Arc<Mutex<String>>,
+    /// Display title: the spawn-time name, immutable after spawn. The OSC-0/2
+    /// title the child emits does NOT land here — it is
+    /// [`Self::activity_title`] (plan
+    /// `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`, D3).
+    title: String,
+    /// The child's current-activity title: the latest OSC-0/2 string the
+    /// frontend's xterm.js `onTitleChange` relayed through
+    /// `terminal_set_title` (e.g. Claude Code's "Fix Phase 5b round 11").
+    /// `None` until the child emits one. Runtime-only: never persisted into
+    /// the lifecycle record, whose `title` names the conversation (D3).
+    activity_title: Arc<Mutex<Option<String>>>,
     /// Working directory the shell was started in.
     working_dir: String,
     /// Which terminal page this session belongs to. Mutated post-spawn by
@@ -1892,6 +1933,15 @@ pub struct TerminalSession {
     /// ([`crate::terminal::agent_status_sideband::dispatch`]); read by wind-down
     /// eligibility through [`Self::last_agent_status`].
     agent_status_last: Arc<Mutex<Option<ObservedAgentState>>>,
+    /// The latest OSC 9999 `session_start` report this pane's PTY carried —
+    /// the provider session id (and launch argv) its `SessionStart` hook
+    /// wrote (plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+    /// Phase 6 / D11). Written by the reader thread
+    /// ([`crate::terminal::session_start_sideband::dispatch`]); read by the
+    /// waiter when the pane's PTY holder is lost, to pick the session to
+    /// relaunch ([`crate::terminal::holder_relaunch`]).
+    session_start_report:
+        Arc<Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>>,
     /// Grid-idle continuity for wind-down: extends an idle window only while the
     /// grid generation has not moved between observations
     /// ([`qontinui_runner_lib::wind_down::GridIdleTracker`]).
@@ -1932,6 +1982,12 @@ pub struct TerminalSession {
     /// holder pane, a remote mirror, a test fixture) reads `absent`.
     permission_request_hook:
         std::sync::OnceLock<crate::session::claude_hook::PermissionRequestHook>,
+    /// What backs this pane's PTY (plan
+    /// `2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback`
+    /// D7): a holder, or an in-process PTY and WHY. Set once, by [`Self::spawn`]
+    /// and by the manager's holder adoption; unset for a remote mirror (the
+    /// holder question is about the session's own device) and a test fixture.
+    holder_state: std::sync::OnceLock<crate::terminal::daemon_pane_io::HolderState>,
     /// The per-spawn nonce this terminal's child carries as
     /// `QONTINUI_PERMREQ_NONCE`, once [`Self::spawn`] registered it as the
     /// terminal's grant (`session::permission_accept`). `Drop` forgets the
@@ -2342,20 +2398,29 @@ impl TerminalSession {
             )
         };
         let sealed = ScrubbedCommand::seal(cmd);
-        let io: Arc<dyn PaneIo> = match opened {
-            // A local spawn that fails started no child.
-            Some(opened) => Arc::new(
-                opened
-                    .spawn(sealed)
-                    .map_err(|m| SpawnFailure::before_child(m).with_cause(exec_cause()))?,
+        let (io, holder_state): (Arc<dyn PaneIo>, _) = match opened {
+            // A local spawn that fails started no child. In-process by
+            // configuration (`terminal.pty_holder` off).
+            Some(opened) => (
+                Arc::new(
+                    opened
+                        .spawn(sealed)
+                        .map_err(|m| SpawnFailure::before_child(m).with_cause(exec_cause()))?,
+                ) as Arc<dyn PaneIo>,
+                crate::terminal::daemon_pane_io::HolderState::in_process(
+                    crate::terminal::daemon_pane_io::NotUpgradeSafe::HolderDisabled,
+                ),
             ),
             // A holder failure has already been through the holder AND its
             // in-process fallback; a holder process may have started before
             // its attach was refused, so it is not proven child-free.
-            None => crate::terminal::daemon_pane_io::spawn_holder_pane_or_fallback(
-                &id, sealed, cols, rows,
-            )
-            .map_err(SpawnFailure::after_child)?,
+            None => {
+                let spawned = crate::terminal::daemon_pane_io::spawn_holder_pane_or_fallback(
+                    &id, sealed, cols, rows,
+                )
+                .map_err(SpawnFailure::after_child)?;
+                (spawned.io, spawned.state)
+            }
         };
 
         let session = Self::spawn_with_io(
@@ -2382,6 +2447,7 @@ impl TerminalSession {
         // written into the pane (an adopted holder pane or a remote mirror
         // skips this and reads UNKNOWN).
         session.mark_input_funnel_observed_from_spawn();
+        session.set_holder_state(holder_state);
         Ok(session)
     }
 
@@ -2492,6 +2558,9 @@ impl TerminalSession {
         // Runner-local last OSC 9999 state, written by the reader thread even
         // when there is no coord mirror (wind-down reads it, not coord).
         let agent_status_last: Arc<Mutex<Option<ObservedAgentState>>> = Arc::new(Mutex::new(None));
+        let session_start_report: Arc<
+            Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>,
+        > = Arc::new(Mutex::new(None));
 
         // Spawn reader thread: reads PTY output → interceptor → scrollback + Tauri event
         let reader_id = id.clone();
@@ -2513,6 +2582,7 @@ impl TerminalSession {
         let reader_grid_generation = grid_generation.clone();
         let reader_coord_session_id = coord_session_id.clone();
         let reader_agent_status_last = agent_status_last.clone();
+        let reader_session_start_report = session_start_report.clone();
         // Per-session OSC 9999 coalescer — see
         // `terminal::agent_status_sideband::SidebandRateLimiter`. Lives on the
         // reader thread (plus its deferred-flush tasks), NOT in a
@@ -2793,10 +2863,27 @@ impl TerminalSession {
                             // runtime, so the PTY hot path is never stalled by a
                             // coord write.
                             if sideband_seq_after != sideband_seq_before {
-                                let payload = reader_grid
+                                let (payload, session_start) = reader_grid
                                     .lock()
                                     .ok()
-                                    .and_then(|mut g| g.take_agent_status_sideband());
+                                    .map(|mut g| {
+                                        (
+                                            g.take_agent_status_sideband(),
+                                            g.take_session_start_sideband(),
+                                        )
+                                    })
+                                    .unwrap_or((None, None));
+                                // A `SessionStart` hook's report (plan Phase 6,
+                                // D11): the id a lost holder's session is
+                                // relaunched under. Parsed in-thread; the argv
+                                // write goes to the async runtime.
+                                if let Some(raw) = session_start {
+                                    crate::terminal::session_start_sideband::dispatch(
+                                        &reader_id,
+                                        &reader_session_start_report,
+                                        raw,
+                                    );
+                                }
                                 if let Some(payload) = payload {
                                     crate::terminal::agent_status_sideband::dispatch(
                                         &reader_id,
@@ -2894,6 +2981,7 @@ impl TerminalSession {
             on_exit: on_exit.clone(),
             close_intent: close_intent.clone(),
             io: io.clone(),
+            session_start_report: session_start_report.clone(),
         };
         let waiter_effects = TauriWaiterEffects { app: app_handle };
         let waiter_handle = thread::Builder::new()
@@ -2912,7 +3000,8 @@ impl TerminalSession {
 
         Ok(Self {
             id,
-            title: Arc::new(Mutex::new(title)),
+            title,
+            activity_title: Arc::new(Mutex::new(None)),
             working_dir: cwd,
             page_id: Arc::new(Mutex::new(page_id)),
             writer,
@@ -2945,8 +3034,10 @@ impl TerminalSession {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
+            holder_state: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last,
+            session_start_report,
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
             on_exit,
             exit_snapshot,
@@ -4409,11 +4500,7 @@ impl TerminalSession {
         };
         for line in completed {
             if let Some(parsed) = super::claude_resume_sniff::parse_typed_claude_resume(&line) {
-                let title = self
-                    .title
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_else(|e| e.into_inner().clone());
+                let title = self.title.clone();
                 super::claude_resume_sniff::spawn_register_typed_resume(
                     app_handle.clone(),
                     self.id.clone(),
@@ -4941,6 +5028,13 @@ impl TerminalSession {
         self.total_bytes_produced.load(Ordering::Relaxed)
     }
 
+    /// Test seam: advance the produced-bytes counter of a PTY-less fixture, as
+    /// the reader thread does for real output.
+    #[cfg(test)]
+    pub(crate) fn produce_bytes_for_test(&self, n: u64) {
+        self.total_bytes_produced.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// Monotonic count of mutations to this session's rendered cell grid.
     ///
     /// LOCK-FREE by construction: a single atomic load, no grid lock. The
@@ -4965,17 +5059,9 @@ impl TerminalSession {
 
     /// Get terminal info for the frontend.
     pub fn info(&self) -> TerminalInfo {
-        // Phase 2: title is now `Arc<Mutex<String>>`. Clone under the lock
-        // so the returned snapshot doesn't observe a torn write from a
-        // concurrent `set_title`.
-        let title = self
-            .title
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|e| e.into_inner().clone());
         TerminalInfo {
             id: self.id.clone(),
-            title,
+            title: self.title.clone(),
             pid: self.child_pid,
             cols: self.cols.load(Ordering::Relaxed),
             rows: self.rows.load(Ordering::Relaxed),
@@ -4988,28 +5074,12 @@ impl TerminalSession {
         }
     }
 
-    /// Update the session's display title. Phase 2 of bi-directional
-    /// title sync: the frontend's xterm.js `onTitleChange` handler relays
-    /// observed OSC 0/2 titles back to the runner via the
-    /// `terminal_set_title` Tauri command, which routes through
-    /// `TerminalManager::set_title` to here. Subsequent `info()` calls
-    /// (and `GET /terminals`) see the new value; other observers get the
-    /// `terminal-title-changed` event emitted by the manager.
-    pub fn set_title(&self, title: String) {
-        match self.title.lock() {
-            Ok(mut g) => *g = title,
-            // Poisoned: recover and overwrite. Title is a pure-text field
-            // with no invariants to preserve, so this is safe.
-            Err(e) => *e.into_inner() = title,
-        }
-    }
-
     /// Move this session onto a different terminal page. The
     /// `POST /terminals/{id}/move` surface routes through
     /// `TerminalManager::set_page` to here; subsequent `info()` calls (and
     /// `GET /terminals` / `GET /terminal-pages`) see the new value, and the
     /// manager emits a `terminal-page-changed` event so the grid re-mounts
-    /// the tab under its new page. Mirrors [`Self::set_title`] exactly.
+    /// the tab under its new page.
     pub fn set_page(&self, page_id: String) {
         match self.page_id.lock() {
             Ok(mut g) => *g = page_id,
@@ -5240,6 +5310,17 @@ impl TerminalSession {
         let _ = self.permission_request_hook.set(hook);
     }
 
+    /// Record what backs this pane's PTY (first write wins).
+    pub fn set_holder_state(&self, state: crate::terminal::daemon_pane_io::HolderState) {
+        let _ = self.holder_state.set(state);
+    }
+
+    /// What backs this pane's PTY, or `None` for a pane with no local holder
+    /// question (a remote mirror) or none recorded.
+    pub fn holder_state(&self) -> Option<&crate::terminal::daemon_pane_io::HolderState> {
+        self.holder_state.get()
+    }
+
     /// Register this terminal's permission auto-accept grant: the nonce its
     /// child env carries and the tenant it was spawned for (`None` when the
     /// caller named none). First write wins.
@@ -5324,13 +5405,31 @@ impl TerminalSession {
         &self.working_dir
     }
 
-    /// Read the session's current display title (see [`Self::set_title`]).
-    /// Poison-tolerant: title is pure text with no invariants to preserve.
-    pub fn title(&self) -> String {
-        self.title
+    /// Record the child's current-activity title (the OSC-0/2 string). Phase 2
+    /// of the bi-directional title sync relays it from xterm.js
+    /// `onTitleChange` via `terminal_set_title` and
+    /// `TerminalManager::set_title`. A blank title clears it.
+    pub fn set_activity_title(&self, title: Option<String>) {
+        let title = title.filter(|t| !t.trim().is_empty());
+        match self.activity_title.lock() {
+            Ok(mut g) => *g = title,
+            // Poisoned: recover and overwrite — pure text, no invariants.
+            Err(e) => *e.into_inner() = title,
+        }
+    }
+
+    /// The child's current-activity title, `None` until one was relayed.
+    /// Poison-tolerant, like [`Self::page_id`].
+    pub fn activity_title(&self) -> Option<String> {
+        self.activity_title
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    /// The session's display title: the spawn-time name (see the field doc).
+    pub fn title(&self) -> String {
+        self.title.clone()
     }
 
     /// R1 — install the on-exit hook the waiter thread fires the instant
@@ -6206,6 +6305,7 @@ impl TerminalSession {
             on_exit: self.on_exit.clone(),
             close_intent: self.close_intent.clone(),
             io: self.io.clone(),
+            session_start_report: self.session_start_report.clone(),
         }
     }
 
@@ -6992,7 +7092,8 @@ pub(crate) mod tests {
         let (output_tx, _) = broadcast::channel::<String>(1);
         TerminalSession {
             id: "test".to_string(),
-            title: Arc::new(Mutex::new("test".to_string())),
+            title: "test".to_string(),
+            activity_title: Arc::new(Mutex::new(None)),
             working_dir: ".".to_string(),
             page_id: Arc::new(Mutex::new("default".to_string())),
             writer: Arc::new(Mutex::new(writer)),
@@ -7031,8 +7132,10 @@ pub(crate) mod tests {
             coord_bound_at_ms: std::sync::atomic::AtomicI64::new(0),
             spawn_name: std::sync::OnceLock::new(),
             permission_request_hook: std::sync::OnceLock::new(),
+            holder_state: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
             agent_status_last: Arc::new(Mutex::new(None)),
+            session_start_report: Arc::new(Mutex::new(None)),
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
             on_exit: Arc::new(Mutex::new(None)),
             isolated_edit_ctx: Arc::new(Mutex::new(None)),
@@ -8787,6 +8890,9 @@ pub(crate) mod tests {
         ]))));
         // A session flag after `--` is positional; it chooses nothing.
         assert!(loses(&claude_argv(&["--", "--continue"])));
+        // A bare `resume` is a prompt word: Claude Code registers no `resume`
+        // command, so it chooses nothing either.
+        assert!(loses(&claude_argv(&["resume"])));
 
         // A claude named by a path never goes through the PATH shim, so a
         // missing shim changes nothing for it (route (d), not (c)).
@@ -10576,18 +10682,26 @@ pub(crate) mod tests {
         assert!(slots.last_write.is_none() && slots.last_submit.is_none());
     }
 
+    /// D3: the activity title is held apart from the display title, so OSC
+    /// churn never rewrites the name `info()` (and `GET /terminals` `title`)
+    /// reports.
     #[test]
-    fn set_title_updates_info() {
-        // Phase 2: bi-directional title sync. set_title must be visible
-        // via info() so subsequent /terminals reads see the new value.
+    fn set_activity_title_leaves_the_display_title_alone() {
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let session = make_test_session(buf);
-        assert_eq!(session.info().title, "test");
-        session.set_title("✳ Claude Code".to_string());
-        assert_eq!(session.info().title, "✳ Claude Code");
-        // Idempotent overwrite.
-        session.set_title("Worker 1".to_string());
-        assert_eq!(session.info().title, "Worker 1");
+        assert_eq!(session.activity_title(), None);
+        session.set_activity_title(Some("Fix Phase 5b round 11".to_string()));
+        assert_eq!(
+            session.activity_title().as_deref(),
+            Some("Fix Phase 5b round 11")
+        );
+        assert_eq!(
+            session.info().title,
+            "test",
+            "the display title is untouched"
+        );
+        session.set_activity_title(Some("   ".to_string()));
+        assert_eq!(session.activity_title(), None, "a blank title clears it");
     }
 
     // --- typed-input observer: line assembly + the write() funnel ----------
@@ -11631,6 +11745,14 @@ pub(crate) mod tests {
         fn close_pop_out_if_empty(&self, _terminal_id: &str, _code: Option<i32>) {
             self.calls.lock().unwrap().push("pop_out_close");
         }
+        fn relaunch_after_holder_loss(
+            &self,
+            _terminal_id: &str,
+            _reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+            _loss: crate::terminal::pane_io::HolderLoss,
+        ) {
+            self.calls.lock().unwrap().push("holder_relaunch");
+        }
     }
 
     /// A fixture session on `io`, under a unique id, with a coord id and a
@@ -11999,4 +12121,115 @@ pub(crate) mod tests {
     // The operator-input emitter through the real write funnels:
     // `terminal/session/tests/operator_input_funnel.rs`.
     mod operator_input_funnel;
+
+    // ---- operator-touch close signal (plan 2026-10-05-operator-touch-close-
+    // path, Phase 3, D4) — through the real write / submit_prompt funnel ----
+
+    fn open_touch_for(
+        session: &TerminalSession,
+        kind: &str,
+    ) -> crate::session::operator_touch_close::OpenTouch {
+        let sid = uuid::Uuid::new_v4();
+        crate::session::operator_touch_close::OpenTouch {
+            terminal_id: session.id().to_string(),
+            kind: kind.to_string(),
+            coord_session_id: sid,
+            idempotency_key: crate::session::operator_touch::idempotency_key(sid, kind, 60),
+            open_payload: crate::session::operator_touch::touch_payload(kind, sid, None, 60),
+            open_recorded_at: chrono::Utc::now(),
+            open_confirmed: true,
+            failed_close: None,
+            tenant_id: None,
+            reloaded: false,
+        }
+    }
+
+    /// Clicking into a pane (a focus report) is the emulator talking: it
+    /// closes nothing. The first REAL keystroke after it does.
+    #[test]
+    fn a_control_response_never_closes_an_operator_touch_but_the_next_keystroke_does() {
+        use crate::session::operator_touch_close::{
+            test_hook, CloseActorClass, OpenTouchStore, Resolution,
+        };
+        assert!(
+            crate::session::operator_touch::armed(),
+            "QONTINUI_OPERATOR_TOUCH_HOOK=0 is set in the test env — this test would be vacuous"
+        );
+        let session = LiveTestSession::new(Arc::new(Mutex::new(Vec::new())));
+        let store = Arc::new(OpenTouchStore::in_memory());
+        store
+            .remember(open_touch_for(
+                &session,
+                crate::session::operator_touch::KIND_IDLE_AT_PROMPT,
+            ))
+            .unwrap();
+
+        let ((), closed) = test_hook::with_store(store.clone(), || {
+            session
+                .write(b"\x1b[I", PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+            session
+                .write(&[], PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+        });
+        assert!(
+            closed.is_empty(),
+            "a focus report / empty write closed {closed:?}"
+        );
+        assert_eq!(store.snapshot().len(), 1);
+
+        let ((), closed) = test_hook::with_store(store.clone(), || {
+            session
+                .write(b"y", PtyWriteCaller::TauriTerminalWrite)
+                .expect("live fixture write");
+        });
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].resolution, Resolution::Answered);
+        assert_eq!(closed[0].actor_class, Some(CloseActorClass::Human));
+        assert!(store.snapshot().is_empty());
+    }
+
+    /// `submit_prompt` is the second funnel: an automated submit (which opens
+    /// no operator-input episode) still closes a permission prompt as
+    /// `self_resolved`, and an ambiguous-door submit answers it as `unknown`.
+    #[test]
+    fn submit_prompt_closes_an_operator_touch_with_the_doors_words() {
+        use crate::session::operator_touch_close::{
+            test_hook, CloseActorClass, OpenTouchStore, Resolution,
+        };
+        assert!(
+            crate::session::operator_touch::armed(),
+            "QONTINUI_OPERATOR_TOUCH_HOOK=0 is set in the test env — this test would be vacuous"
+        );
+        for (caller, resolution, class) in [
+            (
+                PtyWriteCaller::LoopingAgentNudge,
+                Resolution::SelfResolved,
+                CloseActorClass::None,
+            ),
+            (
+                PtyWriteCaller::HttpSubmitPrompt,
+                Resolution::Answered,
+                CloseActorClass::Unknown,
+            ),
+        ] {
+            let session = LiveTestSession::new(Arc::new(Mutex::new(Vec::new())));
+            let store = Arc::new(OpenTouchStore::in_memory());
+            store
+                .remember(open_touch_for(
+                    &session,
+                    crate::session::operator_touch::KIND_PERMISSION_PROMPT,
+                ))
+                .unwrap();
+            let tag = caller.to_string();
+            let ((), closed) = test_hook::with_store(store.clone(), || {
+                session
+                    .submit_prompt("go on", caller)
+                    .expect("live fixture submit");
+            });
+            assert_eq!(closed.len(), 1, "{tag}");
+            assert_eq!(closed[0].resolution, resolution, "{tag}");
+            assert_eq!(closed[0].actor_class, Some(class), "{tag}");
+        }
+    }
 }

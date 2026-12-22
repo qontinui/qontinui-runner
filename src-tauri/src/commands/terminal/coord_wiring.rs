@@ -142,7 +142,8 @@ use uuid::Uuid;
 
 use crate::session::pane_store::{PaneKey, PaneSessionStore, TerminalCoordBinding};
 use crate::session::{
-    Intent, NewSessionTenant, NewSessionTenantAnswer, SessionError, SessionKind, SessionRegistry,
+    Intent, NewSessionTenant, NewSessionTenantAnswer, ResumePin, SessionError, SessionKind,
+    SessionRegistry,
 };
 use crate::terminal::TerminalManager;
 
@@ -188,8 +189,10 @@ use crate::terminal::TerminalManager;
 /// blip affects the panes created during it. And because the session
 /// still exists locally, every later row it emits — heartbeat, state_change,
 /// output, closed — is pushed for the pane's life and answered 404 (coord has
-/// no such row). A re-decision path is a
-/// recorded follow-up.
+/// no such row) — until the re-decision path posts it: an `Undetermined`
+/// (never a `Refused`) fresh create is re-read in the background
+/// ([`spawn_tenant_redecision`]), and the first decided tenant re-posts the
+/// withheld `started` row under the same id.
 pub(crate) const TERMINAL_TENANT_BUDGET: Duration =
     crate::mcp::policy_tenant::SHELL_PANE_TENANT_BUDGET;
 
@@ -388,6 +391,155 @@ pub(crate) fn decide_terminal_tenant_blocking(
     }
 }
 
+/// When a withheld row's tenant is read again: after each delay in turn,
+/// counted from the previous read. About 50 minutes in all, then the pane
+/// keeps its tenant-less local session as before.
+pub(crate) const TENANT_REDECISION_BACKOFF: [Duration; 5] = [
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(240),
+    Duration::from_secs(900),
+    Duration::from_secs(1800),
+];
+
+/// The budget of each re-read: ten times the create's, because nobody waits on
+/// this one.
+pub(crate) const TENANT_REDECISION_BUDGET: Duration = Duration::from_secs(30);
+
+/// What one re-read of a withheld row's tenant tells the re-decision loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Redecision {
+    /// A tenant was decided: post the row under it.
+    Post(Uuid),
+    /// Still transient: read again after the next delay.
+    Retry,
+    /// A standing answer with no tenant (`Refused`, or the machine states
+    /// none): the row stays withheld, exactly as a create that decided it.
+    Stop,
+}
+
+/// Pure: the loop's move for one re-read's decision.
+pub(crate) fn redecision_step(decision: TerminalTenantDecision) -> Redecision {
+    match decision.decided {
+        Some(NewSessionTenant::Stated(t)) => Redecision::Post(t),
+        Some(NewSessionTenant::Undetermined) => Redecision::Retry,
+        // `None` is an undecided arm (single-bound now, no working dir): the
+        // create would have stamped the machine pin, which this path never
+        // substitutes for a withheld decision.
+        Some(NewSessionTenant::Refused | NewSessionTenant::Unstated) | None => Redecision::Stop,
+    }
+}
+
+/// The re-decision path for a row a create WITHHELD because its tenant was
+/// `Undetermined`: re-read the workspace's tenant on
+/// [`TENANT_REDECISION_BACKOFF`], each read bounded by
+/// [`TENANT_REDECISION_BUDGET`], and on the first decided tenant post the
+/// withheld `started` row under it
+/// ([`SessionRegistry::post_withheld_row_with_tenant`]). Stops on a standing
+/// answer, when the session closes (the registry then refuses the post), or
+/// when the delays run out. Off the create's critical path.
+pub(crate) fn spawn_tenant_redecision(
+    registry: &Arc<SessionRegistry>,
+    coord_id: Uuid,
+    working_dir: Option<String>,
+    door: &'static str,
+) {
+    // Weak: a re-decision waiting out its delays must not keep the registry alive.
+    let weak = Arc::downgrade(registry);
+    let task = async move {
+        for (attempt, delay) in TENANT_REDECISION_BACKOFF.iter().enumerate() {
+            tokio::time::sleep(*delay).await;
+            let Some(registry) = weak.upgrade() else {
+                return;
+            };
+            let live = registry
+                .describe_by_id(coord_id)
+                .is_ok_and(|d| !matches!(d.state, crate::session::SessionState::Closed));
+            if !live {
+                return;
+            }
+            // The whole read is bounded, the credential-store probe included:
+            // unlike the create, nothing here needs the probe to finish.
+            let decision = tokio::time::timeout(
+                TENANT_REDECISION_BUDGET,
+                decide_terminal_tenant_with(
+                    None,
+                    working_dir.as_deref(),
+                    crate::mcp::policy_tenant::device_multi_bound(),
+                    live_workspace_read,
+                    TENANT_REDECISION_BUDGET,
+                ),
+            )
+            .await
+            .unwrap_or(TerminalTenantDecision::decided(
+                NewSessionTenant::Undetermined,
+                "timeout",
+                None,
+            ));
+            match redecision_step(decision) {
+                Redecision::Retry => continue,
+                Redecision::Stop => {
+                    info!(
+                        coord_session = %coord_id,
+                        door,
+                        attempt = attempt + 1,
+                        tenant_tier = decision.tier,
+                        "terminal create: the withheld row's tenant re-read as a standing \
+                         no-tenant answer — the row stays withheld"
+                    );
+                    return;
+                }
+                Redecision::Post(tenant) => {
+                    match registry.post_withheld_row_with_tenant(coord_id, tenant) {
+                        Ok(true) => info!(
+                            coord_session = %coord_id,
+                            door,
+                            attempt = attempt + 1,
+                            %tenant,
+                            tenant_tier = decision.tier,
+                            "terminal create: the withheld row's tenant was re-decided — its \
+                             started row is re-posted under it"
+                        ),
+                        Ok(false) => info!(
+                            coord_session = %coord_id,
+                            door,
+                            attempt = attempt + 1,
+                            %tenant,
+                            tenant_tier = decision.tier,
+                            "terminal create: the withheld row's tenant was re-decided, but the \
+                             session closed or already carries a tenant — nothing re-posted"
+                        ),
+                        Err(e) => warn!(
+                            coord_session = %coord_id,
+                            door,
+                            error = %e,
+                            "terminal create: the withheld row's tenant was re-decided but the \
+                             started row could not be queued"
+                        ),
+                    }
+                    return;
+                }
+            }
+        }
+        warn!(
+            coord_session = %coord_id,
+            door,
+            "terminal create: the withheld row's tenant stayed undetermined through every \
+             re-read — the pane keeps no coord row"
+        );
+    };
+    // Off a tokio worker (a synchronous door), Tauri's runtime carries it, as
+    // `decide_terminal_tenant_blocking` falls back to.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(task);
+        }
+        Err(_) => {
+            tauri::async_runtime::spawn(task);
+        }
+    }
+}
+
 /// How a freshly created pane gets its coord session row.
 pub(crate) enum CoordRegistration {
     /// The Tauri command's pane identity: RESUME the coord row persisted for
@@ -510,6 +662,11 @@ pub(crate) struct WiredRow {
     pub(crate) id: Uuid,
     pub(crate) closed: bool,
     pub(crate) withheld: bool,
+    /// A withheld row whose decision was the TRANSIENT `Undetermined` (a
+    /// timeout, an unsettled repo, a door that could not wait), not a
+    /// standing refusal: the create door re-decides it in the background
+    /// ([`spawn_tenant_redecision`]) and posts the row once a tenant reads.
+    pub(crate) redecide: bool,
 }
 
 /// [`wire_coord_session`] under a tenant decision, with an optional
@@ -629,10 +786,16 @@ pub(crate) async fn wire_coord_session_decided(
             };
             match persisted {
                 // R2 — RESUME the pane's prior coord row: PATCH the EXISTING
-                // row (state=active + heartbeat, re-keyed to the current pin)
-                // so a runner restart no longer orphans it and mints a
-                // duplicate. A persisted-but-GC'd row falls back to a fresh
-                // register inside `resume_external`.
+                // row (state=active + heartbeat) so a runner restart no longer
+                // orphans it and mints a duplicate. A persisted-but-GC'd row
+                // falls back to a fresh register inside `resume_external`.
+                //
+                // The pin is UNCONFIRMED: this pane was spawned a moment ago
+                // and no harness runs in it yet. A restore types `claude
+                // --resume <id>` into it, and that harness keeps `<id>` — so
+                // the resumed row is NOT re-keyed to the pin (it would bind a
+                // phantom); the hook / provider registry / rung 2 re-key it
+                // to the id the harness actually runs.
                 Some(prior_id) => {
                     use tracing::Instrument;
                     resume_of = Some(prior_id);
@@ -640,7 +803,7 @@ pub(crate) async fn wire_coord_session_decided(
                         .resume_external_decided(
                             prior_id,
                             intent,
-                            pinned_session_id,
+                            pinned_session_id.map(ResumePin::Unconfirmed),
                             decided_tenant,
                         )
                         .instrument(tracing::debug_span!(
@@ -842,6 +1005,8 @@ pub(crate) async fn wire_coord_session_decided(
         // An Undetermined RESUME reuses a persisted id coord may still have; only
         // a fresh create's row is one coord will never hold.
         withheld: withheld && resume_of != Some(coord_id),
+        redecide: decided_tenant == Some(NewSessionTenant::Undetermined)
+            && resume_of != Some(coord_id),
     })
 }
 
@@ -1287,6 +1452,11 @@ pub(crate) async fn finish_terminal_create(
     }
     let coord_session_id = wired.map(|row| row.id);
     let withheld = wired.is_some_and(|row| row.withheld);
+    if let (Some(row), Some(registry)) = (wired, registry) {
+        if row.redecide {
+            spawn_tenant_redecision(registry, row.id, working_dir.clone(), door);
+        }
+    }
 
     if let Some(app_handle) = app_handle {
         let handle = app_handle.clone();
@@ -2433,6 +2603,41 @@ mod terminal_tenant_decision_tests {
                 repo_settled: Some(false),
             }
         );
+    }
+
+    /// The re-decision loop posts only a decided tenant, retries only the
+    /// transient answer, and stops on every standing or undecided one, so it
+    /// never substitutes the machine pin for a withheld decision.
+    #[test]
+    fn redecision_step_posts_a_stated_tenant_and_retries_only_undetermined() {
+        let t = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
+        let d = |decided| TerminalTenantDecision {
+            decided,
+            tier: "repo",
+            repo_settled: Some(true),
+        };
+        assert_eq!(
+            redecision_step(d(Some(NewSessionTenant::Stated(t)))),
+            Redecision::Post(t)
+        );
+        assert_eq!(
+            redecision_step(d(Some(NewSessionTenant::Undetermined))),
+            Redecision::Retry
+        );
+        assert_eq!(
+            redecision_step(d(Some(NewSessionTenant::Refused))),
+            Redecision::Stop
+        );
+        assert_eq!(
+            redecision_step(d(Some(NewSessionTenant::Unstated))),
+            Redecision::Stop
+        );
+        assert_eq!(redecision_step(d(None)), Redecision::Stop);
+        // Bounded: the delays sum to under an hour, and each re-read waits
+        // longer than the create's own budget.
+        let total: Duration = TENANT_REDECISION_BACKOFF.iter().sum();
+        assert!(total < Duration::from_secs(3600));
+        assert!(TENANT_REDECISION_BUDGET > TERMINAL_TENANT_BUDGET);
     }
 
     /// A decision that outlasts the budget is `Undetermined` — never the pin —

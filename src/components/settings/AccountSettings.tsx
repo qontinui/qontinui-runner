@@ -374,7 +374,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
       <div className="p-4">
         <SectionHeader
           title="Qontinui Account"
-          description="Sign in to enable cloud sync and remote runner dispatch."
+          description="Sign in to enable coord sync and remote runner dispatch."
           icon={<UserCircle2 />}
         />
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -392,7 +392,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
         description={
           isTier2
             ? "This runner is signed in to a Qontinui account (Tier 2)."
-            : "Sign in to enable cloud sync, remote runner dispatch, and qontinui-web integration."
+            : "Sign in to enable coord sync, remote runner dispatch, and qontinui-web integration."
         }
         icon={<UserCircle2 />}
       />

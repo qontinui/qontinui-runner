@@ -216,6 +216,120 @@ pub struct SessionOpenRequest {
     /// The session working dir, if the hook reports it.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// The launch argv the identity shim exported (`QONTINUI_LAUNCH_ARGV`),
+    /// when the hook carries it (plan
+    /// `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+    /// Phase 6). It rides THIS loopback body and never the PTY (review r1,
+    /// H1). It is consumed, never stored: only the relaunch flags derived
+    /// from it are persisted ([`apply_launch_argv`]). Its `Debug` is redacted.
+    ///
+    /// ABSENT (`None`) and `null` (`Some(LaunchArgvBody(Null))`) are
+    /// different reports (review r3, R1): the identity shim's early POST
+    /// omits the key, and leaves the flag slot for the hook's POST; the hook
+    /// ALWAYS sends it, `null` when it has none, which closes the slot.
+    #[serde(default, deserialize_with = "present_argv")]
+    pub argv: Option<LaunchArgvBody>,
+}
+
+/// A launch argv in a request body. Deserialized as the raw JSON value, and
+/// `Debug`-printed as a placeholder: an argv can hold an initial prompt or an
+/// inline secret, so a `{:?}` of a request must never print it.
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+pub struct LaunchArgvBody(pub serde_json::Value);
+
+/// `argv` when the key is PRESENT — `null` included, as
+/// `Some(LaunchArgvBody(Null))`. An absent key is `None` (`#[serde(default)]`).
+fn present_argv<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<LaunchArgvBody>, D::Error> {
+    <serde_json::Value as serde::Deserialize>::deserialize(d).map(|v| Some(LaunchArgvBody(v)))
+}
+
+impl std::fmt::Debug for LaunchArgvBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<launch argv redacted>")
+    }
+}
+
+/// Derive and persist the relaunch flags for the session a
+/// `/control/session-open` confirmed, from the launch argv its body carried
+/// (plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+/// Phase 6). Only the derived [`crate::session::resume_argv::ResumeFlags`] are
+/// written, and only under `SessionLifecycleStore::set_resume_flags`'s rules
+/// (startup only, first write wins, the reporting terminal's open record). A
+/// refusal is logged at warn naming a flag, never a value; nothing here logs
+/// the argv.
+fn apply_launch_argv(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    req: &SessionOpenRequest,
+) {
+    use crate::session::resume_argv::{derive_resume_flags, parse_argv_value, ResumeFlags};
+    let Some(body) = req.argv.as_ref() else {
+        // No argv: a non-startup first report still CLOSES the slot, so a
+        // later spoofed startup cannot fill it (review r2, N4).
+        let outcome =
+            store.close_resume_flags(&req.session_id, &req.terminal_id, req.source.as_deref());
+        info!(
+            terminal_id = %req.terminal_id,
+            session_id = %req.session_id,
+            ?outcome,
+            "control/session-open: relaunch flags (no argv in the report)"
+        );
+        return;
+    };
+    if body.0.is_null() {
+        // The hook reported no argv (no identity shim in the chain): close the
+        // slot, so a later spoofed report cannot fill it (review r3, R1).
+        let outcome = store.set_resume_flags(
+            &req.session_id,
+            &req.terminal_id,
+            req.source.as_deref(),
+            ResumeFlags::Refused {
+                reason: crate::session::resume_argv::NO_ARGV_REPORTED.to_string(),
+            },
+        );
+        info!(
+            terminal_id = %req.terminal_id,
+            session_id = %req.session_id,
+            ?outcome,
+            "control/session-open: relaunch flags (the hook reported no argv)"
+        );
+        return;
+    }
+    let Some(argv) = parse_argv_value(&body.0) else {
+        warn!(
+            terminal_id = %req.terminal_id,
+            session_id = %req.session_id,
+            "control/session-open: the launch argv is not a bounded array of strings — no \
+             relaunch flags derived (a relaunch uses the default resume command)"
+        );
+        return;
+    };
+    let Some(flags) = derive_resume_flags(&argv, &req.session_id, req.cwd.as_deref()) else {
+        return;
+    };
+    if let ResumeFlags::Refused { reason } = &flags {
+        warn!(
+            terminal_id = %req.terminal_id,
+            session_id = %req.session_id,
+            refusal = %reason,
+            "control/session-open: the launch argv cannot be replayed — a relaunch will use the \
+             default resume command, its extra flags dropped"
+        );
+    }
+    let outcome = store.set_resume_flags(
+        &req.session_id,
+        &req.terminal_id,
+        req.source.as_deref(),
+        flags,
+    );
+    info!(
+        terminal_id = %req.terminal_id,
+        session_id = %req.session_id,
+        ?outcome,
+        "control/session-open: relaunch flags"
+    );
 }
 
 /// Why a `POST /control/session-open` body must be refused, or `None` to accept.
@@ -1258,12 +1372,36 @@ fn normalize_msys_cwd(cwd: &str) -> String {
 /// row opened before the pane was moved, or created with no prior at all,
 /// otherwise names a page the pane is not on (`/sessions/history` disagreeing
 /// with `/terminals`). `None` (no live pane known) keeps the inheritance above.
-fn record_session_open_into(
+pub(crate) fn record_session_open_into(
     store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
     req: &SessionOpenRequest,
     provider: &str,
     live_page: Option<&str>,
 ) {
+    record_session_open(store, req, provider, live_page, None);
+}
+
+/// The ONE write of "the provider runs `req.session_id` on `req.terminal_id`
+/// now", shared by the SessionStart hook route ([`record_session_open_into`],
+/// `guard` `None`: unconditional) and the reconcile tick's resume adoption
+/// (`session::reconcile::resume_adoption`, `guard` `Some`: the write lands only
+/// while the terminal's ranked open row and the target's own row are what the
+/// tick decided against). Sharing it is what keeps the two from diverging on
+/// layout inheritance, the account, the confirmation, the stamp or the name.
+///
+/// Returns the record as written, or `None` when the guard no longer held (or
+/// the store was unreadable) and NOTHING was written. Everything after the
+/// durable write (page follow, `/clear` predecessor, name stamp, the restored
+/// continuation's generation) runs only on a write that landed.
+pub(crate) fn record_session_open(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    req: &SessionOpenRequest,
+    provider: &str,
+    live_page: Option<&str>,
+    guard: Option<&crate::session::session_lifecycle_store::AdoptionGuard>,
+) -> Option<crate::session::session_lifecycle_store::TerminalSessionRecord> {
+    use crate::session::session_lifecycle_store::OpenConfirmed;
+
     let existing = store.get(&req.session_id);
     // The most recent OTHER session open on this terminal, read before
     // `record_open` below can supersede it. Deterministic, not a first match:
@@ -1277,30 +1415,50 @@ fn record_session_open_into(
         .is_none()
         .then(|| terminal_latest.clone())
         .flatten();
-    let (page_id, zone_index, working_dir, title) =
-        match existing.as_ref().or(terminal_prior.as_ref()) {
-            Some(prior) => (
-                prior.page_id.clone(),
-                prior.zone_index,
-                prior.working_dir.clone().unwrap_or_default(),
-                prior.title.clone().unwrap_or_else(|| provider.to_string()),
-            ),
-            None => {
-                let raw_cwd = req.cwd.clone().unwrap_or_default();
-                #[cfg(windows)]
-                let working_dir = normalize_msys_cwd(&raw_cwd);
-                #[cfg(not(windows))]
-                let working_dir = raw_cwd;
-                let title = req
-                    .cwd
-                    .as_deref()
-                    .and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(provider)
-                    .to_string();
-                ("default".to_string(), 0, working_dir, title)
-            }
-        };
+    // The hook inherits from the session's own record first (it may have been
+    // written by the spawn seam or the frontend with the truthful layout). An
+    // ADOPTION (`guard` set) inherits from the pane's own ranked row first: the
+    // adopted id may be an older record from another page or zone, and the
+    // pane is the authority on where it sits now.
+    let layout_prior = if guard.is_some() {
+        terminal_latest.as_ref().or(existing.as_ref())
+    } else {
+        existing.as_ref().or(terminal_prior.as_ref())
+    };
+    let (page_id, zone_index, working_dir, title) = match layout_prior {
+        Some(prior) => (
+            prior.page_id.clone(),
+            prior.zone_index,
+            prior.working_dir.clone().unwrap_or_default(),
+            prior.title.clone().unwrap_or_else(|| provider.to_string()),
+        ),
+        None => {
+            let raw_cwd = req.cwd.clone().unwrap_or_default();
+            #[cfg(windows)]
+            let working_dir = normalize_msys_cwd(&raw_cwd);
+            #[cfg(not(windows))]
+            let working_dir = raw_cwd;
+            let title = req
+                .cwd
+                .as_deref()
+                .and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(provider)
+                .to_string();
+            ("default".to_string(), 0, working_dir, title)
+        }
+    };
+    // An ADOPTION of an id that already has a record keeps that record's own
+    // `working_dir` and title: the working dir is the transcript key (the
+    // project folder the conversation lives under), and the pane's startup
+    // row may sit in another worktree. Only the layout follows the pane.
+    let (working_dir, title) = match (guard.is_some(), existing.as_ref()) {
+        (true, Some(ex)) if ex.working_dir.as_deref().is_some_and(|w| !w.is_empty()) => (
+            ex.working_dir.clone().unwrap_or_default(),
+            ex.title.clone().unwrap_or(title),
+        ),
+        _ => (working_dir, title),
+    };
     let page_id = live_page.map(str::to_string).unwrap_or(page_id);
     // config_dir: the hook DOES know the real account (CLAUDE_CONFIG_DIR) —
     // take it when present, but never erase a known one with None. The terminal
@@ -1314,8 +1472,16 @@ fn record_session_open_into(
         .clone()
         .or_else(|| existing.as_ref().and_then(|r| r.config_dir.clone()))
         .or_else(|| terminal_prior.as_ref().and_then(|r| r.config_dir.clone()));
-    crate::commands::terminal::record_pinned_session_open(
-        store,
+    // The record is the one the spawn path writes (authoritative, unconfirmed,
+    // account stamped from `config_dir`). Opening it, confirming it and
+    // stamping it as the process now running in the terminal are ONE store
+    // write: this route is hit ONLY by a provider's SessionStart hook (or, for
+    // the tick, backed by the provider's own pid file), which is the observable
+    // proof a REAL provider session runs in this terminal — so the record is
+    // confirmed, and a plain shell that never ran a provider (never hooked,
+    // never read) stays provisional and is not `--resume`d as a phantom. The
+    // stamp is the order `latest_open_on_terminal` ranks by.
+    let record = crate::commands::terminal::pinned_session_record(
         req.session_id.clone(),
         req.terminal_id.clone(),
         config_dir,
@@ -1326,25 +1492,19 @@ fn record_session_open_into(
         provider.to_string(),
         None,
     );
+    let written = match store.record_open_confirmed(record, guard) {
+        OpenConfirmed::Written(rec) => *rec,
+        OpenConfirmed::Stale | OpenConfirmed::Unavailable => return None,
+    };
+    // A restored gated continuation re-recorded here belongs to this boot's
+    // generation now (plan 2026-10-03 D3); a no-op for any other record.
+    crate::commands::terminal::adopt_restored_continuation(store, &req.session_id);
     // Every OTHER open row on this pane follows it too (a session resumed into
     // a pane pinned to another id keeps both rows open) — the same move the
     // boot-restore rebind makes, so no row on the pane names a stale page.
     if let Some(live_page) = live_page {
         store.update_page_by_terminal(&req.terminal_id, live_page);
     }
-    // CONFIRM the record (session-restore-redesign Phase 2 coordinator
-    // refinement). This route is hit ONLY by a provider's SessionStart hook,
-    // which fires only when a REAL provider session actually started in this
-    // terminal — so a POST here is the observable proof that flips the
-    // (provisional, spawn-time) record to confirmed. The spawn-time writer in
-    // `apply_identity_seam` leaves it provisional; a plain shell that never runs
-    // a provider therefore never gets a hook and stays provisional, so Phase 4's
-    // restore classifier won't try to `--resume` a phantom shell "session".
-    store.confirm_session(&req.session_id);
-    // This id's process is now the one running in the terminal — the order
-    // `latest_open_on_terminal` ranks by. Stamped AFTER `terminal_latest` was
-    // read (which excludes this id anyway).
-    store.note_session_start_hook(&req.session_id);
 
     // ADOPTION marker. `source: "clear"` is the provider reporting that
     // `/clear` minted a NEW harness id inside the process already running on
@@ -1385,6 +1545,11 @@ fn record_session_open_into(
     {
         store.update_identity(&req.session_id, &live.identity_update());
     }
+
+    // Phase 6: the relaunch flags, derived from the launch argv the body
+    // carried — AFTER the record above exists and is bound to this terminal.
+    apply_launch_argv(store, req);
+    Some(written)
 }
 
 /// `POST /install-effects/run`.
@@ -2381,6 +2546,7 @@ mod tests {
 
     fn session_open_req(terminal_id: &str, session_id: &str) -> SessionOpenRequest {
         SessionOpenRequest {
+            argv: None,
             terminal_id: terminal_id.to_string(),
             session_id: session_id.to_string(),
             source: Some("startup".to_string()),
@@ -2507,6 +2673,7 @@ mod tests {
         confirmed: bool,
     ) -> crate::session::session_lifecycle_store::TerminalSessionRecord {
         crate::session::session_lifecycle_store::TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: id.to_string(),
             config_dir: None,
             working_dir: Some("D:/qontinui-root".to_string()),
@@ -2548,6 +2715,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -2975,6 +3143,7 @@ mod tests {
         let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
 
         let req = SessionOpenRequest {
+            argv: None,
             terminal_id: "term-77".to_string(),
             session_id: "sess-deadbeef".to_string(),
             source: Some("startup".to_string()),
@@ -3018,6 +3187,148 @@ mod tests {
         );
     }
 
+    /// Plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`
+    /// Phase 6 (review r1, H1): the launch argv rides the session-open BODY,
+    /// and only the relaunch flags derived from it are persisted — never the
+    /// prompt, a dropped flag's value, or the raw argv; a later report cannot
+    /// swap the flags; the request's `Debug` never prints the argv.
+    #[test]
+    fn session_open_persists_only_derived_relaunch_flags_from_the_body_argv() {
+        use crate::session::resume_argv::ResumeFlags;
+        use crate::session::session_lifecycle_store::SessionLifecycleStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        // An absolute launch directory on the OS running the test: the
+        // relative `--add-dir` resolves against it (a Unix path is not
+        // absolute on Windows, which has no drive in it).
+        let cwd = if cfg!(windows) {
+            "C:/op/proj"
+        } else {
+            "/home/op/proj"
+        };
+        let body = serde_json::json!({
+            "terminal_id": "term-9",
+            "session_id": "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+            "source": "startup",
+            "cwd": cwd,
+            "argv": [
+                "PROMPT-TEXT summarize the repo",
+                "--model",
+                "opus",
+                "--settings",
+                "{\"env\":{\"KEY\":\"sk-SECRET\"}}",
+                "--add-dir",
+                "lib"
+            ],
+        });
+        let req: SessionOpenRequest = serde_json::from_value(body).unwrap();
+        assert!(
+            !format!("{req:?}").contains("SECRET"),
+            "Debug never prints the argv: {req:?}"
+        );
+        record_session_open_into(&store, &req, "claude", None);
+        let rec = store.get("0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0").unwrap();
+        assert_eq!(
+            rec.resume_flags,
+            Some(ResumeFlags::Replay {
+                flags: [
+                    "--model".to_string(),
+                    "opus".to_string(),
+                    "--add-dir".to_string(),
+                    format!("{cwd}/lib"),
+                ]
+                .to_vec()
+            })
+        );
+        drop(store);
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default()
+            + &std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+                .collect::<String>();
+        for leaked in ["SECRET", "PROMPT-TEXT", "--settings"] {
+            assert!(!on_disk.contains(leaked), "{leaked} reached disk");
+        }
+
+        // A later (non-startup) report on the same session cannot swap them.
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        let mut later: SessionOpenRequest = serde_json::from_value(serde_json::json!({
+            "terminal_id": "term-9",
+            "session_id": "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+            "source": "startup",
+            "argv": ["--ide"],
+        }))
+        .unwrap();
+        record_session_open_into(&store, &later, "claude", None);
+        later.source = Some("resume".into());
+        record_session_open_into(&store, &later, "claude", None);
+        assert_eq!(
+            store
+                .get("0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0")
+                .unwrap()
+                .resume_flags
+                .map(|f| matches!(f, ResumeFlags::Replay { ref flags } if flags[0] == "--model")),
+            Some(true),
+            "first write wins"
+        );
+    }
+
+    /// Review r3, R1: the hook's `"argv": null` CLOSES the flag slot; the
+    /// identity shim's early POST, which omits the key, leaves it open for the
+    /// hook's report that follows.
+    #[test]
+    fn session_open_tells_an_absent_argv_from_a_null_one() {
+        use crate::session::resume_argv::{ResumeFlags, NO_ARGV_REPORTED};
+        use crate::session::session_lifecycle_store::SessionLifecycleStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let req = |argv: Option<serde_json::Value>| -> SessionOpenRequest {
+            let mut body = serde_json::json!({
+                "terminal_id": "term-r1",
+                "session_id": sid,
+                "source": "startup",
+            });
+            if let Some(a) = argv {
+                body["argv"] = a;
+            }
+            serde_json::from_value(body).unwrap()
+        };
+
+        // The shim's early POST: no key → the slot stays open.
+        let early = req(None);
+        assert!(early.argv.is_none());
+        record_session_open_into(&store, &early, "claude", None);
+        assert_eq!(store.get(sid).unwrap().resume_flags, None);
+
+        // The hook with no argv: explicit null → closed.
+        let hook = req(Some(serde_json::Value::Null));
+        assert!(hook.argv.as_ref().is_some_and(|a| a.0.is_null()));
+        record_session_open_into(&store, &hook, "claude", None);
+        assert_eq!(
+            store.get(sid).unwrap().resume_flags,
+            Some(ResumeFlags::Refused {
+                reason: NO_ARGV_REPORTED.into()
+            })
+        );
+        // A later report with flags cannot fill it.
+        record_session_open_into(
+            &store,
+            &req(Some(serde_json::json!(["--ide"]))),
+            "claude",
+            None,
+        );
+        assert_eq!(
+            store.get(sid).unwrap().resume_flags,
+            Some(ResumeFlags::Refused {
+                reason: NO_ARGV_REPORTED.into()
+            })
+        );
+    }
+
     /// The hook is a confirmation signal, not a layout authority: confirming an
     /// EXISTING record must preserve its page/zone/cwd/title (the hook runs
     /// under bash — "default" page + MSYS cwd — and clobbering these stranded
@@ -3033,6 +3344,7 @@ mod tests {
 
         // A binder/frontend-written record with REAL layout fields.
         store.record_open(TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: "sess-1".to_string(),
             config_dir: Some("C:\\claude\\.claude-gmail".to_string()),
             working_dir: Some("D:\\qontinui-root".to_string()),
@@ -3074,10 +3386,12 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         });
 
         // The confirming hook fires with bash-flavored context.
         let req = SessionOpenRequest {
+            argv: None,
             terminal_id: "term-1".to_string(),
             session_id: "sess-1".to_string(),
             source: Some("startup".to_string()),
@@ -3123,6 +3437,7 @@ mod tests {
         let config = dir.path().join("cfg").to_string_lossy().into_owned();
         let open = |id: &str, term: &str, source: Option<&str>| {
             let req = SessionOpenRequest {
+                argv: None,
                 terminal_id: term.to_string(),
                 session_id: id.to_string(),
                 source: source.map(str::to_string),
@@ -3182,6 +3497,7 @@ mod tests {
             let config = dir.path().join("cfg").to_string_lossy().into_owned();
             let hook = |id: &str, source: &str| {
                 let req = SessionOpenRequest {
+                    argv: None,
                     terminal_id: "term-pane".to_string(),
                     session_id: id.to_string(),
                     source: Some(source.to_string()),
@@ -3243,6 +3559,7 @@ mod tests {
             let config = dir.path().join("cfg").to_string_lossy().into_owned();
             let seed = |id: &str, terminal: &str, confirmed_at: i64| {
                 store.record_open(TerminalSessionRecord {
+                    resume_flags: None,
                     claude_session_id: id.to_string(),
                     config_dir: Some(config.clone()),
                     working_dir: None,
@@ -3284,10 +3601,12 @@ mod tests {
                     gate_id: None,
                     gate_consuming_device_id: None,
                     gate_bound_boot_ms: None,
+                    gate_dispatched_at: None,
                 });
             };
             let hook = |id: &str, source: &str| {
                 let req = SessionOpenRequest {
+                    argv: None,
                     terminal_id: "term-pane".to_string(),
                     session_id: id.to_string(),
                     source: Some(source.to_string()),
@@ -3346,6 +3665,7 @@ mod tests {
 
         // The runner's spawn-time PREDICTION, on the real page/zone.
         store.record_open(TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: "predicted-id".to_string(),
             config_dir: Some("C:\\claude\\.claude-gmail".to_string()),
             working_dir: Some("D:\\qontinui-root".to_string()),
@@ -3387,10 +3707,12 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         });
 
         // The provider reports a DIFFERENT id about itself, from bash.
         let req = SessionOpenRequest {
+            argv: None,
             terminal_id: "term-1".to_string(),
             session_id: "provider-adopted-id".to_string(),
             source: Some("startup".to_string()),
@@ -3440,6 +3762,7 @@ mod tests {
 
         // A record on a DIFFERENT terminal — must not be borrowed from.
         store.record_open(TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: "elsewhere".to_string(),
             config_dir: None,
             working_dir: Some("D:\\other".to_string()),
@@ -3481,9 +3804,11 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         });
 
         let req = SessionOpenRequest {
+            argv: None,
             terminal_id: "term-fresh".to_string(),
             session_id: "fresh-id".to_string(),
             source: Some("startup".to_string()),
@@ -3532,6 +3857,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
         let req = SessionOpenRequest {
+            argv: None,
             terminal_id: "t".to_string(),
             session_id: "s".to_string(),
             source: None,

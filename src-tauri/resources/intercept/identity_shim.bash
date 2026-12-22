@@ -23,8 +23,9 @@
 #     the user sees byte-identical output + exit code.
 #   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 already set -> pure
 #     passthrough (a nested invocation, e.g. a subagent, must not re-pin).
-#   * DON'T DOUBLE-PIN: if the user already passed --session-id/--resume (or the
-#     resume subcommand), do NOT append our id — their explicit choice wins.
+#   * DON'T DOUBLE-PIN: if the user already passed --session-id/--resume/
+#     --continue, do NOT append our id — their explicit choice wins. (A bare
+#     `resume` is a prompt: Claude Code has no `resume` subcommand.)
 #   * BOUNDED RESOLVE WAIT: a real tool that is momentarily ABSENT, or is
 #     npm's placeholder stub (mid-reinstall), or resolved but changed under
 #     ~3 s ago (whole seconds; see the SETTLE check -- an install still
@@ -286,9 +287,13 @@ resolve_real_waiting() {
 # Only a TOP-LEVEL invocation posts. A nested `claude` (a subagent's, under an
 # INHERITED guard) must never mark its parent's pane, which may be running
 # fine. SHIM_NESTED is captured once, below, before anything here can run.
+# Nor does a non-session invocation (`claude --version`, SHIM_NON_SESSION, set
+# where it is detected): it launches no session, so it must not close the
+# pane's session row `launch-failed`, as the exe's passthrough does not.
 # ---------------------------------------------------------------------------
 notify_launch_failure() {
   [ "${SHIM_NESTED:-}" = "1" ] && return 0
+  [ "${SHIM_NON_SESSION:-}" = "1" ] && return 0
   local port="${QONTINUI_INSTALL_INTERCEPT_PORT:-}"
   [ -z "$port" ] && return 0
   command -v curl >/dev/null 2>&1 || return 0
@@ -342,6 +347,12 @@ report_unresolved() {
 # function it calls, so inside exec_with_retry the guard reads 1 even for a
 # top-level invocation. Both launch-failure call sites gate on this instead.
 SHIM_NESTED="${QONTINUI_INSTALL_INTERCEPT_GUARD:-}"
+# Set to 1 only where a non-session invocation is detected, below. Cleared
+# here, before anything can reach notify_launch_failure (report_unresolved and
+# exec_with_retry, both through exec_real below, the guard passthrough's
+# included), so a value exported by the caller cannot silence a real launch
+# failure.
+SHIM_NON_SESSION=
 
 REAL="$(resolve_real_waiting || true)"
 
@@ -401,11 +412,171 @@ exec_real() {
 }
 
 # Recursion guard: a nested invocation is a pure passthrough — never re-pin.
+# It also must not inherit its PARENT's launch argv (below): its own
+# SessionStart hook would otherwise report the parent's flags under the nested
+# session's id.
 if [ "${QONTINUI_INSTALL_INTERCEPT_GUARD:-}" = "1" ]; then
+  unset QONTINUI_LAUNCH_ARGV
   exec_real "$@"
 fi
 
 PINNED="${QONTINUI_PINNED_SESSION_ID:-}"
+
+# ---------------------------------------------------------------------------
+# Launch flags for a tier-2 relaunch (plan
+# 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions, Phase 6 /
+# D11). For TOOL=claude, export in QONTINUI_LAUNCH_ARGV — as a JSON array —
+# ONLY the replay-allowlisted flags this launch received, with their values:
+# never the initial prompt, never any other flag, never another flag's value
+# (review r2, N1). Every child of claude inherits this variable (its Bash-tool
+# shells, hooks, MCP servers), so an `env` in a tool would print it; an inline
+# `--settings` / `--mcp-config` JSON with a credential must never be in it.
+# The runner-bundled SessionStart hook sends it in the body of its LOOPBACK
+# POST /control/session-open (never over the PTY), and the runner re-derives
+# and persists only the relaunch flags from it — it stays the authority
+# (`session::resume_argv`), and refuses what it must.
+#
+# The allowlist below is a COPY of the runner's (`resume_argv::
+# REPLAY_ALLOWLIST_*`), pinned equal to it by the runner's test
+# `the_shim_allowlists_match_the_runners`. Two markers carry what the runner
+# must refuse without carrying the token itself: print mode exports
+# `--print`, and a combined short flag (`-pc`, `-rID`) exports `-??`.
+#
+# Every value is JSON-escaped into printable ASCII: control characters AND
+# every non-ASCII character become `\uXXXX` (UTF-16 surrogate pairs above
+# U+FFFF; a byte that is not valid UTF-8 becomes U+FFFD), so C1 controls such
+# as U+009C cannot survive. Fail-open: past 4 KiB the encoding stops at once
+# and nothing is exported; a relaunch then uses the default resume command.
+QS_REPLAY_ONE=" --model --fallback-model --permission-mode "
+QS_REPLAY_MANY=" --add-dir "
+QS_REPLAY_OPTIONAL=" --debug "
+QS_REPLAY_BOOL=" --verbose --ide --chrome --no-chrome "
+QS_ARGV_MAX=4096
+
+# Append `$1`, JSON-escaped, to QS_OUT (with a comma when it is not the first
+# element). Returns 1 — leaving QS_OUT unusable — as soon as QS_OUT passes
+# QS_ARGV_MAX bytes, so a huge value is never escaped in full.
+qs_json_push() {
+  # C locale: every comparison below is on BYTES (`'$c` yields a byte value,
+  # `${#s}` a byte count), whatever the operator's locale.
+  local LC_ALL=C
+  local s="$1" i=0 n b c cp need k u
+  [ "$QS_OUT" = "[" ] || QS_OUT+=","
+  QS_OUT+='"'
+  # Fast path: printable ASCII with no quote or backslash needs no escaping.
+  if [[ $s != *[^\ -~]* && $s != *[\"\\]* ]]; then
+    QS_OUT+="$s\""
+    [ "${#QS_OUT}" -le "$QS_ARGV_MAX" ]
+    return
+  fi
+  n=${#s}
+  while [ "$i" -lt "$n" ]; do
+    [ "${#QS_OUT}" -le "$QS_ARGV_MAX" ] || return 1
+    c="${s:i:1}"
+    printf -v b '%d' "'$c"
+    (( b < 0 )) && b=$((b + 256))
+    i=$((i + 1))
+    if (( b == 34 )); then
+      QS_OUT+='\"'
+    elif (( b == 92 )); then
+      QS_OUT+='\\'
+    elif (( b >= 32 && b < 127 )); then
+      QS_OUT+="$c"
+    elif (( b < 128 )); then
+      printf -v u '\\u%04x' "$b"
+      QS_OUT+="$u"
+    else
+      if (( b >= 0xC2 && b <= 0xDF )); then
+        need=1; cp=$((b & 0x1F))
+      elif (( b >= 0xE0 && b <= 0xEF )); then
+        need=2; cp=$((b & 0x0F))
+      elif (( b >= 0xF0 && b <= 0xF4 )); then
+        need=3; cp=$((b & 0x07))
+      else
+        need=0; cp=$((0xFFFD))
+      fi
+      k=0
+      while (( k < need )); do
+        if (( i >= n )); then cp=$((0xFFFD)); break; fi
+        c="${s:i:1}"
+        printf -v b '%d' "'$c"
+        (( b < 0 )) && b=$((b + 256))
+        if (( b < 0x80 || b > 0xBF )); then cp=$((0xFFFD)); break; fi
+        cp=$(( (cp << 6) | (b & 0x3F) ))
+        i=$((i + 1))
+        k=$((k + 1))
+      done
+      if (( cp >= 0x10000 )); then
+        cp=$((cp - 0x10000))
+        printf -v u '\\u%04x\\u%04x' $((0xD800 + (cp >> 10))) $((0xDC00 + (cp & 0x3FF)))
+      else
+        printf -v u '\\u%04x' "$cp"
+      fi
+      QS_OUT+="$u"
+    fi
+  done
+  QS_OUT+='"'
+  [ "${#QS_OUT}" -le "$QS_ARGV_MAX" ]
+}
+
+# Build QS_OUT: the allowlisted flags of "$@" with their values, as a JSON
+# array. Returns 1 when it would pass QS_ARGV_MAX bytes.
+qs_launch_flags_json() {
+  local args=("$@") n=$# i=0 a name next
+  QS_OUT="["
+  while (( i < n )); do
+    a="${args[i]}"
+    i=$((i + 1))
+    [ "$a" = "--" ] && break
+    # A positional — the initial prompt, or a dropped flag's value: never.
+    [[ $a == -?* ]] || continue
+    if [[ $a != --* && ${#a} -gt 2 ]]; then
+      qs_json_push "-??" || return 1
+      continue
+    fi
+    case "$a" in
+      -p | --print) qs_json_push "--print" || return 1; continue ;;
+    esac
+    name="${a%%=*}"
+    if [[ $QS_REPLAY_BOOL == *" $name "* ]]; then
+      qs_json_push "$a" || return 1
+      continue
+    fi
+    if [[ $QS_REPLAY_ONE != *" $name "* && $QS_REPLAY_MANY != *" $name "* \
+        && $QS_REPLAY_OPTIONAL != *" $name "* ]]; then
+      continue # not on the allowlist: dropped, and its value with it
+    fi
+    qs_json_push "$a" || return 1
+    [[ $a == --*=* ]] && continue
+    if [[ $QS_REPLAY_ONE == *" $name "* ]]; then
+      # A required value is taken greedily, as claude takes it.
+      if (( i < n )); then
+        qs_json_push "${args[i]}" || return 1
+        i=$((i + 1))
+      fi
+    elif [[ $QS_REPLAY_OPTIONAL == *" $name "* ]]; then
+      if (( i < n )) && [[ ${args[i]} != -?* ]]; then
+        qs_json_push "${args[i]}" || return 1
+        i=$((i + 1))
+      fi
+    else
+      while (( i < n )); do
+        next="${args[i]}"
+        [[ $next == -?* ]] && break
+        qs_json_push "$next" || return 1
+        i=$((i + 1))
+      done
+    fi
+  done
+  QS_OUT+="]"
+  [ "${#QS_OUT}" -le "$QS_ARGV_MAX" ]
+}
+
+unset QONTINUI_LAUNCH_ARGV
+if [ "$TOOL" = "claude" ] && qs_launch_flags_json "$@"; then
+  export QONTINUI_LAUNCH_ARGV="$QS_OUT"
+fi
+unset QS_OUT
 
 # ---------------------------------------------------------------------------
 # Claude SessionStart hook delivery (plan §4, Phase 2).
@@ -441,28 +612,99 @@ fi
 
 # Does the user's argv already choose a session? Then don't double-pin.
 # `resume` is not one: Claude Code has no `resume` subcommand, so it is a
-# prompt word. --from-pr, --teleport and --cloud are: they resume or attach a
-# session that is not the runner's pin. The VALUE of a single-value Claude Code
-# option is not a session choice (`--name --resume`, `--model -c`), so it is
-# skipped, even when it is `--` (commander's rule for a required value).
-# Optional-value and variadic options are not modelled: commander gives them
-# only tokens that are NOT options, and every session choice is an option, so
-# they cannot hide one. The choice line and the value line below are the Rust
-# CLAUDE_SESSION_CHOICE_FLAGS (+ _INLINE_PREFIXES, as `X=*`) and
-# CLAUDE_VALUE_FLAGS in src/claude_env.rs, and a test there pins them
-# together: keep each on ONE line, starting with --session-id| and --name|.
+# prompt word. --from-pr, --teleport, --cloud and its deprecated alias
+# --remote are: they resume or attach a session that is not the runner's pin. The choice line below is the Rust
+# CLAUDE_SESSION_CHOICE_FLAGS (+ _INLINE_PREFIXES, as `X=*`); keep it on ONE
+# line starting with --session-id|.
+# The VALUE of a Claude Code option is not a session choice (`--name resume`,
+# `--model -c`), so it is skipped, by commander's rules as the 2.1.334 bundle
+# carries them: an option that takes a value takes its FIRST value
+# unconditionally, even `--`, `-h` or `-c`; a variadic one then goes on taking
+# tokens while they are not option-looking (longer than `-` and starting with
+# it; a lone `-` is a value). The two long lists below are the Rust
+# CLAUDE_VALUE_FLAGS / CLAUDE_VARIADIC_FLAGS in src/claude_env.rs, and a test
+# there pins them together: keep each list on ONE line, starting with --name|
+# and --add-dir| respectively.
+# A short-option cluster is read as commander reads it (`-pc` is `-p -c`): a
+# boolean letter (`-[cpv]`, CLAUDE_SHORT_FLAGS) is that option, and the rest
+# of the cluster is re-read as a token of its own (`-pn x` re-reads `-n`,
+# which takes `x`; `-p-` re-reads `--`, the terminator); the first letter that
+# takes a value (`-[dnrw]`, CLAUDE_SHORT_VALUE_OPTIONS) takes the rest of the
+# cluster as that value (`-rabc` is `--resume abc`). The same test pins both
+# letter sets. Any other single-dash token is one token, as before.
+# The same walk reads a NON-SESSION invocation: --version / -v / -V / --help / -h
+# as a token that is neither an option value nor after a bare `--`, exact
+# case (`-ph` re-reads `-h`: Claude Code prints help). A session choice
+# therefore no longer ends the walk (`--resume x --help` is an info call).
+# Mirrors `non_session_invocation` in src/bin/qontinui_shim.rs, which reads
+# the same walk (`claude_env::claude_argv_scanned_tokens`).
 user_chose_session=0
-skip_value=0
-for a in "$@"; do
-  if [ "$skip_value" = 1 ]; then skip_value=0; continue; fi
+non_session=0
+skip_values=0   # 1 = consume one value; 2 = a variadic run; 3 = a variadic's first value
+scan_i=0
+pending=""      # the rest of a short-option cluster, re-read as a token
+while :; do
+  if [ -n "$pending" ]; then
+    a="$pending"; pending=""
+  else
+    [ "$scan_i" -lt "$#" ] || break
+    scan_i=$((scan_i + 1))
+    a="${!scan_i}"
+    if [ "$skip_values" = 1 ]; then skip_values=0; continue; fi
+    if [ "$skip_values" = 3 ]; then skip_values=2; continue; fi
+    if [ "$skip_values" = 2 ]; then
+      case "$a" in -?*) skip_values=0 ;; *) continue ;; esac
+    fi
+  fi
+  inline_value=0
+  case "$a" in
+    --*|-?) ;;
+    -[cpv]?*) pending="-${a:2}"; a="${a:0:2}" ;;
+    -[dnrw]?*) a="${a:0:2}"; inline_value=1 ;;
+  esac
   case "$a" in
     --) break ;;
-    --session-id|--resume|-r|--continue|-c|--from-pr|--teleport|--cloud|--session-id=*|--resume=*|--from-pr=*|--teleport=*|--cloud=*)
-      user_chose_session=1; break ;;
-    --name|-n|--model|--fallback-model|--permission-mode|--permission-prompt-tool|--append-system-prompt|--append-system-prompt-file|--system-prompt|--system-prompt-file|--output-format|--input-format|--settings|--setting-sources|--agent|--agents|--effort|--max-turns|--max-budget-usd|--json-schema|--plugin-dir|--autocompact|--debug-file|--environment|--permission-prompts|--plugin-url|--remote-control-session-name-prefix|--system-prompt-snapshot)
-      skip_value=1 ;;
+    --session-id|--resume|-r|--continue|-c|--from-pr|--teleport|--cloud|--remote|--session-id=*|--resume=*|--from-pr=*|--teleport=*|--cloud=*|--remote=*)
+      user_chose_session=1 ;;
+    --version|-v|-V|--help|-h) non_session=1 ;;
+    --name|-n|--model|--fallback-model|--permission-mode|--permission-prompt-tool|--append-system-prompt|--append-system-prompt-file|--system-prompt|--system-prompt-file|--output-format|--input-format|--settings|--setting-sources|--agent|--agents|--effort|--max-turns|--max-budget-usd|--json-schema|--plugin-dir|--autocompact|--debug-file|--environment|--permission-prompts|--plugin-url|--remote-control-session-name-prefix|--system-prompt-snapshot|--prefill|--prefill-b64|--deep-link-cwd-b64|--thinking|--thinking-display|--max-thinking-tokens|--task-budget|--advisor|--agent-name|--agent-id|--agent-color|--agent-type|--team-name|--teammate-mode|--parent-session-id|--lead-verify-key|--append-subagent-system-prompt|--append-subagent-system-prompt-file|--plan-mode-instructions|--inherit-permission-mode|--launch-model-request|--watch-artifact|--watch-artifact-no-autoreact|--deep-link-repo|--deep-link-last-fetch|--resume-session-at|--resume-drops-turn|--rewind-files|--fast-mode|--workload|--client-data-url|--managed-settings|--project-config-root|--plugin-dir-no-mcp|--proactivity|--messaging-socket-path|--sdk-url|--runner-declares|--session-began-as-copy|--initialize-fields|--instruction-dirs|--forward-home-settings|--attach-serve|--pool|--correlation-id|--metadata|--ref|--on-branch)
+      skip_values=1 ;;
+    --add-dir|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--mcp-config|--tools|--betas|--file|--channels|--dangerously-load-development-channels)
+      skip_values=3 ;;
   esac
+  # A value carried inside the cluster is already consumed.
+  if [ "$inline_value" = 1 ]; then skip_values=0; fi
 done
+
+# Non-session invocation (claude --version / --help / a management subcommand
+# such as `claude mcp list`): the same pure passthrough as the recursion guard,
+# so an info call gets no --settings / --mcp-config / --session-id, sends no
+# session-open and no beacon, and reports no launch failure (no session is
+# being launched; see notify_launch_failure). Exact case: Claude Code's own
+# command lookup is exact, so `claude Update the README` is a PROMPT. The
+# subcommand counts only as the FIRST argument; the version/help flags were
+# read in the walk above. Mirrors `non_session_invocation` in
+# src/bin/qontinui_shim.rs, the SOURCE OF TRUTH for both lists; a test there
+# pins these two lines to it. Only commands that open no conversation at all
+# are listed, with exceptions kept on purpose: `mcp serve` runs Claude Code
+# as an MCP server, which may run model work for its client.
+# It passes through bare because bare is the only form that works: on main
+# the appended --settings / --mcp-config / --session-id reached its own
+# parser, which refused them as unknown options, so it never started.
+# Whatever it runs is UNPINNED. `agents`, `import` and `plugin` / `plugins` are
+# listed for the same reason: each can start a conversation, but 2.1.334's
+# parser refuses their pinned form, so the conversations they start run
+# UNPINNED.
+case "${1:-}" in
+  mcp|doctor|update|upgrade|install|setup-token|plugin|plugins|auth|auto-mode|agents|logs|rm|stop|kill|purge|import|project) non_session=1 ;;
+esac
+if [ "$TOOL" = "claude" ] && [ "$non_session" = "1" ]; then
+  # Never told it holds the policy body: an info call runs no SessionStart
+  # hook, and a session misread as one gets the full body (the safe way).
+  unset QONTINUI_POLICY_DELIVERED_SHA QONTINUI_POLICY_DELIVERED_FILE
+  SHIM_NON_SESSION=1
+  exec_real "$@"
+fi
 
 # ---------------------------------------------------------------------------
 # Spawn-time policy delivery marker (plan
@@ -531,7 +773,8 @@ notify_session_open() {
       -d "$body" >/dev/null 2>&1 || true
 }
 
-# Fire-and-forget DIAGNOSTIC beacon on EVERY real shim invocation (even the
+# Fire-and-forget DIAGNOSTIC beacon on every shim invocation that reaches here
+# (not a nested one or a non-session info call, both exec'd above; even the
 # don't-double-pin passthrough that sends no session-open). Log-only on the
 # runner side — makes "did the shim run for this terminal, and will it deliver
 # --session-id/--settings?" observable in the logs. Never blocks the exec.

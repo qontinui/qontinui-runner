@@ -2005,6 +2005,7 @@ fn record_from_seed(
         (None, None)
     };
     Ok(TerminalSessionRecord {
+        resume_flags: None,
         claude_session_id: seed.session_id.clone(),
         // Absent means absent — the old hardcoded `None`, kept as the default
         // so every pre-existing caller's rows are byte-for-byte unchanged.
@@ -2060,6 +2061,7 @@ fn record_from_seed(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        gate_dispatched_at: None,
     })
 }
 

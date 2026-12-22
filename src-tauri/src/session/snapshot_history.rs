@@ -1066,6 +1066,7 @@ mod tests {
     #[test]
     fn snapshot_session_projects_registry_record() {
         let rec = TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: "sess-1".to_string(),
             config_dir: Some("C:/cfg".to_string()),
             working_dir: Some("D:/repo".to_string()),
@@ -1107,6 +1108,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         };
         let s = SnapshotSession::from(&rec);
         assert_eq!(s.claude_session_id, "sess-1");
@@ -1141,6 +1143,7 @@ mod tests {
 
     fn probe_rec(id: &str, confirmed: bool) -> TerminalSessionRecord {
         TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: id.to_string(),
             config_dir: Some("C:/cfg".to_string()),
             working_dir: Some("D:/repo".to_string()),
@@ -1182,6 +1185,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 

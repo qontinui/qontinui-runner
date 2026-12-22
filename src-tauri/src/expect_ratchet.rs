@@ -162,7 +162,11 @@ mod tests {
             // 414 -> 413: `execute_element_action` (step_executor ui_bridge) lost its
             // only slice when the snapshot target root moved to a parsed port
             // (`action_wire::snapshot_target_root`).
-            baseline: 413,
+            // 413 -> 409: `sdk_manifest_routes_are_exposed_by_runner` lost its
+            // only slice when the `UI_BRIDGE_ROUTES` parse moved to
+            // `ui_bridge::sdk_route_table` (`str::get` there);
+            // the other 3 were slack. 409 measured by this test.
+            baseline: 409,
             gate_wiring: &[
                 ("src-tauri/Cargo.toml", "string_slice = { level = \"deny\""),
                 (

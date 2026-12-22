@@ -378,6 +378,7 @@ mod tests {
 
     fn rec(id: &str, terminal_id: &str) -> TerminalSessionRecord {
         TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: id.to_string(),
             config_dir: Some("C:/accounts/hotmail".to_string()),
             working_dir: Some("C:/repo".to_string()),
@@ -419,6 +420,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 

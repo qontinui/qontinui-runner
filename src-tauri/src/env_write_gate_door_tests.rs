@@ -138,13 +138,13 @@ fn an_unguarded_worker_reaching_workspace_root_persists_nothing_into_the_fixture
 
 /// The `coord_sync` drain loop's door, entered the way the measured writes
 /// were: `egress::transcript_sync_permitted()` → `transcript_gate_with` →
-/// `settings::get_cloud_sync_enabled()`, on a multi-thread runtime's
+/// `settings::get_coord_sync_enabled()`, on a multi-thread runtime's
 /// `tokio-rt-worker`, which no test can hand its `env_lock`. The egress pin is
 /// thread-local, so the worker takes it: with the tenant switch ON the gate
 /// reads the user's consent from `settings.json`.
 #[cfg(unix)]
 #[test]
-fn an_unguarded_tokio_worker_reaching_get_cloud_sync_enabled_persists_nothing() {
+fn an_unguarded_tokio_worker_reaching_get_coord_sync_enabled_persists_nothing() {
     let amb = crate::test_env::isolated_ambient();
     let _xdg = xdg_config_home_inside(amb.dir());
     let rt = tokio::runtime::Builder::new_multi_thread()

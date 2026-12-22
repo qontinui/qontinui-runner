@@ -48,12 +48,27 @@ import {
   reconnectedTabFor,
   decideDrainSkipDisposition,
   applyDrainSkip,
+  drainColdResume,
   holdNeedsAccountIfNotLive,
   applyNeedsAccountNote,
   type NeedsAccountRecord,
+  isShellInertArg,
+  resumePlanFor,
+  liveTabShowsSession,
+  withoutReleasedHolders,
+  pruneReleasedTerminalIds,
+  releaseAndRelaunch,
+  declineLeftoverDeadPanes,
+  replacesDeadPane,
 } from "./useTerminalInitialization";
 import type { TerminalSessionRecord } from "./types";
 import type { SessionOpenArgs } from "./sessionRecordArgs";
+import {
+  claimResume,
+  clearResumesInFlight,
+  isResumeInFlight,
+  RESUME_IN_FLIGHT_GRACE_MS,
+} from "./resumeGate";
 
 /** The default Claude home the account rule is judged against. */
 const HOME = "/home/u/.claude";
@@ -1112,6 +1127,222 @@ describe("buildResumeCmd (gate continuation identity)", () => {
   });
 });
 
+// Plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions,
+// Phase 6 (D11): a session whose PTY holder died is relaunched with the flags
+// it was launched with — every typed token shell-inert, or nothing typed.
+describe("relaunch from the persisted launch argv (Phase 6)", () => {
+  it("isShellInertArg accepts only the runner's inert set", () => {
+    for (const ok of ["--model", "opus", "/srv/a", "--model=sonnet", "a.b:c+d_e-f", ".x", "-x"]) {
+      expect(isShellInertArg(ok)).toBe(true);
+    }
+    for (const bad of [
+      "",
+      "a b",
+      "$(id)",
+      "a;b",
+      "`x`",
+      "a|b",
+      "~/x",
+      "@splat",
+      "a,b",
+      "50%",
+      'q"',
+      "a\nb",
+      "x".repeat(257),
+      // The runner's first-character rule (review r2 nit): never zsh `=`.
+      "=cmd",
+      ":x",
+      "+x",
+      "_x",
+      7,
+      null,
+    ]) {
+      expect(isShellInertArg(bad)).toBe(false);
+    }
+  });
+
+  it("resumePlanFor: no argv → default; offered args → replay; a refusal or an unsafe arg → default resume", () => {
+    expect(resumePlanFor(rec({}))).toEqual({ kind: "default" });
+    expect(resumePlanFor(rec({ resumeArgs: ["--model", "opus"] }))).toEqual({
+      kind: "replay",
+      args: ["--model", "opus"],
+    });
+    expect(resumePlanFor(rec({ resumeArgs: [] }))).toEqual({ kind: "replay", args: [] });
+    // An unsafe argv falls back to the DEFAULT resume — the session is still
+    // resumed, only the extra flags are dropped.
+    const refusal = "launch argument 2 (flag --add-dir) is not shell-inert";
+    expect(resumePlanFor(rec({ resumeRefusal: refusal }))).toEqual({
+      kind: "default",
+      fallbackReason: refusal,
+    });
+    // Defense in depth: the webview re-checks what the runner offered.
+    expect(resumePlanFor(rec({ resumeArgs: ["--add-dir", "/srv/my project"] })).kind).toBe(
+      "default",
+    );
+    // A default plan sends no flags: the backend renders the pre-Phase-6
+    // command (`default_resume_matches_the_historical_typed_command`).
+  });
+
+  it("a missing or unsafe session id still relaunches nothing (classifyRestoreAction gate)", () => {
+    for (const id of ["", "a b", "x;rm", "$(id)"]) {
+      expect(
+        classifyRestoreAction(
+          rec({ claudeSessionId: id, origin: "authoritative", confirmedAt: 1, resumeArgs: [] }),
+        ),
+      ).toBe("skip-invalid");
+    }
+  });
+
+  it("buildResumeCmd hands the replayed flags to the backend renderer, and only a non-empty set", async () => {
+    // The backend owns the typed resume (it re-applies the replay allowlist and
+    // the shell-inert check, and decides the permission posture): the webview
+    // only forwards the runner's offered args.
+    mockInvoke.mockReset();
+    mockInvoke.mockResolvedValue({ success: true, message: null, data: { command: "R" } });
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    try {
+      expect(
+        await buildResumeCmd("sess-1", undefined, "summary", undefined, undefined, [
+          "--model",
+          "opus",
+        ]),
+      ).toBe("R\r");
+      expect(mockInvoke).toHaveBeenLastCalledWith("build_ai_resume_command", {
+        sessionId: "sess-1",
+        provider: "claude",
+        configDir: null,
+        isWindows: false,
+        fullResume: false,
+        resumeArgs: ["--model", "opus"],
+      });
+      // An empty replay is the default command: nothing extra is sent.
+      await buildResumeCmd("sess-1", undefined, "summary", undefined, undefined, []);
+      expect(mockInvoke).toHaveBeenLastCalledWith("build_ai_resume_command", {
+        sessionId: "sess-1",
+        provider: "claude",
+        configDir: null,
+        isWindows: false,
+        fullResume: false,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("liveTabShowsSession ignores the dead pane whose holder was lost", () => {
+    const tabs = [{ id: "dead-pane", claudeSessionId: "s-1" }];
+    expect(liveTabShowsSession(tabs, "s-1", new Set())).toBe(true);
+    expect(liveTabShowsSession(tabs, "s-1", new Set(["dead-pane"]))).toBe(false);
+    // Another live tab still showing it does block a second relaunch.
+    expect(
+      liveTabShowsSession(
+        [...tabs, { id: "live", claudeSessionId: "s-1" }],
+        "s-1",
+        new Set(["dead-pane"]),
+      ),
+    ).toBe(true);
+  });
+});
+
+// Phase 6, review r1 (L1/M3): the dead pane of a released session is closed so
+// the relaunch takes its zone, or carries the not-relaunched banner.
+describe("a lost holder's dead pane (Phase 6)", () => {
+  it("withoutReleasedHolders frees exactly the zones dead panes hold", () => {
+    expect(withoutReleasedHolders({ 0: "dead", 1: "live" }, new Set(["dead"]))).toEqual({
+      1: "live",
+    });
+  });
+
+  it("pruneReleasedTerminalIds keeps only ids that still have a tab", () => {
+    const released = new Set(["dead", "gone", "never-a-tab"]);
+    pruneReleasedTerminalIds(released, [{ id: "dead" }, { id: "live" }]);
+    expect([...released]).toEqual(["dead"]);
+  });
+
+  it("releaseAndRelaunch: not hosted → scheduled, and the dead pane REMEMBERED (closed only once replaced)", async () => {
+    const scheduled: Array<[string, string[]]> = [];
+    const remembered: Array<[string, string]> = [];
+    const withheld: unknown[] = [];
+    const out = await releaseAndRelaunch(
+      { sessionId: "s-1", terminalId: "dead", pageId: "p" },
+      (page, ids) => scheduled.push([page, ids]),
+      (sid, tid) => remembered.push([sid, tid]),
+      (w) => withheld.push(w),
+      undefined,
+      async () => new Set(["other"]),
+    );
+    expect(out).toBe(true);
+    expect(scheduled).toEqual([["p", ["s-1"]]]);
+    expect(remembered).toEqual([["s-1", "dead"]]);
+    expect(withheld).toEqual([]);
+  });
+
+  it("only an auto-resume tab replaces a dead pane (review r3, R2)", () => {
+    expect(replacesDeadPane("auto-resume")).toBe(true);
+    expect(replacesDeadPane("terminal-only")).toBe(false);
+    expect(replacesDeadPane("skip-invalid")).toBe(false);
+    // An UNCONFIRMED authoritative record classifies terminal-only: no replacement.
+    expect(
+      replacesDeadPane(
+        classifyRestoreAction(rec({ origin: "authoritative", confirmedAt: undefined })),
+      ),
+    ).toBe(false);
+  });
+
+  it("a slot-closure refusal is the plain default resume, not a warned fallback (review r3)", () => {
+    for (const reason of ["first report was not startup", "no argv reported"]) {
+      expect(resumePlanFor(rec({ resumeRefusal: reason }))).toEqual({ kind: "default" });
+    }
+  });
+
+  it("declineLeftoverDeadPanes banners only the declined sessions' dead panes", () => {
+    const deadPaneFor = new Map([
+      ["s-made", "dead-1"],
+      ["s-declined", "dead-2"],
+      ["s-other-run", "dead-3"],
+    ]);
+    const marked: unknown[] = [];
+    declineLeftoverDeadPanes(
+      new Set(["s-made", "s-declined", "s-no-pane"]),
+      new Set(["s-made"]),
+      deadPaneFor,
+      "page-1",
+      (w) => marked.push(w),
+    );
+    expect(marked).toEqual([
+      {
+        sessionId: "s-declined",
+        terminalId: "dead-2",
+        pageId: "page-1",
+        reason: "restore-declined",
+      },
+    ]);
+    expect([...deadPaneFor.keys()].sort()).toEqual(["s-made", "s-other-run"]);
+  });
+
+  it("releaseAndRelaunch: still hosted (or unreadable) → no relaunch, the banner instead", async () => {
+    for (const live of [new Set(["s-1"]), null]) {
+      const scheduled: unknown[] = [];
+      const closed: unknown[] = [];
+      const withheld: unknown[] = [];
+      const out = await releaseAndRelaunch(
+        { sessionId: "s-1", terminalId: "dead", pageId: null },
+        (page, ids) => scheduled.push([page, ids]),
+        (sid, tid) => closed.push([sid, tid]),
+        (w) => withheld.push(w),
+        "liveness-unknown",
+        async () => live,
+      );
+      expect(out).toBe(false);
+      expect(scheduled).toEqual([]);
+      expect(closed).toEqual([]);
+      expect(withheld).toEqual([
+        { sessionId: "s-1", terminalId: "dead", pageId: null, reason: "liveness-unknown" },
+      ]);
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Manual-test-loop iteration 10, item 1 — the STRANDED RESTORE MARKER.
 //
@@ -1206,6 +1437,98 @@ describe("applyDrainSkip (item 1 — the wiring, not just the decision)", () => 
       },
     });
     expect(seen).toContain("terminal_session_clear_restore_pending");
+  });
+});
+
+/**
+ * The boot drain's typed resume holds the id's in-flight claim (review r2
+ * finding 3): in the seconds after the drain types `--resume`, before the
+ * restored claude writes its registry file, a click would otherwise read the id
+ * as free and start a second writer.
+ */
+describe("drainColdResume — the drain's typed resume under the in-flight claim", () => {
+  const SID = "sess-drain-1";
+
+  beforeEach(() => clearResumesInFlight());
+  afterEach(() => vi.useRealTimers());
+
+  function drain(over: Partial<Parameters<typeof drainColdResume>[0]> = {}) {
+    const updateTab = vi.fn();
+    const invokeFn = vi.fn(async (_cmd: string, _args?: Record<string, unknown>) => undefined);
+    const type = vi.fn(async (): Promise<unknown> => "verified");
+    const readLiveIds = vi.fn(async (): Promise<ReadonlySet<string> | null> => new Set<string>());
+    const params = {
+      tabId: "tab-restored",
+      claudeSessionId: SID,
+      zoneIndex: 2,
+      readLiveIds,
+      updateTab,
+      type,
+      invokeFn,
+      ...over,
+    };
+    return { params, updateTab, invokeFn, type, readLiveIds };
+  }
+
+  it("a held claim is not proof of life: no read, no type, the retryable skip-unknown disposition", async () => {
+    // The other resume holding the claim may still be waiting on a dialog the
+    // operator cancels, so the drain must leave a Retry — never skip-alive's
+    // permanent "fresh conversation" (restoreTerminalOnly) rebind.
+    const held = claimResume(SID)!;
+    const { params, updateTab, invokeFn, type, readLiveIds } = drain();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(drainColdResume(params)).resolves.toBe("skip-unknown");
+    expect(readLiveIds).not.toHaveBeenCalled();
+    expect(type).not.toHaveBeenCalled();
+    expect(updateTab).toHaveBeenCalledWith("tab-restored", {
+      isReconnecting: false,
+      resumeFailed: true,
+    });
+    expect(updateTab).not.toHaveBeenCalledWith(
+      "tab-restored",
+      expect.objectContaining({ restoreTerminalOnly: true }),
+    );
+    expect(invokeFn.mock.calls.map(([cmd]) => cmd)).toEqual([
+      "terminal_session_rebind_terminal",
+      "terminal_session_clear_restore_pending",
+    ]);
+    held.release();
+    vi.mocked(console.warn).mockRestore();
+  });
+
+  it("respawn types once, holding the claim while typing and for the grace after, then releases it", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const type = vi.fn(() => new Promise<unknown>((r) => (finish = () => r("verified"))));
+    const { params, updateTab, readLiveIds } = drain({ type });
+    await expect(drainColdResume(params)).resolves.toBe("respawn");
+    expect(readLiveIds).toHaveBeenCalledTimes(1);
+    expect(type).toHaveBeenCalledTimes(1);
+    expect(updateTab).not.toHaveBeenCalled();
+    // A click while the restored claude starts finds the id in flight.
+    expect(claimResume(SID)).toBeNull();
+
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(RESUME_IN_FLIGHT_GRACE_MS - 1);
+    expect(isResumeInFlight(SID)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(isResumeInFlight(SID)).toBe(false);
+  });
+
+  it("a live or unreadable registry at drain time skips, and releases the claim at once", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const cases: Array<[ReadonlySet<string> | null, "skip-alive" | "skip-unknown"]> = [
+      [new Set([SID]), "skip-alive"],
+      [null, "skip-unknown"],
+    ];
+    for (const [ids, expected] of cases) {
+      const { params, type } = drain({ readLiveIds: async () => ids });
+      await expect(drainColdResume(params)).resolves.toBe(expected);
+      expect(type).not.toHaveBeenCalled();
+      expect(isResumeInFlight(SID)).toBe(false);
+    }
+    vi.mocked(console.warn).mockRestore();
   });
 });
 
@@ -1375,7 +1698,9 @@ describe("recheckRefusedAfterSweep — sessions refused as live before the sweep
       cmd === "terminal_claude_session_list_live" ? partialLiveRead : settledSweep,
     );
     await expect(recheckRefusedAfterSweep(["hidden"])).resolves.toEqual([]);
-    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live");
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live", {
+      withHolders: false,
+    });
   });
 
   it("resumes nothing when the sweep never settles", async () => {
@@ -1499,7 +1824,9 @@ describe("onHolderSessionReleased — a deferred holder died before adoption", (
     expect(schedule).not.toHaveBeenCalled();
     // The registry WAS read: the refusal came from the strict oracle seeing a
     // partial read, not from a read that never happened.
-    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live");
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_claude_session_list_live", {
+      withHolders: false,
+    });
   });
 });
 

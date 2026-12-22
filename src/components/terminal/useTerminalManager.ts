@@ -102,16 +102,34 @@ function spawnNamesFrom(data: unknown): SpawnNamesByTerminal {
   return m && typeof m === "object" ? (m as SpawnNamesByTerminal) : {};
 }
 
+/** Why a lost PTY holder's session was not relaunched (runner: `WithheldReason`). */
+export type RelaunchWithheldReason =
+  | "still-hosted"
+  | "liveness-unknown"
+  | "holder-unreachable"
+  /** The webview's restore re-run declined the relaunch (review r2, N3). */
+  | "restore-declined";
+
 export interface TerminalTab {
   id: string;
   title: string;
   /**
-   * Immutable spawn-time session name (D3). Unlike `title` — which OSC 0/2
-   * rewrites to the shell cwd via `renameTab` — this is set once from the
-   * backend terminal info and never touched by rename/title changes. Display
-   * goes through `resolveDisplayTitle` (`displayTitle.tsx`).
+   * Immutable spawn-time session name (D3). Unlike `title` — which
+   * `renameTab` rewrites (an operator rename, auto-naming from the first
+   * input or the cwd; no longer the OSC 0/2 title, which is
+   * {@link activityTitle}) — this is set once from the backend terminal info
+   * and never touched by rename/title changes. Display goes through
+   * `resolveDisplayTitle` (`displayTitle.tsx`).
    */
   spawnName?: string;
+  /**
+   * The child's current-activity title: the latest OSC 0/2 string its xterm
+   * reported (`ZoneGrid.onTitleChange`), e.g. Claude Code's "Fix Phase 5b
+   * round 11". The secondary line of the pane label, never its identity
+   * (plan `2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity`,
+   * D3). For a plain shell (no `claudeSessionId`) it is the shell's title.
+   */
+  activityTitle?: string;
   pid: number | null;
   isAlive: boolean;
   exitCode: number | null;
@@ -165,6 +183,20 @@ export interface TerminalTab {
    * (`reduceCreatedTerminal`).
    */
   awaitingSurfaceVerdict?: boolean;
+  /**
+   * Set on a DEAD tab whose PTY holder was lost and whose session the runner
+   * did NOT hand back for a relaunch (plan
+   * `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
+   * Phase 6): a live process still hosts the session, its liveness could not
+   * be read, or the holder could not be ended (its `claude` may still be
+   * running). `ResumeFailedBanner` shows it with a Resume action, which
+   * re-checks liveness before anything is typed.
+   */
+  relaunchWithheld?: {
+    sessionId: string;
+    pageId: string | null;
+    reason: RelaunchWithheldReason;
+  };
   /**
    * F1/F2 — the tenant this session was spawned under, as sent to
    * `terminal_create` (and therefore exactly what the Rust registry stamped
@@ -740,7 +772,10 @@ export function backfillClaudeSessionIds(
  * monotonic max (`noteTabTotalBytes`), so a stale or lower reading is harmless
  * and a missing / non-finite value is skipped rather than recorded.
  */
-export function seedTotalBytesFromList(store: TerminalHotStore, terminals: readonly TerminalInfo[]): void {
+export function seedTotalBytesFromList(
+  store: TerminalHotStore,
+  terminals: readonly TerminalInfo[],
+): void {
   for (const t of terminals) {
     const total = (t as { totalBytesProduced?: unknown }).totalBytesProduced;
     if (typeof total !== "number" || !Number.isFinite(total)) continue;
@@ -1935,6 +1970,7 @@ export function useTerminalManager(
           | "isReconnecting"
           | "resumeFailed"
           | "restoreTerminalOnly"
+          | "activityTitle"
         >
       >,
     ) => {

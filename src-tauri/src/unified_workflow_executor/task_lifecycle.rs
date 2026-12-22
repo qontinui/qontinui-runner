@@ -903,7 +903,7 @@ async fn auto_capture_observations(pg: &crate::database::pg::PgDb, execution_id:
 
     // Tenant-memory mirror (plan 2026-07-10-tenant-agentic-memory, Phase 2):
     // task-run outcomes are episodes the whole tenant can learn from.
-    // Consent-gated (cloud_sync_enabled) + redacted inside the emitter;
+    // Consent-gated (coord_sync_enabled) + redacted inside the emitter;
     // best-effort — never affects the local capture below.
     crate::memory::tenant_sync::enqueue_memory_record(
         crate::memory::tenant_sync::TenantMemoryRecord::new(

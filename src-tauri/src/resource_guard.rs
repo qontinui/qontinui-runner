@@ -2879,7 +2879,31 @@ pub(crate) fn admit_spawn_observed(
     resource_override: bool,
     app: Option<&AppHandle>,
 ) -> Result<(), CriticalRefusal> {
-    match probe_for_spawn() {
+    admit_verdict_observed(probe_for_spawn(), what, resource_override, app)
+}
+
+/// [`admit_spawn`]'s ladder over a verdict already taken, refusal as text —
+/// the seam with the probe factored out, so `unattended_spawn_gate`'s tests
+/// can show that a spawn its hold deadline released still meets this ladder
+/// unchanged.
+#[cfg(test)]
+pub(crate) fn admit_verdict(
+    verdict: SpawnGate,
+    what: &str,
+    resource_override: bool,
+    app: Option<&AppHandle>,
+) -> Result<(), String> {
+    admit_verdict_observed(verdict, what, resource_override, app).map_err(|refusal| refusal.message)
+}
+
+/// [`admit_spawn_observed`]'s ladder over a verdict already taken.
+pub(crate) fn admit_verdict_observed(
+    verdict: SpawnGate,
+    what: &str,
+    resource_override: bool,
+    app: Option<&AppHandle>,
+) -> Result<(), CriticalRefusal> {
+    match verdict {
         SpawnGate::Proceed => Ok(()),
         SpawnGate::Warn(observation) => {
             let message = format!(

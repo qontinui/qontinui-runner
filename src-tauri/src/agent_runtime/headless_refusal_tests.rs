@@ -187,6 +187,7 @@ async fn refuse_headless(
                 f.agent_id,
                 &f.tree.to_string_lossy(),
                 "p",
+                &super::claude_bin_path(),
                 AnchorReservation::none(),
                 uuid::Uuid::new_v4(),
                 Some(f.ctx),
@@ -276,5 +277,16 @@ async fn a_headless_continuation_refused_by_the_gateway_keeps_a_shared_branch_tr
         git(&tree, &["symbolic-ref", "--short", "HEAD"]),
         branch,
         "nothing was switched, so nothing is undone"
+    );
+    // The headless arm provisions the session cwd before it resolves the
+    // gateway, so even this refused continuation's kept tree carries the
+    // embedded subagent floor: a headless continuation can spawn the reviewer
+    // the pre-PR gate names.
+    assert!(
+        tree.join(".claude")
+            .join("agents")
+            .join("code-reviewer.md")
+            .is_file(),
+        "the headless continuation's cwd got no code-reviewer definition"
     );
 }

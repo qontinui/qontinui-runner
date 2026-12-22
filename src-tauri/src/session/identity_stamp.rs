@@ -236,9 +236,12 @@ pub(crate) fn bounded_name(raw: &str) -> Option<String> {
 }
 
 /// A registry name the operator chose (a `/rename` or a launch-time name), as
-/// opposed to Claude Code's own `nameSource: "derived"` auto-name.
+/// opposed to Claude Code's own name (`nameSource` `derived` or `auto`).
 pub(crate) fn operator_named(s: &LiveClaudeSession) -> bool {
-    !s.name.trim().is_empty() && s.name_source.as_deref() != Some("derived")
+    !s.name.trim().is_empty()
+        && !crate::session::session_lifecycle_store::is_claude_chosen_name_source(
+            s.name_source.as_deref(),
+        )
 }
 
 /// One live registry row with the account home its file was read from.

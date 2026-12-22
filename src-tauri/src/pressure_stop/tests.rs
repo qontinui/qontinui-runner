@@ -1162,7 +1162,13 @@ fn admit_spawn_records_its_critical_refusal_before_returning_it() {
         wrapper.contains("admit_spawn_observed(what, resource_override, app)"),
         "admit_spawn delegates to admit_spawn_observed"
     );
-    let body = fn_body(src, "pub(crate) fn admit_spawn_observed(");
+    let observed = fn_body(src, "pub(crate) fn admit_spawn_observed(");
+    assert!(
+        observed
+            .contains("admit_verdict_observed(probe_for_spawn(), what, resource_override, app)"),
+        "admit_spawn_observed runs the ladder over a fresh probe"
+    );
+    let body = fn_body(src, "pub(crate) fn admit_verdict_observed(");
     let record = body
         .find("pressure_stop::record_observation(")
         .expect("admit_spawn records its refusal");

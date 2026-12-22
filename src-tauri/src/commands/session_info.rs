@@ -38,7 +38,8 @@ use serde::Serialize;
 use crate::database::pg::session_pr_ops::SessionPrRow;
 use crate::session::claude_session_registry::LiveClaudeSession;
 use crate::session::session_lifecycle_store::{
-    SessionLifecycleStore, TerminalSessionRecord, NAME_SOURCE_DERIVED, NAME_SOURCE_OPERATOR,
+    is_claude_chosen_name_source, SessionLifecycleStore, TerminalSessionRecord,
+    CLAUDE_NAME_SOURCE_USER, NAME_SOURCE_DERIVED, NAME_SOURCE_OPERATOR,
 };
 
 /// `name.source` when nothing ever reported a name provenance for this session
@@ -1451,16 +1452,26 @@ impl SessionsInfoResponse {
 ///
 /// The live registry spells "an operator renamed this" as the ABSENCE of the
 /// key, which [`crate::session::session_lifecycle_store::durable_name_source`]
-/// already resolves on the write side. Here we only interpret what is stored:
-/// `"derived"` is Claude Code's own auto-name, any other present value is
-/// operator-chosen, and ABSENT is honestly [`NAME_SOURCE_UNKNOWN`] — on the
-/// durable record `None` means "never observed", and reporting that as
-/// `"operator"` would invent a provenance (R2).
+/// already resolves on the write side. Here we only interpret what is stored,
+/// against the vocabulary Claude Code actually writes:
+///
+/// - `"derived"` (the cwd/branch-derived name) and `"auto"` (the AI-generated
+///   title, measured on Claude Code's session registry 2026-12-13) are both
+///   Claude's own naming → `"derived"`;
+/// - `"user"` (Claude Code's spelling of a `/rename`) and `"operator"` (the
+///   write side's resolution of an absent key) → `"operator"`;
+/// - any OTHER present value is a provenance this build does not know, and is
+///   reported [`NAME_SOURCE_UNKNOWN`] rather than guessed — reading every
+///   unknown value as operator-chosen is what made an `"auto"` title render as
+///   an operator rename;
+/// - ABSENT is honestly [`NAME_SOURCE_UNKNOWN`] — on the durable record `None`
+///   means "never observed", and reporting that as `"operator"` would invent a
+///   provenance (R2).
 fn wire_name_source(stored: Option<&str>) -> &'static str {
     match stored.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(NAME_SOURCE_DERIVED) => NAME_SOURCE_DERIVED,
-        Some(_) => NAME_SOURCE_OPERATOR,
-        None => NAME_SOURCE_UNKNOWN,
+        Some(s) if is_claude_chosen_name_source(Some(s)) => NAME_SOURCE_DERIVED,
+        Some(NAME_SOURCE_OPERATOR | CLAUDE_NAME_SOURCE_USER) => NAME_SOURCE_OPERATOR,
+        Some(_) | None => NAME_SOURCE_UNKNOWN,
     }
 }
 
@@ -1580,12 +1591,20 @@ pub fn project_session_info(
         .map(String::from);
     let (name_value, name_source) = match live_name {
         // A live row's name is ground truth, and its own `nameSource` (absent ⇒
-        // operator-renamed) is the provenance that goes with it.
+        // operator-renamed) is the provenance that goes with it. It is mapped
+        // into the WIRE vocabulary like the durable arm: Claude Code spells a
+        // `/rename` `nameSource: "user"`, which must reach the wire as
+        // `"operator"`, never verbatim (plan
+        // 2026-12-05-session-info-oracle-answers-gates-after-confirm-and-reads-a-laid-out-page).
         Some(n) => (
             Some(n),
-            crate::session::session_lifecycle_store::durable_name_source(
-                live.and_then(|l| l.name_source.as_deref()),
-            ),
+            wire_name_source(Some(
+                crate::session::session_lifecycle_store::durable_name_source(
+                    live.and_then(|l| l.name_source.as_deref()),
+                )
+                .as_str(),
+            ))
+            .to_string(),
         ),
         None => (
             non_empty(rec.session_name.as_ref()),
@@ -1839,6 +1858,7 @@ mod tests {
 
     fn record(id: &str) -> TerminalSessionRecord {
         TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: id.to_string(),
             config_dir: Some("C:/Users/x/.claude-paktis".to_string()),
             working_dir: Some("C:/qontinui-root/qontinui-runner".to_string()),
@@ -1880,6 +1900,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -2559,6 +2580,56 @@ mod tests {
         let body = env.body.unwrap();
         assert_eq!(body.name.value, None);
         assert_eq!(body.name.source, NAME_SOURCE_UNKNOWN);
+    }
+
+    fn live_named(name_source: Option<&str>) -> LiveClaudeSession {
+        LiveClaudeSession {
+            session_id: "77777777-7777-4777-8777-777777777777".to_string(),
+            name: "uibridge-fixture-operator-named".to_string(),
+            name_source: name_source.map(String::from),
+            pid: 1,
+            account: crate::session::past_sessions::PastSessionAccount {
+                label: "niklas".to_string(),
+                wrapper: "claude".to_string(),
+            },
+            working_dir: "/tmp/x".to_string(),
+            status: "idle".to_string(),
+            kind: "interactive".to_string(),
+            started_at: 0,
+            updated_at: 0,
+            status_updated_at: None,
+            proc_start: None,
+            entrypoint: None,
+            tmux: None,
+            resume_command: None,
+        }
+    }
+
+    /// A live row's provenance reaches the WIRE vocabulary, never verbatim:
+    /// Claude Code spells a `/rename` `nameSource: "user"` (observed on
+    /// v2.1.337, 2026-12-05, coord finding 84321579), which the session-info
+    /// oracle's T0.4 saw leak through as `source: "user"`.
+    #[test]
+    fn live_name_source_is_mapped_into_the_wire_vocabulary() {
+        let rec = record("77777777-7777-4777-8777-777777777777");
+        for (raw, wire) in [
+            (Some("user"), NAME_SOURCE_OPERATOR),
+            (None, NAME_SOURCE_OPERATOR),
+            (Some("operator"), NAME_SOURCE_OPERATOR),
+            (Some("derived"), NAME_SOURCE_DERIVED),
+            (Some("auto"), NAME_SOURCE_DERIVED),
+            (Some("something-new"), NAME_SOURCE_UNKNOWN),
+        ] {
+            let live = live_named(raw);
+            let env =
+                project_session_info(&rec, Some(&live), true, project_prs(&[]), unknown_tenancy());
+            let name = env.body.unwrap().name;
+            assert_eq!(
+                name.value.as_deref(),
+                Some("uibridge-fixture-operator-named")
+            );
+            assert_eq!(name.source, wire, "live nameSource {raw:?}");
+        }
     }
 
     #[test]

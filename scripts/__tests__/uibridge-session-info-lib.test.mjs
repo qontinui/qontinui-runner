@@ -29,6 +29,8 @@ import {
   imageBasename,
   isRunnerImage,
   killTargetRunner,
+  layoutVerdict,
+  panelOpenVerdict,
   listenerInodeForPort,
   openResidue,
   parseZoneViewState,
@@ -37,6 +39,7 @@ import {
   planRosterSeed,
   planSpawnRetry,
   planTargetKill,
+  providerReadyIn,
   resolvePowerShellInterpreter,
   refusedGateIn,
   resolveTargetRunnerPid,
@@ -700,6 +703,103 @@ describe("planMenuAnswer", () => {
   });
 });
 
+describe("providerReadyIn", () => {
+  // Decoded from the PTY of temp runner test-1a246cc0036-7 (Claude Code
+  // v2.1.337), 2026-12-05, after both gates were answered.
+  const READY_337 =
+    " Enter to confirm · Esc to reject\n   ▐▛███▛█ Claude Code v2.1.337▝▜██████▀ Opus 5.5 with medium effort · Claude API " +
+    "▝▝   ▝▝  ~/fixture ◐ medium · /effort" +
+    "─".repeat(40) +
+    '❯ Try "edit <filepath> to…"' +
+    "─".repeat(40) +
+    " ⏵⏵ auto mode on  (shift+tab to cycle)";
+  test("the trust dialog alone is NOT ready (confirmed already reads true here)", () => {
+    const r = providerReadyIn(terminalBufferText(CAPS.trustInitial));
+    assert.equal(r.ready, false);
+    assert.match(r.reason, /launch gate is the last thing drawn/);
+  });
+  test("the MCP menu after trust is NOT ready, though its cursor is a ❯", () => {
+    const r = providerReadyIn(terminalBufferText(CAPS.trustAfterDown + CAPS.mcpInitial));
+    assert.equal(r.ready, false);
+  });
+  test("banner and input prompt after every gate IS ready (v2.1.319 capture)", () => {
+    const r = providerReadyIn(
+      terminalBufferText(CAPS.trustAfterDown + CAPS.mcpInitial + CAPS.bannerAfterGates),
+    );
+    assert.equal(r.ready, true);
+  });
+  test("the measured v2.1.337 ready tail IS ready", () => {
+    assert.equal(providerReadyIn(MCP_TITLE_THEN(READY_337)).ready, true);
+  });
+  test("a gate drawn AFTER the banner is NOT ready", () => {
+    const r = providerReadyIn(terminalBufferText(CAPS.bannerAfterGates + CAPS.trustInitial));
+    assert.equal(r.ready, false);
+  });
+  test("a banner with no input prompt yet is NOT ready", () => {
+    const r = providerReadyIn("▐▛███▛█ Claude Code v2.1.337▝▜██████▀ Opus 5.5");
+    assert.equal(r.ready, false);
+    assert.match(r.reason, /input prompt is not/);
+  });
+  test("an UNKNOWN ruled menu drawn after the banner is NOT ready", () => {
+    // A dialog the oracle does not know (onboarding, a permissions mode…):
+    // its cursor is the LAST ❯, on a numbered option.
+    const tail = `${READY_337}\n${"─".repeat(40)}\n Choose a mode\n ❯ 1. Default\n   2. Plan\n${"─".repeat(40)}`;
+    const r = providerReadyIn(MCP_TITLE_THEN(tail));
+    assert.equal(r.ready, false);
+    assert.match(r.reason, /numbered option/);
+  });
+  test("a menu after the banner whose last ❯ has no rule after it is NOT ready", () => {
+    const tail = `${READY_337}\n Pick one\n ❯ Yes\n   No\n`;
+    assert.equal(providerReadyIn(MCP_TITLE_THEN(tail)).ready, false);
+  });
+  test("a rule collapsed to ONE ─ (CSI repeat dropped) is still ready", () => {
+    const tail = '▐▛███▛█ Claude Code v2.1.337 Opus 5.5 ─❯ Try "x"─ ⏵⏵ auto mode on';
+    assert.equal(providerReadyIn(tail).ready, true);
+  });
+  test("an UNNUMBERED boxed dialog drawn under the ruled input box is NOT ready", () => {
+    const tail = `${READY_337}\n╭${"─".repeat(20)}╮\n│ Do you want to proceed? │\n│ ❯ Yes   No │\n╰${"─".repeat(20)}╯`;
+    const r = providerReadyIn(MCP_TITLE_THEN(tail));
+    assert.equal(r.ready, false);
+    assert.match(r.reason, /boxed dialog/);
+  });
+  test("an empty buffer is NOT ready", () => {
+    assert.equal(providerReadyIn("").ready, false);
+    assert.equal(providerReadyIn(undefined).ready, false);
+  });
+});
+function MCP_TITLE_THEN(rest) {
+  return ` New MCP server found in this project: coord-mcp\n Use this MCP server\n ❯ Continue without using this MCP server\n${rest}`;
+}
+
+describe("layoutVerdict", () => {
+  test("no-layout (the terminal page is not shown) is NOT laid out", () => {
+    const v = layoutVerdict({
+      id: "terminal-session-info-trigger-0",
+      state: { visible: false, visibilityReason: "no-layout", rect: { width: 0, height: 0 } },
+    });
+    assert.equal(v.laidOut, false);
+    assert.match(v.reason, /no-layout/);
+  });
+  test("a zero-area rect with no reason is NOT laid out", () => {
+    assert.equal(
+      layoutVerdict({ id: "x", state: { rect: { width: 0, height: 12 } } }).laidOut,
+      false,
+    );
+  });
+  test("a rect with area IS laid out, even when occluded", () => {
+    const v = layoutVerdict({
+      id: "terminal-tenant-badge-0",
+      state: { visible: false, visibilityReason: "occluded", rect: { width: 60, height: 12 } },
+    });
+    assert.equal(v.laidOut, true);
+  });
+  test("no state or no rect is UNKNOWN (null), never laid out", () => {
+    assert.equal(layoutVerdict(null).laidOut, null);
+    assert.equal(layoutVerdict({ id: "x" }).laidOut, null);
+    assert.equal(layoutVerdict({ id: "x", state: { visible: true } }).laidOut, null);
+  });
+});
+
 describe("buildFixtureTerminalRequest", () => {
   test("M1: a bare 'claude', account-pinned by the runner", () => {
     assert.deepEqual(
@@ -1119,12 +1219,32 @@ describe("tenantBadgeExpectation", () => {
     assert.equal(e.expect, "present");
     assert.match(e.reason, /a resolved acting tenant/);
   });
-  test("absent: no picker (<= 1 binding), whatever the tenancy says", () => {
+  test("absent: no picker (<= 1 binding) on a LAID-OUT page, whatever the tenancy says", () => {
     const e = tenantBadgeExpectation({
       pickerPresent: false,
       tenancy: tenancy({ stamp: T_STAMP, display: DISPLAY_RESOLVED }),
+      pageLaidOut: true,
     });
     assert.equal(e.expect, "absent");
+  });
+  test("unknown: no picker on a page that is NOT laid out (finding db6a44ec)", () => {
+    // The runner lands on Projects: the picker is unregistered there on a
+    // 4-bound pairing, which used to read 'absent, as expected'.
+    const e = tenantBadgeExpectation({
+      pickerPresent: false,
+      tenancy: tenancy({ stamp: T_STAMP, display: DISPLAY_RESOLVED }),
+      pageLaidOut: false,
+    });
+    assert.equal(e.expect, "unknown");
+    assert.match(e.reason, /not laid out/);
+  });
+  test("unknown: no picker and the page's layout was never read", () => {
+    const e = tenantBadgeExpectation({
+      pickerPresent: false,
+      tenancy: tenancy({ display: DISPLAY_RESOLVED }),
+    });
+    assert.equal(e.expect, "unknown");
+    assert.match(e.reason, /UNKNOWN layout/);
   });
   test("absent: showSwitcher, but nothing names a tenant", () => {
     const e = tenantBadgeExpectation({
@@ -1943,5 +2063,35 @@ describe("tenantTitleReadVerdict", () => {
       tree: tree(TITLE_OK.replace(`, ${TC}`, "")),
     });
     assert.equal(fs[0].status, "FAIL");
+  });
+});
+
+describe("panelOpenVerdict (finding 7ab419d9)", () => {
+  const laidOut = { id: "p", state: { rect: { width: 288, height: 300 } } };
+  const noLayout = {
+    id: "p",
+    state: { visibilityReason: "no-layout", rect: { width: 0, height: 0 } },
+  };
+  const unreadable = { id: "p" };
+  const trig = (v) => ({ id: "t", attributes: { "aria-expanded": v } });
+
+  test("an unregistered panel is closed, so a click may open it", () => {
+    assert.equal(panelOpenVerdict({ panel: null, trigger: trig("false") }).open, false);
+  });
+  test("a registered, laid-out panel is open", () => {
+    assert.equal(panelOpenVerdict({ panel: laidOut, trigger: null }).open, true);
+  });
+  test("a 0x0 panel whose trigger reads collapsed is a stale registration: closed", () => {
+    assert.equal(panelOpenVerdict({ panel: noLayout, trigger: trig("false") }).open, false);
+  });
+  test("a 0x0 panel whose trigger reads expanded is UNKNOWN, never clicked shut", () => {
+    assert.equal(panelOpenVerdict({ panel: noLayout, trigger: trig("true") }).open, null);
+  });
+  test("an unreadable layout with an unreadable trigger is UNKNOWN", () => {
+    assert.equal(panelOpenVerdict({ panel: unreadable, trigger: null }).open, null);
+  });
+  test("aria-expanded is read from state.attributes too", () => {
+    const t = { id: "t", state: { attributes: { "aria-expanded": "false" } } };
+    assert.equal(panelOpenVerdict({ panel: noLayout, trigger: t }).open, false);
   });
 });

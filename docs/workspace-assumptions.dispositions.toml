@@ -74,6 +74,9 @@
 # find_commands_directory_reported rows moved to commands_directory_in and
 # `const COMMANDS_SIBLING` when that import's absent checkout became a typed
 # 422 refusal instead of a 500; reviewed below as fallback_correct. A fall, held.
+# 207 held (qontinui-runner#3707, review A5): the one new os_bound_tooling row,
+# session/resume_argv.rs ReplayRefusal::fmt's MsysPath message, is reviewed
+# below as fallback_correct rather than admitted by raising this number.
 unreviewed_ceiling = 207
 
 # First triage pass (plan 2026-09-20-published-runner-parity-count-comes-from-a-run-not-from-reports Phase 4):
@@ -806,6 +809,16 @@ reviewed = [
 
 [[disposition]]
 class = "os_bound_tooling"
+file = "src/ai_provider/claude_cli.rs"
+symbol = "cmd_s_c_line"
+disposition = "fallback_correct"
+note = "Builds the `cmd.exe /d /s /c` line for the one-shot `claude --print` (the option scorer and the structured one-shot) on Windows; its only caller is the cfg(windows) arm of build_print_command. Other targets spawn the program directly with no shell, so the cmd.exe refusal message never applies there."
+reviewed = [
+    'refusing to run through cmd.exe: {a:?} contains {c:?}, which cmd.exe \',
+]
+
+[[disposition]]
+class = "os_bound_tooling"
 file = "src/process_capture/process_tree.rs"
 symbol = "command_lines_for_pids_powershell"
 disposition = "fallback_correct"
@@ -1022,3 +1035,104 @@ file = "src/validation/structured_output.rs"
 symbol = "detect_backend"
 disposition = "unreviewed"
 note = "Moved key, not a new assumption: the same row stood unreviewed under src/workflow_generation/structured_output.rs until plan 2026-11-19-delete-the-runner-ai-workflow-loop-engine Phase 1 moved the file verbatim (R100) to src/validation/. Not yet triaged; unreviewed count unchanged."
+
+# served-corpus residue rule (plan 2026-11-03-the-runners-served-claude-corpus-makes-every-no-op-closeout-not-closeable, Phase 2):
+# every reference-checkout read fails closed to UNKNOWN, never residue.
+
+[[disposition]]
+class = "repo_layout"
+file = "src/session/served_residue.rs"
+symbol = "Classifier::classify"
+disposition = "fallback_correct"
+note = "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+reviewed = [
+    "\"it equals a version qontinui-claude-config origin/main held and replaced, but this \\",
+    "\"it equals neither qontinui-claude-config origin/main nor its checkout's copy\"",
+    "\"neither qontinui-claude-config origin/main nor its checkout holds it\".to_string()",
+    "\"qontinui-claude-config\",",
+    "match unreadable(ccfg.as_deref(), \"qontinui-claude-config\") {",
+]
+
+[[disposition]]
+class = "repo_layout"
+file = "src/session/served_residue.rs"
+symbol = "Classifier::never_reason"
+disposition = "fallback_correct"
+note = "Names the two provisioner-source histories in the never-provisioned reason; an absent checkout yields an UNKNOWN reason, never residue."
+reviewed = [
+    "(\"qontinui-claude-config\", self.refs.ccfg.as_deref()),",
+]
+
+[[disposition]]
+class = "repo_layout"
+file = "src/session/served_residue.rs"
+symbol = "ServedRefs::under"
+disposition = "fallback_correct"
+note = "Locates the reference checkout under the resolved workspace root; None or a missing dir is UNKNOWN downstream (fail closed), never a pass."
+reviewed = [
+    "ccfg: workspace_root.map(|w| w.join(\"qontinui-claude-config\")),",
+]
+
+[[disposition]]
+class = "repo_layout"
+file = "src/session/served_residue.rs"
+symbol = "const NEVER"
+disposition = "fallback_correct"
+note = "Prose of the never-provisioned verdict reason; no path is opened from it."
+reviewed = [
+    "const NEVER: &str = \"no runner provisioner source (the qontinui-claude-config or qontinui-runner history) has ever held this path\";",
+]
+
+[[disposition]]
+class = "repo_layout"
+file = "src/session/served_residue.rs"
+symbol = "static CANONICAL"
+disposition = "fallback_correct"
+note = "The provenance stamp grammar: canonical= names the qontinui-claude-config source by the stamp's own vocabulary (crate::provenance), not a filesystem path."
+reviewed = [
+    "r\"^qontinui-claude-config:\\.claude/(?:commands/[A-Za-z0-9._-]+\\.md|skills/[A-Za-z0-9._-]+/SKILL\\.md)$\",",
+]
+
+# The workload class census (plan
+# 2026-10-01-fleet-capacity-page-finds-the-bottleneck-and-the-idle-hardware
+# Phase 2; content from qontinui-runner#2362). Three new rows, each reviewed
+# here, so the unreviewed ceiling does not move.
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/fleet/workload_census.rs"
+symbol = "windows_cpu_readable"
+disposition = "fallback_correct"
+note = "An in-process OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) probe — no external tool — that tells the Windows census whether sysinfo could read a process's CPU times, so an unopenable process reports UNKNOWN CPU instead of sysinfo's default 0. Called only from the cfg(windows) HostCensus::take; the Linux and macOS collectors in the same file read /proc and libproc and mark an unreadable process UNKNOWN their own way, and any other host takes no census at all."
+reviewed = [
+    "cfg(windows)-only fn `windows_cpu_readable` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "repo_layout"
+file = "src/fleet/workload_census.rs"
+symbol = "class_of_unit"
+disposition = "fallback_correct"
+note = "A classifier arm that names the dev supervisor's systemd unit so its re-parented daemons count as the `supervisor` workload class. Nothing is resolved, launched or required: on an install with no supervisor (every published one) no unit matches, the arm never fires, and the process falls through to `other` — the honest class there. The class name is coord's closed vocabulary, not a path."
+reviewed = [
+    "if unit.starts_with(\"qontinui-supervisor\") {",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/fleet/resource_sample.rs"
+symbol = "wsl_probe_within"
+disposition = "fallback_correct"
+note = "The bounded, tree-reaping `wsl.exe` fork behind `wsl_probe` (which applies the default bound) and the `wsl` lane's one `cat` (whose bound grows by the workload census's in-guest budget). Every caller is cfg(windows); off Windows `collect_wsl_lane` returns None, because a WSL guest exists only under a Windows host."
+reviewed = [
+    "cfg(windows)-only fn `wsl_probe_within` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/session/resume_argv.rs"
+symbol = "ReplayRefusal::fmt"
+disposition = "fallback_correct"
+note = "Display text of ReplayRefusal::MsysPath (qontinui-runner#3707 review A5). On Windows a persisted absolute MSYS --add-dir (/c/work/lib) is refused instead of being typed into a PowerShell pane that cannot resolve it; the refusal falls back to the default resume (resumePlanFor -> kind: default with this reason logged), so the session still resumes, without that one flag. Nothing here assumes a developer box: it names the shell the pane runs and refuses rather than guesses."
+reviewed = [
+    'launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \',
+]

@@ -234,6 +234,47 @@ function SessionInfoPanelBody({
   );
 }
 
+/**
+ * The open panel. Its UI Bridge registration lives HERE, in the component that
+ * mounts only while the panel is open, not in the always-mounted dropdown: a
+ * registration owned by the dropdown outlived the panel `<div>`, so a closed
+ * panel stayed in the registry as a 0x0 `no-layout` element while its rows were
+ * gone, and a reader that took "the panel id is registered" as "the panel is
+ * open" read 404s for every row (plan
+ * 2026-12-05-session-info-oracle-answers-gates-after-confirm-and-reads-a-laid-out-page,
+ * Phase 2b). Registered while mounted, the panel id is present exactly when the
+ * panel is shown.
+ */
+function SessionInfoPanel({
+  state,
+  zoneIndex,
+  onClose,
+}: {
+  state: SessionInfoState;
+  zoneIndex: number;
+  onClose: () => void;
+}) {
+  const { ref: panelRef } = useUIElement({
+    id: sessionInfoElementId("panel", zoneIndex),
+    type: "generic",
+    label: `Session info panel (zone ${zoneIndex + 1})`,
+  });
+  return (
+    <div
+      ref={panelRef}
+      data-ui-bridge-id={sessionInfoElementId("panel", zoneIndex)}
+      // Same reasoning as the dropdown's trigger: `data-testid` is the
+      // attribute core discovery actually reads, so the panel keeps its stable
+      // id even if its registry entry is lost to a zone-slot id collision.
+      data-testid={sessionInfoElementId("panel", zoneIndex)}
+      className="absolute left-0 top-full mt-0.5 w-72 rounded-lg shadow-xl z-50 overflow-hidden"
+      style={{ backgroundColor: PANEL_BG, border: `1px solid ${PANEL_BORDER}` }}
+    >
+      <SessionInfoPanelBody state={state} zoneIndex={zoneIndex} onOpened={onClose} />
+    </div>
+  );
+}
+
 export function SessionInfoDropdown({
   claudeSessionId,
   zoneIndex,
@@ -250,11 +291,6 @@ export function SessionInfoDropdown({
     id: sessionInfoElementId("trigger", zoneIndex),
     type: "button",
     label: sessionInfoTriggerLabel(zoneIndex, trigger),
-  });
-  const { ref: panelRef } = useUIElement({
-    id: sessionInfoElementId("panel", zoneIndex),
-    type: "generic",
-    label: `Session info panel (zone ${zoneIndex + 1})`,
   });
 
   // Outside-click AND Escape both close. The outside-click half copies the
@@ -367,22 +403,7 @@ export function SessionInfoDropdown({
       </button>
 
       {open && (
-        <div
-          ref={panelRef}
-          data-ui-bridge-id={sessionInfoElementId("panel", zoneIndex)}
-          // Same reasoning as the trigger: `data-testid` is the attribute core
-          // discovery actually reads, so the panel keeps its stable id even if
-          // its registry entry is lost to a zone-slot id collision.
-          data-testid={sessionInfoElementId("panel", zoneIndex)}
-          className="absolute left-0 top-full mt-0.5 w-72 rounded-lg shadow-xl z-50 overflow-hidden"
-          style={{ backgroundColor: PANEL_BG, border: `1px solid ${PANEL_BORDER}` }}
-        >
-          <SessionInfoPanelBody
-            state={state}
-            zoneIndex={zoneIndex}
-            onOpened={() => setOpen(false)}
-          />
-        </div>
+        <SessionInfoPanel state={state} zoneIndex={zoneIndex} onClose={() => setOpen(false)} />
       )}
     </div>
   );

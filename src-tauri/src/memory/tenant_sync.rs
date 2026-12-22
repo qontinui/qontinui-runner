@@ -7,7 +7,7 @@
 //! mental models) call [`enqueue_memory_record`] to mirror a tenant-level
 //! copy of each memory into the web backend's agentic-memory store. The
 //! record rides the SAME local-first JSONL outbox pattern the session
-//! cloud-sync substrate shipped ([`crate::session::local_store::OutboxWriter`])
+//! coord-sync substrate shipped ([`crate::session::local_store::OutboxWriter`])
 //! — a dedicated `memory-outbox.jsonl` file with a new
 //! [`SessionEventKind::MemoryRecord`] entry kind — and a drain loop batches
 //! pending records (≤ [`MAX_BATCH`] per request, the server cap) to
@@ -57,7 +57,7 @@
 //!
 //! ## Gates + posture
 //!
-//! 1. **Consent gate (hard)** — `Settings.cloud_sync_enabled`. Default
+//! 1. **Consent gate (hard)** — `Settings.coord_sync_enabled`. Default
 //!    `true` as of plan
 //!    `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
 //!    §3.5 (ship-on with a reachable off-switch, per `engineering-priorities`
@@ -345,7 +345,7 @@ impl TenantMemoryRecord {
     }
 }
 
-/// Consent-gate probe (`Settings.cloud_sync_enabled`). Injected so tests
+/// Consent-gate probe (`Settings.coord_sync_enabled`). Injected so tests
 /// never touch the machine's real `settings.json` — same pattern as
 /// [`crate::session::restore_record_emitter::ConsentGate`].
 pub type ConsentGate = Box<dyn Fn() -> bool + Send + Sync>;
@@ -398,7 +398,7 @@ impl std::fmt::Debug for TenantMemorySync {
 
 impl TenantMemorySync {
     /// Production constructor: gate reads [`crate::egress::transcript_sync_permitted`]
-    /// (the user's `Settings.cloud_sync_enabled` AND the tenant's
+    /// (the user's `Settings.coord_sync_enabled` AND the tenant's
     /// `egress_transcript_sync`), bearer reads the default device-JWT
     /// slot.
     pub fn new(outbox: Arc<OutboxWriter>, machine_id: Uuid) -> Self {
@@ -722,7 +722,7 @@ static GLOBAL: OnceLock<Option<Arc<TenantMemorySync>>> = OnceLock::new();
 
 /// Enqueue a tenant-memory record via the process-global emitter.
 ///
-/// - Consent gate (hard): with the user's `cloud_sync_enabled` or the tenant's
+/// - Consent gate (hard): with the user's `coord_sync_enabled` or the tenant's
 ///   `egress_transcript_sync` off this returns
 ///   immediately — the sync is never even initialized, no file is created,
 ///   nothing egresses.
@@ -1034,7 +1034,7 @@ mod tests {
         sync.enqueue(record("Task succeeded", "did the thing"));
         assert!(
             outbox.pending().unwrap().is_empty(),
-            "cloud_sync_enabled off ⇒ nothing is written to the outbox"
+            "coord_sync_enabled off ⇒ nothing is written to the outbox"
         );
     }
 

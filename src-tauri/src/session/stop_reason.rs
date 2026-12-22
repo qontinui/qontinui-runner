@@ -491,6 +491,7 @@ mod tests {
 
     fn rec(state: &str, close_reason: Option<&str>) -> TerminalSessionRecord {
         TerminalSessionRecord {
+            resume_flags: None,
             claude_session_id: "sess-1".to_string(),
             config_dir: None,
             working_dir: Some("/repo".to_string()),
@@ -532,6 +533,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            gate_dispatched_at: None,
         }
     }
 
@@ -1541,17 +1543,17 @@ mod tests {
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
-                "CLOSE_REASON_SUPERSEDED",
-            ),
-            (
-                "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::record_open",
+                "SessionLifecycleStore::repair_terminal_id_collisions",
                 "CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE",
             ),
             (
                 "session/session_lifecycle_store.rs",
-                "SessionLifecycleStore::repair_terminal_id_collisions",
+                "record_open_into_map",
+                "CLOSE_REASON_SUPERSEDED",
+            ),
+            (
+                "session/session_lifecycle_store.rs",
+                "record_open_into_map",
                 "CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE",
             ),
             (

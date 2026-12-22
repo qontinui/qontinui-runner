@@ -211,7 +211,7 @@ set_checks() {
       ([range($a) | {name: "ci", app: {slug: "github-actions"}}]
        + [range($c) | {name: "Qontinui merge gate", app: {slug: "qontinui-merge-orchestrator"}}]) as $all
       | if ($all | length) == 0 then {total_count: 0, check_runs: []}
-        else ($all | _nwise(100) | {total_count: ($all | length), check_runs: .}) end
+        else (range(0; $all | length; 100) as $o | {total_count: ($all | length), check_runs: $all[$o:$o + 100]}) end
     ' > "$fx/checks.$i"
   done
 }

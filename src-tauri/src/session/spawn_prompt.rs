@@ -574,9 +574,428 @@ fn shell_pane_prompt_env_from(
     }
 }
 
+// ===========================================================================
+// Command-line budget: spill over-long argv text to files
+// ===========================================================================
+
+/// Windows `CreateProcessW`'s `lpCommandLine` ceiling, in UTF-16 code units
+/// including the terminating NUL. Past it the spawn fails with
+/// `os error 206` ("The filename or extension is too long") before `claude`
+/// ever runs — finding `5ee03a46`: the Merge Shepherd's ~27 KB playbook as the
+/// trailing positional prompt failed every spawn on Windows while the same
+/// argv ran on Linux.
+pub const WINDOWS_COMMAND_LINE_MAX: usize = 32_767;
+
+/// The estimated command-line length past which [`fit_argv_to_command_line`]
+/// moves text off argv. Well under [`WINDOWS_COMMAND_LINE_MAX`]: the estimate
+/// is already a conservative upper bound on quoting, and the headroom absorbs
+/// what the estimate does not see (the PTY layer's own program quoting, and
+/// any future token appended after the launch seam renders).
+/// The rule applies on every OS, so a spawn behaves the same on Linux as on
+/// Windows and the Windows case is testable on any CI host.
+pub const ARGV_SPILL_BUDGET: usize = 24_000;
+
+/// An upper bound on the length `arg` contributes to a Windows command line:
+/// its UTF-16 length, plus one escape per `"` or `\` (the worst case of the
+/// MSVC quoting rules), plus the surrounding quotes and the separating space.
+fn windows_arg_cost(arg: &str) -> usize {
+    let escapes = arg.chars().filter(|c| *c == '"' || *c == '\\').count();
+    arg.encode_utf16().count() + escapes + 3
+}
+
+/// The conservative Windows command-line length estimate for `argv`
+/// (program included).
+pub fn estimated_command_line_len(argv: &[String]) -> usize {
+    argv.iter().map(|a| windows_arg_cost(a)).sum()
+}
+
+/// The short positional prompt that replaces an initial prompt spilled to
+/// `path`. It names the file and tells the session to read ALL of it first,
+/// because the file IS the session's first message. A spilled prompt that
+/// opened with a `/command` reaches the model as text to follow rather than as
+/// a slash-command dispatch; only a prompt over [`MIN_SPILL_CHARS`] on an
+/// over-budget argv is ever spilled, and the fleet's slash-command
+/// continuations are far shorter.
+pub fn spilled_prompt_pointer(path: &Path, chars: usize) -> String {
+    format!(
+        "The runner delivered this session's initial instructions in a file, because \
+         they are {chars} characters long — too long for a process command line \
+         (Windows caps one at {WINDOWS_COMMAND_LINE_MAX}). Before doing anything else, \
+         read the WHOLE file with the Read tool (in offset/limit chunks if one read \
+         is truncated), then follow it exactly, as if its text had been this message:\n\n{}",
+        path.display()
+    )
+}
+
+/// [`fit_argv_to_command_line_in`] over [`claude_hook::session_restore_dir`].
+pub fn fit_argv_to_command_line(argv: Vec<String>) -> Vec<String> {
+    fit_argv_to_command_line_in(&claude_hook::session_restore_dir(), argv)
+}
+
+/// Narrow a spilled-prompt file to its owner. A spawn prompt can carry
+/// per-run credentials (a condition check's report token), which on argv were
+/// transient; on disk they must not be world-readable. On Windows the file
+/// inherits the per-user profile dir's ACL. Best-effort: a failure is logged.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(error = %e, file = %path.display(), "spawn-prompt: chmod 600 failed");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// A text shorter than this is never spilled: its pointer (or file path)
+/// would cost about as much argv as the text itself.
+const MIN_SPILL_CHARS: usize = 2_048;
+
+/// One spillable text in a spawn argv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spillable {
+    /// The caller's positional prompt: the token right after the FIRST `--`
+    /// (launch-template words salvaged by the seam may follow it).
+    Prompt(usize),
+    /// `--append-system-prompt <text>` — the flag at this index, text after.
+    InlineSystemPrompt(usize),
+    /// `--append-system-prompt=<text>` — one attached token at this index.
+    AttachedSystemPrompt(usize),
+}
+
+/// The spillable texts in `argv` with their command-line cost, largest first.
+fn spillable_texts(argv: &[String]) -> Vec<(Spillable, usize)> {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let has_file_flag = argv[..end].iter().any(|a| {
+        a == APPEND_SYSTEM_PROMPT_FILE_FLAG
+            || a.starts_with(&format!("{APPEND_SYSTEM_PROMPT_FILE_FLAG}="))
+    });
+    let attached = format!("{APPEND_SYSTEM_PROMPT_FLAG}=");
+    let mut out = Vec::new();
+    if let Some(p) = argv.get(end + 1) {
+        out.push((Spillable::Prompt(end + 1), windows_arg_cost(p)));
+    }
+    // A file flag already present means a second one would be refused.
+    if !has_file_flag {
+        for (i, a) in argv[..end].iter().enumerate() {
+            if a == APPEND_SYSTEM_PROMPT_FLAG && i + 1 < end {
+                out.push((
+                    Spillable::InlineSystemPrompt(i),
+                    windows_arg_cost(&argv[i + 1]),
+                ));
+                break;
+            }
+            if a.starts_with(&attached) {
+                out.push((Spillable::AttachedSystemPrompt(i), windows_arg_cost(a)));
+                break;
+            }
+        }
+    }
+    out.sort_by_key(|x| std::cmp::Reverse(x.1));
+    out
+}
+
+/// Keep a `claude` spawn argv under [`ARGV_SPILL_BUDGET`] by moving its
+/// unbounded texts into content-addressed files in
+/// `base_dir/`[`SPAWN_PROMPTS_DIR`] (same naming, reuse and age prune as
+/// [`compose_spawn_prompt_in`]). Largest first, re-checking the budget after
+/// each, and never a text under [`MIN_SPILL_CHARS`]:
+///
+/// - the positional prompt (the token after the first `--`) becomes
+///   [`spilled_prompt_pointer`];
+/// - an inline `--append-system-prompt <text>` (or `=<text>`) becomes
+///   `--append-system-prompt-file <path>` — one flag still, never both
+///   (Claude Code refuses the pair), and never when a file flag is present.
+///
+/// An argv already within budget is returned unchanged, byte for byte, so
+/// every ordinary spawn keeps its exact historical shape. A write failure
+/// leaves that text inline and logs at `warn`: the spawn then fails exactly as
+/// it would have, and the log names why.
+pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Vec<String> {
+    if estimated_command_line_len(&argv) <= ARGV_SPILL_BUDGET {
+        return argv;
+    }
+
+    // Set when the positional prompt was spilled: the session must be able to
+    // READ that file even under an operator allow-list permission posture
+    // (`--permission-mode dontAsk` refuses a Read outside the workdir and its
+    // `--add-dir`s), so the dir is added before the `--` below.
+    let mut spilled_prompt_dir: Option<PathBuf> = None;
+    for (which, _) in spillable_texts(&argv) {
+        if estimated_command_line_len(&argv) <= ARGV_SPILL_BUDGET {
+            break;
+        }
+        match which {
+            Spillable::Prompt(i) => {
+                let chars = argv[i].chars().count();
+                if chars < MIN_SPILL_CHARS {
+                    continue;
+                }
+                match compose_spawn_prompt_in(base_dir, None, &argv[i]) {
+                    Ok(path) => {
+                        restrict_to_owner(&path);
+                        spilled_prompt_dir = path.parent().map(Path::to_path_buf);
+                        tracing::info!(
+                            chars,
+                            file = %path.display(),
+                            "spawn-prompt: initial prompt is too long for a command line — \
+                             delivered via a file, the positional prompt points at it"
+                        );
+                        argv[i] = spilled_prompt_pointer(&path, chars);
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        chars,
+                        "spawn-prompt: could not write the over-long initial prompt to a \
+                         file — leaving it on argv, where the spawn may fail (Windows os \
+                         error 206)"
+                    ),
+                }
+            }
+            Spillable::InlineSystemPrompt(i) | Spillable::AttachedSystemPrompt(i) => {
+                let attached = matches!(which, Spillable::AttachedSystemPrompt(_));
+                let text = if attached {
+                    argv[i]
+                        .split_once('=')
+                        .map(|(_, t)| t.to_string())
+                        .unwrap_or_default()
+                } else {
+                    argv[i + 1].clone()
+                };
+                if text.chars().count() < MIN_SPILL_CHARS {
+                    continue;
+                }
+                match compose_spawn_prompt_in(base_dir, None, &text) {
+                    Ok(path) => {
+                        tracing::info!(
+                            file = %path.display(),
+                            "spawn-prompt: inline system prompt moved to \
+                             --append-system-prompt-file to fit the command line"
+                        );
+                        let path = path.to_string_lossy().into_owned();
+                        if attached {
+                            argv[i] = format!("{APPEND_SYSTEM_PROMPT_FILE_FLAG}={path}");
+                        } else {
+                            argv[i] = APPEND_SYSTEM_PROMPT_FILE_FLAG.to_string();
+                            argv[i + 1] = path;
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "spawn-prompt: could not write the inline system prompt to a file — \
+                         leaving it on argv"
+                    ),
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = spilled_prompt_dir {
+        // Attached form only: the space-separated `--add-dir` is variadic and
+        // would swallow what follows it.
+        let at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+        argv.insert(at, format!("--add-dir={}", dir.display()));
+    }
+
+    let len = estimated_command_line_len(&argv);
+    if len > ARGV_SPILL_BUDGET {
+        tracing::warn!(
+            estimated = len,
+            budget = ARGV_SPILL_BUDGET,
+            "spawn-prompt: argv is still over the command-line budget after spilling — \
+             on Windows the spawn may fail with os error 206"
+        );
+    }
+    argv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    /// A >32K positional prompt — the Merge Shepherd's shape in finding
+    /// `5ee03a46` — never lands on argv: it goes to a file holding its exact
+    /// bytes, and the positional is a short pointer naming that file.
+    #[test]
+    fn an_over_long_positional_prompt_is_spilled_to_a_file_not_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prompt = format!(
+            "# Playbook\n{}",
+            "do the thing \"quoted\" \\ ".repeat(2_000)
+        );
+        assert!(prompt.len() > WINDOWS_COMMAND_LINE_MAX);
+        let mut argv = s(&[
+            "C:/bin/claude.exe",
+            "--dangerously-skip-permissions",
+            "--append-system-prompt-file",
+            "C:/rt/spawn-prompts/spawn-1.md",
+            "--",
+        ]);
+        argv.push(prompt.clone());
+
+        let out = fit_argv_to_command_line_in(tmp.path(), argv.clone());
+
+        assert!(estimated_command_line_len(&out) < WINDOWS_COMMAND_LINE_MAX);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert!(!out.iter().any(|a| a.contains("do the thing")));
+        // Every flag before the positional is untouched; the spill adds ONE
+        // attached `--add-dir` for the prompt's dir, just ahead of the `--`.
+        let dir = tmp.path().join(SPAWN_PROMPTS_DIR);
+        assert_eq!(out[..4], argv[..4]);
+        assert_eq!(out[4], format!("--add-dir={}", dir.display()));
+        assert_eq!(out[5], "--");
+        assert_eq!(out.len(), argv.len() + 1);
+        let pointer = out.last().unwrap();
+        let file = dir.join(spawn_prompt_file_name(&prompt));
+        assert!(pointer.contains(&file.display().to_string()), "{pointer}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), prompt);
+    }
+
+    #[test]
+    fn an_argv_within_budget_is_returned_unchanged_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = s(&[
+            "claude",
+            "--append-system-prompt",
+            "brief",
+            "--",
+            "run /babysit-prs",
+        ]);
+        assert_eq!(fit_argv_to_command_line_in(tmp.path(), argv.clone()), argv);
+        assert!(!tmp.path().join(SPAWN_PROMPTS_DIR).exists());
+    }
+
+    /// When the positional alone does not bring it under budget, an inline
+    /// system prompt moves to the FILE flag — one flag, never both.
+    #[test]
+    fn an_over_long_inline_system_prompt_moves_to_the_file_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brief = "x".repeat(30_000);
+        let argv = vec![
+            "claude".to_string(),
+            APPEND_SYSTEM_PROMPT_FLAG.to_string(),
+            brief.clone(),
+            "--".to_string(),
+            "short prompt".to_string(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert!(!out.iter().any(|a| a == APPEND_SYSTEM_PROMPT_FLAG));
+        assert_eq!(out[1], APPEND_SYSTEM_PROMPT_FILE_FLAG);
+        assert_eq!(std::fs::read_to_string(&out[2]).unwrap(), brief);
+        assert_eq!(out[4], "short prompt");
+    }
+
+    #[test]
+    fn a_failed_spill_leaves_the_argv_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(SPAWN_PROMPTS_DIR), "not a dir").unwrap();
+        let mut argv = s(&["claude", "--"]);
+        argv.push("y".repeat(40_000));
+        assert_eq!(fit_argv_to_command_line_in(tmp.path(), argv.clone()), argv);
+    }
+
+    /// The prompt is the token after the FIRST `--`, even when the launch
+    /// seam appended salvaged template words after it.
+    #[test]
+    fn the_prompt_is_found_after_the_first_terminator_even_with_trailing_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prompt = "z".repeat(40_000);
+        let argv = vec![
+            "claude".to_string(),
+            "--".to_string(),
+            prompt.clone(),
+            "template".to_string(),
+            "words".to_string(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert_eq!(
+            out[1],
+            format!("--add-dir={}", tmp.path().join(SPAWN_PROMPTS_DIR).display())
+        );
+        assert_eq!(out[2], "--");
+        assert_eq!(out[4..], ["template".to_string(), "words".to_string()]);
+        let path = out[3].lines().last().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);
+    }
+
+    #[test]
+    fn an_attached_inline_system_prompt_moves_to_the_attached_file_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brief = "b".repeat(30_000);
+        let argv = vec![
+            "claude".to_string(),
+            format!("{APPEND_SYSTEM_PROMPT_FLAG}={brief}"),
+            "--".to_string(),
+            "go".to_string(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        let path = out[1]
+            .strip_prefix(&format!("{APPEND_SYSTEM_PROMPT_FILE_FLAG}="))
+            .expect("attached file flag");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), brief);
+        assert_eq!(out[3], "go");
+    }
+
+    /// A file carrier already present is never joined by a second one.
+    #[test]
+    fn no_second_system_prompt_flag_is_added_beside_a_file_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = vec![
+            "claude".to_string(),
+            APPEND_SYSTEM_PROMPT_FILE_FLAG.to_string(),
+            "/x/spawn-1.md".to_string(),
+            APPEND_SYSTEM_PROMPT_FLAG.to_string(),
+            "c".repeat(30_000),
+            "--".to_string(),
+            "go".to_string(),
+        ];
+        assert_eq!(fit_argv_to_command_line_in(tmp.path(), argv.clone()), argv);
+    }
+
+    /// Both texts over budget together: both spill, one file flag, and the
+    /// prompt file is owner-only on Unix.
+    #[test]
+    fn both_the_prompt_and_the_inline_system_prompt_spill_when_both_must() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brief = "s".repeat(30_000);
+        let prompt = "p".repeat(30_000);
+        let argv = vec![
+            "claude".to_string(),
+            APPEND_SYSTEM_PROMPT_FLAG.to_string(),
+            brief.clone(),
+            "--".to_string(),
+            prompt.clone(),
+        ];
+        let out = fit_argv_to_command_line_in(tmp.path(), argv);
+        assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
+        assert_eq!(out[1], APPEND_SYSTEM_PROMPT_FILE_FLAG);
+        assert_eq!(std::fs::read_to_string(&out[2]).unwrap(), brief);
+        assert!(out[3].starts_with("--add-dir="));
+        assert_eq!(out[4], "--");
+        let path = out[5].lines().last().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn the_estimate_counts_utf16_units_and_worst_case_escapes() {
+        assert_eq!(estimated_command_line_len(&s(&["ab"])), 5);
+        assert_eq!(estimated_command_line_len(&s(&["a\"b\\"])), 4 + 2 + 3);
+        // One astral char is two UTF-16 units.
+        assert_eq!(estimated_command_line_len(&s(&["\u{1F600}"])), 2 + 3);
+    }
 
     fn tenant() -> uuid::Uuid {
         uuid::Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap()
@@ -3103,6 +3522,414 @@ mod script_tests {
         if zsh_skips > 0 {
             eprintln!("shell-integration marks: {zsh_skips} zsh case(s) SKIPPED (zsh is not installed); the zsh integration is unexercised on this host");
         }
+    }
+
+    // ---- Phase 6 (plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions,
+    // D11): the launch argv and the session id travel shim → env → hook → PTY.
+
+    /// Run `program args` under a REAL pseudo-terminal (so `/dev/tty` exists,
+    /// as it does for a hook inside a pane) with exactly `envs`, and return
+    /// every byte the terminal received.
+    fn run_under_pty(program: &Path, args: &[&str], envs: &[(&str, &str)]) -> Vec<u8> {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::Read;
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 200,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("a pty");
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        cmd.env_clear();
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn under the pty");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+            }
+            let _ = tx.send(all);
+        });
+        let deadline = std::time::Instant::now() + SCRIPT_BUDGET;
+        loop {
+            if child.try_wait().expect("poll the child").is_some() {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{} hung under the pty", program.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(pair.master);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the pty reader finished")
+    }
+
+    /// The `session_start` report a terminal's grid would route, parsed —
+    /// the runner's own reader-thread path over the bytes a pane received.
+    fn report_from_pty(
+        bytes: &[u8],
+    ) -> Option<crate::terminal::session_start_sideband::SessionStartReport> {
+        let mut grid = crate::terminal::grid::Grid::new(200, 24);
+        let mut parser = vte::Parser::new();
+        grid.feed(&mut parser, bytes);
+        let raw = grid.take_session_start_sideband()?;
+        crate::terminal::session_start_sideband::parse_session_start(&raw)
+    }
+
+    /// A fake `curl` (in `dir`) that writes the body it was handed with `-d`
+    /// to `<dir>/posted-body.json`.
+    fn body_recording_curl(dir: &Path, bash: &Path) -> std::path::PathBuf {
+        let body = dir.join("posted-body.json");
+        write_exe(
+            &dir.join("curl"),
+            &format!(
+                "#!{}\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -d ]; then printf '%s' \"$2\" > '{}'; fi; shift; done\n",
+                bash.display(),
+                body.display()
+            ),
+        );
+        body
+    }
+
+    /// The whole chain, with the real scripts: the identity shim exports the
+    /// argv it received (runner plumbing removed) to `claude`; `claude`'s
+    /// SessionStart hook POSTs it in its LOOPBACK body and writes only the
+    /// session id over the PTY (review r1, H1); the runner's grid routes the
+    /// report; the runner derives the relaunch flags from the POSTed argv.
+    #[test]
+    fn launch_argv_rides_the_post_body_and_only_the_id_rides_the_pty() {
+        let _serial = exe_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let bash = which_host("bash").expect("bash is on PATH");
+        let shim_dir = tmp.path().join("shim");
+        let real_dir = tmp.path().join("real");
+        let bin_dir = tmp.path().join("bin");
+        for d in [&shim_dir, &real_dir, &bin_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let posted = body_recording_curl(&bin_dir, &bash);
+        let hook = tmp.path().join("claude_session_hook.sh");
+        write_exe(&hook, SESSION_HOOK);
+        let payload = tmp.path().join("payload.json");
+        std::fs::write(&payload, session_start_payload("startup")).unwrap();
+        // The "real" claude does what Claude Code does at startup: runs the
+        // SessionStart hook with the payload on stdin, in its own environment.
+        write_exe(
+            &real_dir.join("claude"),
+            &format!(
+                "#!{}\n'{}' '{}' < '{}'\n",
+                bash.display(),
+                bash.display(),
+                hook.display(),
+                payload.display()
+            ),
+        );
+        let rendered = IDENTITY_SHIM_BASH
+            .replace("@@TOOL@@", "claude")
+            .replace("@@SHIM_DIR@@", &shim_dir.to_string_lossy());
+        write_exe(&shim_dir.join("claude"), &rendered);
+        let path = format!(
+            "{}:{}:{}:/usr/bin:/bin",
+            shim_dir.display(),
+            real_dir.display(),
+            bin_dir.display()
+        );
+        let out = run_under_pty(
+            &bash,
+            &[
+                shim_dir.join("claude").to_str().unwrap(),
+                // The prompt FIRST: after the variadic `--add-dir` it would be
+                // one more directory, exactly as `claude`'s own parser reads it.
+                "PROMPT-fix the build",
+                "--model",
+                "opus",
+                "--settings",
+                "{\"env\":{\"KEY\":\"sk-SECRET\"}}",
+                "--append-system-prompt",
+                "You are in the runner.\nMulti-line context; with \"quotes\".",
+                "--add-dir",
+                "/srv/a",
+                "c1\u{9c}csi\u{9b}6n",
+            ],
+            &[
+                ("PATH", path.as_str()),
+                ("QONTINUI_INSTALL_INTERCEPT_PORT", "9876"),
+                ("QONTINUI_TERMINAL_ID", "term-1"),
+            ],
+        );
+        let report = report_from_pty(&out).unwrap_or_else(|| {
+            panic!(
+                "no session_start report reached the pty: {:?}",
+                String::from_utf8_lossy(&out)
+            )
+        });
+        assert_eq!(report.session_id, SESSION_ID);
+        assert_eq!(report.source.as_deref(), Some("startup"));
+        let pty = String::from_utf8_lossy(&out);
+        for never in ["PROMPT", "SECRET", "--model", "argv"] {
+            assert!(!pty.contains(never), "{never} crossed the PTY: {pty:?}");
+        }
+
+        let body = std::fs::read_to_string(&posted).expect("the hook POSTed");
+        let body: serde_json::Value = serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("the POST body is not JSON ({e}): {body}"));
+        let argv = crate::session::resume_argv::parse_argv_value(&body["argv"])
+            .expect("the argv rode the POST body");
+        assert_eq!(
+            argv,
+            [
+                "--model",
+                "opus",
+                "--add-dir",
+                "/srv/a",
+                "c1\u{9c}csi\u{9b}6n"
+            ]
+            .map(String::from),
+            "only the allowlisted flags leave the shim (review r2, N1): no prompt, no \
+             --settings value, no runner plumbing; C1 controls arrive escaped and intact"
+        );
+        let raw_body = std::fs::read_to_string(&posted).unwrap();
+        for never in ["PROMPT", "SECRET", "--settings"] {
+            assert!(
+                !raw_body.contains(never),
+                "{never} left the shim: {raw_body}"
+            );
+        }
+        assert_eq!(
+            crate::session::resume_argv::derive_resume_flags(&argv, SESSION_ID, Some("/w")),
+            Some(crate::session::resume_argv::ResumeFlags::Refused {
+                reason: "launch argument 4 (flag --add-dir) is not shell-inert; its replay is \
+                         refused rather than escaped"
+                    .into()
+            }),
+            "the C1 token after the variadic --add-dir is one more directory, so the replay \
+             is refused and the relaunch falls back to the default resume"
+        );
+    }
+
+    /// The hook alone, under a real PTY: the OSC carries ONLY a UUID id and a
+    /// known source — never the argv — as one short sequence; an argv that is
+    /// not printable ASCII (a raw ESC, a raw C1 ST/CSI) is left out of the
+    /// POST body; an id that is not a UUID sends no report at all; and
+    /// without a terminal the hook is a silent no-op.
+    #[test]
+    fn the_session_hook_reports_only_checked_values() {
+        let _serial = exe_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let bash = which_host("bash").expect("bash is on PATH");
+        let posted = body_recording_curl(tmp.path(), &bash);
+        let hook = tmp.path().join("claude_session_hook.sh");
+        write_exe(&hook, SESSION_HOOK);
+        let path = format!("{}:/usr/bin:/bin", tmp.path().display());
+        let run = |payload: &str, argv: &str| {
+            let _ = std::fs::remove_file(&posted);
+            let file = tmp.path().join("payload.json");
+            std::fs::write(&file, payload).unwrap();
+            let script = format!(
+                "'{}' '{}' < '{}'",
+                bash.display(),
+                hook.display(),
+                file.display()
+            );
+            let out = run_under_pty(
+                &bash,
+                &["-c", &script],
+                &[
+                    ("PATH", path.as_str()),
+                    ("QONTINUI_INSTALL_INTERCEPT_PORT", "9876"),
+                    ("QONTINUI_LAUNCH_ARGV", argv),
+                ],
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&posted).unwrap_or_default())
+                    .unwrap_or(serde_json::Value::Null);
+            (out, body)
+        };
+
+        // A clean argv rides the body; the OSC is the id and source only.
+        let (out, body) = run(&session_start_payload("resume"), "[\"--model\",\"x\"]");
+        let report = report_from_pty(&out).expect("the id is reported");
+        assert_eq!(report.session_id, SESSION_ID);
+        assert_eq!(report.source.as_deref(), Some("resume"));
+        let osc = format!(
+            "\x1b]9999;session_start;{{\"session_id\":\"{SESSION_ID}\",\"source\":\"resume\"}}\x07"
+        );
+        assert!(
+            out.windows(osc.len()).any(|w| w == osc.as_bytes()),
+            "exactly the id-only sequence: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(body["argv"], serde_json::json!(["--model", "x"]));
+
+        // Raw control bytes — ESC, and the C1 ST / CSI that end an OSC in
+        // xterm.js (review r1, M1) — keep the argv out of the body.
+        for hostile in [
+            "[\"--model\",\"x\u{1b}]0;pwned\u{7}\"]",
+            "[\"--model\",\"x\u{9c}pwned\"]",
+            "[\"--model\",\"x\u{9b}6n\"]",
+        ] {
+            let (out, body) = run(&session_start_payload("startup"), hostile);
+            assert!(report_from_pty(&out).is_some(), "the id still goes");
+            assert!(
+                body.get("session_id").is_some(),
+                "the POST still goes: {body}"
+            );
+            assert!(
+                body.get("argv").is_some_and(serde_json::Value::is_null),
+                "{hostile:?} must be left out — sent as an explicit null (review r3, R1): {body}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out).contains("pwned"),
+                "nothing reaches the pane: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+
+        // No argv at all: the key is still sent, as null, so the runner tells
+        // this report from the identity shim's early POST (review r3, R1).
+        let (_, body) = run(&session_start_payload("startup"), "");
+        assert!(
+            body.get("argv").is_some_and(serde_json::Value::is_null),
+            "{body}"
+        );
+
+        // Not a UUID: no report at all.
+        for id in [
+            "abc;rm -rf",
+            "second-id",
+            "c4095874264a4ce79c7f7d6c9b1748ba",
+        ] {
+            let (out, _) = run(
+                &format!("{{\"session_id\":\"{id}\",\"source\":\"startup\"}}"),
+                "[]",
+            );
+            assert!(
+                !out.windows(5).any(|w| w == b"\x1b]9999"),
+                "{id}: a non-UUID id sends no report: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+
+        // No controlling terminal: the existing harness's run, which asserts
+        // success, and nothing on stderr from the /dev/tty write. That harness
+        // takes the exe lock itself, and the lock is not re-entrant.
+        drop(_serial);
+        let headless = run_session_hook(&session_start_payload("startup"), &["python3"]);
+        assert!(headless.stderr.is_empty(), "{}", headless.stderr);
+    }
+
+    /// The shim exports printable-ASCII JSON — every non-ASCII character,
+    /// C1 controls included, as `\uXXXX` (review r1, M1) — and a NESTED
+    /// `claude` (the recursion guard is set by the outer shim's exec) does not
+    /// inherit its parent's launch argv: its own hook would report the
+    /// parent's flags under the nested session's id.
+    #[test]
+    fn bash_identity_shim_exports_the_launch_argv_and_a_nested_launch_drops_it() {
+        let _serial = exe_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let shim_dir = tmp.path().join("shim");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let out = real_dir.join("env.txt");
+        write_exe(
+            &real_dir.join("claude"),
+            &format!(
+                "#!/usr/bin/env bash\nprintf '%s' \"${{QONTINUI_LAUNCH_ARGV-<unset>}}\" > '{}'\n",
+                out.display()
+            ),
+        );
+        let rendered = IDENTITY_SHIM_BASH
+            .replace("@@TOOL@@", "claude")
+            .replace("@@SHIM_DIR@@", &shim_dir.to_string_lossy());
+        write_exe(&shim_dir.join("claude"), &rendered);
+        let run = |guard: bool| {
+            let mut cmd = Command::new("bash");
+            cmd.arg(shim_dir.join("claude"))
+                .args([
+                    "PROMPT first",
+                    "--model",
+                    "opus\u{9c}6n",
+                    "--mcp-config",
+                    "{\"mcpServers\":{\"x\":{\"headers\":{\"Authorization\":\"Bearer SECRET\"}}}}",
+                    "--settings",
+                    "SETTINGSVALUE",
+                    "--append-system-prompt-file=/x",
+                    "--add-dir",
+                    "tab\there",
+                    "\u{fc}n\u{ef}\u{1f600}",
+                    "--verbose",
+                ])
+                .env_clear()
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}:/usr/bin:/bin",
+                        shim_dir.display(),
+                        real_dir.display()
+                    ),
+                )
+                .env("LANG", "C.UTF-8")
+                .env("QONTINUI_LAUNCH_ARGV", "[\"--from-the-parent\"]");
+            if guard {
+                cmd.env("QONTINUI_INSTALL_INTERCEPT_GUARD", "1");
+            }
+            let res = output_with_timeout(cmd, SCRIPT_BUDGET).expect("the shim runs");
+            assert!(
+                res.status.success(),
+                "{}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            std::fs::read_to_string(&out).expect("the real claude ran")
+        };
+        let exported = run(false);
+        assert!(
+            exported.bytes().all(|b| (b' '..=b'~').contains(&b)),
+            "printable ASCII only: {exported:?}"
+        );
+        for never in [
+            "PROMPT",
+            "SECRET",
+            "SETTINGSVALUE",
+            "--mcp-config",
+            "--settings",
+            "/x",
+        ] {
+            assert!(!exported.contains(never), "{never} exported: {exported}");
+        }
+        assert!(exported.contains("\\u009c6n"), "{exported}");
+        assert!(
+            exported.contains("\\ud83d\\ude00"),
+            "a surrogate pair: {exported}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&exported)
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {exported}"));
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                "--model",
+                "opus\u{9c}6n",
+                "--add-dir",
+                "tab\there",
+                "\u{fc}n\u{ef}\u{1f600}",
+                "--verbose"
+            ])
+        );
+        assert_eq!(run(true), "<unset>", "a nested launch carries no argv");
     }
 }
 

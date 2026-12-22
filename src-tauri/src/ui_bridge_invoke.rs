@@ -480,7 +480,7 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "terminal_set_title",
         dispatch: Dispatch::Frontend,
-        description: "Update a terminal session's display title. Mirrors OSC 0/2 titles emitted by the PTY into TerminalSession.title and broadcasts terminal-title-changed to other webviews / WS subscribers. Pair to ZoneGrid's onTitleChange handler.",
+        description: "Record a terminal session's current-activity title (the OSC 0/2 title the PTY child emits) as TerminalSession.activity_title and broadcast terminal-title-changed {id, activityTitle} to other webviews / WS subscribers. Never rewrites the session's display title or the lifecycle record's conversation title. Pair to ZoneGrid's onTitleChange handler.",
         args_schema: r#"{"type":"object","required":["terminalId","title"],"properties":{"terminalId":{"type":"string"},"title":{"type":"string"}},"additionalProperties":false}"#,
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":["object","null"]}}}"#,
         // Required `terminalId` + `title`; empty-args probe would always
@@ -568,24 +568,24 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
         // token to be useful, so there is nothing to project.
         observe_projection: None,
     },
-    // ---- Gate-1 headless-reachable cloud-sync settings (plan
+    // ---- Gate-1 headless-reachable coord-sync settings (plan
     // 2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls §3.5) ----
     //
-    // `get_cloud_sync_settings` / `save_cloud_sync_settings`
-    // (`crate::commands::cloud_sync_settings`) were, until this plan, wired
+    // `get_coord_sync_settings` / `save_coord_sync_settings`
+    // (`crate::commands::coord_sync_settings`) were, until this plan, wired
     // only into the desktop `WebIntegrationSettings.tsx` settings panel via
     // Tauri IPC -- unreachable from a headless (`QONTINUI_SERVER_MODE`)
     // runner instance with no webview at all. Mirrors the
     // `get_coord_device_token` precedent immediately above: the underlying
     // fns are plain `settings.json` read/write with no webview dependency,
     // so `Dispatch::InProcess` is what lets a headless box read and flip
-    // gate 1 of the session-history cloud-sync consent model over HTTP.
+    // gate 1 of the session-history coord-sync consent model over HTTP.
     ProxyableCommand {
-        name: "get_cloud_sync_settings",
+        name: "get_coord_sync_settings",
         dispatch: Dispatch::InProcess,
-        description: "Return this runner's current cloud-sync consent settings -- gate 1 (`cloud_sync_enabled`) of the session-history cloud-sync consent model (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can read it without a desktop session). `Dispatch::InProcess`: a plain settings.json read, so it answers on a webview-less runner.",
+        description: "Return this runner's current coord-sync consent settings -- gate 1 (`coord_sync_enabled`) of the session-history coord-sync consent model (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can read it without a desktop session). `Dispatch::InProcess`: a plain settings.json read, so it answers on a webview-less runner.",
         args_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        response_schema: r#"{"type":"object","required":["success","data"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"object","required":["cloud_sync_enabled"],"properties":{"cloud_sync_enabled":{"type":"boolean"}}}}}"#,
+        response_schema: r#"{"type":"object","required":["success","data"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"object","required":["coord_sync_enabled"],"properties":{"coord_sync_enabled":{"type":"boolean"}}}}}"#,
         // Same FRONTEND-transport boot-probe caveat as `get_coord_device_token`
         // above: probing routes through the webview regardless of `dispatch`,
         // and would simply sit out the 10s timeout on a headless runner for no
@@ -595,10 +595,10 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
         observe_projection: None,
     },
     ProxyableCommand {
-        name: "save_cloud_sync_settings",
+        name: "save_coord_sync_settings",
         dispatch: Dispatch::InProcess,
-        description: "Persist this runner's `cloud_sync_enabled` consent flag -- gate 1 of the session-history cloud-sync consent model (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can flip it without a desktop session). `Dispatch::InProcess`: a plain settings.json write. `cloudSyncEnabled` is required.",
-        args_schema: r#"{"type":"object","required":["cloudSyncEnabled"],"properties":{"cloudSyncEnabled":{"type":"boolean"}}}"#,
+        description: "Persist this runner's `coord_sync_enabled` consent flag -- gate 1 of the session-history coord-sync consent model (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can flip it without a desktop session). `Dispatch::InProcess`: a plain settings.json write. `coordSyncEnabled` is required.",
+        args_schema: r#"{"type":"object","required":["coordSyncEnabled"],"properties":{"coordSyncEnabled":{"type":"boolean"}}}"#,
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"null"}}}"#,
         // Required arg + mutates settings.json; an empty-args probe would
         // both fail the required-key check and write nothing useful.
@@ -616,20 +616,20 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "get_session_metadata_sync_settings",
         dispatch: Dispatch::InProcess,
-        description: "Return this runner's session-metadata sync consent flag (`session_metadata_sync_enabled`) -- the gate-2 sibling of `get_cloud_sync_settings` (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can read it without a desktop session). `Dispatch::InProcess`: a plain settings.json read, so it answers on a webview-less runner.",
+        description: "Return this runner's session-metadata sync consent flag (`session_metadata_sync_enabled`) -- the gate-2 sibling of `get_coord_sync_settings` (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can read it without a desktop session). `Dispatch::InProcess`: a plain settings.json read, so it answers on a webview-less runner.",
         args_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         response_schema: r#"{"type":"object","required":["success","data"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"object","required":["session_metadata_sync_enabled"],"properties":{"session_metadata_sync_enabled":{"type":"boolean"}}}}}"#,
-        // Same boot-probe opt-out as `get_cloud_sync_settings` above.
+        // Same boot-probe opt-out as `get_coord_sync_settings` above.
         probe_with_empty_args: false,
         observe_projection: None,
     },
     ProxyableCommand {
         name: "save_session_metadata_sync_settings",
         dispatch: Dispatch::InProcess,
-        description: "Persist this runner's `session_metadata_sync_enabled` consent flag -- the gate-2 sibling of `save_cloud_sync_settings` (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can flip it without a desktop session). `Dispatch::InProcess`: a plain settings.json write. `sessionMetadataSyncEnabled` is required.",
+        description: "Persist this runner's `session_metadata_sync_enabled` consent flag -- the gate-2 sibling of `save_coord_sync_settings` (already registered in Tauri; this entry only allowlists it over HTTP so a headless runner instance can flip it without a desktop session). `Dispatch::InProcess`: a plain settings.json write. `sessionMetadataSyncEnabled` is required.",
         args_schema: r#"{"type":"object","required":["sessionMetadataSyncEnabled"],"properties":{"sessionMetadataSyncEnabled":{"type":"boolean"}}}"#,
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"null"}}}"#,
-        // Required arg + mutates settings.json, as `save_cloud_sync_settings`.
+        // Required arg + mutates settings.json, as `save_coord_sync_settings`.
         probe_with_empty_args: false,
         observe_projection: None,
     },
@@ -698,6 +698,15 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
         description: "Return the remote identity (target device / session) of every remote-attached terminal tab, keyed by terminal id (already registered in Tauri; this entry only allowlists it over HTTP). READ-ONLY. A terminal absent from `data` is a local tab, or one that never attached remotely. This exists because `terminal_list`'s shared-schema `TerminalInfo` cannot carry the remote identity.",
         args_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"object","description":"map of terminalId -> remote identity"}}}"#,
+        probe_with_empty_args: true,
+        observe_projection: None,
+    },
+    ProxyableCommand {
+        name: "terminal_holder_states",
+        dispatch: Dispatch::Frontend,
+        description: "Return what backs every open terminal's PTY, keyed by terminal id (plan 2026-11-24-runner-upgrades-itself-daily D7). READ-ONLY. Each value is `{holder, upgradeSafe, notUpgradeSafe}`: `holder: false` is an in-process pane, with `notUpgradeSafe.reason` `holder_disabled` (terminal.pty_holder off) or `holder_spawn_failed` (a fallback; `kind` names the failure, e.g. `child_enoent`, `child_emfile`, `holder_silent`), and `unprotected_cgroup` marks a holder that dies with the runner's unit, `cgroup_unknown` an adopted holder whose cgroup could not be read (not upgrade-safe: unknown, not safe). `null` is a remote mirror tab, whose holder question belongs to its own device. A poisoned registry is an invoke error, never an empty map.",
+        args_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        response_schema: r#"{"type":"object","required":["success"],"properties":{"success":{"type":"boolean"},"message":{"type":["string","null"]},"data":{"type":"object","description":"map of terminalId -> holder state or null"}}}"#,
         probe_with_empty_args: true,
         observe_projection: None,
     },
@@ -944,17 +953,17 @@ mod tests {
     }
 
     /// Plan `2026-09-22-transcript-sync-default-on-with-tenant-and-user-controls`
-    /// §3.5: gate 1's cloud-sync settings commands must be reachable over
+    /// §3.5: gate 1's coord-sync settings commands must be reachable over
     /// HTTP, in-process, so a headless runner can read/write them with no
     /// desktop session.
     ///
     /// The gate-2 session-metadata pair rides along, so a headless runner can
     /// reach both halves of the split consent model.
     #[test]
-    fn is_allowlisted_recognizes_cloud_sync_settings_commands() {
+    fn is_allowlisted_recognizes_coord_sync_settings_commands() {
         for name in [
-            "get_cloud_sync_settings",
-            "save_cloud_sync_settings",
+            "get_coord_sync_settings",
+            "save_coord_sync_settings",
             "get_session_metadata_sync_settings",
             "save_session_metadata_sync_settings",
         ] {

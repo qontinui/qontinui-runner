@@ -95,12 +95,17 @@ concurrency:
 jobs:
   selftest:
     name: schedule-red-streak detector selftest
-    # coord-pools: [self-hosted, Linux, X64, qontinui-host-nawa, qontinui, ram-2g] | [ubuntu-latest]
-    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_ADVISORY_RED_DETECTOR || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui-host-nawa","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_ADVISORY_RED_DETECTOR || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     # A checkout plus a few hundred jq passes over ~200KB of recorded JSON.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+
+      # gh and jq per job (plan 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool
+      # D4): the generic pool does not promise them.
+      - name: Ensure gh and jq
+        uses: ./.github/actions/ensure-gh-jq
 
       - name: Test the schedule-red-streak detector (fixtures, no network)
         shell: bash

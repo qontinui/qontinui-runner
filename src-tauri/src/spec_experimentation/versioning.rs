@@ -99,8 +99,9 @@ fn count_spec_stats(spec_json: &str) -> (i64, i64) {
     (assertions, groups)
 }
 
-/// Digest recorded for a spec the canonicalizer refuses (an integer beyond
-/// 2^53 - 1, or NaN/infinity): SHA-256 of the raw `spec_json` bytes, under a
+/// Digest recorded for a spec the canonicalizer refuses (an integer outside
+/// ±(2^53 - 1) that `serde_json` holds as an `i64`/`u64`, or NaN/infinity):
+/// SHA-256 of the raw `spec_json` bytes, under a
 /// distinct prefix so it is never mistaken for an RFC 8785 digest.
 fn raw_bytes_digest(spec_json: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -116,17 +117,25 @@ fn raw_bytes_digest(spec_json: &str) -> String {
 /// rather than trusting `latest.content_hash`: that column holds whatever
 /// algorithm wrote the row, so a digest stored by an older canonicalizer
 /// would make an unchanged spec look changed and mint a spurious version.
-/// When either side has no canonical hash (RFC 8785 cannot carry the number
-/// exactly, so a hash could merge two distinct specs) it falls back to
-/// byte-equality of the `spec_json` text.
+/// It falls back to byte-equality of the `spec_json` text when either side
+/// is not valid JSON (both would otherwise parse to `Null` and compare equal)
+/// or has no canonical hash (an integer outside ±(2^53 - 1) held as
+/// `i64`/`u64`, or NaN/infinity, which RFC 8785 cannot carry exactly, so a
+/// hash could merge two distinct specs).
+///
+/// Not covered: without `serde_json`'s `arbitrary_precision`, an integer
+/// literal at or beyond 2^64 parses as an `f64`, which the canonicalizer
+/// accepts, so two specs differing only in such a literal compare equal here.
 fn latest_holds_spec(latest: &SpecVersion, parsed: &serde_json::Value, spec_json: &str) -> bool {
-    let latest_parsed: serde_json::Value =
-        serde_json::from_str(&latest.spec_json).unwrap_or(serde_json::Value::Null);
-    if let (Ok(new_hash), Ok(latest_hash)) = (
-        crate::spec_api::hashing::canonical_hash(parsed),
-        crate::spec_api::hashing::canonical_hash(&latest_parsed),
-    ) {
-        return new_hash == latest_hash;
+    let new_is_json = serde_json::from_str::<serde_json::Value>(spec_json).is_ok();
+    let latest_parsed = serde_json::from_str::<serde_json::Value>(&latest.spec_json).ok();
+    if let (true, Some(latest_parsed)) = (new_is_json, latest_parsed) {
+        if let (Ok(new_hash), Ok(latest_hash)) = (
+            crate::spec_api::hashing::canonical_hash(parsed),
+            crate::spec_api::hashing::canonical_hash(&latest_parsed),
+        ) {
+            return new_hash == latest_hash;
+        }
     }
     latest.spec_json == spec_json
 }
@@ -618,6 +627,16 @@ mod latest_comparison_tests {
         let parsed_b: serde_json::Value = serde_json::from_str(b).unwrap();
         let latest = version_with(&raw_bytes_digest(a), a);
         assert!(!latest_holds_spec(&latest, &parsed_b, b));
+    }
+
+    #[test]
+    fn two_different_malformed_specs_are_distinct() {
+        // Both texts would parse to Null; byte equality must decide.
+        let a = "{not json";
+        let b = "{also not json";
+        let latest = version_with("sha256-whatever", a);
+        assert!(!latest_holds_spec(&latest, &serde_json::Value::Null, b));
+        assert!(latest_holds_spec(&latest, &serde_json::Value::Null, a));
     }
 
     #[test]

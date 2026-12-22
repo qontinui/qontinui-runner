@@ -43,7 +43,7 @@ export interface LedgerEntry {
   title: string | null;
   /** The in-provider session name (`/rename`, or Claude Code's auto-name). */
   sessionName: string | null;
-  /** `"derived"` = Claude Code's auto-name; anything else (or null) = operator-chosen. */
+  /** `"derived"` = Claude Code's cwd auto-name (falls behind `title`); `"auto"` = its AI title and `"user"`/null = operator-chosen (both keep their place). */
   nameSource: string | null;
   accountLabel: string | null;
   /** The `CLAUDE_CONFIG_DIR` the session ran under; null = unknown account. */
@@ -332,7 +332,6 @@ export async function setSessionFinished(
   const nets = res.success ? res.data?.nets : null;
   const notice = finishNetsNotice(nets, finished, earlierFinishWithdrew);
   // A cancelled net is not restored by an Unfinish either.
-  const withdrew =
-    finished && (nets?.withdrawn?.length ?? 0) + (nets?.cancelled?.length ?? 0) > 0;
+  const withdrew = finished && (nets?.withdrawn?.length ?? 0) + (nets?.cancelled?.length ?? 0) > 0;
   return { changed, message: res.message ?? null, notice, withdrew };
 }
