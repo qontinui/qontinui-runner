@@ -38,8 +38,8 @@ regexes = [
   # unit tests (keyboard-sequence filler, not a credential); exact and anchored.
   '''^ghp_0123456789abcdefABCDEF0123456789abcd$''',
   '''^eyJhbGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIiwiZXhwIjoxNzg3NzM1MjMzfQ\.c2lnbmF0dXJl$''',
-  # Synthetic report-token fixtures in src-tauri/src/agent_runtime.rs's own unit
-  # tests (all inside `#[cfg(test)]`, which begins well above every use). The
+  # Synthetic report-token fixtures in src-tauri/src/agent_runtime/tests.rs, unit
+  # tests declared `#[cfg(test)] mod tests;` in agent_runtime.rs. The
   # code under test VALIDATES a report token's shape -- exactly 32 lowercase hex
   # -- so its fixtures have to BE 32 lowercase hex, which is also precisely the
   # shape `generic-api-key` fires on. Neither value is a credential: the first

@@ -648,8 +648,24 @@ def _match_brace(src: str, open_idx: int) -> int:
     return n
 
 
+#: A file whose first non-comment line is `#![cfg(test)]`: the whole file is a
+#: test module (an extracted `mod x;` body, plan
+#: `2026-10-01-oversized-source-files-owe-a-decomposition` Phase 2b). The rule
+#: of the runner's `source_lex::is_test_only_file`, applied to noise-stripped
+#: text (comments already blanks), so it also accepts a trailing comment on the
+#: header line, which rustc reads as the same header. Only whitespace may follow.
+_TEST_ONLY_FILE_RE = re.compile(r"\A\ufeff?\s*#!\[cfg\(test\)\][^\S\n]*(?:\n|\Z)")
+
+
 def strip_test_items(src: str) -> str:
-    """Blank out every `#[cfg(test)]` / `#[test]` item, preserving offsets."""
+    """Blank out every `#[cfg(test)]` / `#[test]` item, preserving offsets.
+
+    A `#![cfg(test)]` file is test code from its first byte, so it is blanked
+    whole: moving a `#[cfg(test)] mod x { … }` body into its own file must not
+    turn its fixture helpers into production findings.
+    """
+    if _TEST_ONLY_FILE_RE.match(src):
+        return "".join(c if c == "\n" else " " for c in src)
     out = list(src)
 
     def blank(start: int, end: int) -> None:
