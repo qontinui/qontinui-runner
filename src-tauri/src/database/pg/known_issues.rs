@@ -1001,8 +1001,14 @@ mod stored_json_object_tests {
         assert_eq!(served.detection_config, serde_json::json!({}));
         assert_eq!(served.verification_step_template, None);
         let row = conn.query_one(columns, &[&id]).await.unwrap();
-        assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(STORED));
-        assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some(STORED));
+        assert_eq!(
+            row.try_get::<_, Option<String>>(0).unwrap().as_deref(),
+            Some(STORED)
+        );
+        assert_eq!(
+            row.try_get::<_, Option<String>>(1).unwrap().as_deref(),
+            Some(STORED)
+        );
 
         let supply: UpdateKnownIssueRequest = serde_json::from_value(serde_json::json!({
             "detection_config": { "k": 1 },
@@ -1012,11 +1018,11 @@ mod stored_json_object_tests {
         db.update_known_issue(&id, &supply).await.unwrap();
         let row = conn.query_one(columns, &[&id]).await.unwrap();
         assert_eq!(
-            row.get::<_, Option<String>>(0).as_deref(),
+            row.try_get::<_, Option<String>>(0).unwrap().as_deref(),
             Some(r#"{"k":1}"#)
         );
         assert_eq!(
-            row.get::<_, Option<String>>(1).as_deref(),
+            row.try_get::<_, Option<String>>(1).unwrap().as_deref(),
             Some(r#"{"s":2}"#)
         );
     }
