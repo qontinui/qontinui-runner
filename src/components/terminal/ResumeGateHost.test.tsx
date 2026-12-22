@@ -45,6 +45,7 @@ const holder: LiveClaudeSession = {
   kind: "interactive",
   startedAt: 1,
   updatedAt: 2,
+  runnerManaged: true,
   resumeCommand: null,
   terminalId: "09ce90d9-pane",
   pageId: "page-b",

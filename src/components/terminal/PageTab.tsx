@@ -2,6 +2,7 @@ import { useEffect, useRef, useCallback, type Dispatch, type SetStateAction } fr
 import { X, SquareArrowOutUpRight } from "lucide-react";
 import { useUIElement } from "@qontinui/ui-bridge";
 import { keyboardReorderTarget, type TerminalPageConfig } from "./useTerminalPages";
+import { SESSION_ORG_DRAG_MIME, decodeSessionOrgDrag, isSessionOrgDrag } from "./sessionOrgDrag";
 
 /**
  * One page tab of the terminal page strip (plan
@@ -59,6 +60,11 @@ export interface PageTabProps {
   onPopOut?: (pageId: string) => void;
   /** Close this page. Absent = no close button (the strip omits it for the last page). */
   onRemove?: (pageId: string) => void;
+  /**
+   * Move sessions dragged out of the Session Manager onto this page. Absent =
+   * the tab is not a session drop target. Never fires for the active page.
+   */
+  onDropSessionTabs?: (pageId: string, tabIds: string[]) => void;
 }
 
 export function PageTab({
@@ -74,6 +80,7 @@ export function PageTab({
   onReorder,
   onPopOut,
   onRemove,
+  onDropSessionTabs,
 }: PageTabProps) {
   const tabId = pageTabElementId(page.id);
   const popOutId = pageTabPopOutElementId(page.id);
@@ -93,7 +100,9 @@ export function PageTab({
   const isDragging = draggedId === page.id;
   // Only the tab under the pointer — not the one being dragged — shows the
   // drop-target highlight (dragging a tab over itself is a no-op).
-  const isDropTarget = !!onReorder && dragOverId === page.id && draggedId !== page.id;
+  // A Session Manager session drag also highlights its target page tab.
+  const isDropTarget =
+    (!!onReorder || !!onDropSessionTabs) && dragOverId === page.id && draggedId !== page.id;
   const hasActions = !!onPopOut || !!onRemove;
 
   // The wrapper is the drop target and carries the visual tab state, so a drop
@@ -114,6 +123,14 @@ export function PageTab({
       role="presentation"
       className={wrapperClasses}
       onDragOver={(e) => {
+        // A session dragged out of the Session Manager onto this page.
+        if (onDropSessionTabs && isSessionOrgDrag(e.dataTransfer.types)) {
+          if (isActive) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          if (dragOverId !== page.id) setDragOverId(page.id);
+          return;
+        }
         if (!onReorder || !draggedId || draggedId === page.id) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
@@ -124,6 +141,14 @@ export function PageTab({
       }}
       onDrop={(e) => {
         e.preventDefault();
+        const sessionDrag = decodeSessionOrgDrag(e.dataTransfer.getData(SESSION_ORG_DRAG_MIME));
+        if (sessionDrag) {
+          setDragOverId(null);
+          if (onDropSessionTabs && !isActive && sessionDrag.tabIds.length > 0) {
+            onDropSessionTabs(page.id, sessionDrag.tabIds);
+          }
+          return;
+        }
         const sourceId = draggedId ?? e.dataTransfer.getData("text/plain");
         setDraggedId(null);
         setDragOverId(null);
