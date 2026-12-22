@@ -503,6 +503,8 @@ export interface UseSessionManagerReturn {
    * `org.lastError`; the returned promise never rejects.
    */
   applyOrg: (ops: SessionOrgOp[]) => Promise<void>;
+  /** Re-read the organization store. */
+  refreshOrg: () => Promise<void>;
   /**
    * Apply org ops and answer the runner's per-op results and snapshot —
    * what a bulk action reads each session back from. Rejects when the runner
@@ -685,7 +687,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   // ── Organization (the runner's session-org store) ────────────────────────
 
-  const { view: org, apply: applyOrgRaw, importLegacyKeys } = useSessionOrg();
+  const { view: org, apply: applyOrgRaw, refresh: refreshOrg, importLegacyKeys } = useSessionOrg();
 
   // The one-time import of the retired `session-manager-pinned` /
   // `session-manager-labels` localStorage keys; the client runs it at most
@@ -1459,6 +1461,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     moveSessionsToPage,
     org,
     applyOrg,
+    refreshOrg,
     applyOrgChecked: applyOrgRaw,
     recentlyClosed,
     reopenClosed,

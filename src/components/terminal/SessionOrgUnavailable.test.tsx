@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { OrgUnavailableNotice, resetSessionOrg } from "./SessionOrgUnavailable";
 import { SESSION_ORG_CONTROLS, type SessionOrgControlName } from "./sessionOrgControls";
 import type { SessionOrgApplyResponse } from "./sessionOrgTypes";
+import { SessionOrgApplyTimeout } from "./useSessionOrg";
 
 function notice(confirming: boolean): string {
   const noop = () => {};
@@ -20,6 +21,7 @@ function notice(confirming: boolean): string {
       confirming,
       busy: false,
       error: null,
+      onRetry: noop,
       onAsk: noop,
       onCancel: noop,
       onConfirm: noop,
@@ -44,7 +46,9 @@ describe("an unknown organization", () => {
     expect(first).not.toContain(marker("orgResetConfirm"));
     const second = notice(true);
     expect(second).toContain(marker("orgResetConfirm"));
-    expect(second).toContain("set aside, not deleted");
+    expect(second).toContain("not deleted");
+    expect(second).toContain("Recently closed");
+    expect(first).toContain(marker("orgRetry"));
   });
 
   it("sends resetAfterUnknown and reports a refusal or a failure", async () => {
@@ -57,5 +61,7 @@ describe("an unknown organization", () => {
     expect(await resetSessionOrg(() => Promise.reject(new Error("no runner")))).toContain(
       "no runner",
     );
+    const late = () => Promise.reject(new SessionOrgApplyTimeout("no answer"));
+    expect(await resetSessionOrg(late)).toBe("outcome unknown: no answer; re-reading");
   });
 });
