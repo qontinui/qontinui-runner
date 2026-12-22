@@ -429,6 +429,7 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/terminal/SessionManagerHeader.test.tsx",
   "components/terminal/SessionManagerPanel.tsx",
   "components/terminal/SessionOrgMenus.tsx",
+  "components/terminal/SessionOrgUnavailable.tsx",
   "components/terminal/SessionQueryBar.tsx",
   "components/terminal/SessionReviewPanel.tsx",
   "components/terminal/TerminalBridgeProxies.test.tsx",

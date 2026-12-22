@@ -14,6 +14,7 @@ import { useState } from "react";
 import { describeThrown } from "@/lib/utils";
 
 import { sessionOrgControlAttrs } from "./sessionOrgControls";
+import { SessionOrgApplyTimeout } from "./useSessionOrg";
 import type { SessionOrgApplyResponse, SessionOrgOp } from "./sessionOrgTypes";
 
 type ApplyOrg = (ops: SessionOrgOp[]) => Promise<SessionOrgApplyResponse>;
@@ -25,6 +26,8 @@ export async function resetSessionOrg(apply: ApplyOrg): Promise<string | null> {
     const refused = results.find((r) => !r.ok);
     return refused ? `not reset: ${refused.error ?? "refused"}` : null;
   } catch (e) {
+    // A timed-out call may still land: never claim it did not.
+    if (e instanceof SessionOrgApplyTimeout) return `outcome unknown: ${e.message}; re-reading`;
     return `not reset: ${describeThrown(e, "session_org_apply failed")}`;
   }
 }
@@ -34,6 +37,7 @@ interface NoticeProps {
   confirming: boolean;
   busy: boolean;
   error: string | null;
+  onRetry: () => void;
   onAsk: () => void;
   onCancel: () => void;
   onConfirm: () => void;
@@ -44,20 +48,31 @@ export function OrgUnavailableNotice({
   confirming,
   busy,
   error,
+  onRetry,
   onAsk,
   onCancel,
   onConfirm,
 }: NoticeProps) {
   const button = "px-1.5 py-0.5 rounded hover:bg-[#2a2d3d] disabled:opacity-40";
   return (
-    <div data-org-phase="unknown" className="px-3 pt-2 pb-1 text-[10px] text-[#565f89]">
-      <div className="truncate" title={title}>
-        {title}
-      </div>
+    <div
+      data-org-phase="unknown"
+      className="px-3 pt-2 pb-1 text-[10px] text-[#565f89]"
+      // The session list's key handler preventDefaults Enter and Space, which
+      // would stop these buttons from being activated from the keyboard.
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+      }}
+    >
+      {/* Wrapped, never truncated: the reason decides whether to reset. */}
+      <div className="break-words">{title}</div>
       {confirming ? (
         <div className="mt-1">
           <p className="text-[#e0af68]">
-            The file is set aside, not deleted. Groups, pins, tags and mutes start empty.
+            If a newer runner wrote this file, or it could not be read just once, update or restart
+            the runner instead. Starting fresh renames the file to session-org.corrupt-*.json, not
+            deleted, and empties groups, pins, tags, mutes, snoozes, unread marks, saved views,
+            dismissed suggestions and Recently closed.
           </p>
           <button
             {...sessionOrgControlAttrs("orgResetConfirm")}
@@ -77,20 +92,37 @@ export function OrgUnavailableNotice({
           </button>
         </div>
       ) : (
-        <button
-          {...sessionOrgControlAttrs("orgReset")}
-          onClick={onAsk}
-          className={`${button} mt-1 text-[#a9b1d6]`}
-        >
-          Start fresh…
-        </button>
+        <div className="mt-1">
+          <button
+            {...sessionOrgControlAttrs("orgRetry")}
+            onClick={onRetry}
+            className={`${button} text-[#a9b1d6]`}
+          >
+            Read again
+          </button>
+          <button
+            {...sessionOrgControlAttrs("orgReset")}
+            onClick={onAsk}
+            className={`${button} text-[#a9b1d6]`}
+          >
+            Start fresh…
+          </button>
+        </div>
       )}
       {error && <p className="text-[#f7768e]">{error}</p>}
     </div>
   );
 }
 
-export function SessionOrgUnavailable({ title, apply }: { title: string; apply: ApplyOrg }) {
+export function SessionOrgUnavailable({
+  title,
+  apply,
+  refresh,
+}: {
+  title: string;
+  apply: ApplyOrg;
+  refresh: () => Promise<void>;
+}) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -105,6 +137,7 @@ export function SessionOrgUnavailable({ title, apply }: { title: string; apply: 
       confirming={confirming}
       busy={busy}
       error={error}
+      onRetry={() => void refresh()}
       onAsk={() => setConfirming(true)}
       onCancel={() => {
         setConfirming(false);

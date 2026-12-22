@@ -116,6 +116,7 @@ export function SessionManagerPanel({
     unseenOf,
     applyOrg,
     applyOrgChecked,
+    refreshOrg,
     groupBy,
     setGroupBy,
     sortBy,
@@ -392,7 +393,13 @@ export function SessionManagerPanel({
         );
       case "org-unavailable":
         if (org.phase === "unknown") {
-          return <SessionOrgUnavailable title={section.title} apply={applyOrgChecked} />;
+          return (
+            <SessionOrgUnavailable
+              title={section.title}
+              apply={applyOrgChecked}
+              refresh={refreshOrg}
+            />
+          );
         }
         return (
           <div

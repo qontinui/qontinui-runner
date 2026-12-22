@@ -51,6 +51,7 @@ export const SESSION_ORG_CONTROLS = {
   groupMenuCloseGroup: control("group-menu.close-group", "destructive"),
   groupMenuDelete: control("group-menu.delete", "write"),
   // The exit from an unreadable organization file
+  orgRetry: control("org-retry", "read"),
   orgReset: control("org-reset", "read"),
   orgResetCancel: control("org-reset.cancel", "read"),
   orgResetConfirm: control("org-reset.confirm", "destructive"),
