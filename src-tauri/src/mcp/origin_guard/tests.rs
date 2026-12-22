@@ -649,8 +649,16 @@ async fn glossary_is_admitted_from_every_origin_class() {
             if let Some(o) = origin {
                 headers.push(("origin", o));
             }
-            let (status, _, body) = send(&h, req("GET", "/glossary?term=gate", &headers, "")).await;
+            let (status, resp_headers, body) =
+                send(&h, req("GET", "/glossary?term=gate", &headers, "")).await;
             assert_eq!(status, StatusCode::OK, "{policy} {origin:?}: {body}");
+            // Admission is not enough for a page: without this header the
+            // browser withholds the body from it.
+            assert_eq!(
+                acao(&resp_headers).as_deref(),
+                origin,
+                "{policy} {origin:?}"
+            );
             let v: Value = serde_json::from_str(&body).expect("json");
             assert_eq!(
                 v["version"],
