@@ -519,20 +519,7 @@ pub(crate) fn spawn_tenant_redecision(
                         ),
                     }
                     if let Some(dir) = helper_dir.as_deref().filter(|_| install) {
-                        let session_id_str = coord_id.to_string();
-                        crate::credential_helper::setup_credential_helper(dir, &session_id_str)
-                            .await;
-                        // A close during the install ran its cleanup too early.
-                        let closed = registry.describe_by_id(coord_id).map_or(true, |d| {
-                            matches!(d.state, crate::session::SessionState::Closed)
-                        });
-                        if closed {
-                            // Off this worker: the cleanup runs git children.
-                            crate::credential_helper::spawn_cleanup_credential_helper_within(
-                                session_id_str,
-                                Duration::from_secs(1),
-                            );
-                        }
+                        install_credential_helper(Some(&registry), dir, coord_id).await;
                     }
                     return;
                 }
@@ -700,6 +687,28 @@ fn helper_install_at_create(
 ) -> Option<(String, Uuid)> {
     let row = wired.filter(|row| !row.withheld)?;
     Some((working_dir?, row.id))
+}
+
+/// Install the git push credential helper for coord row `sid`, and remove it
+/// again if the session closed meanwhile: `close_by_id` marks the record
+/// Closed before it cleans up, so a close that ran first is seen here and one
+/// that runs later cleans up the finished install. An unknown id is not treated
+/// as closed, since a create whose registration failed has no record.
+async fn install_credential_helper(registry: Option<&Arc<SessionRegistry>>, dir: &str, sid: Uuid) {
+    let session_id_str = sid.to_string();
+    crate::credential_helper::setup_credential_helper(dir, &session_id_str).await;
+    let closed = registry.is_some_and(|registry| {
+        registry
+            .describe_by_id(sid)
+            .is_ok_and(|d| matches!(d.state, crate::session::SessionState::Closed))
+    });
+    if closed {
+        // Off this worker: the cleanup runs git children.
+        crate::credential_helper::spawn_cleanup_credential_helper_within(
+            session_id_str,
+            Duration::from_secs(1),
+        );
+    }
 }
 
 /// [`wire_coord_session`] under a tenant decision, with an optional
@@ -1515,9 +1524,9 @@ pub(crate) async fn finish_terminal_create(
         );
     }
     if let Some((dir, sid)) = helper_install_at_create(wired, working_dir) {
-        let session_id_str = sid.to_string();
+        let registry = registry.cloned();
         tokio::spawn(async move {
-            crate::credential_helper::setup_credential_helper(&dir, &session_id_str).await;
+            install_credential_helper(registry.as_ref(), &dir, sid).await;
         });
     }
 
