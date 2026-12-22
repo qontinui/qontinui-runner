@@ -319,7 +319,7 @@ impl SessionLifecycleStore {
             return SuccessorOutcome::Stale;
         }
         let now = Utc::now().timestamp_millis();
-        let (merged, superseded) = {
+        let (merged, superseded, runs) = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
                 Err(e) => {
@@ -341,7 +341,7 @@ impl SessionLifecycleStore {
             }
             let successor_id = successor.claude_session_id.clone();
             let boot_ms = self.boot_ms.load(Ordering::Relaxed);
-            let evicted = match m.get(&successor_id) {
+            let mut evicted = match m.get(&successor_id) {
                 Some(occupant) if occupant.state == "open" => {
                     let bound = self.bound_by_this_process(&successor_id);
                     if !evictable_dead_occupant(occupant, evict_dead, bound) {
@@ -351,6 +351,7 @@ impl SessionLifecycleStore {
                 }
                 _ => None,
             };
+            let run_end = evicted.as_mut().and_then(end_evicted_run);
             let mut successor = successor;
             if let Some(occupant) = &evicted {
                 inherit_session_fields(&mut successor, occupant, boot_ms);
@@ -364,12 +365,17 @@ impl SessionLifecycleStore {
             } else {
                 PaneInherit::FromPane
             };
-            let (mut merged, superseded) = Self::open_locked(&mut m, successor, now, inherit);
+            let (mut merged, superseded, mut runs) =
+                Self::open_locked(&mut m, successor, now, inherit);
+            runs.ends.extend(run_end);
             if let Some(occupant) = &evicted {
                 // `open_locked` stamps a brand-new record's `opened_at` with
                 // `now`; the session first opened when its evicted record did.
                 if let Some(entry) = m.get_mut(&successor_id) {
                     entry.opened_at = entry.opened_at.min(occupant.opened_at);
+                    // New to the map, but not to the run ledger.
+                    continue_evicted_run(entry, occupant, now);
+                    runs.began = claim_start(entry, false);
                     merged = entry.clone();
                 }
                 info!(
@@ -381,10 +387,10 @@ impl SessionLifecycleStore {
             }
             self.note_bound(&successor_id, &terminal_id);
             self.persist(m, &open_deltas(&merged, &superseded));
-            (merged, superseded)
+            (merged, superseded, runs)
         };
         let written = merged.clone();
-        self.finish_open(merged, superseded);
+        self.finish_open(merged, superseded, runs);
         SuccessorOutcome::Opened(Box::new(written))
     }
 }

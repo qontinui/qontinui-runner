@@ -226,6 +226,28 @@ pub fn skill_of_prompt(prompt: &str) -> Option<String> {
     valid_first_command(first)
 }
 
+/// Stamp `facts` on the record the spawn just created on `terminal_id` — the
+/// one call every terminal launch site makes after its terminal exists (the
+/// `runner_spawn_sites` guard checks for it). `since_ms` is the instant the
+/// caller took BEFORE creating the terminal. No store managed (headless) ⇒
+/// `false`.
+pub fn stamp_spawn_facts(
+    app: &tauri::AppHandle,
+    terminal_id: &str,
+    facts: SpawnFacts,
+    since_ms: i64,
+) -> bool {
+    use tauri::Manager;
+    app.try_state::<Arc<super::session_lifecycle_store::SessionLifecycleStore>>()
+        .is_some_and(|store| store.record_spawn_facts(terminal_id, facts, since_ms))
+}
+
+/// The instant a launch site takes before creating its terminal, for
+/// [`stamp_spawn_facts`].
+pub fn spawn_clock_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
 // ---------------------------------------------------------------------------
 // Per-record run accounting (persisted on the record)
 // ---------------------------------------------------------------------------
@@ -1842,6 +1864,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_store_touch_under_the_cadence_emits_no_liveness_merge() {
+        let (store, outbox, _d) = store_with_emitter();
+        store.record_open(rec(SID));
+        store.touch(SID); // releases the held start
+        store.touch(SID);
+        store.touch(SID);
+        assert_eq!(events(&outbox), vec![("start".to_string(), 1)]);
+    }
+
+    #[test]
     fn an_open_agentic_run_refreshes_last_seen_once_per_cadence() {
         let (em, outbox, _d) = emitter(true);
         em.agentic_start(
@@ -2084,6 +2116,529 @@ pub(crate) mod tests {
         assert_eq!(previous_process_end_ms(&r, boot), r.run.opened_at);
         let ended = boot_restore_boundary(&mut r, boot).expect("ended");
         assert_eq!(ended.closed_at, r.run.opened_at);
+    }
+
+    // -- through the real store ----------------------------------------------
+
+    use crate::session::session_lifecycle_store::SessionLifecycleStore;
+
+    fn store_with_emitter() -> (SessionLifecycleStore, Arc<OutboxWriter>, tempfile::TempDir) {
+        let (em, outbox, dir) = emitter(true);
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        store.attach_run_record_emitter(Arc::new(em));
+        (store, outbox, dir)
+    }
+
+    fn events(outbox: &OutboxWriter) -> Vec<(String, u64)> {
+        bodies(outbox)
+            .iter()
+            .map(|b| {
+                (
+                    b["event"].as_str().unwrap().to_string(),
+                    b["run_seq"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn store_open_confirm_close_reopen_emits_start_end_and_the_next_run() {
+        let (store, outbox, _d) = store_with_emitter();
+        // A provisional (unconfirmed) record is not a run.
+        let mut r = rec(SID);
+        r.confirmed_at = None;
+        store.record_open(r.clone());
+        assert!(
+            events(&outbox).is_empty(),
+            "a provisional record emits nothing"
+        );
+        // Confirmation begins run 1 — its start is HELD for the launch facts…
+        store.confirm_session(SID);
+        assert!(events(&outbox).is_empty(), "start held until the stamp");
+        // …which the launcher's stamp releases, carrying them.
+        assert!(store.record_spawn_facts(
+            "term-1",
+            SpawnFacts::new(SpawnOrigin::OperatorTerminal),
+            0
+        ));
+        assert!(store.note_first_command(SID, "/vet-imp"));
+        store.record_close(SID, "pty-exit");
+        store.record_close(SID, "pty-exit"); // repeat close: no second end
+                                             // Re-opening the closed record is run 2: the old facts are dropped,
+                                             // and its start waits for THIS launch's stamp.
+        store.record_open(rec(SID));
+        assert_eq!(store.get(SID).unwrap().run.seq, 2);
+        assert!(
+            store.get(SID).unwrap().spawn.is_none(),
+            "run 1's facts dropped"
+        );
+        assert!(store.record_spawn_facts(
+            "term-1",
+            SpawnFacts::new(SpawnOrigin::Respawn).spawn_kind("resume_door"),
+            0
+        ));
+        assert_eq!(
+            events(&outbox),
+            vec![
+                ("start".to_string(), 1),
+                ("merge".to_string(), 1),
+                ("end".to_string(), 1),
+                ("start".to_string(), 2),
+            ]
+        );
+        let b = bodies(&outbox);
+        assert_eq!(b[0]["facts"]["spawn_origin"], "operator_terminal");
+        assert_eq!(b[2]["close_reason"], "pty-exit", "raw store close reason");
+        assert_eq!(b[2]["facts"]["spawn_origin"], "operator_terminal");
+        assert_eq!(b[2]["facts"]["first_command"], "vet-imp");
+        assert_eq!(
+            b[3]["facts"]["spawn_origin"], "respawn",
+            "run 2 carries the NEW facts"
+        );
+        assert_eq!(b[3]["facts"]["spawn_kind"], "resume_door");
+    }
+
+    #[test]
+    fn a_run_no_launcher_stamps_is_released_by_the_first_touch() {
+        let (store, outbox, _d) = store_with_emitter();
+        store.record_open(rec(SID)); // confirmed, no facts: held
+        assert!(events(&outbox).is_empty());
+        store.touch(SID);
+        store.touch(SID);
+        assert_eq!(events(&outbox), vec![("start".to_string(), 1)]);
+        assert!(bodies(&outbox)[0]["facts"].get("spawn_origin").is_none());
+    }
+
+    #[test]
+    fn a_prune_of_a_stale_open_record_reports_its_end_at_its_last_sighting() {
+        let (store, outbox, dir) = store_with_emitter();
+        let path = dir.path().join("terminal-sessions.json");
+        store.record_open(rec(SID));
+        store.touch(SID); // release the held start
+        store.compact();
+        let raw = std::fs::read(&path).unwrap();
+        let mut m: HashMap<String, TerminalSessionRecord> = serde_json::from_slice(&raw).unwrap();
+        let row = m.get_mut(SID).unwrap();
+        row.run.opened_at = Some(1_700_000_000_000);
+        row.last_seen_at = 1_700_000_060_000;
+        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        store.reload_from_disk().unwrap();
+        store.prune(Utc::now().timestamp_millis(), &HashSet::new());
+        assert!(store.get(SID).is_none(), "the stale row is pruned");
+        let b = bodies(&outbox);
+        let end = b.last().unwrap();
+        assert_eq!(end["event"], "end");
+        assert_eq!(end["ended_at"], "2023-11-14T22:14:20.000Z");
+        assert_eq!(
+            end["close_reason"],
+            crate::session::session_lifecycle_store::PRUNED_STALE_OPEN_CLOSE_REASON
+        );
+    }
+
+    #[test]
+    fn a_close_of_a_run_a_previous_process_opened_is_clamped_to_its_last_sighting() {
+        let (em, outbox, dir) = emitter(true);
+        let path = dir.path().join("terminal-sessions.json");
+        let mut r = rec(SID);
+        r.run = RunAccounting {
+            seq: 1,
+            opened_at: Some(1_700_000_000_000),
+            started: true,
+            ended: false,
+            start_emitted: true,
+            first_command: None,
+        };
+        let mut m = HashMap::new();
+        m.insert(SID.to_string(), r);
+        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        store.attach_run_record_emitter(Arc::new(em));
+        // The liveness poll finds it dead long after this process booted.
+        store.record_close(SID, "poll-dead");
+        let b = bodies(&outbox);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["ended_at"], "2023-11-14T22:14:20.000Z", "not now");
+        assert_eq!(b[0]["close_reason"], "poll-dead");
+    }
+
+    #[test]
+    fn run_seq_survives_a_store_reload() {
+        let (store, _outbox, dir) = store_with_emitter();
+        store.record_open(rec(SID));
+        store.record_close(SID, "poll-dead");
+        drop(store);
+        let reopened =
+            SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let r = reopened.get(SID).unwrap();
+        assert_eq!((r.run.seq, r.run.started, r.run.ended), (1, true, true));
+        reopened.record_open(rec(SID));
+        assert_eq!(reopened.get(SID).unwrap().run.seq, 2);
+    }
+
+    #[test]
+    fn a_superseded_terminal_reuse_close_ends_the_prior_run() {
+        let (store, outbox, _d) = store_with_emitter();
+        store.record_open(rec(SID));
+        let other = "1b0e8d2c-7a51-4b8e-9c9a-3f1f6a5e2d11";
+        store.record_open(rec(other)); // same terminal, confirmed ⇒ retires SID
+        let b = bodies(&outbox);
+        let end = b
+            .iter()
+            .find(|x| x["event"] == "end")
+            .expect("prior run ended");
+        assert_eq!(end["claude_code_session_id"], SID);
+        assert_eq!(end["close_reason"], "superseded-terminal-reuse");
+    }
+
+    /// A record a PREVIOUS runner process was running, persisted with an open
+    /// interval that began long before this process's boot instant.
+    fn previous_process_store(
+        spawn: Option<SpawnFacts>,
+    ) -> (SessionLifecycleStore, Arc<OutboxWriter>, tempfile::TempDir) {
+        let (em, outbox, dir) = emitter(true);
+        let path = dir.path().join("terminal-sessions.json");
+        let mut r = rec(SID);
+        r.run = RunAccounting {
+            seq: 1,
+            opened_at: Some(1_700_000_000_000),
+            started: true,
+            ended: false,
+            start_emitted: true,
+            first_command: None,
+        };
+        r.spawn = spawn;
+        let mut m = HashMap::new();
+        m.insert(SID.to_string(), r);
+        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        store.attach_run_record_emitter(Arc::new(em));
+        (store, outbox, dir)
+    }
+
+    #[test]
+    fn a_boot_restore_ends_the_previous_run_and_starts_the_next_only_once_verified() {
+        let (store, outbox, _d) = previous_process_store(Some(
+            SpawnFacts::new(SpawnOrigin::GateContinuation).gate_id(Some("g".into())),
+        ));
+        store.mark_restore_pending(SID, true);
+        store.mark_restore_pending(SID, true); // a retry this boot is idempotent
+        assert_eq!(
+            events(&outbox),
+            vec![("end".to_string(), 1)],
+            "no run 2 before the resume is verified"
+        );
+        store.mark_restored_from_boot(SID, "resumed");
+        // The verified handshake starts run 2.
+        store.clear_restore_pending(SID);
+        assert_eq!(
+            events(&outbox),
+            vec![("end".to_string(), 1), ("start".to_string(), 2)]
+        );
+        let b = bodies(&outbox);
+        assert_eq!(b[0]["close_reason"], RUNNER_STOPPED_CLOSE_REASON);
+        // Ended at the last moment the previous process saw it alive.
+        assert_eq!(b[0]["ended_at"], "2023-11-14T22:14:20.000Z");
+        assert_eq!(b[1]["facts"]["spawn_origin"], "boot_resume");
+        assert_eq!(b[1]["facts"]["gate_id"], "g", "the work's facts carry over");
+    }
+
+    #[test]
+    fn a_resume_typed_into_a_terminal_only_tile_is_the_next_run() {
+        let (store, outbox, _d) = previous_process_store(Some(
+            SpawnFacts::new(SpawnOrigin::GateContinuation).gate_id(Some("old-gate".into())),
+        ));
+        store.mark_restored_from_boot(SID, "terminal-only");
+        // The frontend re-asserts the tile (unconfirmed): not a run.
+        let mut reassert = rec(SID);
+        reassert.confirmed_at = None;
+        store.record_open(reassert);
+        assert_eq!(events(&outbox), vec![("end".to_string(), 1)]);
+        // The operator types `claude --resume` — its hook confirms the id.
+        store.record_open(rec(SID));
+        // No launcher stamps a typed resume: the first liveness touch releases
+        // its held start (with fresh, empty facts).
+        store.touch(SID);
+        store.record_close(SID, "pty-exit");
+        store.record_close(SID, "pty-exit");
+        assert_eq!(
+            events(&outbox),
+            vec![
+                ("end".to_string(), 1),
+                ("start".to_string(), 2),
+                ("end".to_string(), 2),
+            ]
+        );
+        // The typed resume is a NEW launch: run 1's facts do not ride run 2.
+        let b = bodies(&outbox);
+        assert_eq!(b[0]["facts"]["gate_id"], "old-gate");
+        assert!(b[1]["facts"].get("gate_id").is_none(), "{}", b[1]);
+        assert!(b[1]["facts"].get("spawn_origin").is_none(), "{}", b[1]);
+    }
+
+    const PIN: &str = "3b0e8d2c-7a51-4b8e-9c9a-3f1f6a5e2d13";
+
+    /// `(event, run_seq)` of `id`'s own rows.
+    fn events_of(outbox: &OutboxWriter, id: &str) -> Vec<(String, u64)> {
+        bodies(outbox)
+            .iter()
+            .filter(|b| b["claude_code_session_id"] == id)
+            .map(|b| {
+                (
+                    b["event"].as_str().unwrap().to_string(),
+                    b["run_seq"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// A session resumed in a live pane while its pre-restart record still
+    /// sits open on the pane that is gone: the pane's fresh pin is re-keyed to
+    /// the session and the old record is evicted. The old run ends once, at its
+    /// last sighting, and the resume is run 2. A counter restarted at 1 would
+    /// be a run coord already holds.
+    #[test]
+    fn a_rekey_over_a_dead_panes_record_ends_its_run_and_continues_the_counter() {
+        let (store, outbox, _d) =
+            previous_process_store(Some(SpawnFacts::new(SpawnOrigin::GateContinuation)));
+        let mut pin = rec(PIN);
+        pin.terminal_id = "term-live".to_string();
+        pin.confirmed_at = None;
+        pin.spawn = Some(SpawnFacts::new(SpawnOrigin::OperatorTerminal));
+        store.record_open(pin);
+        assert!(matches!(
+            store.rekey_identity_over_dead_pane_if_unchanged(
+                PIN,
+                SID,
+                "term-live",
+                None,
+                "term-1",
+                &Default::default(),
+                Utc::now().timestamp_millis(),
+            ),
+            crate::session::session_lifecycle_store::RekeyOutcome::Rekeyed(_)
+        ));
+        assert_eq!(
+            events_of(&outbox, SID),
+            vec![("end".to_string(), 1), ("start".to_string(), 2)]
+        );
+        assert!(
+            events_of(&outbox, PIN).is_empty(),
+            "the pin was never a run"
+        );
+        let b = bodies(&outbox);
+        assert_eq!(b[0]["ended_at"], "2023-11-14T22:14:20.000Z");
+        assert_eq!(b[0]["facts"]["spawn_origin"], "gate_continuation");
+        assert_eq!(
+            b[1]["facts"]["spawn_origin"], "operator_terminal",
+            "run 2 carries the live pane's launch facts"
+        );
+        store.record_close(SID, "pty-exit");
+        assert_eq!(
+            events_of(&outbox, SID).last(),
+            Some(&("end".to_string(), 2))
+        );
+    }
+
+    /// The other eviction: the session opened as the successor of the record
+    /// on the live pane. The predecessor's run ends too.
+    #[test]
+    fn a_successor_over_a_dead_panes_record_ends_its_run_and_continues_the_counter() {
+        let (store, outbox, _d) = previous_process_store(None);
+        let mut pred = rec(PIN);
+        pred.terminal_id = "term-live".to_string();
+        pred.spawn = Some(SpawnFacts::new(SpawnOrigin::OperatorTerminal));
+        store.record_open(pred);
+        let mut succ = rec(SID);
+        succ.terminal_id = "term-live".to_string();
+        assert!(matches!(
+            store.open_successor_if_unchanged(PIN, succ, Some("term-1")),
+            crate::session::session_lifecycle_store::SuccessorOutcome::Opened(_)
+        ));
+        assert_eq!(
+            events_of(&outbox, SID),
+            vec![("end".to_string(), 1), ("start".to_string(), 2)]
+        );
+        assert_eq!(
+            events_of(&outbox, PIN),
+            vec![("start".to_string(), 1), ("end".to_string(), 1)]
+        );
+        assert_eq!(store.get(SID).unwrap().run.seq, 2);
+        assert_eq!(
+            store.get(SID).unwrap().spawn.map(|f| f.spawn_origin),
+            Some(SpawnOrigin::OperatorTerminal),
+            "a resume typed in the pane takes the pane's launch facts"
+        );
+    }
+
+    /// A re-key that confirms the pin, with nothing to evict, begins its run.
+    #[test]
+    fn a_confirming_rekey_begins_the_run() {
+        let (store, outbox, _d) = store_with_emitter();
+        let mut pin = rec(PIN);
+        pin.confirmed_at = None;
+        pin.spawn = Some(SpawnFacts::new(SpawnOrigin::OperatorTerminal));
+        store.record_open(pin);
+        assert!(matches!(
+            store.rekey_identity_if_unchanged(
+                PIN,
+                SID,
+                "term-1",
+                None,
+                &Default::default(),
+                Utc::now().timestamp_millis(),
+            ),
+            crate::session::session_lifecycle_store::RekeyOutcome::Rekeyed(_)
+        ));
+        assert_eq!(events(&outbox), vec![("start".to_string(), 1)]);
+        assert_eq!(bodies(&outbox)[0]["claude_code_session_id"], SID);
+    }
+
+    /// The production path of a typed resume: the SessionStart hook writes an
+    /// UNCONFIRMED record through `record_open_confirmed`.
+    #[test]
+    fn a_hook_confirmed_resume_of_a_terminal_only_tile_is_the_next_run() {
+        let (store, outbox, _d) = previous_process_store(None);
+        store.mark_restored_from_boot(SID, "terminal-only");
+        assert_eq!(events(&outbox), vec![("end".to_string(), 1)]);
+        let mut hook = rec(SID);
+        hook.confirmed_at = None;
+        store.record_open_confirmed(hook, None);
+        store.touch(SID);
+        store.record_close(SID, "pty-exit");
+        assert_eq!(
+            events(&outbox),
+            vec![
+                ("end".to_string(), 1),
+                ("start".to_string(), 2),
+                ("end".to_string(), 2),
+            ]
+        );
+    }
+
+    /// The hook's open takes the pane's launch facts from the row it finds
+    /// there, confirmed or not, but never over the facts a boot resume kept.
+    #[test]
+    fn a_hook_confirmed_resume_takes_the_panes_facts_only_when_it_kept_none() {
+        for (tier, seam_confirmed, want) in [
+            ("terminal-only", false, "operator_terminal"),
+            ("terminal-only", true, "operator_terminal"),
+            ("resumed", false, "boot_resume"),
+        ] {
+            let (store, outbox, _d) = previous_process_store(Some(
+                SpawnFacts::new(SpawnOrigin::GateContinuation).gate_id(Some("g".into())),
+            ));
+            store.mark_restored_from_boot(SID, tier);
+            let mut seam = rec(PIN);
+            seam.terminal_id = "term-2".to_string();
+            if !seam_confirmed {
+                seam.confirmed_at = None;
+            }
+            seam.spawn = Some(SpawnFacts::new(SpawnOrigin::OperatorTerminal));
+            store.record_open(seam);
+            let mut hook = rec(SID);
+            hook.terminal_id = "term-2".to_string();
+            hook.confirmed_at = None;
+            store.record_open_confirmed(hook, None);
+            let start = bodies(&outbox)
+                .into_iter()
+                .find(|b| b["claude_code_session_id"] == SID && b["event"] == "start")
+                .expect("run 2 started");
+            assert_eq!(start["run_seq"], 2);
+            assert_eq!(start["facts"]["spawn_origin"], want, "{tier}");
+        }
+    }
+
+    /// A session boot resumed, that then closed, is a new launch when it is
+    /// opened again: neither `boot_resume` nor its old gate rides the next run.
+    #[test]
+    fn a_later_reopen_of_a_boot_resumed_session_drops_its_facts() {
+        let (store, _outbox, _d) = previous_process_store(Some(
+            SpawnFacts::new(SpawnOrigin::GateContinuation).gate_id(Some("g".into())),
+        ));
+        store.mark_restore_pending(SID, true);
+        store.mark_restored_from_boot(SID, "resumed");
+        store.clear_restore_pending(SID);
+        store.record_close(SID, "pty-exit");
+        store.record_open(rec(SID));
+        let r = store.get(SID).unwrap();
+        assert_eq!(r.run.seq, 3);
+        assert!(r.spawn.is_none(), "{:?}", r.spawn);
+    }
+
+    /// A row a previous process left open, resumed in ANOTHER pane: the runner's
+    /// downtime is not run time. The same pane (a holder adoption) goes on.
+    #[test]
+    fn a_previous_process_row_resumed_in_another_pane_is_the_next_run() {
+        for (terminal, want) in [
+            (
+                "term-2",
+                vec![("end".to_string(), 1), ("start".to_string(), 2)],
+            ),
+            ("term-1", vec![]),
+        ] {
+            let (store, outbox, _d) = previous_process_store(None);
+            let mut r = rec(SID);
+            r.terminal_id = terminal.to_string();
+            r.spawn = Some(SpawnFacts::new(SpawnOrigin::Respawn));
+            store.record_open(r);
+            assert_eq!(events(&outbox), want, "{terminal}");
+        }
+    }
+
+    /// A boot restore of a CLOSED row continues its work: run 2 keeps the gate,
+    /// under origin `boot_resume`.
+    #[test]
+    fn a_boot_restore_of_a_closed_row_keeps_its_launch_facts() {
+        let (store, outbox, _d) = previous_process_store(Some(
+            SpawnFacts::new(SpawnOrigin::GateContinuation).gate_id(Some("g".into())),
+        ));
+        store.record_close(SID, "poll-dead");
+        store.mark_restore_pending(SID, true);
+        store.record_open(rec(SID));
+        let b = bodies(&outbox);
+        assert_eq!(
+            events(&outbox),
+            vec![("end".to_string(), 1), ("start".to_string(), 2)]
+        );
+        assert_eq!(b[1]["facts"]["spawn_origin"], "boot_resume");
+        assert_eq!(b[1]["facts"]["gate_id"], "g");
+    }
+
+    /// The respawn rollback puts the old record back but not the old counter.
+    #[test]
+    fn an_exact_restore_keeps_the_live_run_counter() {
+        let (store, _outbox, _d) = store_with_emitter();
+        store.record_open(rec(SID));
+        let before = store.get(SID).unwrap();
+        store.record_close(SID, "pty-exit");
+        store.record_open(rec(SID));
+        assert_eq!(store.get(SID).unwrap().run.seq, 2);
+        store.restore_record_exact(before);
+        assert_eq!(store.get(SID).unwrap().run.seq, 2);
+    }
+
+    #[test]
+    fn spawn_facts_do_not_move_onto_a_record_this_spawn_did_not_open() {
+        let (store, _outbox, _d) = store_with_emitter();
+        store.record_open(rec(SID));
+        let later = Utc::now().timestamp_millis() + 60_000;
+        assert!(!store.record_spawn_facts("term-1", SpawnFacts::new(SpawnOrigin::Respawn), later));
+        assert!(store.get(SID).unwrap().spawn.is_none());
+    }
+
+    #[test]
+    fn a_new_record_on_the_terminal_inherits_the_seam_rows_facts() {
+        let (store, _outbox, _d) = store_with_emitter();
+        let mut seam = rec("2b0e8d2c-7a51-4b8e-9c9a-3f1f6a5e2d12");
+        seam.confirmed_at = None;
+        seam.origin = None;
+        store.record_open(seam);
+        assert!(store.record_spawn_facts("term-1", SpawnFacts::new(SpawnOrigin::Steward), 0));
+        store.record_open(rec(SID)); // the launcher's own typed row
+        assert_eq!(
+            store.get(SID).unwrap().spawn.map(|f| f.spawn_origin),
+            Some(SpawnOrigin::Steward)
+        );
     }
 
     #[test]

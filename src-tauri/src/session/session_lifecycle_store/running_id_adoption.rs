@@ -65,7 +65,7 @@ impl SessionLifecycleStore {
     ) -> OpenConfirmed {
         let id = rec.claude_session_id.clone();
         let terminal_id = rec.terminal_id.clone();
-        let (merged, superseded) = {
+        let (merged, superseded, runs) = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
                 Err(e) => {
@@ -100,16 +100,43 @@ impl SessionLifecycleStore {
                 }
             }
             let now = Utc::now().timestamp_millis();
+            let launch_facts = rec.spawn.clone();
             // `open_locked` normalizes `rec`; the bind is the INCOMING
             // terminal, as in `record_open`.
-            let (_, superseded) = Self::open_locked(&mut m, rec, now, PaneInherit::FromPane);
+            let (_, superseded, mut runs) =
+                Self::open_locked(&mut m, rec, now, PaneInherit::FromPane);
             self.note_bound(&id, &terminal_id);
+            let pane_facts = m
+                .values()
+                .filter(|o| {
+                    o.state == "open" && o.terminal_id == terminal_id && o.claude_session_id != id
+                })
+                .chain(superseded.iter())
+                .find_map(|o| o.spawn.clone());
             let merged = match m.get_mut(&id) {
                 Some(entry) => {
                     if entry.confirmed_at.is_none() {
                         entry.confirmed_at = Some(now);
                     }
                     entry.last_session_start_at = Some(now);
+                    // Confirmation is what makes an open record a run (as in
+                    // `confirm_session`); the merge above may already have
+                    // claimed its start when `rec` arrived confirmed.
+                    // An entry whose run already ended (a terminal-only
+                    // restore) begins its next one: `rec` arrived unconfirmed,
+                    // so the merge above did not.
+                    if begin_next_interval(entry, now, process_boot_ms()) {
+                        // This launch's facts win; the pane's fill in only when
+                        // the interval kept none of its own.
+                        if launch_facts.is_some() {
+                            entry.spawn = launch_facts;
+                        } else if entry.spawn.is_none() {
+                            entry.spawn = pane_facts;
+                        }
+                    } else {
+                        begin_run_if_due(entry);
+                    }
+                    runs.began = claim_start(entry, false) || runs.began;
                     entry.clone()
                 }
                 // `open_locked` inserts the row it merges.
@@ -122,9 +149,9 @@ impl SessionLifecycleStore {
                 hooks.1.insert(id.clone(), seq);
             }
             self.persist(m, &open_deltas(&merged, &superseded));
-            (merged, superseded)
+            (merged, superseded, runs)
         };
-        self.finish_open(merged.clone(), superseded);
+        self.finish_open(merged.clone(), superseded, runs);
         OpenConfirmed::Written(Box::new(merged))
     }
 

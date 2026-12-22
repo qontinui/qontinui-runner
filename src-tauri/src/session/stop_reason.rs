@@ -1704,6 +1704,12 @@ mod tests {
                 "RUNNER_STOPPED_CLOSE_REASON",
                 1,
             ),
+            (
+                "session/session_lifecycle_store.rs",
+                "SessionLifecycleStore::prune",
+                "PRUNED_STALE_OPEN_CLOSE_REASON",
+                1,
+            ),
         ];
 
         let sites = close_write_census();
