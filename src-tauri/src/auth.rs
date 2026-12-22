@@ -7,7 +7,7 @@
 //! (via the keyring crate) proved unreliable - tokens would be stored successfully
 //! but become unreadable after ~14 minutes, causing unexpected logouts.
 
-use crate::secure_storage::SecureStorage;
+use crate::secure_storage::{CredentialSnapshot, SecureStorage};
 use anyhow::{Context, Result};
 use base64::Engine;
 use keyring::Entry;
@@ -95,6 +95,31 @@ impl Drop for TestKeychainEntries {
 pub(crate) struct TenantMismatch {
     pub expected: Uuid,
     pub returned: Option<Uuid>,
+}
+
+/// `Err(`[`TenantMismatch`]`)` when `jwt` claims a tenant other than `expected`.
+/// A claimless token, or no expectation, passes.
+fn refuse_foreign_tenant(jwt: &str, expected: Option<Uuid>) -> Result<()> {
+    let returned = jwt_tenant_claim(jwt);
+    match expected {
+        Some(expected) if returned.is_some_and(|t| t != expected) => {
+            Err(TenantMismatch { expected, returned }.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `Err(`[`TenantMismatch`]`)` unless `jwt` claims exactly `tenant`.
+fn require_tenant_claim(tenant: &Uuid, jwt: &str) -> Result<()> {
+    let returned = jwt_tenant_claim(jwt);
+    if returned == Some(*tenant) {
+        return Ok(());
+    }
+    Err(TenantMismatch {
+        expected: *tenant,
+        returned,
+    }
+    .into())
 }
 
 /// Refresh the device-JWT once we're within TTL/2 of expiry.
@@ -729,13 +754,100 @@ impl AuthManager {
         refresh_token: &str,
         expected_tenant: Option<Uuid>,
     ) -> Result<()> {
-        if let Some(expected) = expected_tenant {
-            let returned = jwt_tenant_claim(access_token);
-            if returned.is_some_and(|t| t != expected) {
-                return Err(TenantMismatch { expected, returned }.into());
-            }
-        }
+        refuse_foreign_tenant(access_token, expected_tenant)?;
         self.store_tokens(access_token, refresh_token)
+    }
+
+    /// The credentials the store holds now, for
+    /// [`Self::store_tokens_expecting_if_unchanged`]. A store that cannot be
+    /// read answers a snapshot nothing can be stored against.
+    pub fn credential_snapshot(&self) -> CredentialSnapshot {
+        self.secure_storage
+            .credential_snapshot()
+            .unwrap_or_else(|e| {
+                debug!("credential snapshot unavailable: {e}");
+                CredentialSnapshot::superseded()
+            })
+    }
+
+    /// The device JWT a background mint may present, with the snapshot its
+    /// write is later compared against. The snapshot is never newer than the
+    /// token, so a sign-out between the two is seen at the write.
+    ///
+    /// The keychain copy ([`Self::get_access_token`]'s fallback) is used only
+    /// when the store holds no token AND the person has not signed out: a
+    /// sign-out clears the store before the keychain, so in between the
+    /// keychain still holds the credential that was just given up.
+    pub fn held_access_token(&self) -> (Option<String>, CredentialSnapshot) {
+        let usable = |t: &str| Some(t.to_string()).filter(|t| !t.trim().is_empty());
+        let held = self.credential_snapshot();
+        if held.access_token().is_some() || held.signed_out() {
+            return (held.access_token().and_then(usable), held);
+        }
+        let fallback = self.get_access_token().ok();
+        // The fallback copies the keychain pair into a store file that did not
+        // exist yet, which is a change of our own making.
+        let now = self.credential_snapshot();
+        if now.access_token().is_some() {
+            return (now.access_token().and_then(usable), now);
+        }
+        (fallback.as_deref().and_then(usable), held)
+    }
+
+    /// [`Self::store_tokens_expecting`] for a mint made in the BACKGROUND: it
+    /// stores only if the store still holds the credentials in `held`, compared
+    /// under the store lock. `Ok(false)` = the person signed out or signed in
+    /// again while the mint was running; nothing was stored, so the sign-out or
+    /// the new credential stands.
+    ///
+    /// The token is mirrored into its tenant's slot in the same write (see
+    /// [`Self::mirror_into_tenant_slot`] for why). `file_under` names the slot
+    /// for a token that carries no `tenant_id` claim.
+    #[track_caller]
+    pub fn store_tokens_expecting_if_unchanged(
+        &self,
+        held: &CredentialSnapshot,
+        access_token: &str,
+        expected_tenant: Option<Uuid>,
+        file_under: Option<Uuid>,
+    ) -> Result<bool> {
+        refuse_foreign_tenant(access_token, expected_tenant)?;
+        let stored = self
+            .secure_storage
+            .store_access_token_if_unchanged(
+                held,
+                access_token,
+                jwt_tenant_claim(access_token).or(file_under),
+            )
+            .context("Failed to store tokens in secure storage")?;
+        if stored {
+            self.back_up_to_keychain(access_token);
+        }
+        Ok(stored)
+    }
+
+    /// Copy a just-stored background mint to the keychain, best effort. The
+    /// keychain is not under the store lock, so a sign-out can clear both
+    /// between the store and this copy; the store is read again afterwards and
+    /// the keychain is made to agree with it.
+    fn back_up_to_keychain(&self, access_token: &str) {
+        if !self.keychain_enabled() {
+            return;
+        }
+        if let Err(e) = self.store_tokens_in_keychain(access_token, "") {
+            debug!("Could not store tokens in keychain (backup): {}", e);
+        }
+        let Ok(now) = self.secure_storage.credential_snapshot() else {
+            return;
+        };
+        let agreed = match now.access_token() {
+            Some(t) if t == access_token => return,
+            Some(t) => self.store_tokens_in_keychain(t, ""),
+            None => self.clear_tokens_from_keychain(),
+        };
+        if let Err(e) = agreed {
+            debug!("Could not bring the keychain backup in line with the store: {e}");
+        }
     }
 
     /// Keep the tenant-keyed slot in step with a write to the legacy
@@ -1521,6 +1633,28 @@ impl AuthManager {
         Ok(())
     }
 
+    /// Store a refreshed Cognito session, only if the store still holds the
+    /// refresh token that was `presented`, compared under the store lock.
+    /// `Ok(false)` = that session was signed out or replaced meanwhile.
+    pub fn store_oauth_tokens_if_unchanged(
+        &self,
+        presented: &str,
+        access_token: &str,
+        id_token: &str,
+        refresh_token: &str,
+        expires_at: i64,
+    ) -> Result<bool> {
+        self.secure_storage
+            .store_oauth_tokens_if_unchanged(
+                presented,
+                access_token,
+                id_token,
+                refresh_token,
+                expires_at,
+            )
+            .context("Failed to store Cognito tokens in secure storage")
+    }
+
     /// Retrieve the Cognito access token.
     pub fn get_oauth_access_token(&self) -> Result<String> {
         self.secure_storage.get_oauth_access_token()
@@ -1640,15 +1774,42 @@ impl AuthManager {
     /// Phase 7.
     #[track_caller]
     pub fn store_tenant_device_jwt_expecting(&self, tenant_id: &Uuid, jwt: &str) -> Result<()> {
-        let returned = jwt_tenant_claim(jwt);
-        if returned != Some(*tenant_id) {
-            return Err(TenantMismatch {
-                expected: *tenant_id,
-                returned,
-            }
-            .into());
-        }
+        require_tenant_claim(tenant_id, jwt)?;
         self.store_tenant_device_jwt(tenant_id, jwt)
+    }
+
+    /// [`Self::store_tenant_device_jwt_expecting`] for the background seed: it
+    /// stores only if the slot still holds `observed` and the store still holds
+    /// the `presenter`, both compared under the store lock. `Ok(false)` =
+    /// nothing was stored, because a sign-out, a sign-in or another writer came
+    /// first.
+    #[track_caller]
+    pub fn seed_tenant_device_jwt_expecting_if_unchanged(
+        &self,
+        tenant_id: &Uuid,
+        observed: Option<&str>,
+        presenter: &str,
+        jwt: &str,
+    ) -> Result<bool> {
+        require_tenant_claim(tenant_id, jwt)?;
+        self.secure_storage
+            .seed_tenant_device_jwt_if_unchanged(tenant_id, observed, presenter, jwt)
+            .context("Failed to store per-tenant device JWT in secure storage")
+    }
+
+    /// Replace one tenant's device JWT, only if its slot still holds
+    /// `observed`, compared under the store lock. `Ok(false)` = the slot was
+    /// cleared or replaced meanwhile; nothing was stored.
+    #[track_caller]
+    pub fn store_tenant_device_jwt_if_unchanged(
+        &self,
+        tenant_id: &Uuid,
+        observed: &str,
+        jwt: &str,
+    ) -> Result<bool> {
+        self.secure_storage
+            .store_tenant_device_jwt_if_unchanged(tenant_id, observed, jwt)
+            .context("Failed to store per-tenant device JWT in secure storage")
     }
 
     /// Explicit-acquisition variant of [`Self::store_tenant_device_jwt`]:

@@ -153,8 +153,55 @@ fn warn_tenant_mismatch_once(expected: uuid::Uuid, returned: Option<uuid::Uuid>)
 }
 
 /// How often the loop wakes to check whether the JWT is approaching
-/// expiry. 5 minutes is plenty given the refresh threshold is 120 min.
+/// expiry. 5 minutes is plenty given the refresh threshold is 120 min — and a
+/// pass that ends a refresh attempt on a TRANSIENT failure does not wait this
+/// long (see [`wait_after_pass`]).
 const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Outer bound on ONE refresher pass (everything between two waits).
+///
+/// Every HTTP call a pass makes already carries its own client timeout (5-30 s),
+/// so this bound is not about any one request. It is the backstop for the
+/// AWAITS that have none — a blocking-pool hop queued behind a saturated pool
+/// (every store read and write here is such a hop), a notify — so a pass that
+/// wedges on one is ABANDONED, logged with the stage it was stuck in
+/// ([`PassStage`]), and retried, instead of silently eating the refresh window.
+///
+/// What it CANNOT bound: synchronous code running on the refresher's own worker
+/// thread. A timer only fires when a worker gets back to the scheduler, and this
+/// runtime has one worker, so a sync call that blocks it blocks the bound too.
+/// So everything a pass reads or writes OUTSIDE memory — settings, the
+/// credential store, the recovery inventory, `machine.json`,
+/// `paired_user.json`, the profile file, the binding-gap lapse record — goes
+/// through the blocking pool. New pass code keeps to that rule.
+///
+/// Because a pass can be dropped at any await, a write and what must follow it
+/// are ONE unit that survives the drop: either one closure on the blocking pool
+/// or one spawned task.
+///
+/// Plan
+/// `2026-10-09-runner-credential-expires-when-coord-is-down-across-its-only-refresh-window`
+/// Phase 2 step 2. Sized well above a legitimate worst-case pass (a few slots x
+/// 10 s refresh + re-derive, then the legacy arm's self-refresh, pair-cli and
+/// machine-key exchange) and well below the 120-minute window.
+///
+/// The bound is only as good as the runtime's timer, which is why the loop
+/// runs on its own runtime ([`spawn_on_isolated_runtime`]): on the shared app
+/// runtime a starved worker pool delays THIS timer exactly as it delays
+/// everything else.
+const PASS_BOUND: Duration = Duration::from_secs(180);
+
+/// Absolute ceiling on how long a coord `Retry-After` may keep one credential
+/// from being presented. Coord's refresh route has no rate limit today; this
+/// caps a malformed or hostile header. It is NOT what keeps the credential
+/// alive — [`CredentialLimits::note`] also ends the limit
+/// [`RATE_LIMIT_EXPIRY_MARGIN`] before that credential's own `exp`.
+const RATE_LIMIT_WAIT_CAP: Duration = Duration::from_secs(60 * 60);
+
+/// How long before a rate-limited credential's `exp` it may be presented once
+/// more, whatever `Retry-After` said: two minutes is one transient
+/// ladder ceiling, enough for a last attempt to complete.
+const RATE_LIMIT_EXPIRY_MARGIN: Duration = Duration::from_secs(120);
 
 /// Floor of the transient-failure backoff. When a Cognito refresh fails
 /// transiently (network/5xx/429) we retry far sooner than the 5m steady
@@ -166,6 +213,472 @@ const TRANSIENT_BACKOFF_MIN: Duration = Duration::from_secs(15);
 /// [`REFRESH_CHECK_INTERVAL`] so even a long outage retries every 2 min (fast
 /// recovery) without hot-looping on a persistent error.
 const TRANSIENT_BACKOFF_MAX: Duration = Duration::from_secs(120);
+
+/// WHY a refresh attempt left the existing credential in place — the cause a
+/// `KeptExisting` used to throw away.
+///
+/// It exists for one decision: how soon to try again. A transport failure or a
+/// 5xx says coord was unreachable or unwell, so the next attempt should come on
+/// the transient backoff (15-120 s) rather than the 5-minute cadence — the
+/// difference between catching coord's return inside the refresh window and
+/// sleeping through it (2026-10-07: coord unreachable across the whole 80-minute
+/// window, the credential expired, ~32 h dark). A 429 carries its own answer in
+/// `Retry-After`: it holds back that one credential ([`CredentialLimits`]) and
+/// must never be put on the 15 s retry. Everything else
+/// (404, an undecodable body, an empty token, a persist failure, a tenant
+/// mismatch, no client) says nothing that a faster retry would fix.
+///
+/// None of these ever authorises a CLEAR — that stays gated on
+/// [`SlotClearCause`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeptExistingCause {
+    /// The request never produced an HTTP status: DNS, connect, TLS, timeout,
+    /// a reset mid-body.
+    Transport,
+    /// Coord answered 5xx.
+    Upstream5xx,
+    /// Coord answered 429. `retry_after` is the parsed `Retry-After` (either
+    /// form, see [`parse_retry_after`]), `None` when absent or unparseable.
+    /// `credential_exp` is the decoded `exp` of the credential that was being
+    /// refreshed, so the limit can never outlast it.
+    RateLimited {
+        retry_after: Option<Duration>,
+        credential_exp: Option<i64>,
+    },
+    /// Any other non-success — nothing a faster retry would change.
+    Other,
+}
+
+/// Parse an HTTP `Retry-After` header (RFC 9110 §10.2.3): delta-seconds, or an
+/// HTTP-date measured against `now` (unix seconds; a date in the past is a zero
+/// wait). Anything else is `None`, and the caller falls back to the steady
+/// cadence rather than guessing.
+pub(crate) fn parse_retry_after_at(value: Option<&str>, now: i64) -> Option<Duration> {
+    let v = value?.trim();
+    if let Ok(secs) = v.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    // IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") is an RFC 2822 date; the
+    // two obsolete forms RFC 9110 §5.6.7 still requires recipients to accept are
+    // RFC 850 ("Sunday, 06-Nov-94 08:49:37 GMT") and asctime
+    // ("Sun Nov  6 08:49:37 1994"), both GMT.
+    let at = match chrono::DateTime::parse_from_rfc2822(v) {
+        Ok(d) => d.timestamp(),
+        Err(_) => ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+            .iter()
+            .find_map(|f| chrono::NaiveDateTime::parse_from_str(v, f).ok())?
+            .and_utc()
+            .timestamp(),
+    };
+    Some(Duration::from_secs(u64::try_from(at - now).unwrap_or(0)))
+}
+
+/// [`parse_retry_after_at`] against the wall clock.
+pub(crate) fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    parse_retry_after_at(value, chrono::Utc::now().timestamp())
+}
+
+/// Classify a non-success refresh status that is NOT a credential rejection.
+/// `credential_exp` is the decoded `exp` of the credential being refreshed.
+pub(crate) fn kept_existing_cause_for_status(
+    status: u16,
+    retry_after: Option<&str>,
+    credential_exp: Option<i64>,
+) -> KeptExistingCause {
+    match status {
+        429 => KeptExistingCause::RateLimited {
+            retry_after: parse_retry_after(retry_after),
+            credential_exp,
+        },
+        500..=599 => KeptExistingCause::Upstream5xx,
+        _ => KeptExistingCause::Other,
+    }
+}
+
+/// The `Retry-After` header of a response, as text.
+fn retry_after_header(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// Classify a reqwest error from SENDING a refresh request or READING its body.
+/// A decode error is a malformed answer and a builder error a malformed request
+/// (`Other` — retrying sooner changes neither); everything else — connect,
+/// timeout, a body cut off mid-read — is transport.
+fn kept_existing_cause_for_reqwest(e: &reqwest::Error) -> KeptExistingCause {
+    if e.is_decode() || e.is_builder() {
+        KeptExistingCause::Other
+    } else {
+        KeptExistingCause::Transport
+    }
+}
+
+/// What the refresh attempts of one pass say about WHEN to try again.
+/// Derived from the pass's [`KeptExistingCause`]s by [`pass_retry_hint`] and
+/// applied to the pass's own wait by [`wait_after_pass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassRetryHint {
+    /// Nothing failed in a way a sooner retry would help.
+    None,
+    /// A refresh inside its window failed on transport or a 5xx — retry on the
+    /// transient backoff.
+    Transient,
+}
+
+/// Fold a pass's kept-existing causes into one hint.
+///
+/// Only refresh ATTEMPTS produce a cause, and the pass attempts a slot only
+/// when its `exp` is inside the refresh window ([`plan_tenant_slot`]) and the
+/// legacy self-refresh only when the legacy JWT is (the `Pair` decision) — so a
+/// `Transport`/`Upstream5xx` here is always a credential inside its window.
+///
+/// A 429 gives no hint: it is about ONE credential, which is held back by its own
+/// not-before time ([`CredentialLimits`]), so another credential that failed
+/// transiently in the same pass is still retried soon.
+pub(crate) fn pass_retry_hint(
+    causes: impl IntoIterator<Item = KeptExistingCause>,
+) -> PassRetryHint {
+    causes
+        .into_iter()
+        .fold(PassRetryHint::None, fold_retry_hint)
+}
+
+/// One step of [`pass_retry_hint`] — also used to add the legacy self-refresh's
+/// cause to the slot pass's hint.
+pub(crate) fn fold_retry_hint(hint: PassRetryHint, cause: KeptExistingCause) -> PassRetryHint {
+    match cause {
+        KeptExistingCause::Transport | KeptExistingCause::Upstream5xx => PassRetryHint::Transient,
+        KeptExistingCause::RateLimited { .. } | KeptExistingCause::Other => hint,
+    }
+}
+
+/// When a credential coord answered 429 for may be presented again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CredentialLimit {
+    not_before: i64,
+    /// When the 429 arrived.
+    since: i64,
+}
+
+/// The rate limits coord has put on single credentials, carried from pass to
+/// pass. Keyed by the credential itself (its [`SlotFingerprint`]), never by the
+/// slot it sits in: a replacement starts with no limit, and the one token that
+/// is both the legacy credential and its tenant's slot has one limit, not two.
+///
+/// The loop does not slow down for a limit. A limited credential is SKIPPED
+/// until its not-before time; every other credential, a recovery through the
+/// web backend and the status report keep their own times.
+///
+/// Kicks: most kicks are automatic, and some follow a 401 or 403 from coord (the
+/// relay, the coord-mcp proxy), so a kick that lifted a limit could hammer the
+/// very coord that asked for quiet. An automatic kick therefore starts a pass at
+/// once, as on every path, but the limited credential stays skipped in it. Only
+/// the operator's "Retry refresh now" lifts limits, and only ones at least
+/// [`TRANSIENT_BACKOFF_MIN`] old ([`Self::begin_pass`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CredentialLimits(std::collections::HashMap<SlotFingerprint, CredentialLimit>);
+
+impl CredentialLimits {
+    /// Record a refresh attempt's failure for `token`, if it was a 429.
+    ///
+    /// Not before what coord asked ([`REFRESH_CHECK_INTERVAL`] when it did not
+    /// say), clamped to `[TRANSIENT_BACKOFF_MIN, RATE_LIMIT_WAIT_CAP]` and cut to
+    /// end [`RATE_LIMIT_EXPIRY_MARGIN`] before the credential's `exp` (never
+    /// below [`TRANSIENT_BACKOFF_MIN`]): a 3600 s `Retry-After` on a credential
+    /// with 25 min left is tried again at 23 min, not after it is dead.
+    /// Honouring coord is worth less than keeping the credential alive.
+    fn note(&mut self, token: &str, cause: KeptExistingCause, now: i64) {
+        let KeptExistingCause::RateLimited {
+            retry_after,
+            credential_exp,
+        } = cause
+        else {
+            return;
+        };
+        let Some(credential) = slot_fingerprint(Some(token)) else {
+            return;
+        };
+        let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+        let asked = retry_after
+            .unwrap_or(REFRESH_CHECK_INTERVAL)
+            .clamp(TRANSIENT_BACKOFF_MIN, RATE_LIMIT_WAIT_CAP);
+        let mut not_before = now.saturating_add(secs(asked));
+        if let Some(exp) = credential_exp {
+            not_before = not_before.min(exp.saturating_sub(secs(RATE_LIMIT_EXPIRY_MARGIN)));
+        }
+        let not_before = not_before
+            .max(now.saturating_add(secs(TRANSIENT_BACKOFF_MIN)))
+            // Two answers about one credential: the longer one holds.
+            .max(self.not_before(token, now).unwrap_or(now));
+        self.0.insert(
+            credential,
+            CredentialLimit {
+                not_before,
+                since: now,
+            },
+        );
+    }
+
+    /// `Some(t)` = coord asked that `token` not be presented before `t`.
+    fn not_before(&self, token: &str, now: i64) -> Option<i64> {
+        self.0
+            .get(&slot_fingerprint(Some(token))?)
+            .map(|l| l.not_before)
+            .filter(|t| *t > now)
+    }
+
+    /// Drop the limits that are over. `explicit` = the operator asked for this
+    /// pass. A limit further ahead than any this code sets means the clock was
+    /// set back, so it is dropped too.
+    fn begin_pass(&mut self, now: i64, explicit: bool) {
+        let cap = RATE_LIMIT_WAIT_CAP.as_secs() as i64;
+        let min_age = TRANSIENT_BACKOFF_MIN.as_secs() as i64;
+        self.0.retain(|_, l| {
+            l.not_before > now
+                && l.not_before - now <= cap
+                && !(explicit && now - l.since >= min_age)
+        });
+    }
+
+    /// The soonest a limited credential may be presented again.
+    fn earliest(&self) -> Option<i64> {
+        self.0.values().map(|l| l.not_before).min()
+    }
+}
+
+/// The wait after a pass, once its retry hint is applied.
+///
+/// `base` is what the pass's own decision arm chose (`None` = block until a
+/// kick). Both inputs below can only SHORTEN it:
+///
+/// - `Transient` -> `min(base, transient_backoff(n))`, `n` growing across
+///   consecutive transient passes (15 s, 30 s, 60 s, 120 s, 120 s ...) so a long
+///   outage is retried every two minutes without hot-looping. `None` resets the
+///   ladder.
+/// - a rate-limited credential ([`CredentialLimits`]) -> wake when it may be
+///   presented again, never sooner than [`TRANSIENT_BACKOFF_MIN`]. A pass that
+///   blocks until a kick refreshes nothing, so no limit wakes it.
+///
+/// The ladder lives in its OWN counter (`consecutive_pass_transient`), not the
+/// Cognito one: [`plan_refresh_wait`] resets that one on every non-transient
+/// Cognito class, which would pin this ladder at its 15 s floor for the whole
+/// outage.
+pub(crate) fn wait_after_pass(
+    base: Option<Duration>,
+    hint: PassRetryHint,
+    state: &mut RefreshBackoff,
+    now: i64,
+) -> Option<Duration> {
+    let wait = match hint {
+        PassRetryHint::None => {
+            state.consecutive_pass_transient = 0;
+            base
+        }
+        PassRetryHint::Transient => {
+            let w = transient_backoff(state.consecutive_pass_transient);
+            state.consecutive_pass_transient = state.consecutive_pass_transient.saturating_add(1);
+            Some(base.map_or(w, |b| b.min(w)))
+        }
+    };
+    match state.limits.earliest() {
+        Some(at) => {
+            let until = Duration::from_secs(u64::try_from(at.saturating_sub(now)).unwrap_or(0));
+            wait.map(|w| w.min(until.max(TRANSIENT_BACKOFF_MIN)))
+        }
+        None => wait,
+    }
+}
+
+/// The wait after a pass RESULT — the loop's `match`, factored out so its
+/// abandoned arm is tested: an abandoned pass renewed nothing, so it retries on
+/// the transient ceiling, not the 5-minute cadence.
+pub(crate) fn wait_for_pass_result(
+    result: Result<PassOutput, PassStage>,
+    state: &mut RefreshBackoff,
+    now: i64,
+) -> Option<Duration> {
+    match result {
+        Ok(PassOutput { end, hint }) => {
+            let base = match end {
+                PassEnd::Wait(d) => Some(d),
+                PassEnd::UntilKick => None,
+            };
+            wait_after_pass(base, hint, state, now)
+        }
+        Err(_stage) => Some(TRANSIENT_BACKOFF_MAX),
+    }
+}
+
+/// Where a refresher pass is. Recorded before every await that can stall, so
+/// a pass abandoned by [`PASS_BOUND`] names the stage it was stuck in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PassStage {
+    Start = 0,
+    HealBindingStore,
+    ReadNeedsRefresh,
+    ReadSweepInputs,
+    BindingGaps,
+    TenantSlotPass,
+    LegacyPosture,
+    PublishStatus,
+    SelfRefresh,
+    CognitoRefresh,
+    PairCli,
+    MachineKeyExchange,
+    ConcludeRecovery,
+}
+
+impl PassStage {
+    const ALL: [PassStage; 13] = [
+        PassStage::Start,
+        PassStage::HealBindingStore,
+        PassStage::ReadNeedsRefresh,
+        PassStage::ReadSweepInputs,
+        PassStage::BindingGaps,
+        PassStage::TenantSlotPass,
+        PassStage::LegacyPosture,
+        PassStage::PublishStatus,
+        PassStage::SelfRefresh,
+        PassStage::CognitoRefresh,
+        PassStage::PairCli,
+        PassStage::MachineKeyExchange,
+        PassStage::ConcludeRecovery,
+    ];
+
+    /// Stable token for the abandoned-pass warning.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            PassStage::Start => "start",
+            PassStage::HealBindingStore => "heal-binding-store",
+            PassStage::ReadNeedsRefresh => "read-needs-refresh",
+            PassStage::ReadSweepInputs => "read-sweep-inputs",
+            PassStage::BindingGaps => "binding-gaps",
+            PassStage::TenantSlotPass => "tenant-slot-pass",
+            PassStage::LegacyPosture => "legacy-posture",
+            PassStage::PublishStatus => "publish-status",
+            PassStage::SelfRefresh => "self-refresh",
+            PassStage::CognitoRefresh => "cognito-refresh",
+            PassStage::PairCli => "pair-cli",
+            PassStage::MachineKeyExchange => "machine-key-exchange",
+            PassStage::ConcludeRecovery => "conclude-recovery",
+        }
+    }
+}
+
+/// The current [`PassStage`], readable after the pass future is dropped.
+#[derive(Debug, Default)]
+pub(crate) struct PassStageCell(std::sync::atomic::AtomicU8);
+
+impl PassStageCell {
+    pub(crate) fn set(&self, stage: PassStage) {
+        self.0
+            .store(stage as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> PassStage {
+        let raw = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        PassStage::ALL
+            .get(usize::from(raw))
+            .copied()
+            .unwrap_or(PassStage::Start)
+    }
+}
+
+/// The warning an abandoned pass logs. Factored out so the test can pin that
+/// it names the stage.
+pub(crate) fn abandoned_pass_message(bound: Duration, stage: PassStage) -> String {
+    format!(
+        "device_jwt_refresher: pass ABANDONED after {}s stuck in stage `{}` — an await \
+         with no timeout of its own did not return. The credential was NOT renewed this \
+         pass; retrying on the transient backoff.",
+        bound.as_secs(),
+        stage.as_str()
+    )
+}
+
+/// Run one pass under `bound`. `Err(stage)` — and a warning naming it — when
+/// the pass did not finish; the pass future is dropped at that point, so
+/// nothing it was awaiting keeps the loop.
+pub(crate) async fn run_bounded_pass<T>(
+    bound: Duration,
+    stage: &PassStageCell,
+    pass: impl std::future::Future<Output = T>,
+) -> Result<T, PassStage> {
+    match tokio::time::timeout(bound, pass).await {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            let st = stage.get();
+            warn!("{}", abandoned_pass_message(bound, st));
+            Err(st)
+        }
+    }
+}
+
+/// One pass of the loop, from its start mark to its end mark: [`begin_pass`],
+/// then `pass` under `bound` ([`run_bounded_pass`]), interrupted by shutdown.
+///
+/// - `Some(Ok(_))` — the pass finished, and is marked CONCLUDED.
+/// - `Some(Err(stage))` — the bound abandoned it.
+/// - `None` — shutdown arrived while it ran; the caller returns. Without this a
+///   shutdown was only read between passes, so [`RefresherState::stop`]'s 3 s
+///   join timed out whenever a pass was running.
+///
+/// An abandoned or interrupted pass is marked ABANDONED, never concluded: it
+/// may have published nothing, so a kick-and-wait caller must read UNKNOWN at
+/// once — not the previous pass's posture as this one's answer
+/// ([`wait_for_pass_concluded`]).
+pub(crate) async fn run_one_pass<T>(
+    bound: Duration,
+    stage: &PassStageCell,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    pass: impl std::future::Future<Output = T>,
+) -> Option<Result<T, PassStage>> {
+    // D5: every kick numbered at or below this was issued before this pass
+    // read any state, so this pass answers it.
+    begin_pass();
+    let result = tokio::select! {
+        biased;
+        // The block drops `wait_for`'s read guard before the arm runs.
+        _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => {
+            info!(
+                "device_jwt_refresher: shutdown while a pass was in stage `{}` — pass dropped",
+                stage.get().as_str()
+            );
+            None
+        }
+        r = run_bounded_pass(bound, stage, pass) => Some(r),
+    };
+    match &result {
+        Some(Ok(_)) => note_pass_concluded(),
+        Some(Err(_)) | None => note_pass_abandoned(),
+    }
+    result
+}
+
+/// How a pass ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassEnd {
+    /// Sleep this long (a kick or shutdown still wakes the loop early).
+    Wait(Duration),
+    /// Block until a kick or shutdown (wrong tier, no tenant slots).
+    UntilKick,
+}
+
+/// What a pass hands back to the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PassOutput {
+    pub end: PassEnd,
+    pub hint: PassRetryHint,
+}
+
+impl PassOutput {
+    fn new(end: PassEnd, hint: PassRetryHint) -> Self {
+        Self { end, hint }
+    }
+}
 
 /// Classification of a Cognito-bearer refresh attempt, used to drive the loop's
 /// backoff + credential-dark notification. Produced by [`refresh_cognito_bearer`].
@@ -198,6 +711,16 @@ pub(crate) struct RefreshBackoff {
     /// dark episode. Reset on recovery so we notify once per transition, not
     /// every 5m tick.
     dark_notified: bool,
+    /// Consecutive passes whose refresh attempts ended on a transient cause —
+    /// drives [`wait_after_pass`]'s ladder. Separate from
+    /// `consecutive_transient` (the Cognito ladder) on purpose; see there.
+    consecutive_pass_transient: u32,
+    /// Credentials coord rate-limited, each with the time it may be presented
+    /// again.
+    limits: CredentialLimits,
+    /// The tenant whose slot the last slot pass started with, so the next one
+    /// starts with the slot after it ([`rotate_after`]).
+    last_first_slot: Option<uuid::Uuid>,
 }
 
 /// What the loop should do after a Cognito-bearer attempt this tick: how long
@@ -464,7 +987,7 @@ fn notify_posture_transition(app: Option<&tauri::AppHandle>, transition: Posture
 }
 
 /// What action the loop should take this iteration. Factored out of
-/// [`refresher_loop`] so unit tests can exercise the branching without
+/// [`refresher_pass`] so unit tests can exercise the branching without
 /// running the async loop body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -805,25 +1328,64 @@ async fn publish_coord_credential_status(
     auth_manager: &crate::auth::AuthManager,
     health: &CoordCredentialHealth,
 ) {
-    // device_id: env override first (multi-instance / test), else machine.json.
-    let device_id = std::env::var("QONTINUI_MACHINE_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .or_else(|| qontinui_runner_lib::pair::read_device_id_from_disk().ok());
-    let Some(device_id) = device_id else {
+    // C4 — the cross-repo contract. The bag carries the POSTURE and derives
+    // `ok` from it, so coord's dark scan and qontinui-web's console finally see
+    // what `/health` sees.
+    let bag = coord_credential_bag(health, coord_credential_posture().as_ref());
+
+    // Everything the request needs is read and assembled on the blocking pool:
+    // the device id, the pin, the profile and the bearer all come from files or
+    // the credential store, and every refresher arm calls this ([`PASS_BOUND`]).
+    let mgr = auth_manager.clone();
+    let prepared =
+        spawn_blocking_tracked(move || prepare_coord_credential_publish(&mgr, &bag)).await;
+    let request = match prepared {
+        Ok(Some(rb)) => rb,
+        Ok(None) => return, // the reason is already logged
+        Err(e) => {
+            warn!(
+                "device_jwt_refresher: status-publish preparation task failed: {e} (best-effort)"
+            );
+            return;
+        }
+    };
+    match request.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            warn!(
+                "device_jwt_refresher: coord_credential status publish got HTTP {} \
+                 (best-effort; loop continues)",
+                resp.status()
+            );
+        }
+        Err(e) => {
+            warn!(
+                "device_jwt_refresher: coord_credential status publish failed: {e} (best-effort)"
+            );
+        }
+    }
+}
+
+/// Blocking half of [`publish_coord_credential_status`]: resolve who this
+/// device is and build the authenticated request. `None` (already logged) when
+/// there is nothing coord could key the row on, or no HTTP client.
+fn prepare_coord_credential_publish(
+    auth_manager: &crate::auth::AuthManager,
+    bag: &CoordCredentialBag,
+) -> Option<reqwest::RequestBuilder> {
+    let Some(device_id) = local_device_id() else {
         // No stable identity → coord can't key the row; skip silently-ish.
         warn!(
             "device_jwt_refresher: cannot publish coord_credential status — \
              no device_id (QONTINUI_MACHINE_ID unset, machine.json unreadable)"
         );
-        return;
+        return None;
     };
     let Ok(device_uuid) = uuid::Uuid::parse_str(device_id.trim()) else {
         warn!(
             "device_jwt_refresher: device_id {device_id} is not a UUID — skipping status publish"
         );
-        return;
+        return None;
     };
 
     // tenant_id: machine.json::active_tenant_id (Phase 8b semantics: the
@@ -847,10 +1409,6 @@ async fn publish_coord_credential_status(
 
     let (base, _coord_base_source) = crate::coord_mcp::coord_base_url_with_source();
     let url = format!("{base}/coord/status");
-    // C4 — the cross-repo contract. The bag carries the POSTURE and derives
-    // `ok` from it, so coord's dark scan and qontinui-web's console finally see
-    // what `/health` sees.
-    let bag = coord_credential_bag(health, coord_credential_posture().as_ref());
     let mut body = serde_json::json!({
         "device_id": device_uuid,
         "details": { "coord_credential": bag },
@@ -873,7 +1431,7 @@ async fn publish_coord_credential_status(
         Ok(c) => c,
         Err(e) => {
             warn!("device_jwt_refresher: status-publish client build failed: {e}");
-            return;
+            return None;
         }
     };
     // Tenant-scoped: when `tenant_id` made it onto the body the status row is
@@ -885,24 +1443,21 @@ async fn publish_coord_credential_status(
     // the D2 degrade must not arm on a device-status publish. A non-default
     // slot miss then sends unauthenticated rather than presenting another
     // tenant's JWT (`auth::select_device_bearer`).
-    match crate::auth::attach_device_auth_for(client.post(&url).json(&body), scope)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {}
-        Ok(resp) => {
-            warn!(
-                "device_jwt_refresher: coord_credential status publish got HTTP {} \
-                 (best-effort; loop continues)",
-                resp.status()
-            );
-        }
-        Err(e) => {
-            warn!(
-                "device_jwt_refresher: coord_credential status publish failed: {e} (best-effort)"
-            );
-        }
-    }
+    Some(crate::auth::attach_device_auth_for(
+        client.post(&url).json(&body),
+        scope,
+    ))
+}
+
+/// This device's id: the `QONTINUI_MACHINE_ID` env override first
+/// (multi-instance / test), else `machine.json`. Reads a file, so a pass calls
+/// it on the blocking pool ([`PASS_BOUND`]).
+fn local_device_id() -> Option<String> {
+    std::env::var("QONTINUI_MACHINE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or_else(|| qontinui_runner_lib::pair::read_device_id_from_disk().ok())
 }
 
 /// State for the device-JWT refresher task. Owns the watch channels for
@@ -939,41 +1494,75 @@ impl RefresherState {
         let _ = self.kick_tx.send(seq);
         seq
     }
+
+    /// [`Self::kick`] on the operator's own request, which may lift a rate
+    /// limit ([`CredentialLimits::begin_pass`]). The request is recorded BEFORE
+    /// the kick is numbered, so the pass that answers the number sees it.
+    pub fn kick_explicit(&self) -> u64 {
+        EXPLICIT_KICK.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.kick()
+    }
 }
+
+/// An operator's kick that no pass has started on yet.
+static EXPLICIT_KICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Every kick ever issued in this process, numbered. Process-global (not per
 /// [`RefresherState`]) so a refresher respawn cannot reset it under a waiter.
 static KICK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The kick sequence number the pass now running STARTED on — read at the top
-/// of each `refresher_loop` iteration, so every kick at or below it happened
-/// before the pass read any state.
+/// The kick sequence number the pass now running STARTED on — read before the
+/// pass reads any state, so every kick at or below it happened before that.
 static PASS_IN_FLIGHT_KICK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The pass-concluded signal (plan
+/// How far the passes have got, in kick sequence numbers. See
+/// [`pass_marks_cell`].
+#[derive(Debug, Clone, Copy, Default)]
+struct PassMarks {
+    /// The highest kick sequence number a CONCLUDED pass started on.
+    concluded: u64,
+    /// The highest kick sequence number an ABANDONED pass started on — one
+    /// [`PASS_BOUND`] or a shutdown cut short.
+    abandoned: u64,
+}
+
+/// The pass-ended signal (plan
 /// `2026-10-07-runner-credential-banner-offers-retry-when-only-sign-in-can-recover`
-/// D5): the highest kick sequence number a CONCLUDED pass started on. A waiter
-/// that kicked with sequence `n` knows the pass it asked for has finished —
-/// and published its posture — once this reaches `n`.
-fn pass_concluded_cell() -> &'static watch::Sender<u64> {
-    static CELL: std::sync::OnceLock<watch::Sender<u64>> = std::sync::OnceLock::new();
-    CELL.get_or_init(|| watch::channel(0u64).0)
+/// D5). A waiter that kicked with sequence `n` knows the pass it asked for has
+/// finished — and published its posture — once `concluded` reaches `n`, and
+/// knows that no answer is coming from it once `abandoned` does.
+fn pass_marks_cell() -> &'static watch::Sender<PassMarks> {
+    static CELL: std::sync::OnceLock<watch::Sender<PassMarks>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| watch::channel(PassMarks::default()).0)
 }
 
 /// Mark the start of a pass: every kick numbered at or below the returned
 /// sequence was issued before this pass read any state, so this pass answers
-/// it. Called at the top of each `refresher_loop` iteration.
+/// it. Called by [`run_one_pass`].
 fn begin_pass() -> u64 {
     let seq = KICK_SEQ.load(std::sync::atomic::Ordering::SeqCst);
     PASS_IN_FLIGHT_KICK_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
     seq
 }
 
-/// Mark the pass now running as concluded. Called wherever a pass ends: every
-/// iteration of `refresher_loop` ends in a wait, so the wait is where it goes.
+/// Mark the pass now running as concluded: its posture is published.
+/// [`run_one_pass`] calls it for every pass that FINISHED, and [`run_pair_tick`]
+/// calls it earlier, as soon as the `Pair` arm's posture is out.
 fn note_pass_concluded() {
+    mark_pass(|m| &mut m.concluded);
+}
+
+/// Mark the pass now running as abandoned. It wins no argument with a
+/// conclusion: a pass that published its posture and was cut short afterwards
+/// is both, and its waiter reads "concluded".
+fn note_pass_abandoned() {
+    mark_pass(|m| &mut m.abandoned);
+}
+
+fn mark_pass(field: impl Fn(&mut PassMarks) -> &mut u64) {
     let seq = PASS_IN_FLIGHT_KICK_SEQ.load(std::sync::atomic::Ordering::SeqCst);
-    pass_concluded_cell().send_if_modified(|v| {
+    pass_marks_cell().send_if_modified(|m| {
+        let v = field(m);
         if seq > *v {
             *v = seq;
             true
@@ -984,11 +1573,19 @@ fn note_pass_concluded() {
 }
 
 /// Wait until a pass that started on kick `seq` (or later) has concluded.
-/// Returns `false` on timeout — UNKNOWN, never success.
+/// Returns `false` on timeout, and at once when that pass was ABANDONED —
+/// UNKNOWN either way, never success.
 async fn wait_for_pass_concluded(seq: u64, timeout: Duration) -> bool {
-    let mut rx = pass_concluded_cell().subscribe();
-    let waited = tokio::time::timeout(timeout, rx.wait_for(|v| *v >= seq)).await;
-    matches!(waited, Ok(Ok(_)))
+    let mut rx = pass_marks_cell().subscribe();
+    let waited = tokio::time::timeout(
+        timeout,
+        rx.wait_for(|m| m.concluded >= seq || m.abandoned >= seq),
+    )
+    .await;
+    match waited {
+        Ok(Ok(marks)) => marks.concluded >= seq,
+        _ => false,
+    }
 }
 
 /// The OS thread that owns the refresher's runtime.
@@ -1266,7 +1863,7 @@ impl TenantSource {
 /// first usable `(tenant_id, source)`, or `None` if every source is
 /// absent/malformed.
 ///
-/// Order (see the call site in [`try_refresh_once`] for the prod-breakage
+/// Order (see the call site in [`try_refresh_once_with`] for the prod-breakage
 /// rationale):
 ///   1. `oauth_token`'s `tenant_id` JWT claim,
 ///   2. `outgoing_jwt`'s `tenant_id` JWT claim (the device-JWT we're about to
@@ -1317,14 +1914,23 @@ pub(crate) fn resolve_pair_tenant_id(
 /// collapses to [`RefreshOutcome::KeptExisting`]. The caller MUST NOT clear the
 /// JWT in response to either variant — see the doc-comment on
 /// [`RefreshOutcome`].
-pub(crate) async fn try_refresh_once(
+///
+/// `outgoing_jwt` is the legacy slot's current token, READ BY THE CALLER (off
+/// the refresher's worker — see [`access_token_off_worker`]); it feeds the
+/// tenant fallback chain below. `held` is the caller's snapshot of the store,
+/// taken before the bearer was read: a mint is stored only while the store still
+/// holds it, so a sign-out during the request stands.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_refresh_once_with(
     auth_manager: &crate::auth::AuthManager,
     pair_base: &str,
     runner_token: &str,
     device_id: &str,
     user_id: &str,
     machine_tenant: Option<uuid::Uuid>,
+    outgoing_jwt: Option<&str>,
     pair_base_arm: Option<crate::api_config::ApiBaseUrlArm>,
+    held: crate::secure_storage::CredentialSnapshot,
 ) -> RefreshOutcome {
     let base = pair_base.to_string();
     let origin = pair_base_origin(pair_base_arm);
@@ -1350,9 +1956,8 @@ pub(crate) async fn try_refresh_once(
     //      `session::tenant_pin::resolve_tenant_pin().pinned()`; tests inject
     //      `Some`/`None` directly so they stay hermetic on any host).
     // Only if ALL THREE are absent/malformed do we keep the existing JWT.
-    let outgoing_jwt = auth_manager.get_access_token().ok();
     let (tenant_id, tenant_source) =
-        match resolve_pair_tenant_id(&token, outgoing_jwt.as_deref(), machine_tenant) {
+        match resolve_pair_tenant_id(&token, outgoing_jwt, machine_tenant) {
             Some(resolved) => resolved,
             None => {
                 warn!(
@@ -1426,20 +2031,26 @@ pub(crate) async fn try_refresh_once(
     // owned by coord, not by an OAuth refresh chain). Guarded by the
     // tenant we just asked pair-cli to mint for — see `RefreshOutcome::TenantMismatch`.
     let token_for_store = resp.token.clone();
-    match store_write_off_runtime(auth_manager, move |m| {
-        m.store_tokens_expecting(&token_for_store, "", Some(tenant_id))
+    // M1: a NEW credential is in the slot — and, via the mirror, in its
+    // tenant's slot — so every rejection coord recorded against the old one is
+    // spent. Without this the streak survives replacement and `dark` latches on
+    // a working token. Retired INSIDE the blocking write, so a pass abandoned
+    // at this await cannot persist the credential and skip the retirement.
+    match persist_legacy_mint(auth_manager, true, move |m| {
+        if !m.store_tokens_expecting_if_unchanged(&held, &token_for_store, Some(tenant_id), None)? {
+            return Ok(false);
+        }
+        retire_rejection_streaks_after_legacy_mint(&token_for_store);
+        Ok(true)
     })
     .await
     {
-        Ok(()) => {
-            // M1: a NEW credential is in the slot — and, via the mirror, in
-            // its tenant's slot — so every rejection coord recorded against
-            // the old one is spent. Without this the streak survives
-            // replacement and `dark` latches on a working token.
-            retire_rejection_streaks_after_legacy_mint(&resp.token);
-            RefreshOutcome::Replaced {
-                new_jwt: resp.token,
-            }
+        Ok(true) => RefreshOutcome::Replaced {
+            new_jwt: resp.token,
+        },
+        Ok(false) => {
+            info!("device_jwt_refresher: pair-cli mint NOT stored — {CREDENTIALS_CHANGED}");
+            RefreshOutcome::KeptExisting
         }
         Err(e) => {
             if let Some(mismatch) = e.downcast_ref::<crate::auth::TenantMismatch>() {
@@ -1456,6 +2067,68 @@ pub(crate) async fn try_refresh_once(
         }
     }
 }
+
+/// [`try_refresh_once_with`] against the store as it is now.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_refresh_once(
+    auth_manager: &crate::auth::AuthManager,
+    pair_base: &str,
+    runner_token: &str,
+    device_id: &str,
+    user_id: &str,
+    machine_tenant: Option<uuid::Uuid>,
+    outgoing_jwt: Option<&str>,
+    pair_base_arm: Option<crate::api_config::ApiBaseUrlArm>,
+) -> RefreshOutcome {
+    try_refresh_once_with(
+        auth_manager,
+        pair_base,
+        runner_token,
+        device_id,
+        user_id,
+        machine_tenant,
+        outgoing_jwt,
+        pair_base_arm,
+        auth_manager.credential_snapshot(),
+    )
+    .await
+}
+
+/// Why a background mint was not stored: the snapshot it was made from is no
+/// longer what the store holds.
+const CREDENTIALS_CHANGED: &str =
+    "the stored credentials changed while it was requested (a sign-out, or another writer)";
+
+/// Persist a mint into the legacy slot and, when `kick`, wake the cloud relay so
+/// it reconnects with the new JWT. `Ok(false)` = `write` found the credentials
+/// changed and stored nothing, so there is nothing to wake for.
+///
+/// ONE spawned task: a pass can be dropped at any await ([`PASS_BOUND`]), and a
+/// stored credential whose kick was dropped left the relay on the old one until
+/// something else woke it. The task outlives the `JoinHandle` the pass drops.
+async fn persist_legacy_mint(
+    auth_manager: &crate::auth::AuthManager,
+    kick: bool,
+    write: impl FnOnce(&crate::auth::AuthManager) -> anyhow::Result<bool> + Send + 'static,
+) -> anyhow::Result<bool> {
+    let mgr = auth_manager.clone();
+    tokio::spawn(async move {
+        let stored = store_write_off_runtime(&mgr, write).await?;
+        if stored && kick {
+            #[cfg(test)]
+            RELAY_KICKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::mcp::backend_relay::commands::kick_cloud_relay().await;
+        }
+        Ok(stored)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("credential persist task failed: {e}"))?
+}
+
+/// Test probe: how many mints woke the relay.
+#[cfg(test)]
+static RELAY_KICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Which bearer the `Pair` arm may present to pair-cli this tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1509,8 +2182,15 @@ pub(crate) struct PairMintRequest<'a> {
     pub device_id: &'a str,
     pub user_id: &'a str,
     pub machine_tenant: Option<uuid::Uuid>,
+    /// The store as it was when `bearer` was chosen: a pair-cli mint is stored
+    /// only while it still holds these credentials.
+    pub held: crate::secure_storage::CredentialSnapshot,
     /// Device id for the device-machine-key fallback; `None` disables it.
     pub dmk_device_id: Option<&'a str>,
+    /// The pass's stage cell, so a pass abandoned inside the mint names the
+    /// sub-step ([`PassStage::MachineKeyExchange`],
+    /// [`PassStage::ConcludeRecovery`]). `None` outside a refresher pass.
+    pub stage: Option<&'a PassStageCell>,
 }
 
 /// What one `Pair`-arm mint attempt concluded.
@@ -1559,7 +2239,7 @@ impl PairMintAttempt {
 /// expired device JWT), then — when that did not advance the slot — the
 /// Phase 4b device-machine-key exchange.
 ///
-/// Factored out of `refresher_loop` so the D1 skip and the fallback ordering
+/// Factored out of `refresher_pass` so the D1 skip and the fallback ordering
 /// are testable against an in-process mock backend; the loop keeps the
 /// logging, the relay kick, the publishes and the wait.
 pub(crate) async fn attempt_pair_mint(
@@ -1575,7 +2255,10 @@ pub(crate) async fn attempt_pair_mint(
         PairBearer::Present(t) | PairBearer::DeadSlot(t) => t.as_str(),
         PairBearer::Nothing => "",
     };
-    let outgoing_jwt = auth_manager.get_access_token().ok();
+    // Store reads go through the blocking pool: on the refresher's one-worker
+    // runtime a keychain fallback in `get_access_token` would block the very
+    // timer PASS_BOUND relies on. Read ONCE and handed to `try_refresh_once`.
+    let outgoing_jwt = access_token_off_worker(auth_manager).await;
     let resolved_tenant = resolve_pair_tenant_id(hint, outgoing_jwt.as_deref(), req.machine_tenant);
     let tenant_resolved = resolved_tenant.is_some();
 
@@ -1583,18 +2266,29 @@ pub(crate) async fn attempt_pair_mint(
     // persistence. It preserves the existing JWT on any non-2xx outcome.
     let outcome = match req.bearer {
         PairBearer::Present(t) => Some(
-            try_refresh_once(
+            try_refresh_once_with(
                 auth_manager,
                 req.pair_base,
                 t,
                 req.device_id,
                 req.user_id,
                 req.machine_tenant,
+                outgoing_jwt.as_deref(),
                 req.pair_base_arm,
+                req.held,
             )
             .await,
         ),
         PairBearer::DeadSlot(_) | PairBearer::Nothing => None,
+    };
+    // Read once, off the worker, only when an arm below needs it.
+    let slot_dead = match &outcome {
+        Some(RefreshOutcome::KeptExisting)
+        | Some(RefreshOutcome::PersistFailed(_))
+        | Some(RefreshOutcome::BearerRejected { .. }) => {
+            slot_jwt_is_expired_or_absent_off_worker(auth_manager).await
+        }
+        _ => false,
     };
     let progress = match &outcome {
         // D1: pair-cli skipped. A transient Cognito blip may still hand us a
@@ -1619,7 +2313,7 @@ pub(crate) async fn attempt_pair_mint(
             //     healthy (a transient coord 5xx we'll retry).
             if !tenant_resolved {
                 PairProgress::BailNoTenant
-            } else if slot_jwt_is_expired_or_absent(auth_manager) {
+            } else if slot_dead {
                 PairProgress::BailRefreshFailedExpired
             } else {
                 PairProgress::Healthy
@@ -1629,7 +2323,7 @@ pub(crate) async fn attempt_pair_mint(
         // while it is still valid the runner is healthy for now, and the
         // recorded verdict says what the next expiry will need.
         Some(RefreshOutcome::BearerRejected { status }) => {
-            if slot_jwt_is_expired_or_absent(auth_manager) {
+            if slot_dead {
                 PairProgress::BailNeedsSignIn {
                     rejected_status: Some(*status),
                 }
@@ -1665,7 +2359,7 @@ pub(crate) async fn attempt_pair_mint(
     // to repeat the mistake, but a tick that just saw one wrong-tenant mint
     // stops rather than try a second door. The exchange would refuse a
     // mismatched mint anyway (`expected_tenant`, see
-    // [`try_device_machine_key_exchange`]). Before qontinui-coord#3457 the
+    // [`exchange_device_machine_key`]). Before qontinui-coord#3457 the
     // wrong pair-cli mint could also overwrite that column; it no longer moves
     // an already-paired device's home. `BailNeedsSignIn` is included: the
     // exchange needs no user, which is exactly the case it is.
@@ -1677,13 +2371,22 @@ pub(crate) async fn attempt_pair_mint(
             | PairProgress::BailNeedsSignIn { .. }
     ) {
         if let Some(did) = req.dmk_device_id {
-            dmk_jwt = try_device_machine_key_exchange(
+            if let Some(stage) = req.stage {
+                stage.set(PassStage::MachineKeyExchange);
+            }
+            dmk_jwt = match exchange_device_machine_key(
                 auth_manager,
                 req.pair_base,
                 did,
                 resolved_tenant.map(|(t, _)| t),
+                None,
+                true,
             )
-            .await;
+            .await
+            {
+                DmkExchange::Minted(jwt) => Some(jwt),
+                DmkExchange::Failed | DmkExchange::Unreachable => None,
+            };
         }
     }
     PairMintAttempt {
@@ -1710,21 +2413,28 @@ pub(crate) struct PassPosture<'a> {
 /// must be marked concluded only AFTER the posture it produced is published,
 /// or "Retry refresh now" reads the previous pass's posture. Kept in one
 /// function so the order is testable rather than spread across the loop. The
-/// loop's later `wait_with_signals` marks the same pass concluded again,
+/// loop marks the same pass concluded again when it finishes ([`run_one_pass`]),
 /// which is a no-op.
 pub(crate) async fn run_pair_tick(
     auth_manager: &crate::auth::AuthManager,
     req: PairMintRequest<'_>,
     posture: PassPosture<'_>,
 ) -> PairMintAttempt {
+    let stage = req.stage;
     let attempt = attempt_pair_mint(auth_manager, req).await;
+    if let Some(stage) = stage {
+        stage.set(PassStage::ConcludeRecovery);
+    }
+    // AWAITED before `note_pass_concluded` — D5's pinned order survives the
+    // move off the worker.
     conclude_default_slot_recovery(
         auth_manager,
         attempt.verdict(),
         posture.publish_legacy,
         posture.pins,
         posture.app,
-    );
+    )
+    .await;
     note_pass_concluded();
     attempt
 }
@@ -1732,17 +2442,100 @@ pub(crate) async fn run_pair_tick(
 /// Record how the `Pair` arm's recovery of the default slot concluded, and —
 /// on a runner whose coord credential IS that slot (`publish_legacy`, i.e. no
 /// per-tenant slot exists) — re-publish the posture from it.
-fn conclude_default_slot_recovery(
+///
+/// The store reads (the token the verdict is keyed by, and the legacy probe)
+/// run on the blocking pool: `AuthManager::get_access_token` can fall back to
+/// the OS keychain (and, rarely, migrate a keychain token into an absent store
+/// file), which on the refresher's one-worker runtime would block the worker —
+/// and with it the PASS_BOUND timer. (Store READS themselves are lock-free.)
+/// The closure returns raw reads only; RECORDING the verdict and PUBLISHING the
+/// posture both happen back on the async side, after the await, so a pass
+/// abandoned at this await writes nothing late — no old verdict paired with a
+/// newer token's fingerprint, and no stale posture.
+async fn conclude_default_slot_recovery(
     auth_manager: &crate::auth::AuthManager,
     verdict: DefaultSlotRecovery,
     publish_legacy: bool,
     pins: PosturePinInputs,
     app: Option<&tauri::AppHandle>,
 ) {
-    record_default_slot_recovery(verdict, auth_manager.get_access_token().ok().as_deref());
-    if publish_legacy {
-        derive_and_publish_legacy_posture(auth_manager, pins, app);
+    let mgr = auth_manager.clone();
+    let read = spawn_blocking_tracked(move || {
+        #[cfg(test)]
+        note_conclude_read_thread();
+        // With a legacy publish, the token comes FROM the probe, so the
+        // verdict and the posture key on the same read (and one keychain
+        // round-trip less); otherwise a plain token read.
+        if publish_legacy {
+            let slot = read_legacy_slot(&mgr);
+            let token = match &slot.read {
+                crate::secure_storage::StoredTokenRead::Present(t) => Some(t.clone()),
+                _ => None,
+            };
+            (token, Some(slot))
+        } else {
+            (mgr.get_access_token().ok(), None)
+        }
+    })
+    .await;
+    match read {
+        Ok((token, slot)) => {
+            // Record FIRST, so the legacy posture reads this verdict.
+            record_default_slot_recovery(verdict, token.as_deref());
+            if let Some(slot) = slot {
+                publish_legacy_slot(slot, pins, app);
+            }
+        }
+        Err(e) => warn!("device_jwt_refresher: recovery-conclusion task failed ({e})"),
     }
+}
+
+/// [`crate::auth::AuthManager::held_access_token`] on the blocking pool. A
+/// failed read task holds nothing, and nothing can be stored against it.
+async fn held_access_token_off_worker(
+    auth_manager: &crate::auth::AuthManager,
+) -> (Option<String>, crate::secure_storage::CredentialSnapshot) {
+    let mgr = auth_manager.clone();
+    spawn_blocking_tracked(move || mgr.held_access_token())
+        .await
+        .unwrap_or_else(|_| {
+            (
+                None,
+                crate::secure_storage::CredentialSnapshot::superseded(),
+            )
+        })
+}
+
+/// The legacy slot's token, read on the blocking pool (`None` when absent,
+/// unreadable, or the read task failed).
+async fn access_token_off_worker(auth_manager: &crate::auth::AuthManager) -> Option<String> {
+    let mgr = auth_manager.clone();
+    spawn_blocking_tracked(move || mgr.get_access_token().ok())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// [`slot_jwt_is_expired_or_absent`] on the blocking pool. A failed read task
+/// answers `true` — the same "cannot show it is live" direction the sync
+/// predicate takes for an unreadable store.
+async fn slot_jwt_is_expired_or_absent_off_worker(auth_manager: &crate::auth::AuthManager) -> bool {
+    let mgr = auth_manager.clone();
+    spawn_blocking_tracked(move || slot_jwt_is_expired_or_absent(&mgr))
+        .await
+        .unwrap_or(true)
+}
+
+/// Test probe: the thread the recovery conclusion's store reads ran on.
+#[cfg(test)]
+static CONCLUDE_READ_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn note_conclude_read_thread() {
+    *CONCLUDE_READ_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
 }
 
 /// Coord's `POST /devices/:device_id/refresh-token` response. Only the
@@ -1761,41 +2554,70 @@ struct DeviceRefreshResponse {
 /// INDEFINITELY: as long as it holds a currently-valid device-JWT it re-mints
 /// from itself, never hitting the ~30-day Cognito refresh-token ceiling.
 ///
-/// Returns `Some(new_jwt)` on success — the new JWT is ALREADY persisted to the
-/// `access_token` slot, so the caller treats it exactly like a successful Cognito
-/// re-mint (wake the relay, publish healthy, steady wait) and SKIPS the Cognito
-/// path for the tick.
+/// Returns [`SelfRefreshOutcome::Refreshed`] on success — the new JWT is
+/// ALREADY persisted to the `access_token` slot, so the caller treats it exactly
+/// like a successful Cognito re-mint (wake the relay, publish healthy, steady
+/// wait) and SKIPS the Cognito path for the tick.
 ///
-/// Returns `None` — so the caller FALLS BACK to the Cognito pair-cli path — when:
-///   - no device-JWT is held, or it's opaque/undecodable, or already expired
-///     (self-refresh needs a currently-valid bearer; coord would 401 an expired
-///     one, and an absent/expired JWT is precisely the Cognito-recovery case),
-///   - coord returns ANY non-2xx (incl. 404 when the route isn't deployed yet —
-///     ORDERING SAFETY: a runner talking to an old coord without this route
-///     simply falls back to Cognito, so the runner half can ship before/without
-///     the coord half), OR
-///   - the network call fails or the body fails to decode.
+/// Otherwise the caller FALLS BACK to the Cognito pair-cli path, and the outcome
+/// says why:
+///   - [`SelfRefreshOutcome::NotAttempted`] — no device-JWT is held, or it's
+///     opaque/undecodable, or already expired (self-refresh needs a
+///     currently-valid bearer; coord would 401 an expired one, and an
+///     absent/expired JWT is precisely the Cognito-recovery case). No request.
+///   - [`SelfRefreshOutcome::KeptExisting`] — a request was made and did not
+///     yield a persisted JWT: ANY non-2xx (incl. 404 when the route isn't
+///     deployed yet — ORDERING SAFETY: a runner talking to an old coord without
+///     this route simply falls back to Cognito), a network failure, an
+///     undecodable body, or a refused persist. Its [`KeptExistingCause`] feeds
+///     the pass's next-wake decision ([`pass_retry_hint`]).
+///
+/// A held JWT that coord rate-limited earlier is not presented before its
+/// not-before time ([`SelfRefreshOutcome::SkippedRateLimited`], no request); a
+/// 429 here records that time in `limits`.
 ///
 /// REPLACE-not-REVOKE: on ANY failure the existing JWT is left UNTOUCHED. A
-/// self-refresh miss means "try Cognito", NEVER "go credential-dark".
-pub(crate) async fn try_device_self_refresh(
+/// self-refresh miss means "try Cognito", NEVER "go credential-dark". And a
+/// sign-out or sign-in during the request stands: the mint is stored only while
+/// the store still holds the credentials it was made from.
+pub(crate) async fn try_device_self_refresh_with(
     auth_manager: &crate::auth::AuthManager,
     coord_base: &str,
     device_id: &str,
-) -> Option<String> {
+    limits: &mut CredentialLimits,
+) -> SelfRefreshOutcome {
     // Precondition: a currently-valid (future-exp) device-JWT must be held —
     // coord authenticates this request with THAT bearer. An absent/opaque/
     // already-expired JWT cannot self-refresh, so hand off to Cognito.
-    let current = auth_manager
-        .get_access_token()
-        .ok()
-        .filter(|t| !t.trim().is_empty())?;
-    match auth_manager.access_token_exp() {
+    // Read on the blocking pool: the read can fall back to the OS keychain
+    // (store reads themselves are lock-free), and on the refresher's one-worker
+    // runtime a slow keychain call would stall its timer.
+    let (Some(current), held) = held_access_token_off_worker(auth_manager).await else {
+        return SelfRefreshOutcome::NotAttempted;
+    };
+    let current_exp = crate::auth::decode_jwt_exp(current.trim());
+    let now = chrono::Utc::now().timestamp();
+    match current_exp {
         // Future exp → self-refreshable (even if within the refresh threshold).
-        Some(exp) if chrono::Utc::now().timestamp() < exp => {}
+        Some(exp) if now < exp => {}
         // Absent/opaque exp, or already expired → Cognito fallback.
-        _ => return None,
+        _ => return SelfRefreshOutcome::NotAttempted,
     }
+    if let Some(not_before) = limits.not_before(&current, now) {
+        info!(
+            "device_jwt_refresher: device self-refresh skipped — coord rate-limited this \
+             credential for another {}s",
+            not_before - now
+        );
+        return SelfRefreshOutcome::SkippedRateLimited { not_before };
+    }
+    let mut kept = |cause| {
+        limits.note(&current, cause, chrono::Utc::now().timestamp());
+        SelfRefreshOutcome::KeptExisting {
+            cause,
+            credential_exp: current_exp,
+        }
+    };
 
     let url = format!(
         "{}/devices/{}/refresh-token",
@@ -1813,7 +2635,7 @@ pub(crate) async fn try_device_self_refresh(
                  — falling back to Cognito",
                 crate::util::error_chain::error_chain(&e)
             );
-            return None;
+            return kept(KeptExistingCause::Other);
         }
     };
     let resp = {
@@ -1840,7 +2662,7 @@ pub(crate) async fn try_device_self_refresh(
                     crate::util::egress_context::EgressClient::DeviceJwtRefresher
                 )
             );
-            return None;
+            return kept(kept_existing_cause_for_reqwest(&e));
         }
     };
     if !resp.status().is_success() {
@@ -1851,7 +2673,12 @@ pub(crate) async fn try_device_self_refresh(
              — falling back to Cognito (existing JWT preserved)",
             resp.status()
         );
-        return None;
+        let retry_after = retry_after_header(&resp);
+        return kept(kept_existing_cause_for_status(
+            resp.status().as_u16(),
+            retry_after.as_deref(),
+            current_exp,
+        ));
     }
     let body: DeviceRefreshResponse = match resp.json().await {
         Ok(b) => b,
@@ -1860,7 +2687,7 @@ pub(crate) async fn try_device_self_refresh(
                 "device_jwt_refresher: device self-refresh body decode failed: {e} \
                  — falling back to Cognito"
             );
-            return None;
+            return kept(kept_existing_cause_for_reqwest(&e));
         }
     };
     if body.token.trim().is_empty() {
@@ -1868,7 +2695,7 @@ pub(crate) async fn try_device_self_refresh(
             "device_jwt_refresher: device self-refresh returned an empty token \
              — falling back to Cognito"
         );
-        return None;
+        return kept(KeptExistingCause::Other);
     }
     // Persist into the access_token slot (refresh-token slot stays empty — the
     // device-JWT lifecycle is coord-owned, not an OAuth refresh chain). Guarded
@@ -1877,20 +2704,26 @@ pub(crate) async fn try_device_self_refresh(
     // bug or a stale slot, never a legitimate answer to THIS request.
     let expected_tenant = crate::auth::jwt_tenant_claim(&current);
     let token_for_store = body.token.clone();
-    match store_write_off_runtime(auth_manager, move |m| {
-        m.store_tokens_expecting(&token_for_store, "", expected_tenant)
+    // M1: the old credential's rejections are spent evidence — for the default
+    // bucket and for the tenant slot the mirror just wrote. Retired and logged
+    // INSIDE the blocking write: cancellation-safe under PASS_BOUND.
+    match persist_legacy_mint(auth_manager, true, move |m| {
+        if !m.store_tokens_expecting_if_unchanged(&held, &token_for_store, expected_tenant, None)? {
+            return Ok(false);
+        }
+        retire_rejection_streaks_after_legacy_mint(&token_for_store);
+        info!(
+            "device_jwt_refresher: device-JWT self-refreshed login-independently (len={})",
+            token_for_store.len()
+        );
+        Ok(true)
     })
     .await
     {
-        Ok(()) => {
-            // M1: the old credential's rejections are spent evidence — for the
-            // default bucket and for the tenant slot the mirror just wrote.
-            retire_rejection_streaks_after_legacy_mint(&body.token);
-            info!(
-                "device_jwt_refresher: device-JWT self-refreshed login-independently (len={})",
-                body.token.len()
-            );
-            Some(body.token)
+        Ok(true) => SelfRefreshOutcome::Refreshed(body.token),
+        Ok(false) => {
+            info!("device_jwt_refresher: self-refreshed JWT NOT stored — {CREDENTIALS_CHANGED}");
+            kept(KeptExistingCause::Other)
         }
         Err(e) => {
             if let Some(mismatch) = e.downcast_ref::<crate::auth::TenantMismatch>() {
@@ -1908,7 +2741,85 @@ pub(crate) async fn try_device_self_refresh(
                      — falling back to Cognito (existing JWT preserved)"
                 );
             }
-            None
+            kept(KeptExistingCause::Other)
+        }
+    }
+}
+
+/// [`try_device_self_refresh_with`] with no rate limit carried in.
+#[cfg(test)]
+pub(crate) async fn try_device_self_refresh(
+    auth_manager: &crate::auth::AuthManager,
+    coord_base: &str,
+    device_id: &str,
+) -> SelfRefreshOutcome {
+    try_device_self_refresh_with(
+        auth_manager,
+        coord_base,
+        device_id,
+        &mut CredentialLimits::default(),
+    )
+    .await
+}
+
+/// Outcome of [`try_device_self_refresh_with`]. Typed (it used to be an
+/// `Option<String>`) so a transport failure is no longer indistinguishable
+/// from "nothing to present" — the first must shorten the next wake, the
+/// second must not.
+///
+/// `Debug` is written by hand: `Refreshed` carries a live bearer.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum SelfRefreshOutcome {
+    /// Coord re-minted and the new JWT is persisted in the `access_token` slot.
+    Refreshed(String),
+    /// No currently-valid device JWT to present — no request was made.
+    NotAttempted,
+    /// A request was made and the existing JWT was left in place.
+    /// `credential_exp` is that JWT's decoded `exp`.
+    KeptExisting {
+        cause: KeptExistingCause,
+        credential_exp: Option<i64>,
+    },
+    /// Coord rate-limited the held JWT earlier and its not-before time has not
+    /// come — no request was made. Neither healthy nor a failure.
+    SkippedRateLimited { not_before: i64 },
+}
+
+impl std::fmt::Debug for SelfRefreshOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refreshed(jwt) => write!(f, "Refreshed(<jwt, len={}>)", jwt.len()),
+            Self::NotAttempted => f.write_str("NotAttempted"),
+            Self::KeptExisting {
+                cause,
+                credential_exp,
+            } => f
+                .debug_struct("KeptExisting")
+                .field("cause", cause)
+                .field("credential_exp", credential_exp)
+                .finish(),
+            Self::SkippedRateLimited { not_before } => f
+                .debug_struct("SkippedRateLimited")
+                .field("not_before", not_before)
+                .finish(),
+        }
+    }
+}
+
+impl SelfRefreshOutcome {
+    /// The re-minted JWT, iff the self-refresh succeeded.
+    pub(crate) fn token(&self) -> Option<&str> {
+        match self {
+            SelfRefreshOutcome::Refreshed(t) => Some(t.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The kept-existing cause, iff a request was made and failed.
+    pub(crate) fn kept_existing_cause(&self) -> Option<KeptExistingCause> {
+        match self {
+            SelfRefreshOutcome::KeptExisting { cause, .. } => Some(*cause),
+            _ => None,
         }
     }
 }
@@ -2006,7 +2917,7 @@ impl SlotClearCause {
     }
 }
 
-/// Outcome of one per-tenant slot in a [`refresh_tenant_slots`] pass.
+/// Outcome of one per-tenant slot in a [`refresh_tenant_slots_with`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TenantSlotOutcome {
     /// Coord 2xx'd and the new JWT was persisted into that tenant's slot.
@@ -2033,7 +2944,25 @@ pub(crate) enum TenantSlotOutcome {
     /// HTTP status (5xx, 404, 429), an undecodable body, an empty token, or a
     /// persist error. The existing slot value is left UNTOUCHED
     /// (REPLACE-not-REVOKE), and the pass CONTINUES with the remaining slots.
-    KeptExisting,
+    ///
+    /// `cause` decides how soon the loop tries again ([`pass_retry_hint`]);
+    /// it never authorises a clear.
+    KeptExisting { cause: KeptExistingCause },
+    /// Coord rate-limited this credential earlier and its not-before time
+    /// ([`CredentialLimits`]) has not come, so it was not presented. Reported as
+    /// degraded, because a credential due for refresh is not being refreshed;
+    /// no new failure, so it moves no backoff and no rejection streak.
+    SkippedRateLimited,
+}
+
+impl TenantSlotOutcome {
+    /// The kept-existing cause, iff this slot's refresh attempt failed.
+    pub(crate) fn kept_existing_cause(self) -> Option<KeptExistingCause> {
+        match self {
+            TenantSlotOutcome::KeptExisting { cause } => Some(cause),
+            _ => None,
+        }
+    }
 }
 
 /// Does this refresh status mean coord REJECTED the credential we presented?
@@ -2059,7 +2988,7 @@ pub(crate) fn slot_refresh_is_credential_rejection(status: u16) -> bool {
 pub struct TenantSlotHealthRow {
     pub tenant_id: String,
     /// Stable machine-readable outcome token (`refreshed`, `skipped-fresh`,
-    /// `skipped-no-token`, `cleared`, `kept-existing`).
+    /// `skipped-no-token`, `skipped-rate-limited`, `cleared`, `kept-existing`).
     pub outcome: String,
     /// For a clear: which evidence class authorised it
     /// ([`SlotClearCause::as_str`]). `None` otherwise.
@@ -2085,7 +3014,8 @@ pub struct TenantSlotHealth {
     pub observed_at_unix: i64,
     pub slots: Vec<TenantSlotHealthRow>,
     /// How many slots are currently in a state that needs attention — a clear
-    /// that could not re-derive, or a refresh that keeps failing.
+    /// that could not re-derive, a refresh that keeps failing, or one that coord
+    /// rate-limited.
     pub degraded_slots: usize,
     /// Cumulative clears since process start, by evidence class. A number that
     /// climbs steadily is a real signal; one that climbs once and stops is the
@@ -2137,7 +3067,9 @@ fn publish_tenant_slot_health(rows: Vec<TenantSlotHealthRow>) {
     let degraded = rows
         .iter()
         .filter(|r| {
-            r.outcome == "kept-existing" || (r.outcome == "cleared" && r.rederived == Some(false))
+            r.outcome == OUTCOME_TOKEN_KEPT_EXISTING
+                || r.outcome == OUTCOME_TOKEN_SKIPPED_RATE_LIMITED
+                || (r.outcome == "cleared" && r.rederived == Some(false))
         })
         .count();
     let snapshot = TenantSlotHealth {
@@ -2481,6 +3413,7 @@ pub(crate) enum DefaultSlotRecovery {
 /// spelling, so `/health` `lastRefreshOutcome` cannot mean two things.
 const OUTCOME_TOKEN_REFRESHED: &str = "refreshed";
 const OUTCOME_TOKEN_KEPT_EXISTING: &str = "kept-existing";
+const OUTCOME_TOKEN_SKIPPED_RATE_LIMITED: &str = "skipped-rate-limited";
 
 impl DefaultSlotRecovery {
     /// Did every automatic rung fail in a way only a sign-in (re-pair) can
@@ -3146,7 +4079,7 @@ pub(crate) fn binding_gaps() -> BindingGapReport {
 // a coord-side unbind would be silently reversed by the next pass that still
 // believed the binding. No refresher may do that on its own, so this module
 // never runs it for a NON-default bound tenant's slot. Its one pre-existing
-// `pair-cli` call is the default tenant's own refresh in [`try_refresh_once`],
+// `pair-cli` call is the default tenant's own refresh in [`try_refresh_once_with`],
 // which re-binds that tenant in the same way; the per-tenant seed is kept off
 // that path.
 //
@@ -4127,7 +5060,7 @@ fn settle_binding_gap_actions(
 //     [`seed_retry_backoff_secs`] — coord finding
 //     `f080c7b9-b438-4873-83da-85ad876d3225`;
 //   * the write is per-tenant and refuses a cross-tenant claim
-//     ([`crate::auth::AuthManager::store_tenant_device_jwt_expecting`]);
+//     ([`crate::auth::AuthManager::seed_tenant_device_jwt_expecting_if_unchanged`]);
 //   * no `pair-cli`, no `machine-credential/exchange`, no Cognito bearer.
 // ===========================================================================
 
@@ -4141,7 +5074,8 @@ pub(crate) enum SeedOutcome {
     /// A usable slot appeared between planning and the write (a human paired
     /// it, or a peer pass seeded it): nothing was overwritten.
     SlotAlreadyHeld,
-    /// No usable device JWT of another tenant to present.
+    /// No usable device JWT of another tenant to present, or the one that was
+    /// presented is no longer held (a sign-out during the request).
     NoPresenter,
     /// Coord answered non-2xx. `code` is the body's `code`/`error` string.
     Refused { status: u16, code: String },
@@ -4375,15 +5309,29 @@ pub(crate) async fn seed_tenant_slot(
     let written = store_write_off_runtime(auth_manager, move |m| {
         // A usable slot that appeared meanwhile is a human's or a peer's
         // work: leave it.
-        if m.get_tenant_device_jwt(&tenant)
-            .ok()
-            .flatten()
-            .is_some_and(|j| crate::auth::slot_jwt_is_usable(&j))
-        {
+        let usable = |j: &Option<String>| j.as_deref().is_some_and(crate::auth::slot_jwt_is_usable);
+        let observed = m.get_tenant_device_jwt(&tenant).ok().flatten();
+        if usable(&observed) {
             return Ok(SeedOutcome::SlotAlreadyHeld);
         }
-        m.store_tenant_device_jwt_expecting(&tenant, &token)
-            .map(|()| SeedOutcome::Seeded)
+        // Compared again under the store lock, and only while the presenter is
+        // still held: a sign-out that wiped the store during the request must
+        // not leave this tenant's credential behind.
+        if m.seed_tenant_device_jwt_expecting_if_unchanged(
+            &tenant,
+            observed.as_deref(),
+            &presenter,
+            &token,
+        )? {
+            return Ok(SeedOutcome::Seeded);
+        }
+        Ok(
+            if usable(&m.get_tenant_device_jwt(&tenant).ok().flatten()) {
+                SeedOutcome::SlotAlreadyHeld
+            } else {
+                SeedOutcome::NoPresenter
+            },
+        )
     })
     .await;
     match written {
@@ -4459,9 +5407,8 @@ async fn run_due_seeds(
             // A missing presenter is re-checked every pass; say so once per
             // streak rather than every five minutes.
             let repeat_no_presenter = matches!(outcome, SeedOutcome::NoPresenter)
-                && state_path
-                    .map(load_gap_ask_state)
-                    .and_then(|s| s.record(tenant).map(|r| r.seed_outcome.clone()))
+                && recorded_seed_outcome(state_path, *tenant)
+                    .await
                     .is_some_and(|prev| prev == SeedOutcome::NoPresenter.describe());
             let msg = format!(
                 "device_jwt_refresher: seeding bound tenant {tenant} through coord's \
@@ -4483,11 +5430,97 @@ async fn run_due_seeds(
             );
         }
         if let Some(path) = state_path {
-            record_seed_outcome_at(path, tenant, &outcome, now);
+            // A file read and rewrite: off the refresher's worker (PASS_BOUND).
+            let (path, tenant, recorded) = (path.to_path_buf(), *tenant, outcome.clone());
+            if let Err(e) = spawn_blocking_tracked(move || {
+                record_seed_outcome_at(&path, &tenant, &recorded, now)
+            })
+            .await
+            {
+                warn!("device_jwt_refresher: recording tenant {tenant}'s seed outcome failed: {e}");
+            }
         }
         results.push((*tenant, outcome));
     }
     results
+}
+
+/// The seed outcome already on `tenant`'s lapse record, read on the blocking
+/// pool.
+async fn recorded_seed_outcome(
+    state_path: Option<&std::path::Path>,
+    tenant: uuid::Uuid,
+) -> Option<String> {
+    let path = state_path?.to_path_buf();
+    spawn_blocking_tracked(move || {
+        load_gap_ask_state(&path)
+            .record(&tenant)
+            .map(|r| r.seed_outcome.clone())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Held by the binding-gap unit that is running, if any. See
+/// [`spawn_binding_gap_unit`].
+static BINDING_GAP_UNIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Where a binding-gap unit seeds from, and where it records what happened.
+struct SeedTarget {
+    coord_base: String,
+    /// `None` = this device has no id, so nothing can be seeded.
+    device_id: Option<String>,
+    state_path: Option<std::path::PathBuf>,
+}
+
+/// Run one pass's binding-gap work as ONE task: plan the actions (`plan`, on
+/// the blocking pool — it reads and writes the lapse record), apply their side
+/// effects ([`settle_binding_gap_actions`]) and make the due seeds
+/// ([`run_due_seeds`]).
+///
+/// It is a spawned task because a pass can be dropped at any await
+/// ([`PASS_BOUND`], shutdown), and the steps may not be split. `plan` persists
+/// "a seed was attempted" and "this lapse closed" BEFORE anything acts on it.
+/// Dropped after that, a seed would count as spent without having been made, a
+/// closed lapse would leave its tenant's stale rejection streak in place, and a
+/// seeded slot would keep the streak earned by the credential it replaced. The
+/// task outlives the `JoinHandle` an abandoned pass drops.
+///
+/// Returns `None`, doing nothing, while an earlier pass's unit still runs: two
+/// at once would plan from, and overwrite, the same lapse record.
+fn spawn_binding_gap_unit(
+    auth_manager: &crate::auth::AuthManager,
+    app: Option<tauri::AppHandle>,
+    target: SeedTarget,
+    now: i64,
+    plan: impl FnOnce() -> Vec<GapAction> + Send + 'static,
+) -> Option<tokio::task::JoinHandle<Vec<(uuid::Uuid, SeedOutcome)>>> {
+    let running = BINDING_GAP_UNIT.try_lock().ok()?;
+    let mgr = auth_manager.clone();
+    Some(tokio::spawn(async move {
+        let _running = running;
+        let actions = match spawn_blocking_tracked(plan).await {
+            Ok(actions) => actions,
+            Err(e) => {
+                warn!("device_jwt_refresher: binding-gap planning task failed ({e})");
+                return Vec::new();
+            }
+        };
+        settle_binding_gap_actions(app.as_ref(), &actions);
+        let Some(device_id) = target.device_id else {
+            return Vec::new();
+        };
+        run_due_seeds(
+            &mgr,
+            &target.coord_base,
+            &device_id,
+            &actions,
+            target.state_path.as_deref(),
+            now,
+        )
+        .await
+    }))
 }
 
 /// Compose the two reads into a writable-key set, ABORTING on any UNKNOWN.
@@ -5883,6 +6916,26 @@ pub(crate) fn pinned_tenant_reason(
     )
 }
 
+/// What the store says about the LEGACY `access_token` slot, read in one go.
+struct LegacySlotRead {
+    read: crate::secure_storage::StoredTokenRead,
+    inventory: RecoveryInventory,
+}
+
+/// Blocking: read everything the legacy posture is derived from.
+///
+/// The token is read through the TRI-STATE probe, not `get_access_token`: that
+/// returns `Err` both for a never-paired runner and for a
+/// present-but-undecryptable store, and collapsing the two would fire a "you
+/// have no coord credential" banner at a paired runner whose store merely
+/// failed to decrypt this tick.
+fn read_legacy_slot(auth_manager: &crate::auth::AuthManager) -> LegacySlotRead {
+    LegacySlotRead {
+        read: auth_manager.probe_access_token(),
+        inventory: RecoveryInventory::read(auth_manager),
+    }
+}
+
 /// Derive and publish the posture of a runner with NO per-tenant slot — whose
 /// coord credential is therefore the LEGACY `access_token` slot — and notify
 /// the banner on a change.
@@ -5893,30 +6946,59 @@ pub(crate) fn pinned_tenant_reason(
 /// it. Without the second call a kicked "Retry refresh now" pass would conclude
 /// with the banner still showing what the PREVIOUS pass knew.
 ///
-/// Read through the TRI-STATE probe, not `get_access_token`: that returns
-/// `Err` both for a never-paired runner and for a present-but-undecryptable
-/// store, and collapsing the two would fire a "you have no coord credential"
-/// banner at a paired runner whose store merely failed to decrypt this tick.
-fn derive_and_publish_legacy_posture(
-    auth_manager: &crate::auth::AuthManager,
+/// Reads nothing itself: the caller reads the slot on the blocking pool
+/// ([`read_legacy_slot`]) and publishes here after the await, so a pass
+/// abandoned at that await publishes nothing late.
+fn publish_legacy_slot(
+    slot: LegacySlotRead,
     pins: PosturePinInputs,
     app: Option<&tauri::AppHandle>,
 ) {
-    let read = auth_manager.probe_access_token();
     // A runner holding no credential at all (never paired, a guest tier) has
     // nothing an outage can take away, so it is not warned about one.
-    let holds_credential = matches!(read, crate::secure_storage::StoredTokenRead::Present(_));
-    record_and_announce_recovery_inventory(
-        app,
-        RecoveryInventory::read(auth_manager),
-        holds_credential,
+    let holds_credential = matches!(
+        slot.read,
+        crate::secure_storage::StoredTokenRead::Present(_)
     );
-    let obs = legacy_slot_observation(read);
+    record_and_announce_recovery_inventory(app, slot.inventory, holds_credential);
+    let obs = legacy_slot_observation(slot.read);
     if let Some(transition) =
         derive_and_publish_posture(&[obs], pins, chrono::Utc::now().timestamp())
     {
         notify_posture_transition(app, transition);
     }
+}
+
+/// [`read_legacy_slot`] and [`publish_legacy_slot`] in one synchronous step.
+#[cfg(test)]
+fn derive_and_publish_legacy_posture(
+    auth_manager: &crate::auth::AuthManager,
+    pins: PosturePinInputs,
+    app: Option<&tauri::AppHandle>,
+) {
+    publish_legacy_slot(read_legacy_slot(auth_manager), pins, app);
+}
+
+/// [`refresh_tenant_slots_with`] with nothing carried over from an earlier pass.
+#[cfg(test)]
+pub(crate) async fn refresh_tenant_slots(
+    auth_manager: &crate::auth::AuthManager,
+    coord_base: &str,
+    web_base: &str,
+    device_id: &str,
+    app: Option<&tauri::AppHandle>,
+    pins: PosturePinInputs,
+) -> Vec<(uuid::Uuid, TenantSlotOutcome)> {
+    refresh_tenant_slots_with(
+        auth_manager,
+        coord_base,
+        web_base,
+        device_id,
+        app,
+        pins,
+        &mut RefreshBackoff::default(),
+    )
+    .await
 }
 
 /// Stable token for a slot outcome, shared by the health row and the posture's
@@ -5927,7 +7009,8 @@ pub(crate) fn tenant_slot_outcome_token(outcome: TenantSlotOutcome) -> String {
         TenantSlotOutcome::SkippedFresh => "skipped-fresh",
         TenantSlotOutcome::SkippedNoToken => "skipped-no-token",
         TenantSlotOutcome::Cleared { .. } => "cleared",
-        TenantSlotOutcome::KeptExisting => OUTCOME_TOKEN_KEPT_EXISTING,
+        TenantSlotOutcome::KeptExisting { .. } => OUTCOME_TOKEN_KEPT_EXISTING,
+        TenantSlotOutcome::SkippedRateLimited => OUTCOME_TOKEN_SKIPPED_RATE_LIMITED,
     }
     .to_string()
 }
@@ -5953,7 +7036,7 @@ async fn store_write_off_runtime<R: Send + 'static>(
 /// This is the only function in the refresher that removes a credential, and
 /// it cannot be called without a [`SlotClearCause`], which cannot be
 /// constructed from a transport signal. Read the two call sites in
-/// [`refresh_tenant_slots`]: one is reached from a LOCALLY decoded expiry
+/// [`refresh_tenant_slots_with`]: one is reached from a LOCALLY decoded expiry
 /// before any network call happens at all, the other only from a status that
 /// [`slot_refresh_is_credential_rejection`] accepts. Every other failure —
 /// timeout, connection refused, 5xx, 404, undecodable body — returns
@@ -5965,7 +7048,7 @@ async fn store_write_off_runtime<R: Send + 'static>(
 ///
 /// ## Re-derivation
 ///
-/// [`try_device_machine_key_exchange`] is the one credential path that needs
+/// [`exchange_device_machine_key`] is the one credential path that needs
 /// neither a live device JWT nor a Cognito session, which is exactly the
 /// situation a dead slot is in. It is called with `expected_tenant =
 /// Some(*tenant)`, so — per plan
@@ -5977,25 +7060,167 @@ async fn store_write_off_runtime<R: Send + 'static>(
 /// `tenant`, and seeding either slot with that credential would be the exact
 /// cross-tenant substitution `select_device_bearer` refuses by design. A
 /// `None` return (mismatch, or any other failure) leaves this slot cleared.
+///
+/// ## Compare-and-clear
+///
+/// `observed` is the exact slot value the pass judged dead. The clear goes
+/// through [`crate::auth::AuthManager::clear_tenant_device_jwts_if_unchanged`],
+/// so a slot another writer refreshed in the meantime — a UI sign-in,
+/// pair-cli, `qontinui_profile device pair`, a second runner sharing
+/// `auth_tokens.enc` — is NOT destroyed: the pass snapshots every slot up
+/// front and then works through them one by one, so the gap between judging B
+/// and clearing B can be a full slot refresh of A. A changed slot comes back as
+/// [`SlotClearAttempt::ChangedUnderUs`]: never counted, never logged as a
+/// clear, never re-derived.
 async fn clear_and_rederive_tenant_slot(
     auth_manager: &crate::auth::AuthManager,
     tenant: &uuid::Uuid,
+    observed: &str,
     web_base: &str,
     device_id: &str,
     cause: SlotClearCause,
     evidence: &str,
-) -> TenantSlotOutcome {
-    use std::sync::atomic::Ordering;
-    let t = *tenant;
-    if let Err(e) =
-        store_write_off_runtime(auth_manager, move |m| m.clear_tenant_device_jwt(&t)).await
+) -> SlotClear {
+    // ONE non-cancellable unit. The clear itself completes on the blocking pool
+    // even if the pass is dropped at its await, so everything that must follow
+    // a clear — the counters, the forensics row, the CLEARED warning, the
+    // re-derive — must not be droppable either. A spawned task outlives the
+    // `JoinHandle` dropped with an abandoned pass (PASS_BOUND); before this, a
+    // slot could vanish with no forensic line at all.
+    let (mgr, t, obs, web, did, ev) = (
+        auth_manager.clone(),
+        *tenant,
+        observed.to_string(),
+        web_base.to_string(),
+        device_id.to_string(),
+        evidence.to_string(),
+    );
+    match tokio::spawn(async move {
+        clear_and_rederive_tenant_slot_unit(&mgr, &t, obs, &web, &did, cause, &ev).await
+    })
+    .await
     {
-        warn!(
-            "device_jwt_refresher: tenant {tenant} slot clear FAILED ({e}) — slot left \
-             as-is ({evidence})"
-        );
-        return TenantSlotOutcome::KeptExisting;
+        Ok(o) => o,
+        Err(e) => {
+            warn!("device_jwt_refresher: tenant {tenant} slot clear task failed: {e}");
+            SlotClearAttempt::Done(TenantSlotOutcome::KeptExisting {
+                cause: KeptExistingCause::Other,
+            })
+            .into()
+        }
     }
+}
+
+/// What [`clear_and_rederive_tenant_slot`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotClearAttempt {
+    /// The slot still held the judged value; this is the pass's outcome for it
+    /// (a clear, possibly re-derived, or a failed clear that left it as-is).
+    Done(TenantSlotOutcome),
+    /// Another writer replaced the slot after the pass judged it; it was left
+    /// untouched and nothing was counted or logged as a clear.
+    ChangedUnderUs,
+}
+
+/// [`clear_and_rederive_tenant_slot`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlotClear {
+    pub attempt: SlotClearAttempt,
+    /// The web backend did not answer the re-derive at all, so the pass should
+    /// not spend another request's timeout on the next slot.
+    pub unreachable: bool,
+}
+
+impl From<SlotClearAttempt> for SlotClear {
+    fn from(attempt: SlotClearAttempt) -> Self {
+        Self {
+            attempt,
+            unreachable: false,
+        }
+    }
+}
+
+/// The body of [`clear_and_rederive_tenant_slot`], run as its own task.
+async fn clear_and_rederive_tenant_slot_unit(
+    auth_manager: &crate::auth::AuthManager,
+    tenant: &uuid::Uuid,
+    observed: String,
+    web_base: &str,
+    device_id: &str,
+    cause: SlotClearCause,
+    evidence: &str,
+) -> SlotClear {
+    let t = *tenant;
+    let recorded = evidence.to_string();
+    // The clear and its record — counter, forensics row, warning — are one
+    // blocking unit. The task above survives an abandoned pass but not the
+    // runtime's shutdown, which waits for blocking work already started: there
+    // too, a cleared slot must be attributable.
+    match store_write_off_runtime(auth_manager, move |m| {
+        let removed = m.clear_tenant_device_jwts_if_unchanged(&[(t, observed)])?;
+        let removed = removed.iter().any(|(_, r)| *r);
+        if removed {
+            record_slot_clear(&t, cause, &recorded);
+        }
+        Ok(removed)
+    })
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            info!(
+                "device_jwt_refresher: tenant {tenant} slot changed after this pass judged \
+                 it ({evidence}) — another writer stored a new value; NOT cleared"
+            );
+            return SlotClearAttempt::ChangedUnderUs.into();
+        }
+        Err(e) => {
+            warn!(
+                "device_jwt_refresher: tenant {tenant} slot clear FAILED ({e}) — slot left \
+                 as-is ({evidence})"
+            );
+            return SlotClearAttempt::Done(TenantSlotOutcome::KeptExisting {
+                cause: KeptExistingCause::Other,
+            })
+            .into();
+        }
+    }
+
+    let cleared = |rederived, unreachable| SlotClear {
+        attempt: SlotClearAttempt::Done(TenantSlotOutcome::Cleared { cause, rederived }),
+        unreachable,
+    };
+    if web_base.trim().is_empty() {
+        warn!(
+            "device_jwt_refresher: tenant {tenant} slot cleared but no web backend URL \
+             is configured — cannot re-derive this pass"
+        );
+        return cleared(false, false);
+    }
+    // expected_tenant = Some(t): a mismatched mint is already refused (both
+    // slots) inside the exchange, so a mint here is guaranteed to be this
+    // tenant's own credential — see the doc comment above. The exchange files it
+    // under `t` in the same guarded write, and only if the slot is still as
+    // empty as the clear left it.
+    match exchange_device_machine_key(auth_manager, web_base, device_id, Some(t), Some(t), false)
+        .await
+    {
+        DmkExchange::Minted(jwt) => {
+            info!(
+                "device_jwt_refresher: tenant {t} device-JWT slot RE-DERIVED via \
+                 device-machine-key exchange (len={})",
+                jwt.len()
+            );
+            cleared(true, false)
+        }
+        DmkExchange::Failed => cleared(false, false),
+        DmkExchange::Unreachable => cleared(false, true),
+    }
+}
+
+/// Count and log one slot clear that HAPPENED.
+fn record_slot_clear(tenant: &uuid::Uuid, cause: SlotClearCause, evidence: &str) {
+    use std::sync::atomic::Ordering;
     match cause {
         SlotClearCause::DecodedExpiry => CLEARED_ON_EXPIRY_TOTAL.fetch_add(1, Ordering::Relaxed),
         SlotClearCause::CoordRejection => {
@@ -6013,51 +7238,286 @@ async fn clear_and_rederive_tenant_slot(
         cause.as_str(),
         crate::secure_storage::process_attribution()
     );
+}
 
-    if web_base.trim().is_empty() {
-        warn!(
-            "device_jwt_refresher: tenant {tenant} slot cleared but no web backend URL \
-             is configured — cannot re-derive this pass"
-        );
-        return TenantSlotOutcome::Cleared {
-            cause,
-            rederived: false,
-        };
+/// Map a [`SlotClearAttempt`] to the slot's pass outcome and health evidence.
+/// A slot changed under the pass goes to [`settle_changed_slot`].
+fn settle_clear_attempt(
+    attempt: SlotClearAttempt,
+    evidence: String,
+    tenant: uuid::Uuid,
+    changed: &mut Vec<uuid::Uuid>,
+) -> (TenantSlotOutcome, String) {
+    match attempt {
+        SlotClearAttempt::Done(o) => (o, evidence),
+        SlotClearAttempt::ChangedUnderUs => (
+            settle_changed_slot(tenant, changed),
+            format!("{evidence} — but another writer replaced the slot first; NOT cleared"),
+        ),
     }
-    // expected_tenant = Some(*tenant): a mismatched mint is already refused
-    // (both slots) inside try_device_machine_key_exchange, so a `Some` here
-    // is guaranteed to be tenant's own credential — see the doc comment above.
-    let Some(jwt) =
-        try_device_machine_key_exchange(auth_manager, web_base, device_id, Some(*tenant)).await
-    else {
-        return TenantSlotOutcome::Cleared {
-            cause,
-            rederived: false,
-        };
-    };
-    let jwt_len = jwt.len();
-    match store_write_off_runtime(auth_manager, move |m| m.store_tenant_device_jwt(&t, &jwt)).await
-    {
-        Ok(()) => {
-            info!(
-                "device_jwt_refresher: tenant {tenant} device-JWT slot RE-DERIVED via \
-                 device-machine-key exchange (len={jwt_len})"
+}
+
+/// The outcome of a slot that no longer holds the value this pass judged or
+/// presented: a sign-out cleared it, or another writer replaced it.
+/// `KeptExisting { Other }`, and recorded in `changed` so the concluded posture
+/// RE-READS it and observes the value now stored (like a healed slot), rather
+/// than speaking from the dead snapshot. Demoting it to UNKNOWN instead made a
+/// pinned tenant with a fresh credential publish `absent`/`dark`, a false
+/// "no coord credential" banner. The rejection streak recorded against the
+/// replaced value is spent evidence ([`reset_upstream_rejections_for`]).
+fn settle_changed_slot(tenant: uuid::Uuid, changed: &mut Vec<uuid::Uuid>) -> TenantSlotOutcome {
+    changed.push(tenant);
+    reset_upstream_rejections_for(Some(tenant));
+    TenantSlotOutcome::KeptExisting {
+        cause: KeptExistingCause::Other,
+    }
+}
+
+/// `items` in order, starting with the one after `last` and wrapping round.
+fn rotate_after<T>(items: &mut [(uuid::Uuid, T)], last: Option<uuid::Uuid>) {
+    if let Some(last) = last {
+        let start = items.iter().position(|(t, _)| *t > last).unwrap_or(0);
+        items.rotate_left(start);
+    }
+}
+
+/// Did the request get no answer because nothing was there to give one? The
+/// next request to the same host would most likely spend its whole timeout too.
+/// A status code of any kind is an answer.
+fn is_unreachable(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_timeout()
+}
+
+/// What every slot of one pass is refreshed with.
+struct SlotPass<'a> {
+    auth_manager: &'a crate::auth::AuthManager,
+    client: Option<reqwest::Client>,
+    refresh_url: String,
+    web_base: &'a str,
+    device_id: &'a str,
+    now: i64,
+}
+
+/// What one slot's turn came to.
+struct SlotTurn {
+    outcome: TenantSlotOutcome,
+    /// Health evidence.
+    detail: String,
+    /// Coord or the web backend did not answer ([`is_unreachable`]).
+    unreachable: bool,
+}
+
+impl SlotTurn {
+    fn new(outcome: TenantSlotOutcome, detail: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            detail: detail.into(),
+            unreachable: false,
+        }
+    }
+
+    fn kept(cause: KeptExistingCause, detail: impl Into<String>) -> Self {
+        Self::new(TenantSlotOutcome::KeptExisting { cause }, detail)
+    }
+}
+
+/// Clear a slot judged dead on `cause` and re-derive it.
+async fn clear_slot_turn(
+    pass: &SlotPass<'_>,
+    tenant: uuid::Uuid,
+    raw: &str,
+    cause: SlotClearCause,
+    evidence: String,
+    changed: &mut Vec<uuid::Uuid>,
+) -> SlotTurn {
+    let cleared = clear_and_rederive_tenant_slot(
+        pass.auth_manager,
+        &tenant,
+        raw,
+        pass.web_base,
+        pass.device_id,
+        cause,
+        &evidence,
+    )
+    .await;
+    let (outcome, detail) = settle_clear_attempt(cleared.attempt, evidence, tenant, changed);
+    SlotTurn {
+        outcome,
+        detail,
+        unreachable: cleared.unreachable,
+    }
+}
+
+/// One slot's turn in the pass. `raw` is the exact value the pass read for it —
+/// what a compare-and-clear, and the store of its replacement, must match.
+async fn refresh_one_tenant_slot(
+    pass: &SlotPass<'_>,
+    tenant: uuid::Uuid,
+    raw: String,
+    limits: &mut CredentialLimits,
+    changed: &mut Vec<uuid::Uuid>,
+) -> SlotTurn {
+    let token = raw.trim().to_string();
+    let exp = crate::auth::decode_jwt_exp(&token);
+    match plan_tenant_slot(exp, pass.now) {
+        TenantSlotPlan::SkipFresh => {
+            return SlotTurn::new(
+                TenantSlotOutcome::SkippedFresh,
+                format!("fresh (exp={})", exp.unwrap_or_default()),
             );
-            // M1 — see [`reset_upstream_rejections_for`]. This is the arm that
-            // LATCHED: re-derive succeeds, rung 1 says `live`, and the next
-            // pass's rung 5 read the dead credential's streak back.
-            reset_upstream_rejections_for(Some(*tenant));
-            TenantSlotOutcome::Cleared {
-                cause,
-                rederived: true,
-            }
+        }
+        TenantSlotPlan::ClearAndRederive => {
+            // EVIDENCE (i) of the two the safeguard allows: decoded
+            // LOCALLY, before any network call exists. No transport signal
+            // can reach this arm.
+            let evidence = match exp {
+                Some(e) => format!("decoded exp={e} is in the past (now={})", pass.now),
+                None => "slot value is opaque — no decodable exp, cannot be presented".to_string(),
+            };
+            let cause = SlotClearCause::DecodedExpiry;
+            return clear_slot_turn(pass, tenant, &raw, cause, evidence, changed).await;
+        }
+        TenantSlotPlan::Refresh => {}
+    }
+    if let Some(not_before) = limits.not_before(&token, pass.now) {
+        return SlotTurn::new(
+            TenantSlotOutcome::SkippedRateLimited,
+            format!("coord rate-limited this credential — not presented before {not_before}"),
+        );
+    }
+    let Some(client) = pass.client.as_ref() else {
+        return SlotTurn::kept(KeptExistingCause::Other, "no HTTP client");
+    };
+    // The pass read every slot up front, and an earlier slot's requests can take
+    // a minute. Present this one only if it still holds what was judged.
+    let mgr = pass.auth_manager.clone();
+    let current = spawn_blocking_tracked(move || {
+        mgr.get_tenant_device_jwt(&tenant)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match current {
+        Ok(Some(c)) if c == raw => {}
+        Ok(_) => {
+            return SlotTurn::new(
+                settle_changed_slot(tenant, changed),
+                "the slot was cleared or replaced before its turn; NOT presented",
+            );
         }
         Err(e) => {
-            warn!("device_jwt_refresher: tenant {tenant} re-derived slot persist failed: {e}");
-            TenantSlotOutcome::Cleared {
-                cause,
-                rederived: false,
-            }
+            return SlotTurn::kept(
+                KeptExistingCause::Other,
+                format!("slot unreadable at its turn ({e}) — UNKNOWN, not presented"),
+            );
+        }
+    }
+    // Present THIS slot's token — coord re-mints for the claim's tenant.
+    // coord-auth-exempt(self-refresh): presents THIS tenant slot's own JWT so
+    // coord re-mints for that slot's tenant. The default binding's token would
+    // refresh the wrong slot.
+    let resp = match client
+        .post(&pass.refresh_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // TRANSPORT ERROR — timeout, DNS, connection refused. This is
+            // UNKNOWN, never a rejection: the slot is left exactly as it
+            // was. Pinned by
+            // `slot_refresh_never_clears_on_transport_error`.
+            //
+            // The full chain: the bare `{e}` printed only reqwest's
+            // outermost "error sending request for url (...)", which could
+            // not tell a timeout from a refused connect (2026-10-07 01:30).
+            warn!(
+                "device_jwt_refresher: tenant {tenant} slot refresh request failed: {}",
+                crate::util::error_chain::error_chain(&e)
+            );
+            return SlotTurn {
+                unreachable: is_unreachable(&e),
+                ..SlotTurn::kept(
+                    kept_existing_cause_for_reqwest(&e),
+                    format!("transport error ({e}) — UNKNOWN, slot untouched"),
+                )
+            };
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        if slot_refresh_is_credential_rejection(status.as_u16()) {
+            // EVIDENCE (ii): coord ATTRIBUTED the rejection to the
+            // credential we presented. REPLACE-not-REVOKE is right for a
+            // transient failure and wrong for a 401 — the kept token is
+            // already expired, so keeping it only re-enters the absorbing
+            // state on the next pass.
+            let evidence = format!("coord rejected the presented slot token: HTTP {status}");
+            let cause = SlotClearCause::CoordRejection;
+            return clear_slot_turn(pass, tenant, &raw, cause, evidence, changed).await;
+        }
+        warn!(
+            "device_jwt_refresher: tenant {tenant} slot refresh got HTTP {status} \
+             (not a credential rejection — existing slot JWT preserved)"
+        );
+        let retry_after = retry_after_header(&resp);
+        let cause = kept_existing_cause_for_status(status.as_u16(), retry_after.as_deref(), exp);
+        limits.note(&token, cause, chrono::Utc::now().timestamp());
+        return SlotTurn::kept(
+            cause,
+            format!("HTTP {status} — not a rejection, slot untouched"),
+        );
+    }
+    let body: DeviceRefreshResponse = match resp.json().await {
+        Ok(b) => b,
+        Err(e) => {
+            warn!("device_jwt_refresher: tenant {tenant} slot refresh body decode failed: {e}");
+            return SlotTurn {
+                unreachable: is_unreachable(&e),
+                ..SlotTurn::kept(
+                    kept_existing_cause_for_reqwest(&e),
+                    format!("body decode failed ({e})"),
+                )
+            };
+        }
+    };
+    if body.token.trim().is_empty() {
+        warn!("device_jwt_refresher: tenant {tenant} slot refresh returned an empty token");
+        return SlotTurn::kept(KeptExistingCause::Other, "coord returned an empty token");
+    }
+    // Persist, the M1 streak reset ([`reset_upstream_rejections_for`]) and
+    // the log line are ONE unit on the blocking pool: a pass abandoned at
+    // this await must not leave a fresh credential behind a stale streak
+    // (`dark(upstream_rejected)` over a live slot until its next refresh).
+    let minted = body.token;
+    match store_write_off_runtime(pass.auth_manager, move |m| {
+        if !m.store_tenant_device_jwt_if_unchanged(&tenant, &raw, &minted)? {
+            return Ok(false);
+        }
+        reset_upstream_rejections_for(Some(tenant));
+        info!(
+            "device_jwt_refresher: tenant {tenant} device-JWT slot refreshed (len={})",
+            minted.len()
+        );
+        Ok(true)
+    })
+    .await
+    {
+        Ok(true) => SlotTurn::new(TenantSlotOutcome::Refreshed, "refreshed"),
+        Ok(false) => {
+            info!(
+                "device_jwt_refresher: tenant {tenant} slot refresh NOT stored — \
+                 {CREDENTIALS_CHANGED}"
+            );
+            SlotTurn::new(
+                settle_changed_slot(tenant, changed),
+                "refreshed, but the slot was cleared or replaced meanwhile; NOT stored",
+            )
+        }
+        Err(e) => {
+            warn!("device_jwt_refresher: tenant {tenant} slot persist failed: {e}");
+            SlotTurn::kept(KeptExistingCause::Other, format!("persist failed ({e})"))
         }
     }
 }
@@ -6067,8 +7527,18 @@ async fn clear_and_rederive_tenant_slot(
 /// `POST /devices/{device_id}/refresh-token`, presenting THAT slot's token as
 /// the bearer (coord re-mints from the presented claim's tenant — verified
 /// plan premise, `tokens.rs:341-348`). Each slot succeeds or fails
-/// independently: a failure on one slot never aborts the others, and the
-/// legacy `access_token` slot is never read or written here.
+/// independently, and the legacy `access_token` slot is never read here (only a
+/// re-derive writes it).
+///
+/// One failure does stop the pass for the slots after it: a request that got no
+/// answer at all ([`is_unreachable`]). Each further slot would spend its own 10 s
+/// timeout on the same silent host, and on a device with many tenants that used
+/// up [`PASS_BOUND`] before the legacy arm and the posture were reached. The
+/// slots after it keep their credential, typed as transport, and each pass starts
+/// one slot further on ([`rotate_after`]), so no slot is always the one behind a
+/// timeout. A slot that is cleared or replaced during the pass stays as it was
+/// left: it is read again right before it is presented, and its new JWT is stored
+/// only if the slot still holds the one presented.
 ///
 /// Shipped behavior since Phase 8a (the Phase-1 `QONTINUI_MULTI_TENANT_JWT`
 /// flag gate is retired).
@@ -6103,15 +7573,53 @@ async fn clear_and_rederive_tenant_slot(
 /// blocking pool; both posture publishes read it, so a pinned tenant with no
 /// slot is named rather than silently skipped (see
 /// [`derive_and_publish_posture`]).
-pub(crate) async fn refresh_tenant_slots(
+///
+/// `state` carries the credentials coord rate-limited, and which slot the last
+/// pass started with.
+pub(crate) async fn refresh_tenant_slots_with(
     auth_manager: &crate::auth::AuthManager,
     coord_base: &str,
     web_base: &str,
     device_id: &str,
     app: Option<&tauri::AppHandle>,
     pins: PosturePinInputs,
+    state: &mut RefreshBackoff,
 ) -> Vec<(uuid::Uuid, TenantSlotOutcome)> {
-    let tenants = auth_manager.list_tenant_device_jwt_tenants();
+    // Every slot read for this pass in ONE blocking-pool hop. Per-tenant slot
+    // reads have no keychain fallback and take no lock — each is a file read
+    // plus a decrypt — so this is about keeping synchronous disk I/O and
+    // crypto off the refresher's single worker (PASS_BOUND), not a known
+    // unbounded wait.
+    // The recovery inventory comes from the same store, in the same hop.
+    let mgr = auth_manager.clone();
+    let (mut reads, inventory) = match spawn_blocking_tracked(move || {
+        let reads: Vec<(uuid::Uuid, Result<Option<String>, String>)> = mgr
+            .list_tenant_device_jwt_tenants()
+            .into_iter()
+            .map(|t| {
+                let v = mgr.get_tenant_device_jwt(&t).map_err(|e| e.to_string());
+                (t, v)
+            })
+            .collect();
+        let inventory = if reads.is_empty() {
+            RecoveryInventory::UNKNOWN
+        } else {
+            RecoveryInventory::read(&mgr)
+        };
+        (reads, inventory)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(
+                "device_jwt_refresher: tenant-slot read task failed ({e}) — no slot \
+                 judged this pass"
+            );
+            return Vec::new();
+        }
+    };
+    let tenants: Vec<uuid::Uuid> = reads.iter().map(|(t, _)| *t).collect();
     let mut outcomes = Vec::with_capacity(tenants.len());
     if tenants.is_empty() {
         return outcomes;
@@ -6119,12 +7627,15 @@ pub(crate) async fn refresh_tenant_slots(
     // Before either posture publish below reads it, so the boot publish
     // already carries a missing-recovery warning (P2.3).
     // Tenant slots exist, so this runner holds (or held) a credential.
-    record_and_announce_recovery_inventory(app, RecoveryInventory::read(auth_manager), true);
+    record_and_announce_recovery_inventory(app, inventory, true);
     let mut health: Vec<TenantSlotHealthRow> = Vec::with_capacity(tenants.len());
     // Phase 1 of the coord-credential-posture plan: what each slot HELD when
     // this pass looked at it — `(tenant, exp, present, unknown)`, pushed
     // exactly once per slot in the same order as `outcomes`, so the two zip
     // into the posture's observations at the end of the pass.
+    // Slots another writer replaced after this pass judged them (see
+    // `settle_clear_attempt`); the concluded posture re-reads them.
+    let mut changed_under_us: Vec<uuid::Uuid> = Vec::new();
     let mut slot_seen: Vec<(uuid::Uuid, Option<i64>, bool, bool)> =
         Vec::with_capacity(tenants.len());
     // DD2 — "Boot is a transition". On the FIRST pass of the process, publish
@@ -6133,7 +7644,7 @@ pub(crate) async fn refresh_tenant_slots(
     // than one recovery round-trip later. Subsequent passes publish once, at
     // the end, so the steady state never flaps.
     let boot_pass = coord_credential_posture().is_none();
-    let url = format!(
+    let refresh_url = format!(
         "{}/devices/{}/refresh-token",
         coord_base.trim_end_matches('/'),
         device_id
@@ -6150,9 +7661,9 @@ pub(crate) async fn refresh_tenant_slots(
     };
     let now = chrono::Utc::now().timestamp();
     if boot_pass {
-        let boot_obs: Vec<SlotObservation> = tenants
+        let boot_obs: Vec<SlotObservation> = reads
             .iter()
-            .map(|t| match auth_manager.get_tenant_device_jwt(t) {
+            .map(|(t, v)| match v {
                 Ok(v) => SlotObservation::observed(Some(t.to_string()), v.as_deref()),
                 Err(_) => SlotObservation::unreadable(Some(t.to_string())),
             })
@@ -6161,179 +7672,67 @@ pub(crate) async fn refresh_tenant_slots(
             notify_posture_transition(app, transition);
         }
     }
-    for tenant in tenants {
-        let token = match auth_manager.get_tenant_device_jwt(&tenant) {
-            Ok(Some(t)) if !t.trim().is_empty() => t.trim().to_string(),
+    // Recorded before the first request, so an abandoned pass moves on too.
+    reads.sort_by_key(|(t, _)| *t);
+    rotate_after(&mut reads, state.last_first_slot);
+    state.last_first_slot = reads.first().map(|(t, _)| *t);
+    let pass = SlotPass {
+        auth_manager,
+        client,
+        refresh_url,
+        web_base,
+        device_id,
+        now,
+    };
+    // Set once a request got no answer: the slots after it are not tried.
+    let mut unreachable = false;
+    for (tenant, read) in reads {
+        let turn = match read {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
+                let exp = crate::auth::decode_jwt_exp(raw.trim());
+                slot_seen.push((tenant, exp, true, false));
+                if unreachable && plan_tenant_slot(exp, now) != TenantSlotPlan::SkipFresh {
+                    SlotTurn::kept(
+                        KeptExistingCause::Transport,
+                        "not attempted — an earlier slot's request got no answer this pass",
+                    )
+                } else {
+                    refresh_one_tenant_slot(
+                        &pass,
+                        tenant,
+                        raw,
+                        &mut state.limits,
+                        &mut changed_under_us,
+                    )
+                    .await
+                }
+            }
             Ok(_) => {
                 // Empty slot: nothing to refresh, and nothing to clear.
-                let o = TenantSlotOutcome::SkippedNoToken;
-                health.push(health_row(&tenant, o, "slot empty".to_string()));
                 slot_seen.push((tenant, None, false, false));
-                outcomes.push((tenant, o));
-                continue;
+                SlotTurn::new(TenantSlotOutcome::SkippedNoToken, "slot empty")
             }
             Err(e) => {
                 // UNREADABLE STORE — the absence-is-not-zero case. This says
                 // nothing about the credential, so it must never reach a clear.
                 warn!("device_jwt_refresher: tenant {tenant} slot read failed: {e}");
-                let o = TenantSlotOutcome::SkippedNoToken;
-                health.push(health_row(
-                    &tenant,
-                    o,
-                    format!("slot unreadable ({e}) — UNKNOWN, not cleared"),
-                ));
                 // UNKNOWN, so it contributes NOTHING to the posture: an
                 // unreadable store must never render as `absent`.
                 slot_seen.push((tenant, None, false, true));
-                outcomes.push((tenant, o));
-                continue;
-            }
-        };
-        let exp = crate::auth::decode_jwt_exp(&token);
-        slot_seen.push((tenant, exp, true, false));
-        match plan_tenant_slot(exp, now) {
-            TenantSlotPlan::SkipFresh => {
-                let o = TenantSlotOutcome::SkippedFresh;
-                health.push(health_row(
-                    &tenant,
-                    o,
-                    format!("fresh (exp={})", exp.unwrap_or_default()),
-                ));
-                outcomes.push((tenant, o));
-                continue;
-            }
-            TenantSlotPlan::ClearAndRederive => {
-                // EVIDENCE (i) of the two the safeguard allows: decoded
-                // LOCALLY, before any network call exists. No transport signal
-                // can reach this arm.
-                let evidence = match exp {
-                    Some(e) => format!("decoded exp={e} is in the past (now={now})"),
-                    None => {
-                        "slot value is opaque — no decodable exp, cannot be presented".to_string()
-                    }
-                };
-                let o = clear_and_rederive_tenant_slot(
-                    auth_manager,
-                    &tenant,
-                    web_base,
-                    device_id,
-                    SlotClearCause::DecodedExpiry,
-                    &evidence,
+                SlotTurn::new(
+                    TenantSlotOutcome::SkippedNoToken,
+                    format!("slot unreadable ({e}) — UNKNOWN, not cleared"),
                 )
-                .await;
-                health.push(health_row(&tenant, o, evidence));
-                outcomes.push((tenant, o));
-                continue;
-            }
-            TenantSlotPlan::Refresh => {}
-        }
-        let Some(client) = client.as_ref() else {
-            let o = TenantSlotOutcome::KeptExisting;
-            health.push(health_row(&tenant, o, "no HTTP client".to_string()));
-            outcomes.push((tenant, o));
-            continue;
-        };
-        // Present THIS slot's token — coord re-mints for the claim's tenant.
-        // coord-auth-exempt(self-refresh): presents THIS tenant slot's own JWT so
-        // coord re-mints for that slot's tenant. The default binding's token would
-        // refresh the wrong slot.
-        let resp = match client.post(&url).bearer_auth(&token).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                // TRANSPORT ERROR — timeout, DNS, connection refused. This is
-                // UNKNOWN, never a rejection: the slot is left exactly as it
-                // was. Pinned by
-                // `slot_refresh_never_clears_on_transport_error`.
-                warn!("device_jwt_refresher: tenant {tenant} slot refresh request failed: {e}");
-                let o = TenantSlotOutcome::KeptExisting;
-                health.push(health_row(
-                    &tenant,
-                    o,
-                    format!("transport error ({e}) — UNKNOWN, slot untouched"),
-                ));
-                outcomes.push((tenant, o));
-                continue;
             }
         };
-        let status = resp.status();
-        if !status.is_success() {
-            if slot_refresh_is_credential_rejection(status.as_u16()) {
-                // EVIDENCE (ii): coord ATTRIBUTED the rejection to the
-                // credential we presented. REPLACE-not-REVOKE is right for a
-                // transient failure and wrong for a 401 — the kept token is
-                // already expired, so keeping it only re-enters the absorbing
-                // state on the next pass.
-                let evidence = format!("coord rejected the presented slot token: HTTP {status}");
-                let o = clear_and_rederive_tenant_slot(
-                    auth_manager,
-                    &tenant,
-                    web_base,
-                    device_id,
-                    SlotClearCause::CoordRejection,
-                    &evidence,
-                )
-                .await;
-                health.push(health_row(&tenant, o, evidence));
-                outcomes.push((tenant, o));
-                continue;
-            }
-            warn!(
-                "device_jwt_refresher: tenant {tenant} slot refresh got HTTP {status} \
-                 (not a credential rejection — existing slot JWT preserved)"
-            );
-            let o = TenantSlotOutcome::KeptExisting;
-            health.push(health_row(
-                &tenant,
-                o,
-                format!("HTTP {status} — not a rejection, slot untouched"),
-            ));
-            outcomes.push((tenant, o));
-            continue;
-        }
-        let body: DeviceRefreshResponse = match resp.json().await {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("device_jwt_refresher: tenant {tenant} slot refresh body decode failed: {e}");
-                let o = TenantSlotOutcome::KeptExisting;
-                health.push(health_row(&tenant, o, format!("body decode failed ({e})")));
-                outcomes.push((tenant, o));
-                continue;
-            }
-        };
-        if body.token.trim().is_empty() {
-            warn!("device_jwt_refresher: tenant {tenant} slot refresh returned an empty token");
-            let o = TenantSlotOutcome::KeptExisting;
-            health.push(health_row(
-                &tenant,
-                o,
-                "coord returned an empty token".to_string(),
-            ));
-            outcomes.push((tenant, o));
-            continue;
-        }
-        let (t, token) = (tenant, body.token.clone());
-        match store_write_off_runtime(auth_manager, move |m| m.store_tenant_device_jwt(&t, &token))
-            .await
-        {
-            Ok(()) => {
-                info!(
-                    "device_jwt_refresher: tenant {tenant} device-JWT slot refreshed (len={})",
-                    body.token.len()
-                );
-                // M1 — see [`reset_upstream_rejections_for`].
-                reset_upstream_rejections_for(Some(tenant));
-                let o = TenantSlotOutcome::Refreshed;
-                health.push(health_row(&tenant, o, "refreshed".to_string()));
-                outcomes.push((tenant, o));
-            }
-            Err(e) => {
-                warn!("device_jwt_refresher: tenant {tenant} slot persist failed: {e}");
-                let o = TenantSlotOutcome::KeptExisting;
-                health.push(health_row(&tenant, o, format!("persist failed ({e})")));
-                outcomes.push((tenant, o));
-            }
-        }
+        unreachable |= turn.unreachable;
+        health.push(health_row(&tenant, turn.outcome, turn.detail));
+        outcomes.push((tenant, turn.outcome));
     }
+    // Back to tenant order: where a pass started is nobody else's concern.
+    outcomes.sort_by_key(|(t, _)| *t);
+    slot_seen.sort_by_key(|(t, ..)| *t);
+    health.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
     publish_tenant_slot_health(health);
 
     // N2 — the DEFAULT-key half of M1, and the same latch.
@@ -6373,39 +7772,74 @@ pub(crate) async fn refresh_tenant_slots(
     // The pass's CONCLUDED posture: each slot as found, refined with what the
     // pass did about it. Published once per pass; a change fires the banner.
     debug_assert_eq!(slot_seen.len(), outcomes.len());
+    // M8 — `slot_seen` recorded the exp the slot held BEFORE this pass acted on
+    // it. A HEALED slot publishes `live` beside that old, already-past `exp`,
+    // which reads as a contradiction on `/health` and in the heartbeat bag; a
+    // slot CHANGED UNDER the pass holds a value this pass never saw at all. Both
+    // are re-read — in ONE blocking-pool hop, so every slot read of the pass is
+    // off the refresher's worker (PASS_BOUND).
+    let is_healed = |o: &TenantSlotOutcome| {
+        matches!(
+            o,
+            TenantSlotOutcome::Refreshed
+                | TenantSlotOutcome::Cleared {
+                    rederived: true,
+                    ..
+                }
+        )
+    };
+    let reread: Vec<uuid::Uuid> = outcomes
+        .iter()
+        .filter(|(t, o)| is_healed(o) || changed_under_us.contains(t))
+        .map(|(t, _)| *t)
+        .collect();
+    let reread: std::collections::HashMap<uuid::Uuid, Result<Option<String>, String>> =
+        if reread.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let mgr = auth_manager.clone();
+            match spawn_blocking_tracked(move || {
+                reread
+                    .into_iter()
+                    .map(|t| {
+                        let v = mgr.get_tenant_device_jwt(&t).map_err(|e| e.to_string());
+                        (t, v)
+                    })
+                    .collect()
+            })
+            .await
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!("device_jwt_refresher: slot re-read task failed ({e})");
+                    std::collections::HashMap::new()
+                }
+            }
+        };
     let observations: Vec<SlotObservation> = slot_seen
         .iter()
         .zip(outcomes.iter())
         .map(|((tid, exp, present, unknown), (_, o))| {
-            // M8 — `slot_seen` recorded the exp the slot held BEFORE this pass
-            // acted on it. A HEALED slot publishes `live` beside that old,
-            // already-past `exp`, which reads as a contradiction on `/health`
-            // and in the heartbeat bag. Re-read the decoded exp for exactly
-            // the two outcomes that replaced the credential; an unreadable
-            // re-read nulls it (UNKNOWN) rather than keeping the stale value.
-            let healed = matches!(
-                o,
-                TenantSlotOutcome::Refreshed
-                    | TenantSlotOutcome::Cleared {
-                        rederived: true,
-                        ..
-                    }
-            );
-            let (exp, present) = if healed {
-                match auth_manager.get_tenant_device_jwt(tid) {
-                    Ok(Some(t)) if !t.trim().is_empty() => {
-                        (crate::auth::decode_jwt_exp(t.trim()), true)
-                    }
-                    _ => (None, *present),
-                }
-            } else {
-                (*exp, *present)
+            let fresh = reread.get(tid).map(|r| match r {
+                Ok(Some(t)) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e.clone()),
+            });
+            let (exp, present, unknown) = match fresh {
+                // Healed: the new credential's exp; an unreadable re-read nulls
+                // it (UNKNOWN exp) rather than keeping the stale value.
+                Some(Ok(Some(t))) => (crate::auth::decode_jwt_exp(&t), true, *unknown),
+                Some(_) if is_healed(o) => (None, *present, *unknown),
+                // Changed under the pass: observe whatever the store holds now.
+                Some(Ok(None)) => (None, false, false),
+                Some(Err(_)) | None if changed_under_us.contains(tid) => (None, false, true),
+                _ => (*exp, *present, *unknown),
             };
             SlotObservation {
                 tenant_id: Some(tid.to_string()),
                 exp,
                 present,
-                unknown: *unknown,
+                unknown,
                 outcome: Some(*o),
                 recovery: None,
             }
@@ -6578,16 +8012,34 @@ async fn read_exchange_refusal_body(mut resp: reqwest::Response) -> String {
 /// REPLACE-not-REVOKE: on ANY failure — including a tenant mismatch — the
 /// existing JWT is left UNTOUCHED — a missed exchange means "stay
 /// credential-dark", NEVER "clear the slot".
-pub(crate) async fn try_device_machine_key_exchange(
+///
+/// The same holds for a sign-out during the exchange: the mint is stored only
+/// while the store still holds the credentials it held when the key was read.
+///
+/// `file_under` also files a token that carries no `tenant_id` claim under that
+/// tenant's slot. `kick` wakes the cloud relay once the mint is stored.
+async fn exchange_device_machine_key(
     auth_manager: &crate::auth::AuthManager,
     web_base: &str,
     device_id: &str,
     expected_tenant: Option<uuid::Uuid>,
-) -> Option<String> {
+    file_under: Option<uuid::Uuid>,
+    kick: bool,
+) -> DmkExchange {
     // No dmk_ stored → this recovery path is unavailable for this device.
-    let dmk = match auth_manager.get_device_machine_key() {
-        Ok(Some(k)) if !k.trim().is_empty() => k,
-        _ => return None,
+    // The snapshot first: a key read after it is compared with it at the write.
+    let mgr = auth_manager.clone();
+    let read = spawn_blocking_tracked(move || {
+        let held = mgr.credential_snapshot();
+        (held, mgr.get_device_machine_key())
+    });
+    let (held, dmk) = match read.await {
+        Ok((held, Ok(Some(k)))) if !k.trim().is_empty() => (held, k),
+        Ok(_) => return DmkExchange::Failed,
+        Err(e) => {
+            warn!("device_jwt_refresher: device-machine-key read task failed ({e})");
+            return DmkExchange::Failed;
+        }
     };
 
     let url = format!(
@@ -6602,7 +8054,7 @@ pub(crate) async fn try_device_machine_key_exchange(
         Ok(c) => c,
         Err(e) => {
             warn!("device_jwt_refresher: dmk exchange client build failed: {e}");
-            return None;
+            return DmkExchange::Failed;
         }
     };
     // coord-auth-exempt(not-coord): `qontinui-web`
@@ -6616,8 +8068,11 @@ pub(crate) async fn try_device_machine_key_exchange(
     {
         Ok(r) => r,
         Err(e) => {
-            warn!("device_jwt_refresher: dmk exchange request failed: {e}");
-            return None;
+            warn!(
+                "device_jwt_refresher: dmk exchange request failed: {}",
+                crate::util::error_chain::error_chain(&e)
+            );
+            return DmkExchange::from_error(&e);
         }
     };
     if !resp.status().is_success() {
@@ -6632,39 +8087,56 @@ pub(crate) async fn try_device_machine_key_exchange(
             (true, line) => warn!("{line}"),
             (false, line) => info!("{line}"),
         }
-        return None;
+        return DmkExchange::Failed;
     }
     let body: DeviceRefreshResponse = match resp.json().await {
         Ok(b) => b,
         Err(e) => {
             warn!("device_jwt_refresher: dmk exchange body decode failed: {e}");
-            return None;
+            return DmkExchange::from_error(&e);
         }
     };
     if body.token.trim().is_empty() {
         warn!("device_jwt_refresher: dmk exchange returned an empty token");
-        return None;
+        return DmkExchange::Failed;
     }
     // Persist into the access_token slot (refresh-token slot stays empty — the
     // device-JWT lifecycle is coord-owned). Guarded by `expected_tenant`: see
     // the doc comment above for why a mismatch here is exactly the incident
     // this exchange path was found to bypass.
     let token_for_store = body.token.clone();
-    match store_write_off_runtime(auth_manager, move |m| {
-        m.store_tokens_expecting(&token_for_store, "", expected_tenant)
+    // M1: the old credential's rejections are spent evidence — for the default
+    // bucket and for the tenant slot the mirror just wrote. Retired and logged
+    // INSIDE the blocking write: cancellation-safe under PASS_BOUND.
+    match persist_legacy_mint(auth_manager, kick, move |m| {
+        if !m.store_tokens_expecting_if_unchanged(
+            &held,
+            &token_for_store,
+            expected_tenant,
+            file_under,
+        )? {
+            return Ok(false);
+        }
+        retire_rejection_streaks_after_legacy_mint(&token_for_store);
+        // M1 — see [`reset_upstream_rejections_for`]. This is the arm that
+        // LATCHED: re-derive succeeds, rung 1 says `live`, and the next
+        // pass's rung 5 read the dead credential's streak back.
+        if file_under.is_some() {
+            reset_upstream_rejections_for(file_under);
+        }
+        info!(
+            "device_jwt_refresher: device JWT re-minted via device-machine-key \
+             exchange (len={})",
+            token_for_store.len()
+        );
+        Ok(true)
     })
     .await
     {
-        Ok(()) => {
-            // M1: the old credential's rejections are spent evidence — for the
-            // default bucket and for the tenant slot the mirror just wrote.
-            retire_rejection_streaks_after_legacy_mint(&body.token);
-            info!(
-                "device_jwt_refresher: device JWT re-minted via device-machine-key \
-                 exchange (len={})",
-                body.token.len()
-            );
-            Some(body.token)
+        Ok(true) => DmkExchange::Minted(body.token),
+        Ok(false) => {
+            info!("device_jwt_refresher: dmk-exchanged JWT NOT stored — {CREDENTIALS_CHANGED}");
+            DmkExchange::Failed
         }
         Err(e) => {
             if let Some(mismatch) = e.downcast_ref::<crate::auth::TenantMismatch>() {
@@ -6678,7 +8150,51 @@ pub(crate) async fn try_device_machine_key_exchange(
             } else {
                 warn!("device_jwt_refresher: persist dmk-exchanged JWT failed: {e}");
             }
-            None
+            DmkExchange::Failed
+        }
+    }
+}
+
+/// [`exchange_device_machine_key`] for the legacy slot, without the relay kick.
+#[cfg(test)]
+pub(crate) async fn try_device_machine_key_exchange(
+    auth_manager: &crate::auth::AuthManager,
+    web_base: &str,
+    device_id: &str,
+    expected_tenant: Option<uuid::Uuid>,
+) -> Option<String> {
+    match exchange_device_machine_key(
+        auth_manager,
+        web_base,
+        device_id,
+        expected_tenant,
+        None,
+        false,
+    )
+    .await
+    {
+        DmkExchange::Minted(jwt) => Some(jwt),
+        DmkExchange::Failed | DmkExchange::Unreachable => None,
+    }
+}
+
+/// How a device-machine-key exchange ended. No `Debug`: `Minted` carries a live
+/// bearer.
+enum DmkExchange {
+    /// The new JWT, already persisted.
+    Minted(String),
+    /// Nothing was stored: no key, a refusal, or an unusable answer.
+    Failed,
+    /// The web backend did not answer ([`is_unreachable`]).
+    Unreachable,
+}
+
+impl DmkExchange {
+    fn from_error(e: &reqwest::Error) -> Self {
+        if is_unreachable(e) {
+            Self::Unreachable
+        } else {
+            Self::Failed
         }
     }
 }
@@ -6736,6 +8252,31 @@ pub(crate) async fn refresh_cognito_bearer(
     auth_manager: &crate::auth::AuthManager,
     force: bool,
 ) -> (Option<String>, RefreshClass) {
+    // The reads, the grant AND its persist are one unit on the blocking pool: a
+    // pass abandoned at this await ([`PASS_BOUND`]) must not lose a minted
+    // response — a rotated refresh token above all.
+    let mgr = auth_manager.clone();
+    match spawn_blocking_tracked(move || refresh_cognito_bearer_blocking(&mgr, force)).await {
+        Ok(answer) => answer,
+        Err(join_err) => {
+            // A spawn_blocking join failure is an internal/transient fault.
+            warn!("device_jwt_refresher: Cognito refresh task join failed: {join_err}");
+            let mgr = auth_manager.clone();
+            let stored = spawn_blocking_tracked(move || mgr.get_oauth_access_token().ok())
+                .await
+                .ok()
+                .flatten();
+            (stored, RefreshClass::Transient)
+        }
+    }
+}
+
+/// The body of [`refresh_cognito_bearer`]: store reads, the HTTP grant and the
+/// persist, all blocking.
+fn refresh_cognito_bearer_blocking(
+    auth_manager: &crate::auth::AuthManager,
+    force: bool,
+) -> (Option<String>, RefreshClass) {
     // No Cognito session → legacy/local-login install; let the caller use its
     // existing bearer source.
     let refresh_token = match auth_manager.get_oauth_refresh_token() {
@@ -6745,28 +8286,11 @@ pub(crate) async fn refresh_cognito_bearer(
 
     if force || auth_manager.cognito_token_needs_refresh() {
         info!("device_jwt_refresher: Cognito access token stale — refreshing first");
-        let rt = refresh_token.clone();
-        let refreshed =
-            spawn_blocking_tracked(move || qontinui_runner_lib::cognito::refresh_tokens(&rt)).await;
-        match refreshed {
-            Ok(Ok(resp)) => {
-                let expires_at = chrono::Utc::now().timestamp() + resp.expires_in;
-                // Cognito omits refresh_token on the refresh grant — keep the
-                // existing one.
-                let new_refresh = resp.refresh_token.unwrap_or(refresh_token);
-                if let Err(e) = auth_manager.store_oauth_tokens(
-                    &resp.access_token,
-                    &resp.id_token,
-                    &new_refresh,
-                    expires_at,
-                ) {
-                    warn!("device_jwt_refresher: persist refreshed Cognito tokens failed: {e}");
-                } else {
-                    info!("device_jwt_refresher: Cognito access token refreshed");
-                }
-                return (Some(resp.access_token), RefreshClass::Ok);
+        match qontinui_runner_lib::cognito::refresh_tokens(&refresh_token) {
+            Ok(resp) => {
+                return persist_cognito_refresh(auth_manager, &refresh_token, resp);
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 // Classify: a dead refresh token is terminal-headless; anything
                 // else is retryable. We still fall through with the stored
                 // token (REPLACE-not-REVOKE).
@@ -6786,19 +8310,42 @@ pub(crate) async fn refresh_cognito_bearer(
                 };
                 return (auth_manager.get_oauth_access_token().ok(), class);
             }
-            Err(join_err) => {
-                // A spawn_blocking join failure is an internal/transient fault.
-                warn!("device_jwt_refresher: Cognito refresh task join failed: {join_err}");
-                return (
-                    auth_manager.get_oauth_access_token().ok(),
-                    RefreshClass::Transient,
-                );
-            }
         }
     }
 
     // Fresh enough — use whatever access token is stored.
     (auth_manager.get_oauth_access_token().ok(), RefreshClass::Ok)
+}
+
+/// Store the session a grant for `presented` returned, unless that session was
+/// signed out or replaced during the request: then the grant's tokens are
+/// dropped, and the caller gets whatever session is stored now.
+fn persist_cognito_refresh(
+    auth_manager: &crate::auth::AuthManager,
+    presented: &str,
+    resp: qontinui_runner_lib::cognito::CognitoTokenResponse,
+) -> (Option<String>, RefreshClass) {
+    let expires_at = chrono::Utc::now().timestamp() + resp.expires_in;
+    // Cognito omits refresh_token on the refresh grant — keep the existing one.
+    let new_refresh = resp.refresh_token.as_deref().unwrap_or(presented);
+    match auth_manager.store_oauth_tokens_if_unchanged(
+        presented,
+        &resp.access_token,
+        &resp.id_token,
+        new_refresh,
+        expires_at,
+    ) {
+        Ok(true) => info!("device_jwt_refresher: Cognito access token refreshed"),
+        Ok(false) => {
+            info!("device_jwt_refresher: Cognito refresh NOT stored — {CREDENTIALS_CHANGED}");
+            return match auth_manager.get_oauth_access_token() {
+                Ok(stored) => (Some(stored), RefreshClass::Ok),
+                Err(_) => (None, RefreshClass::NoSession),
+            };
+        }
+        Err(e) => warn!("device_jwt_refresher: persist refreshed Cognito tokens failed: {e}"),
+    }
+    (Some(resp.access_token), RefreshClass::Ok)
 }
 
 /// The qontinui-web backend base URL this refresher should talk to, plus the
@@ -7261,17 +8808,17 @@ async fn refresher_loop(
     mut shutdown_rx: watch::Receiver<bool>,
     mut kick_rx: watch::Receiver<u64>,
 ) {
-    // `Arc` so the eviction sweep's input read can move a handle onto the
-    // blocking pool; every `&auth_manager` below deref-coerces unchanged.
-    let auth_manager = std::sync::Arc::new(crate::auth::AuthManager::new());
+    let auth_manager = crate::auth::AuthManager::new();
     info!(
-        "Device-JWT refresher started (check interval = {}m, threshold = {}m)",
+        "Device-JWT refresher started (check interval = {}m, threshold = {}m, pass bound = {}s)",
         REFRESH_CHECK_INTERVAL.as_secs() / 60,
-        crate::auth::REFRESH_BEFORE_EXPIRY_SECS / 60
+        crate::auth::REFRESH_BEFORE_EXPIRY_SECS / 60,
+        PASS_BOUND.as_secs()
     );
 
     // Phase 2: carries the transient-failure backoff + the credential-dark
-    // notify-once dedup across iterations.
+    // notify-once dedup across iterations. A pass borrows it, so what an
+    // abandoned pass already recorded here is kept.
     let mut backoff = RefreshBackoff::default();
     // Consecutive blocking-pool read failures, for the skipped-pass warning's
     // bounded re-announcement (`should_warn_sweep_join_failure`). Reset on a
@@ -7283,590 +8830,736 @@ async fn refresher_loop(
             info!("Device-JWT refresher shutting down");
             return;
         }
-        // D5: every kick numbered at or below this was issued before this pass
-        // read any state, so this pass answers it.
-        begin_pass();
-
-        // Heal a vanished `paired_user.json` from valid per-tenant slots
-        // BEFORE anything below reads it, so the tier (`device_is_paired`),
-        // the sweep inputs and the Pair arm's `user_id` read all see the
-        // rewritten file instead of idling "not paired yet".
-        heal_vanished_binding_store().await;
-
-        // Snapshot settings + needs-refresh decision once per iteration.
-        let settings_snapshot = settings::load_settings();
-        let needs_refresh_result = auth_manager.device_jwt_needs_refresh();
-        let needs_refresh = match needs_refresh_result {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("device_jwt_refresher: device_jwt_needs_refresh failed: {e}");
-                // Sleep before retrying to avoid a hot-loop on persistent error.
-                if wait_with_signals(REFRESH_CHECK_INTERVAL, &mut shutdown_rx, &mut kick_rx).await {
-                    return;
-                }
-                continue;
-            }
-        };
-
-        let decision = next_action(settings_snapshot.tier, needs_refresh);
-
-        // Session-scoped multi-tenant Phase 8a (plan 2026-07-02, D4): the
-        // per-tenant device-JWT slot pass is the SHIPPED behavior (the
-        // Phase-1 `QONTINUI_MULTI_TENANT_JWT` flag is retired). Every slot
-        // self-refreshes with ITS OWN claim, independently of the legacy
-        // `access_token` slot's own staleness/decision below; the
-        // machine.json tenant-precedence chain (`resolve_pair_tenant_id`)
-        // only ever feeds the DEFAULT slot's Cognito pair path. Placed
-        // before the decision match so the Idle arm (legacy JWT fresh)
-        // still ticks the tenant slots each cadence/kick. Runners with no
-        // tenant slots (never paired post-8a) skip in one storage read.
-        // Every input the eviction sweep needs — the slot store,
-        // `paired_user.json` and `machine.json` — is read in ONE blocking-pool
-        // hop, then composed on this side. The pin, and the credential
-        // selector's verdict for it (read in the same hop), also feed the
-        // POSTURE (see [`PosturePinInputs`]): a pinned tenant the forwarder
-        // would refuse must be published under its own name, never skipped.
-        //
-        // The slot read is the UN-COLLAPSED one, because the sweep below is
-        // destructive: an unreadable store must not read as "no tenant slots"
-        // there. The BRANCH choice keeps its historical collapse — an
-        // unreadable store takes the legacy arm, which does its own tri-state
-        // `probe_access_token()` — so only the eviction's failure direction
-        // differs.
-        //
-        // A JOIN failure is not that case: nothing at all was read, so neither
-        // branch is honest — the legacy arm would publish a legacy-only posture
-        // over a multi-tenant box. Skip the whole pass and try again next
-        // cadence (or kick).
-        let auth_for_sweep = std::sync::Arc::clone(&auth_manager);
-        let sweep_inputs = match spawn_blocking_tracked(move || read_sweep_inputs(&auth_for_sweep))
-            .await
-        {
-            Ok(inputs) => {
-                sweep_join_failures = 0;
-                inputs
-            }
-            Err(join_err) => {
-                sweep_join_failures = sweep_join_failures.saturating_add(1);
-                if should_warn_sweep_join_failure(sweep_join_failures) {
-                    warn!(
-                        "device_jwt_refresher: credential-store read task failed \
-                         ({join_err}; {sweep_join_failures} consecutive) — skipping this \
-                         pass rather than deriving a posture from nothing"
-                    );
-                }
-                if wait_with_signals(REFRESH_CHECK_INTERVAL, &mut shutdown_rx, &mut kick_rx).await {
-                    return;
-                }
-                continue;
-            }
-        };
-        let has_tenant_slots = sweep_inputs
-            .tenant_slots
-            .as_ref()
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        let writable = writable_slot_keys_from(&sweep_inputs);
-        // D2's residual (Phase 3): the pass below walks the slots that EXIST,
-        // so a tenant bound with NO slot is structurally invisible to it.
-        // Composed here, from the SAME blocking-pool read, and published
-        // BEFORE the pass so the health snapshot it publishes carries this
-        // pass's answer.
-        let gap_report = binding_gaps_from(&sweep_inputs);
-        publish_binding_gaps(gap_report.clone());
-        // D3 (Phase 4, as revised by the route-around review, plus Phase 7):
-        // act on that report by seeding once per tenant per lapse through
-        // coord's per-binding door (`run_due_seeds` below — never pair-cli),
-        // then, if no slot appeared, ASKING the operator once. The ask is driven by the act-grade twin of the report (a
-        // sidecar inside BINDING_GAP_ASK_MAX_AGE_SECS), is persisted, and is
-        // read back by the UI through `get_binding_gap_asks`; the event below
-        // is only a nudge. A lapse that closes because a slot now exists
-        // resets that tenant's stale rejection streak.
-        let slots_now = sweep_inputs
-            .tenant_slots
-            .as_ref()
-            .ok()
-            .map(|v| v.as_slice());
-        let mt_device_id = std::env::var("QONTINUI_MACHINE_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_string())
-            .or_else(|| qontinui_runner_lib::pair::read_device_id_from_disk().ok());
-        let (coord_base, _coord_base_source) = crate::coord_mcp::coord_base_url_with_source();
-        // Phase 7: the seed arm needs a device id, a coord base and SOMETHING
-        // to present; the presenter's usability is re-checked at call time.
-        let seed_enabled = mt_device_id.is_some()
-            && !coord_base.is_empty()
-            && binding_gap_asks_permitted(sweep_inputs.legacy_slot_present, slots_now);
-        let gap_actions = ask_bound_tenant_gaps(
-            &ask_gaps_from(&sweep_inputs),
-            slots_now,
-            binding_gap_ask_account(
-                sweep_inputs.legacy_slot_present,
-                slots_now,
-                qontinui_runner_lib::pair::read_paired_user_id_from_disk(),
-            )
-            .as_deref(),
-            chrono::Utc::now().timestamp(),
-            seed_enabled,
+        // ONE outer bound per pass: a pass that wedges on an untimed await is
+        // abandoned and logged with its stage instead of eating the refresh
+        // window. Shutdown interrupts it too.
+        let stage = PassStageCell::default();
+        let pass = refresher_pass(
+            &api_state,
+            &auth_manager,
+            &mut backoff,
+            &mut sweep_join_failures,
+            &stage,
         );
-        settle_binding_gap_actions(Some(&api_state.app_handle), &gap_actions);
-        if let Some(did) = mt_device_id.as_deref() {
-            run_due_seeds(
-                &auth_manager,
-                &coord_base,
-                did,
-                &gap_actions,
-                binding_gap_ask_path().as_deref(),
-                chrono::Utc::now().timestamp(),
-            )
-            .await;
-        }
-        // Retire every upstream-verdict bucket this runner can no longer write
-        // (a re-pair or an unpair), BEFORE the posture is derived from what is
-        // left. Runs in BOTH branches because a re-pair can happen from either
-        // shape, and it is the IMPOSSIBILITY half of retiring an orphan's
-        // evidence — the half that replaced a guessed clock.
-        sweep_unwritable_upstream_buckets(writable);
-        if has_tenant_slots {
-            match mt_device_id {
-                Some(did) => {
-                    // The web-backend base, resolved exactly as the Cognito
-                    // pair path below resolves it — the device-machine-key
-                    // exchange lives there, and Phase 2's re-derive needs it.
-                    // Empty simply disables re-derivation for the pass.
-                    let (slot_web_base, _slot_web_arm) = resolve_pair_base(&settings_snapshot);
-                    let outcomes = refresh_tenant_slots(
-                        &auth_manager,
-                        &coord_base,
-                        &slot_web_base,
-                        &did,
-                        Some(&api_state.app_handle),
-                        sweep_inputs.posture_pin_inputs(),
-                    )
-                    .await;
-                    if !outcomes.is_empty() {
-                        let refreshed = outcomes
-                            .iter()
-                            .filter(|(_, o)| *o == TenantSlotOutcome::Refreshed)
-                            .count();
-                        info!(
-                            "device_jwt_refresher: multi-tenant slot pass — {refreshed}/{} \
-                             refreshed ({outcomes:?})",
-                            outcomes.len()
-                        );
-                    }
-                }
-                None => warn!(
-                    "device_jwt_refresher: tenant device-JWT slots present but no device_id \
-                     (QONTINUI_MACHINE_ID unset, machine.json unreadable) — skipping \
-                     tenant-slot pass"
-                ),
-            }
-        } else {
-            // No per-tenant slot exists on this runner, so the slot pass never
-            // runs and never publishes. The coord credential is then the
-            // LEGACY `access_token` slot, and a runner holding a dead one (or
-            // none at all) is exactly the silent case this posture exists to
-            // end — a never-paired runner must read `absent`, not UNKNOWN
-            // forever. Derived from the same pure ladder; no slot-pass outcome
-            // exists, so the derivation speaks from `exp` (read through the
-            // tri-state probe — see `derive_and_publish_legacy_posture`).
-            //
-            // The observation carries the `Pair` arm's last CONCLUDED verdict
-            // for the credential it holds (D3), so a dead slot whose recovery
-            // already ended needing a sign-in stays `unrefreshable` here rather
-            // than regressing to `expired` on every pass.
-            derive_and_publish_legacy_posture(
-                &auth_manager,
-                sweep_inputs.posture_pin_inputs(),
-                Some(&api_state.app_handle),
-            );
-        }
-
-        match decision {
-            Decision::IdleWrongTier => {
-                // Phase 1b: publish the credential-dark signal so coord's
-                // fleet `evaluate()` lights up a device-scoped alert. Best-
-                // effort — never blocks the idle wait below.
-                publish_coord_credential_status(
-                    &auth_manager,
-                    &coord_credential_health(decision, None),
-                )
-                .await;
-                // Phase 8a: with tenant slots held, a wrong-tier idle must
-                // NOT park indefinitely — the slot pass above only runs per
-                // loop iteration, so an unbounded block would starve slot
-                // refreshes until a kick that may never come. Bounded wait
-                // instead (kick/shutdown still wake early). Slot-less
-                // runners keep the historical block-until-kick behavior.
-                if let Some(wait) = idle_wrong_tier_wait(has_tenant_slots) {
-                    if wait_with_signals(wait, &mut shutdown_rx, &mut kick_rx).await {
-                        info!("Device-JWT refresher shutting down (was idle on non-Tier2)");
-                        return;
-                    }
-                    continue;
-                }
-                // Nothing to do until tier changes. Block on shutdown or
-                // kick (set_runner_tier kicks us on every transition).
-                note_pass_concluded();
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        info!("Device-JWT refresher shutting down (was idle on non-Tier2)");
-                        return;
-                    }
-                    _ = kick_rx.changed() => continue,
-                }
-            }
-            Decision::Idle => {
-                // Phase 1b: a fresh JWT → publish ok so any stale alert self-
-                // clears on coord's next firing-set reconcile.
-                publish_coord_credential_status(
-                    &auth_manager,
-                    &coord_credential_health(decision, None),
-                )
-                .await;
-                // JWT is fresh — sleep until next check or wake on kick.
-                if wait_with_signals(REFRESH_CHECK_INTERVAL, &mut shutdown_rx, &mut kick_rx).await {
-                    return;
-                }
-                continue;
-            }
-            Decision::Pair => {
-                // Phase 4a: PREFER a login-independent DEVICE self-refresh. When
-                // the runner still holds a currently-valid device-JWT, re-mint it
-                // by presenting that JWT to coord's
-                // `POST /devices/:id/refresh-token` (NO Cognito touched) — this
-                // keeps a continuously-running runner autonomous past the ~30-day
-                // Cognito refresh-token ceiling. Only when no valid device-JWT is
-                // held (expired/absent), OR coord doesn't support the route yet
-                // (404 → fall through, ordering-safe), do we run the Cognito
-                // pair-cli path below. device_id: env override first (multi-
-                // instance / test), else machine.json — same resolution as the
-                // status publisher.
-                let self_refresh_device_id = std::env::var("QONTINUI_MACHINE_ID")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().to_string())
-                    .or_else(|| qontinui_runner_lib::pair::read_device_id_from_disk().ok());
-                if let Some(did) = self_refresh_device_id {
-                    let (coord_base, _coord_base_source) =
-                        crate::coord_mcp::coord_base_url_with_source();
-                    if let Some(new_jwt) =
-                        try_device_self_refresh(&auth_manager, &coord_base, &did).await
-                    {
-                        info!(
-                            "device_jwt_refresher: device-JWT self-refreshed (len={}) \
-                             — Cognito path skipped this tick",
-                            new_jwt.len()
-                        );
-                        // Same downstream handling as a successful Cognito re-mint:
-                        // wake the relay so it reconnects with the new JWT, publish
-                        // healthy, reset backoff, and fall to the steady cadence.
-                        crate::mcp::backend_relay::commands::kick_cloud_relay().await;
-                        conclude_default_slot_recovery(
-                            &auth_manager,
-                            DefaultSlotRecovery::Refreshed,
-                            !has_tenant_slots,
-                            sweep_inputs.posture_pin_inputs(),
-                            Some(&api_state.app_handle),
-                        );
-                        publish_coord_credential_status(
-                            &auth_manager,
-                            &coord_credential_health(decision, Some(PairProgress::Healthy)),
-                        )
-                        .await;
-                        // A healthy tick: reset transient backoff + emit "resumed"
-                        // if we were previously credential-dark.
-                        let action = plan_refresh_wait(&mut backoff, RefreshClass::Ok);
-                        if action.notify_recovered {
-                            emit_credential_dark(&api_state.app_handle, false);
-                        }
-                        if wait_with_signals(action.wait, &mut shutdown_rx, &mut kick_rx).await {
-                            return;
-                        }
-                        continue;
-                    }
-                }
-
-                // The web backend's pair-cli endpoint gates on the user
-                // bearer (`Authorization: Bearer <user-token>`). Phase 5
-                // (unified-Cognito-identity): when the runner was signed in
-                // via Cognito, the bearer is the Cognito **access token** —
-                // refreshed first if it's stale (so the re-bind presents a
-                // valid user token). For legacy/local-login installs there's
-                // no Cognito session, so we fall back to the device-JWT slot
-                // bearer (the historical Phase-2 source) — unless that slot
-                // holds a device JWT whose `exp` has passed, which can never
-                // authorise pair-cli (D1, see [`pair_bearer_for`]).
-                // Phase 2: classify the Cognito refresh so we can back off on a
-                // transient blip and fire the credential-dark notification on a
-                // dead refresh token (`invalid_grant`) instead of silently
-                // stalling. `refresh_class` drives the wait + notification at
-                // each exit below.
-                let (cognito_bearer, refresh_class) =
-                    refresh_cognito_bearer(&auth_manager, false).await;
-                let bearer = pair_bearer_for(
-                    cognito_bearer,
-                    auth_manager.get_access_token().ok(),
-                    chrono::Utc::now().timestamp(),
-                );
-                if bearer == PairBearer::Nothing {
-                    warn!(
-                        "device_jwt_refresher: no Cognito session and access_token slot \
-                         empty — user must sign in to Qontinui before the refresher can pair"
-                    );
-                    // Phase 1b: credential-dark (not signed in).
-                    publish_coord_credential_status(
-                        &auth_manager,
-                        &coord_credential_health(decision, Some(PairProgress::BailNoBearer)),
-                    )
-                    .await;
-                    // D3/D4: this pass concluded with nothing to present. A
-                    // transient Cognito blip is still worth retrying.
-                    conclude_default_slot_recovery(
-                        &auth_manager,
-                        if refresh_class == RefreshClass::Transient {
-                            DefaultSlotRecovery::KeptExisting
-                        } else {
-                            DefaultSlotRecovery::NeedsSignIn
-                        },
-                        !has_tenant_slots,
-                        sweep_inputs.posture_pin_inputs(),
-                        Some(&api_state.app_handle),
-                    );
-                    // Phase 2: if the refresh token is dead
-                    // (`invalid_grant`) and we also have no device-JWT
-                    // bearer, fire the credential-dark notification +
-                    // back off per classification; otherwise (no session)
-                    // fall to the steady cadence.
-                    let action = plan_refresh_wait(&mut backoff, refresh_class);
-                    if action.notify_dark {
-                        emit_credential_dark(&api_state.app_handle, true);
-                    }
-                    if wait_with_signals(action.wait, &mut shutdown_rx, &mut kick_rx).await {
-                        return;
-                    }
-                    continue;
-                }
-                // The base a device JWT is MINTED against must be the base the
-                // relay DIALS, or the runner presents a credential to a backend
-                // that never issued it.
-                //
-                // `api_config` refuses a LOOPBACK persisted `backend_url` on a
-                // RELEASE build (see `api_config::resolve_api_base_url`), so on
-                // such a runner the relay dials the release default. Reading the
-                // persisted field raw here would leave this loop minting against
-                // `127.0.0.1:8000` while the relay talks to production — the
-                // prod/local device-JWT split the persisted rung was introduced
-                // to close (plan 2026-07-08), re-opened pointing the other way.
-                //
-                // So a refused value defers to `get_api_base_url()` — the one
-                // authority — rather than to a second copy of rung 4 here. The
-                // two can then not disagree by construction. A runner whose
-                // persisted value is honoured (every debug build, and every
-                // release build pointed at a real remote backend) takes the
-                // same path it always did.
-                let (pair_base, pair_base_arm) = resolve_pair_base(&settings_snapshot);
-                if pair_base.is_empty() {
-                    warn!("device_jwt_refresher: backend_url empty — cannot pair");
-                    if wait_with_signals(REFRESH_CHECK_INTERVAL, &mut shutdown_rx, &mut kick_rx)
-                        .await
-                    {
-                        return;
-                    }
-                    continue;
-                }
-
-                // Resolve device_id + user_id from disk. Phase 5 split:
-                // these reads live here (operator-facing files) so the
-                // factored `try_refresh_once` stays hermetic + testable.
-                let device_id = match qontinui_runner_lib::pair::read_device_id_from_disk() {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!(
-                            "device_jwt_refresher: machine.json unreadable: {e} \
-                             — run `qontinui_profile device init` to create it"
-                        );
-                        if wait_with_signals(REFRESH_CHECK_INTERVAL, &mut shutdown_rx, &mut kick_rx)
-                            .await
-                        {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-                let user_id = match qontinui_runner_lib::pair::read_paired_user_id_from_disk() {
-                    Some(u) => u,
-                    None => {
-                        // No paired-user record — and this tick's heal did
-                        // not rebuild one. Two different states reach here
-                        // (plan 2026-09-29-…-no-coord-credential Phase 3):
-                        // (a) no usable credential at all — a runner that has
-                        // not completed a pairing, the historical meaning;
-                        // (b) a usable per-tenant slot that the heal refused
-                        // to point a default binding at. Reporting (b) as (a)
-                        // was the 2026-09-28 "no coord credential" misreport.
-                        let progress = unpaired_bail_progress_from_cell();
-                        match &progress {
-                            PairProgress::BailNoDefaultBinding {
-                                usable_tenants,
-                                refusal,
-                            } => warn!(
-                                "device_jwt_refresher: paired_user.json names no default \
-                                 binding, but valid per-tenant coord credential(s) exist for \
-                                 {usable_tenants:?} — the self-heal refused ({refusal}); \
-                                 sign in to re-pair (refresher idling until kick)"
-                            ),
-                            _ => warn!(
-                                "device_jwt_refresher: paired_user.json missing — \
-                                 runner not paired yet (refresher idling until kick)"
-                            ),
-                        }
-                        // Phase 1b: not paired → credential-dark.
-                        publish_coord_credential_status(
-                            &auth_manager,
-                            &coord_credential_health(decision, Some(progress)),
-                        )
-                        .await;
-                        // D3/D4: nothing to re-mint until a pairing — a sign-in.
-                        conclude_default_slot_recovery(
-                            &auth_manager,
-                            DefaultSlotRecovery::NeedsSignIn,
-                            !has_tenant_slots,
-                            sweep_inputs.posture_pin_inputs(),
-                            Some(&api_state.app_handle),
-                        );
-                        if wait_with_signals(REFRESH_CHECK_INTERVAL, &mut shutdown_rx, &mut kick_rx)
-                            .await
-                        {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-
-                // D1: an expired device JWT is never a pair-cli bearer. Said
-                // ONCE per entry into this state, not every tick — on
-                // 2026-10-07 the old path logged a pair-cli 401 181 times in a
-                // day, which read as a backend fault rather than "sign in".
-                if matches!(bearer, PairBearer::DeadSlot(_)) {
-                    if !DEAD_SLOT_SKIP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        warn!(
-                            "device_jwt_refresher: no Cognito session and the device-JWT slot \
-                             holds an EXPIRED token — skipping pair-cli (an expired device JWT \
-                             cannot authorise it); only the device-machine-key exchange or a \
-                             sign-in can recover this runner's coord credential"
-                        );
-                    }
-                } else {
-                    DEAD_SLOT_SKIP_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
-                }
-
-                let machine_tenant = crate::session::tenant_pin::resolve_tenant_pin().pinned();
-                let dmk_device_id = std::env::var("QONTINUI_MACHINE_ID")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().to_string())
-                    .or_else(|| qontinui_runner_lib::pair::read_device_id_from_disk().ok());
-                // D3/D4/D5: attempt, record how this pass's recovery concluded,
-                // (on a legacy-slot runner) re-publish the posture from it NOW,
-                // and mark the pass concluded — so a kicked retry concludes with
-                // the banner showing ITS verdict. One function, so the order is
-                // pinned by `default_slot_recovery_tests`.
-                let attempt = run_pair_tick(
-                    &auth_manager,
-                    PairMintRequest {
-                        pair_base: &pair_base,
-                        pair_base_arm,
-                        bearer: &bearer,
-                        refresh_class,
-                        device_id: &device_id,
-                        user_id: &user_id,
-                        machine_tenant,
-                        dmk_device_id: dmk_device_id.as_deref(),
-                    },
-                    PassPosture {
-                        publish_legacy: !has_tenant_slots,
-                        pins: sweep_inputs.posture_pin_inputs(),
-                        app: Some(&api_state.app_handle),
-                    },
-                )
-                .await;
-                if let Some(RefreshOutcome::Replaced { new_jwt }) = &attempt.outcome {
-                    info!(
-                        "device_jwt_refresher: device-JWT refreshed (len={})",
-                        new_jwt.len()
-                    );
-                    // Wake the relay so it reconnects with the new JWT.
-                    crate::mcp::backend_relay::commands::kick_cloud_relay().await;
-                }
-                if let Some(new_jwt) = &attempt.dmk_jwt {
-                    info!(
-                        "device_jwt_refresher: device JWT recovered via \
-                         device-machine-key exchange (len={}) — self-refresh + \
-                         Cognito both failed this tick",
-                        new_jwt.len()
-                    );
-                    crate::mcp::backend_relay::commands::kick_cloud_relay().await;
-                    publish_coord_credential_status(
-                        &auth_manager,
-                        &coord_credential_health(decision, Some(PairProgress::Healthy)),
-                    )
-                    .await;
-                    let action = plan_refresh_wait(&mut backoff, RefreshClass::Ok);
-                    if action.notify_recovered {
-                        emit_credential_dark(&api_state.app_handle, false);
-                    }
-                    if wait_with_signals(action.wait, &mut shutdown_rx, &mut kick_rx).await {
-                        return;
-                    }
-                    continue;
-                }
-                let progress = attempt.progress;
-
-                publish_coord_credential_status(
-                    &auth_manager,
-                    &coord_credential_health(decision, Some(progress)),
-                )
-                .await;
-
-                // Phase 2: drive the wait + credential-dark notification off the
-                // Cognito-refresh classification. Transient → shortened backoff
-                // (autonomy self-recovers fast once connectivity returns); Hard
-                // (`invalid_grant`) → steady cadence + notify-once; Ok → steady
-                // cadence, emitting "resumed" if we were previously dark.
-                let action = plan_refresh_wait(&mut backoff, refresh_class);
-                if action.notify_dark {
-                    emit_credential_dark(&api_state.app_handle, true);
-                }
-                if action.notify_recovered {
-                    emit_credential_dark(&api_state.app_handle, false);
-                }
-                if wait_with_signals(action.wait, &mut shutdown_rx, &mut kick_rx).await {
-                    return;
-                }
-                continue;
-            }
+        let Some(result) = run_one_pass(PASS_BOUND, &stage, &mut shutdown_rx, pass).await else {
+            info!("Device-JWT refresher shutting down");
+            return;
+        };
+        let wait = wait_for_pass_result(result, &mut backoff, chrono::Utc::now().timestamp());
+        if wait_with_signals(wait, &mut shutdown_rx, &mut kick_rx).await {
+            info!("Device-JWT refresher shutting down");
+            return;
         }
     }
 }
 
-/// Sleep `dur`, but wake early on shutdown or kick. Returns `true` iff
-/// the loop should `return` (shutdown received).
+/// The tenant-slot stage of a pass: refresh every slot, log the pass, and fold
+/// the slots' kept-existing causes into the pass's retry hint.
 ///
-/// Every pass of `refresher_loop` ends here, so this is also where the pass is
-/// marked CONCLUDED for a kick-and-wait caller ([`note_pass_concluded`]).
+/// Phase 2 step 3 (plan 2026-10-09-…-only-refresh-window): those causes used to
+/// be discarded right here, so a slot inside its window that failed on transport
+/// waited a flat 300 s.
+///
+/// `state` is what the slots' refreshes carry from pass to pass
+/// ([`refresh_tenant_slots_with`]).
+pub(crate) async fn tenant_slot_stage(
+    auth_manager: &crate::auth::AuthManager,
+    coord_base: &str,
+    web_base: &str,
+    device_id: &str,
+    app: Option<&tauri::AppHandle>,
+    pins: PosturePinInputs,
+    state: &mut RefreshBackoff,
+) -> (Vec<(uuid::Uuid, TenantSlotOutcome)>, PassRetryHint) {
+    let outcomes = refresh_tenant_slots_with(
+        auth_manager,
+        coord_base,
+        web_base,
+        device_id,
+        app,
+        pins,
+        state,
+    )
+    .await;
+    let hint = pass_retry_hint(outcomes.iter().filter_map(|(_, o)| o.kept_existing_cause()));
+    if !outcomes.is_empty() {
+        let refreshed = outcomes
+            .iter()
+            .filter(|(_, o)| *o == TenantSlotOutcome::Refreshed)
+            .count();
+        info!(
+            "device_jwt_refresher: multi-tenant slot pass — {refreshed}/{} \
+             refreshed ({outcomes:?})",
+            outcomes.len()
+        );
+    }
+    (outcomes, hint)
+}
+
+/// The legacy arm's self-refresh, with its kept-existing cause folded into the
+/// hint the slot stage produced.
+pub(crate) async fn legacy_self_refresh_stage(
+    auth_manager: &crate::auth::AuthManager,
+    coord_base: &str,
+    device_id: &str,
+    hint: PassRetryHint,
+    limits: &mut CredentialLimits,
+) -> (SelfRefreshOutcome, PassRetryHint) {
+    let outcome = try_device_self_refresh_with(auth_manager, coord_base, device_id, limits).await;
+    let hint = outcome
+        .kept_existing_cause()
+        .map_or(hint, |cause| fold_retry_hint(hint, cause));
+    (outcome, hint)
+}
+
+/// The first thing a pass reads: which tier this runner is in, where it pairs,
+/// and whether the legacy credential is inside its refresh window.
+struct PassStart {
+    decision: Decision,
+    pair_base: String,
+    pair_base_arm: Option<crate::api_config::ApiBaseUrlArm>,
+}
+
+/// Blocking: settings, the backend ladder and the legacy slot's freshness.
+/// `Err` when the credential store could not say whether a refresh is due.
+fn read_pass_start(auth_manager: &crate::auth::AuthManager) -> anyhow::Result<PassStart> {
+    let settings = settings::load_settings();
+    let (pair_base, pair_base_arm) = resolve_pair_base(&settings);
+    Ok(PassStart {
+        decision: next_action(settings.tier, auth_manager.device_jwt_needs_refresh()?),
+        pair_base,
+        pair_base_arm,
+    })
+}
+
+/// The second thing a pass reads, in one hop: the eviction sweep's inputs, and
+/// who this device is to coord.
+struct PassIdentity {
+    sweep: SweepInputs,
+    device_id: Option<String>,
+    coord_base: String,
+    paired_user_id: Option<String>,
+    /// Where the binding-gap lapse record lives.
+    gap_ask_path: Option<std::path::PathBuf>,
+}
+
+/// Blocking: see [`PassIdentity`].
+fn read_pass_identity(auth_manager: &crate::auth::AuthManager) -> PassIdentity {
+    let (coord_base, _coord_base_source) = crate::coord_mcp::coord_base_url_with_source();
+    PassIdentity {
+        sweep: read_sweep_inputs(auth_manager),
+        device_id: local_device_id(),
+        coord_base,
+        paired_user_id: qontinui_runner_lib::pair::read_paired_user_id_from_disk(),
+        gap_ask_path: binding_gap_ask_path(),
+    }
+}
+
+/// ONE refresher pass: heal, read, the tenant-slot pass, then the legacy
+/// decision arm. Returns how long to wait before the next pass and the retry
+/// hint its refresh attempts produced; the loop ([`refresher_loop`]) owns the
+/// waiting, so a pass can be bounded ([`run_bounded_pass`]) without the bound
+/// ever cutting a sleep short.
+///
+/// `stage` is updated before every await that can stall, so an abandoned pass
+/// names where it was stuck.
+async fn refresher_pass(
+    api_state: &Arc<ApiState>,
+    auth_manager: &crate::auth::AuthManager,
+    backoff: &mut RefreshBackoff,
+    sweep_join_failures: &mut u32,
+    stage: &PassStageCell,
+) -> PassOutput {
+    let mut hint = PassRetryHint::None;
+    // Read here, after `run_one_pass` took the kick number this pass answers.
+    let explicit = EXPLICIT_KICK.swap(false, std::sync::atomic::Ordering::SeqCst);
+    backoff
+        .limits
+        .begin_pass(chrono::Utc::now().timestamp(), explicit);
+
+    // Heal a vanished `paired_user.json` from valid per-tenant slots
+    // BEFORE anything below reads it, so the tier (`device_is_paired`),
+    // the sweep inputs and the Pair arm's `user_id` read all see the
+    // rewritten file instead of idling "not paired yet".
+    stage.set(PassStage::HealBindingStore);
+    heal_vanished_binding_store().await;
+
+    // Snapshot settings + needs-refresh decision once per iteration, off the
+    // worker: both read files, and `device_jwt_needs_refresh` goes through
+    // `get_access_token`, which can fall back to the OS keychain.
+    stage.set(PassStage::ReadNeedsRefresh);
+    let mgr = auth_manager.clone();
+    let PassStart {
+        decision,
+        pair_base,
+        pair_base_arm,
+    } = match spawn_blocking_tracked(move || read_pass_start(&mgr)).await {
+        Ok(Ok(start)) => start,
+        Ok(Err(e)) => {
+            warn!("device_jwt_refresher: device_jwt_needs_refresh failed: {e}");
+            // Sleep before retrying to avoid a hot-loop on persistent error.
+            return PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint);
+        }
+        Err(e) => {
+            warn!(
+                "device_jwt_refresher: settings/needs-refresh read task failed ({e}) — \
+                 skipping this pass"
+            );
+            return PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint);
+        }
+    };
+
+    // Session-scoped multi-tenant Phase 8a (plan 2026-07-02, D4): the
+    // per-tenant device-JWT slot pass is the SHIPPED behavior (the
+    // Phase-1 `QONTINUI_MULTI_TENANT_JWT` flag is retired). Every slot
+    // self-refreshes with ITS OWN claim, independently of the legacy
+    // `access_token` slot's own staleness/decision below; the
+    // machine.json tenant-precedence chain (`resolve_pair_tenant_id`)
+    // only ever feeds the DEFAULT slot's Cognito pair path. Placed
+    // before the decision match so the Idle arm (legacy JWT fresh)
+    // still ticks the tenant slots each cadence/kick. Runners with no
+    // tenant slots (never paired post-8a) skip in one storage read.
+    // Every input the eviction sweep needs — the slot store,
+    // `paired_user.json` and `machine.json` — is read in ONE blocking-pool
+    // hop, then composed on this side. The pin, and the credential
+    // selector's verdict for it (read in the same hop), also feed the
+    // POSTURE (see [`PosturePinInputs`]): a pinned tenant the forwarder
+    // would refuse must be published under its own name, never skipped.
+    //
+    // The slot read is the UN-COLLAPSED one, because the sweep below is
+    // destructive: an unreadable store must not read as "no tenant slots"
+    // there. The BRANCH choice keeps its historical collapse — an
+    // unreadable store takes the legacy arm, which does its own tri-state
+    // `probe_access_token()` — so only the eviction's failure direction
+    // differs.
+    //
+    // A JOIN failure is not that case: nothing at all was read, so neither
+    // branch is honest — the legacy arm would publish a legacy-only posture
+    // over a multi-tenant box. Skip the whole pass and try again next
+    // cadence (or kick).
+    stage.set(PassStage::ReadSweepInputs);
+    let mgr = auth_manager.clone();
+    let PassIdentity {
+        sweep: sweep_inputs,
+        device_id: local_id,
+        coord_base,
+        paired_user_id,
+        gap_ask_path,
+    } = match spawn_blocking_tracked(move || read_pass_identity(&mgr)).await {
+        Ok(identity) => {
+            *sweep_join_failures = 0;
+            identity
+        }
+        Err(join_err) => {
+            *sweep_join_failures = sweep_join_failures.saturating_add(1);
+            if should_warn_sweep_join_failure(*sweep_join_failures) {
+                warn!(
+                    "device_jwt_refresher: credential-store read task failed \
+                     ({join_err}; {sweep_join_failures} consecutive) — skipping this \
+                     pass rather than deriving a posture from nothing"
+                );
+            }
+            return PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint);
+        }
+    };
+    let has_tenant_slots = sweep_inputs
+        .tenant_slots
+        .as_ref()
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let writable = writable_slot_keys_from(&sweep_inputs);
+    // D2's residual (Phase 3): the pass below walks the slots that EXIST,
+    // so a tenant bound with NO slot is structurally invisible to it.
+    // Composed here, from the SAME blocking-pool read, and published
+    // BEFORE the pass so the health snapshot it publishes carries this
+    // pass's answer.
+    stage.set(PassStage::BindingGaps);
+    publish_binding_gaps(binding_gaps_from(&sweep_inputs));
+    // D3 (Phase 4, as revised by the route-around review, plus Phase 7):
+    // act on that report by seeding once per tenant per lapse through
+    // coord's per-binding door (`run_due_seeds` below — never pair-cli),
+    // then, if no slot appeared, ASKING the operator once. The ask is driven
+    // by the act-grade twin of the report (a sidecar inside
+    // BINDING_GAP_ASK_MAX_AGE_SECS), is persisted, and is read back by the UI
+    // through `get_binding_gap_asks`; the emitted event is only a nudge. A
+    // lapse that closes because a slot now exists resets that tenant's stale
+    // rejection streak.
+    let slots_now = sweep_inputs.tenant_slots.as_ref().ok().cloned();
+    // Phase 7: the seed arm needs a device id, a coord base and SOMETHING
+    // to present; the presenter's usability is re-checked at call time.
+    let seed_enabled = local_id.is_some()
+        && !coord_base.is_empty()
+        && binding_gap_asks_permitted(sweep_inputs.legacy_slot_present, slots_now.as_deref());
+    let account = binding_gap_ask_account(
+        sweep_inputs.legacy_slot_present,
+        slots_now.as_deref(),
+        paired_user_id,
+    );
+    let ask_report = ask_gaps_from(&sweep_inputs);
+    let now = chrono::Utc::now().timestamp();
+    let unit = spawn_binding_gap_unit(
+        auth_manager,
+        Some(api_state.app_handle.clone()),
+        SeedTarget {
+            coord_base: coord_base.clone(),
+            device_id: local_id.clone(),
+            state_path: gap_ask_path,
+        },
+        now,
+        move || {
+            ask_bound_tenant_gaps(
+                &ask_report,
+                slots_now.as_deref(),
+                account.as_deref(),
+                now,
+                seed_enabled,
+            )
+        },
+    );
+    match unit {
+        Some(unit) => {
+            if let Err(e) = unit.await {
+                warn!("device_jwt_refresher: binding-gap task failed: {e}");
+            }
+        }
+        None => info!(
+            "device_jwt_refresher: an earlier pass's binding-gap work is still running — \
+             skipped this pass"
+        ),
+    }
+    // Retire every upstream-verdict bucket this runner can no longer write
+    // (a re-pair or an unpair), BEFORE the posture is derived from what is
+    // left. Runs in BOTH branches because a re-pair can happen from either
+    // shape, and it is the IMPOSSIBILITY half of retiring an orphan's
+    // evidence — the half that replaced a guessed clock.
+    sweep_unwritable_upstream_buckets(writable);
+    if has_tenant_slots {
+        match local_id.as_deref() {
+            Some(did) => {
+                stage.set(PassStage::TenantSlotPass);
+                // `pair_base` is resolved exactly as the Cognito pair path
+                // below resolves it — the device-machine-key exchange lives
+                // there, and Phase 2's re-derive needs it. Empty simply
+                // disables re-derivation for the pass.
+                let (_, slot_hint) = tenant_slot_stage(
+                    auth_manager,
+                    &coord_base,
+                    &pair_base,
+                    did,
+                    Some(&api_state.app_handle),
+                    sweep_inputs.posture_pin_inputs(),
+                    backoff,
+                )
+                .await;
+                hint = slot_hint;
+            }
+            None => warn!(
+                "device_jwt_refresher: tenant device-JWT slots present but no device_id \
+                 (QONTINUI_MACHINE_ID unset, machine.json unreadable) — skipping \
+                 tenant-slot pass"
+            ),
+        }
+    } else {
+        // No per-tenant slot exists on this runner, so the slot pass never
+        // runs and never publishes. The coord credential is then the
+        // LEGACY `access_token` slot, and a runner holding a dead one (or
+        // none at all) is exactly the silent case this posture exists to
+        // end — a never-paired runner must read `absent`, not UNKNOWN
+        // forever. Derived from the same pure ladder; no slot-pass outcome
+        // exists, so the derivation speaks from `exp` (read through the
+        // tri-state probe — see [`read_legacy_slot`]).
+        //
+        // The observation carries the `Pair` arm's last CONCLUDED verdict
+        // for the credential it holds (D3), so a dead slot whose recovery
+        // already ended needing a sign-in stays `unrefreshable` here rather
+        // than regressing to `expired` on every pass.
+        stage.set(PassStage::LegacyPosture);
+        let mgr = auth_manager.clone();
+        match spawn_blocking_tracked(move || read_legacy_slot(&mgr)).await {
+            Ok(slot) => publish_legacy_slot(
+                slot,
+                sweep_inputs.posture_pin_inputs(),
+                Some(&api_state.app_handle),
+            ),
+            Err(e) => warn!("device_jwt_refresher: legacy slot read task failed ({e})"),
+        }
+    }
+
+    match decision {
+        Decision::IdleWrongTier => {
+            stage.set(PassStage::PublishStatus);
+            // Phase 1b: publish the credential-dark signal so coord's
+            // fleet `evaluate()` lights up a device-scoped alert. Best-
+            // effort — never blocks the idle wait below.
+            publish_coord_credential_status(auth_manager, &coord_credential_health(decision, None))
+                .await;
+            // Phase 8a: with tenant slots held, a wrong-tier idle must
+            // NOT park indefinitely — the slot pass above only runs per
+            // loop iteration, so an unbounded block would starve slot
+            // refreshes until a kick that may never come. Bounded wait
+            // instead (kick/shutdown still wake early). Slot-less
+            // runners keep the historical block-until-kick behavior.
+            if let Some(wait) = idle_wrong_tier_wait(has_tenant_slots) {
+                return PassOutput::new(PassEnd::Wait(wait), hint);
+            }
+            // Nothing to do until tier changes. Block on shutdown or
+            // kick (set_runner_tier kicks us on every transition).
+            PassOutput::new(PassEnd::UntilKick, hint)
+        }
+        Decision::Idle => {
+            stage.set(PassStage::PublishStatus);
+            // Phase 1b: a fresh JWT → publish ok so any stale alert self-
+            // clears on coord's next firing-set reconcile.
+            publish_coord_credential_status(auth_manager, &coord_credential_health(decision, None))
+                .await;
+            // JWT is fresh — sleep until next check or wake on kick.
+            PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint)
+        }
+        Decision::Pair => {
+            // Phase 4a: PREFER a login-independent DEVICE self-refresh. When
+            // the runner still holds a currently-valid device-JWT, re-mint it
+            // by presenting that JWT to coord's
+            // `POST /devices/:id/refresh-token` (NO Cognito touched) — this
+            // keeps a continuously-running runner autonomous past the ~30-day
+            // Cognito refresh-token ceiling. Only when no valid device-JWT is
+            // held (expired/absent), OR coord doesn't support the route yet
+            // (404 → fall through, ordering-safe), do we run the Cognito
+            // pair-cli path below. device_id: env override first (multi-
+            // instance / test), else machine.json — same resolution as the
+            // status publisher.
+            if let Some(did) = local_id.as_deref() {
+                stage.set(PassStage::SelfRefresh);
+                let (self_refresh, folded) = legacy_self_refresh_stage(
+                    auth_manager,
+                    &coord_base,
+                    did,
+                    hint,
+                    &mut backoff.limits,
+                )
+                .await;
+                hint = folded;
+                if let SelfRefreshOutcome::Refreshed(new_jwt) = self_refresh {
+                    info!(
+                        "device_jwt_refresher: device-JWT self-refreshed (len={}) \
+                         — Cognito path skipped this tick",
+                        new_jwt.len()
+                    );
+                    // Same downstream handling as a successful Cognito re-mint:
+                    // publish healthy, reset backoff, and fall to the steady
+                    // cadence. The relay was woken with the store
+                    // ([`persist_legacy_mint`]).
+                    stage.set(PassStage::ConcludeRecovery);
+                    conclude_default_slot_recovery(
+                        auth_manager,
+                        DefaultSlotRecovery::Refreshed,
+                        !has_tenant_slots,
+                        sweep_inputs.posture_pin_inputs(),
+                        Some(&api_state.app_handle),
+                    )
+                    .await;
+                    stage.set(PassStage::PublishStatus);
+                    publish_coord_credential_status(
+                        auth_manager,
+                        &coord_credential_health(decision, Some(PairProgress::Healthy)),
+                    )
+                    .await;
+                    // A healthy tick: reset transient backoff + emit "resumed"
+                    // if we were previously credential-dark.
+                    let action = plan_refresh_wait(backoff, RefreshClass::Ok);
+                    if action.notify_recovered {
+                        emit_credential_dark(&api_state.app_handle, false);
+                    }
+                    return PassOutput::new(PassEnd::Wait(action.wait), hint);
+                }
+            }
+
+            // The web backend's pair-cli endpoint gates on the user
+            // bearer (`Authorization: Bearer <user-token>`). Phase 5
+            // (unified-Cognito-identity): when the runner was signed in
+            // via Cognito, the bearer is the Cognito **access token** —
+            // refreshed first if it's stale (so the re-bind presents a
+            // valid user token). For legacy/local-login installs there's
+            // no Cognito session, so we fall back to the device-JWT slot
+            // bearer (the historical Phase-2 source) — unless that slot
+            // holds a device JWT whose `exp` has passed, which can never
+            // authorise pair-cli (D1, see [`pair_bearer_for`]).
+            // Phase 2: classify the Cognito refresh so we can back off on a
+            // transient blip and fire the credential-dark notification on a
+            // dead refresh token (`invalid_grant`) instead of silently
+            // stalling. `refresh_class` drives the wait + notification at
+            // each exit below.
+            //
+            // Composition with the KeptExisting backoff (plan 2026-10-09):
+            // a needs-sign-in or tenant-fault conclusion never produces a
+            // transient `KeptExistingCause` — `hint` is fed only by the slot
+            // pass and the self-refresh, and a self-refresh that refused a
+            // mismatched tenant is `Other`. So this arm's waits stay on
+            // `plan_refresh_wait`'s cadence unless a SLOT is in transient
+            // trouble.
+            stage.set(PassStage::CognitoRefresh);
+            let (cognito_bearer, refresh_class) = refresh_cognito_bearer(auth_manager, false).await;
+            // What the mint below is compared with when it is stored. Taken
+            // after the Cognito refresh, so a bearer the store no longer holds
+            // (a sign-out in between) can store nothing.
+            let (slot_token, held) = held_access_token_off_worker(auth_manager).await;
+            let held = held.presenting_cognito(cognito_bearer.as_deref());
+            let bearer =
+                pair_bearer_for(cognito_bearer, slot_token, chrono::Utc::now().timestamp());
+            if bearer == PairBearer::Nothing {
+                warn!(
+                    "device_jwt_refresher: no Cognito session and access_token slot \
+                     empty — user must sign in to Qontinui before the refresher can pair"
+                );
+                // Phase 1b: credential-dark (not signed in).
+                stage.set(PassStage::PublishStatus);
+                publish_coord_credential_status(
+                    auth_manager,
+                    &coord_credential_health(decision, Some(PairProgress::BailNoBearer)),
+                )
+                .await;
+                // D3/D4: this pass concluded with nothing to present. A
+                // transient Cognito blip is still worth retrying.
+                stage.set(PassStage::ConcludeRecovery);
+                conclude_default_slot_recovery(
+                    auth_manager,
+                    if refresh_class == RefreshClass::Transient {
+                        DefaultSlotRecovery::KeptExisting
+                    } else {
+                        DefaultSlotRecovery::NeedsSignIn
+                    },
+                    !has_tenant_slots,
+                    sweep_inputs.posture_pin_inputs(),
+                    Some(&api_state.app_handle),
+                )
+                .await;
+                // Phase 2: if the refresh token is dead
+                // (`invalid_grant`) and we also have no device-JWT
+                // bearer, fire the credential-dark notification +
+                // back off per classification; otherwise (no session)
+                // fall to the steady cadence.
+                let action = plan_refresh_wait(backoff, refresh_class);
+                if action.notify_dark {
+                    emit_credential_dark(&api_state.app_handle, true);
+                }
+                return PassOutput::new(PassEnd::Wait(action.wait), hint);
+            }
+            // The base a device JWT is MINTED against must be the base the
+            // relay DIALS, or the runner presents a credential to a backend
+            // that never issued it.
+            //
+            // `api_config` refuses a LOOPBACK persisted `backend_url` on a
+            // RELEASE build (see `api_config::resolve_api_base_url`), so on
+            // such a runner the relay dials the release default. Reading the
+            // persisted field raw here would leave this loop minting against
+            // `127.0.0.1:8000` while the relay talks to production — the
+            // prod/local device-JWT split the persisted rung was introduced
+            // to close (plan 2026-07-08), re-opened pointing the other way.
+            //
+            // So a refused value defers to `get_api_base_url()` — the one
+            // authority — rather than to a second copy of rung 4 here. The
+            // two can then not disagree by construction. A runner whose
+            // persisted value is honoured (every debug build, and every
+            // release build pointed at a real remote backend) takes the
+            // same path it always did.
+            // Resolved by [`read_pass_start`], from this pass's one settings read.
+            if pair_base.is_empty() {
+                warn!("device_jwt_refresher: backend_url empty — cannot pair");
+                return PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint);
+            }
+
+            // Resolve device_id + user_id from disk. Phase 5 split:
+            // these reads live here (operator-facing files) so the
+            // factored `try_refresh_once` stays hermetic + testable.
+            //
+            // Read again rather than reused from the top of the pass: the slot
+            // pass and the Cognito refresh sit in between, and a sign-in that
+            // landed meanwhile rewrote `paired_user.json`.
+            let read = spawn_blocking_tracked(|| {
+                (
+                    qontinui_runner_lib::pair::read_device_id_from_disk()
+                        .map_err(|e| e.to_string()),
+                    qontinui_runner_lib::pair::read_paired_user_id_from_disk(),
+                    crate::session::tenant_pin::resolve_tenant_pin().pinned(),
+                )
+            })
+            .await;
+            let (device_id, user_id, machine_tenant) = match read {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("device_jwt_refresher: pairing identity read task failed ({e})");
+                    return PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint);
+                }
+            };
+            let device_id = match device_id {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(
+                        "device_jwt_refresher: machine.json unreadable: {e} \
+                         — run `qontinui_profile device init` to create it"
+                    );
+                    return PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint);
+                }
+            };
+            let user_id = match user_id {
+                Some(u) => u,
+                None => {
+                    // No paired-user record — and this tick's heal did
+                    // not rebuild one. Two different states reach here
+                    // (plan 2026-09-29-…-no-coord-credential Phase 3):
+                    // (a) no usable credential at all — a runner that has
+                    // not completed a pairing, the historical meaning;
+                    // (b) a usable per-tenant slot that the heal refused
+                    // to point a default binding at. Reporting (b) as (a)
+                    // was the 2026-09-28 "no coord credential" misreport.
+                    let progress = unpaired_bail_progress_from_cell();
+                    match &progress {
+                        PairProgress::BailNoDefaultBinding {
+                            usable_tenants,
+                            refusal,
+                        } => warn!(
+                            "device_jwt_refresher: paired_user.json names no default \
+                             binding, but valid per-tenant coord credential(s) exist for \
+                             {usable_tenants:?} — the self-heal refused ({refusal}); \
+                             sign in to re-pair (refresher idling until kick)"
+                        ),
+                        _ => warn!(
+                            "device_jwt_refresher: paired_user.json missing — \
+                             runner not paired yet (refresher idling until kick)"
+                        ),
+                    }
+                    // Phase 1b: not paired → credential-dark.
+                    stage.set(PassStage::PublishStatus);
+                    publish_coord_credential_status(
+                        auth_manager,
+                        &coord_credential_health(decision, Some(progress)),
+                    )
+                    .await;
+                    // D3/D4: nothing to re-mint until a pairing — a sign-in.
+                    stage.set(PassStage::ConcludeRecovery);
+                    conclude_default_slot_recovery(
+                        auth_manager,
+                        DefaultSlotRecovery::NeedsSignIn,
+                        !has_tenant_slots,
+                        sweep_inputs.posture_pin_inputs(),
+                        Some(&api_state.app_handle),
+                    )
+                    .await;
+                    return PassOutput::new(PassEnd::Wait(REFRESH_CHECK_INTERVAL), hint);
+                }
+            };
+
+            // D1: an expired device JWT is never a pair-cli bearer. Said
+            // ONCE per entry into this state, not every tick — on
+            // 2026-10-07 the old path logged a pair-cli 401 181 times in a
+            // day, which read as a backend fault rather than "sign in".
+            if matches!(bearer, PairBearer::DeadSlot(_)) {
+                if !DEAD_SLOT_SKIP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    warn!(
+                        "device_jwt_refresher: no Cognito session and the device-JWT slot \
+                         holds an EXPIRED token — skipping pair-cli (an expired device JWT \
+                         cannot authorise it); only the device-machine-key exchange or a \
+                         sign-in can recover this runner's coord credential"
+                    );
+                }
+            } else {
+                DEAD_SLOT_SKIP_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            // D3/D4/D5: attempt, record how this pass's recovery concluded,
+            // (on a legacy-slot runner) re-publish the posture from it NOW,
+            // and mark the pass concluded — so a kicked retry concludes with
+            // the banner showing ITS verdict. One function, so the order is
+            // pinned by `default_slot_recovery_tests`.
+            stage.set(PassStage::PairCli);
+            let attempt = run_pair_tick(
+                auth_manager,
+                PairMintRequest {
+                    pair_base: &pair_base,
+                    pair_base_arm,
+                    bearer: &bearer,
+                    refresh_class,
+                    device_id: &device_id,
+                    user_id: &user_id,
+                    machine_tenant,
+                    held,
+                    dmk_device_id: local_id.as_deref(),
+                    stage: Some(stage),
+                },
+                PassPosture {
+                    publish_legacy: !has_tenant_slots,
+                    pins: sweep_inputs.posture_pin_inputs(),
+                    app: Some(&api_state.app_handle),
+                },
+            )
+            .await;
+            if let Some(RefreshOutcome::Replaced { new_jwt }) = &attempt.outcome {
+                info!(
+                    "device_jwt_refresher: device-JWT refreshed (len={})",
+                    new_jwt.len()
+                );
+            }
+            if let Some(new_jwt) = &attempt.dmk_jwt {
+                info!(
+                    "device_jwt_refresher: device JWT recovered via \
+                     device-machine-key exchange (len={}) — self-refresh + \
+                     Cognito both failed this tick",
+                    new_jwt.len()
+                );
+                stage.set(PassStage::PublishStatus);
+                publish_coord_credential_status(
+                    auth_manager,
+                    &coord_credential_health(decision, Some(PairProgress::Healthy)),
+                )
+                .await;
+                let action = plan_refresh_wait(backoff, RefreshClass::Ok);
+                if action.notify_recovered {
+                    emit_credential_dark(&api_state.app_handle, false);
+                }
+                return PassOutput::new(PassEnd::Wait(action.wait), hint);
+            }
+            let progress = attempt.progress;
+
+            stage.set(PassStage::PublishStatus);
+            publish_coord_credential_status(
+                auth_manager,
+                &coord_credential_health(decision, Some(progress)),
+            )
+            .await;
+
+            // Phase 2: drive the wait + credential-dark notification off the
+            // Cognito-refresh classification. Transient → shortened backoff
+            // (autonomy self-recovers fast once connectivity returns); Hard
+            // (`invalid_grant`) → steady cadence + notify-once; Ok → steady
+            // cadence, emitting "resumed" if we were previously dark.
+            let action = plan_refresh_wait(backoff, refresh_class);
+            if action.notify_dark {
+                emit_credential_dark(&api_state.app_handle, true);
+            }
+            if action.notify_recovered {
+                emit_credential_dark(&api_state.app_handle, false);
+            }
+            PassOutput::new(PassEnd::Wait(action.wait), hint)
+        }
+    }
+}
+
+/// Sleep `dur` (`None` = no timer), but wake early on shutdown or kick. Returns
+/// `true` iff the loop should `return` (shutdown received).
 async fn wait_with_signals(
-    dur: Duration,
+    dur: Option<Duration>,
     shutdown_rx: &mut watch::Receiver<bool>,
     kick_rx: &mut watch::Receiver<u64>,
 ) -> bool {
-    note_pass_concluded();
+    let timer = async {
+        match dur {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         _ = shutdown_rx.changed() => true,
         _ = kick_rx.changed() => false,
-        _ = tokio::time::sleep(dur) => false,
+        _ = timer => false,
     }
 }
 
@@ -7930,7 +9623,7 @@ pub mod commands {
     pub async fn kick_device_jwt_refresher_and_wait(timeout: Duration) -> KickOutcome {
         let seq = {
             let guard = get_holder().lock().await;
-            guard.as_ref().map(|state| state.kick())
+            guard.as_ref().map(|state| state.kick_explicit())
         };
         let concluded = match seq {
             Some(seq) => wait_for_pass_concluded(seq, timeout).await,
@@ -7961,6 +9654,27 @@ pub mod commands {
             })
         }
     }
+}
+
+/// A base URL whose listener ACCEPTS and immediately DROPS every connection, so
+/// a request to it fails at the transport layer with no HTTP status. Used
+/// instead of bind-0-then-drop, whose freed port another test can grab.
+///
+/// ONE listener (and one accept thread) for the whole test binary.
+#[cfg(test)]
+pub(crate) fn accept_and_drop_base() -> String {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                drop(conn);
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    })
+    .clone()
 }
 
 #[cfg(test)]
@@ -8535,6 +10249,9 @@ mod try_refresh_once_tests {
 
     #[tokio::test]
     async fn refresher_handles_coord_401_without_clearing_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // Setup: AuthManager holds a valid-shape (not-yet-expired) JWT.
         // Run: mock web backend returns 401 on pair-cli.
         // Assert: access_token slot STILL holds the original JWT (not
@@ -8551,7 +10268,17 @@ mod try_refresh_once_tests {
             r#"{"error":"token expired"}"#.to_string(),
         );
 
-        let outcome = try_refresh_once(&mgr, &base, &tok(), DID, UID, None, None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok(),
+            DID,
+            UID,
+            None,
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
         assert_eq!(
             outcome,
             RefreshOutcome::BearerRejected { status: 401 },
@@ -8572,6 +10299,9 @@ mod try_refresh_once_tests {
 
     #[tokio::test]
     async fn refresher_handles_coord_503_without_clearing_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // Same as 401 but with a 503 — coord overloaded / down. We
         // MUST NOT punish the runner by clearing its JWT for a
         // transient server error.
@@ -8584,7 +10314,17 @@ mod try_refresh_once_tests {
             r#"{"error":"coord overloaded"}"#.to_string(),
         );
 
-        let outcome = try_refresh_once(&mgr, &base, &tok(), DID, UID, None, None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok(),
+            DID,
+            UID,
+            None,
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
         assert_eq!(outcome, RefreshOutcome::KeptExisting);
 
         let still = mgr.get_access_token().expect("token still present");
@@ -8596,6 +10336,9 @@ mod try_refresh_once_tests {
 
     #[tokio::test]
     async fn refresher_handles_coord_200_replaces_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // Setup: AuthManager holds the OLD JWT.
         // Run: mock web backend returns canonical 200 with a NEW JWT.
         // Assert: outcome is Replaced with the NEW JWT, and the
@@ -8616,7 +10359,17 @@ mod try_refresh_once_tests {
 
         let (base, _cap, _shutdown) = spawn_mock(StatusCode::OK, body);
 
-        let outcome = try_refresh_once(&mgr, &base, &tok(), DID, UID, None, None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok(),
+            DID,
+            UID,
+            None,
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
         match outcome {
             RefreshOutcome::Replaced { new_jwt: got } => {
                 assert_eq!(got, new_jwt, "Replaced must carry the new JWT");
@@ -8641,6 +10394,9 @@ mod try_refresh_once_tests {
     /// fixes: the old behaviour stored whatever coord returned.
     #[tokio::test]
     async fn refresher_refuses_a_mismatched_tenant_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         let mgr = test_auth_manager("refuses_mismatched_tenant");
         let old_jwt = synth_jwt_with_tenant(
             chrono::Utc::now().timestamp() + 30 * 60,
@@ -8660,7 +10416,17 @@ mod try_refresh_once_tests {
         let body = serde_json::json!({ "token": wrong_tenant_jwt, "user_id": UID }).to_string();
         let (base, _cap, _shutdown) = spawn_mock(StatusCode::OK, body);
 
-        let outcome = try_refresh_once(&mgr, &base, &tok(), DID, UID, None, None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok(),
+            DID,
+            UID,
+            None,
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
         match outcome {
             RefreshOutcome::TenantMismatch { expected, returned } => {
                 assert_eq!(
@@ -8709,8 +10475,65 @@ mod try_refresh_once_tests {
         );
     }
 
+    /// Round-3 follow-up: `try_refresh_once` resolves the tenant from its
+    /// `outgoing_jwt` PARAMETER (read off the worker by its caller), never by
+    /// re-reading the store. The store holds a JWT with NO tenant claim; only
+    /// the parameter carries one — so a store read would bail KeptExisting.
+    #[tokio::test]
+    async fn try_refresh_once_takes_the_tenant_from_its_outgoing_jwt_parameter() {
+        let _serialised = super::posture_test_lock();
+        let mgr = test_auth_manager("outgoing_jwt_parameter_not_store");
+        mgr.store_tokens(&synth_jwt(chrono::Utc::now().timestamp() + 30 * 60), "")
+            .expect("store");
+        let param_tenant = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let outgoing =
+            synth_jwt_with_tenant(chrono::Utc::now().timestamp() + 30 * 60, param_tenant);
+
+        let new_jwt = synth_jwt(chrono::Utc::now().timestamp() + 4 * 60 * 60);
+        let body = serde_json::json!({
+            "token": new_jwt,
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "user_id":   "22222222-2222-4222-8222-222222222222",
+            "jti":       "33333333-3333-4333-8333-333333333333",
+            "exp":       chrono::Utc::now().timestamp() + 4 * 60 * 60,
+        })
+        .to_string();
+        let (base, cap, _shutdown) = spawn_mock(StatusCode::OK, body);
+
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok_no_tenant(),
+            DID,
+            UID,
+            None,
+            Some(outgoing.as_str()),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, RefreshOutcome::Replaced { .. }),
+            "the parameter's tenant must let the refresh proceed: {outcome:?}"
+        );
+        let sent = cap
+            .last_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("pair-cli received a request body");
+        let sent_json: serde_json::Value = serde_json::from_str(&sent).expect("JSON body");
+        assert_eq!(
+            sent_json.get("tenant_id").and_then(|v| v.as_str()),
+            Some(param_tenant),
+            "pair-cli must receive the tenant from the outgoing_jwt PARAMETER"
+        );
+    }
+
     #[tokio::test]
     async fn refresher_uses_outgoing_jwt_tenant_when_oauth_claim_absent() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // PROD BUG REGRESSION: the OAuth/runner bearer carries NO tenant_id
         // (the operator's Cognito token) but the OUTGOING device-JWT — the one
         // we're about to replace — still carries its own tenant_id claim. The
@@ -8739,7 +10562,17 @@ mod try_refresh_once_tests {
         .to_string();
         let (base, cap, _shutdown) = spawn_mock(StatusCode::OK, body);
 
-        let outcome = try_refresh_once(&mgr, &base, &tok_no_tenant(), DID, UID, None, None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok_no_tenant(),
+            DID,
+            UID,
+            None,
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
         match outcome {
             RefreshOutcome::Replaced { new_jwt: got } => {
                 assert_eq!(got, new_jwt, "Replaced must carry the new JWT");
@@ -8768,6 +10601,9 @@ mod try_refresh_once_tests {
 
     #[tokio::test]
     async fn refresher_keeps_existing_when_no_tenant_source_at_all() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // BEHAVIOR PRESERVED: OAuth bearer has no tenant claim, the persisted
         // device-JWT has no tenant claim, AND the caller-injected
         // `machine_tenant` is `None`. (`try_refresh_once` no longer reads
@@ -8786,7 +10622,17 @@ mod try_refresh_once_tests {
         let body = serde_json::json!({ "token": new_jwt }).to_string();
         let (base, cap, _shutdown) = spawn_mock(StatusCode::OK, body);
 
-        let outcome = try_refresh_once(&mgr, &base, &tok_no_tenant(), DID, UID, None, None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok_no_tenant(),
+            DID,
+            UID,
+            None,
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
 
         assert_eq!(
             outcome,
@@ -8807,6 +10653,9 @@ mod try_refresh_once_tests {
 
     #[tokio::test]
     async fn refresher_uses_machine_tenant_when_no_jwt_claims() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // Fallback 3: OAuth bearer + persisted device-JWT both lack a tenant
         // claim, but the caller-injected `machine_tenant`
         // (machine.json::active_tenant_id in prod) supplies one → the refresh
@@ -8829,8 +10678,17 @@ mod try_refresh_once_tests {
         let (base, cap, _shutdown) = spawn_mock(StatusCode::OK, body);
 
         let machine = uuid::Uuid::parse_str("cccccccc-cccc-4ccc-8ccc-cccccccccccc").unwrap();
-        let outcome =
-            try_refresh_once(&mgr, &base, &tok_no_tenant(), DID, UID, Some(machine), None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &tok_no_tenant(),
+            DID,
+            UID,
+            Some(machine),
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
 
         match outcome {
             RefreshOutcome::Replaced { new_jwt: got } => {
@@ -8976,6 +10834,9 @@ mod device_self_refresh_tests {
 
     #[tokio::test]
     async fn self_refresh_preferred_when_valid_device_jwt_held() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // A currently-valid (future-exp) device-JWT is held → self-refresh
         // re-mints from it (presenting it as the bearer), stores the new token,
         // and returns Some. The caller uses this to SKIP the Cognito path
@@ -8990,7 +10851,7 @@ mod device_self_refresh_tests {
 
         let got = try_device_self_refresh(&mgr, &base, DID).await;
         assert_eq!(
-            got.as_deref(),
+            got.token(),
             Some(new_jwt.as_str()),
             "self-refresh must return the new JWT"
         );
@@ -9012,6 +10873,9 @@ mod device_self_refresh_tests {
 
     #[tokio::test]
     async fn falls_back_to_cognito_when_device_jwt_expired() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // An already-expired device-JWT cannot self-refresh (coord would 401 the
         // bearer, and this IS the Cognito-recovery case). Return None WITHOUT
         // touching coord so the caller falls back to the Cognito path.
@@ -9025,7 +10889,10 @@ mod device_self_refresh_tests {
         );
 
         let got = try_device_self_refresh(&mgr, &base, DID).await;
-        assert!(got.is_none(), "expired JWT → None (Cognito fallback)");
+        assert!(
+            got == SelfRefreshOutcome::NotAttempted,
+            "expired JWT → NotAttempted (Cognito fallback)"
+        );
         assert_eq!(
             *cap.hits.lock().unwrap(),
             0,
@@ -9037,6 +10904,9 @@ mod device_self_refresh_tests {
 
     #[tokio::test]
     async fn falls_back_to_cognito_when_device_jwt_absent() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // No device-JWT held at all → None without hitting coord.
         let mgr = test_auth_manager("fallback_when_absent");
         let (base, cap, _shutdown) = spawn_mock(
@@ -9044,7 +10914,10 @@ mod device_self_refresh_tests {
             serde_json::json!({ "token": "x" }).to_string(),
         );
         let got = try_device_self_refresh(&mgr, &base, DID).await;
-        assert!(got.is_none(), "absent JWT → None (Cognito fallback)");
+        assert!(
+            got == SelfRefreshOutcome::NotAttempted,
+            "absent JWT → NotAttempted (Cognito fallback)"
+        );
         assert_eq!(
             *cap.hits.lock().unwrap(),
             0,
@@ -9058,6 +10931,9 @@ mod device_self_refresh_tests {
     /// caller falls back to Cognito exactly as any other self-refresh miss.
     #[tokio::test]
     async fn self_refresh_refuses_a_mismatched_tenant_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         let mgr = test_auth_manager("refuses_mismatched_tenant");
         let existing = synth_jwt_with_tenant(
             "11111111-2222-4333-8444-555555555561",
@@ -9073,7 +10949,10 @@ mod device_self_refresh_tests {
         let (base, cap, _shutdown) = spawn_mock(StatusCode::OK, body);
 
         let got = try_device_self_refresh(&mgr, &base, DID).await;
-        assert!(got.is_none(), "a mismatched tenant must be refused");
+        assert!(
+            got.kept_existing_cause() == Some(KeptExistingCause::Other),
+            "a mismatched tenant must be refused"
+        );
         assert_eq!(*cap.hits.lock().unwrap(), 1, "coord was still hit once");
         assert_eq!(
             mgr.get_access_token().unwrap(),
@@ -9084,6 +10963,9 @@ mod device_self_refresh_tests {
 
     #[tokio::test]
     async fn self_refresh_404_returns_none_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // ORDERING SAFETY + REPLACE-not-REVOKE: a coord that hasn't deployed the
         // route yet 404s → None (fall back to Cognito) and the existing JWT is
         // left UNTOUCHED. This is what lets the runner half ship before the coord
@@ -9098,7 +10980,10 @@ mod device_self_refresh_tests {
         );
 
         let got = try_device_self_refresh(&mgr, &base, DID).await;
-        assert!(got.is_none(), "404 → None (Cognito fallback)");
+        assert!(
+            got.kept_existing_cause() == Some(KeptExistingCause::Other),
+            "404 → KeptExisting {{ Other }} (Cognito fallback)"
+        );
         assert_eq!(
             *cap.hits.lock().unwrap(),
             1,
@@ -9111,8 +10996,101 @@ mod device_self_refresh_tests {
         );
     }
 
+    /// Phase 2 step 3: a 5xx is no longer an anonymous `None` — it is
+    /// `Upstream5xx`, which puts the next pass on the transient backoff.
+    #[tokio::test]
+    async fn self_refresh_5xx_is_typed_upstream_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
+        let mgr = test_auth_manager("resp_503_typed");
+        let existing = synth_jwt(chrono::Utc::now().timestamp() + 30 * 60);
+        mgr.store_tokens(&existing, "").expect("store");
+        let (base, cap, _shutdown) = spawn_mock(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":"down"}"#.to_string(),
+        );
+
+        let got = try_device_self_refresh(&mgr, &base, DID).await;
+        assert_eq!(
+            got.kept_existing_cause(),
+            Some(KeptExistingCause::Upstream5xx)
+        );
+        assert_eq!(*cap.hits.lock().unwrap(), 1);
+        assert_eq!(mgr.get_access_token().unwrap(), existing);
+    }
+
+    /// The pass's WIRED self-refresh stage ([`legacy_self_refresh_stage`]): a
+    /// 5xx folds into the hint the slot stage produced. Deleting the fold
+    /// fails this test.
+    #[tokio::test]
+    async fn the_self_refresh_stage_folds_its_cause_into_the_pass_hint() {
+        let _serialised = super::posture_test_lock();
+        let mgr = test_auth_manager("stage_folds_cause");
+        let existing = synth_jwt(chrono::Utc::now().timestamp() + 30 * 60);
+        mgr.store_tokens(&existing, "").expect("store");
+        let (base, cap, _shutdown) =
+            spawn_mock(StatusCode::BAD_GATEWAY, r#"{"error":"down"}"#.to_string());
+        let mut limits = CredentialLimits::default();
+        let (outcome, hint) =
+            legacy_self_refresh_stage(&mgr, &base, DID, PassRetryHint::None, &mut limits).await;
+        assert_eq!(
+            outcome.kept_existing_cause(),
+            Some(KeptExistingCause::Upstream5xx)
+        );
+        assert_eq!(hint, PassRetryHint::Transient);
+        assert_eq!(*cap.hits.lock().unwrap(), 1);
+        // A rate limit earlier in the pass holds for the credential it was
+        // about: this one is not presented, and the hint is handed on as it is.
+        let now = chrono::Utc::now().timestamp();
+        limits.note(
+            &existing,
+            KeptExistingCause::RateLimited {
+                retry_after: Some(Duration::from_secs(90)),
+                credential_exp: None,
+            },
+            now,
+        );
+        for hint_in in [PassRetryHint::None, PassRetryHint::Transient] {
+            let (outcome, hint) =
+                legacy_self_refresh_stage(&mgr, &base, DID, hint_in, &mut limits).await;
+            assert_eq!(
+                outcome,
+                SelfRefreshOutcome::SkippedRateLimited {
+                    not_before: now + 90
+                }
+            );
+            assert_eq!(outcome.kept_existing_cause(), None, "not a fresh failure");
+            assert_eq!(outcome.token(), None, "and not a refresh");
+            assert_eq!(hint, hint_in);
+        }
+        assert_eq!(*cap.hits.lock().unwrap(), 1, "no request while limited");
+    }
+
+    /// Coord unreachable: `Transport`, existing JWT untouched.
+    #[tokio::test]
+    async fn self_refresh_transport_failure_is_typed_transport() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
+        let mgr = test_auth_manager("transport_typed");
+        let existing = synth_jwt(chrono::Utc::now().timestamp() + 30 * 60);
+        mgr.store_tokens(&existing, "").expect("store");
+        let dead_base = accept_and_drop_base();
+
+        let got = try_device_self_refresh(&mgr, &dead_base, DID).await;
+        assert_eq!(
+            got.kept_existing_cause(),
+            Some(KeptExistingCause::Transport)
+        );
+        assert_eq!(mgr.get_access_token().unwrap(), existing);
+    }
+
     #[tokio::test]
     async fn self_refresh_401_returns_none_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // A 401 (stale/rejected bearer) → None + existing JWT preserved. The
         // caller falls back to Cognito; the runner is never punished by a cleared
         // slot for a single non-2xx.
@@ -9126,7 +11104,7 @@ mod device_self_refresh_tests {
         );
 
         let got = try_device_self_refresh(&mgr, &base, DID).await;
-        assert!(got.is_none());
+        assert_eq!(got.kept_existing_cause(), Some(KeptExistingCause::Other));
         assert_eq!(
             mgr.get_access_token().unwrap(),
             existing,
@@ -9213,7 +11191,8 @@ mod tenant_slot_refresh_tests {
         State(s): State<MockState>,
         Path(_device_id): Path<String>,
         h: HeaderMap,
-    ) -> (StatusCode, String) {
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
         let bearer = h
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -9229,15 +11208,19 @@ mod tenant_slot_refresh_tests {
             .find(|(b, _)| *b == bearer)
             .map(|(_, st)| *st);
         if let Some(code) = forced {
-            return (
-                StatusCode::from_u16(code).expect("valid status"),
-                r#"{"error":"forced"}"#.to_string(),
-            );
+            let status = StatusCode::from_u16(code).expect("valid status");
+            let body = r#"{"error":"forced"}"#.to_string();
+            // A forced 429 says how long to back off, as coord would.
+            if code == 429 {
+                return (status, [(axum::http::header::RETRY_AFTER, "42")], body).into_response();
+            }
+            return (status, body).into_response();
         }
         (
             StatusCode::OK,
             serde_json::json!({ "token": format!("{bearer}.refreshed") }).to_string(),
         )
+            .into_response()
     }
 
     struct MockCapture {
@@ -9302,7 +11285,7 @@ mod tenant_slot_refresh_tests {
     /// [`tenant_slot_health`] and the `CLEARED_*_TOTAL` counters are
     /// PROCESS-GLOBAL — one snapshot and two monotone counters shared by every
     /// test in this binary, which `cargo test` runs on parallel threads. Every
-    /// test that calls [`refresh_tenant_slots`] publishes into them, so any
+    /// test that calls [`refresh_tenant_slots_with`] publishes into them, so any
     /// assertion about them is racy unless the passes are serialised.
     ///
     /// Poisoning is recovered rather than propagated: one failing test must not
@@ -9445,7 +11428,12 @@ mod tenant_slot_refresh_tests {
         assert_eq!(
             outcomes,
             vec![
-                (ta, TenantSlotOutcome::KeptExisting),
+                (
+                    ta,
+                    TenantSlotOutcome::KeptExisting {
+                        cause: KeptExistingCause::Upstream5xx
+                    }
+                ),
                 (tb, TenantSlotOutcome::Refreshed)
             ],
             "A fails, B still refreshes — no abort"
@@ -9605,6 +11593,361 @@ mod tenant_slot_refresh_tests {
         assert_eq!(mgr.get_tenant_device_jwt(&ta).unwrap(), None);
     }
 
+    /// Phase 2 step 3: a 429 on a slot refresh is `RateLimited` carrying the
+    /// parsed `Retry-After`, never a clear and never a transient retry.
+    #[tokio::test]
+    async fn coord_429_is_rate_limited_with_retry_after_and_keeps_the_slot() {
+        let _serialised = health_lock();
+        let mgr = test_auth_manager("multi_slot_429_keeps");
+        let ta = tenant(0);
+        let now = chrono::Utc::now().timestamp();
+        let jwt = synth_jwt(now + 30 * 60, "rate-limited");
+        mgr.store_tenant_device_jwt(&ta, &jwt).expect("slot a");
+
+        let (base, _cap, _shutdown) = spawn_mock(vec![(jwt.clone(), 429)]);
+        let mut state = RefreshBackoff::default();
+        let (outcomes, hint) = tenant_slot_stage(
+            &mgr,
+            &base,
+            "",
+            DID,
+            None,
+            PosturePinInputs::UNPINNED,
+            &mut state,
+        )
+        .await;
+
+        let expected = KeptExistingCause::RateLimited {
+            retry_after: Some(Duration::from_secs(42)),
+            credential_exp: Some(now + 30 * 60),
+        };
+        assert_eq!(
+            outcomes,
+            vec![(ta, TenantSlotOutcome::KeptExisting { cause: expected })]
+        );
+        assert_eq!(
+            mgr.get_tenant_device_jwt(&ta).unwrap().as_deref(),
+            Some(jwt.as_str()),
+            "a 429 says nothing about the credential"
+        );
+        // And the credential waits it out rather than taking the 15 s retry.
+        assert_eq!(hint, PassRetryHint::None);
+        let not_before = state.limits.not_before(&jwt, now).expect("limited");
+        assert!(
+            (now + 42..now + 60).contains(&not_before),
+            "{}",
+            not_before - now
+        );
+        // The loop wakes for it, not at 15 s and not only at the 300 s cadence.
+        let wait = wait_after_pass(Some(REFRESH_CHECK_INTERVAL), hint, &mut state, now);
+        assert_eq!(wait, Some(Duration::from_secs((not_before - now) as u64)));
+    }
+
+    /// SHOULD-FIX (round 2): the pass judges a slot from its SNAPSHOT, then
+    /// clears it after other slots' network work — another writer can store a
+    /// fresh credential in between. The clear must compare-and-clear: the fresh
+    /// token survives, and nothing is counted or logged as a clear.
+    #[tokio::test]
+    async fn a_slot_replaced_after_the_snapshot_is_not_cleared() {
+        use std::sync::atomic::Ordering;
+        let _serialised = health_lock();
+        let mgr = test_auth_manager("clear_compare_and_clear");
+        let ta = tenant(0);
+        let now = chrono::Utc::now().timestamp();
+        let snapshot = synth_jwt(now - 60, "judged-dead");
+        mgr.store_tenant_device_jwt(&ta, &snapshot).expect("slot a");
+        // Another writer refreshes the slot after the pass took its snapshot.
+        let fresh = synth_jwt(now + 4 * 60 * 60, "fresh-from-sign-in");
+        mgr.store_tenant_device_jwt(&ta, &fresh).expect("fresh");
+        let before_exp = CLEARED_ON_EXPIRY_TOTAL.load(Ordering::Relaxed);
+        let before_rej = CLEARED_ON_REJECTION_TOTAL.load(Ordering::Relaxed);
+
+        for cause in [
+            SlotClearCause::DecodedExpiry,
+            SlotClearCause::CoordRejection,
+        ] {
+            let got = clear_and_rederive_tenant_slot(
+                &mgr,
+                &ta,
+                &snapshot,
+                "",
+                DID,
+                cause,
+                "test: judged from the snapshot",
+            )
+            .await;
+            assert_eq!(got.attempt, SlotClearAttempt::ChangedUnderUs, "{cause:?}");
+        }
+        assert_eq!(
+            mgr.get_tenant_device_jwt(&ta).unwrap().as_deref(),
+            Some(fresh.as_str()),
+            "the fresh credential must survive"
+        );
+        assert_eq!(CLEARED_ON_EXPIRY_TOTAL.load(Ordering::Relaxed), before_exp);
+        assert_eq!(
+            CLEARED_ON_REJECTION_TOTAL.load(Ordering::Relaxed),
+            before_rej
+        );
+
+        // And the pass maps it to a kept-existing, never a clear, and marks
+        // the slot for a re-read.
+        let mut changed = Vec::new();
+        let (o, ev) = settle_clear_attempt(
+            SlotClearAttempt::ChangedUnderUs,
+            "e".into(),
+            ta,
+            &mut changed,
+        );
+        assert_eq!(
+            o,
+            TenantSlotOutcome::KeptExisting {
+                cause: KeptExistingCause::Other
+            }
+        );
+        assert!(ev.contains("NOT cleared"), "{ev}");
+        assert_eq!(changed, vec![ta]);
+    }
+
+    /// Round-3 SHOULD-FIX, end to end through a real pass: slot B (PINNED, dead
+    /// in the snapshot, carrying a rejection streak) is replaced with a fresh
+    /// 4 h credential by another writer WHILE the pass is refreshing slot A.
+    /// The pass must not clear it, and its concluded posture must observe the
+    /// fresh value: `live`, never `absent`/`dark`, and no non-answering notify.
+    #[tokio::test]
+    async fn a_pinned_slot_replaced_under_the_pass_publishes_live() {
+        use crate::session::tenant_pin::TenantPin;
+        use axum::{extract::State as St, http::HeaderMap as Hm, routing::post as p};
+        let _serialised = health_lock();
+        reset_posture();
+        let mgr = test_auth_manager("pinned_slot_replaced_under_pass");
+        let (ta, tb) = (tenant(0), tenant(1));
+        let now = chrono::Utc::now().timestamp();
+        let jwt_a = synth_jwt(now + 30 * 60, "a-in-window");
+        let dead_b = synth_jwt(now - 60, "b-dead");
+        let fresh_b = synth_jwt(now + 4 * 60 * 60, "b-fresh");
+        mgr.store_tenant_device_jwt(&ta, &jwt_a).expect("slot a");
+        mgr.store_tenant_device_jwt(&tb, &dead_b).expect("slot b");
+        // Not a boot pass: a live posture is already published, so the only
+        // transitions recorded are this pass's.
+        let pins = PosturePinInputs {
+            machine_pin: TenantPin::Pinned(tb),
+            pin_served: slot_absent(),
+        };
+        let _ = derive_and_publish_posture(&[live_slot(tb, now)], PosturePinInputs::UNPINNED, now);
+        let transitions_before = recorded_posture_transitions().len();
+        // The pinned slot's dead snapshot carries a rejection streak, recorded
+        // AFTER the live seed so the seed itself is not dark.
+        for _ in 0..UPSTREAM_DARK_THRESHOLD {
+            note_coord_upstream_verdict(Some(tb), true, 401, br#"{"code":"token_expired"}"#);
+        }
+
+        // Coord mock: refreshing A is when "another writer" stores fresh B.
+        #[derive(Clone)]
+        struct Hook {
+            mgr: crate::auth::AuthManager,
+            tb: uuid::Uuid,
+            fresh_b: String,
+        }
+        async fn refresh(St(h): St<Hook>, hm: Hm) -> String {
+            h.mgr
+                .store_tenant_device_jwt(&h.tb, &h.fresh_b)
+                .expect("the other writer");
+            let bearer = hm
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap_or("")
+                .to_string();
+            serde_json::json!({ "token": format!("{bearer}.refreshed") }).to_string()
+        }
+        let hook = Hook {
+            mgr: mgr.clone(),
+            tb,
+            fresh_b: fresh_b.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let app = axum::Router::new()
+            .route("/devices/{device_id}/refresh-token", p(refresh))
+            .with_state(hook);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let outcomes = refresh_tenant_slots(&mgr, &base, "", DID, None, pins).await;
+        assert_eq!(
+            outcomes,
+            vec![
+                (ta, TenantSlotOutcome::Refreshed),
+                (
+                    tb,
+                    TenantSlotOutcome::KeptExisting {
+                        cause: KeptExistingCause::Other
+                    }
+                )
+            ]
+        );
+        assert_eq!(
+            mgr.get_tenant_device_jwt(&tb).unwrap().as_deref(),
+            Some(fresh_b.as_str()),
+            "the fresh credential survives the pass"
+        );
+        let published = coord_credential_posture().expect("published");
+        assert_eq!(
+            published.posture,
+            CoordCredentialPosture::Live,
+            "{published:?}"
+        );
+        let after = recorded_posture_transitions();
+        assert!(
+            after[transitions_before..]
+                .iter()
+                .all(|t| t.to.can_answer() && !transition_notifies(*t)),
+            "no non-answering transition and no notify: {:?}",
+            &after[transitions_before..]
+        );
+        reset_posture();
+    }
+
+    /// Nit (a): a 429 on one slot must not park the loop past a DIFFERENT
+    /// slot's expiry when that slot failed transiently in the same pass.
+    #[tokio::test]
+    async fn a_429_wait_is_bounded_by_a_transiently_failed_sibling_slot() {
+        let _serialised = health_lock();
+        let mgr = test_auth_manager("multi_slot_429_and_transient");
+        let (ta, tb) = (tenant(0), tenant(1));
+        let now = chrono::Utc::now().timestamp();
+        // A: rate-limited (Retry-After 42 s from the mock), 110 min left.
+        let jwt_a = synth_jwt(now + 110 * 60, "limited");
+        // B: coord answers 503, only 10 min left.
+        let jwt_b = synth_jwt(now + 10 * 60, "failing");
+        mgr.store_tenant_device_jwt(&ta, &jwt_a).expect("slot a");
+        mgr.store_tenant_device_jwt(&tb, &jwt_b).expect("slot b");
+        let (base, cap, _shutdown) = spawn_mock(vec![(jwt_a.clone(), 429), (jwt_b.clone(), 503)]);
+        let mut state = RefreshBackoff::default();
+        for pass in 0..2 {
+            let (_, hint) = tenant_slot_stage(
+                &mgr,
+                &base,
+                "",
+                DID,
+                None,
+                PosturePinInputs::UNPINNED,
+                &mut state,
+            )
+            .await;
+            assert_eq!(hint, PassRetryHint::Transient, "pass {pass}");
+        }
+        let seen = |jwt: &String| {
+            let seen = cap.bearers_seen.lock().unwrap();
+            seen.iter().filter(|b| *b == jwt).count()
+        };
+        assert_eq!(seen(&jwt_a), 1, "A is held back until its own time");
+        assert_eq!(seen(&jwt_b), 2, "B is tried in every pass");
+        // With a long Retry-After on A, B is still retried on the transient
+        // backoff, long before B expires.
+        state.limits = CredentialLimits::default();
+        state.limits.note(
+            &jwt_a,
+            KeptExistingCause::RateLimited {
+                retry_after: Some(Duration::from_secs(3600)),
+                credential_exp: Some(now + 110 * 60),
+            },
+            now,
+        );
+        let w = wait_after_pass(None, PassRetryHint::Transient, &mut state, now).unwrap();
+        assert_eq!(w, TRANSIENT_BACKOFF_MIN);
+    }
+
+    /// The pass's WIRED slot stage ([`tenant_slot_stage`], what `refresher_pass`
+    /// calls): coord down while the slot is inside its window -> the stage hands
+    /// back a `Transient` hint, and the next wake is on the transient backoff,
+    /// not 300 s. Deleting the hint fold inside the stage fails this test.
+    #[tokio::test]
+    async fn the_slot_stage_returns_a_transient_hint_for_a_slot_failing_on_transport_in_window() {
+        let _serialised = health_lock();
+        let mgr = test_auth_manager("multi_slot_transport_backoff");
+        let ta = tenant(0);
+        let now = chrono::Utc::now().timestamp();
+        // 100 minutes left: inside the TTL/2 window, OUTSIDE the old TTL/3 one.
+        let jwt = synth_jwt(now + 100 * 60, "outage-in-window");
+        mgr.store_tenant_device_jwt(&ta, &jwt).expect("slot a");
+        let dead_base = accept_and_drop_base();
+        let mut state = RefreshBackoff::default();
+        let (outcomes, hint) = tenant_slot_stage(
+            &mgr,
+            &dead_base,
+            "",
+            DID,
+            None,
+            PosturePinInputs::UNPINNED,
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            outcomes,
+            vec![(
+                ta,
+                TenantSlotOutcome::KeptExisting {
+                    cause: KeptExistingCause::Transport
+                }
+            )]
+        );
+        assert_eq!(hint, PassRetryHint::Transient);
+        let wait =
+            wait_after_pass(Some(REFRESH_CHECK_INTERVAL), hint, &mut state, now).expect("a wait");
+        assert_eq!(wait, TRANSIENT_BACKOFF_MIN);
+    }
+
+    /// Review item 1: a pass dropped at the clear's await (what PASS_BOUND does
+    /// to a wedged pass) still completes the clear AND its bookkeeping — the
+    /// counter, the forensics row, the CLEARED warning. Before the clear ran as
+    /// its own task, the blocking write finished but everything after the await
+    /// was dropped, so a slot vanished with no forensic trace.
+    #[tokio::test]
+    async fn a_clear_whose_pass_is_dropped_still_counts_and_logs_the_clear() {
+        use std::sync::atomic::Ordering;
+        let _serialised = health_lock();
+        let mgr = test_auth_manager("clear_cancel_safe");
+        let ta = tenant(0);
+        let now = chrono::Utc::now().timestamp();
+        mgr.store_tenant_device_jwt(&ta, &synth_jwt(now - 60, "dead"))
+            .expect("slot a");
+        let before = CLEARED_ON_EXPIRY_TOTAL.load(Ordering::Relaxed);
+        // (`synth_jwt` is deterministic, so `dead` below is byte-identical to
+        // the stored value — the compare-and-clear matches.)
+
+        // Poll exactly once, then drop: the clear's write is now on the
+        // blocking pool and the caller is gone.
+        let dead = synth_jwt(now - 60, "dead");
+        let fut = clear_and_rederive_tenant_slot(
+            &mgr,
+            &ta,
+            &dead,
+            "",
+            DID,
+            SlotClearCause::DecodedExpiry,
+            "test: decoded exp in the past",
+        );
+        assert!(
+            futures_util::FutureExt::now_or_never(fut).is_none(),
+            "the clear must still be in flight when its caller is dropped"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while CLEARED_ON_EXPIRY_TOTAL.load(Ordering::Relaxed) == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the clear's bookkeeping never ran after its caller was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(CLEARED_ON_EXPIRY_TOTAL.load(Ordering::Relaxed), before + 1);
+        assert_eq!(mgr.get_tenant_device_jwt(&ta).unwrap(), None);
+    }
+
     /// THE SAFEGUARD, half one: coord being UNWELL is not coord rejecting the
     /// credential. A 503 must leave the slot exactly as it found it — the same
     /// posture the legacy path already pins in
@@ -9622,7 +11965,15 @@ mod tenant_slot_refresh_tests {
         let outcomes =
             refresh_tenant_slots(&mgr, &base, "", DID, None, PosturePinInputs::UNPINNED).await;
 
-        assert_eq!(outcomes, vec![(ta, TenantSlotOutcome::KeptExisting)]);
+        assert_eq!(
+            outcomes,
+            vec![(
+                ta,
+                TenantSlotOutcome::KeptExisting {
+                    cause: KeptExistingCause::Upstream5xx
+                }
+            )]
+        );
         assert_eq!(
             mgr.get_tenant_device_jwt(&ta).unwrap().as_deref(),
             Some(jwt.as_str()),
@@ -9657,15 +12008,10 @@ mod tenant_slot_refresh_tests {
         let jwt = synth_jwt(now + 30 * 60, "unreachable");
         mgr.store_tenant_device_jwt(&ta, &jwt).expect("slot a");
 
-        // A port with nothing bound: the connect fails at the transport layer,
+        // A listener that accepts and drops: the request fails at the transport layer,
         // with no HTTP status of any kind. `web_base` is deliberately the same
         // dead base, so even a stray re-derive attempt could not succeed.
-        let dead_base = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let port = l.local_addr().expect("addr").port();
-            drop(l);
-            format!("http://127.0.0.1:{port}")
-        };
+        let dead_base = accept_and_drop_base();
         let outcomes = refresh_tenant_slots(
             &mgr,
             &dead_base,
@@ -9678,7 +12024,12 @@ mod tenant_slot_refresh_tests {
 
         assert_eq!(
             outcomes,
-            vec![(ta, TenantSlotOutcome::KeptExisting)],
+            vec![(
+                ta,
+                TenantSlotOutcome::KeptExisting {
+                    cause: KeptExistingCause::Transport
+                }
+            )],
             "a transport error is UNKNOWN — it may never be read as a rejection"
         );
         assert_eq!(
@@ -9842,7 +12193,7 @@ mod tenant_slot_refresh_tests {
     // posture authority before its Phase 1 — never bend the test.
 
     /// The LEGACY branch's observation, built through the SAME constructor
-    /// `refresher_loop` uses when no tenant slot exists
+    /// `refresher_pass` uses when no tenant slot exists
     /// (`SlotObservation::observed(None, …)`), and derived through the same
     /// `derive_and_publish_posture` call.
     fn legacy_boot_publish(token: Option<&str>, now: i64) -> Option<PostureTransition> {
@@ -10138,12 +12489,7 @@ mod tenant_slot_refresh_tests {
         let jwt = synth_jwt(now + 30 * 60, "unreachable");
         mgr.store_tenant_device_jwt(&ta, &jwt).expect("slot a");
 
-        let dead_base = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let port = l.local_addr().expect("addr").port();
-            drop(l);
-            format!("http://127.0.0.1:{port}")
-        };
+        let dead_base = accept_and_drop_base();
         let outcomes = refresh_tenant_slots(
             &mgr,
             &dead_base,
@@ -10153,7 +12499,15 @@ mod tenant_slot_refresh_tests {
             PosturePinInputs::UNPINNED,
         )
         .await;
-        assert_eq!(outcomes, vec![(ta, TenantSlotOutcome::KeptExisting)]);
+        assert_eq!(
+            outcomes,
+            vec![(
+                ta,
+                TenantSlotOutcome::KeptExisting {
+                    cause: KeptExistingCause::Transport
+                }
+            )]
+        );
 
         let transitions = recorded_posture_transitions();
         assert_eq!(
@@ -10972,7 +13326,7 @@ mod tenant_slot_refresh_tests {
     ///   at `:1463`, which supplies `default_binding_tenant()`). So coord's
     ///   refusals file under key **`X`**.
     /// * POSTURE side: `list_tenant_device_jwt_tenants()` is empty, so the
-    ///   refresher takes its legacy branch (`refresher_loop`, the
+    ///   refresher takes its legacy branch (`refresher_pass`, the
     ///   `has_tenant_slots == false` arm) and publishes ONE observation with
     ///   `tenant_id: None` — which reads the DEFAULT bucket.
     ///
@@ -11730,7 +14084,9 @@ mod tenant_slot_refresh_tests {
             exp: Some(now - 60),
             present: true,
             unknown: false,
-            outcome: Some(TenantSlotOutcome::KeptExisting),
+            outcome: Some(TenantSlotOutcome::KeptExisting {
+                cause: KeptExistingCause::Other,
+            }),
             recovery: None,
         };
         let pins = PosturePinInputs {
@@ -13300,7 +15656,7 @@ mod tenant_slot_refresh_tests {
     }
 
     /// WIRING, pinned at the source like the re-pair scan above: every
-    /// production `store_tokens_expecting(` write in this file (the three
+    /// production `store_tokens_expecting_if_unchanged(` write in this file (the three
     /// legacy mints) is paired with a `retire_rejection_streaks_after_legacy_mint(`
     /// call, so a fourth mint path cannot be added without spending the
     /// evidence, and deleting a call while keeping the write fails here.
@@ -13312,6 +15668,9 @@ mod tenant_slot_refresh_tests {
     /// seam (`AuthManager::store_tokens_expecting`) instead of calling
     /// `store_tokens` directly — a STRICTER invariant than before, not a
     /// weaker one, and this scan must track wherever that seam moves to next.
+    /// It has moved to `store_tokens_expecting_if_unchanged`, which keeps the
+    /// tenant guard and also refuses a write over a sign-out; a write through
+    /// either older seam would skip that, so none may remain.
     #[test]
     #[expect(
         clippy::string_slice,
@@ -13331,7 +15690,12 @@ mod tenant_slot_refresh_tests {
             .map(|line| line.find("//").map_or(line, |i| &line[..i]))
             .collect::<Vec<_>>()
             .join("\n");
-        let writes = production.matches(".store_tokens_expecting(").count();
+        for older in [".store_tokens_expecting(", ".store_tokens("] {
+            assert_eq!(production.matches(older).count(), 0, "{older}");
+        }
+        let writes = production
+            .matches(".store_tokens_expecting_if_unchanged(")
+            .count();
         let retirements = production
             .matches("retire_rejection_streaks_after_legacy_mint(")
             .count()
@@ -13746,7 +16110,7 @@ mod tenant_slot_refresh_tests {
     /// silently undo a coord-side unbind (it also re-pointed
     /// `coord.devices.tenant_id` until qontinui-coord#3457). The only `pair-cli` call in this
     /// module is the pre-existing default-tenant refresh in
-    /// [`try_refresh_once`]; a second one is the removed Arm A coming back.
+    /// [`try_refresh_once_with`]; a second one is the removed Arm A coming back.
     /// Reverse only through the coord door the plan's Phase 6 specifies —
     /// coord finding `f2dce2cb-b7a8-473b-b1bf-f5631954427b`.
     #[test]
@@ -14778,7 +17142,7 @@ mod tenant_slot_refresh_tests {
         assert_eq!(default_binding_verdict(), slot_without_binding(false));
         // A heal that could not take the binding-store lock is Unknown too, and
         // the loop's bail decision (`unpaired_bail_progress_from_cell`, the
-        // function `refresher_loop` calls) reads the CELL, so it still says
+        // function `refresher_pass` calls) reads the CELL, so it still says
         // "credential held, no default binding" rather than "no coord
         // credential".
         use qontinui_runner_lib::pair::PairedUserHeal as H;
@@ -14815,7 +17179,7 @@ mod device_machine_key_exchange_tests {
     //!
     //! ORDERING NOTE: that the exchange is only ATTEMPTED after 4a self-refresh
     //! and the Cognito pair-cli path both fail is enforced structurally by its
-    //! placement in `refresher_loop`'s `Pair` arm (guarded by
+    //! placement in `refresher_pass`'s `Pair` arm (guarded by
     //! `progress != Healthy`, after `try_device_self_refresh` and
     //! `try_refresh_once`). These unit tests exercise the leaf function in the
     //! same style as `device_self_refresh_tests`.
@@ -14952,6 +17316,9 @@ mod device_machine_key_exchange_tests {
 
     #[tokio::test]
     async fn exchange_recovers_device_jwt_from_stored_dmk() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // The >30-day cold-start: the slot holds an EXPIRED device JWT (4a +
         // Cognito already failed), but a dmk_ is stored → the exchange mints a
         // fresh device JWT, stores it, and returns it. The dmk_ must ride the
@@ -14989,6 +17356,9 @@ mod device_machine_key_exchange_tests {
 
     #[tokio::test]
     async fn exchange_returns_none_when_no_dmk_stored() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // No dmk_ → the recovery path is unavailable: return None WITHOUT any
         // HTTP call, so the loop falls through to the credential-dark bail.
         let expired = synth_jwt(chrono::Utc::now().timestamp() - 60);
@@ -15012,6 +17382,9 @@ mod device_machine_key_exchange_tests {
 
     #[tokio::test]
     async fn exchange_403_returns_none_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // REPLACE-not-REVOKE: a revoked/expired/mismatched dmk_ → web 403 →
         // None and the existing JWT is left UNTOUCHED (never cleared).
         let existing = synth_jwt(chrono::Utc::now().timestamp() + 30 * 60);
@@ -15183,6 +17556,9 @@ mod device_machine_key_exchange_tests {
 
     #[tokio::test]
     async fn exchange_503_returns_none_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         // Web's COORD_ADMIN_SECRET unset (the deployment prerequisite) surfaces
         // as 503 → None, JWT preserved. A transient/config error never punishes
         // the runner by clearing its slot.
@@ -15211,6 +17587,9 @@ mod device_machine_key_exchange_tests {
     /// names: the dmk exchange used to call `store_tokens` unconditionally.
     #[tokio::test]
     async fn exchange_refuses_a_foreign_tenant_and_preserves_jwt() {
+        // The legacy mint paths retire the PROCESS-GLOBAL upstream rejection
+        // streaks; serialise with every test that asserts on them.
+        let _serialised = super::posture_test_lock();
         let expected = uuid::Uuid::parse_str("11111111-2222-4333-8444-555555555560").unwrap();
         let foreign = uuid::Uuid::parse_str("22222222-3333-4444-5555-666666666670").unwrap();
         let existing = synth_jwt(chrono::Utc::now().timestamp() - 60); // expired, cold-start
@@ -15242,6 +17621,842 @@ mod device_machine_key_exchange_tests {
             None,
             "the foreign tenant's slot must not be seeded either"
         );
+    }
+}
+
+#[cfg(test)]
+mod refresh_window_outage_tests {
+    //! Plan `2026-10-09-runner-credential-expires-when-coord-is-down-across-its-only-refresh-window`
+    //! Phase 2: the typed kept-existing cause driving the next wake, the outer
+    //! per-pass bound, the dedicated runtime, and the TTL/2 `Expiring` band.
+
+    use super::*;
+
+    const NOW: i64 = 1_900_000_000;
+
+    fn rl(secs: u64) -> KeptExistingCause {
+        KeptExistingCause::RateLimited {
+            retry_after: Some(Duration::from_secs(secs)),
+            credential_exp: None,
+        }
+    }
+
+    fn wait(base: Option<Duration>, hint: PassRetryHint) -> Option<Duration> {
+        wait_after_pass(base, hint, &mut RefreshBackoff::default(), NOW)
+    }
+
+    #[test]
+    fn status_and_retry_after_classify() {
+        assert_eq!(
+            kept_existing_cause_for_status(500, None, None),
+            KeptExistingCause::Upstream5xx
+        );
+        assert_eq!(
+            kept_existing_cause_for_status(503, None, None),
+            KeptExistingCause::Upstream5xx
+        );
+        assert_eq!(
+            kept_existing_cause_for_status(404, None, None),
+            KeptExistingCause::Other
+        );
+        assert_eq!(
+            kept_existing_cause_for_status(429, Some(" 90 "), Some(NOW + 600)),
+            KeptExistingCause::RateLimited {
+                retry_after: Some(Duration::from_secs(90)),
+                credential_exp: Some(NOW + 600),
+            }
+        );
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("-5")), None);
+        assert_eq!(parse_retry_after(Some("soon")), None);
+    }
+
+    /// The HTTP-date form of `Retry-After` (RFC 9110 §10.2.3) is honoured, and a
+    /// date already past is a zero wait.
+    #[test]
+    fn retry_after_http_date_is_honoured() {
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        let at = chrono::DateTime::parse_from_rfc2822(date)
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            parse_retry_after_at(Some(date), at - 90),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            parse_retry_after_at(Some(date), at + 30),
+            Some(Duration::ZERO)
+        );
+        // The two obsolete forms RFC 9110 still requires recipients to accept.
+        let imf = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let t = chrono::DateTime::parse_from_rfc2822(imf)
+            .unwrap()
+            .timestamp();
+        for obsolete in ["Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
+            assert_eq!(
+                parse_retry_after_at(Some(obsolete), t - 60),
+                Some(Duration::from_secs(60)),
+                "{obsolete}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_and_5xx_wake_on_the_transient_backoff() {
+        for cause in [KeptExistingCause::Transport, KeptExistingCause::Upstream5xx] {
+            let hint = pass_retry_hint([cause]);
+            assert_eq!(hint, PassRetryHint::Transient);
+            let w = wait(Some(REFRESH_CHECK_INTERVAL), hint).unwrap();
+            assert!(
+                w <= TRANSIENT_BACKOFF_MAX && w >= TRANSIENT_BACKOFF_MIN,
+                "{cause:?}: {w:?}"
+            );
+            assert!(w < REFRESH_CHECK_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn a_long_outage_climbs_the_ladder_and_pins_at_the_ceiling() {
+        let mut state = RefreshBackoff::default();
+        let waits: Vec<u64> = (0..6)
+            .map(|_| {
+                wait_after_pass(
+                    Some(REFRESH_CHECK_INTERVAL),
+                    PassRetryHint::Transient,
+                    &mut state,
+                    NOW,
+                )
+                .unwrap()
+                .as_secs()
+            })
+            .collect();
+        assert_eq!(waits, vec![15, 30, 60, 120, 120, 120]);
+        // Recovery resets the ladder.
+        assert_eq!(
+            wait_after_pass(
+                Some(REFRESH_CHECK_INTERVAL),
+                PassRetryHint::None,
+                &mut state,
+                NOW
+            ),
+            Some(REFRESH_CHECK_INTERVAL)
+        );
+        assert_eq!(
+            wait_after_pass(
+                Some(REFRESH_CHECK_INTERVAL),
+                PassRetryHint::Transient,
+                &mut state,
+                NOW
+            ),
+            Some(TRANSIENT_BACKOFF_MIN)
+        );
+    }
+
+    /// The ladder must survive the Cognito classifier resetting ITS counter on
+    /// every pass (a no-Cognito box reports `NoSession` each time).
+    #[test]
+    fn the_pass_ladder_is_independent_of_the_cognito_ladder() {
+        let mut state = RefreshBackoff::default();
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            let action = plan_refresh_wait(&mut state, RefreshClass::NoSession);
+            waits.push(
+                wait_after_pass(Some(action.wait), PassRetryHint::Transient, &mut state, NOW)
+                    .unwrap()
+                    .as_secs(),
+            );
+        }
+        assert_eq!(waits, vec![15, 30, 60]);
+    }
+
+    #[test]
+    fn a_transient_hint_never_lengthens_a_shorter_base() {
+        let mut state = RefreshBackoff {
+            consecutive_pass_transient: 10,
+            ..Default::default()
+        };
+        assert_eq!(
+            wait_after_pass(
+                Some(Duration::from_secs(20)),
+                PassRetryHint::Transient,
+                &mut state,
+                NOW
+            ),
+            Some(Duration::from_secs(20))
+        );
+        // A block-until-kick with a transient hint still retries.
+        assert_eq!(
+            wait(None, PassRetryHint::Transient),
+            Some(TRANSIENT_BACKOFF_MIN)
+        );
+    }
+
+    /// The loop's wait while the credentials in `limits` are held back.
+    fn wait_with(limits: &CredentialLimits, base: Option<Duration>) -> Option<Duration> {
+        let mut state = RefreshBackoff {
+            limits: limits.clone(),
+            ..Default::default()
+        };
+        wait_after_pass(base, PassRetryHint::None, &mut state, NOW)
+    }
+
+    /// The limit one 429 puts on a credential, in seconds from `NOW`.
+    fn held_for(cause: KeptExistingCause) -> i64 {
+        let mut limits = CredentialLimits::default();
+        limits.note("a.b.c", cause, NOW);
+        limits.not_before("a.b.c", NOW).expect("limited") - NOW
+    }
+
+    #[test]
+    fn rate_limited_honours_retry_after_and_never_takes_the_15s_retry() {
+        for ra in [20u64, 42, 300, 900] {
+            let mut limits = CredentialLimits::default();
+            limits.note("a.b.c", rl(ra), NOW);
+            let until = NOW + ra as i64;
+            assert_eq!(limits.not_before("a.b.c", until - 1), Some(until), "{ra}");
+            assert_eq!(limits.not_before("a.b.c", until), None, "{ra}");
+            // The loop wakes for it, but never later than its own cadence: a
+            // long limit on one credential delays nothing else.
+            assert_eq!(
+                wait_with(&limits, Some(REFRESH_CHECK_INTERVAL)),
+                Some(Duration::from_secs(ra).min(REFRESH_CHECK_INTERVAL)),
+                "{ra}"
+            );
+            // A pass that blocks until a kick is not woken by a limit.
+            assert_eq!(wait_with(&limits, None), None);
+        }
+        // No Retry-After: the steady cadence, not the transient floor.
+        assert_eq!(
+            held_for(KeptExistingCause::RateLimited {
+                retry_after: None,
+                credential_exp: None,
+            }),
+            REFRESH_CHECK_INTERVAL.as_secs() as i64
+        );
+        // A Retry-After under 15 s is waited as 15 s; a huge one is capped.
+        assert_eq!(held_for(rl(1)), TRANSIENT_BACKOFF_MIN.as_secs() as i64);
+        assert_eq!(
+            held_for(rl(10 * 24 * 3600)),
+            RATE_LIMIT_WAIT_CAP.as_secs() as i64
+        );
+    }
+
+    /// Review item 3: a long `Retry-After` never holds a credential back past
+    /// its own lifetime.
+    #[test]
+    fn a_rate_limited_wait_ends_before_the_credential_expires() {
+        let limited = |secs, exp| KeptExistingCause::RateLimited {
+            retry_after: Some(Duration::from_secs(secs)),
+            credential_exp: Some(exp),
+        };
+        let margin = RATE_LIMIT_EXPIRY_MARGIN.as_secs() as i64;
+        assert_eq!(
+            held_for(limited(3600, NOW + 25 * 60)),
+            25 * 60 - margin,
+            "tried again two minutes before it expires"
+        );
+        // A credential already inside the margin still gets one 15 s retry.
+        assert_eq!(
+            held_for(limited(3600, NOW + 30)),
+            TRANSIENT_BACKOFF_MIN.as_secs() as i64
+        );
+        // Several rate-limited credentials: each has its own time, and the
+        // EARLIEST one is what the loop wakes for.
+        let mut limits = CredentialLimits::default();
+        limits.note("a.b.c", limited(3600, NOW + 50 * 60), NOW);
+        limits.note("d.e.f", limited(3600, NOW + 5 * 60), NOW);
+        assert_eq!(limits.not_before("a.b.c", NOW), Some(NOW + 48 * 60));
+        assert_eq!(limits.not_before("d.e.f", NOW), Some(NOW + 3 * 60));
+        assert_eq!(
+            wait_with(&limits, Some(REFRESH_CHECK_INTERVAL)),
+            Some(Duration::from_secs(3 * 60))
+        );
+    }
+
+    /// For the credential it is about, a rate limit outranks a transient
+    /// failure elsewhere: the pass retries soon, and that credential is still
+    /// held back. And of several answers about one credential the longest holds.
+    #[test]
+    fn rate_limiting_outranks_transient_and_the_longest_retry_after_wins() {
+        for causes in [
+            [KeptExistingCause::Transport, rl(30)],
+            [rl(30), KeptExistingCause::Upstream5xx],
+        ] {
+            assert_eq!(pass_retry_hint(causes), PassRetryHint::Transient);
+            let mut limits = CredentialLimits::default();
+            for cause in causes {
+                limits.note("a.b.c", cause, NOW);
+            }
+            assert_eq!(limits.not_before("a.b.c", NOW), Some(NOW + 30));
+        }
+        let mut limits = CredentialLimits::default();
+        for secs in [30, 90, 60] {
+            limits.note("a.b.c", rl(secs), NOW);
+        }
+        assert_eq!(limits.not_before("a.b.c", NOW), Some(NOW + 90));
+        assert_eq!(pass_retry_hint([rl(30), rl(90)]), PassRetryHint::None);
+        assert_eq!(
+            pass_retry_hint([KeptExistingCause::Other, KeptExistingCause::Upstream5xx]),
+            PassRetryHint::Transient
+        );
+    }
+
+    /// Only an operator's request lifts a limit, and only one at least 15 s old.
+    /// A limit that is over, or that a clock set back left impossibly far ahead,
+    /// is dropped by any pass.
+    #[test]
+    fn only_an_explicit_kick_lifts_a_rate_limit_and_not_a_fresh_one() {
+        let _serialised = posture_test_lock();
+        let limited = |now: i64, explicit: bool| {
+            let mut limits = CredentialLimits::default();
+            limits.note("a.b.c", rl(600), NOW);
+            limits.begin_pass(now, explicit);
+            limits.not_before("a.b.c", now).is_some()
+        };
+        assert!(limited(NOW + 60, false), "an automatic kick keeps it");
+        assert!(!limited(NOW + 60, true), "the operator's kick lifts it");
+        assert!(limited(NOW + 14, true), "but not one that has just arrived");
+        assert!(!limited(NOW + 600, false), "it is over");
+        assert!(!limited(NOW - 7200, false), "the clock was set back");
+
+        // Which kick is which.
+        let (shutdown_tx, _shutdown) = watch::channel(false);
+        let (kick_tx, _kick) = watch::channel(0u64);
+        let state = RefresherState {
+            shutdown_tx,
+            kick_tx,
+            task_handle: Mutex::new(None),
+        };
+        let taken = || EXPLICIT_KICK.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = taken();
+        state.kick();
+        assert!(!taken());
+        state.kick_explicit();
+        assert!(taken());
+    }
+
+    #[test]
+    fn other_keeps_the_steady_cadence() {
+        let hint = pass_retry_hint([KeptExistingCause::Other]);
+        assert_eq!(hint, PassRetryHint::None);
+        assert_eq!(
+            wait(Some(REFRESH_CHECK_INTERVAL), hint),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(pass_retry_hint([]), PassRetryHint::None);
+    }
+
+    /// The bounding mechanism in isolation: `run_bounded_pass` abandons a
+    /// future that never answers within the bound and names the stage it was
+    /// in. (That the loop USES it, and what it does with the result, is
+    /// `the_loop_retries_an_abandoned_pass_on_the_transient_ceiling`.)
+    #[tokio::test]
+    async fn run_bounded_pass_abandons_a_pending_future_and_names_its_stage() {
+        let stage = PassStageCell::default();
+        let bound = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let got = run_bounded_pass(bound, &stage, async {
+            stage.set(PassStage::ReadSweepInputs);
+            stage.set(PassStage::SelfRefresh);
+            std::future::pending::<PassOutput>().await
+        })
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(got, Err(PassStage::SelfRefresh));
+        assert!(elapsed >= bound, "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "bounded: {elapsed:?}");
+        let msg = abandoned_pass_message(bound, PassStage::SelfRefresh);
+        assert!(msg.contains("`self-refresh`"), "{msg}");
+        assert!(msg.contains("ABANDONED"), "{msg}");
+    }
+
+    /// The loop's `match` on a pass result (`wait_for_pass_result`, which
+    /// `refresher_loop` calls): an abandoned pass retries on the transient
+    /// ceiling; a finished one gets its own wait with its hint applied.
+    #[test]
+    fn the_loop_retries_an_abandoned_pass_on_the_transient_ceiling() {
+        let mut state = RefreshBackoff::default();
+        assert_eq!(
+            wait_for_pass_result(Err(PassStage::PairCli), &mut state, NOW),
+            Some(TRANSIENT_BACKOFF_MAX)
+        );
+        assert_eq!(
+            wait_for_pass_result(
+                Ok(PassOutput::new(PassEnd::UntilKick, PassRetryHint::None)),
+                &mut state,
+                NOW
+            ),
+            None
+        );
+        assert_eq!(
+            wait_for_pass_result(
+                Ok(PassOutput::new(
+                    PassEnd::Wait(REFRESH_CHECK_INTERVAL),
+                    PassRetryHint::Transient
+                )),
+                &mut state,
+                NOW
+            ),
+            Some(TRANSIENT_BACKOFF_MIN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_finishes_inside_the_bound_is_returned_untouched() {
+        let stage = PassStageCell::default();
+        let out = PassOutput::new(PassEnd::UntilKick, PassRetryHint::Transient);
+        let got = run_bounded_pass(Duration::from_secs(5), &stage, async { out }).await;
+        assert_eq!(got, Ok(out));
+    }
+
+    /// Review fix: the recovery conclusion's store reads run OFF the
+    /// refresher's single worker — on another thread than the task awaiting it.
+    #[tokio::test]
+    async fn the_recovery_conclusion_reads_the_store_off_the_refresher_worker() {
+        let _serialised = posture_test_lock();
+        reset_coord_credential_posture_for_test();
+        let dir = crate::test_env::process_scratch_dir("qontinui_test_conclude_off_worker");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("conclude.enc");
+        let _ = std::fs::remove_file(&path);
+        let mgr = crate::auth::AuthManager::with_storage_no_keychain(
+            crate::secure_storage::SecureStorage::with_path(path).expect("storage"),
+        );
+        *CONCLUDE_READ_THREAD.lock().unwrap() = None;
+        // The runtime shape the refresher runs on: one named worker.
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+        let start = move || {
+            tokio::spawn(async move {
+                let worker = std::thread::current().id();
+                conclude_default_slot_recovery(
+                    &mgr,
+                    DefaultSlotRecovery::KeptExisting,
+                    false,
+                    PosturePinInputs::UNPINNED,
+                    None,
+                )
+                .await;
+                let first = *CONCLUDE_READ_THREAD.lock().unwrap();
+                *CONCLUDE_READ_THREAD.lock().unwrap() = None;
+                // And with the legacy publish: the probe is off the worker too,
+                // and the publish (on the async side) still lands.
+                conclude_default_slot_recovery(
+                    &mgr,
+                    DefaultSlotRecovery::NeedsSignIn,
+                    true,
+                    PosturePinInputs::UNPINNED,
+                    None,
+                )
+                .await;
+                assert!(first.is_some_and(|t| t != worker), "{first:?}");
+                assert!(
+                    coord_credential_posture().is_some(),
+                    "publish_legacy=true publishes the posture after the await"
+                );
+                let name = std::thread::current().name().map(str::to_string);
+                let _ = out_tx.send((worker, name));
+            })
+        };
+        spawn_on_isolated_runtime(
+            "djwt-conclude",
+            REFRESHER_RUNTIME_THREAD,
+            Duration::from_secs(30),
+            stop_rx,
+            start,
+        )
+        .await
+        .expect("the isolated runtime starts");
+        let (worker, name) = out_rx.await.expect("ran");
+        let _ = stop_tx.send(true);
+        assert_eq!(name.as_deref(), Some(REFRESHER_RUNTIME_THREAD));
+        let read_on = CONCLUDE_READ_THREAD.lock().unwrap().expect("the read ran");
+        assert_ne!(
+            read_on, worker,
+            "the store reads must not run on the refresher's worker"
+        );
+        reset_coord_credential_posture_for_test();
+    }
+
+    /// Review fix: the dmk exchange now lives in `attempt_pair_mint`, so the
+    /// stage cell must be threaded in to name it; `run_pair_tick` then tags
+    /// the recovery conclusion.
+    #[tokio::test]
+    async fn the_pair_tick_tags_the_machine_key_exchange_and_the_conclusion() {
+        let _serialised = posture_test_lock();
+        let dir = crate::test_env::process_scratch_dir("qontinui_test_pair_tick_stage");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("stage.enc");
+        let _ = std::fs::remove_file(&path);
+        let mgr = crate::auth::AuthManager::with_storage_no_keychain(
+            crate::secure_storage::SecureStorage::with_path(path).expect("storage"),
+        );
+        // No Cognito, an expired device JWT: pair-cli is skipped (D1), the
+        // dmk fallback runs (no key stored, so it returns at once).
+        let dead = PairBearer::DeadSlot("x.y.z".to_string());
+        let req = |stage| PairMintRequest {
+            pair_base: "http://127.0.0.1:9",
+            pair_base_arm: None,
+            bearer: &dead,
+            refresh_class: RefreshClass::NoSession,
+            device_id: "d",
+            user_id: "u",
+            machine_tenant: None,
+            held: mgr.credential_snapshot(),
+            dmk_device_id: Some("d"),
+            stage,
+        };
+        let stage = PassStageCell::default();
+        let _ = attempt_pair_mint(&mgr, req(Some(&stage))).await;
+        assert_eq!(stage.get(), PassStage::MachineKeyExchange);
+
+        let stage = PassStageCell::default();
+        let _ = run_pair_tick(
+            &mgr,
+            req(Some(&stage)),
+            PassPosture {
+                publish_legacy: false,
+                pins: PosturePinInputs::UNPINNED,
+                app: None,
+            },
+        )
+        .await;
+        assert_eq!(stage.get(), PassStage::ConcludeRecovery);
+        reset_coord_credential_posture_for_test();
+    }
+
+    /// An ABANDONED pass never answers the kick it was started for: the waiter
+    /// gets UNKNOWN at once, not the previous pass's posture as a success, and
+    /// not a wait that runs to its own timeout. The next pass, which finishes,
+    /// does answer.
+    #[tokio::test]
+    async fn an_abandoned_pass_answers_its_kick_with_unknown_and_at_once() {
+        let _serialised = posture_test_lock();
+        let (_stop, mut shutdown) = watch::channel(false);
+        let kick = || KICK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let long = Duration::from_secs(30);
+
+        let seq = kick();
+        let waiter = tokio::spawn(wait_for_pass_concluded(seq, long));
+        let stage = PassStageCell::default();
+        let started = std::time::Instant::now();
+        let got = run_one_pass(Duration::from_millis(50), &stage, &mut shutdown, async {
+            stage.set(PassStage::TenantSlotPass);
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(got, Some(Err(PassStage::TenantSlotPass)));
+        assert!(
+            !waiter.await.expect("waiter"),
+            "an abandoned pass must read UNKNOWN, never concluded"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the waiter must not hang until its own timeout: {:?}",
+            started.elapsed()
+        );
+
+        let seq = kick();
+        let got = run_one_pass(long, &stage, &mut shutdown, async {}).await;
+        assert_eq!(got, Some(Ok(())));
+        assert!(wait_for_pass_concluded(seq, long).await);
+    }
+
+    /// A pass that published its posture ([`note_pass_concluded`], as
+    /// [`run_pair_tick`] calls it) and was cut short AFTER that still answers.
+    #[tokio::test]
+    async fn a_pass_cut_short_after_it_concluded_still_answers_its_kick() {
+        let _serialised = posture_test_lock();
+        let (_stop, mut shutdown) = watch::channel(false);
+        let seq = KICK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let stage = PassStageCell::default();
+        let got = run_one_pass(Duration::from_millis(50), &stage, &mut shutdown, async {
+            note_pass_concluded();
+            stage.set(PassStage::PublishStatus);
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(got, Some(Err(PassStage::PublishStatus)));
+        assert!(wait_for_pass_concluded(seq, Duration::from_secs(5)).await);
+    }
+
+    /// `RefresherState::stop` joins the loop for 3 s, so a shutdown must end a
+    /// pass that is RUNNING, not wait for it to finish. Its kick reads UNKNOWN.
+    #[tokio::test]
+    async fn shutdown_interrupts_a_running_pass() {
+        let _serialised = posture_test_lock();
+        let (stop, mut shutdown) = watch::channel(false);
+        let seq = KICK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let stage = PassStageCell::default();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = stop.send(true);
+            // Keep the sender: a dropped one would end the pass by itself.
+            std::future::pending::<()>().await
+        });
+        let got = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_one_pass(
+                PASS_BOUND,
+                &stage,
+                &mut shutdown,
+                std::future::pending::<()>(),
+            ),
+        )
+        .await
+        .expect("shutdown must end the pass well inside stop()'s 3 s join");
+        assert_eq!(got, None);
+        assert!(!wait_for_pass_concluded(seq, Duration::from_secs(5)).await);
+    }
+
+    /// The source of the top-level function `name` in this file, comments
+    /// dropped, up to its closing brace in column 0.
+    fn production_fn(name: &str) -> String {
+        let src = include_str!("device_jwt_refresher.rs");
+        let at = src
+            .match_indices(&format!("fn {name}"))
+            .find(|(i, m)| {
+                let before = src.get(..*i).unwrap_or_default();
+                let line = before.rfind('\n').map_or(0, |n| n + 1);
+                let head = src.get(line..*i).unwrap_or_default();
+                matches!(head, "" | "async " | "pub(crate) " | "pub(crate) async ")
+                    && src
+                        .as_bytes()
+                        .get(i + m.len())
+                        .is_some_and(|b| b"(<".contains(b))
+            })
+            .unwrap_or_else(|| panic!("no top-level fn {name}"))
+            .0;
+        let body = src.get(at..).unwrap_or_default();
+        let end = body.find("\n}\n").expect("a closing brace in column 0");
+        body.get(..end)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `body` without the BODIES of the closures passed to a call that runs its
+    /// closure off the worker. Every other argument stays: it is evaluated on
+    /// the worker, before the call.
+    fn without_off_worker_calls(body: &str) -> String {
+        const MOVERS: [&str; 4] = [
+            "spawn_blocking_tracked(",
+            "store_write_off_runtime(",
+            "persist_legacy_mint(",
+            "spawn_binding_gap_unit(",
+        ];
+        /// Everything of `args` (a call's arguments and what follows them) that
+        /// the worker runs, and what follows the closing parenthesis.
+        fn worker_side(args: &str) -> (String, &str) {
+            let mut kept = String::new();
+            let mut depth = 0usize;
+            // 0 = outside a closure, 1 = in its parameters, 2 = in its body.
+            let mut closure = 0u8;
+            for (i, c) in args.char_indices() {
+                match c {
+                    '|' if closure == 0 && depth == 0 => closure = 1,
+                    '|' if closure == 1 => closure = 2,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' if depth == 0 => {
+                        return (kept, args.get(i..).unwrap_or_default());
+                    }
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if closure == 2 && depth == 0 => closure = 0,
+                    _ => {}
+                }
+                if closure == 0 {
+                    kept.push(c);
+                }
+            }
+            panic!("unbalanced parentheses");
+        }
+        let (mut out, mut rest) = (String::new(), body.to_string());
+        while let Some((at, mover)) = MOVERS
+            .iter()
+            .filter_map(|m| rest.find(m).map(|i| (i, m)))
+            .min()
+        {
+            let open = at + mover.len();
+            out.push_str(rest.get(..open).unwrap_or_default());
+            let (kept, after) = worker_side(rest.get(open..).unwrap_or_default());
+            // A mover inside another one's arguments is looked at in its turn.
+            rest = format!("{kept}{after}");
+        }
+        out.push_str(&rest);
+        out
+    }
+
+    /// [`PASS_BOUND`]'s rule, for every function a pass awaits: nothing that
+    /// reads or writes outside memory is called on the refresher's one worker,
+    /// where it would stop the very timer that bounds the pass.
+    #[test]
+    fn no_function_of_a_pass_touches_a_file_or_the_store_on_the_worker() {
+        const PASS_FNS: [&str; 26] = [
+            "refresher_pass",
+            "heal_vanished_binding_store",
+            "tenant_slot_stage",
+            "refresh_tenant_slots_with",
+            "refresh_one_tenant_slot",
+            "clear_slot_turn",
+            "settle_clear_attempt",
+            "settle_changed_slot",
+            "clear_and_rederive_tenant_slot",
+            "clear_and_rederive_tenant_slot_unit",
+            "legacy_self_refresh_stage",
+            "try_device_self_refresh_with",
+            "held_access_token_off_worker",
+            "persist_legacy_mint",
+            "refresh_cognito_bearer",
+            "attempt_pair_mint",
+            "try_refresh_once_with",
+            "exchange_device_machine_key",
+            "run_pair_tick",
+            "conclude_default_slot_recovery",
+            "publish_coord_credential_status",
+            "spawn_binding_gap_unit",
+            "settle_binding_gap_actions",
+            "sweep_unwritable_upstream_buckets",
+            "seed_tenant_slot",
+            "run_due_seeds",
+        ];
+        const BLOCKING: [&str; 35] = [
+            "load_settings(",
+            "resolve_pair_base(",
+            "read_pass_start(",
+            "read_pass_identity(",
+            "read_sweep_inputs(",
+            "read_legacy_slot(",
+            "local_device_id(",
+            "_from_disk(",
+            "resolve_tenant_pin(",
+            "coord_base_url_with_source(",
+            "RecoveryInventory::read(",
+            "load_gap_ask_state(",
+            "binding_gap_ask_path(",
+            "record_seed_outcome_at(",
+            "ask_bound_tenant_gaps(",
+            "refresh_cognito_bearer_blocking(",
+            "prepare_coord_credential_publish(",
+            "attach_device_auth_for(",
+            "slot_jwt_is_expired_or_absent(",
+            "heal_vanished_paired_user(",
+            "held_credential_census",
+            ".get_access_token(",
+            ".held_access_token(",
+            ".credential_snapshot(",
+            ".seed_tenant",
+            ".access_token_exp(",
+            ".probe_access_token(",
+            ".device_jwt_needs_refresh(",
+            ".get_tenant_device_jwt(",
+            ".list_tenant_device_jwt_tenants(",
+            ".get_device_machine_key(",
+            ".get_oauth",
+            ".store_",
+            ".clear_tenant",
+            ".cognito_token_needs_refresh(",
+        ];
+        for name in PASS_FNS {
+            let body = without_off_worker_calls(&production_fn(name));
+            for call in BLOCKING {
+                assert!(
+                    !body.contains(call),
+                    "`{name}` calls `{call}` on the refresher's worker; move it into a \
+                     blocking-pool hop"
+                );
+            }
+        }
+        // The scanner itself: it must still see a call that is NOT moved.
+        let seen = without_off_worker_calls(
+            "spawn_blocking_tracked(move || m.get_access_token()).await; m.get_access_token()",
+        );
+        assert_eq!(seen.matches(".get_access_token(").count(), 1);
+        // And the arguments beside the closure run on the worker, whichever
+        // side of it they are on.
+        for beside in [
+            "store_write_off_runtime(&m.get_access_token(), move |m| m.a(1, 2)).await",
+            "store_write_off_runtime(move |m| { m.a(1, 2) }, m.get_access_token()).await",
+            "spawn_binding_gap_unit(T { p: m.get_access_token() }, move || a(b)).await",
+        ] {
+            let seen = without_off_worker_calls(beside);
+            assert_eq!(seen.matches(".get_access_token(").count(), 1, "{beside}");
+            assert!(
+                !seen.contains("a(1, 2)") && !seen.contains("a(b)"),
+                "{seen}"
+            );
+        }
+    }
+
+    /// Every recovery conclusion in the pass is recorded under its own stage, so
+    /// a pass abandoned there does not name the stage before it.
+    #[test]
+    fn every_recovery_conclusion_in_a_pass_is_tagged_with_its_stage() {
+        let body = production_fn("refresher_pass");
+        let before: Vec<&str> = body
+            .match_indices("conclude_default_slot_recovery(")
+            .map(|(i, _)| {
+                let head = body.get(..i).unwrap_or_default();
+                let at = head.rfind("stage.set(").expect("a stage");
+                head.get(at..)
+                    .and_then(|t| t.split(';').next())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(before, ["stage.set(PassStage::ConcludeRecovery)"; 3]);
+    }
+
+    #[test]
+    fn every_stage_round_trips_through_the_cell() {
+        let cell = PassStageCell::default();
+        assert_eq!(cell.get(), PassStage::Start);
+        for st in PassStage::ALL {
+            cell.set(st);
+            assert_eq!(cell.get(), st);
+        }
+        let names: std::collections::HashSet<_> =
+            PassStage::ALL.iter().map(|s| s.as_str()).collect();
+        assert_eq!(
+            names.len(),
+            PassStage::ALL.len(),
+            "stage tokens are distinct"
+        );
+    }
+
+    /// Step 4: the `Expiring` band is keyed to the (now TTL/2) refresh
+    /// threshold, and entering it is amber WITHOUT a toast.
+    #[test]
+    fn the_expiring_band_starts_at_the_ttl_over_two_threshold() {
+        let now = NOW;
+        let obs = |exp: i64| SlotObservation {
+            tenant_id: Some("t".to_string()),
+            exp: Some(exp),
+            present: true,
+            unknown: false,
+            outcome: Some(TenantSlotOutcome::SkippedFresh),
+            recovery: None,
+        };
+        let at = |exp| derive_coord_credential_posture(&obs(exp), UpstreamSignal::default(), now);
+        let t = crate::auth::REFRESH_BEFORE_EXPIRY_SECS;
+        assert_eq!(at(now + t + 1), CoordCredentialPosture::Live);
+        assert_eq!(at(now + t), CoordCredentialPosture::Expiring);
+        assert_eq!(
+            at(now + 100 * 60),
+            CoordCredentialPosture::Expiring,
+            "100 min left was `live` under TTL/3"
+        );
+        assert_eq!(at(now + 3 * 60 * 60), CoordCredentialPosture::Live);
+        // Amber without a toast: live -> expiring does not notify, and
+        // expiring -> live (a refresh) does not either.
+        assert!(!should_notify_posture(
+            Some(CoordCredentialPosture::Live),
+            CoordCredentialPosture::Expiring
+        ));
+        assert!(!should_notify_posture(
+            Some(CoordCredentialPosture::Expiring),
+            CoordCredentialPosture::Live
+        ));
     }
 }
 
@@ -15401,7 +18616,9 @@ mod default_slot_recovery_tests {
                 device_id: DID,
                 user_id: UID,
                 machine_tenant: None,
+                held: mgr.credential_snapshot(),
                 dmk_device_id: Some(DID),
+                stage: None,
             },
         )
         .await
@@ -15576,7 +18793,17 @@ mod default_slot_recovery_tests {
             (StatusCode::FORBIDDEN, "{}".into()),
             (StatusCode::OK, "{}".into()),
         );
-        let outcome = try_refresh_once(&mgr, &base, &user_bearer(), DID, UID, None, None).await;
+        let outcome = try_refresh_once(
+            &mgr,
+            &base,
+            &user_bearer(),
+            DID,
+            UID,
+            None,
+            mgr.get_access_token().ok().as_deref(),
+            None,
+        )
+        .await;
         assert_eq!(outcome, RefreshOutcome::BearerRejected { status: 403 });
     }
 
@@ -15849,7 +19076,9 @@ mod default_slot_recovery_tests {
                 device_id: DID,
                 user_id: UID,
                 machine_tenant: None,
+                held: mgr.credential_snapshot(),
                 dmk_device_id: Some(DID),
+                stage: None,
             },
             PassPosture {
                 publish_legacy: true,
@@ -16084,6 +19313,64 @@ mod tenant_seed_arm_tests {
         // And no second seed inside the backoff, nor a second ask.
         let third = plan_gap_actions_at(&path, &gaps(&[t]), Some(&[]), Some(ACCT), now + 120, true);
         assert_eq!(third, vec![GapAction::Silent(t)]);
+    }
+
+    /// A pass can be dropped at any await. Dropped after the plan recorded "a
+    /// seed was attempted", the seed must still be made, recorded and followed
+    /// by its streak reset, or the lapse has spent its attempt on nothing.
+    /// While that unit runs, a second one does nothing.
+    #[tokio::test]
+    async fn a_binding_gap_unit_whose_pass_is_dropped_still_seeds_and_records() {
+        let _serialised = super::posture_test_lock();
+        reset_coord_credential_posture_for_test();
+        let (base, seen, _stop) = spawn_mock(200, None);
+        let (t, presenter) = (tenant(14), tenant(15));
+        let (mgr, _) = store_with_presenter("dropped_unit", presenter);
+        let path = gap_state_path("dropped_unit");
+        for _ in 0..UPSTREAM_DARK_THRESHOLD {
+            note_coord_upstream_verdict(Some(t), true, 401, br#"{"code":"token_expired"}"#);
+        }
+        let target = || SeedTarget {
+            coord_base: base.clone(),
+            device_id: Some(DID.to_string()),
+            state_path: Some(path.clone()),
+        };
+        let now = 1_800_000_000;
+        let plan_path = path.clone();
+        let pass = async {
+            spawn_binding_gap_unit(&mgr, None, target(), now, move || {
+                plan_gap_actions_at(&plan_path, &gaps(&[t]), Some(&[]), Some(ACCT), now, true)
+            })
+            .expect("no other unit runs")
+            .await
+        };
+        assert!(
+            futures_util::FutureExt::now_or_never(pass).is_none(),
+            "the unit must still be in flight when its pass is dropped"
+        );
+        assert!(
+            spawn_binding_gap_unit(&mgr, None, target(), now, || {
+                panic!("a second unit must not plan while the first runs")
+            })
+            .is_none(),
+            "one unit at a time"
+        );
+
+        // The unit gives its lock back when it is done, whatever it did.
+        let _done = tokio::time::timeout(Duration::from_secs(20), BINDING_GAP_UNIT.lock())
+            .await
+            .expect("the unit finishes");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the seed request was made");
+        assert!(mgr.get_tenant_device_jwt(&t).unwrap().is_some());
+        let state = load_gap_ask_state(&path);
+        let rec = state.record(&t).expect("lapse record");
+        assert_eq!(rec.seed_outcome, SeedOutcome::Seeded.describe());
+        assert_eq!(
+            upstream_signal_for(Some(&t.to_string())).consecutive_rejections,
+            0,
+            "the replaced credential's streak is spent"
+        );
+        reset_coord_credential_posture_for_test();
     }
 
     #[test]
@@ -17385,5 +20672,674 @@ mod isolated_runtime_tests {
             Ok(_) => assert!(started.load(std::sync::atomic::Ordering::SeqCst)),
         }
         let _ = stop_tx.send(true);
+    }
+}
+
+#[cfg(test)]
+mod credentials_changed_during_a_pass_tests {
+    //! What a pass does when the world moves while its requests run: a sign-out
+    //! or a sign-in, a host that stops answering, a pass that is dropped, a
+    //! credential coord asked to hold back.
+
+    use super::*;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    const DID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const UID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    /// Nothing listens on the discard port, so a connect is refused at once.
+    const REFUSED: &str = "http://127.0.0.1:9";
+
+    fn tenant(n: u8) -> uuid::Uuid {
+        uuid::Uuid::from_bytes([n + 1; 16])
+    }
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    /// A device JWT for `t`, `mins` minutes from expiry.
+    fn jwt(t: Option<uuid::Uuid>, mins: i64, tag: &str) -> String {
+        use base64::Engine;
+        let b64 = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        let mut claims = serde_json::json!({ "exp": now() + mins * 60, "sub": tag });
+        if let Some(t) = t {
+            claims["tenant_id"] = serde_json::json!(t.to_string());
+        }
+        format!(
+            "{}.{}.sig",
+            b64(serde_json::json!({ "alg": "EdDSA" })),
+            b64(claims)
+        )
+    }
+
+    /// A manager and a second handle on the same store file.
+    fn store(
+        name: &str,
+    ) -> (
+        crate::auth::AuthManager,
+        crate::secure_storage::SecureStorage,
+    ) {
+        let dir = crate::test_env::process_scratch_dir("qontinui_test_changed_during_pass");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{name}_{}.enc", uuid::Uuid::now_v7()));
+        let open = || crate::secure_storage::SecureStorage::with_path(path.clone()).expect("open");
+        (
+            crate::auth::AuthManager::with_storage_no_keychain(open()),
+            open(),
+        )
+    }
+
+    /// Serve every route with `answer(credential)` -> (status, minted token),
+    /// where `credential` is the bearer or the device machine key presented.
+    /// `answer` runs before the response is sent, so it can change the store
+    /// "during the request". Returns the base URL and the credentials seen.
+    async fn serve(
+        answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Arc<StdMutex<Vec<String>>>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let (log, answer) = (seen.clone(), Arc::new(answer));
+        let app = axum::Router::new().fallback(move |h: axum::http::HeaderMap| {
+            let (log, answer) = (log.clone(), answer.clone());
+            async move {
+                let header = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+                let bearer = header("authorization").trim_start_matches("Bearer ");
+                let credential = format!("{bearer}{}", header("x-device-machine-key"));
+                log.lock().unwrap().push(credential.clone());
+                let (status, token) = answer(&credential);
+                (
+                    axum::http::StatusCode::from_u16(status).expect("status"),
+                    [("retry-after", "600")],
+                    serde_json::json!({ "token": token, "user_id": UID }).to_string(),
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, seen)
+    }
+
+    async fn slot_pass(
+        mgr: &crate::auth::AuthManager,
+        coord: &str,
+        web: &str,
+        state: &mut RefreshBackoff,
+    ) -> Vec<(uuid::Uuid, TenantSlotOutcome)> {
+        let pins = PosturePinInputs::UNPINNED;
+        refresh_tenant_slots_with(mgr, coord, web, DID, None, pins, state).await
+    }
+
+    fn details() -> Vec<String> {
+        let health = tenant_slot_health().expect("published");
+        health.slots.into_iter().map(|r| r.detail).collect()
+    }
+
+    const CHANGED: TenantSlotOutcome = TenantSlotOutcome::KeptExisting {
+        cause: KeptExistingCause::Other,
+    };
+    const NOT_REACHED: TenantSlotOutcome = TenantSlotOutcome::KeptExisting {
+        cause: KeptExistingCause::Transport,
+    };
+
+    /// Finding 1: refresh A and B; `change` runs on slot `victim` during A's
+    /// request. Returns what the pass said, what it presented, and the slot.
+    async fn change_slot_during_as_request(
+        name: &str,
+        victim: u8,
+        change: impl Fn(&crate::auth::AuthManager, &uuid::Uuid) + Send + Sync + 'static,
+    ) -> (TenantSlotOutcome, Vec<String>, Option<String>) {
+        let (mgr, _) = store(name);
+        let (a, b) = (jwt(Some(tenant(0)), 30, "a"), jwt(Some(tenant(1)), 30, "b"));
+        mgr.store_tenant_device_jwt(&tenant(0), &a).expect("a");
+        mgr.store_tenant_device_jwt(&tenant(1), &b).expect("b");
+        let (peer, first) = (mgr.clone(), a.clone());
+        let (base, seen) = serve(move |bearer| {
+            if bearer == first {
+                change(&peer, &tenant(victim));
+            }
+            (200, format!("{bearer}.refreshed"))
+        })
+        .await;
+        let outcomes = slot_pass(&mgr, &base, "", &mut RefreshBackoff::default()).await;
+        let outcome = outcomes[usize::from(victim)].1;
+        let seen = seen.lock().unwrap().clone();
+        let slot = mgr.get_tenant_device_jwt(&tenant(victim)).expect("read");
+        (outcome, seen, slot)
+    }
+
+    #[tokio::test]
+    async fn a_slot_cleared_during_the_pass_stays_absent() {
+        let _serialised = posture_test_lock();
+        let clear = |m: &crate::auth::AuthManager, t: &uuid::Uuid| {
+            m.clear_tenant_device_jwt(t).expect("sign-out");
+        };
+        // Cleared while an EARLIER slot's request ran: not even presented.
+        let (outcome, seen, slot) = change_slot_during_as_request("clear_b", 1, clear).await;
+        assert_eq!(slot, None, "the sign-out stands");
+        assert_eq!(outcome, CHANGED);
+        assert_eq!(seen.len(), 1, "a slot that is gone is not presented");
+        // Cleared while its OWN request ran: the mint is dropped.
+        let (outcome, seen, slot) = change_slot_during_as_request("clear_a", 0, clear).await;
+        assert_eq!(slot, None, "the sign-out stands");
+        assert_eq!(outcome, CHANGED);
+        assert_eq!(seen.len(), 2, "and the pass goes on to the next slot");
+    }
+
+    #[tokio::test]
+    async fn a_slot_replaced_during_the_pass_keeps_the_replacement() {
+        let _serialised = posture_test_lock();
+        let replacement = |t: &uuid::Uuid| jwt(Some(*t), 240, "signed-in-again");
+        for victim in [0, 1] {
+            let fresh = replacement(&tenant(victim));
+            let stored = fresh.clone();
+            let (outcome, seen, slot) =
+                change_slot_during_as_request("replace", victim, move |m, t| {
+                    m.store_tenant_device_jwt(t, &stored).expect("sign-in");
+                })
+                .await;
+            assert_eq!(slot, Some(fresh), "victim {victim}");
+            assert_eq!(outcome, CHANGED, "victim {victim}");
+            assert_eq!(seen.len(), 2 - usize::from(victim));
+        }
+    }
+
+    /// Finding 1 for the default slot. Each of the three mints that can fill it
+    /// is asked while the person signs out, or signs in again: the mint is
+    /// dropped, in the default slot and in the tenant slot it is mirrored into.
+    #[tokio::test]
+    async fn a_default_slot_mint_never_undoes_a_sign_out_or_a_sign_in() {
+        let _serialised = posture_test_lock();
+        let t = tenant(0);
+        for mint in ["self-refresh", "pair-cli", "machine-key"] {
+            for sign_in in [false, true] {
+                let (mgr, seed) = store("default_slot");
+                let old = jwt(Some(t), 30, "old");
+                mgr.store_tokens(&old, "").expect("slot");
+                seed.store_device_machine_key("dmk_test").expect("dmk");
+                let peer = mgr.clone();
+                let new = jwt(Some(t), 240, "signed-in-again");
+                let minted = jwt(Some(t), 240, "minted");
+                let (stored, body) = (new.clone(), minted.clone());
+                let (base, seen) = serve(move |_| {
+                    peer.clear_all_credentials().expect("sign-out");
+                    if sign_in {
+                        peer.store_tokens(&stored, "").expect("sign-in");
+                    }
+                    (200, body.clone())
+                })
+                .await;
+                let made = match mint {
+                    "self-refresh" => {
+                        let got = try_device_self_refresh(&mgr, &base, DID).await;
+                        got.token().is_some()
+                    }
+                    "pair-cli" => {
+                        let got =
+                            try_refresh_once(&mgr, &base, &old, DID, UID, Some(t), None, None)
+                                .await;
+                        assert_eq!(got, RefreshOutcome::KeptExisting);
+                        false
+                    }
+                    _ => try_device_machine_key_exchange(&mgr, &base, DID, Some(t))
+                        .await
+                        .is_some(),
+                };
+                let what = format!("{mint}, sign_in={sign_in}");
+                assert_eq!(seen.lock().unwrap().len(), 1, "{what}: one request");
+                assert!(!made, "{what}: a dropped mint is not reported as one");
+                let want = sign_in.then_some(new);
+                assert_eq!(mgr.get_access_token().ok(), want, "{what}");
+                assert_eq!(mgr.get_tenant_device_jwt(&t).unwrap(), want, "{what}");
+            }
+        }
+    }
+
+    /// Only the tenant's slot was signed out while the default slot was
+    /// refreshed: the default slot is renewed, and the mirror leaves the tenant's
+    /// slot as the person left it.
+    #[tokio::test]
+    async fn the_mirror_of_a_default_slot_mint_leaves_a_cleared_tenant_slot_alone() {
+        let _serialised = posture_test_lock();
+        let t = tenant(0);
+        for cleared in [false, true] {
+            let (mgr, _) = store("mirror");
+            mgr.store_tokens(&jwt(Some(t), 30, "old"), "")
+                .expect("slot");
+            let peer = mgr.clone();
+            let minted = jwt(Some(t), 240, "minted");
+            let body = minted.clone();
+            let (base, _seen) = serve(move |_| {
+                if cleared {
+                    peer.clear_tenant_device_jwt(&t).expect("sign-out");
+                }
+                (200, body.clone())
+            })
+            .await;
+            let got = try_device_self_refresh(&mgr, &base, DID).await;
+            assert_eq!(got.token(), Some(minted.as_str()));
+            assert_eq!(mgr.get_access_token().unwrap(), minted);
+            let slot = mgr.get_tenant_device_jwt(&t).unwrap();
+            assert_eq!(slot, (!cleared).then_some(minted));
+        }
+    }
+
+    /// A seed fills only the slot it saw empty, and only while the credential it
+    /// presented is still held.
+    #[test]
+    fn a_seed_write_is_refused_once_the_slot_or_its_presenter_changed() {
+        let (t, other) = (tenant(0), tenant(1));
+        let (mgr, _) = store("seed_write");
+        let presenter = jwt(Some(other), 240, "presenter");
+        mgr.store_tenant_device_jwt(&other, &presenter)
+            .expect("presenter");
+        let minted = jwt(Some(t), 240, "minted");
+        let seed = |presenter: &str| {
+            mgr.seed_tenant_device_jwt_expecting_if_unchanged(&t, None, presenter, &minted)
+                .expect("ran")
+        };
+        assert!(!seed("not.held.now"));
+        assert_eq!(mgr.get_tenant_device_jwt(&t).unwrap(), None);
+        assert!(seed(&presenter));
+        let theirs = jwt(Some(t), 240, "theirs");
+        mgr.store_tenant_device_jwt(&t, &theirs).expect("sign-in");
+        assert!(!seed(&presenter), "the slot is no longer empty");
+        assert_eq!(mgr.get_tenant_device_jwt(&t).unwrap(), Some(theirs));
+    }
+
+    /// The pair arm's snapshot belongs to the bearer it presents: a Cognito
+    /// bearer that is no longer the stored one can store nothing.
+    #[tokio::test]
+    async fn a_mint_for_a_cognito_session_that_ended_first_is_not_stored() {
+        let _serialised = posture_test_lock();
+        let t = tenant(0);
+        for ended in [false, true] {
+            let (mgr, seed) = store("cognito_ended");
+            mgr.store_oauth_tokens("cognito", "id", "refresh", now() + 3600)
+                .expect("session");
+            if ended {
+                seed.clear_tokens().expect("sign-out");
+            }
+            let minted = jwt(Some(t), 240, "minted");
+            let body = minted.clone();
+            let (base, _seen) = serve(move |_| (200, body.clone())).await;
+            let held = mgr
+                .credential_snapshot()
+                .presenting_cognito(Some("cognito"));
+            let got =
+                try_refresh_once_with(&mgr, &base, "cognito", DID, UID, Some(t), None, None, held)
+                    .await;
+            let stored = mgr.get_access_token().ok();
+            if ended {
+                assert_eq!(got, RefreshOutcome::KeptExisting);
+                assert_eq!(stored, None);
+            } else {
+                assert_eq!(stored, Some(minted));
+            }
+        }
+    }
+
+    /// The Cognito grant itself: its tokens replace only the session they were
+    /// granted for.
+    #[test]
+    fn a_cognito_refresh_never_restores_a_session_that_was_signed_out() {
+        let (mgr, seed) = store("cognito_grant");
+        let grant = |access: &str| qontinui_runner_lib::cognito::CognitoTokenResponse {
+            access_token: access.to_string(),
+            id_token: "id".to_string(),
+            refresh_token: None,
+            expires_in: 3600,
+            token_type: None,
+        };
+        mgr.store_oauth_tokens("old", "id", "refresh-1", now())
+            .expect("session");
+        assert_eq!(
+            persist_cognito_refresh(&mgr, "refresh-1", grant("new")),
+            (Some("new".to_string()), RefreshClass::Ok)
+        );
+        assert_eq!(mgr.get_oauth_refresh_token().unwrap(), "refresh-1");
+        // Signed in as someone else while the grant ran: their session stands.
+        mgr.store_oauth_tokens("theirs", "id", "refresh-2", now())
+            .expect("session");
+        assert_eq!(
+            persist_cognito_refresh(&mgr, "refresh-1", grant("late")),
+            (Some("theirs".to_string()), RefreshClass::Ok)
+        );
+        assert_eq!(mgr.get_oauth_access_token().unwrap(), "theirs");
+        // Signed out: nothing comes back.
+        seed.clear_tokens().expect("sign-out");
+        assert_eq!(
+            persist_cognito_refresh(&mgr, "refresh-2", grant("late")),
+            (None, RefreshClass::NoSession)
+        );
+        assert!(mgr.get_oauth_refresh_token().is_err());
+    }
+
+    /// A dead slot's re-derive, and the seed of a missing one, while the person
+    /// signs out: neither leaves a credential behind.
+    #[tokio::test]
+    async fn a_sign_out_during_a_rederive_or_a_seed_leaves_nothing_behind() {
+        let _serialised = posture_test_lock();
+        let (t, other) = (tenant(0), tenant(1));
+        let (mgr, seed) = store("rederive");
+        mgr.store_tenant_device_jwt(&t, &jwt(Some(t), -1, "dead"))
+            .expect("slot");
+        seed.store_device_machine_key("dmk_test").expect("dmk");
+        let peer = mgr.clone();
+        let minted = jwt(Some(t), 240, "minted");
+        let (web, seen) = serve(move |_| {
+            peer.clear_all_credentials().expect("sign-out");
+            (200, minted.clone())
+        })
+        .await;
+        let outcomes = slot_pass(&mgr, REFUSED, &web, &mut RefreshBackoff::default()).await;
+        assert_eq!(*seen.lock().unwrap(), ["dmk_test"]);
+        let not_rederived = TenantSlotOutcome::Cleared {
+            cause: SlotClearCause::DecodedExpiry,
+            rederived: false,
+        };
+        assert_eq!(outcomes, [(t, not_rederived)]);
+        assert_eq!(mgr.get_tenant_device_jwt(&t).unwrap(), None);
+        assert!(mgr.get_access_token().is_err());
+
+        let (mgr, _) = store("seed");
+        mgr.store_tenant_device_jwt(&other, &jwt(Some(other), 240, "presenter"))
+            .expect("presenter");
+        let peer = mgr.clone();
+        let minted = jwt(Some(t), 240, "minted");
+        let (coord, _seen) = serve(move |_| {
+            peer.clear_all_credentials().expect("sign-out");
+            (200, minted.clone())
+        })
+        .await;
+        let outcome = seed_tenant_slot(&mgr, &coord, DID, t).await;
+        assert_eq!(outcome, SeedOutcome::NoPresenter);
+        assert_eq!(mgr.get_tenant_device_jwt(&t).unwrap(), None);
+    }
+
+    /// A re-derived token that names no tenant still lands in the slot it was
+    /// minted for.
+    #[tokio::test]
+    async fn a_rederived_token_without_a_tenant_claim_is_filed_under_its_slot() {
+        let _serialised = posture_test_lock();
+        let t = tenant(0);
+        let (mgr, seed) = store("claimless");
+        mgr.store_tenant_device_jwt(&t, &jwt(Some(t), -1, "dead"))
+            .expect("slot");
+        seed.store_device_machine_key("dmk_test").expect("dmk");
+        let minted = jwt(None, 240, "claimless");
+        let body = minted.clone();
+        let (web, _seen) = serve(move |_| (200, body.clone())).await;
+        slot_pass(&mgr, REFUSED, &web, &mut RefreshBackoff::default()).await;
+        assert_eq!(mgr.get_tenant_device_jwt(&t).unwrap(), Some(minted));
+    }
+
+    /// Finding 2, through real passes: the limited credential is not presented
+    /// again, reads as degraded, and moves neither the backoff nor its rejection
+    /// streak. The credential that replaces it starts with no limit.
+    #[tokio::test]
+    async fn a_rate_limited_slot_is_skipped_until_it_is_replaced() {
+        let _serialised = posture_test_lock();
+        reset_coord_credential_posture_for_test();
+        let t = tenant(0);
+        let (mgr, _) = store("limited");
+        let first = jwt(Some(t), 30, "first");
+        mgr.store_tenant_device_jwt(&t, &first).expect("slot");
+        let limited = first.clone();
+        let (base, seen) = serve(move |bearer| {
+            let status = if bearer == limited { 429 } else { 200 };
+            (status, format!("{bearer}.refreshed"))
+        })
+        .await;
+        let mut state = RefreshBackoff::default();
+        slot_pass(&mgr, &base, "", &mut state).await;
+        note_coord_upstream_verdict(Some(t), true, 401, br#"{"code":"token_expired"}"#);
+        let streak = |t: uuid::Uuid| {
+            let key = t.to_string();
+            upstream_signal_for(Some(&key)).consecutive_rejections
+        };
+        let before = streak(t);
+        for _ in 0..2 {
+            let outcomes = slot_pass(&mgr, &base, "", &mut state).await;
+            assert_eq!(outcomes, [(t, TenantSlotOutcome::SkippedRateLimited)]);
+        }
+        assert_eq!(*seen.lock().unwrap(), std::slice::from_ref(&first));
+        let health = tenant_slot_health().expect("published");
+        assert_eq!(health.degraded_slots, 1, "{health:?}");
+        assert_eq!(health.slots[0].outcome, "skipped-rate-limited");
+        assert_eq!(streak(t), before);
+        let causes = [TenantSlotOutcome::SkippedRateLimited.kept_existing_cause()];
+        let hint = pass_retry_hint(causes.into_iter().flatten());
+        assert_eq!(hint, PassRetryHint::None);
+
+        let second = jwt(Some(t), 30, "second");
+        mgr.store_tenant_device_jwt(&t, &second).expect("re-pair");
+        let outcomes = slot_pass(&mgr, &base, "", &mut state).await;
+        assert_eq!(outcomes, [(t, TenantSlotOutcome::Refreshed)]);
+        assert_eq!(*seen.lock().unwrap(), [first, second]);
+        reset_coord_credential_posture_for_test();
+    }
+
+    /// Finding 4: a request nobody answers ends the slot attempts of that pass,
+    /// for dead slots too, and the next pass starts with another slot.
+    #[tokio::test]
+    async fn an_unreachable_coord_stops_the_pass_and_the_next_one_starts_elsewhere() {
+        let _serialised = posture_test_lock();
+        let (mgr, _) = store("unreachable");
+        let held = [
+            jwt(Some(tenant(0)), 30, "a"),
+            jwt(Some(tenant(1)), 30, "b"),
+            jwt(Some(tenant(2)), -1, "dead"),
+        ];
+        for (n, j) in held.iter().enumerate() {
+            mgr.store_tenant_device_jwt(&tenant(n as u8), j)
+                .expect("slot");
+        }
+        let mut state = RefreshBackoff::default();
+        for first in [0usize, 1] {
+            let outcomes = slot_pass(&mgr, REFUSED, "", &mut state).await;
+            let want: Vec<_> = (0..3).map(|n| (tenant(n), NOT_REACHED)).collect();
+            assert_eq!(outcomes, want, "in tenant order, wherever it started");
+            for (n, detail) in details().iter().enumerate() {
+                let tried = !detail.starts_with("not attempted");
+                assert_eq!(tried, n == first, "slot {n}: {detail}");
+            }
+            for (n, j) in held.iter().enumerate() {
+                let slot = mgr.get_tenant_device_jwt(&tenant(n as u8)).unwrap();
+                assert_eq!(slot.as_ref(), Some(j), "slot {n} keeps its credential");
+            }
+        }
+        // The rotation wraps round, and survives the tenant it points at.
+        let order = |last| {
+            let mut v: Vec<_> = (0..3).map(|n| (tenant(n), ())).collect();
+            rotate_after(&mut v, last);
+            v.into_iter().map(|(t, ())| t).collect::<Vec<_>>()
+        };
+        let t = tenant;
+        assert_eq!(order(None), [t(0), t(1), t(2)]);
+        assert_eq!(order(Some(t(1))), [t(2), t(0), t(1)]);
+        assert_eq!(order(Some(t(2))), [t(0), t(1), t(2)]);
+        assert_eq!(order(Some(t(9))), [t(0), t(1), t(2)]);
+    }
+
+    /// The web backend's silence during a re-derive counts the same.
+    #[tokio::test]
+    async fn an_unreachable_web_backend_stops_the_slots_after_a_rederive() {
+        let _serialised = posture_test_lock();
+        let (mgr, seed) = store("web_unreachable");
+        seed.store_device_machine_key("dmk_test").expect("dmk");
+        for n in 0..2 {
+            let dead = jwt(Some(tenant(n)), -1, "dead");
+            mgr.store_tenant_device_jwt(&tenant(n), &dead)
+                .expect("slot");
+        }
+        let outcomes = slot_pass(&mgr, REFUSED, REFUSED, &mut RefreshBackoff::default()).await;
+        let cleared = TenantSlotOutcome::Cleared {
+            cause: SlotClearCause::DecodedExpiry,
+            rederived: false,
+        };
+        assert_eq!(outcomes, [(tenant(0), cleared), (tenant(1), NOT_REACHED)]);
+    }
+
+    /// An answer with any status code does not stop the pass.
+    #[tokio::test]
+    async fn a_status_code_answer_does_not_stop_the_pass() {
+        let _serialised = posture_test_lock();
+        for status in [429u16, 500, 503, 404] {
+            let (mgr, _) = store("status_goes_on");
+            for n in 0..3 {
+                mgr.store_tenant_device_jwt(&tenant(n), &jwt(Some(tenant(n)), 30, "s"))
+                    .expect("slot");
+            }
+            let (base, seen) = serve(move |_| (status, String::new())).await;
+            slot_pass(&mgr, &base, "", &mut RefreshBackoff::default()).await;
+            assert_eq!(seen.lock().unwrap().len(), 3, "HTTP {status}");
+        }
+    }
+
+    /// What counts as unreachable: no connection and a timeout, but not a peer
+    /// that accepted and hung up.
+    #[tokio::test]
+    async fn only_a_failed_connect_or_a_timeout_is_unreachable() {
+        // Bound and never accepted from: the connection opens, nothing answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let silent = format!("http://{}", silent.local_addr().expect("addr"));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .expect("client");
+        for (base, want) in [
+            (REFUSED.to_string(), true),
+            (silent, true),
+            (accept_and_drop_base(), false),
+        ] {
+            let e = client.post(&base).send().await.expect_err("no answer");
+            assert_eq!(is_unreachable(&e), want, "{base}: {e:?}");
+            let cause = kept_existing_cause_for_reqwest(&e);
+            assert_eq!(cause, KeptExistingCause::Transport);
+        }
+    }
+
+    /// Finding 5: the store and its relay kick are one unit. The pass is dropped
+    /// while the store write runs; the kick still follows it.
+    #[tokio::test]
+    async fn a_stored_mint_still_wakes_the_relay_when_its_pass_is_dropped() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serialised = posture_test_lock();
+        let (mgr, _) = store("kick");
+        let kicks = || RELAY_KICKS.load(SeqCst);
+
+        let before = kicks();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let mint = persist_legacy_mint(&mgr, true, move |_| {
+            let _ = gate.recv();
+            Ok(true)
+        });
+        let dropped = futures_util::FutureExt::now_or_never(mint);
+        assert!(dropped.is_none(), "the write is still running");
+        release.send(()).expect("the write outlives the pass");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while kicks() == before {
+            assert!(std::time::Instant::now() < deadline, "the kick was lost");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Nothing stored, or no kick asked for: the relay is left alone.
+        let before = kicks();
+        for (kick, stored) in [(true, false), (false, true)] {
+            let got = persist_legacy_mint(&mgr, kick, move |_| Ok(stored)).await;
+            assert_eq!(got.expect("ran"), stored);
+        }
+        assert_eq!(kicks(), before);
+    }
+
+    /// Each mint that fills the default slot wakes the relay; a tenant slot's
+    /// re-derive does not.
+    #[tokio::test]
+    async fn every_default_slot_mint_wakes_the_relay_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serialised = posture_test_lock();
+        let t = tenant(0);
+        let minted = jwt(Some(t), 240, "minted");
+        let (base, _seen) = serve(move |_| (200, minted.clone())).await;
+        let fresh_store = || {
+            let (mgr, seed) = store("kick_wiring");
+            mgr.store_tokens(&jwt(Some(t), 30, "old"), "")
+                .expect("slot");
+            seed.store_device_machine_key("dmk_test").expect("dmk");
+            mgr
+        };
+        let kicks = || RELAY_KICKS.load(SeqCst);
+
+        let before = kicks();
+        let got = try_device_self_refresh(&fresh_store(), &base, DID).await;
+        assert!(got.token().is_some());
+        assert_eq!(kicks(), before + 1, "self-refresh");
+
+        for (bearer, what) in [
+            (PairBearer::Present("user".to_string()), "pair-cli"),
+            (PairBearer::Nothing, "machine key"),
+        ] {
+            let mgr = fresh_store();
+            let before = kicks();
+            let attempt = attempt_pair_mint(
+                &mgr,
+                PairMintRequest {
+                    pair_base: &base,
+                    pair_base_arm: None,
+                    bearer: &bearer,
+                    refresh_class: RefreshClass::NoSession,
+                    device_id: DID,
+                    user_id: UID,
+                    machine_tenant: Some(t),
+                    held: mgr.credential_snapshot(),
+                    dmk_device_id: Some(DID),
+                    stage: None,
+                },
+            )
+            .await;
+            assert_eq!(attempt.verdict(), DefaultSlotRecovery::Refreshed, "{what}");
+            assert_eq!(kicks(), before + 1, "{what}");
+        }
+
+        let (mgr, seed) = store("kick_rederive");
+        seed.store_device_machine_key("dmk_test").expect("dmk");
+        mgr.store_tenant_device_jwt(&t, &jwt(Some(t), -1, "dead"))
+            .expect("slot");
+        let before = kicks();
+        slot_pass(&mgr, REFUSED, &base, &mut RefreshBackoff::default()).await;
+        assert!(mgr.get_tenant_device_jwt(&t).unwrap().is_some());
+        assert_eq!(
+            kicks(),
+            before,
+            "a tenant slot is not the relay's credential"
+        );
+    }
+
+    /// Finding 7: a logged outcome never carries the bearer it stored.
+    #[test]
+    fn a_self_refresh_outcome_never_prints_its_token() {
+        let secret = jwt(Some(tenant(0)), 240, "secret");
+        let printed = format!("{:?}", SelfRefreshOutcome::Refreshed(secret.clone()));
+        for part in secret.split('.') {
+            assert!(!printed.contains(part), "{printed}");
+        }
+        assert!(
+            printed.contains(&secret.len().to_string()),
+            "still tells one from none: {printed}"
+        );
+        let kept = SelfRefreshOutcome::KeptExisting {
+            cause: KeptExistingCause::Transport,
+            credential_exp: Some(7),
+        };
+        assert_eq!(
+            format!("{kept:?}"),
+            "KeptExisting { cause: Transport, credential_exp: Some(7) }"
+        );
     }
 }
