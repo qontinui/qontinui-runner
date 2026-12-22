@@ -11,6 +11,8 @@
 //!
 //! The tests are self-contained and do not depend on Tauri or internal modules.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -182,64 +184,19 @@ struct ControlRequestFromCli {
 // Test helpers
 // ============================================================================
 
-/// Find the mock_claude_cli binary path. Cargo populates
-/// `CARGO_BIN_EXE_<name>` for integration tests when the bin is in the
-/// same package, pointing at the actual built artifact (workspace-aware,
-/// profile-aware). Falls back to the legacy `target/{debug,release}/`
-/// search for non-cargo invocations (e.g. running the test binary
-/// directly), which also kicks off an on-demand build if needed.
+/// The `mock_claude_cli` runner bin, resolved by the package's one helper
+/// (`common::runner_bin`): `$QONTINUI_TEST_BIN_DIR`, else
+/// `$CARGO_TARGET_DIR/debug`, else `<workspace>/target/debug`. It PANICS when
+/// the bin is missing. `CARGO_BIN_EXE_*` is not available here: this test no
+/// longer lives in the `qontinui-runner` package (plan
+/// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4),
+/// and it does not build the bin on demand either — CI builds it in the
+/// build half, locally run
+/// `cargo build -p qontinui-runner --bin mock_claude_cli` first.
 fn mock_cli_path() -> String {
-    // Cargo-provided path — set when `cargo test` (or `cargo run`) builds
-    // the bin via the package's [[bin]] declaration. This is the
-    // canonical path: it follows CARGO_TARGET_DIR, profile, workspace
-    // layout, etc.
-    if let Some(p) = option_env!("CARGO_BIN_EXE_mock_claude_cli") {
-        return p.to_string();
-    }
-
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let candidates = [
-        format!("{}/target/debug/mock_claude_cli.exe", manifest_dir),
-        format!("{}/target/debug/mock_claude_cli", manifest_dir),
-        format!("{}/target/release/mock_claude_cli.exe", manifest_dir),
-        format!("{}/target/release/mock_claude_cli", manifest_dir),
-        format!("{}/../target/debug/mock_claude_cli.exe", manifest_dir),
-        format!("{}/../target/debug/mock_claude_cli", manifest_dir),
-        format!("{}/../target/release/mock_claude_cli.exe", manifest_dir),
-        format!("{}/../target/release/mock_claude_cli", manifest_dir),
-    ];
-
-    let find = || {
-        candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned()
-    };
-
-    if let Some(p) = find() {
-        return p;
-    }
-
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--bin", "mock_claude_cli", "--manifest-path"])
-        .arg(format!("{}/Cargo.toml", manifest_dir))
-        .status();
-
-    if !matches!(&status, Ok(s) if s.success()) {
-        panic!(
-            "mock_claude_cli binary not found and on-demand build failed ({:?}).\n\
-             Build manually with: cargo build --bin mock_claude_cli\n\
-             Searched in: {:?}",
-            status, candidates
-        );
-    }
-
-    find().unwrap_or_else(|| {
-        panic!(
-            "mock_claude_cli built but still not found in candidates: {:?}",
-            candidates
-        )
-    })
+    common::runner_bin("mock_claude_cli")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Spawn the mock CLI and return (child, stdin writer, stdout reader).

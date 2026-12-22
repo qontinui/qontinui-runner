@@ -472,7 +472,7 @@ test("gatingQualification: an UNRECOGNISED outcome is announced EVEN on a red su
   // "this script could not read the gate at all" — went unreported on every
   // red suite. That is the silent-empty-is-unknown failure this flag exists to
   // end, and it is the exact breakage the step-`id` pin in
-  // src-tauri/tests/ci_rust_test_steps_split.rs guards upstream.
+  // crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs guards upstream.
   for (const unreadable of ["", "${{ steps.run_rust_tests.outcome }}", "TIMED_OUT"]) {
     const q = gatingQualification(unreadable, {
       repo: "o/r",

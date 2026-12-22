@@ -24,14 +24,14 @@
 //! silent regression that cost ten days of misdiagnosis the first time.
 //! These assertions turn that into a red test.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
+/// The checkout root (holds `.github/`, `Cargo.lock`, `package.json`),
+/// from the package's one path helper.
 fn workspace_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR is <workspace>/src-tauri for this package.
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("src-tauri always has a parent (the workspace root)")
-        .to_path_buf()
+    common::repo_root()
 }
 
 /// The lockfile must resolve `tao` to our local path patch, not to the

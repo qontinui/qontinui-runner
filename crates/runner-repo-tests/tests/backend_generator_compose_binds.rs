@@ -11,12 +11,12 @@
 //! to name `127.0.0.1`: as the first field of the short form
 //! (`IP:HOST:CONTAINER`), or as `host_ip` in the long form.
 //!
-//! # Why it lives in `src-tauri`
+//! # Why it lives in `runner-repo-tests`
 //!
 //! The generator's Docker-backed tests are `#[ignore]`, and CI does not build the
 //! generator crate: the Rust test job names its packages, and the generator is
-//! not one of them. The required `test` check runs `src-tauri`'s integration
-//! tests, so a test here is one that actually runs.
+//! not one of them. The required `test` check runs this package's tests, so a
+//! test here is one that actually runs.
 //!
 //! # Not vacuous
 //!
@@ -25,19 +25,12 @@
 //! moving or renaming that file fails it rather than leaving it green over
 //! nothing.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 /// The only host IP a compose publish under `crates/` may bind.
 const LOOPBACK: &str = "127.0.0.1";
-
-/// Repo root: `CARGO_MANIFEST_DIR` is `src-tauri/`, so its parent is the
-/// checkout root that holds `crates/`.
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("src-tauri always has a parent")
-        .to_path_buf()
-}
 
 /// `s[r]` without the panicking index, which `clippy::string_slice` denies.
 /// Every offset this file slices at is the start of the entry or sits next
@@ -163,7 +156,7 @@ fn scan_compose(compose: &serde_yaml::Value, label: &str) -> (usize, Vec<String>
 
 #[test]
 fn every_compose_publish_under_crates_binds_loopback() {
-    let crates_dir = repo_root().join("crates");
+    let crates_dir = common::repo_root().join("crates");
     let mut files = Vec::new();
     compose_files_under(&crates_dir, &mut files);
     files.sort();

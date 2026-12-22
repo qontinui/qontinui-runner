@@ -47,6 +47,8 @@
 //!   standalone CLIs that run outside a runner, where the variable is the only
 //!   door they have, and they are fixed at their source rather than here.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 /// Relative to `src-tauri/`, so a same-named directory elsewhere is scanned.
@@ -59,7 +61,7 @@ const FRONTEND_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "json"];
 const CODE_EXTS: &[&str] = &["rs", "ts", "tsx", "js", "jsx"];
 
 fn src_tauri() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    common::runner_src_tauri()
 }
 
 fn walk(dir: &Path, exts: &[&str], skip: &[PathBuf], out: &mut Vec<PathBuf>) {

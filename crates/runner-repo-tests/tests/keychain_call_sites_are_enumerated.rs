@@ -41,6 +41,8 @@
 //! named here. It makes the ordinary way of adding one impossible to
 //! merge unnoticed. Plan `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 /// Files allowed to construct a `keyring::Entry`, relative to `src/`, with why
@@ -87,7 +89,7 @@ const DISABLE_KEYCHAIN_NAMERS: &[(&str, &str)] = &[
 ];
 
 fn src_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    common::runner_src_tauri().join("src")
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

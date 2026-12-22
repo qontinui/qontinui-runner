@@ -56,6 +56,8 @@
 //! — no ROUTE (the invoke route included) is served before the flag is set —
 //! still reduces to the order checked here.
 
+mod common;
+
 use std::path::PathBuf;
 
 /// Sets the process-wide server-mode flag the 503 gate reads.
@@ -65,8 +67,7 @@ const FLAG_SETTER: &str = "webview_recovery::set_server_mode(";
 const LISTENER_START: &str = "mcp_api::start_server(";
 
 fn main_rs() -> PathBuf {
-    // CARGO_MANIFEST_DIR points at `src-tauri/` when running inside the crate.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")
+    common::runner_src_tauri().join("src/main.rs")
 }
 
 /// 1-based line numbers of every line containing `needle`.

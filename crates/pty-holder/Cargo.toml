@@ -85,10 +85,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_SystemInformation",
 ] }
 
-# The same tiered policy as src-tauri/Cargo.toml [lints] (plan
+# The same tiered policy as the root Cargo.toml [workspace.lints] (plan
 # 2026-07-05-lint-tiers-and-diff-scoped-gates): correctness/suspicious DENY,
-# `string_slice` DENY, style/perf warn. The workspace defines no [workspace.lints],
-# so the table is repeated here rather than inherited.
+# `string_slice` DENY, style/perf warn. The root [workspace.lints] is opted into
+# only by src-tauri and crates/runner-repo-tests, so the table is repeated here
+# rather than inherited.
 [lints.rust]
 unfulfilled_lint_expectations = "deny"
 

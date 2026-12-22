@@ -83,6 +83,8 @@
 //!   add it to [`EXPECTED_EXEMPTIONS`]. The reason lives at the site, not in
 //!   this file, so it cannot drift from the code it excuses.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -310,7 +312,7 @@ struct Site {
 }
 
 fn src_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    common::runner_src_tauri().join("src")
 }
 
 /// How far past a `#[cfg(test)]` attribute the item's opening brace may sit.
