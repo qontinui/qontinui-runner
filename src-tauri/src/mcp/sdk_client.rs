@@ -2622,13 +2622,15 @@ async fn named_page_navigate_with(
     }
 }
 
-/// The `app_id` / `appId` an SDK request names, trimmed; `None` when absent.
+/// The `app_id` / `appId` an SDK request names, trimmed; `None` only when the
+/// key is absent. A key that is present but BLANK stays named (as the empty
+/// id), so by-id dispatch refuses it as not registered: reading it as "no app
+/// named" would act on the active app or the runner's own webview instead.
 fn named_app(query: &HashMap<String, String>) -> Option<String> {
     query
         .get("app_id")
         .or_else(|| query.get("appId"))
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Append a `tabId=<id>` query parameter to an SDK-relay HTTP path, preserving
@@ -2936,12 +2938,9 @@ pub(crate) async fn handle_element_action(
     // The app this action lands on, for the journey ledger: the active SDK
     // connection (read here, before dispatch, exactly as dispatch reads it),
     // or the runner's own webview when the IPC fallback below runs instead.
-    let named = query
-        .app_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    // A present but blank `app_id` stays named, so it is refused, as in
+    // `named_app`.
+    let named = query.app_id.as_deref().map(|s| s.trim().to_string());
     let active_app = match &named {
         Some(app) => Some((app.clone(), app_version_for(&state, app).await)),
         None => active_app_identity(&state).await,
@@ -10777,6 +10776,40 @@ async fn ",
             );
             assert!(body.contains("named_dispatch_refusal("), "{helper}");
         }
+    }
+
+    /// A present but blank `app_id` is a NAMED app that is not registered: it
+    /// is refused before any UI is touched, never read as "no app named",
+    /// which would act on the active app or the runner's own webview.
+    #[tokio::test]
+    async fn a_blank_app_id_is_refused_never_the_active_app() {
+        let query = |k: &str, v: &str| HashMap::from([(k.to_string(), v.to_string())]);
+        assert_eq!(named_app(&HashMap::new()), None);
+        assert_eq!(named_app(&query("app_id", " web ")).as_deref(), Some("web"));
+        for key in ["app_id", "appId"] {
+            for blank in ["", "  "] {
+                assert_eq!(named_app(&query(key, blank)).as_deref(), Some(""), "{key}");
+            }
+        }
+        let src = source_with_every_async_fn_at_column_zero();
+        let handler = src
+            .split("\nasync fn handle_element_action(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nasync fn ").next())
+            .expect("handle_element_action");
+        assert!(
+            handler.contains("let named = query.app_id.as_deref().map(|s| s.trim().to_string());"),
+            "handle_element_action must keep a blank app_id named"
+        );
+        let (_registry, dispatcher) =
+            http_app_answering("present", serde_json::json!({"success": true})).await;
+        let nav = named_page_navigate_with(&dispatcher, "", serde_json::json!({})).await;
+        assert_eq!(nav["success"], serde_json::json!(false), "{nav}");
+        assert_eq!(
+            nav["failure_origin"],
+            serde_json::json!("transport"),
+            "{nav}"
+        );
     }
 
     /// Only an explorer scope refuses the runner-webview fallback, and both

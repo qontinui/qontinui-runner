@@ -534,9 +534,9 @@ impl AppRegistry {
     /// rows included.
     ///
     /// **Named the long way on purpose.** Round 4 converted every production
-    /// reader to [`Self::get_live`], and there is now no production caller at
-    /// all — the short name `get` was exactly what four routing readers
-    /// reached for by reflex while a row could still be a dead reservation,
+    /// reader to [`Self::get_live`]; the one production caller since is
+    /// `journey::observe`, which wants reservations too. The short name `get`
+    /// was exactly what four routing readers reached for by reflex while a row could still be a dead reservation,
     /// which is how a crashed wrapper turned into 90 s of hard 400s. Phase 2
     /// adds tab-side readers with the same choice in front of them, so the
     /// name has to state which one this is.
