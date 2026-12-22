@@ -350,6 +350,8 @@ pub fn merge_worktree(
         ));
     }
 
+    refuse_unresolved_merge(repo_path)?;
+
     // Phase F: structured pre-merge guard. Compute "what would change" ∩
     // "what is currently dirty in destination" and refuse the merge if the
     // intersection is non-empty. Old behaviour ("just refuse if anything is
@@ -595,6 +597,8 @@ pub fn merge_worktree_force(
         ));
     }
 
+    refuse_unresolved_merge(repo_path)?;
+
     // Recompute the conflict set from scratch — caller may have raced with
     // the user, and we want the stash to actually capture what's dirty.
     let conflicting_files = compute_premerge_conflicts(repo_path, branch_name, true)?;
@@ -602,7 +606,13 @@ pub fn merge_worktree_force(
     let stash_ref = if conflicting_files.is_empty() {
         None
     } else {
-        let stash_msg = format!("auto-stash before force-merge of {}", branch_name);
+        // Unique per call: two force-merges of one branch name from two
+        // worktrees share this stash stack and must not find each other's entry.
+        let stash_msg = format!(
+            "auto-stash before force-merge of {} [{}]",
+            branch_name,
+            uuid::Uuid::new_v4()
+        );
         // `stash push --include-untracked -m <msg> -- <files>` is the most
         // surgical form: only the listed paths are stashed. We don't want
         // to wholesale-stash the user's working tree because it may contain
@@ -639,16 +649,18 @@ pub fn merge_worktree_force(
                 .map(|(sha, _)| sha)
         };
         if let Err(e) = run_git_command(repo_path, &arg_refs) {
-            // `stash push -- <paths>` can record its entry and THEN fail
-            // without touching the working tree — e.g. for the source of a
-            // staged rename (a path deleted in the index), where git's
-            // post-save pathspec check reports "did not match any files".
-            // Name that entry rather than leave it unreported on the stack.
+            // `stash push -- <paths>` can record its entry and THEN fail: with
+            // the working tree intact (the source of a staged rename fails
+            // git's post-save pathspec check), or with some files already
+            // reverted (a later one could not be unlinked). In the second case
+            // the entry may hold the only full copy, so name it and never call
+            // it redundant.
             let leftover = find_ours()
                 .map(|sha| {
                     format!(
-                        " git left stash entry {sha} behind; the working tree was not \
-                         changed, so it duplicates work still in place"
+                        " git left stash entry {sha} behind and may have reverted some \
+                         files already. Keep the entry until you have compared it with \
+                         your working tree: git stash show -p --include-untracked {sha}"
                     )
                 })
                 .unwrap_or_default();
@@ -711,8 +723,11 @@ pub fn merge_worktree_force(
                         conflicts,
                         summary: format!(
                             "Merge conflicts detected after stash. Merge aborted. \
-                             Stash preserved — restore with `git stash apply {}`.",
-                            stash_ref.as_deref().unwrap_or("<none>")
+                             {}",
+                            stash_ref.as_deref().map_or_else(
+                                || "Nothing was stashed.".to_string(),
+                                |sha| format!("Stash preserved. {}", stash_recovery_hint(sha)),
+                            )
                         ),
                         blocked: None,
                     },
@@ -720,10 +735,55 @@ pub fn merge_worktree_force(
                     stashed_files: conflicting_files,
                 })
             } else {
-                Err(format!("Force-merge failed: {}", e))
+                // git refused before merging (e.g. an unrelated staged file).
+                // The stashed files are already out of the tree, so the error
+                // must say where they are.
+                let recovery = stash_ref
+                    .as_deref()
+                    .map(|sha| {
+                        format!(
+                            " Your dirty changes were stashed before the merge. {}",
+                            stash_recovery_hint(sha)
+                        )
+                    })
+                    .unwrap_or_default();
+                Err(format!("Force-merge failed: {e}.{recovery}"))
             }
         }
     }
+}
+
+/// Fail when the destination is in the middle of a merge or has unmerged paths.
+/// A merge attempted then fails on the EARLIER one: the conflict arm's
+/// `merge --abort` would discard the operator's half-finished resolution, and a
+/// force-merge would first stash an already-staged one. A failed read is an
+/// error, never "nothing unresolved".
+fn refuse_unresolved_merge(repo_path: &Path) -> Result<(), String> {
+    let unmerged = read_unmerged_paths(repo_path)?;
+    let merge_head = run_git_command(repo_path, &["rev-parse", "--git-path", "MERGE_HEAD"])?;
+    let merging = repo_path.join(merge_head.trim()).exists();
+    if unmerged.is_empty() && !merging {
+        return Ok(());
+    }
+    let detail = if unmerged.is_empty() {
+        "a resolved merge is not committed yet".to_string()
+    } else {
+        format!("unresolved conflicts in {}", unmerged.join(", "))
+    };
+    Err(format!(
+        "The destination has an earlier operation in progress (merge NOT attempted). \
+         Commit or abort it first: {detail}"
+    ))
+}
+
+/// How to get work back out of the stash entry `sha`. `stash apply` refuses an
+/// untracked file whose path the merge has since created; that file's content
+/// is in the entry's third parent.
+pub(crate) fn stash_recovery_hint(sha: &str) -> String {
+    format!(
+        "Recover with: git stash apply {sha} (if it reports that an untracked file \
+         already exists, read your version with: git show \"{sha}^3:<path>\")"
+    )
 }
 
 /// Every stash entry as `(commit sha, subject)`, newest first. An empty stash
@@ -741,12 +801,17 @@ fn stash_entries(repo_path: &Path) -> Result<Vec<(String, String)>, String> {
 /// would C-quote is reported as the file's real name). Empty when the read
 /// fails.
 fn unmerged_paths(repo_path: &Path) -> Vec<String> {
-    run_git_command(repo_path, &["diff", "--name-only", "-z", "--diff-filter=U"])
-        .unwrap_or_default()
+    read_unmerged_paths(repo_path).unwrap_or_default()
+}
+
+/// [`unmerged_paths`], with a failed read reported instead of read as none.
+fn read_unmerged_paths(repo_path: &Path) -> Result<Vec<String>, String> {
+    let out = run_git_command(repo_path, &["diff", "--name-only", "-z", "--diff-filter=U"])?;
+    Ok(out
         .split('\0')
         .filter(|l| !l.is_empty())
         .map(|l| l.to_string())
-        .collect()
+        .collect())
 }
 
 /// Result of a force-merge: the underlying merge plus stash bookkeeping so
@@ -1402,8 +1467,79 @@ mod tests {
         let left = run(&repo, &["stash", "list", "--format=%H"]);
         let sha = left.lines().next().expect("git left an entry");
         assert!(err.contains(sha), "error must name {sha}: {err}");
+        assert!(err.contains("Keep the entry"), "{err}");
         // The working tree still holds the operator's rename.
         assert!(run(&repo, &["status", "--porcelain"]).starts_with("R  foo.rs -> moved.rs"));
+    }
+
+    #[test]
+    fn test_force_merge_refused_after_stash_names_the_stash() {
+        // Diverged branches, an overlapping edit (stashed), and an unrelated
+        // staged file that makes git refuse the merge with no unmerged paths.
+        let (_dir, repo, branch) = init_repo_with_branch();
+        fs::write(repo.join("extra.rs"), "// main only\n").unwrap();
+        run(&repo, &["add", "extra.rs"]);
+        run(&repo, &["commit", "-q", "-m", "main: diverge"]);
+        // Edit a path the branch did not touch, so only foo.rs is stashed.
+        fs::write(repo.join("bar.rs"), "// staged, unrelated\n").unwrap();
+        run(&repo, &["add", "bar.rs"]);
+        fs::write(repo.join("foo.rs"), "// operator edit\n").unwrap();
+
+        let err = merge_worktree_force(&repo, &branch, "main").expect_err("git must refuse");
+        let sha = run(&repo, &["rev-parse", "refs/stash"]);
+        assert!(err.contains(sha.trim()), "error must name the stash: {err}");
+        assert_eq!(
+            run(&repo, &["show", "refs/stash:foo.rs"]),
+            "// operator edit\n"
+        );
+    }
+
+    #[test]
+    fn test_merges_refuse_and_keep_an_unresolved_merge() {
+        // bar.rs is mid-resolution from another merge; feat-x touches only
+        // foo.rs, so the overlap guard alone lets the merge through and its
+        // conflict arm would `merge --abort` the operator's resolution.
+        let (_dir, repo, branch) = init_repo_with_branch();
+        run(&repo, &["checkout", "-q", "-b", "feat-bar"]);
+        fs::write(repo.join("bar.rs"), "// theirs\n").unwrap();
+        run(&repo, &["commit", "-q", "-am", "feat-bar: change bar"]);
+        run(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("bar.rs"), "// ours\n").unwrap();
+        run(&repo, &["commit", "-q", "-am", "main: change bar"]);
+        // feat-x must not differ from main on bar.rs, or the guard would fire.
+        run(&repo, &["checkout", "-q", &branch]);
+        run(&repo, &["checkout", "-q", "main", "--", "bar.rs"]);
+        run(&repo, &["commit", "-q", "-m", "feat-x: same bar"]);
+        run(&repo, &["checkout", "-q", "main"]);
+        assert!(run_git_command(&repo, &["merge", "feat-bar", "--no-edit"]).is_err());
+        fs::write(repo.join("bar.rs"), "// resolved by hand\n").unwrap();
+        assert_eq!(
+            compute_premerge_conflicts(&repo, &branch, true).expect("conflicts"),
+            Vec::<String>::new(),
+            "the fixture must get past the overlap guard"
+        );
+
+        let err = merge_worktree(&repo, &branch, "main").expect_err("must refuse");
+        assert!(err.contains("bar.rs"), "{err}");
+        let err = merge_worktree_force(&repo, &branch, "main").expect_err("must refuse");
+        assert!(err.contains("bar.rs"), "{err}");
+        assert_eq!(
+            fs::read_to_string(repo.join("bar.rs")).unwrap(),
+            "// resolved by hand\n"
+        );
+        run(&repo, &["rev-parse", "--verify", "MERGE_HEAD"]);
+
+        // Resolved and staged but not committed: no unmerged path is left, and
+        // the merge is still the operator's to conclude.
+        run(&repo, &["add", "bar.rs"]);
+        for err in [
+            merge_worktree(&repo, &branch, "main").expect_err("must refuse"),
+            merge_worktree_force(&repo, &branch, "main").expect_err("must refuse"),
+        ] {
+            assert!(err.contains("not committed yet"), "{err}");
+        }
+        assert_eq!(run(&repo, &["stash", "list"]), "");
+        run(&repo, &["rev-parse", "--verify", "MERGE_HEAD"]);
     }
 
     #[test]
