@@ -148,6 +148,7 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
     let mut cfg_test_active = false;
     let mut cfg_test_depth: i32 = 0;
     let mut pending_cfg_test = false;
+    let mut first_item_line = false;
     let mut depth: i32 = 0;
 
     for (i, raw) in lines.iter().enumerate() {
@@ -161,6 +162,7 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
         }
         if stripped.starts_with("#[cfg(test)]") {
             pending_cfg_test = true;
+            first_item_line = true;
         }
 
         let opens = line.matches('{').count() as i32;
@@ -209,6 +211,20 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
             // Left pending, it would latch onto the NEXT braced item, which is
             // production code.
             pending_cfg_test = false;
+        } else if pending_cfg_test && !is_comment(line) && !stripped.starts_with("#[") {
+            // The attributed item's FIRST line. A struct field (`x: T,`) is
+            // complete there; a later line's comma is a multi-line signature's.
+            if first_item_line
+                && line
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .ends_with(',')
+            {
+                pending_cfg_test = false;
+            }
+            first_item_line = false;
         }
         if cfg_test_active && new_depth <= cfg_test_depth {
             cfg_test_active = false;
@@ -245,6 +261,23 @@ fn production_after_an_out_of_line_test_mod_is_still_scanned() {
         scan_production_ddl(parent),
         BTreeSet::from(["widgets".to_string()]),
         "the `#[cfg(test)] mod tests;` line hid the production fn after it"
+    );
+}
+
+/// `#[cfg(test)]` on a struct FIELD ends at that field: the production `impl`
+/// after the struct is still scanned.
+#[test]
+fn production_after_a_test_only_struct_field_is_still_scanned() {
+    let src = "struct S {\n    #[cfg(test)]\n    attempts: u64,\n}\n\nimpl S {\n    fn prod() {\n        let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n    }\n}\n";
+    assert_eq!(
+        scan_production_ddl(src),
+        BTreeSet::from(["widgets".to_string()]),
+        "the `#[cfg(test)]` field hid the production impl after it"
+    );
+    let multiline_fn = "#[cfg(test)]\nfn t(\n    a: u8,\n) {\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}\n";
+    assert!(
+        scan_production_ddl(multiline_fn).is_empty(),
+        "control: a parameter's comma must not end a test fn"
     );
 }
 

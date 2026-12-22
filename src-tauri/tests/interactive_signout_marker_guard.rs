@@ -269,6 +269,7 @@ fn production_lines(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth: i32 = 0;
     let mut pending_cfg_test = false;
+    let mut first_item_line = false;
     let mut cfg_test_active = false;
     let mut cfg_test_depth: i32 = 0;
 
@@ -281,6 +282,7 @@ fn production_lines(text: &str) -> Vec<String> {
 
         if !is_comment_line && trimmed.starts_with("#[cfg(test)]") {
             pending_cfg_test = true;
+            first_item_line = true;
         }
 
         if !cfg_test_active && !is_comment_line {
@@ -309,6 +311,20 @@ fn production_lines(text: &str) -> Vec<String> {
             // Left pending, it would latch onto the NEXT braced item, which is
             // production code.
             pending_cfg_test = false;
+        } else if pending_cfg_test && !is_comment_line && !trimmed.starts_with("#[") {
+            // The attributed item's FIRST line. A struct field (`x: T,`) is
+            // complete there; a later line's comma is a multi-line signature's.
+            if first_item_line
+                && raw
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .ends_with(',')
+            {
+                pending_cfg_test = false;
+            }
+            first_item_line = false;
         }
         depth += opens - closes;
         if cfg_test_active && depth <= cfg_test_depth {
@@ -348,6 +364,23 @@ fn production_after_an_out_of_line_test_mod_is_still_scanned() {
             .iter()
             .any(|l| l.contains(CLEAR_CALL)),
         "the `#[cfg(test)] mod tests;` line hid the production fn after it"
+    );
+}
+
+/// `#[cfg(test)]` on a struct FIELD ends at that field: the production `impl`
+/// after the struct is still scanned.
+#[test]
+fn production_after_a_test_only_struct_field_is_still_scanned() {
+    let sees_clear = |src: &str| production_lines(src).iter().any(|l| l.contains(CLEAR_CALL));
+    assert!(
+        sees_clear("struct S {\n    #[cfg(test)]\n    attempts: u64,\n}\n\nimpl S {\n    fn prod(&self) {\n        self.clear_interactive_signed_out();\n    }\n}\n"),
+        "the `#[cfg(test)]` field hid the production impl after it"
+    );
+    assert!(
+        !sees_clear(
+            "#[cfg(test)]\nfn t(\n    s: &S,\n) {\n    s.clear_interactive_signed_out();\n}\n"
+        ),
+        "control: a parameter's comma must not end a test fn"
     );
 }
 
