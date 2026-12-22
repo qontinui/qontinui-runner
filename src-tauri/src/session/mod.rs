@@ -2492,7 +2492,7 @@ impl SessionRegistry {
         // Snapshot the transport handle + transport ref under the lock,
         // then drop the lock before calling transport.close (which may
         // block on subprocess teardown).
-        let snapshot = (|| {
+        let snapshot: Result<_, SessionError> = (|| {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let rec = sessions.get_mut(&id).ok_or(SessionError::NotFound(id))?;
             if matches!(rec.state, SessionState::Closed) {
