@@ -102,7 +102,8 @@ import { useTranscriptSessions } from "../useTranscriptSessions";
 import { useSessionManager } from "../useSessionManager";
 import { deriveSyntheticTabs } from "../syntheticTabs";
 import { revealTabInLayout } from "../tabReveal";
-import { rightPanelModeAfterRowSelect } from "../sessionManagerLiveRows";
+import { rightPanelModeAfterRowSelect, visibleTabIdsForLayout } from "../sessionManagerLiveRows";
+import { useHotField } from "../useTerminalHotStore";
 import { useZoneLabelsAndTags } from "../useZoneLabelsAndTags";
 import { TerminalOutputCoalescer, base64ToBytes, chunkEndOffset } from "../terminalOutputTap";
 import { getTerminalHotStore } from "../terminalHotStore";
@@ -767,7 +768,7 @@ const PageSessionScope = memo(function PageSessionScope({
   // Stable identities for the callbacks the resume funnel closes over: each
   // forwards through a ref, so none needs to change between renders, and an
   // inline arrow here would hand `gatedResume`, `handleResumeSession`,
-  // `resumeClick` and the bulk `bulkResume` a new identity every render.
+  // `resumeClick` and the Session Manager's resume a new identity every render.
   const setRightPanelModeViaRef = useCallback(
     (
       v: React.SetStateAction<
@@ -790,11 +791,6 @@ const PageSessionScope = memo(function PageSessionScope({
   // leaving any newer notice in place.
   const withdrawResumeNotice = useCallback(
     (message: string) => notificationSetterRef.current(withdrawNoticeUpdate(message)),
-    [],
-  );
-  // The bulk "resume selected" summary (resumed / already live / unknown).
-  const notifyBulkResume = useCallback(
-    (n: { message: string; type: "success" | "error" }) => notificationSetterRef.current(n),
     [],
   );
 
@@ -842,6 +838,20 @@ const PageSessionScope = memo(function PageSessionScope({
   // anyway via the upstream sessionStates dep).
   const desktopNotifyFlag = instanceStorage.getItem("zone-desktop-notify") === "true";
 
+  // The `On screen` / `Hidden here` split of each row's location axis.
+  const visibleTabIds = useMemo(
+    () =>
+      visibleTabIdsForLayout({
+        workMode: zoneLayout.workMode,
+        shownTabId: zoneLayout.shownTabId,
+        assignments: zoneLayout.assignments,
+        maximizedZone: zoneLayout.maximizedZone,
+      }),
+    [zoneLayout.workMode, zoneLayout.shownTabId, zoneLayout.assignments, zoneLayout.maximizedZone],
+  );
+  // Feeds the `Waiting on lock` activity.
+  const tabLockStates = useHotField(pageId, "lockStates");
+
   const sessionManager = useSessionManager({
     // Synthetic tabs included so `tabSessionMap` correlation places tab-backed
     // injected fakes (idle / error / completed) in the right StatusStrip
@@ -877,8 +887,13 @@ const PageSessionScope = memo(function PageSessionScope({
       // keep painting the previous session's messages under it, so close it.
       rightPanelModeSetterRef.current((mode) => rightPanelModeAfterRowSelect(source, mode));
     },
-    onCloseSessionTab: terminalManager.closeTerminal,
-    onNotify: notifyBulkResume,
+    onCloseSessionTab: terminalManager.closeTerminalReporting,
+    visibleTabIds,
+    tabLockStates,
+    pageId,
+    windowLabel: myWindowLabel,
+    // Focusing a session clears its unseen-activity dot.
+    focusedTabId: activeId ?? null,
   });
 
   const workflowGen = useWorkflowGeneration({

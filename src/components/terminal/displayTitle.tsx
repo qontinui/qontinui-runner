@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import type { TerminalTab } from "./useTerminalManager";
-import { useLiveClaudeSessionNames } from "./useLiveClaudeSessionNames";
+import { useLiveClaudeSessions } from "./useLiveClaudeSessions";
 import { paneLabel, type PaneLabel } from "./paneLabel";
 
 /**
@@ -133,7 +133,7 @@ export function resolvePaneLabel({
 
 /** Pane label for one tab, reading the shared registry store (one poller). */
 export function usePaneLabel(tab: DisplayTitleTab): PaneLabel {
-  const registryNames = useLiveClaudeSessionNames();
+  const registryNames = useLiveClaudeSessions().names;
   return resolvePaneLabel({ tab, registryNames });
 }
 
@@ -142,7 +142,7 @@ export function usePaneLabel(tab: DisplayTitleTab): PaneLabel {
  * store — no per-component poller.
  */
 export function useDisplayTitle(tab: DisplayTitleTab): string {
-  const registryNames = useLiveClaudeSessionNames();
+  const registryNames = useLiveClaudeSessions().names;
   return resolveDisplayTitle({ tab, registryNames });
 }
 
@@ -151,7 +151,7 @@ export function useDisplayTitle(tab: DisplayTitleTab): string {
  * per row is impossible. Still one subscription.
  */
 export function useDisplayTitleResolver(): (tab: DisplayTitleTab) => string {
-  const registryNames = useLiveClaudeSessionNames();
+  const registryNames = useLiveClaudeSessions().names;
   return useCallback((tab) => resolveDisplayTitle({ tab, registryNames }), [registryNames]);
 }
 

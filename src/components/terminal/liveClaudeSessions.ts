@@ -77,6 +77,21 @@ export interface LiveClaudeSession {
   terminalId?: string;
   /** The grid page of {@link terminalId}. Absent on the same terms. */
   pageId?: string;
+  /**
+   * This runner owns the process — it is in the runner's process subtree (a
+   * PTY tab's shell → `claude`) or in `ai_pid_tracker`. A live row with
+   * `runnerManaged: false` and no tab here is the Session Manager's
+   * `Outside runner` location.
+   */
+  runnerManaged: boolean;
+}
+
+/** What the Session Manager reads per live session id. */
+export interface LiveRegistryEntry {
+  pid: number;
+  /** Claude Code's self-reported status (`idle` / `busy` / `waiting` / …). */
+  status: string;
+  runnerManaged: boolean;
 }
 
 /**
@@ -169,6 +184,20 @@ export function extractLiveSessionsStrict(data: unknown): LiveClaudeSession[] | 
   const parsed = parseLivePayload(data);
   if (parsed === null || parsed.partial) return null;
   return parsed.rows;
+}
+
+/**
+ * The rows the runner read plus whether the read was incomplete, or `null`
+ * when the payload's shape is not understood. For a consumer that keeps
+ * showing what WAS read during a partial read and reads only the ids MISSING
+ * from it as UNKNOWN (the Session Manager's registry store) — a row PRESENT
+ * in a partial read is live either way.
+ */
+export function extractLiveSessionsWithCompleteness(
+  data: unknown,
+): { rows: LiveClaudeSession[]; partial: boolean } | null {
+  const parsed = parseLivePayload(data);
+  return parsed === null ? null : { rows: parsed.rows, partial: parsed.partial };
 }
 
 /**
@@ -270,6 +299,40 @@ export function registryNamesBySessionId(
   const byId = new Map<string, string>();
   for (const [sessionId, s] of bestById) {
     byId.set(sessionId, s.name.trim());
+  }
+  return byId;
+}
+
+/**
+ * Build the `sessionId → {pid, status, runnerManaged}` lookup the Session
+ * Manager's status classifier joins on — the per-session match that replaced
+ * guessing "external" from a COUNT of unmanaged processes.
+ *
+ * Several live processes may share one session id; the most recently updated
+ * row wins, the same tiebreak {@link registryNamesBySessionId} uses, so the
+ * name and the status a card shows describe the same window.
+ *
+ * Returns `null` — shape not understood, i.e. liveness UNKNOWN — when any row
+ * lacks a boolean `runnerManaged`: defaulting it either way would state a
+ * location (`Outside runner`, or in this runner) the payload never said.
+ */
+export function liveRegistryBySessionId(
+  sessions: readonly LiveClaudeSession[],
+): Map<string, LiveRegistryEntry> | null {
+  const bestById = new Map<string, LiveClaudeSession>();
+  for (const s of sessions) {
+    if (typeof s.runnerManaged !== "boolean") return null;
+    if (!s.sessionId) continue;
+    const held = bestById.get(s.sessionId);
+    if (held === undefined || recencyOf(s) > recencyOf(held)) bestById.set(s.sessionId, s);
+  }
+  const byId = new Map<string, LiveRegistryEntry>();
+  for (const [sessionId, s] of bestById) {
+    byId.set(sessionId, {
+      pid: s.pid,
+      status: typeof s.status === "string" ? s.status : "",
+      runnerManaged: s.runnerManaged,
+    });
   }
   return byId;
 }

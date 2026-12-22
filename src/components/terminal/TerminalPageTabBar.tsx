@@ -40,6 +40,11 @@ interface TerminalPageTabBarProps {
   /** Last-known count of tabs the button would close; 0 disables it. Omitted = unknown, stays enabled. */
   emptyPageCount?: number;
   /**
+   * A Session Manager row or group was dropped on a page tab: move its live
+   * terminal tabs (`tabIds`) to that page.
+   */
+  onDropSessionTabs?: (pageId: string, tabIds: string[]) => void;
+  /**
    * The last auto-prune of empty auto-created pages and/or the one-time name
    * repair, while its Undo window is open (the page hook times it out). Shown
    * in the note slot; `null`/omitted shows nothing.
@@ -69,6 +74,7 @@ export function TerminalPageTabBar({
   onReorganize,
   onCloseEmptyPages,
   emptyPageCount,
+  onDropSessionTabs,
   pruneNotice,
   onUndoPrune,
   onPopOut,
@@ -216,6 +222,7 @@ export function TerminalPageTabBar({
               onReorder={onReorderPage}
               onPopOut={onPopOutPage}
               onRemove={pages.length > 1 ? onRemovePage : undefined}
+              onDropSessionTabs={onDropSessionTabs}
             />
           );
         })}
