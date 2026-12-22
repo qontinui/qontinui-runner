@@ -1253,6 +1253,10 @@ mod tests {
         run(&path, &["config", "user.email", "test@example.com"]);
         run(&path, &["config", "user.name", "Test User"]);
         run(&path, &["config", "commit.gpgsign", "false"]);
+        // Checkouts must write the committed bytes: Git for Windows defaults to
+        // core.autocrlf=true, which turns `\n` into `\r\n` on every checkout,
+        // stash and merge, and the tests compare file contents exactly.
+        run(&path, &["config", "core.autocrlf", "false"]);
 
         // Initial commit: foo.rs and bar.rs live on main.
         fs::write(path.join("foo.rs"), "// main version of foo\n").unwrap();
