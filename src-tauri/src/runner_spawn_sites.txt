@@ -26,7 +26,7 @@
 #     runner_spawn_sites::removing_the_unattended_gate_from_run_continuation_terminal_fails_the_guard
 # proves it can fail).
 #
-# Columns:  file (relative to src/) | fn | class | detail [| spawn kind]
+# Columns:  file (relative to src/) | fn | class | detail [| spawn kind] [| facts]
 #
 # The fifth column is on `autonomous` rows ONLY, and every autonomous row has it
 # (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap,
@@ -47,6 +47,27 @@
 #   n/a         the site starts a workflow run, not a session process; the spawns a
 #               workflow makes are gated where they happen.
 #
+# facts — the LAST column; REQUIRED on autonomous / operator rows (after the spawn kind on an
+# autonomous row), ABSENT on helper / exempt rows (plan
+# 2026-10-23-session-duration-by-work-type-and-per-device-session-load, Phase 4). How the
+# session this site launches reaches the run ledger (coord.session_runs) with its spawn facts:
+#   <route> <origins> [@ <hop> > <hop> …]
+#     route    stamp    the site calls `stamp_spawn_facts(` (the terminal plane: the facts land
+#                       on the lifecycle record the spawn opened)
+#              agentic  the site calls `register_session_in(` or `agentic_headless_start(`
+#                       (the agentic ledger: a session with no confirmed lifecycle record)
+#              record   the facts fn writes `spawn: Some(` onto a lifecycle record literal
+#     origins  `+`-joined SpawnOrigin wire names; the facts fn must contain `SpawnFacts::new(`
+#              and `SpawnOrigin::<Variant>` for each — or `caller`, which requires
+#              `SpawnFacts::new(origin` (an origin-parameterised door passing its caller's)
+#     @ hops   the facts fn, when it is not the site: each hop calls the next, and the site
+#              either calls the first hop or is called by one of them
+#   none: <reason>   the session reaches NEITHER plane — say why; it is a recorded
+#                    undercount of the run ledger, not an oversight
+# Pinned by runner_spawn_sites::every_launching_site_states_its_run_facts, whose mutation twin
+# runner_spawn_sites::removing_the_facts_stamp_from_terminal_create_fails_the_guard proves it can
+# fail.
+#
 # class / detail:
 #   autonomous  a spawn the runner makes without an operator at THIS runner asking for
 #               it — or a door shared by an autonomous caller and an operator twin, which
@@ -63,60 +84,60 @@
 #   exempt      not new work: continues or replaces a session that is already running,
 #               or launches nothing. detail = why (non-empty).
 
-agent_runtime.rs | run_agent_subprocess | autonomous | start_launch_task > run_agent_subprocess | headless
-agent_runtime.rs | run_condition_check_terminal | autonomous | run_condition_check_terminal | pty
-agent_runtime.rs | run_continuation_headless | autonomous | run_gate_continuation_inner > run_continuation_headless | headless
-agent_runtime.rs | run_continuation_terminal | autonomous | run_gate_continuation_inner | pty
+agent_runtime.rs | run_agent_subprocess | autonomous | start_launch_task > run_agent_subprocess | headless | agentic coord_dispatch
+agent_runtime.rs | run_condition_check_terminal | autonomous | run_condition_check_terminal | pty | stamp coord_dispatch
+agent_runtime.rs | run_continuation_headless | autonomous | run_gate_continuation_inner > run_continuation_headless | headless | agentic gate_continuation+unit_continuation @ run_gate_continuation_inner > continuation_run_facts
+agent_runtime.rs | run_continuation_terminal | autonomous | run_gate_continuation_inner | pty | stamp gate_continuation+unit_continuation @ continuation_run_facts
 claude_session/runner.rs | run_claude_session_interactive | helper | run_claude_session_interactive(
 claude_session/runner.rs | run_claude_session_interactive_with_retry | helper | run_claude_session_interactive_with_retry(
-commands/ai_session.rs | create_ai_session | operator | -
-commands/ai_session.rs | resume_ai_sessions | autonomous | resume_ai_sessions | headless
+commands/ai_session.rs | create_ai_session | operator | - | agentic operator_chat
+commands/ai_session.rs | resume_ai_sessions | autonomous | resume_ai_sessions | headless | agentic boot_resume
 commands/config.rs | get_workspace_paths_impl | exempt | only resolves the spawn script's path for display; launches nothing
-commands/session.rs | session_start | operator | -
+commands/session.rs | session_start | operator | - | stamp operator_terminal
 commands/terminal.rs | create_terminal_session_backend | helper | create_terminal_session_backend(
 commands/terminal.rs | create_tracked_terminal_session_backend | helper | create_tracked_terminal_session_backend(
-commands/terminal.rs | terminal_create | operator | -
+commands/terminal.rs | terminal_create | operator | - | stamp operator_terminal
 commands/terminal.rs | run_session_migration | exempt | moves a live session onto another account — the work is already running (both the webview's `terminal_migrate_session_account` and the invoke proxy's arm enter here, each passing its own SpawnOrigin)
 config_report_cmd.rs | seam_reports | exempt | builds the fix-agent command ONLY to report its environment (the seam table); never spawns it
-fixer/trigger.rs | launch_fixer | autonomous | launch_fixer | n/a
-follow_up/trigger.rs | launch_follow_up | autonomous | launch_follow_up | n/a
-looping_agent_supervisor.rs | spawn_looping_agent_terminal | autonomous | spawn_looping_agent_terminal | pty
-mcp/ai_session.rs | run_prompt | autonomous | run_prompt | headless
-mcp/backend_relay.rs | handle_chat_create | autonomous | handle_chat_create | headless
-mcp/backend_relay.rs | handle_terminal_create | autonomous | handle_terminal_create | pty
-mcp/sessions.rs | spawn_session | autonomous | spawn_session | headless
-mcp/steward.rs | start_steward | autonomous | start_steward | pty
-mcp/task_run_workflow_state.rs | resume_task_run | autonomous | resume_task_run | n/a
-mcp/task_runs.rs | create_ai_session | autonomous | create_ai_session | headless
-mcp/task_runs.rs | resume_task_run | autonomous | resume_task_run | n/a
+fixer/trigger.rs | launch_fixer | autonomous | launch_fixer | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+follow_up/trigger.rs | launch_follow_up | autonomous | launch_follow_up | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+looping_agent_supervisor.rs | spawn_looping_agent_terminal | autonomous | spawn_looping_agent_terminal | pty | stamp looping_agent
+mcp/ai_session.rs | run_prompt | autonomous | run_prompt | headless | none: launches through the external spawn-independent-claude.py script, which picks the child's Claude session id - the runner never learns it, so no run row has a key
+mcp/backend_relay.rs | handle_chat_create | autonomous | handle_chat_create | headless | none: a relay chat ClaudeSession spawned with no cli_session_ctx - the runner mints its CLI session id (cli_session_pin), but this door never registers the session with coord through register_session_in, so the agentic ledger starts no run for it and the run is a recorded undercount
+mcp/backend_relay.rs | handle_terminal_create | autonomous | handle_terminal_create | pty | stamp unknown
+mcp/sessions.rs | spawn_session | autonomous | spawn_session | headless | none: a ClaudeSession spawned with no cli_session_ctx - the runner mints its CLI session id (cli_session_pin), but this door never registers the session with coord through register_session_in, so the agentic ledger starts no run for it and the run is a recorded undercount
+mcp/steward.rs | start_steward | autonomous | start_steward | pty | stamp caller
+mcp/task_run_workflow_state.rs | resume_task_run | autonomous | resume_task_run | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+mcp/task_runs.rs | create_ai_session | autonomous | create_ai_session | headless | none: a ClaudeSession spawned with no cli_session_ctx - the runner mints its CLI session id (cli_session_pin), but this door never registers the session with coord through register_session_in, so the agentic ledger starts no run for it and the run is a recorded undercount
+mcp/task_runs.rs | resume_task_run | autonomous | resume_task_run | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
 # The scheduler's RemoteAgent launch (plan 2026-09-13-nightly-return-to-main-sweep, Phase 5b)
 # reaches spawn_claude_child directly instead of POSTing /prompts/run. All three of the
 # scheduler's entry points gate on the device drain before the task runs (tick's
 # partition_for_drain, reconcile_task's drain_gate_for_work, run_task_now's drain_gate);
 # the chain below names the periodic one.
-scheduler_remote_agent.rs | launch | autonomous | scheduler_service.rs::tick_pass > scheduler_service.rs::try_start_due_task > scheduler_service.rs::run_marked_task > scheduler_service.rs::launch_and_await_remote_agent > launch | headless
-mcp/tauri_proxy.rs | dispatch | autonomous | dispatch | pty
-mcp/terminals.rs | create_terminal_handler | autonomous | create_terminal_handler | pty
+scheduler_remote_agent.rs | launch | autonomous | scheduler_service.rs::tick_pass > scheduler_service.rs::try_start_due_task > scheduler_service.rs::run_marked_task > scheduler_service.rs::launch_and_await_remote_agent > launch | headless | agentic scheduler
+mcp/tauri_proxy.rs | dispatch | autonomous | dispatch | pty | stamp unknown
+mcp/terminals.rs | create_terminal_handler | autonomous | create_terminal_handler | pty | stamp unknown
 mcp/test_fixtures/pending_message_seam.rs | open_bound_terminal_handler | exempt | debug-build test seam (POST /ui-bridge/test/open-bound-terminal): opens a bare shell that prints one line and launches nothing — never claude, no session work
-mcp/unified_workflows.rs | execute_inline_workflow | autonomous | execute_inline_workflow | n/a
-mcp/unified_workflows.rs | generate_unified_workflow_async | autonomous | generate_unified_workflow_async | n/a
-mcp/unified_workflows.rs | run_composed_workflow | autonomous | run_composed_workflow | n/a
-mcp/unified_workflows.rs | run_unified_workflow | autonomous | run_unified_workflow | n/a
-meta_optimizer/trigger.rs | launch_optimizer_internal | autonomous | launch_optimizer_internal | n/a
-orchestration_loop/ai_session_executor.rs | dispatch_subtask | autonomous | dispatch_subtask | headless
+mcp/unified_workflows.rs | execute_inline_workflow | autonomous | execute_inline_workflow | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+mcp/unified_workflows.rs | generate_unified_workflow_async | autonomous | generate_unified_workflow_async | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+mcp/unified_workflows.rs | run_composed_workflow | autonomous | run_composed_workflow | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+mcp/unified_workflows.rs | run_unified_workflow | autonomous | run_unified_workflow | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+meta_optimizer/trigger.rs | launch_optimizer_internal | autonomous | launch_optimizer_internal | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+orchestration_loop/ai_session_executor.rs | dispatch_subtask | autonomous | dispatch_subtask | headless | agentic orchestration @ worker_spawn_facts
 orchestration_loop/fix_agent.rs | build_fix_agent_command_with | helper | build_fix_agent_command_with(
 orchestration_loop/fix_agent.rs | build_fix_agent_command | helper | build_fix_agent_command(
 orchestration_loop/fix_agent.rs | run_fix_agent | exempt | the fix step of an orchestration loop ALREADY running — carries DrainAdmission::Exempt; the loop's own fan-out is the new work the drain defers
-reflection/trigger.rs | launch_project_reflection | autonomous | launch_project_reflection | n/a
-reflection/trigger.rs | launch_reflection | autonomous | launch_reflection | n/a
-reflection/trigger.rs | launch_ui_bridge_reflection | autonomous | launch_ui_bridge_reflection | n/a
-session/handoff.rs | materialize | autonomous | materialize | pty
+reflection/trigger.rs | launch_project_reflection | autonomous | launch_project_reflection | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+reflection/trigger.rs | launch_reflection | autonomous | launch_reflection | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+reflection/trigger.rs | launch_ui_bridge_reflection | autonomous | launch_ui_bridge_reflection | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+session/handoff.rs | materialize | autonomous | materialize | pty | record coord_dispatch @ materialize_restore_registry > registry_record_from_restore_payload
 session/mod.rs | start | helper | .start(intent)
 session/mod.rs | start_inner | helper | .start_inner(
 session/mod.rs | start_with_parent | helper | .start_with_parent(
-session/respawn.rs | materialize | autonomous | materialize | pty
+session/respawn.rs | materialize | autonomous | materialize | pty | stamp respawn
 session/respawn.rs | spawn_next | helper | .spawn_next(
-session/resume_door.rs | resume_one | autonomous | resume_one | pty
+session/resume_door.rs | resume_one | autonomous | resume_one | pty | stamp respawn
 session/resume_door.rs | spawn_next | helper | .spawn_next(
 session/transport/claude_cli.rs | start | helper | transport.start(
 session/transport/pty.rs | start | helper | transport.start(
@@ -132,7 +153,7 @@ terminal/account_migration.rs | spawn_with | helper | .spawn_with(
 # confirm_respawn drives each caller's own `spawn_next` (the first spawn and every retry after a
 # resumed CLI died) — plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn Phase 4.
 terminal/respawn_liveness.rs | confirm_respawn | helper | confirm_respawn(
-trigger_system/executor.rs | execute_triggered_workflow | autonomous | execute_triggered_workflow | n/a
+trigger_system/executor.rs | execute_triggered_workflow | autonomous | execute_triggered_workflow | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
 unified_ai_session.rs | execute | exempt | a phase of a unified-workflow run that is already running; every workflow START is a gated row here
-unified_workflow_executor/auto_run.rs | launch_workflow_by_id | autonomous | launch_workflow_by_id | n/a
-unified_workflow_executor/startup_resume.rs | resume_interrupted_workflows | autonomous | resume_interrupted_workflows | n/a
+unified_workflow_executor/auto_run.rs | launch_workflow_by_id | autonomous | launch_workflow_by_id | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
+unified_workflow_executor/startup_resume.rs | resume_interrupted_workflows | autonomous | resume_interrupted_workflows | n/a | none: a workflow run - its AI phases launch Claude sessions under ids the executor mints itself (unified_workflow_executor/phases/agentic.rs), but nothing registers those sessions as runs (no register_session_in or agentic_headless_start states facts for them); the loop controller's umbrella registration states none and is deliberately not a run, so these runs are a recorded undercount
