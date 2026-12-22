@@ -482,10 +482,10 @@ test("main: a bad argument exits 2 before touching git or cargo", () => {
 
 // ------------------------------------------------------------ real I/O shape
 
-test("cargoAuditArgs: HEAD fetches, BASE does not, both name the same --db, lock and every ignore", () => {
+test("cargoAuditArgs: HEAD fetches from the named DB URL, BASE does not, both name the same --db, lock and every ignore", () => {
   const head = cargoAuditArgs({ db: "/s/db", lockPath: "/s/l/Cargo.lock", fetch: true, ignores: IGNORES });
   const base = cargoAuditArgs({ db: "/s/db", lockPath: "/s/l2/Cargo.lock", fetch: false, ignores: IGNORES });
-  assert.deepEqual(head, ["audit", "--json", "--db", "/s/db", "--file", "/s/l/Cargo.lock", "--ignore", "RUSTSEC-2023-0071", "--ignore", "RUSTSEC-2026-0620"]);
+  assert.deepEqual(head, ["audit", "--json", "--db", "/s/db", "--file", "/s/l/Cargo.lock", "--url", "https://github.com/RustSec/advisory-db.git", "--ignore", "RUSTSEC-2023-0071", "--ignore", "RUSTSEC-2026-0620"]);
   assert.deepEqual(base, ["audit", "--json", "--db", "/s/db", "--file", "/s/l2/Cargo.lock", "--no-fetch", "--no-yanked", "--ignore", "RUSTSEC-2023-0071", "--ignore", "RUSTSEC-2026-0620"]);
 });
 
