@@ -18,12 +18,16 @@ import {
   verifyFrontend,
   verifyRust,
 } from "../frontend-provenance.mjs";
+import { withoutRepoLocalGitEnv } from "../lib/repo-local-git-env.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 function repo() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "prov-"));
-  const g = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: "pipe" });
+  // Scrubbed: run from inside a git hook, an inherited GIT_DIR would send this
+  // fixture's config writes and commit to the hook's repository.
+  const env = withoutRepoLocalGitEnv(process.env);
+  const g = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: "pipe", env });
   g("init", "-q");
   g("config", "user.email", "t@example.com");
   g("config", "user.name", "t");
