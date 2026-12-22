@@ -115,6 +115,8 @@ use uuid::Uuid;
 use qontinui_runner_lib::profiles::connected_coord_base;
 
 use super::canonical_paths::default_canonical_path;
+use super::fs_capacity::{fs_capacity, InodeReading};
+use super::temp_volumes::{probe_temp_volumes, TempVolumeReport};
 use crate::ci_node::admission::MountReading;
 // The trunk resolver used to live here, private. It now backs four call sites
 // across the binary (this census, the reclaim-safety probe, the fleet tree
@@ -443,6 +445,7 @@ fn merged_snapshot(
             volumes,
             worktrees,
             cargo_locks: None,
+            temp_volumes: None,
         }),
         taken_at: now,
         build_ms,
@@ -747,6 +750,21 @@ impl ChunkPoster {
             volumes,
             worktrees,
             cargo_locks,
+            temp_volumes: None,
+        }
+    }
+
+    /// The volumes-only body: [`ChunkPoster::body`] plus the temp mounts, which
+    /// only this body carries.
+    fn volumes_body(
+        &self,
+        volumes: Vec<VolumeReport>,
+        temp_volumes: Vec<TempVolumeReport>,
+        cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
+    ) -> WorktreeCensusReq {
+        WorktreeCensusReq {
+            temp_volumes: Some(temp_volumes),
+            ..self.body(volumes, Vec::new(), cargo_locks)
         }
     }
 
@@ -763,6 +781,7 @@ impl ChunkPoster {
     async fn post_volumes(
         &mut self,
         volumes: Vec<VolumeReport>,
+        temp_volumes: Vec<TempVolumeReport>,
         cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
     ) {
         // DEFENSIVE, not a live path: the only caller
@@ -776,7 +795,7 @@ impl ChunkPoster {
         if volumes.is_empty() {
             return;
         }
-        let body = self.body(volumes, Vec::new(), cargo_locks);
+        let body = self.volumes_body(volumes, temp_volumes, cargo_locks);
         self.send(body, false).await;
     }
 
@@ -1028,6 +1047,11 @@ pub struct VolumeReport {
     /// `2026-11-03-devops-headroom-grades-read-only-and-esp-volumes-against-the-disk-floor`
     /// D3). Skipping `false` would make every writable volume read unknown.
     pub read_only: bool,
+    /// The inode pair, or `null`s with the reason it is unknown. The wire
+    /// contract is on [`InodeReading`]; coord ignores the keys until it learns
+    /// to read them.
+    #[serde(flatten)]
+    pub inodes: InodeReading,
 }
 
 /// Census row for one worktree.
@@ -1382,6 +1406,12 @@ pub struct WorktreeCensusReq {
     /// older coord is unaffected; `Some(vec![])` = measured, no shared targets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
+    /// The temp mounts that are not already in `volumes`. Carried ONLY on the
+    /// 60 s volumes-only POST, and deliberately not as `volumes` rows; the
+    /// contract is in [`super::temp_volumes`]. OMITTED when `None`;
+    /// `Some(vec![])` = probed, nothing to add.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_volumes: Option<Vec<TempVolumeReport>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1931,9 +1961,14 @@ fn resolve_build_target_live(worktree: &Path) -> BuildTarget {
 /// runner never writes to. The product question — "how much disk is left,
 /// anywhere?" — is [`collect_all_volumes`], sampled on its own tick.
 ///
-/// PURE over `mounts`, so the walk enumerates `sysinfo::Disks` ONCE and
-/// derives both its wire volumes and its alarm's volumes from that reading.
-fn collect_volumes(mounts: &[MountReading], worktree_paths: &[PathBuf]) -> Vec<VolumeReport> {
+/// PURE over `mounts` and `inodes_of`, so the walk enumerates `sysinfo::Disks`
+/// ONCE and derives both its wire volumes and its alarm's volumes from that
+/// reading.
+fn collect_volumes(
+    mounts: &[MountReading],
+    worktree_paths: &[PathBuf],
+    inodes_of: impl Fn(&Path) -> InodeReading,
+) -> Vec<VolumeReport> {
     // Distinct drive letters (uppercased, with colon) among the paths.
     let mut wanted: HashSet<String> = HashSet::new();
     for p in worktree_paths {
@@ -1944,7 +1979,7 @@ fn collect_volumes(mounts: &[MountReading], worktree_paths: &[PathBuf]) -> Vec<V
     if wanted.is_empty() {
         return Vec::new();
     }
-    volumes_from_mounts(mounts, Some(&wanted))
+    volumes_from_mounts(mounts, Some(&wanted), inodes_of)
 }
 
 /// Build a [`VolumeReport`] for **every mounted volume**, whether or not a
@@ -1963,7 +1998,12 @@ fn collect_volumes(mounts: &[MountReading], worktree_paths: &[PathBuf]) -> Vec<V
 /// An EMPTY return is a blind probe, not an empty machine — see the module
 /// doc's invariant 2.
 pub(crate) fn collect_all_volumes() -> Vec<VolumeReport> {
-    volumes_from_mounts(&mounts(), None)
+    volumes_from_mounts(&mounts(), None, inodes_at)
+}
+
+/// The live inode reading of the filesystem mounted at `mount`.
+fn inodes_at(mount: &Path) -> InodeReading {
+    InodeReading::from(&fs_capacity(mount))
 }
 
 /// Every mounted volume as a [`MountReading`].
@@ -1977,8 +2017,9 @@ fn mounts() -> Vec<MountReading> {
 }
 
 /// PURE mapping of [`MountReading`]s into [`VolumeReport`]s, optionally
-/// filtered to a set of volume keys. Split out so both collectors are
-/// unit-testable without touching a real disk.
+/// filtered to a set of volume keys, with `inodes_of` reading the inode pair of
+/// each one kept. Split out so both collectors are unit-testable without
+/// touching a real disk.
 ///
 /// Two entries mapping to the same key keep the FIRST (deterministic via the
 /// `BTreeMap`), and a mount reporting `total_bytes == 0` is DROPPED: an empty
@@ -2000,6 +2041,7 @@ fn mounts() -> Vec<MountReading> {
 fn volumes_from_mounts(
     mounts: &[MountReading],
     wanted: Option<&HashSet<String>>,
+    inodes_of: impl Fn(&Path) -> InodeReading,
 ) -> Vec<VolumeReport> {
     let mut out: BTreeMap<String, VolumeReport> = BTreeMap::new();
     for MountReading {
@@ -2032,6 +2074,7 @@ fn volumes_from_mounts(
                 free_bytes: *free,
                 removable: *removable,
                 read_only: *read_only,
+                inodes: inodes_of(mount),
             });
     }
     out.into_values().collect()
@@ -2051,11 +2094,19 @@ fn volumes_from_mounts(
 /// no marker, a whole disk simply absent from a disk-monitoring feature.
 /// That is exactly the fabricated absence this module's invariant 2 forbids,
 /// so the mount point is the key and the letter rides along as a label.
-fn volume_key(mount: &Path) -> String {
+pub(super) fn volume_key(mount: &Path) -> String {
     match drive_letter_of(mount) {
         Some(letter) if is_drive_root(mount) => letter,
         _ => normalize_path_str(mount),
     }
+}
+
+/// Is the volume mounted at `mount` already in `volumes`?
+pub(super) fn is_reported_volume(volumes: &[VolumeReport], mount: &Path) -> bool {
+    let wanted = volume_dedup_key(&volume_key(mount), drive_letter_of(mount).is_some());
+    volumes
+        .iter()
+        .any(|v| volume_dedup_key(&v.volume, v.drive_letter.is_some()) == wanted)
 }
 
 /// The map key used to collapse genuine duplicates. Windows paths are
@@ -2880,7 +2931,7 @@ fn build_census_chunked(
     // ONE `sysinfo::Disks` enumeration per walk: the wire volumes and the
     // low-disk alarm's volumes are both derived from this reading.
     let mounts = mounts();
-    let volumes = collect_volumes(&mounts, &paths);
+    let volumes = collect_volumes(&mounts, &paths, inodes_at);
     emitter.finish(volumes.clone());
 
     let req = WorktreeCensusReq {
@@ -2889,6 +2940,7 @@ fn build_census_chunked(
         volumes,
         worktrees,
         cargo_locks: None,
+        temp_volumes: None,
     };
     // Low-free-space alarm — a LEADING signal so low disk surfaces here rather
     // than as phantom cargo build failures (`os error 112`). Runs on every
@@ -3101,7 +3153,7 @@ fn volume_holding<'a>(volumes: &'a [VolumeReport], path: &Path) -> Option<&'a Vo
 /// `path` in the separator-normalized form [`volume_key`] produces, with a
 /// Windows verbatim prefix dropped so a canonicalized path still compares
 /// against the plain key ([`strip_verbatim_prefix`]).
-fn comparable_path(path: &Path) -> String {
+pub(super) fn comparable_path(path: &Path) -> String {
     strip_verbatim_prefix(&normalize_path_str(path))
 }
 
@@ -3330,7 +3382,8 @@ fn warn_on_walked_low_disk(
     let mut in_use = in_use_paths(None, Some(req));
     // The volume SET stays scoped to the walked rows; only the in-use test
     // also counts the essential paths.
-    let volumes = collect_volumes(mounts, &in_use);
+    // The alarm judges bytes only, so it reads no inodes.
+    let volumes = collect_volumes(mounts, &in_use, |_| InodeReading::default());
     in_use.extend_from_slice(essential);
     let verdict = low_disk_alarms(&volumes, Some(&in_use), external_mount, floors);
     log_low_disk_verdict(&verdict);
@@ -3351,6 +3404,10 @@ fn warn_on_walked_low_disk(
 #[derive(Debug, Clone)]
 pub(crate) struct VolumeSample {
     pub(crate) volumes: Vec<VolumeReport>,
+    /// Temp mounts, held BESIDE `volumes` and never inside it: the low-disk
+    /// alarm, the disk survey and on-demand reads all take `volumes` as the
+    /// machine's disks, and a temp mount is not one of them.
+    pub(crate) temp_volumes: Vec<TempVolumeReport>,
     pub(crate) taken_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -3373,9 +3430,13 @@ pub(crate) fn latest_volume_sample() -> Option<VolumeSample> {
 
 /// Publish a sample locally. Called BEFORE any network attempt so a coord
 /// outage costs the reading nothing.
-fn publish_volume_sample(volumes: Vec<VolumeReport>) -> VolumeSample {
+fn publish_volume_sample(
+    volumes: Vec<VolumeReport>,
+    temp_volumes: Vec<TempVolumeReport>,
+) -> VolumeSample {
     let sample = VolumeSample {
         volumes,
+        temp_volumes,
         taken_at: chrono::Utc::now(),
     };
     if let Ok(mut g) = latest_volumes_cell().write() {
@@ -3498,7 +3559,13 @@ pub(crate) async fn sample_and_publish_volumes() -> Option<VolumeSample> {
     // sysinfo's enumeration is a syscall per mount and can block on an
     // unresponsive network drive, so it never runs on the shared publishers
     // runtime's single async worker.
-    let probe = match spawn_blocking_tracked(probe_volumes_for_publisher).await {
+    let (probe, temp_volumes) = match spawn_blocking_tracked(|| {
+        let probe = probe_volumes_for_publisher();
+        let temp_volumes = probe_temp_volumes(&probe.volumes);
+        (probe, temp_volumes)
+    })
+    .await
+    {
         Ok(p) => p,
         Err(e) => {
             warn!("worktree_census: volume probe task failed: {e} — keeping the previous sample");
@@ -3517,14 +3584,14 @@ pub(crate) async fn sample_and_publish_volumes() -> Option<VolumeSample> {
         external_mount,
         floors,
     } = probe;
-    let sample = publish_volume_sample(volumes);
+    let sample = publish_volume_sample(volumes, temp_volumes);
     warn_on_low_disk_throttled(
         &sample.volumes,
         in_use.as_deref(),
         external_mount.as_deref(),
         floors,
     );
-    post_volumes_to_coord(sample.volumes.clone()).await;
+    post_volumes_to_coord(sample.volumes.clone(), sample.temp_volumes.clone()).await;
     Some(sample)
 }
 
@@ -3722,7 +3789,7 @@ fn volume_poster_needs_rebuild(prev: Option<&VolumePosterKey>, next: &VolumePost
 /// keyed on the resolved identity + coord base so an active-profile switch
 /// still rebuilds it and `resolve_dest` stays the one place the
 /// secondary-instance identity guard is enforced.
-async fn post_volumes_to_coord(volumes: Vec<VolumeReport>) {
+async fn post_volumes_to_coord(volumes: Vec<VolumeReport>, temp_volumes: Vec<TempVolumeReport>) {
     // Held across the resolution await: there is exactly one publisher task,
     // so this serializes nothing that was ever concurrent, and it keeps the
     // cache read and its refresh atomic.
@@ -3755,7 +3822,10 @@ async fn post_volumes_to_coord(volumes: Vec<VolumeReport>) {
         return;
     }
     let cargo_locks = probe_cargo_locks().await;
-    cached.poster.post_volumes(volumes, cargo_locks).await;
+    cached
+        .poster
+        .post_volumes(volumes, temp_volumes, cargo_locks)
+        .await;
 }
 
 /// Upper bound on the shared-target lock probe. It reads `/proc` and scans
@@ -4043,6 +4113,7 @@ mod tests {
             volumes: Vec::new(),
             worktrees: Vec::new(),
             cargo_locks: None,
+            temp_volumes: None,
         };
         let live = Cell::new(true);
         let calls = Cell::new(0u32);
@@ -5251,7 +5322,7 @@ mod tests {",
         // POSIX-style paths have no drive letter → no volume rows (so CI
         // on linux gets a deterministic empty result).
         let paths = vec![PathBuf::from("/tmp/x"), PathBuf::from("/home/y")];
-        assert!(collect_volumes(&sample_mounts(), &paths).is_empty());
+        assert!(collect_volumes(&sample_mounts(), &paths, unread).is_empty());
     }
 
     /// Mount list used by the pure volume-mapping tests: two Windows drives,
@@ -5302,7 +5373,7 @@ mod tests {",
         let mounts = sample_mounts();
 
         let wanted: HashSet<String> = ["D:".to_string()].into_iter().collect();
-        let filtered = volumes_from_mounts(&mounts, Some(&wanted));
+        let filtered = volumes_from_mounts(&mounts, Some(&wanted), unread);
         assert_eq!(
             filtered
                 .iter()
@@ -5314,7 +5385,7 @@ mod tests {",
              on it, since a worktree under `D:\\data\\...` resolves to `D:`"
         );
 
-        let all = volumes_from_mounts(&mounts, None);
+        let all = volumes_from_mounts(&mounts, None, unread);
         // Key-sorted and de-duplicated (`BTreeMap`), so the wire order is
         // deterministic; `/mnt/data` sorts before `C:` on ASCII.
         assert_eq!(
@@ -5343,7 +5414,7 @@ mod tests {",
     /// from the SAME mount point spelled differently.
     #[test]
     fn a_folder_mounted_volume_is_reported_and_not_collapsed_into_its_drive_letter() {
-        let all = volumes_from_mounts(&sample_mounts(), None);
+        let all = volumes_from_mounts(&sample_mounts(), None, unread);
 
         let folder = all
             .iter()
@@ -5405,7 +5476,7 @@ mod tests {",
     /// not be read at all (INV-D1: absent is UNKNOWN, never zero).
     #[test]
     fn an_unreadable_zero_capacity_mount_is_dropped_not_reported_as_full() {
-        let all = volumes_from_mounts(&sample_mounts(), None);
+        let all = volumes_from_mounts(&sample_mounts(), None, unread);
         assert!(
             !all.iter().any(|v| v.volume == "E:"),
             "a zero-capacity mount must never appear as a volume: {all:?}"
@@ -5440,6 +5511,11 @@ mod tests {",
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
+    /// No inode reading, for tests about bytes and keys.
+    fn unread(_: &Path) -> InodeReading {
+        InodeReading::default()
+    }
+
     /// The floors with no environment override (warn 100 GiB, crit 25 GiB).
     const DEFAULT_FLOORS: LowDiskFloors = LowDiskFloors {
         warn: DEFAULT_LOW_DISK_WARN_BYTES,
@@ -5457,6 +5533,7 @@ mod tests {",
             free_bytes: 3_700_000_000,
             removable: true,
             read_only: false,
+            inodes: InodeReading::default(),
         }
     }
 
@@ -5469,6 +5546,7 @@ mod tests {",
             free_bytes: 2_000 * GIB,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         }
     }
 
@@ -5506,6 +5584,7 @@ mod tests {",
                 volumes: vec![],
                 worktrees: rows,
                 cargo_locks: None,
+                temp_volumes: None,
             }),
             taken_at: chrono::Utc::now(),
             build_ms: 0,
@@ -5614,6 +5693,7 @@ mod tests {",
             free_bytes: 10 * GIB,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         let nearly_full = VolumeReport {
             volume: "/mnt/data".to_string(),
@@ -5622,6 +5702,7 @@ mod tests {",
             free_bytes: 60 * GIB,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         assert_eq!(
             alarms_for(&[full_internal, nearly_full], &[], None),
@@ -5647,6 +5728,7 @@ mod tests {",
             free_bytes: 200 * GIB,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         let esp = VolumeReport {
             volume: "/boot/efi".to_string(),
@@ -5655,6 +5737,7 @@ mod tests {",
             free_bytes: 1_010_000_000,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         let volumes = vec![root, esp];
         assert_eq!(
@@ -5680,6 +5763,7 @@ mod tests {",
             free_bytes: GIB,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         let above_floor = VolumeReport {
             volume: "/srv".to_string(),
@@ -5705,6 +5789,7 @@ mod tests {",
             free_bytes: 500_000_000,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         let home = VolumeReport {
             volume: "/home".to_string(),
@@ -5737,6 +5822,7 @@ mod tests {",
             free_bytes: 500_000_000,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         let data = VolumeReport {
             volume: "/var/lib/qontinui".to_string(),
@@ -5773,6 +5859,7 @@ mod tests {",
             free_bytes: 0,
             removable: false,
             read_only: true,
+            inodes: InodeReading::default(),
         };
         let big_full_ro = VolumeReport {
             volume: "/mnt/archive".to_string(),
@@ -5819,6 +5906,7 @@ mod tests {",
             free_bytes: 1_010_000_000,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         assert_eq!(
             publisher_alarms(
@@ -5850,6 +5938,7 @@ mod tests {",
             free_bytes: 2 * GIB,
             removable: true,
             read_only: false,
+            inodes: InodeReading::default(),
         };
         let volumes = vec![healthy_internal(), external];
         assert_eq!(
@@ -6284,7 +6373,7 @@ mod tests {",
             removable: true,
             read_only: false,
         });
-        let all = volumes_from_mounts(&mounts, None);
+        let all = volumes_from_mounts(&mounts, None, unread);
         let stick = all.iter().find(|v| v.volume == "F:").expect("F: reported");
         assert!(stick.removable);
         assert!(all
@@ -6310,7 +6399,7 @@ mod tests {",
         let mut ro = fixed_mount("/mnt/winiso", 8_150_000_000, 0);
         ro.read_only = true;
         let mounts = vec![fixed_mount("/", 500 * GIB, 200 * GIB), ro];
-        let all = volumes_from_mounts(&mounts, None);
+        let all = volumes_from_mounts(&mounts, None, unread);
         let wire: Vec<serde_json::Value> = all
             .iter()
             .map(|v| serde_json::to_value(v).unwrap())
@@ -6332,6 +6421,109 @@ mod tests {",
         );
     }
 
+    /// Every reported volume carries the inode pair read AT ITS OWN MOUNT, and
+    /// an unknown pair is `null` with its reason, never `0`.
+    #[test]
+    fn each_volume_carries_its_own_inode_pair_or_null_with_a_reason() {
+        use super::super::fs_capacity::{capacity_from_statvfs, INODE_LIMIT_NOT_REPORTED};
+        let mounts = vec![
+            fixed_mount("/", 500 * GIB, 200 * GIB),
+            fixed_mount("/data", 900 * GIB, 800 * GIB),
+        ];
+        let wire = serde_json::to_value(volumes_from_mounts(&mounts, None, |mount| {
+            let (files, free) = if mount == Path::new("/") {
+                (1_000, 40)
+            } else {
+                (0, 0)
+            };
+            InodeReading::from(&capacity_from_statvfs(4096, 100, 50, files, free))
+        }))
+        .unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!([
+                {
+                    "volume": "/",
+                    "total_bytes": 500 * GIB,
+                    "free_bytes": 200 * GIB,
+                    "read_only": false,
+                    "inodes_total": 1_000,
+                    "inodes_free": 40,
+                    "inodes_unknown_reason": null,
+                },
+                {
+                    "volume": "/data",
+                    "total_bytes": 900 * GIB,
+                    "free_bytes": 800 * GIB,
+                    "read_only": false,
+                    "inodes_total": null,
+                    "inodes_free": null,
+                    "inodes_unknown_reason": INODE_LIMIT_NOT_REPORTED,
+                },
+            ])
+        );
+    }
+
+    /// The live collector reads inodes: each volume has a pair or a reason.
+    #[test]
+    fn the_live_volumes_all_say_something_about_inodes() {
+        for v in collect_all_volumes() {
+            let wire = serde_json::to_value(&v).unwrap();
+            assert_ne!(
+                wire["inodes_total"].is_u64(),
+                wire["inodes_unknown_reason"].is_string(),
+                "{wire}"
+            );
+        }
+    }
+
+    /// A temp mount rides the sample and the body in its own key. A census chunk
+    /// omits the key, because it did not look.
+    #[test]
+    fn temp_volumes_stay_out_of_volumes_and_off_census_chunks() {
+        let poster = ChunkPoster {
+            dest: None,
+            device_id: Uuid::nil(),
+            tenant_id: None,
+            posted: 0,
+            failed: 0,
+        };
+        let chunk = poster.body(vec![healthy_internal()], Vec::new(), None);
+        let chunk = serde_json::to_value(chunk).unwrap();
+        assert!(chunk.get("temp_volumes").is_none(), "{chunk}");
+
+        let tmp = TempVolumeReport {
+            path: "/tmp".to_string(),
+            volume: Some("/tmp".to_string()),
+            total_bytes: Some(GIB),
+            free_bytes: Some(0),
+            bytes_unknown_reason: None,
+            inodes: InodeReading::default(),
+        };
+        let tick = poster.volumes_body(vec![healthy_internal()], vec![tmp], None);
+        let tick = serde_json::to_value(tick).unwrap();
+        assert_eq!(tick["temp_volumes"][0]["volume"], "/tmp");
+        assert_eq!(tick["volumes"], chunk["volumes"]);
+    }
+
+    /// The same volume is recognised across spellings; a folder mount is not its
+    /// parent drive.
+    #[test]
+    fn a_mount_already_reported_is_recognised_by_its_key() {
+        let volumes = volumes_from_mounts(
+            &[
+                fixed_mount(r"D:\", 500 * GIB, 200 * GIB),
+                fixed_mount("/", 500 * GIB, 200 * GIB),
+            ],
+            None,
+            unread,
+        );
+        assert!(is_reported_volume(&volumes, Path::new("d:/")));
+        assert!(is_reported_volume(&volumes, Path::new("/")));
+        assert!(!is_reported_volume(&volumes, Path::new("D:/tmp")));
+        assert!(!is_reported_volume(&volumes, Path::new("/tmp")));
+    }
+
     /// Before the first sample the reading is ABSENT, and absence is the
     /// UNKNOWN state — there is no zero-filled placeholder to mistake for a
     /// measurement. After a publish it is readable without touching disk,
@@ -6345,14 +6537,18 @@ mod tests {",
             "an unsampled cell must hold None (UNKNOWN), never an empty reading"
         );
 
-        let published = publish_volume_sample(vec![VolumeReport {
-            volume: "D:".to_string(),
-            drive_letter: Some("D:".to_string()),
-            total_bytes: 4_000,
-            free_bytes: 93,
-            removable: false,
-            read_only: false,
-        }]);
+        let published = publish_volume_sample(
+            vec![VolumeReport {
+                volume: "D:".to_string(),
+                drive_letter: Some("D:".to_string()),
+                total_bytes: 4_000,
+                free_bytes: 93,
+                removable: false,
+                read_only: false,
+                inodes: InodeReading::default(),
+            }],
+            vec![],
+        );
         assert_eq!(published.volumes.len(), 1);
         let read_back = latest_volume_sample().expect("a published sample must be readable");
         assert_eq!(read_back.volumes, published.volumes);
@@ -7468,6 +7664,7 @@ mod tests {",
             free_bytes: 40,
             removable: false,
             read_only: false,
+            inodes: InodeReading::default(),
         }]);
 
         let mut chunks = Vec::new();
@@ -7503,6 +7700,7 @@ mod tests {",
                     free_bytes: 50,
                     removable: false,
                     read_only: false,
+                    inodes: InodeReading::default(),
                 }],
                 worktrees: vec![
                     row("qontinui-runner", "D:/x/a", 10),
@@ -7511,6 +7709,7 @@ mod tests {",
                     row("qontinui-coord", "D:/x/a", 30),
                 ],
                 cargo_locks: None,
+                temp_volumes: None,
             }),
             taken_at: chrono::Utc::now() - chrono::Duration::hours(2),
             build_ms: 12_345,
@@ -7608,6 +7807,7 @@ mod tests {",
                 volumes: Vec::new(),
                 worktrees: vec![row("qontinui-runner", "D:/x/a", 5)],
                 cargo_locks: None,
+                temp_volumes: None,
             },
             777,
         );
