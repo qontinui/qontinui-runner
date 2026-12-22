@@ -75,6 +75,7 @@ globs = [
   "scripts/contract-smoke.ps1",
   "scripts/lib/**",
   "scripts/tests/test-effect-probe.ps1",
+  "scripts/tests/test-component-capture-probe.ps1",
   "scripts/tests/test-smoke-summary.ps1",
   "scripts/ci/stop-leftover-processes.ps1",
   "scripts/ci/resource-report-windows.ps1",

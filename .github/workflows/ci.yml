@@ -1237,6 +1237,13 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-effect-probe.ps1
         shell: bash
 
+      # Probe 6's verdicts (component captures, baselines, the capture relay)
+      # and its stub SDK app, with no runner. Same placement rationale.
+      - name: Contract-smoke component-capture verdicts (PS 5.1)
+        if: matrix.platform == 'windows-latest'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-component-capture-probe.ps1
+        shell: bash
+
       # Frontend unit tests (vitest). Until 2026-06-03 nothing in CI ran the
       # vitest suite, so frontend-logic regressions (e.g. the
       # ui-bridge-auto@0.1.6 regression-generator field drift that broke
