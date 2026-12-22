@@ -527,7 +527,11 @@ pub(crate) fn spawn_tenant_redecision(
                             matches!(d.state, crate::session::SessionState::Closed)
                         });
                         if closed {
-                            crate::credential_helper::cleanup_credential_helper(&session_id_str);
+                            // Off this worker: the cleanup runs git children.
+                            crate::credential_helper::spawn_cleanup_credential_helper_within(
+                                session_id_str,
+                                Duration::from_secs(1),
+                            );
                         }
                     }
                     return;
@@ -684,8 +688,10 @@ pub(crate) struct WiredRow {
 
 /// The git push credential helper a create installs right away, as
 /// `(working dir, coord row id)`. None for a WITHHELD row: the push token is
-/// minted from the default-slot device credential, which a pane whose tenant is
-/// refused or not yet decided must not hold. For a transient `Undetermined` one
+/// minted from the default-slot device credential, which a fresh pane whose
+/// tenant is refused or not yet decided must not hold. (An `Undetermined`
+/// resume is not withheld, since its row may exist, and installs as before.)
+/// For a transient `Undetermined` fresh create
 /// the re-decision installs it once a tenant reads
 /// ([`spawn_tenant_redecision`]).
 fn helper_install_at_create(
