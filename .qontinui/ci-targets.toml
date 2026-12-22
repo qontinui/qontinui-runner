@@ -221,11 +221,14 @@ observes = [".github/scripts/route-ci-lane.py"]
 # design-guide: `design-kit compile --root . --check` over the design-language
 # source against the committed src/design-system/ outputs, then validate-guide
 # over the two fixtures. The kit is installed from design/kit/ outside the
-# app's pnpm tree, so no app manifest is read.
+# app's pnpm tree, so the app's own manifest is not read. It also renders the
+# react-ui-bridge New Project template: its package.json must resolve and its
+# committed design outputs must be current.
 name = "design-guide"
 observes = [
   "design/**",
   "src/design-system/**",
+  "src-tauri/src/commands/new_project_templates/react-ui-bridge/**",
 ]
 
 [[targets]]

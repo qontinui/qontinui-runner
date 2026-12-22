@@ -9,7 +9,11 @@
       "source": "draft",
       "source_detail": "authored(3588ba69-6fc1-4b6a-9e9b-9d23729abc6f)",
       "check_version": "eab9a8fadc7f047f",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "density",
+      "measure": "max_interactive_per_viewport",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "budgets.first_viewport.max_text_blocks",
@@ -18,7 +22,11 @@
       "source": "draft",
       "source_detail": "authored(3588ba69-6fc1-4b6a-9e9b-9d23729abc6f)",
       "check_version": "e24df954a640ad62",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "first_viewport",
+      "measure": "max_text_blocks",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "craft.contrast.min",
@@ -27,7 +35,11 @@
       "source": "draft",
       "source_detail": "derived(craft-band)",
       "check_version": "ef4a44148190e61c",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "craft",
+      "measure": "contrast.min",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "craft.line-height.max",
@@ -36,7 +48,11 @@
       "source": "draft",
       "source_detail": "derived(craft-band)",
       "check_version": "4f2ed3f414aa462f",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "craft",
+      "measure": "line-height.max",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "craft.line-height.min",
@@ -45,7 +61,11 @@
       "source": "draft",
       "source_detail": "derived(craft-band)",
       "check_version": "eee43ccda7250da1",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "craft",
+      "measure": "line-height.min",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "craft.measure.max",
@@ -54,7 +74,11 @@
       "source": "draft",
       "source_detail": "derived(craft-band)",
       "check_version": "3281867f60c3c0fd",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "craft",
+      "measure": "measure.max",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "craft.measure.min",
@@ -63,7 +87,11 @@
       "source": "draft",
       "source_detail": "derived(craft-band)",
       "check_version": "5451d4f45321ad4a",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "craft",
+      "measure": "measure.min",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "craft.motion-duration.max",
@@ -72,7 +100,11 @@
       "source": "draft",
       "source_detail": "derived(craft-band)",
       "check_version": "9cca21db77873e01",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "craft",
+      "measure": "motion-duration.max",
+      "register": "*",
+      "role": "*"
     },
     {
       "check": "craft.motion-duration.min",
@@ -81,7 +113,11 @@
       "source": "draft",
       "source_detail": "derived(craft-band)",
       "check_version": "0610845df32b87ae",
-      "stage": "draft"
+      "stage": "draft",
+      "family": "craft",
+      "measure": "motion-duration.min",
+      "register": "*",
+      "role": "*"
     }
   ]
 }

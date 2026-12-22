@@ -5,10 +5,12 @@ import { kitCss } from "@qontinui/design-kit";
 
 import App from "./App";
 import "./index.css";
+import conditionsCss from "./design/conditions.css?inline";
 
 // The kit ships no skin: its stylesheet reads only the compiled `--dk-*` tokens.
+// The compiled conditions come after it: they override rules of equal specificity.
 const style = document.createElement("style");
-style.textContent = kitCss();
+style.textContent = `${kitCss()}\n${conditionsCss}`;
 document.head.appendChild(style);
 
 createRoot(document.getElementById("root")!).render(

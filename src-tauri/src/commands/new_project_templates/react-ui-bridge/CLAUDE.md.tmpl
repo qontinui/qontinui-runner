@@ -17,7 +17,8 @@ compiled design language.
 
 The visual system is a source file, `design/language.dtcg.json`, that
 `design-kit` compiles into `src/design/` (CSS custom properties, typed
-constants, an exclusive Tailwind theme, a style guide, budgets and thresholds).
+constants, an exclusive Tailwind theme, conditional rules loaded after the
+kit's stylesheet, a style guide, budgets and thresholds).
 The compiled files are committed; never edit them by hand.
 
 Resolve, then author. When a page needs a colour, a spacing step, a type size,
@@ -137,4 +138,13 @@ Props: title: string; columns: readonly DataTableColumn<T>[]; rows: readonly T[]
 Variants: none
 States: default, loading, error
 Tokens: color-role-{border,muted,surface,text} space-border-{width} space-radius-{md} space-scale-{4,6} type-family-{sans} type-leading-{body} type-scale-{md,xl} type-weight-{strong}
+
+### AppShell
+The app shell: navigation grouped by permission, the acting account and role, and an optional cart, one step from any scroll position.
+Use: The default shell of a product; derive its entries from every role's tasks. A declared design replaces it.
+Avoid: A product whose declared design has its own shell.
+Props: variant?: "sidebar" | "topbar"; product: string; sections: readonly AppShellSection[]; can: (permission: string) => boolean; current?: string; account?: AppShellAccount; cart?: AppShellCart; menuLabel?: string; id?: string; children?: React.ReactNode
+Variants: variant=sidebar|topbar
+States: default
+Tokens: color-role-{accent,border,muted,surface,surface-hover,text} layout-shell-bar,layout-shell-sidebar space-border-{width} space-focus-{width} space-scale-{2,3} type-family-{sans} type-scale-{md,sm} type-weight-{strong}
 <!-- design-kit-index:end -->
