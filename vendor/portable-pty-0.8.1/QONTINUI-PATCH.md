@@ -35,6 +35,13 @@ read every Windows launch failure as `other` and never retried. The message is
 kept as context, so `{e}` and the `log::error!` line read as before (`{e:#}` now also appends the OS error once more). Guarded by
 `crates/pty-holder` `pty_holder_windows_missing_program_is_retried` (Windows).
 
+## What callers see
+
+A failed exec is now an `Err` from `spawn_command` instead of an `Ok` whose pane
+dies at once, so it takes the spawn's error path rather than the dead-pane path.
+The PTY holder retries a transient one (`spawn_child_with_retry` in
+`crates/pty-holder/src/pty.rs`) and reports what is left as `holder_error=child`.
+
 ## Removing
 
 Drop the `[patch.crates-io] portable-pty` entry in the root `Cargo.toml` and
