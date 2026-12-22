@@ -5,7 +5,8 @@
 //! while the runner is idle, this loop checks the stored JWT's `exp`
 //! every [`REFRESH_CHECK_INTERVAL`] and re-pairs (via
 //! `qontinui_runner_lib::pair::pair_with_auth_token`) once we're within
-//! TTL/3 of expiry. The new JWT is persisted to the same encrypted
+//! TTL/2 of expiry ([`crate::auth::REFRESH_BEFORE_EXPIRY_SECS`]). The new JWT
+//! is persisted to the same encrypted
 //! `auth_tokens.enc` slot the backend relay reads, and the relay is
 //! kicked so it reconnects with the fresh credential.
 //!
@@ -152,7 +153,7 @@ fn warn_tenant_mismatch_once(expected: uuid::Uuid, returned: Option<uuid::Uuid>)
 }
 
 /// How often the loop wakes to check whether the JWT is approaching
-/// expiry. 5 minutes is plenty given the refresh threshold is 80 min.
+/// expiry. 5 minutes is plenty given the refresh threshold is 120 min.
 const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Floor of the transient-failure backoff. When a Cognito refresh fails
@@ -1968,7 +1969,7 @@ pub(crate) fn plan_tenant_slot(exp: Option<i64>, now: i64) -> TenantSlotPlan {
         None => TenantSlotPlan::ClearAndRederive,
         // Already expired — coord would 401 the presented bearer.
         Some(e) if now >= e => TenantSlotPlan::ClearAndRederive,
-        // Within TTL/3 of expiry — refresh now.
+        // Within TTL/2 of expiry — refresh now.
         Some(e) if now + crate::auth::REFRESH_BEFORE_EXPIRY_SECS >= e => TenantSlotPlan::Refresh,
         // Comfortably fresh.
         Some(_) => TenantSlotPlan::SkipFresh,
@@ -7263,7 +7264,11 @@ async fn refresher_loop(
     // `Arc` so the eviction sweep's input read can move a handle onto the
     // blocking pool; every `&auth_manager` below deref-coerces unchanged.
     let auth_manager = std::sync::Arc::new(crate::auth::AuthManager::new());
-    info!("Device-JWT refresher started (check interval = 5m, threshold = 80m)");
+    info!(
+        "Device-JWT refresher started (check interval = {}m, threshold = {}m)",
+        REFRESH_CHECK_INTERVAL.as_secs() / 60,
+        crate::auth::REFRESH_BEFORE_EXPIRY_SECS / 60
+    );
 
     // Phase 2: carries the transient-failure backoff + the credential-dark
     // notify-once dedup across iterations.
@@ -9346,7 +9351,7 @@ mod tenant_slot_refresh_tests {
             plan_tenant_slot(Some(now), now),
             TenantSlotPlan::ClearAndRederive
         );
-        // Future exp within TTL/3 → refresh.
+        // Future exp within TTL/2 → refresh.
         assert_eq!(
             plan_tenant_slot(Some(now + 30 * 60), now),
             TenantSlotPlan::Refresh
@@ -9358,6 +9363,16 @@ mod tenant_slot_refresh_tests {
         // Comfortably fresh → skip.
         assert_eq!(
             plan_tenant_slot(Some(now + 3 * 60 * 60), now),
+            TenantSlotPlan::SkipFresh
+        );
+        // The TTL/2 boundary: 100 min left is inside the window (it was
+        // outside under TTL/3); one second past the threshold is not.
+        assert_eq!(
+            plan_tenant_slot(Some(now + 100 * 60), now),
+            TenantSlotPlan::Refresh
+        );
+        assert_eq!(
+            plan_tenant_slot(Some(now + crate::auth::REFRESH_BEFORE_EXPIRY_SECS + 1), now),
             TenantSlotPlan::SkipFresh
         );
     }
