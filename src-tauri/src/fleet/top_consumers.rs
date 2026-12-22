@@ -334,9 +334,15 @@ pub(crate) fn parse_proc_status(status: &str) -> Option<(String, u64)> {
 /// `comm` is not an image name: a process can rewrite it (Node sets it from
 /// `process.title`, where npm puts its arguments), so it is used only when the
 /// link cannot be read. ` (deleted)` is the kernel's marker for a replaced
-/// executable, not part of the name.
+/// executable, not part of the name. An executable stored as
+/// `<app>/versions/<version>` (Claude Code's native install) is named `<app>`:
+/// its own leaf is only a version number.
 pub(crate) fn proc_image_name(exe: Option<&str>, comm: &str) -> String {
     exe.map(|p| p.strip_suffix(" (deleted)").unwrap_or(p))
+        .map(|p| match p.rsplit_once('/') {
+            Some((dir, _)) => dir.strip_suffix("/versions").unwrap_or(p),
+            None => p,
+        })
         .and_then(image_file_name)
         .unwrap_or_else(|| sanitize_name(comm))
 }
@@ -535,6 +541,11 @@ mod tests {
             proc_image_name(Some("/opt/app/server (deleted)"), "x"),
             "server"
         );
+        // A versioned install is named by its app, not by the version number.
+        assert_eq!(
+            proc_image_name(Some("/home/u/.local/share/claude/versions/2.1.304"), "x"),
+            "claude"
+        );
         // No readable link (kernel thread, another user's process): `comm`.
         assert_eq!(proc_image_name(None, "kthreadd"), "kthreadd");
     }
@@ -634,8 +645,8 @@ mod tests {
         );
         let exe = std::env::current_exe().expect("own executable path");
         assert_eq!(
-            Some(mine.name.clone()),
-            image_file_name(&exe.to_string_lossy()),
+            mine.name,
+            proc_image_name(Some(&exe.to_string_lossy()), ""),
             "the name must be the executable's leaf, not comm"
         );
         drop(buf);
