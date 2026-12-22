@@ -8216,7 +8216,9 @@ pub(crate) mod tests {
     /// sleep. Measures the per-request cost for a busy box's worth of panes,
     /// before (the debounced read Phase 1 first shipped: every pane
     /// concurrently through a 600 ms debounce) and after (one tracked snapshot
-    /// per pane).
+    /// per pane). One pass also counts any time a loaded host deschedules it, so
+    /// the bound is on the fastest of several passes; a sleep in the observation
+    /// slows every pass.
     #[tokio::test]
     async fn wind_down_grid_observation_adds_no_debounce_latency() {
         const PANES: usize = 32;
@@ -8244,21 +8246,37 @@ pub(crate) mod tests {
         .await;
         let before_elapsed = before_started.elapsed();
 
-        let after_started = Instant::now();
-        let after: Vec<_> = sessions.iter().map(|s| s.observe_grid_idle()).collect();
-        let after_elapsed = after_started.elapsed();
+        const BOUND: Duration = Duration::from_millis(50);
+        let passes_started = Instant::now();
+        let mut passes = 0;
+        let mut after_elapsed = Duration::MAX;
+        while passes < 20
+            && after_elapsed >= BOUND
+            && (passes == 0 || passes_started.elapsed() < Duration::from_secs(5))
+        {
+            // Every pass is a first observation, so a sleep taken only on a
+            // first observation cannot hide behind a later pass.
+            for s in &sessions {
+                *s.grid_idle_tracker.lock().unwrap() =
+                    qontinui_runner_lib::wind_down::GridIdleTracker::new();
+            }
+            let pass_started = Instant::now();
+            let after: Vec<_> = sessions.iter().map(|s| s.observe_grid_idle()).collect();
+            after_elapsed = after_elapsed.min(pass_started.elapsed());
+            passes += 1;
+            assert!(after
+                .iter()
+                .all(|g| matches!(g, qontinui_runner_lib::wind_down::GridIdle::Idle { .. })));
+        }
 
         eprintln!(
-            "wind-down grid observation for {PANES} panes (200x50): before {before_elapsed:?} (600 ms debounce), after {after_elapsed:?} (single tracked snapshot)"
+            "wind-down grid observation for {PANES} panes (200x50): before {before_elapsed:?} (600 ms debounce), after {after_elapsed:?} (single tracked snapshot, fastest of {passes})"
         );
         assert!(before.iter().all(|&idle| idle));
-        assert!(after
-            .iter()
-            .all(|g| matches!(g, qontinui_runner_lib::wind_down::GridIdle::Idle { .. })));
         assert!(before_elapsed >= Duration::from_millis(600));
         assert!(
-            after_elapsed < Duration::from_millis(50),
-            "observation took {after_elapsed:?}"
+            after_elapsed < BOUND,
+            "the fastest of {passes} observation passes took {after_elapsed:?}"
         );
     }
 
