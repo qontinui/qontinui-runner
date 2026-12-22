@@ -53,7 +53,7 @@
 //!   ([`LiveSessions::complete`]). Only an ABSENT dir is an account with
 //!   nothing open.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -516,6 +516,48 @@ pub fn find_live_session_by_id(
     session_id: &str,
 ) -> Option<LiveClaudeSession> {
     let mut best: Option<LiveClaudeSession> = None;
+    for_each_registry_file(config_dirs, |session| {
+        if session.session_id == session_id && displaces(best.as_ref(), &session) {
+            best = Some(session);
+        }
+    });
+    best
+}
+
+/// Every registry file under `config_dirs`, indexed by session id with the
+/// SAME precedence [`find_live_session_by_id`] applies per id — one directory
+/// walk for a whole listing instead of one per row. Unfiltered by PID, for the
+/// same reason that function is.
+pub fn index_live_sessions_by_id(
+    config_dirs: &[std::path::PathBuf],
+) -> HashMap<String, LiveClaudeSession> {
+    let mut index: HashMap<String, LiveClaudeSession> = HashMap::new();
+    for_each_registry_file(config_dirs, |session| {
+        if displaces(index.get(&session.session_id), &session) {
+            index.insert(session.session_id.clone(), session);
+        }
+    });
+    index
+}
+
+/// Whether `candidate` replaces `held` for the same id: the first row wins,
+/// and only an operator-named row displaces an already-held one — and only
+/// when what it displaces is Claude's own name (`derived`/`auto`).
+fn displaces(held: Option<&LiveClaudeSession>, candidate: &LiveClaudeSession) -> bool {
+    let claude_chosen = |s: &LiveClaudeSession| {
+        super::session_lifecycle_store::is_claude_chosen_name_source(s.name_source.as_deref())
+    };
+    match held {
+        None => true,
+        Some(prev) => !claude_chosen(candidate) && claude_chosen(prev),
+    }
+}
+
+/// Parse every `<config_dir>/sessions/*.json`, fail-open per file.
+fn for_each_registry_file(
+    config_dirs: &[std::path::PathBuf],
+    mut visit: impl FnMut(LiveClaudeSession),
+) {
     for dir in config_dirs {
         let SessionsListing::Listed(paths) = list_sessions_dir(dir) else {
             // Absent (normal) or unlistable: either way this dir names no row,
@@ -529,29 +571,11 @@ pub fn find_live_session_by_id(
             let Ok(bytes) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let Some(session) = parse_registry_file(&bytes, dir) else {
-                continue;
-            };
-            if session.session_id != session_id {
-                continue;
-            }
-            let claude_chosen = |s: &LiveClaudeSession| {
-                super::session_lifecycle_store::is_claude_chosen_name_source(
-                    s.name_source.as_deref(),
-                )
-            };
-            let wins = match &best {
-                None => true,
-                // Only an operator-named row displaces an already-held one, and
-                // only when what it displaces is Claude's own name.
-                Some(prev) => !claude_chosen(&session) && claude_chosen(prev),
-            };
-            if wins {
-                best = Some(session);
+            if let Some(session) = parse_registry_file(&bytes, dir) {
+                visit(session);
             }
         }
     }
-    best
 }
 
 #[cfg(test)]
@@ -740,6 +764,13 @@ mod tests {
         );
         // A config dir with no sessions dir is normal, not an error.
         assert!(find_live_session_by_id(&[root.join(".claude-nothing")], "dup").is_none());
+
+        // The one-walk index applies the same precedence per id.
+        let index = index_live_sessions_by_id(&dirs);
+        assert_eq!(index.len(), 2);
+        assert_eq!(index["dup"].name, "merge train steward");
+        assert_eq!(index["other"].name, "unrelated");
+        assert!(!index.contains_key("absent"));
 
         let _ = fs::remove_dir_all(&root);
     }

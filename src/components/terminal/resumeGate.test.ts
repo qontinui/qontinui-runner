@@ -22,7 +22,6 @@ vi.mock("@/lib/instance-storage", () => ({
 
 import { liveSessionIdSet, type LiveClaudeSession } from "./liveClaudeSessions";
 import {
-  bulkResumeSummary,
   canForkTarget,
   claimResume,
   clearResumesInFlight,
@@ -37,7 +36,6 @@ import {
   paneHolderOf,
   readLiveWithin,
   RESUME_IN_FLIGHT_GRACE_MS,
-  runBulkResume,
   runClaimedRestoreResume,
   runClaimedResume,
   runClickResume,
@@ -444,111 +442,6 @@ describe("runGatedRetry — the restore-failed Retry", () => {
 
 // ---------------------------------------------------------------------------
 
-describe("bulk 'resume selected'", () => {
-  const ids = ["a", "b", "c", "d"];
-  const items = ids.map((id) => ({ id, label: `name-${id}` }));
-
-  /** The real funnel, non-interactively, over a fixed registry. */
-  function bulk(rows: LiveClaudeSession[] | null, list = items) {
-    const start = vi.fn(async (): Promise<ResumeAttempt> => ({ kind: "verified", tabId: "t" }));
-    const ask = vi.fn();
-    const sleep = vi.fn(async () => {});
-    const run = runBulkResume(
-      list,
-      (it) => it.label,
-      (it) =>
-        runClickResume(
-          { readLive: async () => rows, start, ask: ask as never },
-          { ...target, claudeSessionId: it.id },
-          { interactive: false },
-        ),
-      { sleep },
-    );
-    return { run, start, ask, sleep };
-  }
-
-  it("nothing selected: no summary", async () => {
-    const { run } = bulk([], []);
-    expect(bulkResumeSummary(await run)).toBeNull();
-  });
-
-  it("0 live ids: every item resumes, spaced between spawns", async () => {
-    const { run, start, ask, sleep } = bulk([]);
-    const tally = await run;
-    expect(tally.resumed).toEqual(["name-a", "name-b", "name-c", "name-d"]);
-    expect(start).toHaveBeenCalledTimes(4);
-    expect(ask).not.toHaveBeenCalled();
-    expect(sleep).toHaveBeenCalledTimes(3);
-    expect(bulkResumeSummary(tally)).toEqual({
-      message: "Resume selected — 4 resumed",
-      type: "success",
-    });
-  });
-
-  it("1 live id: it is skipped (never forked) and named", async () => {
-    const { run, start, ask } = bulk([row({ sessionId: "b" })]);
-    const tally = await run;
-    expect(tally.live).toEqual(["name-b"]);
-    expect(start.mock.calls.map(([t]) => (t as ResumeTarget).claudeSessionId)).toEqual([
-      "a",
-      "c",
-      "d",
-    ]);
-    expect(ask).not.toHaveBeenCalled();
-    expect(bulkResumeSummary(tally)).toEqual({
-      message: "Resume selected — 3 resumed, 1 already live: name-b",
-      type: "error",
-    });
-  });
-
-  it("many live ids: all skipped and named", async () => {
-    const { run, start } = bulk([
-      row({ sessionId: "a" }),
-      row({ sessionId: "c", terminalId: "p" }),
-      row({ sessionId: "d" }),
-    ]);
-    const tally = await run;
-    expect(tally.live).toEqual(["name-a", "name-c", "name-d"]);
-    expect(start).toHaveBeenCalledTimes(1);
-    expect(bulkResumeSummary(tally)?.message).toBe(
-      "Resume selected — 1 resumed, 3 already live: name-a, name-c, name-d",
-    );
-  });
-
-  it("an unreadable registry: nothing is resumed, every item is liveness-unknown", async () => {
-    const { run, start, ask, sleep } = bulk(null);
-    const tally = await run;
-    expect(tally.unknown).toEqual(["name-a", "name-b", "name-c", "name-d"]);
-    expect(start).not.toHaveBeenCalled();
-    expect(ask).not.toHaveBeenCalled();
-    expect(sleep).not.toHaveBeenCalled();
-    expect(bulkResumeSummary(tally)).toEqual({
-      message: "Resume selected — 0 resumed, 4 liveness unknown: name-a, name-b, name-c, name-d",
-      type: "error",
-    });
-  });
-
-  it("a failed or throwing item is tallied as failed, never as resumed", async () => {
-    const outcomes: Array<ResumeOutcome | Error> = ["failed", new Error("boom"), "resumed"];
-    const tally = await runBulkResume(
-      outcomes,
-      (_o) => `item-${outcomes.indexOf(_o)}`,
-      async (o) => {
-        if (o instanceof Error) throw o;
-        return o;
-      },
-      { sleep: async () => {} },
-    );
-    expect(tally.failed).toEqual(["item-0", "item-1"]);
-    expect(tally.resumed).toEqual(["item-2"]);
-    expect(bulkResumeSummary(tally)?.message).toBe(
-      "Resume selected — 1 resumed, 2 failed: item-0, item-1",
-    );
-  });
-});
-
-// ---------------------------------------------------------------------------
-
 describe("refusals at the pre-type re-read (review W1)", () => {
   it.each<[string, string | null, ResumeOutcome]>([
     ["already-running", null, "skipped-live"],
@@ -582,49 +475,6 @@ describe("refusals at the pre-type re-read (review W1)", () => {
       await expect(runClickResume(d, target)).resolves.toBe(expected);
       expect(onFailed).toHaveBeenCalledTimes(1);
     }
-  });
-
-  it("bulk waits its spacing only after an item that opened a tab", async () => {
-    // a: refused at the pre-type re-read (live by then); b: refused before a
-    // tab; c: resumed; d: failed in its tab; e: resumed.
-    const attempts: Record<string, ResumeAttempt> = {
-      a: { kind: "failed", failure: "already-running", tabId: null },
-      b: { kind: "failed", failure: "not-created", tabId: null },
-      c: { kind: "verified", tabId: "t-c" },
-      d: { kind: "failed", failure: "not-verified", tabId: "t-d" },
-      e: { kind: "verified", tabId: "t-e" },
-    };
-    const order: string[] = [];
-    const sleep = vi.fn(async () => {
-      order.push("sleep");
-    });
-    const tally = await runBulkResume(
-      Object.keys(attempts),
-      (id) => id,
-      (id) =>
-        runClickResume(
-          {
-            readLive: async () => [],
-            start: async () => {
-              order.push(id);
-              return attempts[id];
-            },
-            ask: vi.fn() as never,
-          },
-          { ...target, claudeSessionId: id },
-          { interactive: false },
-        ),
-      { sleep },
-    );
-    // No sleep after a or b (no tab); one after c and one after d.
-    expect(order).toEqual(["a", "b", "c", "sleep", "d", "sleep", "e"]);
-    expect(tally).toEqual({
-      resumed: ["c", "e"],
-      live: ["a"],
-      unknown: [],
-      failed: ["b", "d"],
-      cancelled: [],
-    });
   });
 });
 

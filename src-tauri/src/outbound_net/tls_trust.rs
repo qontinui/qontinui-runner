@@ -227,63 +227,96 @@ mod tests {
     /// (the OS store, measured below).
     const PINNED_WEBPKI_ROOTS_DEPENDENTS: &[&str] = &[];
 
-    /// Names of the packages whose resolved dependencies include
-    /// `webpki-roots`, from `cargo metadata` over this crate's lockfile.
-    fn webpki_roots_dependents() -> Vec<String> {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let out = Command::new(cargo)
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--locked",
-                "--offline",
-                "--manifest-path",
-            ])
-            .arg(&manifest)
-            .output()
-            .expect("run cargo metadata");
-        assert!(
-            out.status.success(),
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let name_of = |id: &str| -> String {
-            meta["packages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|p| p["id"] == id)
-                .and_then(|p| p["name"].as_str())
-                .unwrap_or("?")
-                .to_string()
-        };
-        let mut dependents: Vec<String> = meta["resolve"]["nodes"]
+    /// Names of the packages in `lock` (a `Cargo.lock`) that depend on a crate
+    /// named exactly `target`, sorted and without duplicates.
+    ///
+    /// Reads the lockfile instead of running `cargo metadata`, which needs the
+    /// manifest of every crate for every platform to be in the local cargo
+    /// cache and so failed offline wherever only the host's crates had been
+    /// fetched. The lockfile covers every platform by itself. It also lists
+    /// optional dependencies whose feature is off, so it can name a crate the
+    /// shipped build does not link, never miss one it does.
+    fn lockfile_dependents(lock: &str, target: &str) -> Vec<String> {
+        let lock: toml::Value = toml::from_str(lock).expect("Cargo.lock parses as TOML");
+        let mut dependents: Vec<String> = lock["package"]
             .as_array()
-            .expect("a resolve graph")
+            .expect("Cargo.lock lists its packages")
             .iter()
-            .filter(|node| {
-                node["deps"].as_array().is_some_and(|deps| {
-                    deps.iter().any(|d| {
-                        d["pkg"]
-                            .as_str()
-                            .is_some_and(|id| name_of(id) == "webpki-roots")
+            .filter(|package| {
+                package
+                    .get("dependencies")
+                    .and_then(|deps| deps.as_array())
+                    .is_some_and(|deps| {
+                        // An entry is `name`, `name version` or
+                        // `name version (source)`: the name comes first.
+                        deps.iter().any(|dep| {
+                            dep.as_str().and_then(|d| d.split(' ').next()) == Some(target)
+                        })
                     })
-                })
             })
-            .map(|node| name_of(node["id"].as_str().unwrap()))
-            .filter(|n| n != "webpki-roots")
+            .map(|package| package["name"].as_str().expect("a package name"))
+            .filter(|name| *name != target)
+            .map(str::to_string)
             .collect();
         dependents.sort();
         dependents.dedup();
         dependents
     }
 
+    /// The positive control for the census below: on the real lockfile the
+    /// helper finds a dependent that is there, so an empty answer means none.
+    /// `webpki-root-certs` is a different crate from `webpki-roots`.
+    #[test]
+    fn lockfile_dependents_finds_a_dependent_in_the_real_lockfile() {
+        assert_eq!(
+            lockfile_dependents(include_str!("../../../Cargo.lock"), "webpki-root-certs"),
+            ["rustls-platform-verifier"],
+            "the crates using webpki-root-certs changed; if the new list is \
+             right, update it here"
+        );
+    }
+
+    #[test]
+    fn lockfile_dependents_matches_versioned_entries_by_exact_name() {
+        let lock = r#"
+            [[package]]
+            name = "ureq"
+            version = "2.0.0"
+            dependencies = ["log", "webpki-roots 0.26.11"]
+
+            [[package]]
+            name = "hyper-rustls"
+            version = "0.27.0"
+            dependencies = ["webpki-roots 1.0.6"]
+
+            [[package]]
+            name = "hyper-rustls"
+            version = "0.26.0"
+            dependencies = ["webpki-roots 0.26.11"]
+
+            [[package]]
+            name = "verifier"
+            version = "1.0.0"
+            dependencies = ["webpki-root-certs", "webpki-roots-extra"]
+
+            [[package]]
+            name = "webpki-roots"
+            version = "0.26.11"
+            dependencies = ["webpki-roots 1.0.6"]
+
+            [[package]]
+            name = "webpki-roots"
+            version = "1.0.6"
+        "#;
+        assert_eq!(
+            lockfile_dependents(lock, "webpki-roots"),
+            ["hyper-rustls", "ureq"]
+        );
+    }
+
     #[test]
     fn webpki_roots_has_no_dependent_but_the_pinned_ones() {
-        let dependents = webpki_roots_dependents();
+        let dependents = lockfile_dependents(include_str!("../../../Cargo.lock"), "webpki-roots");
         assert!(
             !dependents.iter().any(|d| d == "sentry"),
             "sentry must use native-tls (the OS store), not webpki-roots: {dependents:?}"
