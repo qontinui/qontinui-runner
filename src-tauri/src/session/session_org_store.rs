@@ -41,7 +41,8 @@
 //!
 //! A MISSING file is a fresh install: a known, empty org. An UNREADABLE file is
 //! not: it loads as [`SessionOrgStatus::Unknown`] and is LEFT IN PLACE, so every
-//! later start reads it as Unknown too. Every op is refused until a client sends
+//! later start reads it as Unknown too. While it is in place each read or apply
+//! tries it again; until it reads, every op is refused unless a client sends
 //! [`SessionOrgOp::ResetAfterUnknown`], which moves the bytes aside to
 //! `session-org.corrupt-<ms>.json` before writing a fresh org, so nothing is
 //! lost. An automatic op (a focus-driven `markSeen`) — or a restart — therefore
