@@ -94,7 +94,9 @@ impl CloudTransport {
 
     /// Open a tunnel for `device_id`.
     ///
-    /// Connects to `wss://{backend}/api/v1/device-bridge/tunnel/{device_id}?token={auth_token}`
+    /// Connects to `wss://{backend}/api/v1/device-bridge/ws/device-bridge/tunnel/{device_id}`
+    /// with `Authorization: Bearer {auth_token}` on the upgrade request (never a
+    /// `?token=` query, which every log layer between here and the backend records)
     /// via tokio-tungstenite, starts a local TCP listener on `127.0.0.1:0`, and returns the
     /// local port. HTTP requests arriving on that port are forwarded over the WebSocket and
     /// their responses are written back.
@@ -103,9 +105,10 @@ impl CloudTransport {
         device_id: &str,
         auth_token: &str,
     ) -> Result<u16, TransportError> {
-        // `ws_url` carries `?token=<auth_token>`: it is NEVER logged. The log
-        // line names the relay host only.
-        let ws_url = build_ws_url(&self.backend_url, device_id, auth_token);
+        // The token rides the `Authorization` header, never the URL. The log
+        // line names the relay host only, and neither the request nor the
+        // header value is ever logged.
+        let request = build_tunnel_request(&self.backend_url, device_id, auth_token)?;
 
         info!(
             "[cloud-transport] Connecting to relay {} for device {}",
@@ -113,10 +116,6 @@ impl CloudTransport {
             device_id
         );
 
-        let request = ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| TransportError::PairingError(format!("invalid relay URL: {e}")))?;
         // Proxy-aware (plan 2026-10-10-spec-front-end-phase-9-generic-boundary
         // Phase 4) and bounded — the bare `connect_async` this replaced had no
         // timeout, so a black-holed relay parked the caller forever.
@@ -495,17 +494,51 @@ async fn handle_local_connection(
 // ============================================================================
 
 /// Convert the backend URL to a WebSocket URL and append the tunnel path.
-fn build_ws_url(backend_url: &str, device_id: &str, auth_token: &str) -> String {
+/// The URL carries no credential: the token goes on the upgrade request's
+/// `Authorization` header (see [`build_tunnel_request`]).
+fn build_ws_url(backend_url: &str, device_id: &str) -> String {
     let ws_base = backend_url
         .replace("https://", "wss://")
         .replace("http://", "ws://");
     let ws_base = ws_base.trim_end_matches('/');
     format!(
-        "{}/api/v1/device-bridge/ws/device-bridge/tunnel/{}?token={}",
+        "{}/api/v1/device-bridge/ws/device-bridge/tunnel/{}",
         ws_base,
         urlencoding::encode(device_id),
-        urlencoding::encode(auth_token),
     )
+}
+
+/// The tunnel's WebSocket upgrade request: the tokenless URL plus
+/// `Authorization: Bearer <auth_token>`. A query-string token lands in the
+/// access logs of every proxy between here and the backend (coord finding
+/// a0ca56fb), so the credential is carried as a header only. Errors never
+/// echo the token.
+fn build_tunnel_request(
+    backend_url: &str,
+    device_id: &str,
+    auth_token: &str,
+) -> Result<
+    tokio_tungstenite::tungstenite::handshake::client::Request,
+    TransportError,
+> {
+    let mut request = build_ws_url(backend_url, device_id)
+        .into_client_request()
+        .map_err(|e| TransportError::PairingError(format!("invalid relay URL: {e}")))?;
+    let mut value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+        "Bearer {}",
+        auth_token.trim()
+    ))
+    .map_err(|_| {
+        TransportError::PairingError(
+            "device token is not a valid Authorization header value".to_string(),
+        )
+    })?;
+    value.set_sensitive(true);
+    request.headers_mut().insert(
+        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+        value,
+    );
+    Ok(request)
 }
 
 /// The relay's `host[:port]` for a log line — scheme, path and query
@@ -584,15 +617,18 @@ mod tests {
         }
     }
 
-    /// The tunnel URL carries `?token=<device token>`. Opening a tunnel must
-    /// log the relay host and never the URL or the token (the line this
-    /// replaced logged the whole URL).
+    /// The device token rides `Authorization: Bearer`, never the URL. Opening
+    /// a tunnel must log the relay host and never the URL or the token (the
+    /// line this replaced logged the whole URL), and the relay must see the
+    /// header on the wire and no query at all.
     #[tokio::test]
     async fn opening_a_tunnel_never_logs_the_device_token() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let saw_token = Arc::new(StdMutex::new(None::<String>));
-        let saw = saw_token.clone();
+        let saw_query = Arc::new(StdMutex::new(None::<String>));
+        let saw_auth = Arc::new(StdMutex::new(None::<String>));
+        let saw = saw_query.clone();
+        let saw_a = saw_auth.clone();
         tokio::spawn(async move {
             use tokio_tungstenite::tungstenite::handshake::server::{
                 ErrorResponse, Request as SReq, Response as SResp,
@@ -602,6 +638,11 @@ mod tests {
                 stream,
                 move |req: &SReq, resp: SResp| -> Result<SResp, ErrorResponse> {
                     *saw.lock().unwrap() = req.uri().query().map(str::to_string);
+                    *saw_a.lock().unwrap() = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
                     Ok(resp)
                 },
             )
@@ -628,9 +669,14 @@ mod tests {
         let _forget = crate::mcp::transport::ForgetForwarder(local_port);
         assert!(local_port > 0);
         assert_eq!(
-            saw_token.lock().unwrap().as_deref(),
-            Some("token=TOKEN-must-not-be-logged"),
-            "the relay still receives the token on the wire"
+            saw_query.lock().unwrap().as_deref(),
+            None,
+            "the upgrade URL must carry no query, so no token can ride it"
+        );
+        assert_eq!(
+            saw_auth.lock().unwrap().as_deref(),
+            Some("Bearer TOKEN-must-not-be-logged"),
+            "the relay receives the token as an Authorization header"
         );
 
         let logs = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
@@ -726,6 +772,36 @@ mod tests {
         })
         .await;
         assert!(refused.is_ok(), "the tunnel's listener stayed open");
+    }
+
+    /// The upgrade request carries the token as `Authorization: Bearer` and
+    /// nowhere in the URL — finding a0ca56fb found `?token=` JWTs in the web,
+    /// Caddy and cloudflared logs.
+    #[test]
+    fn tunnel_request_carries_the_token_in_the_header_not_the_url() {
+        let req = build_tunnel_request("https://api.example.test/", "dev 1", "SECRET-JWT")
+            .expect("request builds");
+        let uri = req.uri().to_string();
+        assert_eq!(
+            uri,
+            "wss://api.example.test/api/v1/device-bridge/ws/device-bridge/tunnel/dev%201"
+        );
+        assert!(req.uri().query().is_none(), "no query on {uri}");
+        assert!(!uri.contains("token"), "token in URL: {uri}");
+        assert!(!uri.contains("SECRET-JWT"), "credential in URL: {uri}");
+        let auth = req
+            .headers()
+            .get("authorization")
+            .expect("Authorization header present");
+        assert_eq!(auth.to_str().unwrap(), "Bearer SECRET-JWT");
+        assert!(auth.is_sensitive());
+    }
+
+    #[test]
+    fn tunnel_request_refuses_an_unsendable_token_without_echoing_it() {
+        let err = build_tunnel_request("https://api.example.test", "d", "bad\nTOKEN-XYZ")
+            .expect_err("a newline is not a header value");
+        assert!(!format!("{err:?}").contains("TOKEN-XYZ"));
     }
 
     #[test]

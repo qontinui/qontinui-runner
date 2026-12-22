@@ -79,9 +79,9 @@
 //!
 //! # What is never logged
 //!
-//! Neither the proxy credential nor the request URL. The coord `/ws` URL and
-//! the cloud-tunnel URL both carry `?token=` (see `coord_ws`), and a proxy URL
-//! may carry `user:password@`. Log lines name hosts and ports only.
+//! Neither the proxy credential nor the request URL. The coord `/ws` URL may
+//! still carry `?token=` (see `coord_ws`), and a proxy URL may carry
+//! `user:password@`. Log lines name hosts and ports only.
 
 use std::sync::OnceLock;
 use std::time::Duration;
