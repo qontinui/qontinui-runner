@@ -1683,6 +1683,8 @@ where
                     return;
                 }
             };
+            #[cfg(test)]
+            isolated_runtime_tests::delay_a_late_starter();
             if thread_claim
                 .compare_exchange(
                     PENDING,
@@ -20671,6 +20673,50 @@ mod isolated_runtime_tests {
             }
             Ok(_) => assert!(started.load(std::sync::atomic::Ordering::SeqCst)),
         }
+        let _ = stop_tx.send(true);
+    }
+
+    /// The OS-thread name whose start is held back until long after its caller
+    /// gave up.
+    const LATE_STARTER: &str = "djwt-test-late";
+
+    /// Called on the isolated thread just before it claims the start.
+    pub(super) fn delay_a_late_starter() {
+        if std::thread::current().name() == Some(LATE_STARTER) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// The abandon path of the test above, forced: there, a zero wait usually
+    /// loses the race and `start` legitimately runs. Here the isolated thread
+    /// is held back, so the caller always gives up first, and `start` must be
+    /// dropped without running.
+    #[test]
+    fn a_start_its_caller_gave_up_on_is_dropped_unrun() {
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        // `start` owns the sender: a message means it ran, a disconnect means
+        // it was dropped without running.
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let result = caller.block_on(spawn_on_isolated_runtime(
+            LATE_STARTER,
+            "djwt-late-rt",
+            Duration::from_millis(1),
+            stop_rx,
+            move || {
+                let _ = ran_tx.send(());
+                tokio::spawn(async {})
+            },
+        ));
+        assert!(result.is_err(), "the caller must have given up");
+        assert_eq!(
+            ran_rx.recv_timeout(Duration::from_secs(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "`start` ran after its caller gave up and started its own copy"
+        );
         let _ = stop_tx.send(true);
     }
 }
