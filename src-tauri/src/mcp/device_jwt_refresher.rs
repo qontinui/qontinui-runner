@@ -990,38 +990,245 @@ async fn wait_for_pass_concluded(seq: u64, timeout: Duration) -> bool {
     matches!(waited, Ok(Ok(_)))
 }
 
+/// The OS thread that owns the refresher's runtime.
+const REFRESHER_OS_THREAD: &str = "djwt-refresher";
+
+/// The refresher runtime's worker and blocking threads. Linux keeps 15
+/// characters of a thread name, so the name must fit in 15 to be greppable.
+const REFRESHER_RUNTIME_THREAD: &str = "djwt-rt";
+
+/// How long [`start_refresher`] waits for the isolated runtime to report the
+/// supervisor handle before it falls back to the caller's runtime.
+const ISOLATED_RUNTIME_START_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the isolated runtime gives its task to exit on its own after
+/// shutdown, before it cancels whatever remains. It is longer than
+/// [`RefresherState::stop`]'s 3 s join, so within that window a graceful exit is
+/// not cut short by the runtime going away.
+const ISOLATED_RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Start `start` on a DEDICATED OS thread that owns its own tokio runtime —
+/// its own worker, its own timer and its own BLOCKING POOL — then return the
+/// `JoinHandle` that `start` produced. `start` runs inside that runtime's
+/// context, so every `tokio::spawn` and `spawn_blocking` made by what it spawns
+/// lands on the private runtime, never on the shared one.
+///
+/// The refresher needs this because it can renew the device JWT only inside
+/// the window before `exp`, and two different kinds of starvation on the shared
+/// runtime have each made it sleep through that window:
+///
+/// - **An exhausted blocking pool** (dossier `runner-coord-credential-stranded`,
+///   device c79a07d5, 2026-10-10 to 2026-10-12, build f6182b0cf). Every pass
+///   first awaits a blocking-pool hop (`read_sweep_inputs`), and the Cognito
+///   refresh and every credential write are hops too. With
+///   `session::reconcile` logging "blocking pool exhausted?", passes stalled
+///   for 81 min, 2 h 21 min and 3 h 14 min.
+/// - **Starved async workers** (spaceship, 2026-10-07 00:35 to 01:30 local).
+///   Every task on the app runtime slipped together: the relay's 2 s reconnect
+///   sleep took 14 min and its 20 s timeout fired after 11 min, while OS
+///   threads and `mcp-api-rt` kept time. The refresher's own timer slipped with
+///   them.
+///
+/// The precedents are the fleet heartbeat's dedicated runtime in `main.rs`
+/// (`fleet-hb-rt`) and `mcp_api::serve_on_dedicated_runtime`. A multi-thread
+/// runtime with one worker is used, not `current_thread`, so a `block_in_place`
+/// anywhere downstream cannot panic. Its blocking pool keeps tokio's default
+/// ceiling; it is not capped, so the 512 that `wedge_diagnostics` reads every
+/// pool against stays true for it.
+///
+/// The runtime runs until `shutdown_rx` reads `true`. The task `start` returned
+/// then gets up to [`ISOLATED_RUNTIME_SHUTDOWN_GRACE`] to exit on its own (the
+/// refresher loop watches the same signal), and only then is the runtime shut
+/// down. The handle handed back is a wrapper that completes when that task
+/// does, so within `stop`'s 3 s window [`RefresherState::stop`] joins the real
+/// exit, not a cancellation. Waiting for the handle never blocks a runtime
+/// worker: the hand-off is a `oneshot`, awaited.
+///
+/// Returns `Err` with a reason when the thread or runtime cannot be created,
+/// or when the handle does not come back within `wait` before `start` has
+/// begun. The caller then falls back to its own runtime. Exactly one of "the
+/// isolated thread runs `start`" and "the caller falls back" happens, never
+/// both.
+pub(crate) async fn spawn_on_isolated_runtime<F>(
+    os_thread_name: &str,
+    runtime_thread_name: &'static str,
+    wait: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+    start: F,
+) -> Result<tokio::task::JoinHandle<()>, String>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()> + Send + 'static,
+{
+    // One owner decides whether `start` runs. The isolated thread claims it
+    // (PENDING -> STARTED) just before calling it. The caller abandons it
+    // (PENDING -> ABANDONED) when `wait` runs out. Only one of the two
+    // compare-and-swaps can win.
+    const PENDING: u8 = 0;
+    const STARTED: u8 = 1;
+    const ABANDONED: u8 = 2;
+    let claim = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
+    let thread_claim = Arc::clone(&claim);
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<tokio::task::JoinHandle<()>>();
+    std::thread::Builder::new()
+        .name(os_thread_name.to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .thread_name(runtime_thread_name)
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    warn!("isolated runtime {runtime_thread_name}: build failed: {e}");
+                    // Dropping `tx` tells the caller to fall back.
+                    return;
+                }
+            };
+            if thread_claim
+                .compare_exchange(
+                    PENDING,
+                    STARTED,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                // The caller gave up and started its own copy. Do not start
+                // a second one.
+                return;
+            }
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let outer = {
+                let _guard = rt.enter();
+                let inner = start();
+                tokio::spawn(async move {
+                    let _ = inner.await;
+                    let _ = done_tx.send(());
+                })
+            };
+            let _ = tx.send(outer);
+            // Keep the runtime alive until shutdown. Then let the task exit on
+            // its own, bounded by the grace period, before the runtime goes
+            // away. `shutdown_timeout` cancels whatever is still running.
+            rt.block_on(async move {
+                let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                let _ = tokio::time::timeout(ISOLATED_RUNTIME_SHUTDOWN_GRACE, done_rx).await;
+            });
+            rt.shutdown_timeout(ISOLATED_RUNTIME_SHUTDOWN_GRACE);
+        })
+        .map_err(|e| format!("OS thread spawn failed: {e}"))?;
+    match tokio::time::timeout(wait, &mut rx).await {
+        Ok(Ok(handle)) => Ok(handle),
+        Ok(Err(_)) => Err("the isolated runtime thread ended without a handle".to_string()),
+        Err(_) => match claim.compare_exchange(
+            PENDING,
+            ABANDONED,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        ) {
+            // Abandoned before `start` ran, so the caller may safely fall back.
+            Ok(_) => Err(format!(
+                "no handle from the isolated runtime within {wait:?}"
+            )),
+            // `start` already claimed the run and its handle is on the way.
+            // Falling back now would start a second copy, so wait for it. This
+            // wait is no longer bounded by `wait`, but `start` only spawns a
+            // task, so it is short.
+            Err(_) => rx
+                .await
+                .map_err(|_| "the isolated runtime thread ended without a handle".to_string()),
+        },
+    }
+}
+
 /// Spawn the refresher task. Returns the state handle so the caller can
 /// stop / kick it. Used by `auto_start_device_jwt_refresher`.
-pub fn start_refresher(api_state: Arc<ApiState>) -> Arc<RefresherState> {
+///
+/// The task runs on its OWN runtime ([`spawn_on_isolated_runtime`]), so neither
+/// an exhausted blocking pool nor starved workers on the shared runtime can
+/// stall token refresh past the expiry window. If that runtime cannot be
+/// started, the task runs on the caller's runtime instead, and a warning says so.
+pub async fn start_refresher(api_state: Arc<ApiState>) -> Arc<RefresherState> {
+    /// Spawn the supervised loop on the CURRENT runtime context.
+    fn spawn_loop(
+        api_state: Arc<ApiState>,
+        shutdown_rx: watch::Receiver<bool>,
+        kick_rx: watch::Receiver<u64>,
+    ) -> tokio::task::JoinHandle<()> {
+        // SUPERVISOR. `refresher_loop` is a long-lived task that should only RETURN
+        // on a shutdown signal. Spawned bare it had the same fatal flaw the relay
+        // had: a single panic in its directly-awaited path would unwind the task
+        // and PERMANENTLY stop JWT refresh — and a dead refresher is especially
+        // pernicious because the device-JWT then silently expires, the relay starts
+        // getting 1008-rejected, and even with the relay's own respawn it can never
+        // recover (no fresh token to present). Supervise it with the shared respawn
+        // idiom so a panic/wedge self-heals instead of requiring a runner restart.
+        // The factory clones a fresh `kick_rx`/`shutdown_rx` per respawn so
+        // `kick_device_jwt_refresher` keeps working across respawns.
+        let mut kick_rx_loop = kick_rx;
+        let shutdown_rx_loop = shutdown_rx.clone();
+        crate::mcp::task_supervisor::spawn_supervised(
+            "Device-JWT refresher",
+            shutdown_rx,
+            move || {
+                // Consume any kick delivered between respawns so the fresh loop
+                // doesn't immediately fire on an already-handled kick.
+                kick_rx_loop.borrow_and_update();
+                refresher_loop(
+                    api_state.clone(),
+                    shutdown_rx_loop.clone(),
+                    kick_rx_loop.clone(),
+                )
+            },
+        )
+    }
+
+    start_on_own_runtime(move |shutdown_rx, kick_rx| {
+        spawn_loop(api_state.clone(), shutdown_rx, kick_rx)
+    })
+    .await
+}
+
+/// The part of [`start_refresher`] that decides WHERE the loop runs: call
+/// `spawn_loop` on the refresher's own runtime, or on the caller's if that one
+/// cannot start. `spawn_loop` gets the shutdown and kick receivers.
+async fn start_on_own_runtime(
+    spawn_loop: impl Fn(watch::Receiver<bool>, watch::Receiver<u64>) -> tokio::task::JoinHandle<()>
+        + Clone
+        + Send
+        + 'static,
+) -> Arc<RefresherState> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (kick_tx, kick_rx) = watch::channel(0u64);
 
-    // SUPERVISOR. `refresher_loop` is a long-lived task that should only RETURN
-    // on a shutdown signal. Spawned bare it had the same fatal flaw the relay
-    // had: a single panic in its directly-awaited path would unwind the task
-    // and PERMANENTLY stop JWT refresh — and a dead refresher is especially
-    // pernicious because the device-JWT then silently expires, the relay starts
-    // getting 1008-rejected, and even with the relay's own respawn it can never
-    // recover (no fresh token to present). Supervise it with the shared respawn
-    // idiom so a panic/wedge self-heals instead of requiring a runner restart.
-    // The factory clones a fresh `kick_rx`/`shutdown_rx` per respawn so
-    // `kick_device_jwt_refresher` keeps working across respawns.
-    let mut kick_rx_loop = kick_rx;
-    let shutdown_rx_loop = shutdown_rx.clone();
-    let task_handle = crate::mcp::task_supervisor::spawn_supervised(
-        "Device-JWT refresher",
-        shutdown_rx,
-        move || {
-            // Consume any kick delivered between respawns so the fresh loop
-            // doesn't immediately fire on an already-handled kick.
-            kick_rx_loop.borrow_and_update();
-            refresher_loop(
-                api_state.clone(),
-                shutdown_rx_loop.clone(),
-                kick_rx_loop.clone(),
-            )
-        },
-    );
+    let isolated = {
+        let spawn_loop = spawn_loop.clone();
+        let shutdown_for_loop = shutdown_rx.clone();
+        let kick_rx = kick_rx.clone();
+        spawn_on_isolated_runtime(
+            REFRESHER_OS_THREAD,
+            REFRESHER_RUNTIME_THREAD,
+            ISOLATED_RUNTIME_START_WAIT,
+            shutdown_rx.clone(),
+            move || spawn_loop(shutdown_for_loop, kick_rx),
+        )
+        .await
+    };
+    let task_handle = match isolated {
+        Ok(handle) => {
+            info!("Device-JWT refresher running on its own runtime ({REFRESHER_RUNTIME_THREAD})");
+            handle
+        }
+        Err(reason) => {
+            warn!(
+                "device_jwt_refresher: could not start the isolated runtime ({reason}) — \
+                 running on the shared runtime, where an exhausted blocking pool or starved \
+                 workers can stall token refresh"
+            );
+            spawn_loop(shutdown_rx, kick_rx)
+        }
+    };
 
     Arc::new(RefresherState {
         shutdown_tx,
@@ -7692,7 +7899,7 @@ pub mod commands {
         }
 
         info!("Starting device-JWT refresher");
-        let state = start_refresher(api_state);
+        let state = start_refresher(api_state).await;
         *guard = Some(state);
     }
 
@@ -16954,5 +17161,214 @@ mod recovery_inventory_tests {
             .unwrap_or_default()
             .contains(MISSING_COGNITO_SESSION));
         reset_coord_credential_posture_for_test();
+    }
+}
+
+#[cfg(test)]
+mod isolated_runtime_tests {
+    use super::{spawn_on_isolated_runtime, start_on_own_runtime, REFRESHER_RUNTIME_THREAD};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    /// Run `f` against a caller runtime whose ONLY blocking thread is held for
+    /// as long as `f` runs. The pool is deterministically saturated, with no
+    /// timing guess.
+    fn with_saturated_caller(f: impl FnOnce(&tokio::runtime::Handle)) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        rt.spawn_blocking(move || {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        f(rt.handle());
+        drop(release_tx);
+    }
+
+    /// The property the fix exists for, proved in both directions so the test
+    /// cannot pass by accident. The caller runtime's only blocking thread is
+    /// held.
+    /// - Control: a task on the caller runtime that needs `spawn_blocking` does
+    ///   NOT finish within 400 ms. The saturation is real.
+    /// - Fix: the same work started through `spawn_on_isolated_runtime` DOES
+    ///   finish while the caller's pool is still held.
+    #[test]
+    fn isolated_runtime_does_blocking_work_while_the_callers_pool_is_saturated() {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        with_saturated_caller(|caller| {
+            caller.block_on(async {
+                let control = tokio::spawn(async { tokio::task::spawn_blocking(|| 7u8).await });
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(400), control)
+                        .await
+                        .is_err(),
+                    "control: the caller's pool must be saturated for this test to mean anything"
+                );
+
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<u8>();
+                let handle = spawn_on_isolated_runtime(
+                    "djwt-test",
+                    "djwt-test-rt",
+                    Duration::from_secs(30),
+                    stop_rx,
+                    move || {
+                        tokio::spawn(async move {
+                            let v = tokio::task::spawn_blocking(|| 42u8).await.unwrap();
+                            let _ = done_tx.send(v);
+                        })
+                    },
+                )
+                .await
+                .expect("the isolated runtime starts");
+                let value = tokio::time::timeout(Duration::from_secs(30), done_rx)
+                    .await
+                    .expect("the isolated task finishes while the caller's pool is still held")
+                    .unwrap();
+                assert_eq!(value, 42, "the isolated task did its blocking work");
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(30), handle)
+                        .await
+                        .is_ok_and(|r| r.is_ok()),
+                    "the returned handle names the task that ran"
+                );
+            })
+        });
+        let _ = stop_tx.send(true);
+    }
+
+    /// The started task runs on the isolated runtime's threads, which are
+    /// named by `runtime_thread_name`. Signalling shutdown ends the runtime's
+    /// OS thread instead of leaking it.
+    #[test]
+    fn the_started_task_runs_on_the_named_isolated_runtime_and_shutdown_ends_it() {
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        // A task that never ends on its own, holding a value whose Drop
+        // reports. Only a runtime shutdown drops it, so a report after
+        // `stop_tx` proves the shutdown happened.
+        struct ReportOnDrop(std::sync::mpsc::Sender<()>);
+        impl Drop for ReportOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        caller.block_on(async {
+            let (name_tx, name_rx) = tokio::sync::oneshot::channel::<String>();
+            let handle = spawn_on_isolated_runtime(
+                "djwt-test-2",
+                "djwt-test2-rt",
+                Duration::from_secs(30),
+                stop_rx,
+                move || {
+                    let guard = ReportOnDrop(dropped_tx);
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        std::future::pending::<()>().await;
+                    });
+                    tokio::spawn(async move {
+                        let name = std::thread::current().name().unwrap_or("").to_string();
+                        let _ = name_tx.send(name);
+                    })
+                },
+            )
+            .await
+            .expect("the isolated runtime starts");
+            let name = tokio::time::timeout(Duration::from_secs(30), name_rx)
+                .await
+                .expect("the task ran")
+                .unwrap();
+            assert_eq!(name, "djwt-test2-rt");
+            assert!(tokio::time::timeout(Duration::from_secs(30), handle)
+                .await
+                .is_ok_and(|r| r.is_ok()));
+        });
+        assert!(
+            dropped_rx.try_recv().is_err(),
+            "nothing may be torn down before shutdown is signalled"
+        );
+        let _ = stop_tx.send(true);
+        assert!(
+            dropped_rx.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "signalling shutdown ends the isolated runtime and drops its tasks"
+        );
+    }
+
+    /// What [`super::start_refresher`] starts its loop with: the loop runs on
+    /// the refresher's own runtime thread, not on the caller's, and after a
+    /// shutdown it still gets the time it needs to finish. The loop here needs
+    /// half a second to finish; a runtime that ended at the signal would
+    /// cancel it.
+    #[tokio::test]
+    async fn the_refresher_loop_runs_on_its_own_runtime_and_gets_its_shutdown_grace() {
+        let (name_tx, name_rx) = std::sync::mpsc::channel::<Option<String>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let state = start_on_own_runtime(move |mut shutdown_rx, _kick_rx| {
+            let (name_tx, done_tx) = (name_tx.clone(), done_tx.clone());
+            tokio::spawn(async move {
+                let _ = name_tx.send(std::thread::current().name().map(str::to_string));
+                let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = done_tx.send(());
+            })
+        })
+        .await;
+        state.stop().await;
+        assert_eq!(
+            name_rx.try_recv(),
+            Ok(Some(REFRESHER_RUNTIME_THREAD.to_string())),
+            "the loop must run on the refresher's own runtime"
+        );
+        assert_eq!(
+            done_rx.try_recv(),
+            Ok(()),
+            "the loop was cut off before it finished shutting down"
+        );
+    }
+
+    /// If the caller gives up waiting, `start` must never run afterwards.
+    /// Otherwise the caller's fallback and a late isolated start would be two
+    /// refreshers. A zero wait forces the abandon path. If the caller wins, the
+    /// flag must stay unset. If the isolated thread claimed first, the handle
+    /// came back and `start` ran exactly once. Both outcomes are correct.
+    #[test]
+    fn an_abandoned_isolated_start_never_runs_start() {
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&started);
+        let result = caller.block_on(spawn_on_isolated_runtime(
+            "djwt-test-3",
+            "djwt-test3-rt",
+            Duration::ZERO,
+            stop_rx,
+            move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async {})
+            },
+        ));
+        match result {
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(500));
+                assert!(
+                    !started.load(std::sync::atomic::Ordering::SeqCst),
+                    "start ran after the caller abandoned it"
+                );
+            }
+            Ok(_) => assert!(started.load(std::sync::atomic::Ordering::SeqCst)),
+        }
+        let _ = stop_tx.send(true);
     }
 }
