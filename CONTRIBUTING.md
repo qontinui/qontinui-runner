@@ -56,7 +56,7 @@ Be respectful, constructive, and collaborative. We're all here to build somethin
 
    ```bash
    # Install Node dependencies
-   npm install
+   pnpm install
 
    # Install Rust (if not already installed)
    # https://rustup.rs/
@@ -78,13 +78,13 @@ Be respectful, constructive, and collaborative. We're all here to build somethin
 
    ```bash
    # Run in development mode
-   npm run tauri dev
+   pnpm run tauri dev
 
    # Run frontend tests
-   npm test
+   pnpm test
 
    # Build for production
-   npm run tauri build
+   pnpm run tauri build
    ```
 
 5. **Commit your changes:**
@@ -99,7 +99,7 @@ Be respectful, constructive, and collaborative. We're all here to build somethin
 
 ### Prerequisites
 
-- **Node.js** 18+ and npm
+- **Node.js** 20.19+ or 22.12+, and pnpm (the version `packageManager` in `package.json` pins)
 - **Rust** 1.70+ (via rustup)
 - **Python** 3.10+
 - **Qontinui library** installed (`poetry install` in qontinui repo)
@@ -113,7 +113,7 @@ git clone https://github.com/yourusername/qontinui-runner.git
 cd qontinui-runner
 
 # Install frontend dependencies
-npm install
+pnpm install
 
 # Install Python bridge dependencies
 cd python-bridge
@@ -125,7 +125,7 @@ bash ../qontinui-claude-config/scripts/install-repo-git-hooks.sh
 bash ../qontinui-claude-config/scripts/install-repo-git-hooks.sh --check
 
 # Run in development mode
-npm run tauri dev
+pnpm run tauri dev
 ```
 
 #### The pre-push gate
@@ -403,12 +403,12 @@ setting `RUSTFLAGS` by hand: [`src-tauri/docs/tokio-console.md`](src-tauri/docs/
 ### Frontend Tests
 
 ```bash
-npm test
+pnpm test
 ```
 
 ### End-to-End Testing
 
-1. Build the app: `npm run tauri build`
+1. Build the app: `pnpm run tauri build`
 2. Install and test the built application
 3. Test on target platforms (Windows/Mac/Linux)
 
@@ -624,7 +624,7 @@ If a rule fires unexpectedly — e.g. a `.github/workflows/*.yml` job was rename
 
 ```bash
 # Build for current platform
-npm run tauri build
+pnpm run tauri build
 
 # Output will be in src-tauri/target/release/bundle/
 ```
