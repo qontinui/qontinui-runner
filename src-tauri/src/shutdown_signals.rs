@@ -744,6 +744,10 @@ mod tests {
         assert_eq!(wake.load(Ordering::SeqCst), -1, "a failed read disarms");
     }
 
+    /// The alarm every forked child starts under. It ends a stuck child by the
+    /// same SIGALRM a handler's backstop uses; only elapsed time tells them apart.
+    const CHILD_DEADLINE_SECS: libc::c_uint = 10;
+
     /// Run `child` in a forked process and return its wait status. The child
     /// only makes async-signal-safe calls and always ends with `_exit`, so it
     /// never returns into the test harness.
@@ -755,9 +759,9 @@ mod tests {
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
                 // A child that deadlocks must die signalled rather than hang
-                // the parent's waitpid: SIGALRM after 10 s, armed FIRST. A child
+                // the parent's waitpid: SIGALRM at the deadline, armed FIRST. A child
                 // test whose handler arms its own shorter alarm replaces this.
-                libc::alarm(10);
+                libc::alarm(CHILD_DEADLINE_SECS);
                 // No panic hook is set here: `set_hook` takes the process-wide
                 // hook lock, which another test thread may hold at the instant
                 // of the fork (it was panicking), and the child would block on
@@ -942,7 +946,7 @@ mod tests {
                 }
 
                 /// Armed, no reader on the pipe: the backstop ends the child
-                /// by SIGALRM within backstop + 1 s.
+                /// by SIGALRM, before `in_child`'s own deadline could.
                 #[test]
                 fn armed_with_no_reader_dies_by_the_backstop() {
                     let t0 = Instant::now();
@@ -960,8 +964,12 @@ mod tests {
                     let took = t0.elapsed();
                     assert!(libc::WIFSIGNALED(status), "status {status:#x}");
                     assert_eq!(libc::WTERMSIG(status), libc::SIGALRM);
+                    // `in_child` arms its own SIGALRM, so the signal alone does
+                    // not prove the injected backstop fired: a handler that
+                    // armed nothing ends at that deadline, never before it. A
+                    // tighter bound measures the host's load, not the handler.
                     assert!(
-                        took < Duration::from_secs(TEST_BACKSTOP as u64 + 1),
+                        took < Duration::from_secs(CHILD_DEADLINE_SECS as u64),
                         "died after {took:?}, not by the injected backstop"
                     );
                 }
@@ -997,9 +1005,10 @@ mod tests {
                 /// Installed with `SA_RESETHAND`, so the second delivery meets
                 /// `SIG_DFL` here; the `DELIVERED` latch itself is exercised by
                 /// the cross-signal and chained tests below.
+                /// "At once" is read off the signal: a child that waited would
+                /// end by the 1 s backstop's SIGALRM instead.
                 #[test]
                 fn armed_second_signal_is_immediate() {
-                    let t0 = Instant::now();
                     let status = in_child(|| {
                         unblock($sig);
                         let _ = child_pipe(&W);
@@ -1014,7 +1023,6 @@ mod tests {
                     });
                     assert!(libc::WIFSIGNALED(status), "status {status:#x}");
                     assert_eq!(libc::WTERMSIG(status), $sig);
-                    assert!(t0.elapsed() < Duration::from_secs(1));
                 }
             }
         };
