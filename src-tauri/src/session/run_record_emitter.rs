@@ -1316,6 +1316,7 @@ pub(crate) mod tests {
             spawn: None,
             run: RunAccounting::default(),
             gate_dispatched_at: None,
+            resume_flags: None,
         }
     }
 
