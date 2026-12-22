@@ -300,7 +300,7 @@
 //!     exactly: inodes at 100 %, bytes at 27 %, verdict "healthy". Bytes are not
 //!     demoted — they remain a first-class axis with their own verdict.
 //!   * **`f_files == 0` is UNKNOWN, not 0 %.** A tmpfs mounted `nr_inodes=0`,
-//!     and btrfs / xfs / zfs generally, report no inode cap at all. Computing
+//!     and btrfs, report no inode cap at all. Computing
 //!     "0 used of 0" yields the *healthiest possible reading* on exactly the
 //!     filesystems where nothing is measurable — a fabricated zero of the same
 //!     family as `measure_dir_size(..).unwrap_or(0)`. The axis reports
