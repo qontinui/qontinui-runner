@@ -1064,6 +1064,9 @@ test("e2e (any OS): run through a linked directory, the CLI still runs (no silen
     const real = join(root, "real");
     mkdirSync(real);
     copyFileSync(SCRIPT, join(real, "ci-pnpm-audit-gate.mjs"));
+    // The gate imports its shared BASE resolution from lib/, so the copy carries it too.
+    mkdirSync(join(real, "lib"));
+    copyFileSync(join(dirname(SCRIPT), "lib", "ci-audit-base.mjs"), join(real, "lib", "ci-audit-base.mjs"));
     symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
     const work = join(root, "work");
     mkdirSync(work);
