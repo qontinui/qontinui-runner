@@ -96,6 +96,21 @@ pub(super) const ENTRY_POINTS: &[EntryPoint] = &[
     ),
     wrapper("dispatch_active_tagged", 7, At(2), At(4), At(5)),
     wrapper("dispatch_app_request_by_id_with", 7, At(2), At(4), At(5)),
+    wrapper("dispatch_app_request_by_id_typed", 7, At(2), At(4), At(5)),
+    wrapper(
+        "dispatch_app_request_by_id_typed_with",
+        7,
+        At(2),
+        At(4),
+        At(5),
+    ),
+    wrapper(
+        "dispatch_app_request_action_by_id_tagged_with",
+        7,
+        At(2),
+        At(4),
+        At(5),
+    ),
     // (state, method, path, body): HTTP only
     wrapper("sdk_request", 4, Absent, At(1), At(2)),
     // (dispatcher, sdk_connection, action, method, payloads): the path is its own
