@@ -69,10 +69,10 @@ export function OrgUnavailableNotice({
       {confirming ? (
         <div className="mt-1">
           <p className="text-[#e0af68]">
-            If a newer runner wrote this file, or it could not be read just once, update or restart
-            the runner instead. Starting fresh renames the file to session-org.corrupt-*.json, not
-            deleted, and empties groups, pins, tags, mutes, snoozes, unread marks, saved views,
-            dismissed suggestions and Recently closed.
+            If a newer runner wrote this file, update the runner instead. If it could not be read
+            just once, use Read again. Starting fresh renames the file to
+            session-org.corrupt-*.json, not deleted, and empties groups, pins, tags, mutes, snoozes,
+            unread marks, saved views, dismissed suggestions and Recently closed.
           </p>
           <button
             {...sessionOrgControlAttrs("orgResetConfirm")}
