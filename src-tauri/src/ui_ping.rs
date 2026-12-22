@@ -252,43 +252,35 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
-    /// How long a fixture may take to park every worker before the test fails
+    /// How long a fixture may take to park its worker before the test fails
     /// instead of hanging.
     const PARK_DEADLINE: Duration = Duration::from_secs(10);
 
-    /// Park EVERY worker of the runtime behind `rt` in a synchronous sleep, and
-    /// return only once all of them are provably parked: each task reports in
-    /// over a channel and then sleeps, and `workers` distinct reports can only
-    /// arrive when `workers` distinct threads are inside a task at once.
-    /// Panics (rather than hangs) when they do not all report in time.
-    fn park_every_worker(rt: &tokio::runtime::Handle, workers: usize, for_: Duration) {
+    /// Park the only worker of the 1-worker runtime behind `rt` in a
+    /// synchronous sleep, and return only once it is provably parked: the task
+    /// reports in over a channel and then sleeps. Panics (rather than hangs)
+    /// when it does not report in time.
+    ///
+    /// One worker, not several: with several, tokio may strand a parker in a
+    /// queue with no worker woken to run it.
+    fn park_the_worker(rt: &tokio::runtime::Handle, for_: Duration) {
         let (tx, rx) = mpsc::channel::<()>();
-        for _ in 0..workers {
-            let tx = tx.clone();
-            rt.spawn(async move {
-                let _ = tx.send(());
-                std::thread::sleep(for_);
-            });
-        }
-        for n in 0..workers {
-            rx.recv_timeout(PARK_DEADLINE).unwrap_or_else(|_| {
-                panic!("only {n} of {workers} workers parked within {PARK_DEADLINE:?}")
-            });
-        }
+        rt.spawn(async move {
+            let _ = tx.send(());
+            std::thread::sleep(for_);
+        });
+        rx.recv_timeout(PARK_DEADLINE)
+            .unwrap_or_else(|_| panic!("the only worker did not park within {PARK_DEADLINE:?}"));
     }
 
-    /// Run `f` with the handle of a fresh multi-thread runtime of `workers`
-    /// threads named `name`, then shut the runtime down without waiting for its
-    /// parked workers. The runtime's type is never named (clippy
+    /// Run `f` with the handle of a fresh multi-thread runtime of one worker
+    /// thread named `name`, then shut the runtime down without waiting for its
+    /// parked worker. The runtime's type is never named (clippy
     /// `disallowed-types`: an owned runtime must not be held where it could be
     /// dropped from async context); it lives only in this frame.
-    fn with_runtime<T>(
-        workers: usize,
-        name: &str,
-        f: impl FnOnce(&tokio::runtime::Handle) -> T,
-    ) -> T {
+    fn with_runtime<T>(name: &str, f: impl FnOnce(&tokio::runtime::Handle) -> T) -> T {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
+            .worker_threads(1)
             .thread_name(name)
             .enable_all()
             .build()
@@ -317,12 +309,12 @@ mod tests {
 
     #[test]
     fn the_ping_keeps_its_cadence_while_every_runtime_worker_is_blocked() {
-        // An `app-rt`-shaped runtime (16 workers) and an `mcp-api-rt`-shaped
-        // one (4), both fully parked for longer than the measurement window.
-        let emits = with_runtime(16, "app-rt", |app_rt| {
-            with_runtime(4, "mcp-api-rt", |api_rt| {
-                park_every_worker(app_rt, 16, TEST_WINDOW * 3);
-                park_every_worker(api_rt, 4, TEST_WINDOW * 3);
+        // Runtimes named as production's `app-rt` and `mcp-api-rt`, both fully
+        // parked for longer than the measurement window.
+        let emits = with_runtime("app-rt", |app_rt| {
+            with_runtime("mcp-api-rt", |api_rt| {
+                park_the_worker(app_rt, TEST_WINDOW * 3);
+                park_the_worker(api_rt, TEST_WINDOW * 3);
 
                 let emits: Emits = Arc::default();
                 let stop = Arc::new(AtomicBool::new(false));
@@ -373,7 +365,7 @@ mod tests {
     /// anything.
     #[test]
     fn a_ping_task_on_a_parked_runtime_misses_its_cadence() {
-        let during = with_runtime(2, "app-rt", |app_rt| {
+        let during = with_runtime("app-rt", |app_rt| {
             let emits: Emits = Arc::default();
             let e = emits.clone();
             // Started BEFORE the park, like the real task (it was spawned at boot).
@@ -386,7 +378,7 @@ mod tests {
             });
             std::thread::sleep(TEST_CADENCE * 2);
             let before = emits.lock().unwrap().len();
-            park_every_worker(app_rt, 2, TEST_WINDOW * 3);
+            park_the_worker(app_rt, TEST_WINDOW * 3);
             std::thread::sleep(TEST_WINDOW);
             let n = emits.lock().unwrap().len();
             n - before
