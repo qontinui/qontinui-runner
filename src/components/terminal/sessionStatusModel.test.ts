@@ -16,14 +16,17 @@ import {
   activityText,
   classifyLocation,
   classifySession,
+  withheldMayStillRun,
   countUnidentified,
   nextWithActivity,
   type DigestInput,
   type SessionActivity,
   type SessionLocation,
+  type RegistryRead,
   type SessionStatusInputs,
   type StatusTabInput,
 } from "./sessionStatusModel";
+import type { RelaunchWithheldReason } from "./useTerminalManager";
 
 const NOW = Date.UTC(2026, 9, 13, 12, 0, 0);
 
@@ -32,6 +35,7 @@ function tab(over: Partial<StatusTabInput> = {}): StatusTabInput {
     alive: true,
     visible: true,
     exitCode: null,
+    processMayStillRun: false,
     state: undefined,
     silent: false,
     lockWaiting: false,
@@ -321,5 +325,49 @@ describe("nextWithActivity — the Ctrl+Shift+J cycle", () => {
 
   it("is null when nothing matches", () => {
     expect(nextWithActivity(rows, "needs-you", null)).toBeNull();
+  });
+});
+
+describe("a dead tab whose PTY holder was lost", () => {
+  const lost = tab({ alive: false, processMayStillRun: true, state: "needs-input" });
+
+  it("is Unknown, never Exited, when no source sees the process", () => {
+    for (const registry of [
+      { kind: "ok", match: null },
+      { kind: "partial" },
+      { kind: "failed" },
+    ] as const) {
+      expect(classifySession(inputs({ tab: lost, registry })).activity).toBe("unknown");
+    }
+    const crashed = tab({ alive: false, exitCode: 1, processMayStillRun: true });
+    expect(classifySession(inputs({ tab: crashed })).activity).toBe("unknown");
+  });
+
+  it("takes the live registry's word when it lists the session", () => {
+    expect(classifySession(inputs({ tab: lost, registry: live("busy", false) })).activity).toBe(
+      "working",
+    );
+  });
+});
+
+describe("withheldMayStillRun", () => {
+  const of = (reason: RelaunchWithheldReason, registry: RegistryRead) =>
+    withheldMayStillRun({ relaunchWithheld: { sessionId: "s", pageId: null, reason } }, registry);
+  const absent: RegistryRead = { kind: "ok", match: null };
+
+  it("lets a complete registry read clear still-hosted and liveness-unknown", () => {
+    for (const reason of ["still-hosted", "liveness-unknown"] as const) {
+      expect(of(reason, live("idle", false))).toBe(true);
+      expect(of(reason, { kind: "partial" })).toBe(true);
+      expect(of(reason, { kind: "failed" })).toBe(true);
+      expect(of(reason, { kind: "pending" })).toBe(true);
+      expect(of(reason, absent)).toBe(false);
+    }
+  });
+
+  it("keeps holder-unreachable, and never holds a declined restore or a plain tab", () => {
+    expect(of("holder-unreachable", absent)).toBe(true);
+    expect(of("restore-declined", { kind: "failed" })).toBe(false);
+    expect(withheldMayStillRun({}, { kind: "failed" })).toBe(false);
   });
 });

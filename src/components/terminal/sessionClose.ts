@@ -115,6 +115,11 @@ export interface CloseItem {
    * conversation left to end, so closing it only removes the tab.
    */
   tabAlive: boolean;
+  /**
+   * That dead tab lost its PTY holder and the session may still be running
+   * (`withheldMayStillRun`): a close can neither end it nor call it exited.
+   */
+  processMayStillRun: boolean;
   /** The organization-store key the close is recorded under. */
   sessionKey: string;
   /** The resume command recorded with the close; `null` = not resumable. */
@@ -255,6 +260,20 @@ function removeExited(item: CloseItem, effects: CloseEffects): CloseItemResult {
   };
 }
 
+/**
+ * A dead tab whose session may still be running: nothing here can end it, and
+ * the tab carries the only warning about it, so both are left as they are.
+ */
+function keepLostHolderTab(item: CloseItem): CloseItemResult {
+  return {
+    sessionId: item.sessionId,
+    title: item.title,
+    state: "not-closed",
+    detail:
+      "not closed: its terminal was lost and the session may still be running; the tab was kept",
+  };
+}
+
 function nothingHere(item: CloseItem): CloseItemResult {
   return {
     sessionId: item.sessionId,
@@ -276,6 +295,7 @@ export async function closeSessionsGracefully(
   const results = await Promise.all(
     items.map(async (item): Promise<CloseItemResult> => {
       if (!item.tabId) return nothingHere(item);
+      if (!item.tabAlive && item.processMayStillRun) return keepLostHolderTab(item);
       if (!item.tabAlive) return removeExited(item, effects);
       try {
         const outcome = await effects.gracefulClose(item.tabId);
@@ -312,6 +332,7 @@ export async function forceCloseSessions(
   const results = await Promise.all(
     items.map(async (item): Promise<CloseItemResult> => {
       if (!item.tabId) return nothingHere(item);
+      if (!item.tabAlive && item.processMayStillRun) return keepLostHolderTab(item);
       if (!item.tabAlive) return removeExited(item, effects);
       let outcome: TerminalCloseOutcome | void;
       try {
@@ -319,7 +340,11 @@ export async function forceCloseSessions(
       } catch (e) {
         outcome = { kind: "unconfirmed", detail: describeThrown(e, "terminal_close failed") };
       }
-      return { sessionId: item.sessionId, title: item.title, ...describeForceCloseOutcome(outcome) };
+      return {
+        sessionId: item.sessionId,
+        title: item.title,
+        ...describeForceCloseOutcome(outcome),
+      };
     }),
   );
   const closed = items.filter((_, i) => results[i].state === "closed");

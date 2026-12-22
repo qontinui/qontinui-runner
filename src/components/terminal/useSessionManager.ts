@@ -57,6 +57,7 @@ import {
   SESSION_ACTIVITIES,
   classifyLocation,
   classifySession,
+  withheldMayStillRun,
   countUnidentified,
   type RegistryRead,
   type SessionActivity,
@@ -882,6 +883,40 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     [tabsById, pageId, windowLabel],
   );
 
+  /** The live registry's answer for one Claude session id. */
+  const registryForId = useCallback(
+    (claudeId: string | null): RegistryRead => {
+      if (liveRegistry.read === "pending" || liveRegistry.read === "failed") {
+        return { kind: liveRegistry.read };
+      }
+      const match = claudeId ? (liveRegistry.bySessionId.get(claudeId) ?? null) : null;
+      // A partial read proves the rows it saw live; a row it did NOT see may
+      // still be live, so its liveness is UNKNOWN rather than "not running".
+      if (!match && liveRegistry.read === "partial") return { kind: "partial" };
+      return { kind: "ok", match };
+    },
+    [liveRegistry],
+  );
+
+  const registryFor = useCallback(
+    (row: UnclassifiedSession): RegistryRead =>
+      // A tab-sourced row is keyed by its TAB id; its Claude session id, when
+      // the tab has one, is the registry key.
+      registryForId(
+        row.source === "transcript"
+          ? row.sessionId
+          : (tabsById.get(row.sessionId)?.claudeSessionId ?? null),
+      ),
+    [registryForId, tabsById],
+  );
+
+  /** A dead tab whose lost PTY holder may have left its session running. */
+  const tabMayStillRun = useCallback(
+    (tab: TerminalTab): boolean =>
+      withheldMayStillRun(tab, registryForId(tab.relaunchWithheld?.sessionId ?? null)),
+    [registryForId],
+  );
+
   const tabInputFor = useCallback(
     (row: UnclassifiedSession): StatusTabInput | null => {
       const tab = row.zoneTabId ? tabsById.get(row.zoneTabId) : undefined;
@@ -890,32 +925,13 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
         alive: tab.isAlive,
         visible: visibleTabIds.has(tab.id),
         exitCode: tab.exitCode,
+        processMayStillRun: tabMayStillRun(tab),
         state: sessionStates[tab.id],
         silent: staleTabs.has(tab.id),
         lockWaiting: tabLockStates?.[tab.id]?.kind === "waiting",
       };
     },
-    [tabsById, visibleTabIds, sessionStates, staleTabs, tabLockStates],
-  );
-
-  const registryFor = useCallback(
-    (row: UnclassifiedSession): RegistryRead => {
-      if (liveRegistry.read === "pending" || liveRegistry.read === "failed") {
-        return { kind: liveRegistry.read };
-      }
-      // A tab-sourced row is keyed by its TAB id; its Claude session id, when
-      // the tab has one, is the registry key.
-      const claudeId =
-        row.source === "transcript"
-          ? row.sessionId
-          : (tabsById.get(row.sessionId)?.claudeSessionId ?? null);
-      const match = claudeId ? (liveRegistry.bySessionId.get(claudeId) ?? null) : null;
-      // A partial read proves the rows it saw live; a row it did NOT see may
-      // still be live, so its liveness is UNKNOWN rather than "not running".
-      if (!match && liveRegistry.read === "partial") return { kind: "partial" };
-      return { kind: "ok", match };
-    },
-    [liveRegistry, tabsById],
+    [tabsById, visibleTabIds, sessionStates, staleTabs, tabLockStates, tabMayStillRun],
   );
 
   /** The Claude session id a row carries: its own, or its tab's. */
@@ -1318,18 +1334,23 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
   );
 
   const closeItemOf = useCallback(
-    (session: UnifiedSession): CloseItem => ({
-      sessionId: session.sessionId,
-      title: session.registryName || session.resumeName || session.displayName,
-      tabId: closableTabId(session),
-      tabAlive: liveTabIdForSession(session, tabs) !== null,
-      sessionKey: sessionKeyOf(session),
-      resumeCmd:
-        session.source === "transcript" && !isInjectedSession(session)
-          ? `claude --resume ${session.sessionId}`
-          : null,
-    }),
-    [closableTabId, sessionKeyOf, tabs],
+    (session: UnifiedSession): CloseItem => {
+      const tabId = closableTabId(session);
+      const tab = tabs.find((t) => t.id === tabId);
+      return {
+        sessionId: session.sessionId,
+        title: session.registryName || session.resumeName || session.displayName,
+        tabId,
+        tabAlive: liveTabIdForSession(session, tabs) !== null,
+        processMayStillRun: tab !== undefined && tabMayStillRun(tab),
+        sessionKey: sessionKeyOf(session),
+        resumeCmd:
+          session.source === "transcript" && !isInjectedSession(session)
+            ? `claude --resume ${session.sessionId}`
+            : null,
+      };
+    },
+    [closableTabId, sessionKeyOf, tabs, tabMayStillRun],
   );
 
   const closeEffects = useMemo(

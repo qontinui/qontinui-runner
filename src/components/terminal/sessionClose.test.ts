@@ -24,6 +24,7 @@ function item(id: string, tabId: string | null = `tab-${id}`, tabAlive = true): 
     title: `Session ${id}`,
     tabId,
     tabAlive,
+    processMayStillRun: false,
     sessionKey: `key-${id}`,
     resumeCmd: `claude --resume ${id}`,
   };
@@ -266,5 +267,20 @@ describe("graceful close ordering (CloseEffects.dropTab)", () => {
     resolveA({ outcome: "exited", waited_ms: 10, claude_pids: [1] });
     await done;
     expect(fx.dropTab.mock.calls).toEqual([["tab-a"]]);
+  });
+});
+
+describe("a dead tab whose session may still be running", () => {
+  it("is kept and never recorded as closed, by either close", async () => {
+    for (const close of [closeSessionsGracefully, forceCloseSessions]) {
+      const fx = effects({});
+      const [r] = await close([{ ...item("a", "tab-a", false), processMayStillRun: true }], fx);
+      expect(r.state).toBe("not-closed");
+      expect(r.detail).toContain("may still be running");
+      expect(fx.gracefulClose).not.toHaveBeenCalled();
+      expect(fx.forceClose).not.toHaveBeenCalled();
+      expect(fx.dropTab).not.toHaveBeenCalled();
+      expect(fx.recordClosed).not.toHaveBeenCalled();
+    }
   });
 });

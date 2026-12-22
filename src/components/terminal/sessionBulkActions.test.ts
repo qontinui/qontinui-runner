@@ -121,6 +121,7 @@ function closeItem(id: string, over: Partial<CloseItem> = {}): CloseItem {
     title: `Session ${id}`,
     tabId: `tab-${id}`,
     tabAlive: true,
+    processMayStillRun: false,
     sessionKey: id,
     resumeCmd: `claude --resume ${id}`,
     ...over,
@@ -256,9 +257,7 @@ describe("closeTargetsFor — a requested row that left the list", () => {
       at.ids.map((id) => closeItem(id)),
       fx,
     );
-    expect(summarizeCloseResults([...closed, ...at.skipped])).toBe(
-      "2 of 3 closed · 1 not closed",
-    );
+    expect(summarizeCloseResults([...closed, ...at.skipped])).toBe("2 of 3 closed · 1 not closed");
   });
 });
 
@@ -703,10 +702,7 @@ describe("resume", () => {
     );
     expect(results.map((r) => [r.state, r.detail])).toEqual([
       ["not-done", "not resumed: it is still running — a resume would fork it"],
-      [
-        "not-done",
-        "not resumed: whether it is still running is unknown — a resume could fork it",
-      ],
+      ["not-done", "not resumed: whether it is still running is unknown — a resume could fork it"],
       ["done", "Resume launched in a new tab"],
       ["not-done", "not resumed: there was nothing to resume"],
       ["not-done", "not resumed: the resume failed"],

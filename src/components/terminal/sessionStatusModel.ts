@@ -26,6 +26,7 @@
  * without mounting the hook.
  */
 
+import type { TerminalTab } from "./useTerminalManager";
 import type { SessionState } from "./useZoneLayout";
 
 // ── The two axes ─────────────────────────────────────────────────────────────
@@ -205,6 +206,12 @@ export interface StatusTabInput {
   /** The tab's pane is showing: on screen in tmux mode, zoned in grid mode. */
   visible: boolean;
   exitCode: number | null;
+  /**
+   * A dead tab whose PTY holder was lost while its `claude` may still be
+   * running (`withheldMayStillRun`). The tab's own exit says nothing about the
+   * session then, so it is never read as Exited.
+   */
+  processMayStillRun: boolean;
   /** The page's screen/regex tab-state tracker (`useSessionStateTracking`). */
   state: SessionState | undefined;
   /** No PTY output for 60 s (`staleTabs`). */
@@ -234,6 +241,31 @@ export type RegistryRead =
   /** The read was incomplete and did not see this session: it may still be live. */
   | { kind: "partial" }
   | { kind: "ok"; match: RegistryMatch | null };
+
+/**
+ * May this dead tab's session still be running? `registry` is the read for the
+ * withheld session's id.
+ *
+ * `still-hosted` and `liveness-unknown` are answered by the registry: a
+ * complete read that does not list the session clears them. `holder-unreachable`
+ * is not — the holder could not be ended, so an absent row proves nothing.
+ * `restore-declined` withholds a session known to be stopped.
+ */
+export function withheldMayStillRun(
+  tab: Pick<TerminalTab, "relaunchWithheld">,
+  registry: RegistryRead,
+): boolean {
+  switch (tab.relaunchWithheld?.reason) {
+    case undefined:
+    case "restore-declined":
+      return false;
+    case "holder-unreachable":
+      return true;
+    case "still-hosted":
+    case "liveness-unknown":
+      return registry.kind !== "ok" || registry.match !== null;
+  }
+}
 
 /**
  * The external `claude`-process scan (`transcript_find_external_processes`).
@@ -363,7 +395,11 @@ const act = (
 });
 
 function classifyActivity(inputs: SessionStatusInputs, location: SessionLocation): ActivityAxis {
-  const { tab, registry, digest, finished, fleet, events } = inputs;
+  const { registry, digest, finished, fleet, events } = inputs;
+  // A lost holder's tab is dead but its session may not be: the pane is no
+  // evidence, so only the registry and the other sources below may speak.
+  const lostHolder = inputs.tab !== null && !inputs.tab.alive && inputs.tab.processMayStillRun;
+  const tab = lostHolder ? null : inputs.tab;
 
   if (location === "other-device") {
     if (fleet?.sessionStatus === "waiting_human") return act("needs-you", "fleet: waiting_human");
@@ -422,6 +458,7 @@ function classifyActivity(inputs: SessionStatusInputs, location: SessionLocation
 
   // Tab-less and live: the registry is the only activity source.
   if (reg) return act("unknown", `registry status "${reg.status || "none"}"`);
+  if (lostHolder) return act("unknown", "terminal lost; the session may still be running");
   return act("unknown", "no source could classify it");
 }
 
