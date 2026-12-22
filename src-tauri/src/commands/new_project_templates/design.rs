@@ -32,12 +32,12 @@
 
 /// `@qontinui/ui-bridge` is pinned exactly to the version the runner itself
 /// ships with (the version `pnpm-lock.yaml` resolves for the repo-root
-/// `package.json` range, never below that range's floor), so a scaffold built
+/// `package.json` range, never below that range's floor). It must also equal
+/// the kit tool's pin (`design/kit/package.json`) and satisfy the design-kit
+/// tag's peer range, as `kit_chain_violations` enforces, so a scaffold built
 /// without a lockfile cannot drift onto a newer contract; the template's tests
-/// assert it is exact and not below the runner's pin. The design-kit tag below
-/// declares an OPTIONAL exact `@qontinui/ui-bridge` peer that lags this pin;
-/// npm does not enforce an optional peer the root already pins, so it does not
-/// block an install. `@qontinui/design-kit` is installed by git tag (no
+/// assert it is exact and not below the runner's pin. `@qontinui/design-kit` is
+/// installed by git tag (no
 /// registry credential; `prepare` builds `dist/`).
 pub(super) const PACKAGE_JSON: &str = include_str!("react-ui-bridge/package.json.tmpl");
 pub(super) const VITE_CONFIG: &str = include_str!("react-ui-bridge/vite.config.ts.tmpl");
@@ -58,6 +58,9 @@ pub(super) const LANGUAGE_SOURCE: &str =
 pub(super) const TOKENS_CSS: &str = include_str!("react-ui-bridge/src/design/tokens.css.tmpl");
 pub(super) const TOKENS_TS: &str = include_str!("react-ui-bridge/src/design/tokens.ts.tmpl");
 pub(super) const THEME_CSS: &str = include_str!("react-ui-bridge/src/design/theme.css.tmpl");
+/// The kit's conditional rules; `main.tsx` loads them after `kitCss()`.
+pub(super) const CONDITIONS_CSS: &str =
+    include_str!("react-ui-bridge/src/design/conditions.css.tmpl");
 pub(super) const COMPILE_REPORT: &str =
     include_str!("react-ui-bridge/src/design/compile-report.json.tmpl");
 pub(super) const DESIGN_BUDGETS: &str =
