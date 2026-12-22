@@ -1686,6 +1686,29 @@ async fn an_operator_trust_release_frees_the_id_at_once() {
     assert_eq!(status, 200, "{body}");
 }
 
+/// A blank `appId` would claim the row a blank `?app_id=` dispatches to.
+#[tokio::test]
+async fn a_blank_app_id_is_refused_at_the_register_door() {
+    let s = spawn(BindingConfig::default()).await;
+    for blank in ["", "  "] {
+        let (status, body) = s
+            .post(
+                "/ui-bridge/apps/register",
+                agent(),
+                json!({ "appId": blank, "appName": "Blank", "appType": "web",
+                        "transport": "http", "baseUrl": "http://127.0.0.1:65535" }),
+            )
+            .await;
+        assert_eq!(status, 400, "a blank appId was accepted: {body}");
+        assert!(s
+            .relay
+            .app_registry
+            .get_including_reservations(blank)
+            .await
+            .is_none());
+    }
+}
+
 /// Major 4: the ceilings bound BYTES as well as rows.
 #[tokio::test]
 async fn an_oversized_app_id_is_refused_at_the_register_door() {
