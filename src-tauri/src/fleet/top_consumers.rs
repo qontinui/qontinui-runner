@@ -37,7 +37,7 @@
 //!   capped at [`NAME_MAX_CHARS`]. On Linux it is the leaf of
 //!   `/proc/<pid>/exe`; only where that link cannot be read (a kernel thread,
 //!   another user's process) is it the kernel's `comm`, which a process may set
-//!   itself, at most 15 bytes of it (see [`proc_image_name`]).
+//!   itself: its first word only, at most 15 bytes (see [`proc_image_name`]).
 //! * **Fabricate an empty list.** When enumeration itself fails the whole field
 //!   is `None` — UNKNOWN — never `{"entries": [], "scanned": 0}`.
 
@@ -333,7 +333,8 @@ pub(crate) fn parse_proc_status(status: &str) -> Option<(String, u64)> {
 ///
 /// `comm` is not an image name: a process can rewrite it (Node sets it from
 /// `process.title`, where npm puts its arguments), so it is used only when the
-/// link cannot be read. ` (deleted)` is the kernel's marker for a replaced
+/// link cannot be read, and then only up to its first space: the rest of a
+/// retitled `comm` is argument text. ` (deleted)` is the kernel's marker for a replaced
 /// executable, not part of the name. An executable stored as
 /// `<app>/versions/<version>` (Claude Code's native install) is named `<app>`:
 /// its own leaf is only a version number.
@@ -344,7 +345,7 @@ pub(crate) fn proc_image_name(exe: Option<&str>, comm: &str) -> String {
             None => p,
         })
         .and_then(image_file_name)
-        .unwrap_or_else(|| sanitize_name(comm))
+        .unwrap_or_else(|| sanitize_name(comm.split_whitespace().next().unwrap_or(comm)))
 }
 
 /// Read a `/proc` file, decoding lossily: `comm` is raw bytes the kernel cuts at
@@ -548,6 +549,8 @@ mod tests {
         );
         // No readable link (kernel thread, another user's process): `comm`.
         assert_eq!(proc_image_name(None, "kthreadd"), "kthreadd");
+        // A retitled `comm` carries argument text after its first word.
+        assert_eq!(proc_image_name(None, "npm exec secret"), "npm");
     }
 
     #[test]
