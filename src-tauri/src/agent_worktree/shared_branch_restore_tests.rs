@@ -550,7 +550,7 @@ async fn a_refused_shared_branch_spawn_puts_the_canonical_back_despite_provision
 /// operator's commits as this agent's edits.
 #[tokio::test]
 async fn drop_does_not_observe_a_restored_checkout() {
-    let _amb = super::super::test_coord::isolate();
+    let _amb = crate::test_coord::isolate();
     let c = Canon::new();
     let sb = c.switch();
     let agent = format!("sb-drop-observe-{}", uuid::Uuid::new_v4());
@@ -577,7 +577,7 @@ async fn drop_does_not_observe_a_restored_checkout() {
 /// allocation's work, so `Drop` observes it as before.
 #[tokio::test]
 async fn drop_still_observes_a_kept_shared_branch_checkout() {
-    let _amb = super::super::test_coord::isolate();
+    let _amb = crate::test_coord::isolate();
     let c = Canon::new();
     let sb = c.switch();
     std::fs::write(c.path.join("work.txt"), "x").unwrap();
