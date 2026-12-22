@@ -10015,7 +10015,7 @@ mod tests {
     fn handle_snapshot_labels_each_arm_after_recording_it() {
         let src = include_str!("sdk_client.rs");
         let body = src
-            .split("\nasync fn handle_snapshot(")
+            .split("\npub(crate) async fn handle_snapshot(")
             .nth(1)
             .expect("handle_snapshot")
             .split("\nasync fn ")
