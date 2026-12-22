@@ -2215,7 +2215,9 @@ mod tests {
             let at = from + off;
             let item = src.get(at + MARK.len()..).unwrap_or("");
             let line = item.split('\n').next().unwrap_or("");
-            if !line.trim_end().ends_with(';') {
+            // A trailing `// …` on the declaration is not part of it.
+            let code = line.split("//").next().unwrap_or("");
+            if !code.trim_end().ends_with(';') {
                 return src.get(..at).unwrap_or("");
             }
             from = at + MARK.len();
@@ -2232,6 +2234,13 @@ mod tests {
         let prod = prod_part(src);
         assert!(prod.contains("fn b()"), "code after `mod t;` was cut");
         assert!(!prod.contains("fn c()"), "the inline test module was kept");
+
+        let commented = "#[cfg(test)]\nmod t; // moved\nfn b() {}\n";
+        let commented = format!("fn a() {{}}\n{commented}");
+        assert!(
+            prod_part(&commented).contains("fn b()"),
+            "a trailing comment on `mod t;` cut the code after it"
+        );
     }
 
     /// An extracted test module's discarded slot is test code, not an offender
