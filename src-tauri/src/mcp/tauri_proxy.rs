@@ -882,11 +882,28 @@ fn command_response(
 /// hand: the webview's own command
 /// ([`crate::commands::terminal::record_session_open`]) over the same camelCase
 /// args. Unknown keys are a `bad args` error, never silently dropped.
+///
+/// `verifiedResume: true` is REFUSED here, as bad args, before anything is
+/// written (review r15 A1): it is the webview's claim that a resume handshake
+/// verified in the tab, which makes the session that tab's donor, and a
+/// caller of this proxy verified nothing. Fail closed, like
+/// [`PROXY_MIGRATION_ORIGIN`]. `false` is accepted.
+///
+/// What this stops is an unverified claim arriving THROUGH THE PROXY; it is
+/// not a defence against local callers (review r16 A5, r17 A1). A local
+/// process can still claim the tab another way — `POST /control/session-open`,
+/// which takes no credential, reporting the session on it — and such a caller
+/// can type the resume into the tab through `/terminals/{id}/write` anyway.
 pub(crate) fn proxy_session_record_open(
     store: &Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>,
     args: Value,
 ) -> TauriInvokeResponse {
     match serde_json::from_value::<crate::commands::terminal::SessionRecordOpenArgs>(args) {
+        Ok(a) if a.verified_resume => TauriInvokeResponse::err(
+            "bad args: verifiedResume is the webview's verified-resume claim and is not \
+             accepted over the invoke proxy"
+                .to_string(),
+        ),
         Ok(a) => command_response(crate::commands::terminal::record_session_open(store, a)),
         Err(e) => TauriInvokeResponse::err(format!("bad args: {}", e)),
     }
@@ -1324,6 +1341,50 @@ mod session_migration_proxy_tests {
         assert_eq!(row.terminal_id, "term-proxy-1");
         assert_eq!(row.zone_index, 2);
         assert_eq!(row.page_id, "default");
+    }
+
+    /// Review r15 A1: the proxy refuses `verifiedResume: true` — the
+    /// webview's verified-resume claim, which no proxy caller can make — so a
+    /// proxied re-open on a tab noted as created for the session writes
+    /// nothing and leaves the tab without a donor. `false` is accepted.
+    ///
+    /// Mutation check: accepting the key (or forcing it false and writing)
+    /// fails the refusal and the untouched-record assertions; passing it
+    /// through marks the tab.
+    #[test]
+    fn a_proxied_verified_resume_is_refused_and_marks_nothing() {
+        let (_dir, store) = store();
+        record_open(&store, "csid-v", "/accounts/a");
+        store.note_pane_created_for("csid-v", "term-noted");
+        let args = |verified: bool| {
+            serde_json::json!({
+                "claudeSessionId": "csid-v",
+                "zoneIndex": 0,
+                "terminalId": "term-noted",
+                "verifiedResume": verified,
+            })
+        };
+        let refused = proxy_session_record_open(&store, args(true));
+        assert!(!refused.success);
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("bad args:"),
+            "{:?}",
+            refused.error
+        );
+        let row = store.get("csid-v").unwrap();
+        assert_eq!(row.terminal_id, "term-proxy-1", "nothing was written");
+        assert_eq!(row.pane_native_terminal.as_deref(), Some("term-proxy-1"));
+        assert!(store.pane_created_for("csid-v", "term-noted"));
+
+        let accepted = proxy_session_record_open(&store, args(false));
+        assert!(accepted.success, "{:?}", accepted.error);
+        let row = store.get("csid-v").unwrap();
+        assert_eq!(row.terminal_id, "term-noted");
+        assert_eq!(row.pane_native_terminal, None, "no donor on the noted tab");
     }
 
     #[test]

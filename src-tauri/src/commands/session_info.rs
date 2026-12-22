@@ -405,6 +405,16 @@ impl From<crate::coord_mcp::SpawnDefaultSample> for SpawnDefaultRead {
 }
 
 impl SpawnDefaultRead {
+    /// The tenant this read contributes to [`expected_tenant`]: only a
+    /// RECORDED default naming a tenant. `NotRecorded` (absent, `unresolvable`
+    /// at spawn, unparseable) and "recorded, no default" contribute nothing.
+    pub(crate) fn compared_tenant(&self) -> Option<uuid::Uuid> {
+        match self {
+            SpawnDefaultRead::Recorded(t) => *t,
+            SpawnDefaultRead::NotRecorded(_) => None,
+        }
+    }
+
     /// Read the persisted value off a lifecycle record.
     pub(crate) fn from_record(rec: &TerminalSessionRecord) -> Self {
         match &rec.spawn_device_default {
@@ -952,33 +962,24 @@ fn refusal_reason(refusal: &crate::coord_mcp::ProxyRefusal) -> String {
     }
 }
 
-/// Project the three tenancy reads into [`SessionTenancy`]. Pure.
-///
-/// - `row_tenant` — the lifecycle record's stamped tenant.
-/// - `data_plane` — the registry session's scope, `None` when the terminal has
-///   no registry session to ask.
-/// - `credential` — what the session's coord-mcp nonce resolves to.
-/// - `default_binding` — the device's default binding, which is the tenant
-///   behind the legacy default slot. An `Unknown` or `Unbound` read makes every
-///   default-slot answer UNKNOWN rather than a tenant-less "resolved".
-/// - `spawn_default` — the machine's default tenant as recorded when the session
-///   was spawned (compared); `current_default` — the default now (reported,
-///   never compared — see [`TenancyRow`]).
-/// - `posture` — the runner's published credential posture.
-pub(crate) fn project_tenancy(
-    row_tenant: Option<&str>,
-    data_plane: Option<crate::auth::TenantScope>,
-    credential: &crate::coord_mcp::CredentialTenantRead,
-    default_binding: crate::auth::BindingTenantRead,
-    spawn_default: SpawnDefaultRead,
-    current_default: Option<uuid::Uuid>,
-    posture: Option<&crate::mcp::device_jwt_refresher::CoordCredentialStatus>,
-) -> SessionTenancy {
-    use crate::auth::{BindingTenantRead, TenantScope};
-    use crate::coord_mcp::CredentialTenantRead;
+/// The row leg: the lifecycle record's stamped tenant, trimmed, blank = none.
+/// One of the three legs [`expected_tenant`] orders; shared with
+/// [`crate::session::duplicate_hosts::session_owner`] so the two readers
+/// cannot disagree about what the row says.
+pub(crate) fn row_tenant_leg(row_tenant: Option<&str>) -> Option<&str> {
+    row_tenant.map(str::trim).filter(|t| !t.is_empty())
+}
 
-    let row_tenant = row_tenant.map(str::trim).filter(|t| !t.is_empty());
-    let data_plane = match data_plane {
+/// The data-plane leg: the registry session's scope, read as the tenancy
+/// report reads it. `Device` acts as the default binding's tenant, `Unbacked`
+/// names its (unpresentable) owner, `Unresolved` and `None` name none.
+/// Shared with [`crate::session::duplicate_hosts::session_owner`].
+pub(crate) fn data_plane_leg(
+    data_plane: Option<crate::auth::TenantScope>,
+    default_binding: crate::auth::BindingTenantRead,
+) -> TenancyDataPlane {
+    use crate::auth::{BindingTenantRead, TenantScope};
+    match data_plane {
         Some(TenantScope::Owned(t)) => TenancyDataPlane {
             status: "owned".to_string(),
             tenant_id: Some(t.to_string()),
@@ -1028,7 +1029,73 @@ pub(crate) fn project_tenancy(
             tenant_id: None,
             reason: Some("no_coord_session".to_string()),
         },
-    };
+    }
+}
+
+/// The registry session's scope for the coord row of the terminal hosting a
+/// session (`TerminalSession::coord_session_id`, read ONCE by the caller) —
+/// `None` when the terminal has no coord session to ask. The data plane
+/// [`read_session_tenancy`] and
+/// [`crate::session::duplicate_hosts::read_session_owner`] both read.
+pub(crate) fn data_plane_scope_of_row(
+    terminal_row: Option<uuid::Uuid>,
+) -> Option<crate::auth::TenantScope> {
+    data_plane_scope_of_row_with(terminal_row, |id| {
+        crate::session::session_tenant_scope(Some(id))
+    })
+}
+
+/// [`data_plane_scope_of_row`] with the registry's scope read injected, so a
+/// test drives the same composition over a fixture registry.
+pub(crate) fn data_plane_scope_of_row_with(
+    terminal_row: Option<uuid::Uuid>,
+    scope_of: impl FnOnce(uuid::Uuid) -> crate::auth::TenantScope,
+) -> Option<crate::auth::TenantScope> {
+    terminal_row.map(scope_of)
+}
+
+/// THE expected-tenant order: the row's stamp, else the data plane's tenant,
+/// else the spawn-time default — and the spawn default only as
+/// [`SpawnDefaultRead::compared_tenant`] gives it (recorded, resolvable, a
+/// uuid). [`SessionTenancy::fold_divergence`] compares against it and
+/// [`crate::session::duplicate_hosts::session_owner`] files a session's
+/// finding under it, so the report and the finding cannot name different
+/// owners for one session.
+pub(crate) fn expected_tenant<'a>(
+    row: Option<&'a str>,
+    data_plane: Option<&'a str>,
+    spawn_default: Option<&'a str>,
+) -> Option<&'a str> {
+    row.or(data_plane).or(spawn_default)
+}
+
+/// Project the three tenancy reads into [`SessionTenancy`]. Pure.
+///
+/// - `row_tenant` — the lifecycle record's stamped tenant.
+/// - `data_plane` — the registry session's scope, `None` when the terminal has
+///   no registry session to ask.
+/// - `credential` — what the session's coord-mcp nonce resolves to.
+/// - `default_binding` — the device's default binding, which is the tenant
+///   behind the legacy default slot. An `Unknown` or `Unbound` read makes every
+///   default-slot answer UNKNOWN rather than a tenant-less "resolved".
+/// - `spawn_default` — the machine's default tenant as recorded when the session
+///   was spawned (compared); `current_default` — the default now (reported,
+///   never compared — see [`TenancyRow`]).
+/// - `posture` — the runner's published credential posture.
+pub(crate) fn project_tenancy(
+    row_tenant: Option<&str>,
+    data_plane: Option<crate::auth::TenantScope>,
+    credential: &crate::coord_mcp::CredentialTenantRead,
+    default_binding: crate::auth::BindingTenantRead,
+    spawn_default: SpawnDefaultRead,
+    current_default: Option<uuid::Uuid>,
+    posture: Option<&crate::mcp::device_jwt_refresher::CoordCredentialStatus>,
+) -> SessionTenancy {
+    use crate::auth::BindingTenantRead;
+    use crate::coord_mcp::CredentialTenantRead;
+
+    let row_tenant = row_tenant_leg(row_tenant);
+    let data_plane = data_plane_leg(data_plane, default_binding);
 
     // (the tenant the credential selects, the session tenant the posture gate
     // compares against) — the second is `None` for the default slot, which is
@@ -1153,10 +1220,12 @@ impl SessionTenancy {
     /// `diverged` / `divergence` over every leg that is known.
     fn fold_divergence(&mut self) {
         let row_tenant = self.row.tenant_id.as_deref();
-        let expected = row_tenant
-            .map(String::from)
-            .or_else(|| self.data_plane.tenant_id.clone())
-            .or_else(|| self.row.spawn_device_default_tenant_id.clone());
+        let expected = expected_tenant(
+            row_tenant,
+            self.data_plane.tenant_id.as_deref(),
+            self.row.spawn_device_default_tenant_id.as_deref(),
+        )
+        .map(String::from);
         let mut known: Vec<String> = Vec::with_capacity(5);
         known.extend(expected.as_deref().map(str::to_ascii_lowercase));
         known.extend(row_tenant.map(str::to_ascii_lowercase));
@@ -1234,7 +1303,7 @@ pub(crate) fn read_session_tenancy(rec: &TerminalSessionRecord) -> SessionTenanc
             .and_then(|tm| tm.get(&rec.terminal_id))
     });
     let terminal_row = terminal.as_ref().and_then(|t| t.coord_session_id());
-    let data_plane = terminal_row.map(|id| crate::session::session_tenant_scope(Some(id)));
+    let data_plane = data_plane_scope_of_row(terminal_row);
     // What the registry knows about the terminal row's OWN tenant: authored
     // here (a fresh registration), named by coord's resume-probe answer, or
     // only re-stamped on a resume.
@@ -1961,6 +2030,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }

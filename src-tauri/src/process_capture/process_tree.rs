@@ -40,12 +40,14 @@ pub struct PidWithSpawnedAt {
     /// (`health::is_same_process`). `serde(default)`: older persisted state
     /// loads as `None`.
     ///
-    /// Only an EXACT source may fill this: the in-process walk's
-    /// `GetProcessTimes` value. Open PR #2417 also fills `creation_filetimes`
-    /// from the CIM fallback, whose values are microsecond-truncated and can be
-    /// an hour off in the DST fall-back hour; the exact compare would refuse
-    /// every such record — fail safe, but the reap would silently stop. A
-    /// fallback-sourced time belongs in `spawned_at_unix` (the window), not here.
+    /// Only an EXACT source may fill this: a `GetProcessTimes` value — the
+    /// in-process walk's, or the CIM fallback's claude-image overlay
+    /// ([`overlay_exact_creation_filetimes`]). CIM's own `CreationDate` is
+    /// microsecond-truncated and can be an hour off in the DST fall-back hour;
+    /// the exact compare would refuse every such record — fail safe, but the
+    /// reap would silently stop — which is why the fallback never writes a
+    /// CIM-derived value into `creation_filetimes`. A CIM-sourced time belongs
+    /// in `spawned_at_unix` (the window), not here.
     #[serde(default)]
     pub spawned_at_ft: Option<u64>,
 }
@@ -99,9 +101,18 @@ pub struct ProcessSnapshot {
     /// `creation_filetimes[pid] -> Windows FILETIME` — 100-ns ticks since
     /// 1601-01-01 UTC, the kernel's own creation time (`GetProcessTimes`), the
     /// same domain Claude Code writes as `procStart` in
-    /// `<config_dir>/sessions/<pid>.json`. Filled by the in-process walk
-    /// ([`super::process_table`]) for every row whose creation time it could
-    /// read and did not withhold as a pid reused mid-walk.
+    /// `<config_dir>/sessions/<pid>.json` (`pidDomain: "win32:<host>"`). Filled
+    /// by the in-process walk ([`super::process_table`]) for every row whose
+    /// creation time it could read and did not withhold as a pid reused
+    /// mid-walk. The PowerShell/CIM fallback ([`powershell_snapshot`]) fills it
+    /// ONLY for the pids a registry row can be valid for (claude images and the
+    /// JS runtimes an npm-installed Claude Code runs as), and only from
+    /// `GetProcessTimes` ([`overlay_exact_creation_filetimes`]) — never from CIM's
+    /// `CreationDate`, which is microsecond-truncated and can be an hour off in
+    /// the DST fall-back hour (see [`PidWithSpawnedAt::spawned_at_ft`]). Every
+    /// value here is therefore exact. The registry-row validity check
+    /// ([`crate::session::claude_session_registry::registry_row_validity`])
+    /// compares a row's `procStart` against it.
     ///
     /// Populated on Windows only. Empty elsewhere, and absent for a pid whose
     /// creation time could not be read — which a consumer must read as
@@ -827,8 +838,7 @@ pub(super) async fn powershell_snapshot() -> ProcessSnapshot {
     // hands the array itself to ConvertTo-Json; `parse_json_rows` accepts
     // either shape regardless.
     const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
-        ConvertTo-Json -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,ExecutablePath) \
-        -Compress -Depth 3";
+        ConvertTo-Json -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,ExecutablePath)         -Compress -Depth 3";
 
     let probe = match spawn_blocking_tracked(|| {
         let mut cmd = crate::process_helpers::no_window("powershell");
@@ -855,7 +865,96 @@ pub(super) async fn powershell_snapshot() -> ProcessSnapshot {
         return ProcessSnapshot::default();
     };
 
-    parse_powershell_snapshot(&String::from_utf8_lossy(&stdout))
+    let mut snap = parse_powershell_snapshot(&String::from_utf8_lossy(&stdout));
+    // Exact creation FILETIMEs for every pid a registry row can validate
+    // against — the only `creation_filetimes` this fallback carries (CIM's are
+    // never used; see [`ProcessSnapshot::creation_filetimes`]) — off the
+    // runtime: a handful of OpenProcess/GetProcessTimes calls, but still
+    // syscalls.
+    let pids = registry_candidate_pids(&snap);
+    let exact = spawn_blocking_tracked(move || {
+        pids.into_iter()
+            .filter_map(|pid| process_creation_filetime(pid).map(|ft| (pid, ft)))
+            .collect::<HashMap<u32, u64>>()
+    })
+    .await
+    .unwrap_or_default();
+    overlay_exact_creation_filetimes(&mut snap, &exact);
+    snap
+}
+
+/// Every pid in the table a registry row can be VALID for — a claude image
+/// (shim or not), or a JS runtime an npm-installed Claude Code runs as
+/// ([`may_be_js_runtime_claude`]: `node`, `bun`, …) — the set
+/// [`registry_row_validity`](crate::session::claude_session_registry::registry_row_validity)'s
+/// liveness test accepts. The CIM fallback overlays an exact FILETIME for each
+/// of them. Overlaying claude images alone left every npm-installed claude's
+/// row UNKNOWN on that path (no FILETIME to compare), so each of its panes
+/// refused account migration (2026-12 review A6).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn registry_candidate_pids(snap: &ProcessSnapshot) -> Vec<u32> {
+    snap.names
+        .iter()
+        .filter(|(pid, name)| is_claude_image(Some(name)) || may_be_js_runtime_claude(**pid, snap))
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Set the creation FILETIME of each pid in `exact` ([`registry_candidate_pids`],
+/// from `GetProcessTimes`) to the kernel's own value (2026-10-23 review fix 10),
+/// replacing any value already there. CIM reports `CreationDate` as a LOCAL
+/// time with a UTC offset, and `ToFileTimeUtc()` of a local time inside the
+/// autumn DST fall-back hour is ambiguous — a claude started then would read
+/// an hour off and its live registry row `Stale(ProcStartMismatch)` — so the
+/// fallback never takes a FILETIME from CIM at all. `GetProcessTimes` returns
+/// the UTC FILETIME the process was created at, which is what Claude Code
+/// writes as `procStart`. A pid it could not open gets no entry (UNKNOWN), and
+/// a pid not in the table is not added.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn overlay_exact_creation_filetimes(snap: &mut ProcessSnapshot, exact: &HashMap<u32, u64>) {
+    for (pid, ft) in exact {
+        if *ft > 0 && snap.names.contains_key(pid) {
+            snap.creation_filetimes.insert(*pid, *ft);
+        }
+    }
+}
+
+/// The kernel's creation FILETIME (100-ns ticks since 1601 UTC) for `pid`, or
+/// `None` when it cannot be opened (exited, access denied).
+#[cfg(windows)]
+fn process_creation_filetime(pid: u32) -> Option<u64> {
+    use std::mem::MaybeUninit;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: the handle is checked for null before use and closed exactly
+    // once; the four out-pointers are valid for the call and only the
+    // creation one is read, after a successful return.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = MaybeUninit::<FILETIME>::uninit();
+        let mut exit = MaybeUninit::<FILETIME>::uninit();
+        let mut kernel = MaybeUninit::<FILETIME>::uninit();
+        let mut user = MaybeUninit::<FILETIME>::uninit();
+        let ok = GetProcessTimes(
+            handle,
+            creation.as_mut_ptr(),
+            exit.as_mut_ptr(),
+            kernel.as_mut_ptr(),
+            user.as_mut_ptr(),
+        );
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let creation = creation.assume_init();
+        Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
 }
 
 #[cfg(windows)]
@@ -2348,6 +2447,29 @@ mod tests {
         assert_eq!(snap.creation_times.get(&2).copied(), Some(1715911100));
     }
 
+    /// The CIM parse never fills `creation_filetimes`: CIM's creation time is
+    /// microsecond-truncated and can be an hour off across DST, and that map
+    /// is compared EXACTLY (`PidWithSpawnedAt::spawned_at_ft`, the registry-row
+    /// validity check). Only the `GetProcessTimes` overlay
+    /// ([`overlay_exact_creation_filetimes`]) fills it on this path, so a pid
+    /// the overlay did not answer for stays ABSENT (UNKNOWN), never 0 and never
+    /// a CIM value — even if a future script emits a FILETIME column.
+    #[cfg(windows)]
+    #[test]
+    fn parse_powershell_snapshot_takes_no_creation_filetime_from_cim() {
+        let json = r#"[
+            {"ProcessId":28448,"ParentProcessId":0,"Name":"claude.exe","CreationDate":"/Date(1715911300000)/","CreationFileTime":134369923919058640},
+            {"ProcessId":5,"ParentProcessId":0,"Name":"x.exe"}
+        ]"#;
+        let snap = parse_powershell_snapshot(json);
+        assert!(snap.creation_times.contains_key(&28448));
+        assert!(
+            snap.creation_filetimes.is_empty(),
+            "{:?}",
+            snap.creation_filetimes
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn parse_powershell_snapshot_captures_name() {
@@ -2371,5 +2493,84 @@ mod tests {
         // reference == the shell's creation in millis so the reuse guard is a
         // no-op (creation does not predate the reference).
         assert!(image_present(10, &snap, 1_715_911_000_000));
+    }
+
+    /// Review fix 10: a claude whose recorded creation time is an hour off
+    /// (the DST fall-back ambiguity CIM has) gets the kernel's exact FILETIME,
+    /// so its live registry row validates; a pid the overlay did not answer
+    /// for keeps whatever the table already held (the fallback holds none —
+    /// the pre-set values here only prove the overlay touches nothing else).
+    ///
+    /// Mutation check: making `overlay_exact_creation_filetimes` a no-op
+    /// leaves the row `Stale(ProcStartMismatch)`.
+    #[test]
+    fn exact_creation_filetimes_override_an_ambiguous_cim_time() {
+        use crate::session::claude_session_registry::{registry_row_validity, RowValidity};
+        const EXACT: u64 = 134_369_923_919_058_648;
+        const HOUR: u64 = 36_000_000_000;
+        let mut snap = ProcessSnapshot::default();
+        snap.stale = false; // a filled fixture is a fresh read (`Default` is UNKNOWN)
+        snap.names.insert(46416, "claude.exe".into());
+        snap.names.insert(7, "pwsh.exe".into());
+        snap.names.insert(8, "claude.exe".into());
+        snap.creation_filetimes.insert(46416, EXACT - HOUR);
+        snap.creation_filetimes.insert(7, 5);
+        snap.creation_filetimes.insert(8, 6);
+        let mut pids = registry_candidate_pids(&snap);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![8, 46416]);
+
+        let before =
+            registry_row_validity(46416, Some("134369923919058648"), Some("win32:x"), &snap);
+        assert!(matches!(before, RowValidity::Stale(_)), "{before:?}");
+
+        let exact: HashMap<u32, u64> = [(46416, EXACT), (999, 1)].into_iter().collect();
+        overlay_exact_creation_filetimes(&mut snap, &exact);
+        assert_eq!(
+            registry_row_validity(46416, Some("134369923919058648"), Some("win32:x"), &snap),
+            RowValidity::Valid
+        );
+        assert_eq!(snap.creation_filetimes.get(&7), Some(&5));
+        assert_eq!(snap.creation_filetimes.get(&8), Some(&6));
+        assert!(
+            !snap.creation_filetimes.contains_key(&999),
+            "a pid not in the table is not added"
+        );
+    }
+
+    /// A6: the CIM fallback overlays an exact FILETIME for an npm-installed
+    /// claude (`node.exe`, `bun`) too — every pid the registry-row validity
+    /// rule may accept — so its live registry row validates instead of
+    /// reading UNKNOWN; a shell is still left alone.
+    ///
+    /// Mutation check: restricting `registry_candidate_pids` to claude images
+    /// again drops 501/502 and fails the first assertion and the `Valid` one.
+    #[test]
+    fn the_filetime_overlay_covers_js_runtime_claudes() {
+        use crate::session::claude_session_registry::{registry_row_validity, RowValidity};
+        const EXACT: u64 = 134_369_923_919_058_648;
+        let mut snap = ProcessSnapshot {
+            stale: false,
+            names: HashMap::from([
+                (500, "claude.exe".to_string()),
+                (501, "node.exe".to_string()),
+                (502, "bun".to_string()),
+                (503, "pwsh.exe".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let mut pids = registry_candidate_pids(&snap);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![500, 501, 502]);
+
+        let before = registry_row_validity(501, Some("134369923919058648"), Some("win32:x"), &snap);
+        assert!(matches!(before, RowValidity::Unknown(_)), "{before:?}");
+        let exact: HashMap<u32, u64> = pids.iter().map(|pid| (*pid, EXACT)).collect();
+        overlay_exact_creation_filetimes(&mut snap, &exact);
+        assert_eq!(
+            registry_row_validity(501, Some("134369923919058648"), Some("win32:x"), &snap),
+            RowValidity::Valid
+        );
+        assert!(!snap.creation_filetimes.contains_key(&503));
     }
 }
