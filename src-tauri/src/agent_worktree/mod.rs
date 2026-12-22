@@ -78,6 +78,7 @@ mod materialize_serial;
 use materialize_serial::checkout_materialize_lock;
 pub mod on_demand;
 pub mod orphan_target_reaper;
+pub(crate) mod parent_commit;
 pub mod reclaim;
 pub(crate) mod remove_unspawned;
 pub(crate) mod retire_abandoned;
@@ -1405,9 +1406,9 @@ struct CoordAllocatedWorktree {
     /// Set when coord cut this worktree from an overlapping peer's OPEN PR
     /// head instead of main (plan
     /// `2026-10-01-hub-conflicts-are-prevented-at-intent-time` Phase 1): the
-    /// base is then not on the default branch, so the locality fetch below
-    /// cannot bring it in and [`ensure_stacked_parent`] fetches
-    /// `refs/pull/<pr_number>/head` first. Coord sends it only to a caller that
+    /// base is then not on the default branch, so [`ensure_stacked_parent`]
+    /// fetches `refs/pull/<pr_number>/head` first and a miss keeps its own
+    /// typed refusal. Coord sends it only to a caller that
     /// declared `accepts_stacked_parent: true`. Absent on an older coord.
     #[serde(default)]
     stacked_on: Option<CoordStackedOn>,
@@ -1499,6 +1500,7 @@ fn ensure_stacked_parent(
     let fetch_err = match run_git_command(canonical, &["fetch", "origin", &refspec]) {
         Ok(_) => None,
         Err(e) => {
+            let e = parent_commit::scrub(&e);
             warn!(
                 "stacked base fetch failed: repo={} {refspec}: {e} (checking whether the \
                  commit is already present)",
@@ -2145,7 +2147,7 @@ pub async fn allocate_and_materialize_with_claim(
         isolation
     );
     // D3/D6 — the first read of every row: say so when coord did not vouch
-    // for the parent sha, before any locality fetch or `worktree add` acts
+    // for the parent sha, before any parent-commit fetch or `worktree add` acts
     // on it. The sha itself is used exactly as served.
     for w in &coord_resp.worktrees {
         w.parent_sha_provenance
@@ -2456,7 +2458,7 @@ async fn materialize_allocation(
     let mut materialized: Vec<MaterializedWorktree> = Vec::with_capacity(planned.len());
     for row in planned {
         // Concurrent sessions of one repo now materialize side by side, so the
-        // locality fetch and `git worktree add` against one shared checkout are
+        // parent-commit fetch and `git worktree add` against one shared checkout are
         // serialized in-process rather than racing on its ref and worktree locks.
         // In-process only: a second runner instance on the box can still race
         // this checkout, and git's own ref/worktree locks then fail it loudly.
@@ -3195,7 +3197,17 @@ fn worktree_claim_contexts(
         .collect()
 }
 
-/// Materialize one planned row: locality fetch, `git worktree add`, push ref.
+/// The allocate path's `git worktree add` failure, with URL userinfo masked
+/// exactly as the launch path masks it ([`parent_commit::scrub`]).
+fn worktree_add_failure(repo: &str, branch: &str, stderr: &str) -> AllocateError {
+    AllocateError::Other(format!(
+        "git worktree add for repo '{repo}' (branch {branch}) failed: {}",
+        parent_commit::scrub(stderr)
+    ))
+}
+
+/// Materialize one planned row: make the parent commit present
+/// ([`parent_commit::ensure_allocated_parent`]), `git worktree add`, push ref.
 fn materialize_one_worktree(
     planned: PlannedWorktreeRow,
     target_mode: TargetMode,
@@ -3220,38 +3232,34 @@ fn materialize_one_worktree(
         })?;
     }
 
-    // Locality fetch (Phase 2a): coord's decided base
-    // (`coord_main_sha`) may be a commit this local repo hasn't fetched
-    // yet, which would make the `worktree add` below fail with a missing
-    // object. Best-effort fetch the default branch (NOT the raw SHA —
-    // servers commonly reject `git fetch origin <sha>`); fetching the
-    // default branch brings `coord_main_sha` (its tip or an ancestor)
-    // into the local object store. On failure, warn and still attempt
-    // the add — it errors clearly if the object is truly absent.
-    let default_branch = resolve_local_default_branch(canonical);
-    match run_git_command(canonical, &["fetch", "origin", &default_branch]) {
-        Ok(_) => debug!(
-            "locality fetch ok: repo={} origin/{}",
-            w.repo, default_branch
-        ),
-        Err(e) => warn!(
-            "locality fetch failed (continuing): repo={} origin/{}: {e}",
-            w.repo, default_branch
-        ),
-    }
-    // A stacked base is a peer PR head, not on the default branch: the fetch
-    // above cannot have brought it in.
+    // A stacked base is a peer PR head: bring its PR ref in first, so a miss
+    // is refused as `StackedParentUnavailable`. The guarantee below then finds
+    // the commit present and fetches nothing.
     ensure_stacked_parent(canonical, &w)?;
+    // Locality guarantee: coord's decided base (`parent_sha`) may be a
+    // commit this local repo hasn't fetched yet, which makes the
+    // `worktree add` below fail with `invalid reference`. Fetch it when
+    // absent and refuse with a typed reason when no fetch brings it
+    // (`parent_commit` module doc). It also refuses a `parent_sha` that is not
+    // a hex object id, so nothing option-shaped reaches the add below.
+    parent_commit::ensure_allocated_parent(canonical, &w.parent_sha).map_err(|e| {
+        AllocateError::Other(format!(
+            "git worktree add for repo '{}' (branch {}) not attempted: {e}",
+            w.repo, w.branch
+        ))
+    })?;
 
-    // `git -C <canonical> worktree add <target> -b <branch> <parent_sha>`.
-    // Plan §4.1 step 4 spelled this exact command.
+    // `git -C <canonical> worktree add -b <branch> -- <target> <parent_sha>`.
+    // Plan §4.1 step 4 spelled this command; `--` keeps the positionals from
+    // ever parsing as options.
     let target_str = target.to_string_lossy().to_string();
-    let args: [&str; 6] = [
+    let args: [&str; 7] = [
         "worktree",
         "add",
-        &target_str,
         "-b",
         &w.branch,
+        "--",
+        &target_str,
         &w.parent_sha,
     ];
     match run_git_command(canonical, &args) {
@@ -3266,6 +3274,7 @@ fn materialize_one_worktree(
             );
         }
         Err(e) => {
+            let e = parent_commit::scrub(&e);
             warn!(
                 "git worktree add failed: repo={} branch={} path={}: {}",
                 w.repo,
@@ -3273,10 +3282,7 @@ fn materialize_one_worktree(
                 target.display(),
                 e
             );
-            return Err(AllocateError::Other(format!(
-                "git worktree add for repo '{}' (branch {}) failed: {}",
-                w.repo, w.branch, e
-            )));
+            return Err(worktree_add_failure(&w.repo, &w.branch, &e));
         }
     }
 
@@ -3569,6 +3575,22 @@ pub fn coord_ws_to_http(coord_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allocate door redacts a credential URL in `git worktree add`'s
+    /// stderr exactly as the launch door does. Kills the mutant that drops the
+    /// scrub from `worktree_add_failure`.
+    #[test]
+    fn the_allocate_add_failure_masks_a_credential_url() {
+        let e = worktree_add_failure(
+            "r",
+            "agent/x",
+            "fatal: unable to access 'https://x-access-token:SECRET@github.com/o/r.git/': 403",
+        );
+        assert_eq!(
+            e.to_string(),
+            "git worktree add for repo 'r' (branch agent/x) failed: fatal: unable to access 'https://***@github.com/o/r.git/': 403"
+        );
+    }
 
     /// coord#2779 added `sibling_notes`; the runner must decode it (so it can
     /// log it) and must still decode a coord that predates it.

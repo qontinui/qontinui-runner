@@ -15615,32 +15615,19 @@ async fn add_planned_worktrees(
             );
             continue;
         }
-        ensure_parent_commit(&repo_root, &wt.repo, &wt.parent_sha).await;
-        let out = crate::process_helpers::tokio_no_window("git")
-            .args([
-                "-C",
-                repo_root
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("repo_root not UTF-8"))?,
-                "worktree",
-                "add",
-                wt_path
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("worktree path not UTF-8"))?,
-                "-b",
-                &wt.branch,
-                &wt.parent_sha,
-            ])
-            .output()
-            .await?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow::anyhow!(
-                "git worktree add failed for {}: {}",
-                wt.repo,
-                err.trim()
-            ));
-        }
+        // Coord chose `parent_sha` from GitHub; this checkout may never have
+        // fetched it, and `worktree add` would then refuse with `invalid
+        // reference`. Fetch it first (or fail naming the sha, the remote and
+        // each fetch's outcome), then add — both under one hold of the
+        // checkout's materialise lock, off the async workers.
+        crate::agent_worktree::parent_commit::add_worktree_serialized(
+            &repo_root,
+            &wt.parent_sha,
+            &wt.branch,
+            wt_path,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("worktree add for {}: {e}", wt.repo))?;
         info!(
             "agent_runtime: materialized worktree {} at {}",
             wt.repo, wt.worktree_path
@@ -15654,78 +15641,6 @@ async fn add_planned_worktrees(
         });
     }
     Ok(())
-}
-
-/// How long [`ensure_parent_commit`] waits for its one `git fetch` before
-/// giving up and letting `git worktree add` report the absent commit.
-const PARENT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Make sure the coord-served `parent_sha` is a commit in `repo_root` before
-/// `git worktree add` cuts a branch from it, fetching it ONCE from `origin`
-/// when it is absent.
-///
-/// coord serves the parent from its own mirror of the repo's default branch,
-/// which is routinely ahead of a box's primary checkout: nothing else on the
-/// launch path fetches, so a checkout that has not been pulled since that
-/// commit landed refused every launch with `fatal: invalid reference: <sha>`
-/// (coord finding `5ee03a46`: seven of seven admission-stall responders on one
-/// device, and `pending_launches.rs` records the same refusal as 12 of 21
-/// launch failures in an earlier census). The allocate path and the sibling
-/// store already fetch an absent commit this way (`ensure_stacked_parent`,
-/// `sibling_store::ensure_commit`); this is the launch path's twin.
-///
-/// Best effort by contract: a failed or timed-out fetch is logged and the
-/// caller's `git worktree add` then fails with git's own message, exactly as
-/// before, so this can only turn a failure into a success, never the reverse.
-/// The fetch names the sha alone (no refspec), so it creates no branch or tag
-/// (it does rewrite `FETCH_HEAD`). A sha that is not hex is never handed to
-/// git as an argument. On a timeout only `git` itself is killed; a transport
-/// child it started ends with its connection.
-async fn ensure_parent_commit(repo_root: &Path, repo: &str, parent_sha: &str) {
-    let Some(root) = repo_root.to_str() else {
-        return;
-    };
-    if parent_sha.is_empty() || !parent_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return;
-    }
-    let probe = format!("{parent_sha}^{{commit}}");
-    let present = |out: std::io::Result<std::process::Output>| {
-        out.map(|o| o.status.success()).unwrap_or(false)
-    };
-    let has_commit = present(
-        crate::process_helpers::tokio_no_window("git")
-            .args(["-C", root, "cat-file", "-e", &probe])
-            .output()
-            .await,
-    );
-    if has_commit {
-        return;
-    }
-    info!(
-        "agent_runtime: parent {parent_sha} of {repo} is absent from {}; fetching it from origin \
-         before the worktree add",
-        repo_root.display()
-    );
-    let mut fetch = crate::process_helpers::tokio_no_window("git");
-    fetch
-        .args(["-C", root, "fetch", "--no-tags", "origin", parent_sha])
-        .kill_on_drop(true);
-    match tokio::time::timeout(PARENT_FETCH_TIMEOUT, fetch.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
-            info!("agent_runtime: fetched parent {parent_sha} of {repo}");
-        }
-        Ok(Ok(out)) => warn!(
-            "agent_runtime: fetch of parent {parent_sha} of {repo} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Ok(Err(e)) => {
-            warn!("agent_runtime: fetch of parent {parent_sha} of {repo} did not run: {e}")
-        }
-        Err(_) => warn!(
-            "agent_runtime: fetch of parent {parent_sha} of {repo} timed out after {}s",
-            PARENT_FETCH_TIMEOUT.as_secs()
-        ),
-    }
 }
 
 /// Provision the named-subagent definitions (`.claude/agents/*.md`) into a
@@ -32908,8 +32823,9 @@ mod unspawned_door_tests {
     /// A coord-served parent that landed upstream AFTER the box's checkout was
     /// last fetched is fetched once and the worktree is cut from it, instead of
     /// `git worktree add` refusing with `invalid reference` (coord finding
-    /// `5ee03a46`). MUTATION: drop the `ensure_parent_commit` call and the add
-    /// fails with `fatal: invalid reference`.
+    /// `5ee03a46`). MUTATION: drop the `ensure_parent_commit` call in
+    /// `parent_commit::add_worktree_serialized` and the add fails with
+    /// `fatal: invalid reference`.
     #[tokio::test]
     async fn a_parent_absent_from_the_checkout_is_fetched_before_the_add() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -32966,6 +32882,170 @@ mod unspawned_door_tests {
             fresh.join("LATER.md").exists(),
             "cut from the fetched parent"
         );
+    }
+
+    /// The measured 2026-11 defect on the coord-dispatched launch path: coord's
+    /// `parent_sha` is origin's NEW default-branch head, which the source
+    /// checkout has never fetched. Driven through `materialize_worktrees` —
+    /// the function `run_launch` calls — with a coord launch payload, so the
+    /// checkout is resolved by the production resolver. Kills the mutant that
+    /// skips `ensure_parent_commit` in `add_worktree_serialized` (and the
+    /// pre-fix launch path): the add then fails with
+    /// `fatal: invalid reference: <sha>`.
+    #[tokio::test]
+    async fn a_launch_fetches_a_parent_the_checkout_has_never_seen() {
+        let _amb = crate::test_env::isolated_ambient();
+        let ws = crate::workspace_paths::runner_workspace_root()
+            .into_root()
+            .expect("the isolated ambient workspace root");
+        let origin = ws.join("origin.git");
+        let pusher = ws.join("pusher");
+        let canonical = ws.join("canon");
+        git(
+            &ws,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            &ws,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                pusher.to_str().unwrap(),
+            ],
+        );
+        git(&pusher, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        // No newline: a box with `core.autocrlf` checks out CRLF.
+        std::fs::write(pusher.join("README.md"), "one").unwrap();
+        git(&pusher, &["add", "README.md"]);
+        git(&pusher, &["commit", "-q", "-m", "one"]);
+        git(&pusher, &["push", "-q", "origin", "main"]);
+        git(
+            &ws,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                canonical.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(pusher.join("README.md"), "two").unwrap();
+        git(&pusher, &["commit", "-q", "-am", "two"]);
+        git(&pusher, &["push", "-q", "origin", "main"]);
+        let sha = git(&pusher, &["rev-parse", "HEAD"]);
+        let unfetched = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&canonical)
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .status()
+            .expect("git runs");
+        assert!(
+            !unfetched.success(),
+            "precondition: the checkout lacks {sha}"
+        );
+        assert_eq!(
+            crate::agent_worktree::canonical_paths::worktree_source_checkout("canon").ok(),
+            Some(canonical.clone()),
+            "the resolver finds the repo placed under the isolated root"
+        );
+
+        let agent = uuid::Uuid::new_v4();
+        let fresh = ws.join("wt").join(agent.to_string()).join("canon");
+        let payload: LaunchPayload = serde_json::from_value(serde_json::json!({
+            "agent_id": agent,
+            "target_device_id": uuid::Uuid::new_v4(),
+            "worktrees": [{
+                "repo": "canon",
+                "branch": "agent/fresh",
+                "parent_sha": sha,
+                "worktree_path": fresh.to_string_lossy(),
+                "status": "allocated",
+            }],
+            "initial_prompt": "p",
+            "claim_token": "t",
+        }))
+        .expect("a launch payload");
+
+        let mut added = Vec::new();
+        materialize_worktrees(&payload, &mut added)
+            .await
+            .expect("materialized after fetching the parent");
+
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(added[0].worktree_path, fresh);
+        assert_eq!(added[0].parent_sha, sha);
+        assert_eq!(git(&fresh, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(
+            std::fs::read_to_string(fresh.join("README.md")).unwrap(),
+            "two"
+        );
+    }
+
+    /// A parent no ref on origin reaches: the launch fails with the typed
+    /// reason naming the sha — not git's bare `invalid reference`. Kills the
+    /// mutant that maps the miss to a generic error.
+    #[tokio::test]
+    async fn a_launch_with_an_unfetchable_parent_names_the_sha() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin.git");
+        let canonical = tmp.path().join("canon");
+        git(
+            tmp.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                canonical.to_str().unwrap(),
+            ],
+        );
+        git(&canonical, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(canonical.join("README.md"), "one\n").unwrap();
+        git(&canonical, &["add", "README.md"]);
+        git(&canonical, &["commit", "-q", "-m", "one"]);
+        git(&canonical, &["push", "-q", "origin", "main"]);
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        let row = AllocatedWorktree {
+            repo: "canon".to_string(),
+            branch: "agent/fresh".to_string(),
+            parent_sha: sha.to_string(),
+            worktree_path: tmp.path().join("wt").to_string_lossy().into_owned(),
+            status: "allocated".to_string(),
+            push_ref: None,
+            parent_sha_provenance: Default::default(),
+        };
+        let mut added = Vec::new();
+        let err = add_planned_worktrees(vec![(&row, canonical.clone())], &mut added)
+            .await
+            .expect_err("an unfetchable parent refuses");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(&format!(
+                "worktree add for canon: git worktree add not attempted: parent commit {sha} is not present in "
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("could not be fetched from origin ("), "{msg}");
+        assert!(added.is_empty());
+        assert!(!tmp.path().join("wt").exists());
     }
 }
 
