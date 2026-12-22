@@ -754,6 +754,15 @@ pub(crate) async fn register_app(
         }
     };
 
+    // A blank id is no id: a request with a blank `?app_id=` dispatches to the
+    // empty id, which must never be anyone's row.
+    if req.app_id.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::error("appId must not be blank".to_string())),
+        ));
+    }
+
     // Major 4: bound the KEY, not just the count of rows. A row now outlives
     // its TTL as a reservation, so an unbounded `appId` would let one origin
     // park its quota of rows on multi-megabyte keys for the whole window,
