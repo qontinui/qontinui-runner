@@ -2105,7 +2105,6 @@ mod tests {
     #[test]
     fn free_space_answers_while_the_survey_is_pending() {
         let sample = census::VolumeSample {
-            temp_volumes: vec![],
             volumes: vec![census::VolumeReport {
                 volume: "D:".to_string(),
                 drive_letter: Some("D".to_string()),

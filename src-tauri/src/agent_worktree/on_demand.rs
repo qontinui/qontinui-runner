@@ -3147,7 +3147,6 @@ mod tests {
         now: chrono::DateTime<chrono::Utc>,
     ) -> census::VolumeSample {
         census::VolumeSample {
-            temp_volumes: vec![],
             volumes: vec![
                 census::VolumeReport {
                     volume: "C:".to_string(),

@@ -2,9 +2,10 @@
 //! ordinary volumes.
 //!
 //! Plan `2026-12-22-devops-inode-exhaustion-on-a-temp-mount-is-invisible-to-fleet-telemetry`
-//! (D3, Phase 3). On 2026-12-22 a tmpfs `/tmp` ran out of inodes with most of its
-//! bytes free, and every session on the machine lost its shell. `sysinfo` drops
-//! tmpfs from its mount list, so no volume report could show it.
+//! (D3, Phase 3). On 2026-12-22 a tmpfs `/tmp` was at 99.9 % of its inodes and
+//! new shells could not start on that machine. A tmpfs can do that with most of its
+//! bytes free, and `sysinfo` drops tmpfs from its mount list, so no volume report
+//! could show it.
 //!
 //! The mount is resolved here from the kernel's own answer, never by prefix over
 //! the `sysinfo` list (`ci_node::admission::pick_volume`): that list has no
@@ -30,13 +31,15 @@
 //! }
 //! ```
 //!
-//! * Key absent: this body says nothing about temp mounts (a census-walk chunk,
-//!   or a build predating the field). `[]`: probed, and every temp directory
-//!   lives on a mount already in `volumes`.
+//! * Key absent: this body says nothing about temp mounts (a census-walk chunk, a
+//!   probe that did not finish in time, or a build predating the field). `[]`:
+//!   probed, and every temp directory lives on a mount already in `volumes`.
 //! * Every key of an item is always present; unknown is `null`, never `0`.
 //! * **`volume` is `null` when the mount could not be resolved.** Then every
 //!   number is `null` and both reasons are [`MOUNT_UNRESOLVED`]; `path` is the
 //!   temp directory that was asked about. A consumer must not require `volume`.
+//! * `free_bytes` counts blocks reserved for root (`f_bfree`); on a `volumes` item
+//!   it does not. A tmpfs reserves none, so there the two agree.
 //! * An item never carries `drive_letter`, `removable` or `read_only`.
 //! * The three inode keys are [`InodeReading`]'s, the same on `volumes` items.
 //!
@@ -182,7 +185,7 @@ fn resolve_mount(path: &Path) -> Option<PathBuf> {
 }
 
 /// Is `mount` on the same device as a reported volume? Asked only where
-/// [`mount_by_device`] resolves the mount: a macOS firmlink makes that walk stop
+/// [`mount_by_device`] resolves the mount: a macOS firmlink may make that walk stop
 /// at a directory that is not a mount point, so its path alone can miss a match.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn shares_a_device_with(volumes: &[VolumeReport], mount: &Path) -> bool {
@@ -225,7 +228,9 @@ fn mount_by_device(path: &Path, device_of: impl Fn(&Path) -> Option<u64>) -> Opt
 ///
 /// The longest mount point that is a path-component prefix wins. Stacked mounts
 /// on one point need no tie-break: the last one hides the others, all of them
-/// have the same name, and the capacity is read through the path itself.
+/// have the same name, and the capacity is read through the path itself. A mount
+/// hidden by a later one on its PARENT can still win here; the numbers stay right,
+/// for the same reason, but the name is the hidden mount's.
 /// `None` when nothing holds the path or a line does not parse: the unreadable
 /// line could be the holder, and a guess would report the wrong filesystem.
 ///

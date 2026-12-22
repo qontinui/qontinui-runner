@@ -759,11 +759,11 @@ impl ChunkPoster {
     fn volumes_body(
         &self,
         volumes: Vec<VolumeReport>,
-        temp_volumes: Vec<TempVolumeReport>,
+        temp_volumes: Option<Vec<TempVolumeReport>>,
         cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
     ) -> WorktreeCensusReq {
         WorktreeCensusReq {
-            temp_volumes: Some(temp_volumes),
+            temp_volumes,
             ..self.body(volumes, Vec::new(), cargo_locks)
         }
     }
@@ -781,7 +781,7 @@ impl ChunkPoster {
     async fn post_volumes(
         &mut self,
         volumes: Vec<VolumeReport>,
-        temp_volumes: Vec<TempVolumeReport>,
+        temp_volumes: Option<Vec<TempVolumeReport>>,
         cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
     ) {
         // DEFENSIVE, not a live path: the only caller
@@ -1408,7 +1408,8 @@ pub struct WorktreeCensusReq {
     pub cargo_locks: Option<Vec<super::cargo_locks::CargoLockItem>>,
     /// The temp mounts that are not already in `volumes`. Carried ONLY on the
     /// 60 s volumes-only POST, and deliberately not as `volumes` rows; the
-    /// contract is in [`super::temp_volumes`]. OMITTED when `None`;
+    /// contract is in [`super::temp_volumes`]. OMITTED when `None` (not probed,
+    /// or the probe did not finish in time);
     /// `Some(vec![])` = probed, nothing to add.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temp_volumes: Option<Vec<TempVolumeReport>>,
@@ -3404,10 +3405,6 @@ fn warn_on_walked_low_disk(
 #[derive(Debug, Clone)]
 pub(crate) struct VolumeSample {
     pub(crate) volumes: Vec<VolumeReport>,
-    /// Temp mounts, held BESIDE `volumes` and never inside it: the low-disk
-    /// alarm, the disk survey and on-demand reads all take `volumes` as the
-    /// machine's disks, and a temp mount is not one of them.
-    pub(crate) temp_volumes: Vec<TempVolumeReport>,
     pub(crate) taken_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -3430,13 +3427,9 @@ pub(crate) fn latest_volume_sample() -> Option<VolumeSample> {
 
 /// Publish a sample locally. Called BEFORE any network attempt so a coord
 /// outage costs the reading nothing.
-fn publish_volume_sample(
-    volumes: Vec<VolumeReport>,
-    temp_volumes: Vec<TempVolumeReport>,
-) -> VolumeSample {
+fn publish_volume_sample(volumes: Vec<VolumeReport>) -> VolumeSample {
     let sample = VolumeSample {
         volumes,
-        temp_volumes,
         taken_at: chrono::Utc::now(),
     };
     if let Ok(mut g) = latest_volumes_cell().write() {
@@ -3559,13 +3552,7 @@ pub(crate) async fn sample_and_publish_volumes() -> Option<VolumeSample> {
     // sysinfo's enumeration is a syscall per mount and can block on an
     // unresponsive network drive, so it never runs on the shared publishers
     // runtime's single async worker.
-    let (probe, temp_volumes) = match spawn_blocking_tracked(|| {
-        let probe = probe_volumes_for_publisher();
-        let temp_volumes = probe_temp_volumes(&probe.volumes);
-        (probe, temp_volumes)
-    })
-    .await
-    {
+    let probe = match spawn_blocking_tracked(probe_volumes_for_publisher).await {
         Ok(p) => p,
         Err(e) => {
             warn!("worktree_census: volume probe task failed: {e} — keeping the previous sample");
@@ -3584,14 +3571,14 @@ pub(crate) async fn sample_and_publish_volumes() -> Option<VolumeSample> {
         external_mount,
         floors,
     } = probe;
-    let sample = publish_volume_sample(volumes, temp_volumes);
+    let sample = publish_volume_sample(volumes);
     warn_on_low_disk_throttled(
         &sample.volumes,
         in_use.as_deref(),
         external_mount.as_deref(),
         floors,
     );
-    post_volumes_to_coord(sample.volumes.clone(), sample.temp_volumes.clone()).await;
+    post_volumes_to_coord(sample.volumes.clone()).await;
     Some(sample)
 }
 
@@ -3789,7 +3776,7 @@ fn volume_poster_needs_rebuild(prev: Option<&VolumePosterKey>, next: &VolumePost
 /// keyed on the resolved identity + coord base so an active-profile switch
 /// still rebuilds it and `resolve_dest` stays the one place the
 /// secondary-instance identity guard is enforced.
-async fn post_volumes_to_coord(volumes: Vec<VolumeReport>, temp_volumes: Vec<TempVolumeReport>) {
+async fn post_volumes_to_coord(volumes: Vec<VolumeReport>) {
     // Held across the resolution await: there is exactly one publisher task,
     // so this serializes nothing that was ever concurrent, and it keeps the
     // cache read and its refresh atomic.
@@ -3817,62 +3804,104 @@ async fn post_volumes_to_coord(volumes: Vec<VolumeReport>, temp_volumes: Vec<Tem
         return;
     };
     // Nothing will be sent (coord unconfigured, or a secondary instance): skip
-    // the `/proc` probe entirely rather than measure for nobody.
+    // both probes entirely rather than measure for nobody.
     if cached.poster.dest.is_none() {
         return;
     }
-    let cargo_locks = probe_cargo_locks().await;
+    // Here, after the local sample and the low-disk alarm: a temp directory can
+    // sit on a hung network mount, which must cost only this one key.
+    let volumes_seen = volumes.clone();
+    let temp_volumes = bounded_probe(&TEMP_VOLUMES_PROBE, PROBE_TIMEOUT, move || {
+        probe_temp_volumes(&volumes_seen)
+    })
+    .await;
+    let cargo_locks = bounded_probe(
+        &CARGO_LOCK_PROBE,
+        PROBE_TIMEOUT,
+        super::cargo_locks::probe_current,
+    )
+    .await
+    .flatten();
     cached
         .poster
         .post_volumes(volumes, temp_volumes, cargo_locks)
         .await;
 }
 
-/// Upper bound on the shared-target lock probe. It reads `/proc` and scans
-/// `/proc/*/fd` once per tick (on an unconfirmed holder or a lock file with no
-/// `/proc/locks` row — which every idle lock is, so in practice most ticks) —
-/// normally milliseconds, but a saturated box must not stall the volume POST
-/// behind it.
-const CARGO_LOCK_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on each side probe of the volume tick: the temp mounts and the
+/// shared-target locks (`/proc/locks`, plus a scan of `/proc/*/fd` on an
+/// unconfirmed holder or an idle lock file). Normally milliseconds, but a
+/// saturated box or a hung mount must not stall the volume POST behind it.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Shared cargo target lock state for this tick
-/// ([`super::cargo_locks::probe_current`]) on the blocking pool, bounded by
-/// [`CARGO_LOCK_PROBE_TIMEOUT`]. A failed or timed-out probe is UNKNOWN
-/// (`None` → the field is omitted), never an empty list.
-async fn probe_cargo_locks() -> Option<Vec<super::cargo_locks::CargoLockItem>> {
+/// One side probe's standing state, kept across ticks.
+struct ProbeState {
+    name: &'static str,
+    /// Set while the probe runs on the blocking pool (cleared by
+    /// [`ClearOnDrop`] when that thread finishes, even on panic).
+    in_flight: AtomicBool,
+    last_timeout_log_epoch: AtomicU64,
+}
+
+impl ProbeState {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            in_flight: AtomicBool::new(false),
+            last_timeout_log_epoch: AtomicU64::new(THROTTLE_NEVER),
+        }
+    }
+}
+
+static CARGO_LOCK_PROBE: ProbeState = ProbeState::new("cargo_locks");
+static TEMP_VOLUMES_PROBE: ProbeState = ProbeState::new("temp_volumes");
+
+/// Throttle for the probe-timeout warning: one per 10 minutes.
+const PROBE_TIMEOUT_LOG_THROTTLE_SECS: u64 = 600;
+
+/// Run `probe` on the blocking pool, for at most `timeout`. A failed or
+/// timed-out probe is UNKNOWN (`None` → its field is omitted), never an empty
+/// answer.
+async fn bounded_probe<T: Send + 'static>(
+    state: &'static ProbeState,
+    timeout: Duration,
+    probe: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let name = state.name;
     // A timed-out probe keeps running on its blocking thread; while it does,
     // later ticks skip instead of stacking one more blocked thread each.
-    if CARGO_LOCK_PROBE_IN_FLIGHT
+    if state
+        .in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        debug!("worktree_census: previous cargo lock probe still running — cargo_locks UNKNOWN this tick");
+        debug!("worktree_census: previous {name} probe still running — UNKNOWN this tick");
         return None;
     }
     // The guard exists BEFORE the spawn and moves into the closure, so the flag
     // clears on every path: normal return, panic, and a closure dropped unrun
     // (runtime shutdown while queued, or a panicking spawn).
-    let in_flight = ClearOnDrop(&CARGO_LOCK_PROBE_IN_FLIGHT);
+    let in_flight = ClearOnDrop(&state.in_flight);
     let task = spawn_blocking_tracked(move || {
         let _in_flight = in_flight;
-        super::cargo_locks::probe_current()
+        probe()
     });
-    match tokio::time::timeout(CARGO_LOCK_PROBE_TIMEOUT, task).await {
-        Ok(Ok(locks)) => locks,
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(answer)) => Some(answer),
         Ok(Err(e)) => {
-            debug!("worktree_census: cargo lock probe task failed: {e} — cargo_locks UNKNOWN");
+            debug!("worktree_census: {name} probe task failed: {e} — UNKNOWN this tick");
             None
         }
         Err(_) => {
             emit_throttled(
-                &LAST_CARGO_LOCK_TIMEOUT_LOG_EPOCH,
+                &state.last_timeout_log_epoch,
                 now_epoch_secs(),
-                CARGO_LOCK_TIMEOUT_LOG_THROTTLE_SECS,
+                PROBE_TIMEOUT_LOG_THROTTLE_SECS,
                 || {
                     warn!(
-                        "worktree_census: cargo lock probe exceeded {}s — cargo_locks UNKNOWN; \
-                         later ticks skip the probe until it finishes",
-                        CARGO_LOCK_PROBE_TIMEOUT.as_secs()
+                        "worktree_census: {name} probe exceeded {}s — UNKNOWN; later ticks \
+                         skip the probe until it finishes",
+                        timeout.as_secs()
                     );
                     true
                 },
@@ -3881,14 +3910,6 @@ async fn probe_cargo_locks() -> Option<Vec<super::cargo_locks::CargoLockItem>> {
         }
     }
 }
-
-/// Set while a cargo lock probe runs on the blocking pool (cleared by
-/// [`ClearOnDrop`] when that thread finishes, even on panic).
-static CARGO_LOCK_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-/// Throttle for the probe-timeout warning: one per 10 minutes.
-const CARGO_LOCK_TIMEOUT_LOG_THROTTLE_SECS: u64 = 600;
-static LAST_CARGO_LOCK_TIMEOUT_LOG_EPOCH: AtomicU64 = AtomicU64::new(THROTTLE_NEVER);
 
 /// Clears an in-flight flag when dropped.
 struct ClearOnDrop(&'static AtomicBool);
@@ -6467,7 +6488,11 @@ mod tests {",
     /// The live collector reads inodes: each volume has a pair or a reason.
     #[test]
     fn the_live_volumes_all_say_something_about_inodes() {
-        for v in collect_all_volumes() {
+        let volumes = collect_all_volumes();
+        if volumes.is_empty() {
+            eprintln!("SKIPPED: no readable mount here, so no inode reading was checked");
+        }
+        for v in volumes {
             let wire = serde_json::to_value(&v).unwrap();
             assert_ne!(
                 wire["inodes_total"].is_u64(),
@@ -6477,7 +6502,7 @@ mod tests {",
         }
     }
 
-    /// A temp mount rides the sample and the body in its own key. A census chunk
+    /// A temp mount rides the volumes-only body in its own key. A census chunk
     /// omits the key, because it did not look.
     #[test]
     fn temp_volumes_stay_out_of_volumes_and_off_census_chunks() {
@@ -6500,7 +6525,7 @@ mod tests {",
             bytes_unknown_reason: None,
             inodes: InodeReading::default(),
         };
-        let tick = poster.volumes_body(vec![healthy_internal()], vec![tmp], None);
+        let tick = poster.volumes_body(vec![healthy_internal()], Some(vec![tmp]), None);
         let tick = serde_json::to_value(tick).unwrap();
         assert_eq!(tick["temp_volumes"][0]["volume"], "/tmp");
         assert_eq!(tick["volumes"], chunk["volumes"]);
@@ -6537,18 +6562,15 @@ mod tests {",
             "an unsampled cell must hold None (UNKNOWN), never an empty reading"
         );
 
-        let published = publish_volume_sample(
-            vec![VolumeReport {
-                volume: "D:".to_string(),
-                drive_letter: Some("D:".to_string()),
-                total_bytes: 4_000,
-                free_bytes: 93,
-                removable: false,
-                read_only: false,
-                inodes: InodeReading::default(),
-            }],
-            vec![],
-        );
+        let published = publish_volume_sample(vec![VolumeReport {
+            volume: "D:".to_string(),
+            drive_letter: Some("D:".to_string()),
+            total_bytes: 4_000,
+            free_bytes: 93,
+            removable: false,
+            read_only: false,
+            inodes: InodeReading::default(),
+        }]);
         assert_eq!(published.volumes.len(), 1);
         let read_back = latest_volume_sample().expect("a published sample must be readable");
         assert_eq!(read_back.volumes, published.volumes);
@@ -6903,6 +6925,66 @@ mod tests {",
             "the tick must not construct a ChunkPoster directly — that is what \
              rebuilt the TLS client every 60 s"
         );
+    }
+
+    /// The tick hands coord what the live temp probe found, and only after the
+    /// local sample and the alarm. Source-level like its neighbours: asserting it
+    /// live needs a coord-configured profile and an HTTP server.
+    #[test]
+    fn the_volume_tick_posts_the_live_temp_probe_after_the_alarm() {
+        const SRC: &str = include_str!("census.rs");
+        // Production half only, so this test's own strings can never satisfy it.
+        let (prod, _) = SRC.split_once("#[cfg(test)]\nmod tests {").expect("tests");
+        let body_of = |signature: &str, end: &str| -> String {
+            let (_, after) = prod.split_once(signature).expect(signature);
+            let (body, _) = after.split_once(end).expect("the function ends");
+            body.chars().filter(|c| !c.is_whitespace()).collect()
+        };
+        let sample = body_of("pub(crate) async fn sample_and_publish_volumes(", "\n}\n");
+        let alarm = sample.find("warn_on_low_disk_throttled(").expect("alarm");
+        let post = sample.find("post_volumes_to_coord(").expect("post");
+        assert!(alarm < post, "the alarm must not wait for the POST path");
+        assert!(!sample.contains("probe_temp_volumes("));
+
+        let tick = body_of("async fn post_volumes_to_coord(", "\n}\n");
+        assert!(tick.contains("lettemp_volumes=bounded_probe(&TEMP_VOLUMES_PROBE,"));
+        assert!(tick.contains("probe_temp_volumes(&volumes_seen)"));
+        assert!(tick.contains(".post_volumes(volumes,temp_volumes,cargo_locks)"));
+
+        let post = body_of("async fn post_volumes(", "\n    }\n");
+        assert!(post.contains("letbody=self.volumes_body(volumes,temp_volumes,cargo_locks);"));
+    }
+
+    /// A probe that hangs costs its own answer and nothing else: the caller gets
+    /// UNKNOWN in bounded time, the next tick does not stack a second thread, and
+    /// the probe works again once the first one ends.
+    #[tokio::test]
+    async fn a_hung_probe_is_unknown_and_is_not_stacked() {
+        static PROBE: ProbeState = ProbeState::new("test probe");
+        let short = Duration::from_millis(50);
+        let long = Duration::from_secs(30);
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+
+        assert_eq!(
+            bounded_probe(&PROBE, short, move || hold.recv().ok()).await,
+            None
+        );
+        assert_eq!(
+            bounded_probe(&PROBE, long, || 1).await,
+            None,
+            "still running"
+        );
+
+        release.send(()).unwrap();
+        let recovered = tokio::time::timeout(long, async {
+            loop {
+                if let Some(answer) = bounded_probe(&PROBE, long, || 2).await {
+                    break answer;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert_eq!(recovered.await.expect("the flag clears"), 2);
     }
 
     #[test]

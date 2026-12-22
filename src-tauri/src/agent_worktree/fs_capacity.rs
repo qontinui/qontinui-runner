@@ -11,7 +11,9 @@ use std::path::Path;
 use serde::Serialize;
 
 /// The filesystem reports no inode cap (`f_files == 0`): a tmpfs mounted
-/// `nr_inodes=0`, or btrfs / xfs / zfs, which allocate inodes dynamically.
+/// `nr_inodes=0`, or btrfs. (XFS and ZFS also allocate inodes on demand, but
+/// report a computed total, so there the pair is an estimate that moves with the
+/// free space.)
 /// "0 used of 0" would compute as 0 % — the healthiest possible reading on
 /// exactly the filesystems where nothing is measurable.
 pub const INODE_LIMIT_NOT_REPORTED: &str = "inode_limit_not_reported";
@@ -308,7 +310,7 @@ mod tests {
     }
 
     /// **`f_files == 0` is UNKNOWN, not 0 %.** A tmpfs mounted `nr_inodes=0`,
-    /// and btrfs/xfs/zfs generally, report no inode cap — so "0 used of 0"
+    /// and btrfs, report no inode cap — so "0 used of 0"
     /// computes as the HEALTHIEST possible reading on exactly the filesystems
     /// where nothing is measurable. And the byte half, which IS a genuine
     /// measurement, must survive: nulling both throws away a reading that was
@@ -364,10 +366,9 @@ mod tests {
         assert!(c.render(90.0).contains("NOT an all-clear"));
     }
 
-    /// The env threshold clamps to a usable range rather than producing an axis
-    /// that can never fire (or always fires).
+    /// The threshold is inclusive, and an unmeasured axis is neither side of it.
     #[test]
-    fn the_pressure_threshold_falls_back_on_a_nonsense_value() {
+    fn an_axis_is_pressured_from_the_threshold_up() {
         assert_eq!(axis_verdict(Some(90.0), 90.0), PressureAxis::Pressured);
         assert_eq!(axis_verdict(Some(89.9), 90.0), PressureAxis::Ok);
         assert_eq!(axis_verdict(None, 90.0), PressureAxis::Unknown);
