@@ -838,12 +838,8 @@ fn a_prior_whose_tree_cannot_be_read_adds_no_block() {
     remove_allocation_excludes(&c.path, AGENT_BRANCH);
     assert!(!has_block(&c));
 
-    let loose = c
-        .path
-        .join(".git")
-        .join("objects")
-        .join(&tree[..2])
-        .join(&tree[2..]);
+    let (dir, file) = tree.split_at(2);
+    let loose = c.path.join(".git/objects").join(dir).join(file);
     std::fs::remove_file(&loose).expect("the prior's tree is a loose object");
     git(
         &c.path,
