@@ -570,7 +570,7 @@ grep -q '::warning::TRANSIENT' "$FX/stderr" && ! grep -q '::warning::' <<<"$mp" 
 # A real containment UNKNOWN still fails the leg.
 git_setup unkcompute plain
 gh_fx "repos/$SC/compare/$A...$OLD" '__ERR__'
-if spf_git merge-and-pin "$G/compute" "$G/decide.json" >/dev/null 2>"$FX/stderr"; then bad "a non-transient compare failure must still fail merge-and-pin"; else ok "merge-and-pin: non-transient compare failure -> still red"; fi
+if spf_git merge-and-pin "$G/compute" "$G/decide.json" >/dev/null 2>"$FX/stderr"; then bad "a non-transient compare failure must still fail merge-and-pin"; elif grep -q "containment unknown" "$FX/stderr"; then ok "merge-and-pin: non-transient compare failure -> still red"; else bad "merge-and-pin red for another reason" "$(cat "$FX/stderr")"; fi
 
 # push: the PR re-read runs out of retries -> RESULT=TRANSIENT, nothing written or pushed.
 git_setup trnreread plain
@@ -581,7 +581,7 @@ before="$(remote_tip)"
 pr="$(spf_git push "$G/decide.json" "$G/out" "$G/verify" 2>"$FX/stderr")"; rc=$?
 [ "$rc" -eq 0 ] && [ "$pr" = "RESULT=TRANSIENT pr-re-read" ] && [ "$(remote_tip)" = "$before" ] && [ ! -s "$FX/writes.log" ] && ok "push: transient PR re-read -> RESULT=TRANSIENT, nothing written, nothing pushed" || bad "push re-read transient" "rc=$rc $pr $(cat "$FX/stderr") $(cat "$FX/writes.log" 2>/dev/null)"
 gh_fx "repos/$R/pulls/100" '__ERR__'
-if spf_git push "$G/decide.json" "$G/out" "$G/verify" >/dev/null 2>"$FX/stderr"; then bad "a non-transient re-read failure must still fail the push leg"; else ok "  ...a non-transient re-read failure is still red"; fi
+if spf_git push "$G/decide.json" "$G/out" "$G/verify" >/dev/null 2>"$FX/stderr"; then bad "a non-transient re-read failure must still fail the push leg"; elif grep -q "re-read .* failed" "$FX/stderr"; then ok "  ...a non-transient re-read failure is still red"; else bad "push re-read red for another reason" "$(cat "$FX/stderr")"; fi
 
 # push: the pushed tip's containment compare runs out of retries (merge-only: tip pin M2).
 git_setup trntip mainpin
@@ -593,6 +593,8 @@ gh_fx "repos/$R/pulls/100" "{\"number\":100,\"state\":\"open\",\"head\":{\"sha\"
 before="$(remote_tip)"
 pr="$(spf_git push "$G/decide.json" "$G/out" "$G/verify" 2>"$FX/stderr")"; rc=$?
 [ "$rc" -eq 0 ] && [ "$pr" = "RESULT=TRANSIENT containment-read" ] && [ "$(remote_tip)" = "$before" ] && [ ! -s "$FX/writes.log" ] && ok "push: transient tip containment read -> RESULT=TRANSIENT, label kept, nothing pushed" || bad "push tip transient" "rc=$rc $pr $(cat "$FX/stderr")"
+gh_fx "repos/$SC/compare/$A...$M2" '__ERR__'
+if spf_git push "$G/decide.json" "$G/out" "$G/verify" >/dev/null 2>"$FX/stderr"; then bad "a non-transient tip containment failure must still fail the push leg"; elif grep -q "does not contain" "$FX/stderr"; then ok "  ...a non-transient tip containment failure is still red"; else bad "push tip red for another reason" "$(cat "$FX/stderr")"; fi
 
 # push: the refusal path's comment read runs out of retries -> TRANSIENT, no comment.
 git_setup trnrefuse plain
@@ -601,6 +603,8 @@ LOCK_CMD="sed -i 's/^checksum = \"abc\"$/checksum = \"evil\"/' Cargo.lock" spf_g
 gh_fx "repos/$R/issues/100/comments?per_page=100" '__TRN__'
 pr="$(spf_git push "$G/decide.json" "$G/out" "$G/verify" 2>"$FX/stderr")"; rc=$?
 [ "$rc" -eq 0 ] && [ "$pr" = "RESULT=TRANSIENT refusal-comment-read" ] && ! grep -q "schemas-pair-follow:refused" "$FX/writes.log" 2>/dev/null && ok "push: transient refusal-comment read -> RESULT=TRANSIENT, no comment posted (the next tick tells it once)" || bad "refusal transient" "rc=$rc $pr $(cat "$FX/stderr")"
+gh_fx "repos/$R/issues/100/comments?per_page=100" '__ERR__'
+if spf_git push "$G/decide.json" "$G/out" "$G/verify" >/dev/null 2>"$FX/stderr"; then bad "a non-transient refusal-comment read failure must still fail the push leg"; elif grep -q "comments failed" "$FX/stderr"; then ok "  ...a non-transient refusal-comment read failure is still red"; else bad "refusal read red for another reason" "$(cat "$FX/stderr")"; fi
 
 echo "# gh retry (stubbed gh on PATH, the real gh_get path — no SPF_FIXTURES)"
 # The stub answers each `gh api <path>` from $STUB/<fxname path>.seq: line N is

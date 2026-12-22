@@ -39,7 +39,8 @@ name: schemas pair-follow
 #            still answering 5xx / 429 / a timeout after the script's retries) is
 #            a WARNING, not red: the next 30-min tick re-scans from scratch, and
 #            a lone 502 had turned main red twice in ~30h (finding ed052f9c).
-#            The compute and push legs name the same case MODE=TRANSIENT /
+#            The compute and push legs name the same case, for their API reads
+#            (not git clone / fetch), MODE=TRANSIENT /
 #            RESULT=TRANSIENT (a warning annotation, exit 0), always before
 #            either has changed anything, so it is not a failed leg either.
 #            The verdict does not see it (matrix legs carry no per-item output):
