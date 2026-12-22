@@ -3699,6 +3699,7 @@ pub(crate) fn create_terminal_session_backend(
                     session_registry,
                     coord_id,
                     Some(working_dir.clone()),
+                    None,
                     "create_terminal_session_backend",
                 );
             }
