@@ -49,23 +49,35 @@
 //! - **No-op on agreement.** A pane whose ranked open row already is the
 //!   provider's id costs nothing.
 //!
-//! ## Order with the identity repair's re-key
+//! ## Order with the identity repair's re-key and the confirmed-record re-bind
 //!
-//! The tick runs [`super::identity_repair::repair_identities`] FIRST, from the
-//! same snapshot, rows and argv read. Its re-key covers the single-record pane:
-//! a terminal holding exactly one open record whose own valid row names another
-//! id has that record RE-KEYED to the row's id (plan
-//! `2026-11-27-coord-message-to-cross-account-pane-never-pushed`), so the record
-//! the coord message poller resolves follows the live id. This pass then finds
-//! the snapshot's ranked id gone and its compare-and-set refuses, so the two
-//! never both write one pane. What is left to it is what the re-key declines: a
-//! pane with two or more open records (a SessionStart-hook adoption already
-//! opened the new id beside the startup row, or a later `/resume` moved on
-//! again), where which record the pane runs is ambiguous to a re-key but the
-//! ranked row is not; and a single-record pane whose re-key REFUSED — the new
-//! id already keys a record (a CLOSED one counts: `rekey_where` refuses any
-//! present key), or another pane's argv names the OLD id. There the adoption
-//! opens (or reopens) the new id beside the startup row, which stays open.
+//! A pane whose valid row names an id its record is not keyed by has ONE
+//! owner, split by what the snapshot held on the pane
+//! (`provider_rung`'s "One owner" section):
+//!
+//! - exactly one open record, UNCONFIRMED (a spawn pin that never ran): the
+//!   identity repair's re-key ([`super::identity_repair::repair_identities`],
+//!   run FIRST from the same snapshot, rows and argv read) moves the record
+//!   onto the row's id, so the coord message poller follows the live id. This
+//!   pass then finds the snapshot's ranked id gone and its compare-and-set
+//!   refuses, so the two never both write one pane. A refused re-key (the new
+//!   id already keys a record, or another pane's argv names the OLD id) is left
+//!   to this pass;
+//! - exactly one open record, CONFIRMED (its id ran, so the new id is a
+//!   successor of an in-pane `/clear` or `/resume`): the confirmed-record
+//!   re-bind's (`provider_rung::decide_registry_rebind`), which waits for the
+//!   successor's transcript, opens a fresh record and closes the old one. This
+//!   pass skips it ([`PreEvidenceSnapshot::is_sole_confirmed_pane`]): opening
+//!   the successor beside the old record would leave two open rows, which the
+//!   re-bind's single-record guard then refuses forever. The one exception is
+//!   a pane the re-bind withholds for good: another live pane's argv names the
+//!   OLD id (a `claude --resume <old>` fork), which this pass's own argv guard
+//!   does not test, so the adoption takes it;
+//! - two or more open records (a SessionStart-hook adoption already opened the
+//!   new id beside the startup row, or a later `/resume` moved on again): this
+//!   pass's. Which record the pane runs is ambiguous to a re-key but the ranked
+//!   row is not, so the adoption opens (or reopens) the new id beside the
+//!   startup row, which stays open.
 //!
 //! Residual, stated: the record lags a conversation switch by up to one tick,
 //! so a kill inside that window still restores the startup row.
@@ -214,6 +226,17 @@ pub fn adopt_running_ids(
                 continue;
             }
         }
+        // A sole confirmed record is the confirmed-record re-bind's (see the
+        // module doc) — unless another live pane's argv names its OLD id (a
+        // `claude --resume <old>` fork): the re-bind withholds that pane for
+        // as long as the fork runs, so it stays this pass's.
+        if snapshot.is_sole_confirmed_pane(terminal_id)
+            && !argv_ids
+                .iter()
+                .any(|(t, sid)| t != terminal_id && sid == from)
+        {
+            continue;
+        }
         if argv_ids
             .iter()
             .any(|(t, sid)| t != terminal_id && sid == session_id)
@@ -269,7 +292,7 @@ pub fn adopt_running_ids(
                 tracing::debug!(
                     terminal_id = %terminal_id,
                     claude_session = %session_id,
-                    "session reconcile: resume adoption skipped — the store changed after this tick's pre-evidence snapshot"
+                    "session reconcile: resume adoption skipped — the store changed after this tick's pre-evidence snapshot, or the session's row on a gone pane is not evictable (bound by this process, or a worker's)"
                 );
             }
         }
@@ -365,9 +388,13 @@ mod tests {
         terminals: &[&str],
     ) -> Vec<RunningIdAdoption> {
         // As the tick does: the live set the guard reads is attached AFTER
-        // the store read.
+        // the store read. The pass IN ISOLATION: most tests pin its guards on
+        // a single confirmed record, a pane the tick leaves to the
+        // confirmed-record re-bind
+        // (`a_sole_confirmed_pane_is_left_to_the_rebind`).
         let snapshot = PreEvidenceSnapshot::take(store)
-            .with_live_terminals(terminals.iter().map(|t| t.to_string()));
+            .with_live_terminals(terminals.iter().map(|t| t.to_string()))
+            .with_adoption_in_isolation();
         adopt_running_ids(store, &snapshot, rows, argv, &live(terminals))
     }
 
@@ -378,10 +405,11 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// The pass in isolation (in the tick the re-key runs first and moves a
-    /// single-record pane itself: see
-    /// `on_a_single_record_pane_the_rekey_lands_and_the_adoption_writes_nothing`).
-    /// The defect's shape: the pane's startup row P is confirmed and stamped,
+    /// The pass in isolation. In the tick a single confirmed record is the
+    /// confirmed-record re-bind's (`a_sole_confirmed_pane_is_left_to_the_rebind`),
+    /// which closes P once X's transcript exists; this pins the adoption's own
+    /// write on the simplest pane.
+    /// The shape: the pane's startup row P is confirmed and stamped,
     /// and its own provider row now names X (an in-tab `/resume`) which has no
     /// record. X is opened, confirmed and stamped on the pane's terminal with
     /// the pane's layout, ranks first, and P stays open beside it.
@@ -428,14 +456,22 @@ mod tests {
         assert_eq!(open, vec!["resume-p".to_string(), "resume-x".to_string()]);
     }
 
-    /// The production order on a single-record pane: the identity repair's
-    /// re-key runs first from the same snapshot and moves the record to the
-    /// live id; this pass's compare-and-set then refuses, so nothing is opened
-    /// beside it and the startup id is gone rather than left open.
+    /// The production order on a single-record pane whose record is an
+    /// UNCONFIRMED spawn pin: the identity repair's re-key runs first from the
+    /// same snapshot and moves the record to the live id; this pass's
+    /// compare-and-set then refuses, so nothing is opened beside it and the
+    /// pin's id is gone rather than left open.
     #[test]
     fn on_a_single_record_pane_the_rekey_lands_and_the_adoption_writes_nothing() {
         let (_d, store) = store();
-        open_pane_row(&store, "order-p", "term-1");
+        store.record_open(bind_record(
+            &live_pty("term-1"),
+            "order-p",
+            ROOT_A,
+            ORIGIN_AUTHORITATIVE,
+            false,
+            3,
+        ));
         let rows = ProviderRows::from_pairs([valid("term-1", "order-x", ROOT_B)]);
         let snapshot = PreEvidenceSnapshot::take(&store);
         let argv = AnchorArgvIds::none();
@@ -454,6 +490,69 @@ mod tests {
             .map(|r| r.claude_session_id)
             .collect();
         assert_eq!(open, vec!["order-x".to_string()]);
+    }
+
+    /// A single CONFIRMED record whose pane's row names another id (an in-pane
+    /// `/clear` or `/resume`) is the confirmed-record re-bind's
+    /// (`provider_rung::decide_registry_rebind`, which waits for the
+    /// successor's transcript and then closes the old record). Neither the
+    /// re-key nor this pass writes it: opening the successor beside the old
+    /// record would leave two open rows, which the re-bind's single-record
+    /// guard then refuses forever.
+    ///
+    /// Mutation check: dropping the `is_sole_confirmed_pane` skip in
+    /// `plan_adoptions` opens `sole-x` beside `sole-p`.
+    #[test]
+    fn a_sole_confirmed_pane_is_left_to_the_rebind() {
+        let (_d, store) = store();
+        open_pane_row(&store, "sole-p", "term-1");
+        let rows = ProviderRows::from_pairs([valid("term-1", "sole-x", ROOT_B)]);
+        let snapshot =
+            PreEvidenceSnapshot::take(&store).with_live_terminals(["term-1".to_string()]);
+        let argv = AnchorArgvIds::none();
+
+        let repairs =
+            super::super::identity_repair::repair_identities(&store, &snapshot, &rows, &argv);
+        let adopted = adopt_running_ids(&store, &snapshot, &rows, &argv, &live(&["term-1"]));
+
+        assert!(
+            repairs.iter().all(|r| r.rekeyed_from.is_none()),
+            "{repairs:?}"
+        );
+        assert!(adopted.is_empty(), "{adopted:?}");
+        assert!(store.get("sole-x").is_none());
+        assert_eq!(ranked(&store, "term-1"), "sole-p");
+    }
+
+    /// A sole confirmed pane the re-bind withholds for good: another live
+    /// pane runs `claude --resume sole-p` (a fork), and the re-bind's argv
+    /// guard refuses while that argv names the OLD id. The adoption's own argv
+    /// guard tests only the NEW id, so it takes the pane: X is opened beside P
+    /// and ranks first.
+    ///
+    /// Mutation check: making the sole-confirmed skip unconditional leaves the
+    /// pane on `sole-p` while the fork runs.
+    #[test]
+    fn a_sole_confirmed_pane_forked_by_another_panes_argv_is_adopted() {
+        let (_d, store) = store();
+        open_pane_row(&store, "fork-p", "term-1");
+        let rows = ProviderRows::from_pairs([valid("term-1", "fork-x", ROOT_B)]);
+        let snapshot = PreEvidenceSnapshot::take(&store)
+            .with_live_terminals(["term-1".to_string(), "term-2".to_string()]);
+        let argv = AnchorArgvIds::from_pairs([("term-2", "fork-p")]);
+
+        let adopted = adopt_running_ids(
+            &store,
+            &snapshot,
+            &rows,
+            &argv,
+            &live(&["term-1", "term-2"]),
+        );
+
+        assert_eq!(adopted.len(), 1, "{adopted:?}");
+        assert_eq!(adopted[0].session_id, "fork-x");
+        assert_eq!(ranked(&store, "term-1"), "fork-x");
+        assert_eq!(store.get("fork-p").unwrap().state, "open");
     }
 
     /// Two open records on one pane (the startup row and a hook-opened one): the
@@ -824,7 +923,26 @@ mod tests {
         assert_eq!(store.get("live-x").unwrap().terminal_id, "term-2");
         assert_eq!(ranked(&store, "term-1"), "live-p");
 
-        // term-2 is gone (its PTY exited): the row has nowhere else to be.
+        // term-2 is absent from the live set, but THIS process bound live-x
+        // there: a live set can miss a pane, so the record is not evicted
+        // (`evictable_dead_occupant`, as every other move off a gone pane).
+        let adopted = tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
+        assert!(adopted.is_empty(), "{adopted:?}");
+        assert_eq!(store.get("live-x").unwrap().terminal_id, "term-2");
+
+        // A worker's record is never moved either.
+        let mut worker = store.get("live-x").unwrap();
+        worker.task_run_id = Some("run-1".to_string());
+        store.restore_record_exact(worker);
+        store.forget_bound_for_test("live-x");
+        assert!(tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]).is_empty());
+        let mut not_worker = store.get("live-x").unwrap();
+        not_worker.task_run_id = None;
+        store.restore_record_exact(not_worker);
+
+        // A prior-boot leftover on the gone term-2: the row has nowhere else
+        // to be, so it moves.
+        store.forget_bound_for_test("live-x");
         let adopted = tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
         assert_eq!(adopted.len(), 1, "{adopted:?}");
         assert_eq!(store.get("live-x").unwrap().terminal_id, "term-1");
@@ -840,7 +958,7 @@ mod tests {
         open_pane_row(&store, "unread-x", "term-2");
         let rows = ProviderRows::from_pairs([valid("term-1", "unread-x", ROOT_B)]);
 
-        let snapshot = PreEvidenceSnapshot::take(&store);
+        let snapshot = PreEvidenceSnapshot::take(&store).with_adoption_in_isolation();
         let adopted = adopt_running_ids(
             &store,
             &snapshot,
@@ -886,7 +1004,7 @@ mod tests {
     fn a_hook_write_after_the_snapshot_wins_over_the_pass() {
         let (_d, store) = store();
         open_pane_row(&store, "race-p", "term-1");
-        let snapshot = PreEvidenceSnapshot::take(&store);
+        let snapshot = PreEvidenceSnapshot::take(&store).with_adoption_in_isolation();
 
         // Between the snapshot and the write, the hook reports ANOTHER id.
         record_session_open_into(
@@ -917,7 +1035,7 @@ mod tests {
         // the hook's account is kept, and the next tick has nothing to do.
         let (_d2, store2) = self::store();
         open_pane_row(&store2, "race-p", "term-1");
-        let snapshot = PreEvidenceSnapshot::take(&store2);
+        let snapshot = PreEvidenceSnapshot::take(&store2).with_adoption_in_isolation();
         record_session_open_into(
             &store2,
             &hook_req("term-1", "race-x", ROOT_A),

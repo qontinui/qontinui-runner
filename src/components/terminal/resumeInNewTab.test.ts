@@ -93,6 +93,45 @@ describe("resumeInNewTab", () => {
     expect(alreadyRunning).not.toHaveBeenCalled();
   });
 
+  it("notes the tab it created as the session's pane before the resume is typed, and notes nothing when no tab was created (review r13 A1)", async () => {
+    const order: string[] = [];
+    let settleNote: () => void = () => {};
+    const invokeFn = vi.fn(async (cmd: string) => {
+      order.push(cmd);
+      // Settle on a deferred, so a dropped `await` would let verify run first.
+      await new Promise<void>((resolve) => {
+        settleNote = resolve;
+      });
+      order.push("note settled");
+      return {};
+    });
+    const verify = vi.fn(async () => {
+      order.push("verify");
+      return "verified" as const;
+    });
+    const run = resumeInNewTab(deps({ invokeFn, verify }).d, target);
+    await vi.waitFor(() => expect(order).toContain("terminal_session_note_created_pane"));
+    expect(verify).not.toHaveBeenCalled();
+    settleNote();
+    await run;
+    expect(invokeFn).toHaveBeenCalledWith("terminal_session_note_created_pane", {
+      claudeSessionId: "abc-123",
+      terminalId: "tab-1",
+    });
+    expect(order).toEqual(["terminal_session_note_created_pane", "note settled", "verify"]);
+
+    const none = vi.fn(async () => ({}));
+    await resumeInNewTab(
+      deps({ invokeFn: none, createTerminal: vi.fn(async () => null) }).d,
+      target,
+    );
+    await resumeInNewTab(
+      deps({ invokeFn: none, liveSessionIds: async () => new Set([target.claudeSessionId]) }).d,
+      target,
+    );
+    expect(none).not.toHaveBeenCalled();
+  });
+
   it("opens one named tab through the resource guard and verifies the resume", async () => {
     const { d, createTerminal, verify, updateTab } = deps();
     const source = { label: "since-restart resume", queued: 3 };
@@ -389,6 +428,12 @@ describe("the default account's explicit path stays out of tabs and profiles", (
       boot: false,
     });
     expect(order).toEqual(["terminal_session_mark_restore_pending", "verify"]);
+    // It types into the tab its zone ALREADY holds, which it did not create:
+    // that tab is never noted as the session's pane (review r13 A1).
+    expect(invokeFn).not.toHaveBeenCalledWith(
+      "terminal_session_note_created_pane",
+      expect.anything(),
+    );
   });
 
   it("an account it cannot resume under holds the session awaiting an account and surfaces the refusal", async () => {

@@ -542,13 +542,41 @@ mod tests {
             "exactly one record_tick call site in main.rs"
         );
         let touch = main_rs
-            .find("poll_lifecycle_store.touch(&rec.claude_session_id)")
-            .expect("the poll's KeepAlive touch");
+            .find("poll_lifecycle_store.note_poll_keep_alive(")
+            .expect("the poll's KeepAlive (`note_poll_keep_alive`, which touches)");
+        // The KeepAlive must pass the tick's COMPUTED match — only a match on
+        // the record's own terminal id marks it bound by this process, and a
+        // constant `Direct` would let a `(page_id, title, working_dir)`
+        // fallback match shield a dead pane's record from its eviction (plan
+        // `2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions`,
+        // #3519 review r3 A2 / r4 A3).
+        let keep_alive_end = touch + sub(&main_rs, touch, main_rs.len()).find(';').unwrap();
+        let keep_alive = sub(&main_rs, touch, keep_alive_end);
+        let args: Vec<&str> = keep_alive
+            .trim_start_matches("poll_lifecycle_store.note_poll_keep_alive(")
+            .trim_end_matches(')')
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["&rec.claude_session_id", "terminal_match"],
+            "the KeepAlive passes the record's id and the tick's computed match: {keep_alive}"
+        );
         let header = sub(&main_rs, 0, touch)
             .rfind("for rec in &open {")
             .expect("the classify loop that hosts the touch");
         let loop_end = closing_brace(&main_rs, header + "for rec in &open ".len());
         assert!(touch < loop_end, "the touch sits inside the classify loop");
+        let computed = sub(&main_rs, header, touch)
+            .rfind("let terminal_match =")
+            .map(|at| header + at)
+            .expect("the classify loop computes `terminal_match` before the KeepAlive");
+        assert!(
+            sub(&main_rs, computed, touch).contains("PollTerminalMatch::for_record("),
+            "`terminal_match` is the record's computed match"
+        );
         // The lexer below does not model every token; a mis-parse that ends
         // the loop early would also land off the loop's own closing line.
         let line_of = |at: usize| {

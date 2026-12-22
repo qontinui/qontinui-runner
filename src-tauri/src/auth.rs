@@ -2723,6 +2723,44 @@ pub(crate) fn device_binding_count() -> usize {
     }
 }
 
+/// [`device_binding_count`] WITHOUT its unreadable-counts-as-one default:
+/// `None` when `paired_user.json` is absent, unreadable or unparseable, else
+/// the same loose [`binding_count_from_value`] count.
+///
+/// For a caller that must fail CLOSED on an unknown device shape rather than
+/// degrade the way the fail-soft data plane does (an unpaired runner, a torn
+/// file): it reads the file ONCE and hands that one count to both its own
+/// decision and [`device_bearer_scoped_with_count`], so the two decide on the
+/// same count.
+pub fn device_binding_count_read() -> Option<usize> {
+    read_paired_user_value().map(|value| binding_count_from_value(&value))
+}
+
+/// [`device_bearer_scoped`] in its cause-carrying shape, with the binding
+/// count the caller already read — the bearer layer's own selection
+/// ([`select_scoped_bearer_lazy_result`]), resolved once. For a caller that
+/// resolves the credential BEFORE sending and sends nothing without one, so a
+/// missing credential is reported as local rather than as coord's `401`.
+///
+/// Only the `Unresolved` arm consults the count. A caller with no count
+/// (`paired_user.json` unreadable) passes `None`: an `Owned` scope still
+/// resolves, and `Unresolved` is REFUSED
+/// ([`NoCredential::UnresolvedBindingsUnread`]) — never the fail-soft
+/// counts-unreadable-as-one read [`device_bearer_scoped`] takes.
+pub fn device_bearer_scoped_with_count(
+    scope: TenantScope,
+    binding_count: Option<usize>,
+) -> Result<String, NoCredential> {
+    if scope == TenantScope::Unresolved && binding_count.is_none() {
+        return Err(NoCredential::UnresolvedBindingsUnread);
+    }
+    // Only `Unresolved` calls this, and it has a count (above). Were that ever
+    // not so, `usize::MAX` reads as multi-bound and REFUSES — fail closed.
+    select_scoped_bearer_lazy_result(&AuthManager::new(), scope, default_binding_tenant(), || {
+        binding_count.unwrap_or(usize::MAX)
+    })
+}
+
 /// `paired_user.json` as JSON, or `None` when there is no storage dir, no file,
 /// or the file does not parse. The one file read both binding-count parsers
 /// share; each classifies the absence its own way.
@@ -3322,6 +3360,12 @@ pub enum NoCredential {
     /// binding: [`select_scoped_bearer_lazy`] refuses BEFORE reading any
     /// slot, so no slot state was measured. Not an absence — a refusal.
     UnresolvedOnMultiBound { bindings: usize },
+    /// [`TenantScope::Unresolved`] where the caller could not read
+    /// `paired_user.json`, so whether the device holds one binding or several
+    /// is unknown: [`device_bearer_scoped_with_count`] refuses rather than
+    /// fall back to the counts-unreadable-as-one read. A refusal, taken before
+    /// any slot was read.
+    UnresolvedBindingsUnread,
     /// [`TenantScope::Unbacked`]: the owner is KNOWN and this device holds no
     /// credential it may present for it, so the resolver presents nothing
     /// rather than another tenant's token. A refusal, not an absence.
@@ -3350,6 +3394,11 @@ impl std::fmt::Display for NoCredential {
                 f,
                 "no slot read at all — the scope named no tenant on a device holding \
                  {bindings} bindings, so the resolver refused rather than guess"
+            ),
+            NoCredential::UnresolvedBindingsUnread => write!(
+                f,
+                "no slot read at all — the scope named no tenant and this device's \
+                 binding count could not be read, so the resolver refused rather than guess"
             ),
             NoCredential::Unbacked { tenant } => write!(
                 f,
