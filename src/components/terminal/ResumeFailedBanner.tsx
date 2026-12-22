@@ -70,7 +70,7 @@ export interface ResumeFailedBannerProps {
 
 /** The dead tabs whose session was not relaunched — exported for unit tests. */
 export function relaunchWithheldTabs(tabs: TerminalTab[]): TerminalTab[] {
-  return tabs.filter((t) => t.relaunchWithheld !== undefined);
+  return tabs.filter((t) => t.relaunchWithheld != null);
 }
 
 /** The operator-facing reason a lost holder's session was not relaunched. Exported for tests. */

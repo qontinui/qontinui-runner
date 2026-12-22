@@ -904,6 +904,11 @@ pub fn terminal_holder_states(
 /// and could permanently mis-bind them (the transcript-poll capture stops once
 /// a tab carries any id). Only confirmed rows are real, correctly-identified
 /// sessions worth lighting up session-scoped UI for.
+///
+/// `heldRelaunchesByTerminal` names the DEAD terminals the lost-holder
+/// relaunch path owns ([`crate::terminal::holder_relaunch::held_panes`]). A
+/// restore closes a page's dead panes, and closing one of these would cancel
+/// its relaunch or drop its not-relaunched banner.
 #[tauri::command]
 pub fn terminal_list(
     app: tauri::AppHandle,
@@ -944,6 +949,17 @@ pub fn terminal_list(
         })
         .collect();
 
+    let held_relaunches_by_terminal: std::collections::HashMap<String, _> =
+        crate::terminal::holder_relaunch::held_panes(|session_id| {
+            store
+                .as_ref()
+                .and_then(|s| s.get(session_id))
+                .map(|rec| rec.terminal_id)
+        })
+        .into_iter()
+        .map(|p| (p.terminal_id.clone(), p))
+        .collect();
+
     let terminals: Vec<&crate::terminal::types::TerminalInfo> =
         joined.iter().map(|j| &j.info).collect();
     Ok(CommandResponse {
@@ -953,6 +969,7 @@ pub fn terminal_list(
             "terminals": terminals,
             "sessionIdsByTerminal": serde_json::Value::Object(session_ids_by_terminal),
             "spawnNamesByTerminal": serde_json::Value::Object(spawn_names_by_terminal),
+            "heldRelaunchesByTerminal": held_relaunches_by_terminal,
         })),
     })
 }

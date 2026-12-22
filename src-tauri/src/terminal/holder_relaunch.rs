@@ -50,6 +50,13 @@
 //! the session's record is still bound to the dead terminal — a session
 //! rebound to a live pane meanwhile is not relaunched a second time.
 //!
+//! Closing the pane cancels the decision, so nothing but the operator or the
+//! relaunch itself may close one. A restore re-run closes the page's other dead
+//! panes; it leaves alone every pane [`held_panes`] reports — decision pending,
+//! withheld, or released and not yet replaced — which `terminal_list` serves as
+//! `heldRelaunchesByTerminal` (coord finding 8f4fb0b5: two holders lost
+//! together, and the first one's relaunch cancelled the second's).
+//!
 //! The webview re-checks the oracle before it types anything. That second read
 //! is LATER, not independent — a `claude` the registry cannot see (an
 //! undiscovered config dir, a build that writes no registry file) is invisible
@@ -130,47 +137,107 @@ pub enum Emission {
     Withheld(RelaunchWithheld),
 }
 
-/// One running relaunch decision: its dead terminal, its session, and the
-/// flag that cancels it.
-struct Pending {
-    terminal_id: String,
-    session_id: String,
+/// How far a lost holder's pane got: what the webview may do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeldState {
+    /// The decision is still running and has announced nothing.
+    Pending,
+    /// Not relaunched; [`HeldPane::reason`] says why. A `liveness-unknown`
+    /// one is still being retried.
+    Withheld,
+    /// Handed to the webview's restore, which closes the pane once its
+    /// replacement exists.
+    Released,
+}
+
+/// A dead pane the relaunch path owns: a restore must not close it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldPane {
+    pub session_id: String,
+    #[serde(skip)]
+    pub terminal_id: String,
+    pub page_id: String,
+    pub state: HeldState,
+    /// Set when `state` is `withheld`.
+    pub reason: Option<WithheldReason>,
+}
+
+/// One held pane and the flag that cancels its decision.
+struct Held {
+    pane: HeldPane,
     cancel: Arc<AtomicBool>,
 }
 
-/// Every relaunch decision in flight (review r2, N2). Entries are removed
-/// when their decision ends.
-static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+/// Every lost holder's pane the relaunch path owns (review r2, N2). An entry
+/// outlives its decision when that ended withheld or released: the pane is
+/// still waiting for the operator or its replacement. It goes when the pane is
+/// closed, when its session is resumed, or when the decision ends saying
+/// nothing.
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
-fn pending() -> std::sync::MutexGuard<'static, Vec<Pending>> {
-    PENDING.lock().unwrap_or_else(|p| p.into_inner())
+fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
+    HELD.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Register a decision for `terminal_id` / `session_id`; the returned flag is
+/// The panes a restore must leave alone. `bound_terminal` answers which
+/// terminal a session's record names (`None`: no record): a pane whose session
+/// was meanwhile bound to ANOTHER terminal has nothing left to relaunch and is
+/// not reported.
+pub fn held_panes(bound_terminal: impl Fn(&str) -> Option<String>) -> Vec<HeldPane> {
+    // Cloned out so the store lookup never runs under this lock.
+    let panes: Vec<HeldPane> = held().iter().map(|h| h.pane.clone()).collect();
+    panes
+        .into_iter()
+        .filter(|p| bound_terminal(&p.session_id).is_none_or(|t| t == p.terminal_id))
+        .collect()
+}
+
+/// Register a decision for `terminal_id` / `target`; the returned flag is
 /// set when it is cancelled. A second loss on the same terminal cancels the
 /// first decision.
-fn register(terminal_id: &str, session_id: &str) -> Arc<AtomicBool> {
+fn register(terminal_id: &str, target: &RelaunchTarget) -> Arc<AtomicBool> {
     cancel_for_terminal(terminal_id);
     let cancel = Arc::new(AtomicBool::new(false));
-    pending().push(Pending {
-        terminal_id: terminal_id.to_string(),
-        session_id: session_id.to_string(),
+    held().push(Held {
+        pane: HeldPane {
+            session_id: target.session_id.clone(),
+            terminal_id: terminal_id.to_string(),
+            page_id: target.page_id.clone(),
+            state: HeldState::Pending,
+            reason: None,
+        },
         cancel: cancel.clone(),
     });
     cancel
 }
 
-fn unregister(cancel: &Arc<AtomicBool>) {
-    pending().retain(|p| !Arc::ptr_eq(&p.cancel, cancel));
+/// Record what the decision behind `cancel` just announced. No-op once it was
+/// cancelled: its entry is gone.
+fn note_emission(cancel: &Arc<AtomicBool>, emission: &Emission) {
+    if let Some(h) = held().iter_mut().find(|h| Arc::ptr_eq(&h.cancel, cancel)) {
+        (h.pane.state, h.pane.reason) = match emission {
+            Emission::Released(_) => (HeldState::Released, None),
+            Emission::Withheld(w) => (HeldState::Withheld, Some(w.reason)),
+        };
+    }
+}
+
+/// The decision behind `cancel` ended. One that announced nothing (its session
+/// is bound to another pane) leaves nothing to hold; a withheld or released
+/// pane stays held until it is closed or its session resumed.
+fn finish(cancel: &Arc<AtomicBool>) {
+    held().retain(|h| !Arc::ptr_eq(&h.cancel, cancel) || h.pane.state != HeldState::Pending);
 }
 
 /// Cancel the relaunch decision for dead terminal `terminal_id` — its pane
 /// was closed. Returns how many were cancelled.
 pub fn cancel_for_terminal(terminal_id: &str) -> usize {
-    let mut list = pending();
+    let mut list = held();
     let before = list.len();
     list.retain(|p| {
-        let hit = p.terminal_id == terminal_id;
+        let hit = p.pane.terminal_id == terminal_id;
         if hit {
             p.cancel.store(true, Ordering::Release);
         }
@@ -182,10 +249,10 @@ pub fn cancel_for_terminal(terminal_id: &str) -> usize {
 /// Cancel every relaunch decision for `session_id` — it was resumed (or
 /// deliberately not resumed) by the restore. Returns how many were cancelled.
 pub fn cancel_for_session(session_id: &str) -> usize {
-    let mut list = pending();
+    let mut list = held();
     let before = list.len();
     list.retain(|p| {
-        let hit = p.session_id == session_id;
+        let hit = p.pane.session_id == session_id;
         if hit {
             p.cancel.store(true, Ordering::Release);
         }
@@ -471,9 +538,13 @@ pub fn on_holder_lost(
         }
     };
     let (app, terminal_id) = (app.clone(), terminal_id.to_string());
-    let cancel = register(&terminal_id, &target.session_id);
+    let cancel = register(&terminal_id, &target);
     tauri::async_runtime::spawn(async move {
-        let emit = |e: Emission| emit_to_webview(&app, &e);
+        let emit = |e: Emission| {
+            // Before the event, so a restore it triggers lists this state.
+            note_emission(&cancel, &e);
+            emit_to_webview(&app, &e)
+        };
         let cancelled = || cancel.load(Ordering::Acquire);
         let still_bound = || {
             store
@@ -491,7 +562,7 @@ pub fn on_holder_lost(
             &still_bound,
         )
         .await;
-        unregister(&cancel);
+        finish(&cancel);
     });
 }
 
@@ -548,6 +619,13 @@ mod tests {
     fn target() -> RelaunchTarget {
         RelaunchTarget {
             session_id: "s".into(),
+            page_id: "page-7".into(),
+        }
+    }
+
+    fn target_of(session_id: &str) -> RelaunchTarget {
+        RelaunchTarget {
+            session_id: session_id.into(),
             page_id: "page-7".into(),
         }
     }
@@ -872,18 +950,126 @@ mod tests {
         assert!(emitted.borrow().is_empty());
 
         // The registry: cancel by terminal and by session.
-        let a = register("t-cancel-a", "s-cancel");
-        let b = register("t-cancel-b", "s-cancel");
+        let a = register("t-cancel-a", &target_of("s-cancel"));
+        let b = register("t-cancel-b", &target_of("s-cancel"));
         assert_eq!(cancel_for_terminal("t-cancel-a"), 1);
         assert!(a.load(Ordering::Acquire) && !b.load(Ordering::Acquire));
         assert_eq!(cancel_for_session("s-cancel"), 1);
         assert!(b.load(Ordering::Acquire));
         // A second loss on the same terminal cancels the first decision.
-        let first = register("t-cancel-c", "s1");
-        let second = register("t-cancel-c", "s2");
+        let first = register("t-cancel-c", &target_of("s1"));
+        let second = register("t-cancel-c", &target_of("s2"));
         assert!(first.load(Ordering::Acquire) && !second.load(Ordering::Acquire));
-        unregister(&second);
+        finish(&second);
         assert_eq!(cancel_for_terminal("t-cancel-c"), 0);
+    }
+
+    /// Coord finding 8f4fb0b5: panes A and B lose their holders together. A is
+    /// released while B is still settling. Both stay reported, so the restore
+    /// re-run A triggers leaves B's pane — and its decision — alone; closing A
+    /// cancels only A.
+    #[tokio::test]
+    async fn holder_relaunch_two_losses_are_held_until_each_is_settled() {
+        const A: &str = "t-two-a";
+        const B: &str = "t-two-b";
+        let (sa, sb) = (target_of("s-two-a"), target_of("s-two-b"));
+        let mine = |bound: &dyn Fn(&str) -> Option<String>| -> Vec<_> {
+            held_panes(bound)
+                .into_iter()
+                .filter(|p| p.terminal_id == A || p.terminal_id == B)
+                .map(|p| (p.terminal_id, p.state, p.reason))
+                .collect()
+        };
+        let no_record = |_: &str| None;
+        let cancel_a = register(A, &sa);
+        let cancel_b = register(B, &sb);
+        assert_eq!(
+            mine(&no_record),
+            vec![
+                (A.to_string(), HeldState::Pending, None),
+                (B.to_string(), HeldState::Pending, None)
+            ]
+        );
+
+        // A reads not-hosted at once.
+        let not_cancelled = || false;
+        let bound = || true;
+        decide_relaunch(
+            A,
+            &sa,
+            HolderLoss::Ended,
+            || async { Some(HashSet::new()) },
+            |_| async {},
+            &|e| note_emission(&cancel_a, &e),
+            &not_cancelled,
+            &bound,
+        )
+        .await;
+        finish(&cancel_a);
+        assert_eq!(
+            mine(&no_record),
+            vec![
+                (A.to_string(), HeldState::Released, None),
+                (B.to_string(), HeldState::Pending, None)
+            ],
+            "a released pane stays held until its replacement closes it"
+        );
+
+        // The relaunch closes A's pane. B's decision runs on, to its banner.
+        assert_eq!(cancel_for_terminal(A), 1);
+        assert!(!cancel_b.load(Ordering::Acquire), "B is not cancelled");
+        let b_cancelled = || cancel_b.load(Ordering::Acquire);
+        decide_relaunch(
+            B,
+            &sb,
+            HolderLoss::Ended,
+            || async { Some(HashSet::from(["s-two-b".to_string()])) },
+            |_| async {},
+            &|e| note_emission(&cancel_b, &e),
+            &b_cancelled,
+            &bound,
+        )
+        .await;
+        finish(&cancel_b);
+        assert_eq!(
+            mine(&no_record),
+            vec![(
+                B.to_string(),
+                HeldState::Withheld,
+                Some(WithheldReason::StillHosted)
+            )]
+        );
+        // Bound here it stays held; resumed in another pane it does not.
+        assert_eq!(mine(&|_| Some(B.to_string())).len(), 1);
+        assert!(mine(&|_| Some("t-elsewhere".to_string())).is_empty());
+        assert_eq!(cancel_for_session("s-two-b"), 1);
+        assert!(mine(&no_record).is_empty());
+
+        // A decision that announced nothing leaves nothing held.
+        let silent = register(A, &sa);
+        finish(&silent);
+        assert!(mine(&no_record).is_empty());
+    }
+
+    /// The webview reads this shape off `terminal_list`.
+    #[test]
+    fn holder_relaunch_held_pane_wire_shape() {
+        let pane = HeldPane {
+            session_id: "s".into(),
+            terminal_id: "t".into(),
+            page_id: "p".into(),
+            state: HeldState::Withheld,
+            reason: Some(WithheldReason::LivenessUnknown),
+        };
+        assert_eq!(
+            serde_json::to_value(&pane).unwrap(),
+            serde_json::json!({
+                "sessionId": "s",
+                "pageId": "p",
+                "state": "withheld",
+                "reason": "liveness-unknown",
+            })
+        );
     }
 
     /// A pane whose holder was lost — and only such a pane — reaches
