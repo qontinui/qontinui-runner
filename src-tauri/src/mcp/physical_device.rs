@@ -569,7 +569,7 @@ mod tests {
         let mut transport = usb_transport(0);
         transport.proxy_url = dead_proxy_url();
         registry.register(sample_info("DEAD0001"), transport).await;
-        let client = reqwest::Client::builder()
+        let client = qontinui_runner_lib::outbound_net::client_builder()
             .no_proxy()
             .build()
             .expect("build a client");
@@ -606,7 +606,7 @@ mod tests {
     async fn spawn_health_monitor_registers_with_the_panic_supervisor() {
         let handle = spawn_health_monitor(
             Arc::new(PhysicalDeviceRegistry::new()),
-            reqwest::Client::new(),
+            qontinui_runner_lib::outbound_net::client(),
             HEALTH_MONITOR_START_DELAY,
             HEALTH_MONITOR_PERIOD,
         );

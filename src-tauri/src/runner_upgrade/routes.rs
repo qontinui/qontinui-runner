@@ -355,7 +355,7 @@ pub async fn gather(
 
 /// This runner's own `/health` body, over loopback.
 pub async fn read_own_health(port: u16) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
+    let client = qontinui_runner_lib::outbound_net::client_builder()
         .timeout(super::probation::HEALTH_READ_TIMEOUT)
         .no_proxy()
         .build()
