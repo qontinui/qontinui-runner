@@ -4343,9 +4343,15 @@ mod console_window_guard {
 /// `-C` names (`git reset --hard`, `worktree remove`, `git config --local`).
 ///
 /// A deliberate exception carries a `git-env-ok: <reason>` marker on the line
-/// or just above it. Today there is exactly one: `bin/qontinui_cli.rs`, a
-/// console tool that acts on the user's OWN shell repo, where the inherited
+/// or just above it. Under `src/` there is exactly one: `bin/qontinui_cli.rs`,
+/// a console tool that acts on the user's OWN shell repo, where the inherited
 /// environment is what the user means.
+///
+/// The build script is its own crate and cannot reach `no_window`, yet its git
+/// spawns stamp the sha `/health` serves, and a cargo build started from a git
+/// hook inherits that hook's `GIT_DIR`. So `build.rs` is read BY NAME and must
+/// hold exactly one marked spawn: `build_script_git`, which scrubs the same
+/// `git_posture` list.
 #[cfg(test)]
 mod raw_git_guard {
     use super::source_scan::{production_lines, rs_files};
@@ -4447,6 +4453,28 @@ mod raw_git_guard {
              `crate::process_helpers::no_window(\"git\")` instead. A deliberate exception \
              carries a `// git-env-ok: <reason>` comment on the line or just above it.",
             violations.join("\n")
+        );
+    }
+
+    /// Production code in `build.rs` spawns git only through its one marked
+    /// `build_script_git`; its `#[cfg(test)]` fixtures are not scanned.
+    /// Read by name, so a build script this guard cannot read fails it rather
+    /// than being skipped.
+    #[test]
+    fn the_build_script_spawns_git_only_through_its_scrubbing_constructor() {
+        let build_rs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let src = std::fs::read_to_string(&build_rs)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", build_rs.display()));
+        let (unmarked, marked) = raw_git_spawns(&src);
+        assert!(
+            unmarked.is_empty(),
+            "raw git spawn(s) in build.rs at line(s) {unmarked:?} inherit a git hook's \
+             GIT_DIR and stamp the hook repository's sha. Build them with \
+             `build_script_git()`."
+        );
+        assert_eq!(
+            marked, 1,
+            "build.rs must carry exactly one marked raw git spawn (build_script_git)"
         );
     }
 

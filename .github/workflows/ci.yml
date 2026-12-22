@@ -784,7 +784,7 @@ jobs:
       # directory symlink that needs symlink privilege on Windows.
       - name: Run frontend-provenance unit tests
         if: runner.os == 'Linux'
-        run: node --test scripts/__tests__/frontend-provenance.test.mjs
+        run: node --test scripts/__tests__/frontend-provenance.test.mjs scripts/__tests__/repo-local-git-env.test.mjs
 
       # `validate-ws-actions.mjs` checks every WS action NAME the runner sends
       # (the `dispatch_app_request*` / `try_ws_dispatch` sites in
