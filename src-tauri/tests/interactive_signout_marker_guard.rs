@@ -270,6 +270,7 @@ fn production_lines(text: &str) -> Vec<String> {
     let mut depth: i32 = 0;
     let mut pending_cfg_test = false;
     let mut first_item_line = false;
+    let mut attr_depth = 0;
     let mut cfg_test_active = false;
     let mut cfg_test_depth: i32 = 0;
 
@@ -283,6 +284,12 @@ fn production_lines(text: &str) -> Vec<String> {
         if !is_comment_line && trimmed.starts_with("#[cfg(test)]") {
             pending_cfg_test = true;
             first_item_line = true;
+            attr_depth = 0;
+        }
+        // Part of an outer attribute, which may span lines, not of the item.
+        let in_attr = pending_cfg_test && (attr_depth > 0 || trimmed.starts_with("#["));
+        if in_attr {
+            attr_depth = source_lex::attr_depth_after(raw, attr_depth);
         }
 
         if !cfg_test_active && !is_comment_line {
@@ -311,17 +318,10 @@ fn production_lines(text: &str) -> Vec<String> {
             // Left pending, it would latch onto the NEXT braced item, which is
             // production code.
             pending_cfg_test = false;
-        } else if pending_cfg_test && !is_comment_line && !trimmed.starts_with("#[") {
-            // The attributed item's FIRST line. A struct field (`x: T,`) is
-            // complete there; a later line's comma is a multi-line signature's.
-            if first_item_line
-                && raw
-                    .split("//")
-                    .next()
-                    .unwrap_or("")
-                    .trim_end()
-                    .ends_with(',')
-            {
+        } else if pending_cfg_test && !in_attr && !is_comment_line && !raw.trim().is_empty() {
+            // The attributed item's FIRST line. A field, variant or match arm is
+            // complete there; a later comma is a multi-line signature's.
+            if first_item_line && source_lex::first_line_ends_at_comma(raw) {
                 pending_cfg_test = false;
             }
             first_item_line = false;
@@ -381,6 +381,29 @@ fn production_after_a_test_only_struct_field_is_still_scanned() {
             "#[cfg(test)]\nfn t(\n    s: &S,\n) {\n    s.clear_interactive_signed_out();\n}\n"
         ),
         "control: a parameter's comma must not end a test fn"
+    );
+    assert!(
+        !sees_clear("#[cfg(test)]\n#[expect(\n    clippy::string_slice,\n    reason = \"r\"\n)]\nfn t(s: &S) {\n    s.clear_interactive_signed_out();\n}\n"),
+        "control: a multi-line attribute must not end a test fn"
+    );
+}
+
+/// The same for a test-only enum variant and a test-only match arm.
+#[test]
+fn production_after_a_test_only_variant_or_arm_is_still_scanned() {
+    let sees_clear = |src: &str| production_lines(src).iter().any(|l| l.contains(CLEAR_CALL));
+    for item in [
+        "    Test,",
+        "    Local(Vec<u8>),",
+        "    #[allow(dead_code)]\n    Test,",
+    ] {
+        let src = format!("enum E {{\n    #[cfg(test)]\n{item}\n}}\n\nfn prod() {{\n    s.clear_interactive_signed_out();\n}}\n");
+        assert!(sees_clear(&src), "`{item}` hid the production fn after it");
+    }
+    let arm = "fn tag(e: E) {\n    match e {\n        #[cfg(test)]\n        E::Test => a(),\n        E::A => {\n            s.clear_interactive_signed_out();\n        }\n    }\n}\n";
+    assert!(
+        sees_clear(arm),
+        "a test-only match arm hid the arm after it"
     );
 }
 

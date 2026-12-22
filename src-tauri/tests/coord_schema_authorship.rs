@@ -149,6 +149,7 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
     let mut cfg_test_depth: i32 = 0;
     let mut pending_cfg_test = false;
     let mut first_item_line = false;
+    let mut attr_depth = 0;
     let mut depth: i32 = 0;
 
     for (i, raw) in lines.iter().enumerate() {
@@ -163,6 +164,12 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
         if stripped.starts_with("#[cfg(test)]") {
             pending_cfg_test = true;
             first_item_line = true;
+            attr_depth = 0;
+        }
+        // Part of an outer attribute, which may span lines, not of the item.
+        let in_attr = pending_cfg_test && (attr_depth > 0 || stripped.starts_with("#["));
+        if in_attr {
+            attr_depth = source_lex::attr_depth_after(line, attr_depth);
         }
 
         let opens = line.matches('{').count() as i32;
@@ -211,17 +218,10 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
             // Left pending, it would latch onto the NEXT braced item, which is
             // production code.
             pending_cfg_test = false;
-        } else if pending_cfg_test && !is_comment(line) && !stripped.starts_with("#[") {
-            // The attributed item's FIRST line. A struct field (`x: T,`) is
-            // complete there; a later line's comma is a multi-line signature's.
-            if first_item_line
-                && line
-                    .split("//")
-                    .next()
-                    .unwrap_or("")
-                    .trim_end()
-                    .ends_with(',')
-            {
+        } else if pending_cfg_test && !in_attr && !is_comment(line) && !line.trim().is_empty() {
+            // The attributed item's FIRST line. A field, variant or match arm is
+            // complete there; a later comma is a multi-line signature's.
+            if first_item_line && source_lex::first_line_ends_at_comma(line) {
                 pending_cfg_test = false;
             }
             first_item_line = false;
@@ -279,6 +279,27 @@ fn production_after_a_test_only_struct_field_is_still_scanned() {
         scan_production_ddl(multiline_fn).is_empty(),
         "control: a parameter's comma must not end a test fn"
     );
+    let attributed = "#[cfg(test)]\n#[expect(\n    clippy::string_slice,\n    reason = \"r\"\n)]\nfn t() {\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}\n";
+    assert!(
+        scan_production_ddl(attributed).is_empty(),
+        "control: a multi-line attribute must not end a test fn"
+    );
+}
+
+/// The same for a test-only enum variant and a test-only match arm.
+#[test]
+fn production_after_a_test_only_variant_or_arm_is_still_scanned() {
+    let sees_ddl = |src: &str| !scan_production_ddl(src).is_empty();
+    for item in [
+        "    Test,",
+        "    Local(Vec<u8>),",
+        "    #[allow(dead_code)]\n    Test,",
+    ] {
+        let src = format!("enum E {{\n    #[cfg(test)]\n{item}\n}}\n\nfn prod() {{\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}}\n");
+        assert!(sees_ddl(&src), "`{item}` hid the production fn after it");
+    }
+    let arm = "fn tag(e: E) {\n    match e {\n        #[cfg(test)]\n        E::Test => a(),\n        E::A => {\n            let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n        }\n    }\n}\n";
+    assert!(sees_ddl(arm), "a test-only match arm hid the arm after it");
 }
 
 fn is_comment(line: &str) -> bool {

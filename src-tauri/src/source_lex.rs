@@ -128,6 +128,36 @@ pub fn inline_test_modules(text: &str) -> Vec<(usize, String)> {
 /// the item it applies to.
 const ITEM_SEARCH_LINES: usize = 64;
 
+/// Does an item whose FIRST line is `line` end on it at a comma — a struct
+/// field, an enum variant, a match arm (a trailing `// …` allowed)? Judged raw
+/// OR comment-stripped, because stripping also cuts at a string's `//`. Skip
+/// attribute lines first ([`attr_depth_after`]): `dead_code,` inside one looks
+/// exactly like a variant.
+pub fn first_line_ends_at_comma(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or("");
+    line.trim_end().ends_with(',') || code.trim_end().ends_with(',')
+}
+
+/// The `[`…`]` depth after `line`, starting from `depth`, ignoring brackets in
+/// string literals. An outer attribute runs from its `#[` line until this is 0.
+///
+/// Limit: a string literal that itself spans lines (`note = "a \` … `b"`) is
+/// not followed, so such an attribute can read as never closing.
+pub fn attr_depth_after(line: &str, depth: i32) -> i32 {
+    let (mut depth, mut in_str, mut escaped) = (depth, false, false);
+    for c in line.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_str => escaped = true,
+            '"' => in_str = !in_str,
+            '[' if !in_str => depth += 1,
+            ']' if !in_str => depth -= 1,
+            _ => {}
+        }
+    }
+    depth.max(0)
+}
+
 /// The text after a test-gating `#[cfg(..)]` at the start of `line`, or `None`.
 /// `#[cfg(test)]` and any `#[cfg(..)]` naming `test` as a word count, except a
 /// negated `not(test)` (which is production code).
@@ -247,7 +277,9 @@ fn inline_mod_name(item: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{inline_test_modules, is_test_only_file};
+    use super::{
+        attr_depth_after, first_line_ends_at_comma, inline_test_modules, is_test_only_file,
+    };
 
     #[test]
     fn the_codemod_header_marks_a_test_only_file() {
@@ -282,6 +314,28 @@ mod tests {
         assert!(!is_test_only_file(
             "/* a /* b */ #![cfg(test)]\n*/\nfn prod() {}\n"
         ));
+    }
+
+    #[test]
+    fn a_comma_ends_an_item_and_an_attribute_ends_at_its_bracket() {
+        for ends in [
+            "    attempts: Arc<AtomicU64>,",
+            "    Test, // only here",
+            "    Self::Test => \"test\",",
+            "    u: \"http://x\",",
+        ] {
+            assert!(first_line_ends_at_comma(ends), "{ends}");
+        }
+        for open in ["fn t(", "mod t;", "    attempts: Vec<"] {
+            assert!(!first_line_ends_at_comma(open), "{open}");
+        }
+
+        assert_eq!(attr_depth_after("#[cfg(test)]", 0), 0);
+        let d = attr_depth_after("#[expect(", 0);
+        assert_eq!(d, 1);
+        assert_eq!(attr_depth_after("    clippy::string_slice,", d), 1);
+        assert_eq!(attr_depth_after("    reason = \"a ] \\\" ]\"", d), 1);
+        assert_eq!(attr_depth_after(")]", d), 0);
     }
 
     #[test]

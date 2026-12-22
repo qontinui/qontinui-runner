@@ -190,7 +190,13 @@ pub(crate) fn test_spans(lines: &[&str]) -> Vec<(usize, usize)> {
         // leaves in the parent — has no span here; searching past it would
         // latch onto the next PRODUCTION `mod … {`.
         let Some(open) = (i + 1..(i + 8).min(lines.len()))
-            .find(|&j| code_part(lines[j]).contains('{') || code_part(lines[j]).ends_with(';'))
+            .find(|&j| {
+                // Raw OR comment-stripped: stripping also cuts at a string's
+                // `//` (`const U: &str = "http://x";`).
+                code_part(lines[j]).contains('{')
+                    || lines[j].trim_end().ends_with(';')
+                    || code_part(lines[j]).ends_with(';')
+            })
             .filter(|&j| lines[j].contains("mod ") && code_part(lines[j]).contains('{'))
         else {
             continue;
@@ -1424,6 +1430,16 @@ fn production_after_an_out_of_line_test_mod_is_still_scanned() {
         scan_sites(&sources, &BTreeMap::new()).len(),
         1,
         "a commented `mod tests;` hid the production module after it"
+    );
+
+    // Nor does a `//` inside a braceless item's string.
+    let url = sources["door.rs"].replace("mod tests; // moved {", "const U: &str = \"http://x\";");
+    assert!(url.contains("http://x"));
+    sources.insert("door.rs".to_string(), url);
+    assert_eq!(
+        scan_sites(&sources, &BTreeMap::new()).len(),
+        1,
+        "a URL constant hid the production module after it"
     );
 }
 
