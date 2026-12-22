@@ -2491,28 +2491,14 @@ impl SessionRegistry {
     /// (`runner_close_sites.txt`) classes every production caller of
     /// `close_by_id(`, and no other path reaches the transport.
     pub fn close_by_id(&self, id: Uuid) -> Result<(), SessionError> {
-        // Phase 4 (2026-07-15-vscode-coord-git-credential-prompt) — tear
-        // down the per-session git credential material (repo-local
-        // credential.helper unset + token config file removal, which is
-        // also the refresh loop's exit signal). This runs FIRST,
-        // unconditionally: cleanup is idempotent and must happen even on a
-        // double-close or an already-removed session. This is the single
-        // narrowest funnel — every production teardown path (terminal_close,
-        // the PTY exit watchers, session_close) reaches it; the test-only
-        // `SessionHandle::close` does too. The id here is the coord
-        // session UUID, the same value the install sites stringify
-        // (`sid.to_string()` in commands/terminal.rs + productivity.rs),
-        // so `id.to_string()` reproduces the exact registry key.
-        crate::credential_helper::cleanup_credential_helper(&id.to_string());
-
         // Snapshot the transport handle + transport ref under the lock,
         // then drop the lock before calling transport.close (which may
         // block on subprocess teardown).
-        let (transport, handle, payload) = {
+        let snapshot = (|| {
             let mut sessions = self.sessions.lock().expect("session registry poisoned");
             let rec = sessions.get_mut(&id).ok_or(SessionError::NotFound(id))?;
             if matches!(rec.state, SessionState::Closed) {
-                return Ok(()); // idempotent
+                return Ok(None); // idempotent
             }
             rec.state = SessionState::Closed;
             rec.closed_at = Some(chrono::Utc::now());
@@ -2533,7 +2519,28 @@ impl SessionRegistry {
             // can drop the lock before close (close may take a while).
             let transport = Arc::clone(&rec.transport);
             let handle = clone_transport_handle(&rec.transport_handle);
-            (transport, handle, payload)
+            Ok(Some((transport, handle, payload)))
+        })();
+
+        // Phase 4 (2026-07-15-vscode-coord-git-credential-prompt) — tear
+        // down the per-session git credential material (repo-local
+        // credential.helper unset + token config file removal, which is
+        // also the refresh loop's exit signal). This runs
+        // unconditionally, cleanup is idempotent and must happen even on a
+        // double-close or an already-removed session. This is the single
+        // narrowest funnel — every production teardown path (terminal_close,
+        // the PTY exit watchers, session_close) reaches it; the test-only
+        // `SessionHandle::close` does too. The id here is the coord
+        // session UUID, the same value the install sites stringify
+        // (`sid.to_string()` in commands/terminal.rs + productivity.rs),
+        // so `id.to_string()` reproduces the exact registry key.
+        // It runs AFTER the record is marked Closed, so an install that
+        // finishes late (`coord_wiring::spawn_tenant_redecision`) either sees
+        // Closed and cleans up itself, or is cleaned up here.
+        crate::credential_helper::cleanup_credential_helper(&id.to_string());
+
+        let Some((transport, handle, payload)) = snapshot? else {
+            return Ok(());
         };
 
         let close_result = transport.close(&handle);
