@@ -41,7 +41,7 @@ export function AccountUsageCard() {
     };
   }, []);
 
-  const valid = accounts.filter((a) => !a.error);
+  const valid = accounts.filter((a) => !a.error && !a.weekly_unread);
   if (valid.length === 0 && !loading) return null;
 
   return (

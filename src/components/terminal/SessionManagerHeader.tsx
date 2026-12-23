@@ -207,7 +207,8 @@ export function SessionManagerHeader({
               const match = last.match(/^\.claude-(.+)$/);
               return match ? match[1] : "default";
             })();
-            const pct = a.utilization != null ? Math.round(a.utilization * 100) : null;
+            const pct =
+              !a.weekly_unread && a.utilization != null ? Math.round(a.utilization * 100) : null;
             const color = getAccountColor(label);
             return (
               <div

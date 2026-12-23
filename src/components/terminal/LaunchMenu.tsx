@@ -214,7 +214,10 @@ function CountButtons({
   );
 }
 
-function UtilizationBar({ utilization }: { utilization: number }) {
+function UtilizationBar({ utilization }: { utilization: number | null }) {
+  if (utilization === null) {
+    return <span className="text-[10px] font-mono text-[#565f89] shrink-0">unknown</span>;
+  }
   const pct = Math.round((utilization ?? 0) * 100);
   const color = pct >= 80 ? "#f7768e" : pct >= 50 ? "#e0af68" : "#9ece6a";
 
@@ -796,7 +799,10 @@ export function LaunchMenu({
                   Best Available
                   <span className="ml-1.5 text-[10px] text-[#565f89]">
                     ({extractLabel(bestAccount.config_dir)}{" "}
-                    {Math.round(bestAccount.utilization * 100)}%)
+                    {bestAccount.weekly_unread
+                      ? "unknown"
+                      : `${Math.round(bestAccount.utilization * 100)}%`}
+                    )
                   </span>
                 </span>
               </button>
@@ -847,7 +853,7 @@ export function LaunchMenu({
                     <span className="ml-1.5 text-[10px] text-[#565f89] font-mono">{cmd}</span>
                   )}
                 </span>
-                <UtilizationBar utilization={account.utilization} />
+                <UtilizationBar utilization={account.weekly_unread ? null : account.utilization} />
               </button>
             );
           })}

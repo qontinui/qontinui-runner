@@ -12,7 +12,7 @@
  * `onClick` calls).
  */
 
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -65,7 +65,10 @@ function queryBar(query: string, over: Partial<SessionQueryBarProps> = {}): Sess
   };
 }
 
-function render(bar: SessionQueryBarProps): string {
+function render(
+  bar: SessionQueryBarProps,
+  accountUsage: ComponentProps<typeof SessionManagerHeader>["accountUsage"] = [],
+): string {
   const activityCounts = Object.fromEntries(SESSION_ACTIVITIES.map((a) => [a, 0])) as Record<
     SessionActivity,
     number
@@ -79,7 +82,7 @@ function render(bar: SessionQueryBarProps): string {
       onGroupByChange={() => {}}
       sortBy="recent"
       onSortByChange={() => {}}
-      accountUsage={[]}
+      accountUsage={accountUsage}
       onRefresh={() => {}}
       activityCounts={activityCounts}
       totalCount={4}
@@ -164,6 +167,19 @@ describe("SessionManagerHeader — the query bar is mounted", () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain('data-code="unknown-field"');
     expect(html).toContain("nothing is filtered until this is fixed");
+  });
+
+  it("shows no percentage for an account whose weekly usage was not read", () => {
+    const row = {
+      config_dir: "/x/.claude-gmail",
+      label: "gmail",
+      utilization: 1,
+      weekly_unread: true,
+    } as ComponentProps<typeof SessionManagerHeader>["accountUsage"][number];
+    const html = render(queryBar(""), [row]);
+    expect(html).toContain('data-account="gmail"');
+    expect(html).not.toContain("data-utilization");
+    expect(html).not.toContain("100%");
   });
 
   it("shows how many rows the filter shows and how many it could not evaluate", () => {
