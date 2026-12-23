@@ -106,19 +106,21 @@
 //!
 //! ## Hazard 1: the grace window is WALL-CLOCK
 //!
-//! Every clock the verdict folds is wall-clock: the sideband's `set_at_ms`, the
-//! grid tracker's `observed_at_ms` (`chrono::Utc::now()` at
-//! `terminal/session.rs`), coord's `finished_at`, and `eligibility`'s own
-//! `now_ms`. A forward step of ≥ grace — an NTP correction, a laptop resume —
-//! therefore promotes a pane to `Eligible` without it having been idle that
-//! long; a backward step freezes the tracker. Phase 1 could tolerate this
-//! because it only reported.
+//! Every clock the verdict folds is wall-clock: the transcript's last message
+//! time (stamped by Claude Code, another process), the sideband's
+//! `set_at_ms`, the screen-quiet floor's `observed_at_ms`
+//! (`chrono::Utc::now()` in `TerminalSession::observe_screen_quiet`), coord's
+//! `finished_at`, and `eligibility`'s own `now_ms`. A forward step of ≥ grace
+//! — an NTP correction, a laptop resume — therefore inflates every one of
+//! those ages at once and promotes a pane to `Eligible` without it having been
+//! idle that long; a backward step freezes the floor. Phase 1 could tolerate
+//! this because it only reported.
 //!
 //! **Chosen: DETECT AND REJECT, not a monotonic interval.** A monotonic grace
 //! interval is not available here, because two of the three clocks the window
 //! is built from are not ours to convert — coord's `finished_at` arrives as a
-//! wall-clock instant over the wire, and a pane's idle window is carried across
-//! observations as wall-clock millis. Re-basing them on `Instant` would mean
+//! wall-clock instant over the wire, and a pane's screen-quiet floor is carried
+//! across observations as wall-clock millis. Re-basing them on `Instant` would mean
 //! re-deriving instants we never measured. So the executor measures the SKEW
 //! instead ([`ClockJumpGuard`]): each tick it compares the monotonic elapsed
 //! time against the wall-clock delta, and a disagreement past
@@ -405,15 +407,20 @@ impl ClockJumpGuard {
     /// other than the shipped [`CLOCK_SKEW_TOLERANCE`].
     ///
     /// The FIRST call establishes the reference and is trustworthy, for two
-    /// separate reasons — one per clock the window is built from:
+    /// separate reasons:
     ///
-    /// * the grid-idle window is carried on a per-`TerminalSession`
-    ///   `GridIdleTracker`, and this process created every `TerminalSession` it
-    ///   can see, so that window cannot predate the process;
-    /// * coord's `finished_at` DOES routinely predate the process, arriving
-    ///   over the wire — but it only ever `.max()`es `since_ms` in
-    ///   `wind_down::eligibility`, so it can move a session towards `NotYet`
-    ///   and never towards `Eligible`. A stale one cannot authorise a close.
+    /// * the window's FLOOR is the screen-quiet time carried on a
+    ///   per-`TerminalSession` `ScreenQuietTracker`, which starts at that
+    ///   tracker's first observation; this process created every
+    ///   `TerminalSession` it can see (a handoff-adopted pane included), so the
+    ///   window cannot predate the process — a full grace must pass under this
+    ///   process's own clock before anything is eligible;
+    /// * every other clock — the transcript's last message, coord's
+    ///   `finished_at`, the sideband report — DOES routinely predate the
+    ///   process, but each only `.max()`es `since_ms` in
+    ///   `wind_down::eligibility` above that floor, so it can move a session
+    ///   towards `NotYet` and never towards `Eligible`. A stale one cannot
+    ///   authorise a close.
     ///
     /// Both of those need the guard to live for the PROCESS ([`clock_guard`]),
     /// not for one run of the loop: a per-run guard would drop a live
@@ -753,10 +760,13 @@ async fn tick_once(state: &mut ExecutorState) {
 
 /// PURE: which `(claude_session_id, terminal_id)` pairs a pass may close.
 ///
-/// Three filters, each load-bearing:
+/// Four filters, each load-bearing:
 /// * the verdict must be exactly `Eligible` — `NotYet`, `Ineligible` and
 ///   `Unknown` are all refusals, and a process with NO verdict at all (a nested
 ///   subagent) is not a candidate either;
+/// * the pane's screen must not veto idle: `/exit` is typed only past that same
+///   check, so such a close is always refused, and panes that keep their veto
+///   would otherwise take the tick's whole budget on every tick;
 /// * the process must resolve to a pane, because `graceful_exit` targets a pane;
 /// * ONE candidate per pane, since two top-level `claude` processes attributed
 ///   to the same terminal would spend two of the tick's budget slots on one
@@ -777,7 +787,7 @@ pub fn select_candidates(
         if !proc
             .wind_down
             .as_ref()
-            .is_some_and(wind_down::WindDownView::is_eligible)
+            .is_some_and(|view| view.is_eligible() && !view.screen_vetoes_exit)
         {
             continue;
         }
@@ -1071,7 +1081,14 @@ async fn wind_down_once(app: &tauri::AppHandle, grace: Duration, share: DrainSha
         return;
     }
 
-    let fresh = wind_down_observer::fresh_pass(app, grace).await;
+    let fresh = wind_down_observer::fresh_pass(
+        app,
+        grace,
+        crate::session::claude_activity::RecordDepth::WindDown,
+        wind_down_observer::RecordReadLane::Executor,
+        None,
+    )
+    .await;
     let Some(pass) = fresh.pass.as_ref() else {
         debug!(
             unknowns = ?fresh.unknowns,
@@ -1100,6 +1117,20 @@ async fn wind_down_once(app: &tauri::AppHandle, grace: Duration, share: DrainSha
         .try_state::<Arc<SessionLifecycleStore>>()
         .map(|s| s.inner().clone());
 
+    let screen_held = pass
+        .report
+        .terminal_hosted
+        .iter()
+        .filter_map(|proc| proc.wind_down.as_ref())
+        .filter(|view| view.is_eligible() && view.screen_vetoes_exit)
+        .count();
+    if screen_held > 0 {
+        debug!(
+            screen_held,
+            "wind_down_executor: eligible sessions not attempted — their screens do not read \
+             idle, so `/exit` would be refused (see windDown.idleEvidence)"
+        );
+    }
     let mut candidates = select_candidates(&pass.report.terminal_hosted, &fresh.observed);
     candidates.retain(|(session_id, _)| !share.skip.contains(session_id));
     candidates.truncate(share.budget);
@@ -1591,7 +1622,14 @@ impl FinishedCloseWorld for LiveFinishedCloseWorld<'_> {
     }
 
     async fn census(&self) -> Option<LiveCensus> {
-        let fresh = wind_down_observer::fresh_pass(self.app, self.grace).await;
+        let fresh = wind_down_observer::fresh_pass(
+            self.app,
+            self.grace,
+            crate::session::claude_activity::RecordDepth::WindDown,
+            wind_down_observer::RecordReadLane::Executor,
+            None,
+        )
+        .await;
         // Incomplete — no table, or a process the session registry could not
         // settle — is no census: the arm closes nothing on it.
         if !fresh.unknowns.is_empty() {
@@ -1820,7 +1858,10 @@ pub(crate) enum CloseNowResult {
     /// stopped the close: its custody, its obligations, the close guard, the
     /// arm's switch, or the graceful exit itself.
     NotClosed,
-    /// The census found no finished session idle past its grace in this pane.
+    /// The census found no closable candidate in this pane: no finished
+    /// session idle past its grace, or one whose screen the turn-complete
+    /// heuristic still reads busy — `/restart-readiness`
+    /// `windDown.idleEvidence` then names the clause.
     NotACandidate,
     /// No census ran. `reason` is the arm's (`off`, `clock_untrusted`,
     /// `no_open_terminal_record`), or `drain_unknown` / `executor_disabled`
@@ -3512,6 +3553,8 @@ mod tests {
                 since: None,
                 until: None,
                 reason: None,
+                idle_evidence: None,
+                screen_vetoes_exit: false,
                 kind: SessionKind::Terminal,
                 custody: None,
                 obligations: None,
@@ -3556,6 +3599,36 @@ mod tests {
         );
     }
 
+    /// Panes whose screen vetoes idle can never be exited, so they must not
+    /// take the close slots of the ones behind them.
+    #[test]
+    fn panes_whose_screen_vetoes_the_exit_take_no_close_slot() {
+        let names: Vec<(String, String)> = (0..=MAX_CLOSES_PER_TICK)
+            .map(|i| (format!("s{i}"), format!("t{i}")))
+            .collect();
+        let pairs: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(s, t)| (s.as_str(), t.as_str()))
+            .collect();
+        let observed = observed_with(&pairs);
+        let processes: Vec<LiveClaudeProcess> = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (s, _))| {
+                let pid = u32::try_from(i).unwrap() + 1;
+                let mut proc = candidate_proc(pid, Some(s), Some("eligible"), false);
+                if let Some(view) = proc.wind_down.as_mut() {
+                    view.screen_vetoes_exit = i < MAX_CLOSES_PER_TICK;
+                }
+                proc
+            })
+            .collect();
+        assert_eq!(
+            select_candidates(&processes, &observed),
+            vec![names[MAX_CLOSES_PER_TICK].clone()]
+        );
+    }
+
     /// S-A: the per-close re-check, as a property rather than a code shape.
     /// Deleting the re-check or weakening it to an index no batch reaches is
     /// what this catches — both are green across every other test.
@@ -3566,6 +3639,8 @@ mod tests {
             since: Some(1),
             until: None,
             reason: None,
+            idle_evidence: None,
+            screen_vetoes_exit: false,
             kind: SessionKind::Terminal,
             custody: None,
             obligations: None,
@@ -3577,6 +3652,8 @@ mod tests {
             since: Some(1),
             until: Some(2),
             reason: None,
+            idle_evidence: None,
+            screen_vetoes_exit: false,
             kind: SessionKind::Terminal,
             custody: None,
             obligations: None,
@@ -3798,6 +3875,8 @@ mod tests {
             since: Some(1),
             until: None,
             reason: None,
+            idle_evidence: None,
+            screen_vetoes_exit: false,
             kind: SessionKind::Terminal,
             custody: None,
             obligations: None,
@@ -5272,9 +5351,17 @@ mod tests {
     // the verdict a candidate must carry before `graceful_exit` is called.
 
     use qontinui_runner_lib::wind_down::{
-        eligibility, Eligibility, EligibilityInputs, GridIdle, IneligibleReason, Sideband,
-        SidebandState, WorkStatus,
+        eligibility, Eligibility, EligibilityInputs, GridIdle, IneligibleReason, PromptScreen,
+        RecordStatus, SessionRecord, Sideband, SidebandState, WorkStatus,
     };
+
+    /// Claude Code's record says `idle`, last message at `at_ms`.
+    fn idle_record(at_ms: i64) -> SessionRecord {
+        SessionRecord {
+            status: RecordStatus::Idle,
+            last_message_ms: Some(at_ms),
+        }
+    }
 
     const GRACE: Duration = Duration::from_secs(600);
     const GRACE_MS: i64 = 600_000;
@@ -5296,6 +5383,10 @@ mod tests {
             grid: GridIdle::Idle {
                 since_ms: idle_since,
             },
+            prompt: PromptScreen::Ready,
+            screen_quiet_since_ms: Some(idle_since),
+            last_input_at_ms: None,
+            record: idle_record(idle_since),
             has_live_children: Some(false),
             finished_at_ms: None,
             grace: GRACE,
@@ -5344,6 +5435,10 @@ mod tests {
                 work_status,
                 sideband: Sideband::NeverReported,
                 grid: GridIdle::Idle { since_ms: 0 },
+                prompt: PromptScreen::Ready,
+                screen_quiet_since_ms: Some(0),
+                last_input_at_ms: None,
+                record: idle_record(0),
                 has_live_children: Some(false),
                 finished_at_ms: None,
                 grace: GRACE,
@@ -5360,6 +5455,10 @@ mod tests {
                 work_status: WorkStatus::Unknown,
                 sideband: Sideband::NeverReported,
                 grid: GridIdle::Idle { since_ms: 0 },
+                prompt: PromptScreen::Ready,
+                screen_quiet_since_ms: Some(0),
+                last_input_at_ms: None,
+                record: idle_record(0),
                 has_live_children: Some(false),
                 finished_at_ms: None,
                 grace: GRACE,
@@ -5386,6 +5485,10 @@ mod tests {
             work_status: WorkStatus::Finished,
             sideband: Sideband::NeverReported,
             grid: GridIdle::Idle { since_ms: 0 },
+            prompt: PromptScreen::Ready,
+            screen_quiet_since_ms: Some(0),
+            last_input_at_ms: None,
+            record: idle_record(0),
             has_live_children: Some(false),
             finished_at_ms: None,
             grace: GRACE,
@@ -5398,6 +5501,7 @@ mod tests {
         proc.wind_down = Some(wind_down::WindDownView::from_verdict(
             &eligibility(inputs, now_ms),
             inputs.kind,
+            inputs.grid,
         ));
         proc
     }
@@ -5423,6 +5527,8 @@ mod tests {
             since: Some(1),
             until: None,
             reason: None,
+            idle_evidence: None,
+            screen_vetoes_exit: false,
             kind: SessionKind::Looping,
             custody: None,
             obligations: None,
@@ -5507,10 +5613,71 @@ mod tests {
                 },
                 past_grace,
             ),
+            // Since plan
+            // 2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner
+            // (D3) Claude Code's own record, not the grid heuristic, says
+            // whether the session is working; the screen only vetoes.
             (
-                "busy grid",
+                "record busy",
                 EligibilityInputs {
-                    grid: GridIdle::Busy,
+                    record: SessionRecord {
+                        status: RecordStatus::Busy,
+                        last_message_ms: Some(0),
+                    },
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
+            (
+                "record waiting",
+                EligibilityInputs {
+                    record: SessionRecord {
+                        status: RecordStatus::Waiting,
+                        last_message_ms: Some(0),
+                    },
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
+            (
+                "record shell",
+                EligibilityInputs {
+                    record: SessionRecord {
+                        status: RecordStatus::Shell,
+                        last_message_ms: Some(0),
+                    },
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
+            (
+                "record unknown",
+                EligibilityInputs {
+                    record: SessionRecord::UNKNOWN,
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
+            (
+                "draft or dialog on screen",
+                EligibilityInputs {
+                    prompt: PromptScreen::NotReady,
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
+            (
+                "screen changed inside grace",
+                EligibilityInputs {
+                    screen_quiet_since_ms: Some(1),
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
+            (
+                "input written inside grace",
+                EligibilityInputs {
+                    last_input_at_ms: Some(1),
                     ..finished_idle()
                 },
                 past_grace,

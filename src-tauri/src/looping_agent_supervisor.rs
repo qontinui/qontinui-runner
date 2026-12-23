@@ -1413,11 +1413,16 @@ async fn supervise_one(
         }
         Action::Nudge => {
             let Some((tid, session)) = &live else { return };
-            match session.submit_prompt(
-                &playbook::nudge_prompt(&rec.def.journal_path),
-                crate::terminal::session::PtyWriteCaller::LoopingAgentNudge,
-            ) {
-                Ok(_) => {
+            match submit_nudge(session, &playbook::nudge_prompt(&rec.def.journal_path)) {
+                Ok(()) => {
+                    // The hold, if any, is over: the next one is news again.
+                    if let Some(holds) = LAST_NUDGE_HOLD
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        holds.remove(&rec.def.id);
+                    }
                     info!(
                         agent = %rec.def.id,
                         terminal = %tid,
@@ -1434,7 +1439,18 @@ async fn supervise_one(
                         rt.last_cycle_started_at_ms = Some(now_ms);
                     });
                 }
-                Err(e) => warn!(
+                Err(NudgeError::InputNotReady(why)) => {
+                    if nudge_hold_is_news(&LAST_NUDGE_HOLD, &rec.def.id, &why, now_ms) {
+                        warn!(
+                            agent = %rec.def.id,
+                            terminal = %tid,
+                            reason = %why,
+                            "looping_agent_supervisor: nudge held — the input area is not an \
+                             empty prompt (retried every tick; logged when the reason changes)"
+                        );
+                    }
+                }
+                Err(NudgeError::Submit(e)) => warn!(
                     agent = %rec.def.id,
                     terminal = %tid,
                     error = %e,
@@ -3393,6 +3409,151 @@ mod nudge_and_exit_tests {
         // No spawn recorded (adopted tab) or no exit instant: not evidence.
         assert!(!exited_within_grace(None, Some(10_600), 90));
         assert!(!exited_within_grace(Some(10_000), None, 90));
+    }
+}
+
+/// Why a nudge was not typed.
+#[derive(Debug, PartialEq, Eq)]
+enum NudgeError {
+    /// The input area is not an empty prompt: a dialog, a draft, or no prompt.
+    InputNotReady(String),
+    /// The paste itself failed.
+    Submit(String),
+}
+
+/// The last nudge hold logged per agent: its reason, and when.
+#[allow(clippy::type_complexity)]
+static LAST_NUDGE_HOLD: Mutex<Option<HashMap<String, (String, i64)>>> = Mutex::new(None);
+
+/// Whether a held nudge is worth a log line: its reason changed, or
+/// [`STUCK_IDLE_WARN_EVERY_MS`] passed since the last line. The tick retries
+/// every few seconds and an unattended screen does not change.
+#[allow(clippy::type_complexity)]
+fn nudge_hold_is_news(
+    memo: &Mutex<Option<HashMap<String, (String, i64)>>>,
+    agent_id: &str,
+    why: &str,
+    now_ms: i64,
+) -> bool {
+    let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let known = map.get(agent_id).is_some_and(|(last, at)| {
+        // A wall clock stepped backwards re-arms rather than silencing.
+        last == why && now_ms >= *at && now_ms - *at < STUCK_IDLE_WARN_EVERY_MS
+    });
+    if !known {
+        map.insert(agent_id.to_string(), (why.to_string(), now_ms));
+    }
+    !known
+}
+
+/// Type the next-cycle nudge into `session` — but only after
+/// [`crate::terminal::graceful_exit::nudge_prompt_ready`] passes on the
+/// screen read IMMEDIATELY before the write. The tick's verdict is not enough on its own:
+/// `snapshot_looks_idle` has no draft or dialog check, and the tick's
+/// [`nudge_safe_idle`] adds a dialog check but no draft check, over a screen
+/// read earlier in the tick. So an unsent draft under a completed-turn line
+/// reads nudge-safe there — and the nudge's paste would be appended to it and
+/// submitted, or its Enter would select a dialog's first choice.
+fn submit_nudge(
+    session: &crate::terminal::session::TerminalSession,
+    prompt: &str,
+) -> Result<(), NudgeError> {
+    crate::terminal::graceful_exit::nudge_prompt_ready(&session.grid_screen())
+        .map_err(NudgeError::InputNotReady)?;
+    session
+        .submit_prompt(
+            prompt,
+            crate::terminal::session::PtyWriteCaller::LoopingAgentNudge,
+        )
+        .map(|_| ())
+        .map_err(NudgeError::Submit)
+}
+
+/// Review M-1 of plan
+/// `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`:
+/// once a completed-turn line stopped reading busy, a stopped looping agent at
+/// a permission dialog read idle, and the nudge's Enter would have answered
+/// it. Screens SYNTHESIZED (Claude Code 2.1.309 shapes).
+#[cfg(test)]
+mod nudge_gate_tests {
+    use super::*;
+
+    fn pane(
+        frame: &str,
+    ) -> (
+        crate::terminal::session::TerminalSession,
+        Arc<Mutex<Vec<u8>>>,
+    ) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let session = crate::terminal::session::tests::make_live_test_session(buf.clone());
+        {
+            let grid = session.grid();
+            let mut g = grid.lock().unwrap();
+            g.feed(&mut vte::Parser::new(), frame.as_bytes());
+        }
+        (session, buf)
+    }
+
+    const TURN: &str = "\u{273b} Cooked for 5m 33s \u{b7} done 8:55 PM\r\n";
+
+    #[test]
+    fn a_nudge_is_never_typed_into_a_dialog_or_a_draft() {
+        // A dialog whose options sit directly under the completed-turn line:
+        // the one dialog shape the turn-complete predicate reads idle.
+        let dialog = format!("{TURN}\r\n \u{276f} 1. Yes\r\n   2. No\x1b[3;4H");
+        let draft = format!("{TURN}\u{276f} draft text not sent");
+        for frame in [dialog, draft] {
+            let (session, buf) = pane(&frame);
+            let (lines, cursor) = session.grid_text();
+            assert!(
+                snapshot_looks_idle(&lines, cursor),
+                "the fixture must read idle to the tick, or it pins nothing: {lines:?}"
+            );
+            assert!(matches!(
+                submit_nudge(&session, "next cycle"),
+                Err(NudgeError::InputNotReady(_))
+            ));
+            assert!(buf.lock().unwrap().is_empty(), "nothing may reach the pty");
+        }
+    }
+
+    /// Claude Code leaves a DIM suggestion in an idle pane until someone
+    /// types; holding the nudge on it would stop the agent for good. The same
+    /// text painted normal is a draft.
+    #[test]
+    fn a_dim_suggestion_is_nudged_through_and_a_typed_draft_is_not() {
+        let at_input_start = "\x1b[2;3H";
+        let ghost = format!("{TURN}\u{276f} \x1b[2mrun the tests\x1b[0m{at_input_start}");
+        let (session, buf) = pane(&ghost);
+        assert_eq!(submit_nudge(&session, "next cycle"), Ok(()));
+        assert!(!buf.lock().unwrap().is_empty());
+
+        let typed = format!("{TURN}\u{276f} run the tests{at_input_start}");
+        let (session, buf) = pane(&typed);
+        assert!(matches!(
+            submit_nudge(&session, "next cycle"),
+            Err(NudgeError::InputNotReady(_))
+        ));
+        assert!(buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_nudge_hold_is_logged_on_change_and_then_at_the_stuck_interval() {
+        let memo = Mutex::new(None);
+        let news = |why: &str, now| nudge_hold_is_news(&memo, "a", why, now);
+        assert!(news("draft", 1_000));
+        assert!(!news("draft", 6_000));
+        assert!(news("dialog", 11_000));
+        assert!(!news("dialog", 16_000));
+        assert!(news("dialog", 11_000 + STUCK_IDLE_WARN_EVERY_MS));
+    }
+
+    #[test]
+    fn an_empty_prompt_under_a_completed_turn_is_nudged() {
+        let (session, buf) = pane(&format!("{TURN}\u{276f} "));
+        assert_eq!(submit_nudge(&session, "next cycle"), Ok(()));
+        assert!(!buf.lock().unwrap().is_empty());
     }
 }
 

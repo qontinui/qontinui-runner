@@ -30,6 +30,8 @@ pub mod holder_boot_sweep;
 pub mod holder_census;
 pub mod holder_relaunch; // Tier 2: a lost PTY holder's session handed to the restore for a `--resume` relaunch (plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions, Phase 6)
 #[cfg(test)]
+mod idle_census; // #[ignore]d replay census for the turn-complete recognizer
+#[cfg(test)]
 mod idle_chrome_replay;
 pub mod input_funnel; // The pane's input funnel exposed: draft state + writer-tagged input history (plan 2026-10-28-one-session-lifecycle-authority, Phase 80)
 pub mod interceptor;
