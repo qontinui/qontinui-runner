@@ -656,17 +656,65 @@ pub fn debug_block_workers_from_env(handle: &tokio::runtime::Handle, workers: us
                 workers,
                 "runtime_lag: {DEBUG_BLOCK_APP_WORKERS_ENV} — parking every app-rt worker"
             );
-            // A barrier of `workers` parties: no task starts sleeping until
-            // every one holds a distinct worker, so EVERY worker is parked.
-            let barrier = Arc::new(std::sync::Barrier::new(workers.max(1)));
-            for _ in 0..workers.max(1) {
-                let b = barrier.clone();
-                handle.spawn(async move {
-                    b.wait();
-                    std::thread::sleep(Duration::from_secs(secs));
-                });
+            if !park_every_worker(&handle, workers, Duration::from_secs(secs)) {
+                tracing::warn!(
+                    workers,
+                    "runtime_lag: {DEBUG_BLOCK_APP_WORKERS_ENV} — could not hold every app-rt \
+                     worker; nothing is parked"
+                );
             }
         });
+}
+
+/// How long [`park_every_worker`] tries to hold every worker before it gives up.
+#[cfg(any(test, feature = "debug-hooks"))]
+const PARK_PICKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Park all `workers` of a runtime for `park`, starting once every one is held.
+/// Call it from an OS thread, never from a worker of that runtime. `false`
+/// means not every worker was held in time; the held ones were let go.
+///
+/// Each parking task holds its worker, so `workers` tasks entered means every
+/// worker is held. Spawning them is not enough: tokio can leave the last one
+/// queued with no worker woken to run it, so an empty task is spawned on each
+/// poll to wake the idle worker.
+#[cfg(any(test, feature = "debug-hooks"))]
+fn park_every_worker(handle: &tokio::runtime::Handle, workers: usize, park: Duration) -> bool {
+    use std::sync::atomic::AtomicUsize;
+    const POLL: Duration = Duration::from_millis(5);
+
+    let workers = workers.max(1);
+    let entered = Arc::new(AtomicUsize::new(0));
+    // Set once: `true` = every worker is held, start the park; `false` = give up.
+    let verdict: Arc<OnceLock<bool>> = Arc::new(OnceLock::new());
+    for _ in 0..workers {
+        let (entered, verdict) = (entered.clone(), verdict.clone());
+        handle.spawn(async move {
+            entered.fetch_add(1, Ordering::SeqCst);
+            let held = loop {
+                if let Some(held) = verdict.get() {
+                    break *held;
+                }
+                std::thread::sleep(POLL);
+            };
+            if held {
+                std::thread::sleep(park);
+            }
+        });
+    }
+    let deadline = Instant::now() + PARK_PICKUP_TIMEOUT;
+    let held = loop {
+        if entered.load(Ordering::SeqCst) == workers {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        handle.spawn(async {});
+        std::thread::sleep(POLL);
+    };
+    let _ = verdict.set(held);
+    held
 }
 
 /// The no-op twin: without the `debug-hooks` feature there is no switch.
@@ -783,6 +831,29 @@ mod tests {
         parked_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the only worker must pick up the parking task");
+    }
+
+    /// The debug hook's park holds EVERY worker of a multi-worker runtime: a
+    /// task spawned during the park cannot run until the park ends.
+    #[test]
+    fn park_every_worker_holds_a_multi_worker_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let park = Duration::from_millis(500);
+        // Taken BEFORE the park, so the park ends no earlier than this.
+        let park_floor = Instant::now() + park;
+        assert!(park_every_worker(rt.handle(), 4, park));
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<Instant>();
+        rt.spawn(async move {
+            let _ = ran_tx.send(Instant::now());
+        });
+        let ran_at = ran_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the runtime must recover after the park");
+        assert!(ran_at >= park_floor, "a worker was free during the park");
     }
 
     /// Watch `probe` for `window`; the instant a starvation episode was first
