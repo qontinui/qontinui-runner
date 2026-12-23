@@ -905,8 +905,8 @@ pub fn terminal_holder_states(
 /// a tab carries any id). Only confirmed rows are real, correctly-identified
 /// sessions worth lighting up session-scoped UI for.
 ///
-/// `heldRelaunchesByTerminal` names the DEAD terminals the lost-holder
-/// relaunch path owns ([`crate::terminal::holder_relaunch::held_panes`]). A
+/// `heldRelaunchesByTerminal` names the terminals, dead or about to read dead,
+/// that the lost-holder relaunch path owns ([`crate::terminal::holder_relaunch::held_panes`]). A
 /// restore closes a page's dead panes, and closing one of these would cancel
 /// its relaunch or drop its not-relaunched banner.
 #[tauri::command]
@@ -915,7 +915,9 @@ pub fn terminal_list(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
 ) -> Result<CommandResponse, String> {
     // The shared join: each terminal with its spawn name and its CONFIRMED
-    // open record. With no store managed, no terminal has a session id.
+    // open record. With no store managed, no terminal has a session id. Read
+    // BEFORE the holds below: a lost pane with a session to relaunch is held
+    // before it reads dead, so this order never answers it as dead and unheld.
     let store = app.try_state::<Arc<SessionLifecycleStore>>();
     let joined = crate::terminal::layout::join_terminals(
         terminal_manager.list(),

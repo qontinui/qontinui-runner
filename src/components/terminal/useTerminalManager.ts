@@ -113,7 +113,8 @@ export type RelaunchWithheldReason =
   | "restore-declined";
 
 /**
- * A DEAD terminal the runner's lost-holder relaunch path owns (Rust
+ * A terminal, dead or about to read dead, that the runner's lost-holder
+ * relaunch path owns (Rust
  * `holder_relaunch::HeldPane`, `terminal_list`'s `heldRelaunchesByTerminal`).
  * Closing one cancels its relaunch decision or drops its not-relaunched
  * banner, so a restore leaves it — and its tab — alone.

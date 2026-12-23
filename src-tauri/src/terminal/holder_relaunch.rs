@@ -151,7 +151,8 @@ pub enum HeldState {
     Released,
 }
 
-/// A dead pane the relaunch path owns: a restore must not close it.
+/// A pane, dead or about to read dead, that the relaunch path owns: a restore
+/// must not close it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldPane {
@@ -211,6 +212,18 @@ fn register(terminal_id: &str, target: &RelaunchTarget) -> Arc<AtomicBool> {
         cancel: cancel.clone(),
     });
     cancel
+}
+
+/// Hold `terminal_id` as a lost holder's waiter does.
+#[cfg(test)]
+pub(crate) fn hold_for_test(terminal_id: &str) {
+    register(
+        terminal_id,
+        &RelaunchTarget {
+            session_id: format!("session-of-{terminal_id}"),
+            page_id: "default".to_string(),
+        },
+    );
 }
 
 /// Record what the decision behind `cancel` just announced. No-op once it was
@@ -475,18 +488,21 @@ async fn live_session_ids() -> Option<HashSet<String>> {
     Some(sessions.into_iter().map(|s| s.session_id).collect())
 }
 
+/// Starts the relaunch decision of a pane whose hold is already registered
+/// ([`on_holder_lost`]).
+pub type StartDecision = Box<dyn FnOnce() + Send>;
+
 /// The waiter thread's step after a pane's `wait` returned: when `io` reports
 /// its PTY holder lost, hand the loss and the pane's latest `session_start`
 /// report to `on_lost`. Factored out so the wiring is tested with a fake pane.
 pub fn after_pane_exit(
     io: &dyn PaneIo,
     report: &Mutex<Option<SessionStartReport>>,
-    on_lost: impl FnOnce(HolderLoss, Option<SessionStartReport>),
-) {
-    if let Some(loss) = io.holder_loss() {
-        let reported = report.lock().ok().and_then(|slot| slot.clone());
-        on_lost(loss, reported);
-    }
+    on_lost: impl FnOnce(HolderLoss, Option<SessionStartReport>) -> Option<StartDecision>,
+) -> Option<StartDecision> {
+    let loss = io.holder_loss()?;
+    let reported = report.lock().ok().and_then(|slot| slot.clone());
+    on_lost(loss, reported)
 }
 
 /// The target for a lost holder's pane, from the store — or why there is none.
@@ -504,16 +520,22 @@ pub fn target_from_store(
 }
 
 /// The pane `terminal_id` ended because its PTY holder was lost
-/// ([`PaneIo::holder_loss`]). Decide its session and, once no live process
-/// hosts it, hand it to the webview's restore for a `--resume` relaunch — or
-/// put the reason it was not on the dead tab. Called from the waiter thread;
-/// returns at once.
+/// ([`PaneIo::holder_loss`]). Register its hold; the returned starter decides
+/// its session and, once no live process hosts it, hands it to the webview's
+/// restore for a `--resume` relaunch — or puts the reason it was not on the
+/// dead tab. `None`: nothing to relaunch.
+///
+/// Two steps, because the waiter thread clears the pane's `is_alive` BETWEEN
+/// them. `terminal_list` reads liveness before the holds, so a hold registered
+/// before the clear is served with every dead reading of the pane (a restore
+/// closes a dead pane that has none); and a decision, which may release at
+/// once, never announces a pane that still reads alive.
 pub fn on_holder_lost(
     app: &AppHandle,
     terminal_id: &str,
     reported: Option<SessionStartReport>,
     loss: HolderLoss,
-) {
+) -> Option<StartDecision> {
     use tauri::Manager;
 
     let Some(store) = app
@@ -524,7 +546,7 @@ pub fn on_holder_lost(
             terminal_id,
             "holder relaunch: no lifecycle store — the lost holder's session is not relaunched"
         );
-        return;
+        return None;
     };
     let target = match target_from_store(&store, terminal_id, reported.as_ref()) {
         Ok(t) => t,
@@ -534,12 +556,12 @@ pub fn on_holder_lost(
                 ?why,
                 "holder relaunch: the lost holder's pane is not relaunched (`why` says why)"
             );
-            return;
+            return None;
         }
     };
     let (app, terminal_id) = (app.clone(), terminal_id.to_string());
     let cancel = register(&terminal_id, &target);
-    tauri::async_runtime::spawn(async move {
+    let decision = async move {
         let emit = |e: Emission| {
             // Before the event, so a restore it triggers lists this state.
             note_emission(&cancel, &e);
@@ -563,7 +585,10 @@ pub fn on_holder_lost(
         )
         .await;
         finish(&cancel);
-    });
+    };
+    Some(Box::new(move || {
+        tauri::async_runtime::spawn(decision);
+    }))
 }
 
 fn emit_to_webview(app: &AppHandle, emission: &Emission) {
@@ -1117,12 +1142,16 @@ mod tests {
         let slot = Mutex::new(Some(report("after-clear")));
         let mut seen = None;
         after_pane_exit(&Lost(HolderLoss::Ended), &slot, |loss, rep| {
-            seen = Some((loss, rep))
+            seen = Some((loss, rep));
+            None
         });
         assert_eq!(seen, Some((HolderLoss::Ended, Some(report("after-clear")))));
 
         let mut called = false;
-        after_pane_exit(&InertPaneIo, &slot, |_, _| called = true);
+        after_pane_exit(&InertPaneIo, &slot, |_, _| {
+            called = true;
+            None
+        });
         assert!(
             !called,
             "a child exit, a kill or a detach relaunches nothing"
