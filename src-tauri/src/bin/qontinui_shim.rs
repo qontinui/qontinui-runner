@@ -495,14 +495,26 @@ pub fn identity_settings_args(tool: IdentityTool, settings_path: Option<&str>) -
 /// marker there would tell that nested session it holds a body it was never
 /// given — including a nested `claude --append-system-prompt-file ./eval.md`,
 /// whose file is not the composed one. So everything else drops it. No
-/// inherited file, or Gemini (no such flag), never keeps it.
+/// inherited file, or Gemini (no such flag), never keeps it. The flag counts
+/// only where Claude Code reads it as an option
+/// (`claude_env::claude_argv_scanned_options`, commander's rules): never as
+/// another option's value (`--name --append-system-prompt-file <f>` names the
+/// session and reads no file, so it drops the marker), and past a `--` only
+/// when that `--` is itself a value (`--name -- --append-system-prompt-file
+/// <f>` reads the file, so it keeps it; [`identity_argv`] inserts the
+/// shim's own flags past that `--`, before the terminator Claude Code reads).
+/// The option is not variadic, so its LAST occurrence decides.
+/// `identity_shim.bash` and the `.cmd` fallback read these argvs the same
+/// way.
 ///
 /// A launch whose argv also carries a REPLACEMENT prompt (`--system-prompt` /
 /// `--system-prompt-file`, either spelling, ahead of `--`) never keeps it
 /// either: whether Claude Code still applies the append file beside a
 /// replacement is not behaviourally verified, so the conservative rule every
 /// path shares (`session::spawn_prompt::argv_carries_replacement_prompt` in the
-/// runner) withholds the marker and the hook serves the full body.
+/// runner) withholds the marker and the hook serves the full body. A
+/// replacement flag Claude Code reads past a `--` that is a value
+/// (`--name -- --system-prompt x`) withholds it too.
 pub fn keeps_policy_delivered_sha(
     tool: IdentityTool,
     args: &[String],
@@ -512,22 +524,37 @@ pub fn keeps_policy_delivered_sha(
     let Some(file) = delivered_file.filter(|f| !f.is_empty()) else {
         return false;
     };
-    // Everything after a `--` is positional, so it delivers no prompt file and
-    // replaces no prompt.
-    let terminator = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let (flags, _) = args.split_at(terminator);
-    let replacement = flags
-        .iter()
-        .map(|a| a.split_once('=').map_or(a.as_str(), |(name, _)| name))
-        .any(|name| name == "--system-prompt" || name == "--system-prompt-file");
-    tool == IdentityTool::Claude
-        && !replacement
-        && flags.iter().enumerate().any(|(i, a)| {
-            (a == FLAG && flags.get(i + 1).is_some_and(|v| v == file))
-                || a.strip_prefix(FLAG)
-                    .and_then(|rest| rest.strip_prefix('='))
-                    .is_some_and(|v| v == file)
-        })
+    // The options Claude Code reads, each with its value: an option's VALUE is
+    // never an option (`--name --append-system-prompt-file <f>` names the
+    // session and reads no file), and only a `--` that is not a value ends the
+    // options (`--name -- --append-system-prompt-file <f>` reads the file).
+    let options = qontinui_runner_lib::claude_env::claude_argv_scanned_options(args);
+    let is_replacement = |a: &str| {
+        let name = a.split_once('=').map_or(a, |(name, _)| name);
+        name == "--system-prompt" || name == "--system-prompt-file"
+    };
+    // A replacement prompt withholds the marker wherever either reading finds
+    // one: as Claude Code reads the argv, or ahead of its first `--` (the
+    // shared rule). Withholding is the safe direction.
+    let replacement = options.iter().any(|(a, _)| is_replacement(a))
+        || args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| is_replacement(a));
+    // The flag is a plain (non-variadic) option, so commander keeps its LAST
+    // value: `--append-system-prompt-file <f> --append-system-prompt-file
+    // ./eval.md` reads only `./eval.md` (review 35 A7). A last occurrence
+    // with no value reads no file.
+    let last_value = options.iter().rev().find_map(|(a, value)| {
+        if a == FLAG {
+            Some(value.as_deref())
+        } else {
+            a.strip_prefix(FLAG)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(Some)
+        }
+    });
+    tool == IdentityTool::Claude && !replacement && last_value == Some(Some(file))
 }
 
 /// The universal coord-mcp `--mcp-config` args: tool==claude AND the env path is
@@ -734,20 +761,31 @@ fn write_temp_mcp_config(document: &str) -> Option<tempfile::TempPath> {
 /// `--mcp-config` pair (coord-mcp delivery), then `--session-id <pinned>` ONLY
 /// when the user did not choose a session and a pinned id exists. `--mcp-config`
 /// sits BEFORE `--session-id` on purpose: it is variadic, so a following
-/// `--`-flag must terminate it. All of ours go ahead of the first `--` in the
-/// original args, because after it they would be positional and deliver
-/// nothing. Pure, so passthrough purity (incl. multi-line args) is unit-testable.
+/// `--`-flag must terminate it. All of ours go ahead of the terminator that
+/// ends the options, because after it they would be positional and deliver
+/// nothing. For claude that is the terminator Claude Code reads
+/// ([`qontinui_runner_lib::claude_env::claude_argv_options_end`]), NOT the
+/// first literal `--`: in `--name -- --append-system-prompt-file <f>` the
+/// `--` is the session's name, and flags inserted there would hand `--name`
+/// our `--settings` and push the file past the real end of the options
+/// (review 35 A1). A cluster that re-reads a `--` (`-p-`) is a terminator
+/// too. Gemini keeps the first literal `--`. Pure, so passthrough purity
+/// (incl. multi-line args) is unit-testable.
 pub fn identity_argv(
+    tool: IdentityTool,
     original: &[String],
     settings_args: &[String],
     mcp_config_args: &[String],
     pinned: Option<&str>,
     user_chose: bool,
 ) -> Vec<String> {
-    let terminator = original
-        .iter()
-        .position(|a| a == "--")
-        .unwrap_or(original.len());
+    let terminator = match tool {
+        IdentityTool::Claude => qontinui_runner_lib::claude_env::claude_argv_options_end(original),
+        IdentityTool::Gemini => original
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(original.len()),
+    };
     let (head, tail) = original.split_at(terminator);
     let mut out: Vec<String> = head.to_vec();
     out.extend(settings_args.iter().cloned());
@@ -905,7 +943,14 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
         );
     }
 
-    let final_args = identity_argv(args, &settings, &mcp_config, pinned.as_deref(), user_chose);
+    let final_args = identity_argv(
+        tool,
+        args,
+        &settings,
+        &mcp_config,
+        pinned.as_deref(),
+        user_chose,
+    );
     let delivered_file = std::env::var(POLICY_DELIVERED_FILE_ENV).ok();
     let env_remove: &[&str] = if keeps_policy_delivered_sha(tool, args, delivered_file.as_deref()) {
         &[]
@@ -2910,7 +2955,14 @@ mod tests {
             let orig = strs(argv);
             let user_chose = user_chose_session(&orig);
             assert!(!user_chose, "{argv:?} chooses no session");
-            let out = identity_argv(&orig, &[], &[], Some("pin-123"), user_chose);
+            let out = identity_argv(
+                IdentityTool::Claude,
+                &orig,
+                &[],
+                &[],
+                Some("pin-123"),
+                user_chose,
+            );
             assert_eq!(
                 out.iter().filter(|a| a.as_str() == "--session-id").count(),
                 1,
@@ -3098,14 +3150,17 @@ mod tests {
                 .iter()
                 .position(|l| *l == "done")
                 .expect("bash walk closes");
+        // Searched inside the walk only: the replacement-prompt loop after
+        // it has its own `--) break ;;`, and the walk's arm also records
+        // where the options end (`--) opts_end=$scan_i; break ;;`).
         let stop = walk_open
-            + bash_lines[walk_open..]
+            + bash_lines[walk_open..walk_done]
                 .iter()
-                .position(|l| *l == "--) break ;;")
+                .position(|l| l.starts_with("--)") && l.ends_with("break ;;"))
                 .expect("bash walk stops at --");
         assert!(
             stop < flag_at && flag_at < walk_done,
-            "bash flag arm must be in the walk, after its `--) break ;;`"
+            "bash flag arm must be in the walk, after its `--)` stop"
         );
         // A session choice no longer ends the walk, or `--resume x --help`
         // would miss the flag the exe reads.
@@ -3165,8 +3220,8 @@ mod tests {
                 "identity_shim.cmd must not match the subcommand `{sub}`"
             );
         }
-        // Only the two `if defined REAL` dispatches (pinned, :passthrough)
-        // call the tool: no bare `(call ... %* )` block may come back.
+        // Only the dispatch lines after the scan run the tool: no bare
+        // `(call ... %* )` block may come back.
         assert!(
             !CMD.lines()
                 .filter(|l| !is_cmd_comment(l))
@@ -3195,8 +3250,8 @@ mod tests {
     ///   `rem %* inside ...` with `/?` first put REM into help mode and the
     ///   rest of the line parsed as commands (`npm /? ^& type nul^>X ^& rem`
     ///   created X; `npm /?` and `claude /?` exited 255);
-    ///   (the identity scan's capture line `rem # %*#` is echoed on purpose and
-    ///   is the one exception);
+    ///   (the capture subroutines' line `rem # %*#`, in both templates, is
+    ///   echoed on purpose and is the one exception);
     /// - the identity template reads no `%1` at all: its scan and its
     ///   operator check walk the raw command line its capture recorded. The
     ///   operator guard that tested `[%1]` in an IF was itself a place where
@@ -3207,8 +3262,20 @@ mod tests {
     /// - no `%~1` anywhere: `set "TOK=%~1"` flipped the caller's quote state
     ///   and RAN the text after the `&` of `C:\"a&echo X"\x`, and a
     ///   `"%~1"==""` look-ahead ran `claude -c !"=="" echo X&rem "!`;
-    /// - the install shim walks `%*` with main's `for` set, and reads no `%1`:
-    ///   each SHIFT walk tried in its place opened a new injection;
+    /// - the install shim reads no `%1`: each SHIFT walk tried in its place
+    ///   opened a new injection. It walks a CALL'd capture of `%*`, as the
+    ///   identity scan does, and never puts `%*` in a FOR set: the fallback
+    ///   walk over `for %%A in (%*)` ran `npm run x) do md INJ`'s md for
+    ///   every kind of tool (review 25 A1), so a run it cannot capture is
+    ///   refused;
+    /// - each template hands `%*` on only through CALL with every value
+    ///   doubled, outside any block, with delayed expansion off, so the
+    ///   walk and the tool read the same text (review 23 A1/A2); shim.cmd's
+    ///   nested run too, since its plain `"%REAL%" %*` line was a parse of
+    ///   its own, which a .cmd tool followed with another (review 24 A1);
+    /// - shim.cmd's operator refusal (an unquoted caret, `&`, `|`, `<` or `>`
+    ///   in the captured text) comes after its capture and before the
+    ///   recursion guard's passthrough and every dispatch (review 24 A1);
     /// - argument text is never `%`-expanded through a variable (`"%VERB%"`
     ///   ran the quoted text of `npm x"=="x" echo y&type nul>X&rem "^^^^`).
     #[test]
@@ -3269,10 +3336,21 @@ mod tests {
             .iter()
             .position(|l| *l == "if \"%QSHIM_OPS%\"==\"1\" (")
             .expect("operator refusal");
+        // The capture is a CALL of the subroutine whose echoed REM line is
+        // the record; it is in no block and no FOR body (review 23 A2/A3).
         let capture = lines
             .iter()
-            .position(|l| l.trim() == "rem # %*#")
+            .position(|l| l.starts_with("call :scan_argv_capture %%* %%QSHIM_SENT%% >"))
             .expect("capture line");
+        let capture_sub = lines
+            .iter()
+            .position(|l| *l == ":scan_argv_capture")
+            .expect("capture subroutine");
+        assert_eq!(
+            lines.get(capture_sub + 2).map(|l| l.trim()),
+            Some("rem # %*#"),
+            "identity_shim.cmd: the capture subroutine echoes one REM line"
+        );
         // The last guard test is the recursion guard (the first is the
         // resolver's unresolved-and-nested exit).
         let recursion = lines
@@ -3282,7 +3360,7 @@ mod tests {
         let dispatches: Vec<usize> = lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| !is_cmd_comment(l) && l.contains("%*"))
+            .filter(|&(i, l)| !is_cmd_comment(l) && l.contains("%*") && i != capture)
             .map(|(i, _)| i)
             .collect();
         assert!(!dispatches.is_empty(), "identity_shim.cmd: a dispatch line");
@@ -3294,70 +3372,171 @@ mod tests {
 
         let lines: Vec<&str> = INSTALL.lines().map(str::trim_end).collect();
         assert!(
-            lines.contains(&"for %%A in (%*) do ("),
-            "shim.cmd: the classify walk is the for set"
+            lines.contains(&"call :classify_capture %%* >\"%CLS_DIR%\\args.txt\""),
+            "shim.cmd: the classify walk reads a CALL'd capture"
+        );
+        // `%*` in a FOR set is parsed as part of the FOR: `x) do md INJ`
+        // closed the set and ran md (review 25 A1). No live line names `%*`
+        // inside a FOR, IF or SET.
+        let in_for: Vec<&&str> = lines
+            .iter()
+            .filter(|l| !is_cmd_comment(l))
+            .filter(|l| {
+                let t = l.trim_start().to_ascii_lowercase();
+                l.contains("%*")
+                    && (t.starts_with("for ") || t.starts_with("if ") || t.starts_with("set "))
+            })
+            .collect();
+        assert!(
+            in_for.is_empty(),
+            "shim.cmd: %* in a FOR set, IF or SET: {in_for:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains(":classify_args")),
+            "shim.cmd: the fallback walk is back"
         );
         assert!(
             !lines.iter().any(|l| cmd_live_text(l).contains("%1")),
             "shim.cmd: no SHIFT walk over %1"
         );
 
-        // The dispatch is the previous release's in both templates, but for
-        // identity_shim.cmd's dropped CALL: delayed expansion ON (the scan's
-        // reading of `!` is what is dispatched) and every `%*` dispatch inside
-        // a parenthesised `if defined REAL` block.
-        // Review round 12 measured both alternatives: a DisableDelayedExpansion
-        // dispatch handed `npm --message=! install --message=! left-pad` to
-        // npm ungated after classifying it by `left-pad`, and bare goto-chosen
-        // dispatch lines RAN `claude fix it !! ^& echo X (twice)`, a spelling
-        // the block aborts on (its `)` closes the block early). On main the
-        // block aborted only that spelling: `claude fix it !! ^& echo X
-        // twice`, with no parenthesis, ran the echo there; the identity
-        // template's operator check now refuses both before any dispatch.
-        // The identity scan's argv capture turns delayed expansion off inside
-        // its own nested setlocal, which it closes before `:scan_args_done`,
-        // so for that template only the lines after the label are dispatch.
+        // The lines that hand `%*` on (every non-comment line that names it,
+        // a FOR line included: the check above has none).
+        //
+        // A CALL line names every value DOUBLED (`call "%%REAL%%" %%* ...`):
+        // the line's own pass only undoubles them and CALL's second pass
+        // inserts each once, never scanning what it inserted. With a single
+        // `%`, CALL expanded the argument text a second time: a quote the
+        // operator check saw could be gone by then, and `claude
+        // %"%^"%"%&md X` ran md (review 21 A1), `npm %"%^"%"%&md X%"%` too
+        // (review 22). So no CALL line keeps a live `%` once its `%%` pairs
+        // are taken out.
+        //
+        // Every line that hands `%*` on in either template is a CALL, and
+        // none sits inside a parenthesised block: a line feed reaching `%*` is a command separator inside a
+        // block, where `))` closed it and a pipe after it ran (review 23 A2),
+        // and outside one cmd drops the rest of the line. The walk and the
+        // tool are handed the arguments by the same CALL, with delayed
+        // expansion OFF on both, so they read the same text: review 23 A1
+        // measured a walk under delayed expansion classifying `npm
+        // --message=! install --message=! left-pad` by `left-pad` while an
+        // .exe npm got the install; review 22 A1 a dispatch under it
+        // unquoting an operator the check saw quoted.
+        let handoffs = |body: &'static str| -> Vec<&'static str> {
+            body.lines()
+                .map(str::trim_end)
+                .filter(|l| !is_cmd_comment(l))
+                .filter(|l| l.contains("%*"))
+                .collect()
+        };
         for (name, body) in [("identity_shim.cmd", IDENTITY), ("shim.cmd", INSTALL)] {
-            let body = match body.find("\n:scan_args_done") {
-                Some(at) if name == "identity_shim.cmd" => body.get(at..).unwrap_or(body),
-                _ => body,
-            };
+            for l in handoffs(body) {
+                assert!(
+                    !l.starts_with(' '),
+                    "{name}: a line handing %* on sits inside a block: {l}"
+                );
+                if l.starts_with("call ") {
+                    // A capture CALL's redirect target (`>"%ARGV_DIR%\..."`)
+                    // is the shim's own temp path, not argument text: the
+                    // redirect is parsed off the line before CALL's pass.
+                    let args = l.split(" >\"").next().unwrap_or(l);
+                    assert!(
+                        !cmd_live_text(args).contains('%'),
+                        "{name}: a CALL line expands a value on its own pass, so CALL \
+                         expands it twice: {l}"
+                    );
+                } else {
+                    panic!("{name}: a line handing %* on that is not a CALL: {l}");
+                }
+            }
+            // Every such line runs with delayed expansion off: the nearest
+            // setlocal above it turns it off.
             let code: Vec<&str> = body
                 .lines()
                 .map(str::trim_end)
                 .filter(|l| !is_cmd_comment(l))
                 .collect();
-            assert!(
-                !code.iter().any(|l| l.contains("DisableDelayedExpansion")),
-                "{name}: the dispatch keeps delayed expansion on"
-            );
-            // Every line that expands `%*` outside a comment, but shim.cmd's
-            // classify `for` set and its blocked-install hint.
-            let calls: Vec<&&str> = code
-                .iter()
-                .filter(|l| {
-                    l.contains("%*")
-                        && !l.trim_start().starts_with("for ")
-                        && !l.trim_start().starts_with(">&2 echo")
-                })
-                .collect();
-            assert!(!calls.is_empty(), "{name}: no dispatch line found");
-            for l in calls {
-                // identity_shim.cmd dispatches WITHOUT `call` (review 21 A1:
-                // CALL's second percent pass re-exposed an operator the check
-                // saw quoted); shim.cmd resumes after the tool, so it calls.
-                let want = if name == "identity_shim.cmd" {
-                    l.starts_with("  \"%REAL%\" %*") || l.starts_with("  %TOOL% %*")
-                } else {
-                    l.starts_with("  call ")
-                };
-                assert!(
-                    want,
-                    "{name}: a dispatch line outside its parenthesised block, or \
-                     a CALL in identity_shim.cmd: {l}"
+            for (i, l) in code.iter().enumerate() {
+                if !handoffs(body).contains(l) {
+                    continue;
+                }
+                let nearest = code[..i]
+                    .iter()
+                    .rev()
+                    .find(|p| p.trim_start().starts_with("setlocal "));
+                assert_eq!(
+                    nearest.map(|p| p.trim()),
+                    Some("setlocal DisableDelayedExpansion"),
+                    "{name}: `{l}` is handed %* with delayed expansion on"
                 );
             }
         }
+        let at = IDENTITY.find("\n:scan_args_done").expect("scan anchor");
+        let calls = handoffs(IDENTITY.get(at..).unwrap_or_default());
+        // Pinned, not pinned, and a bare `--` run's flags put before the
+        // arguments (review 25 A8), each by path and by name.
+        assert_eq!(
+            calls.len(),
+            6,
+            "identity_shim.cmd: three dispatches, by path and by name"
+        );
+        for l in &calls {
+            assert!(
+                l.starts_with("call \"%%REAL%%\" %%* ")
+                    || l.starts_with("call %%TOOL%% %%* ")
+                    || *l == "call \"%%REAL%%\" %%QSHIM_PRE%% %%*"
+                    || *l == "call %%TOOL%% %%QSHIM_PRE%% %%*",
+                "identity_shim.cmd: a dispatch of another form: {l}"
+            );
+        }
+        let shim_calls = handoffs(INSTALL);
+        for l in &shim_calls {
+            assert!(
+                *l == "call :classify_capture %%* >\"%CLS_DIR%\\args.txt\""
+                    || *l == "call \"%%REAL%%\" %%*"
+                    || *l == "call %%TOOL%% %%*",
+                "shim.cmd: a line handing %* on outside its forms: {l}"
+            );
+        }
+        // The operator refusal comes after the capture and before the
+        // nested run's passthrough and every dispatch; the recursion guard
+        // only picks the dispatch now, after it.
+        assert!(
+            !lines.iter().any(|l| *l == ":guarded_passthrough"),
+            "shim.cmd: the plain-line nested passthrough is back"
+        );
+        let cls_capture = lines
+            .iter()
+            .position(|l| l.starts_with("call :classify_capture %%* >"))
+            .expect("shim.cmd: capture line");
+        let cls_refuse = lines
+            .iter()
+            .position(|l| *l == "if \"%CLS_OPS%\"==\"1\" (")
+            .expect("shim.cmd: operator refusal");
+        let nested = lines
+            .iter()
+            .position(|l| {
+                l.starts_with("if \"%QSHIM_NESTED%\"==\"1\" ") && l.ends_with("goto :passthrough")
+            })
+            .expect("shim.cmd: nested run to the passthrough");
+        let dispatches: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l == "call \"%%REAL%%\" %%*" || **l == "call %%TOOL%% %%*")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            dispatches.len(),
+            4,
+            "shim.cmd: install and passthrough, by path and name"
+        );
+        assert!(
+            cls_capture < cls_refuse
+                && cls_refuse < nested
+                && dispatches.iter().all(|&d| cls_refuse < d),
+            "shim.cmd: the operator refusal runs after the capture and before the \
+             nested passthrough and every dispatch"
+        );
     }
 
     #[test]
@@ -3495,6 +3674,198 @@ mod tests {
         assert!(keeps_policy_delivered_sha(
             IdentityTool::Claude,
             &after_terminator,
+            composed
+        ));
+        // Value-aware (review 34 finding 4; the `.cmd` and bash shims carry
+        // the same rows). A required-value option takes its next token,
+        // whatever it looks like: here the flag is `--name`'s value, so
+        // Claude Code reads no file and the marker drops ...
+        for value_of_name in [
+            strs(&["--name", "--append-system-prompt-file", "/x/spawn-1.md"]),
+            strs(&["-n", "--append-system-prompt-file=/x/spawn-1.md"]),
+            strs(&["--model", "--append-system-prompt-file", "/x/spawn-1.md"]),
+        ] {
+            assert!(
+                !keeps_policy_delivered_sha(IdentityTool::Claude, &value_of_name, composed),
+                "{value_of_name:?}"
+            );
+        }
+        // ... and here the `--` is `--name`'s value, so it ends nothing and
+        // Claude Code reads the file: kept.
+        for dashdash_is_a_value in [
+            strs(&[
+                "--name",
+                "--",
+                "--append-system-prompt-file",
+                "/x/spawn-1.md",
+            ]),
+            strs(&["-n", "--", "--append-system-prompt-file=/x/spawn-1.md"]),
+        ] {
+            assert!(
+                keeps_policy_delivered_sha(IdentityTool::Claude, &dashdash_is_a_value, composed),
+                "{dashdash_is_a_value:?}"
+            );
+            // The keep is decided on the argv that is exec'd: no `--` here
+            // ends the options, so the shim's flags go after everything and
+            // the file stays an option's value (review 35 A1).
+            let settings = strs(&["--settings", "S"]);
+            let mcp = strs(&["--mcp-config", "M"]);
+            assert_eq!(
+                identity_argv(
+                    IdentityTool::Claude,
+                    &dashdash_is_a_value,
+                    &settings,
+                    &mcp,
+                    Some("pin-1"),
+                    false
+                ),
+                [
+                    dashdash_is_a_value.clone(),
+                    settings,
+                    mcp,
+                    strs(&["--session-id", "pin-1"])
+                ]
+                .concat(),
+                "{dashdash_is_a_value:?}"
+            );
+        }
+        // A short cluster's value-taking letter or a variadic option's first
+        // value takes the flag as a value: no file is read, dropped (review
+        // 35 A8; the `.cmd` and bash shims carry the same rows).
+        for flag_is_a_value in [
+            strs(&["-pn", "--append-system-prompt-file", "/x/spawn-1.md", "hi"]),
+            strs(&["--add-dir", "--append-system-prompt-file", "/x/spawn-1.md"]),
+            strs(&[
+                "--betas",
+                "--append-system-prompt-file",
+                "/x/spawn-1.md",
+                "hi",
+            ]),
+        ] {
+            assert!(
+                !keeps_policy_delivered_sha(IdentityTool::Claude, &flag_is_a_value, composed),
+                "{flag_is_a_value:?}"
+            );
+        }
+        // The option is not variadic: its LAST value is the one read (review
+        // 35 A7), so only a last occurrence naming the composed file keeps.
+        for (argv, kept) in [
+            (
+                strs(&[
+                    "--append-system-prompt-file",
+                    "/x/spawn-1.md",
+                    "--append-system-prompt-file",
+                    "./eval.md",
+                ]),
+                false,
+            ),
+            (
+                strs(&[
+                    "--append-system-prompt-file=/x/spawn-1.md",
+                    "--append-system-prompt-file=./eval.md",
+                ]),
+                false,
+            ),
+            (
+                strs(&[
+                    "--append-system-prompt-file",
+                    "./eval.md",
+                    "--append-system-prompt-file=/x/spawn-1.md",
+                ]),
+                true,
+            ),
+            (
+                strs(&[
+                    "--append-system-prompt-file",
+                    "/x/spawn-1.md",
+                    "--append-system-prompt-file",
+                ]),
+                false,
+            ),
+            // The second flag is `--name`'s value, so the first one decides.
+            (
+                strs(&[
+                    "--append-system-prompt-file",
+                    "/x/spawn-1.md",
+                    "--name",
+                    "--append-system-prompt-file",
+                    "./eval.md",
+                ]),
+                true,
+            ),
+            // A cluster re-reading `--` ends the options, so the flag is
+            // prompt text (review 36 #14). `-pd`: `-d` takes an optional
+            // value, never an option-looking one, so the flag is read (the
+            // cmd fallback drops it, the safe direction); `-n-` gives `-n`
+            // the value `-`, and the flag after it is read too.
+            (
+                strs(&["-p-", "--append-system-prompt-file", "/x/spawn-1.md"]),
+                false,
+            ),
+            (
+                strs(&["-pd", "--append-system-prompt-file", "/x/spawn-1.md"]),
+                true,
+            ),
+            (
+                strs(&["-n-", "--append-system-prompt-file", "/x/spawn-1.md"]),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                keeps_policy_delivered_sha(IdentityTool::Claude, &argv, composed),
+                kept,
+                "{argv:?}"
+            );
+        }
+        // A replacement flag in a cluster's dash re-read (`-p-system-prompt`
+        // is `-p --system-prompt`): withheld (review 38 A2).
+        assert!(!keeps_policy_delivered_sha(
+            IdentityTool::Claude,
+            &strs(&[
+                "-p-system-prompt",
+                "x",
+                "--append-system-prompt-file",
+                "/x/spawn-1.md",
+            ]),
+            composed
+        ));
+        // The re-read starts past the whole boolean run, a `c` included
+        // (review 39 A1): a later file replaces the delivered one, and a
+        // replacement prompt withholds it.
+        for argv in [
+            &[
+                "--append-system-prompt-file",
+                "/x/spawn-1.md",
+                "-c-append-system-prompt-file=./eval.md",
+            ][..],
+            &[
+                "--append-system-prompt-file",
+                "/x/spawn-1.md",
+                "-pc-system-prompt=x",
+            ],
+            &[
+                "-c-system-prompt",
+                "x",
+                "--append-system-prompt-file",
+                "/x/spawn-1.md",
+            ],
+        ] {
+            assert!(
+                !keeps_policy_delivered_sha(IdentityTool::Claude, &strs(argv), composed),
+                "{argv:?}"
+            );
+        }
+        // A replacement flag Claude Code reads past such a `--`: withheld.
+        assert!(!keeps_policy_delivered_sha(
+            IdentityTool::Claude,
+            &strs(&[
+                "--name",
+                "--",
+                "--system-prompt",
+                "x",
+                "--append-system-prompt-file",
+                "/x/spawn-1.md",
+            ]),
             composed
         ));
         // No inherited file (or an empty one): nothing to match, never kept.
@@ -3794,7 +4165,14 @@ mod tests {
         // Pinned + not user-chose ⇒ original (byte-exact) + settings + mcp-config
         // + pin, with `--mcp-config` BEFORE `--session-id` (the variadic must be
         // terminated by a following `--`-flag, never trail the argv).
-        let got = identity_argv(&orig, &settings, &mcp, Some("pin-123"), false);
+        let got = identity_argv(
+            IdentityTool::Claude,
+            &orig,
+            &settings,
+            &mcp,
+            Some("pin-123"),
+            false,
+        );
         assert_eq!(
             got,
             strs(&[
@@ -3821,7 +4199,14 @@ mod tests {
         // what follows it byte-exact, flag-shaped or not.
         let with_terminator = strs(&["--verbose", "--", "the prompt", "--settings", "--"]);
         assert_eq!(
-            identity_argv(&with_terminator, &settings, &mcp, Some("pin-123"), false),
+            identity_argv(
+                IdentityTool::Claude,
+                &with_terminator,
+                &settings,
+                &mcp,
+                Some("pin-123"),
+                false
+            ),
             strs(&[
                 "--verbose",
                 "--settings",
@@ -3836,6 +4221,49 @@ mod tests {
                 "--",
             ])
         );
+        // The terminator is the one Claude Code reads (review 35 A1): a `--`
+        // that is an option's value ends nothing, so ours go before the NEXT
+        // `--`, or after everything when there is none; a cluster that
+        // re-reads `--` (`-p-`) ends the options at that entry.
+        let ours = strs(&["--settings", "S", "--mcp-config", "M", "--session-id", "p"]);
+        for (argv, at) in [
+            (&["--name", "--", "x", "--", "y"][..], 3),
+            (&["-n", "--", "--model", "--", "--", "y"], 4),
+            (&["--add-dir", "--", "--", "y"], 2),
+            (&["--add-dir", "d1", "d2", "--", "y"], 3),
+            (&["-p-", "y"], 0),
+            (&["-v", "-pv-", "y"], 1),
+            (&["-n-", "y"], 2),
+            (&["--name", "--"], 2),
+            (&["--model", "--", "--", "--"], 2),
+        ] {
+            let orig = strs(argv);
+            let (head, tail) = orig.split_at(at);
+            assert_eq!(
+                identity_argv(
+                    IdentityTool::Claude,
+                    &orig,
+                    &strs(&["--settings", "S"]),
+                    &strs(&["--mcp-config", "M"]),
+                    Some("p"),
+                    false
+                ),
+                [head.to_vec(), ours.clone(), tail.to_vec()].concat(),
+                "{argv:?}"
+            );
+        }
+        // Gemini keeps the first literal `--`.
+        assert_eq!(
+            identity_argv(
+                IdentityTool::Gemini,
+                &strs(&["--name", "--", "x"]),
+                &[],
+                &[],
+                Some("p"),
+                false
+            ),
+            strs(&["--name", "--session-id", "p", "--", "x"])
+        );
         // ...and a session-looking prompt after `--` is not the user's choice,
         // nor is a bare `resume` (Claude Code has no such subcommand).
         assert!(!user_chose_session(&strs(&["--", "resume"])));
@@ -3846,26 +4274,40 @@ mod tests {
 
         // User chose ⇒ no pin appended, settings + mcp-config still delivered.
         assert_eq!(
-            identity_argv(&orig, &settings, &mcp, Some("pin-123"), true),
+            identity_argv(
+                IdentityTool::Claude,
+                &orig,
+                &settings,
+                &mcp,
+                Some("pin-123"),
+                true
+            ),
             [orig.clone(), settings.clone(), mcp.clone()].concat()
         );
         // No pinned id ⇒ no pin appended (settings + mcp-config still delivered).
         assert_eq!(
-            identity_argv(&orig, &settings, &mcp, None, false),
+            identity_argv(IdentityTool::Claude, &orig, &settings, &mcp, None, false),
             [orig.clone(), settings.clone(), mcp.clone()].concat()
         );
         assert_eq!(
-            identity_argv(&orig, &settings, &mcp, Some(""), false),
+            identity_argv(
+                IdentityTool::Claude,
+                &orig,
+                &settings,
+                &mcp,
+                Some(""),
+                false
+            ),
             [orig.clone(), settings.clone(), mcp.clone()].concat()
         );
         // No settings, no mcp-config ⇒ original + pin only.
         assert_eq!(
-            identity_argv(&orig, &[], &[], Some("p"), false),
+            identity_argv(IdentityTool::Claude, &orig, &[], &[], Some("p"), false),
             [orig.clone(), strs(&["--session-id", "p"])].concat()
         );
         // mcp-config without settings ⇒ original + mcp-config + pin.
         assert_eq!(
-            identity_argv(&orig, &[], &mcp, Some("p"), false),
+            identity_argv(IdentityTool::Claude, &orig, &[], &mcp, Some("p"), false),
             [orig.clone(), mcp.clone(), strs(&["--session-id", "p"])].concat()
         );
     }

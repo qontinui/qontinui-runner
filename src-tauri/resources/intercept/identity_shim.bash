@@ -638,9 +638,26 @@ fi
 # therefore no longer ends the walk (`--resume x --help` is an info call).
 # Mirrors `non_session_invocation` in src/bin/qontinui_shim.rs, which reads
 # the same walk (`claude_env::claude_argv_scanned_tokens`).
+# The same walk reads the policy-delivery flags (see the marker block below),
+# as `keeps_policy_delivered_sha` reads them (`claude_argv_scanned_options`):
+# `--append-system-prompt-file` counts only as an option, so
+# `--name --append-system-prompt-file <f>` (the flag is the session's name)
+# reads no file, while `--name -- --append-system-prompt-file <f>` (the `--`
+# is the name) reads it. The flag is not variadic, so its LAST occurrence
+# decides (review 35 A7).
+# It also finds where the options END (opts_end, the 1-based index of the
+# argument holding the terminator Claude Code reads: a `--` that is no
+# option's value, or a cluster that re-reads one, `-p-`). The exec lines put
+# our flags before that argument, not before the first literal `--`, which
+# may be a value (`claude_env::claude_argv_options_end`, review 35 A1).
 user_chose_session=0
 non_session=0
+keep_policy_sha=0
+replacement_prompt=0
+apf_value=0     # 1 = the value being consumed is --append-system-prompt-file's
+delivered_file="${QONTINUI_POLICY_DELIVERED_FILE:-}"
 skip_values=0   # 1 = consume one value; 2 = a variadic run; 3 = a variadic's first value
+opts_end=0      # 0 = no terminator; else the argument index that holds it
 scan_i=0
 pending=""      # the rest of a short-option cluster, re-read as a token
 while :; do
@@ -650,7 +667,14 @@ while :; do
     [ "$scan_i" -lt "$#" ] || break
     scan_i=$((scan_i + 1))
     a="${!scan_i}"
-    if [ "$skip_values" = 1 ]; then skip_values=0; continue; fi
+    if [ "$skip_values" = 1 ]; then
+      skip_values=0
+      if [ "$apf_value" = 1 ] && [ -n "$delivered_file" ] && [ "$a" = "$delivered_file" ]; then
+        keep_policy_sha=1
+      fi
+      apf_value=0
+      continue
+    fi
     if [ "$skip_values" = 3 ]; then skip_values=2; continue; fi
     if [ "$skip_values" = 2 ]; then
       case "$a" in -?*) skip_values=0 ;; *) continue ;; esac
@@ -663,7 +687,7 @@ while :; do
     -[dnrw]?*) a="${a:0:2}"; inline_value=1 ;;
   esac
   case "$a" in
-    --) break ;;
+    --) opts_end=$scan_i; break ;;
     --session-id|--resume|-r|--continue|-c|--from-pr|--teleport|--cloud|--remote|--session-id=*|--resume=*|--from-pr=*|--teleport=*|--cloud=*|--remote=*)
       user_chose_session=1 ;;
     --version|-v|-V|--help|-h) non_session=1 ;;
@@ -674,6 +698,16 @@ while :; do
   esac
   # A value carried inside the cluster is already consumed.
   if [ "$inline_value" = 1 ]; then skip_values=0; fi
+  case "$a" in
+    --append-system-prompt-file) keep_policy_sha=0; apf_value=1 ;;
+    --append-system-prompt-file=*)
+      keep_policy_sha=0
+      if [ -n "$delivered_file" ] && [ "${a#--append-system-prompt-file=}" = "$delivered_file" ]; then
+        keep_policy_sha=1
+      fi ;;
+    --system-prompt|--system-prompt=*|--system-prompt-file|--system-prompt-file=*)
+      replacement_prompt=1 ;;
+  esac
 done
 
 # Non-session invocation (claude --version / --help / a management subcommand
@@ -718,12 +752,12 @@ fi
 # ./eval.md` did not. This shim is what delivers the hook (--settings) to a
 # nested `claude` typed inside a session, so it is where an inherited marker
 # must be dropped — otherwise that nested session would be told it has a body
-# it was never given. A REPLACEMENT prompt (--system-prompt[-file], ahead of
-# `--`) drops it too: whether Claude Code still applies the append file beside
-# one is not behaviourally verified, so the rule every path shares withholds it.
+# it was never given. The walk above read both flags as Claude Code reads
+# them (keep_policy_sha, replacement_prompt). A REPLACEMENT prompt
+# (--system-prompt[-file]) drops it too, read there or ahead of the first
+# `--` (the rule every path shares): whether Claude Code still applies the
+# append file beside one is not behaviourally verified, so it is withheld.
 if [ "$TOOL" = "claude" ]; then
-  keep_policy_sha=0
-  replacement_prompt=0
   for a in "$@"; do
     case "$a" in
       --) break ;;
@@ -731,24 +765,7 @@ if [ "$TOOL" = "claude" ]; then
         replacement_prompt=1; break ;;
     esac
   done
-  delivered_file="${QONTINUI_POLICY_DELIVERED_FILE:-}"
-  if [ -n "$delivered_file" ] && [ "$replacement_prompt" = "0" ]; then
-    prev_arg=""
-    for a in "$@"; do
-      [ "$a" = "--" ] && break
-      if [ "$prev_arg" = "--append-system-prompt-file" ] && [ "$a" = "$delivered_file" ]; then
-        keep_policy_sha=1; break
-      fi
-      case "$a" in
-        --append-system-prompt-file=*)
-          if [ "${a#--append-system-prompt-file=}" = "$delivered_file" ]; then
-            keep_policy_sha=1; break
-          fi ;;
-      esac
-      prev_arg="$a"
-    done
-  fi
-  if [ "$keep_policy_sha" != "1" ]; then
+  if [ "$keep_policy_sha" != "1" ] || [ "$replacement_prompt" = "1" ]; then
     unset QONTINUI_POLICY_DELIVERED_SHA QONTINUI_POLICY_DELIVERED_FILE
   fi
 fi
@@ -798,16 +815,25 @@ notify_shim_beacon() {
 }
 notify_shim_beacon
 
-# Our flags go BEFORE the first `--`. Everything after it is positional, so a
-# flag appended there would reach the provider as a prompt word and deliver
-# nothing. A runner continuation's argv carries `--` before its prompt, and it
-# reaches this shim by bare name when the runner could not pin a real binary.
+# Our flags go BEFORE the terminator that ends the options. Everything after
+# it is positional, so a flag appended there would reach the provider as a
+# prompt word and deliver nothing. A runner continuation's argv carries `--`
+# before its prompt, and it reaches this shim by bare name when the runner
+# could not pin a real binary. For claude the terminator is the one the walk
+# above found (opts_end), so a `--` that is an option's value stays where it
+# is (review 35 A1); any other tool splits at its first literal `--`.
 # Below 4.4 an empty array's "${a[@]}" is an unbound variable under `set -u`,
 # hence the ${a[@]+...} spelling on every array the exec lines expand.
 ARGS_HEAD=()
 ARGS_TAIL=()
+arg_i=0
 for a in "$@"; do
-  if [ "${#ARGS_TAIL[@]}" -gt 0 ] || [ "$a" = "--" ]; then
+  arg_i=$((arg_i + 1))
+  if [ "${#ARGS_TAIL[@]}" -gt 0 ]; then
+    ARGS_TAIL+=("$a")
+  elif [ "$TOOL" = "claude" ] && [ "$arg_i" = "$opts_end" ]; then
+    ARGS_TAIL+=("$a")
+  elif [ "$TOOL" != "claude" ] && [ "$a" = "--" ]; then
     ARGS_TAIL+=("$a")
   else
     ARGS_HEAD+=("$a")

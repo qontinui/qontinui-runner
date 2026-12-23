@@ -756,12 +756,10 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
     //    one), so none can be read as an option's value or a subcommand
     //    (review 20 A3). They are not checked against the allow-list: after
     //    `--` a word is prompt text and cannot widen what runs. The exe and
-    //    bash identity shims insert their flags before the first `--`, so a
-    //    pin they add still reads as an option. KNOWN GAP: the `.cmd`
-    //    fallback (identity_shim.cmd) appends its `--settings` /
-    //    `--mcp-config` AFTER `%*`, so under that fallback a launch carrying
-    //    this `--` receives them as prompt text (hook settings and coord-mcp
-    //    not delivered). The pin itself is placed by the runner, before `--`.
+    //    bash identity shims insert their flags before the `--` that ends the
+    //    options, and the `.cmd` fallback (identity_shim.cmd), which cannot
+    //    split `%*`, puts them before all the arguments on such a run, so
+    //    they still read as options.
     if !salvaged.is_empty() {
         if !caller_ended_options {
             out.push("--".to_string());
