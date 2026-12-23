@@ -4767,7 +4767,8 @@ mod tests {
         let evidence = gather_activity_evidence(
             &report,
             &ObservedInputs::default(),
-            vec![listed, hidden],
+            HashMap::new(),
+            move || vec![listed, hidden],
             kernel_agrees,
             RECORD_READ_TIMEOUT,
             &IN_FLIGHT,
