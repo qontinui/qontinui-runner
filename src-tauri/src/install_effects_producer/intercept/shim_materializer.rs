@@ -7876,7 +7876,6 @@ fn main() {
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(0);
                         let expect = header("expect").is_some_and(|v| v.contains("100"));
-                        drop(read_more);
                         if expect {
                             let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
                         }
