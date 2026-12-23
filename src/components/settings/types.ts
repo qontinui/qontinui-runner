@@ -153,6 +153,8 @@ export interface AccountUsageInfo {
   config_dir: string;
   label: string;
   utilization: number;
+  /** No weekly figure was read, so `utilization` is a placeholder. */
+  weekly_unread?: boolean;
   rate_limit_type: string | null;
   resets_at: number | null;
   status: string | null;
