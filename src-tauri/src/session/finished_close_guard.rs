@@ -687,6 +687,7 @@ mod tests {
         let mut v = WindDownView::from_verdict(
             &Eligibility::Eligible { since_ms: 0 },
             SessionKind::Terminal,
+            qontinui_runner_lib::wind_down::GridIdle::Idle { since_ms: 0 },
         );
         v.finished_at_ms = stamp;
         v
@@ -812,6 +813,7 @@ mod tests {
                 reason: IneligibleReason::LiveChildren,
             },
             SessionKind::Terminal,
+            qontinui_runner_lib::wind_down::GridIdle::Idle { since_ms: 0 },
         );
         v.finished_at_ms = Some(AFTER);
         f.view = Some(v);
@@ -824,6 +826,7 @@ mod tests {
                 until_ms: 1,
             },
             SessionKind::Terminal,
+            qontinui_runner_lib::wind_down::GridIdle::Idle { since_ms: 0 },
         ));
         assert_eq!(f.outcome(), held("eligibility", "not_yet"));
 
@@ -838,6 +841,7 @@ mod tests {
                 reason: UnknownReason::ChildrenUnknown,
             },
             SessionKind::Terminal,
+            qontinui_runner_lib::wind_down::GridIdle::Idle { since_ms: 0 },
         ));
         assert_eq!(f.outcome(), unknown("eligibility", "children_unknown"));
 
@@ -847,6 +851,7 @@ mod tests {
                 reason: UnknownReason::WorkStatusUnknown,
             },
             SessionKind::Terminal,
+            qontinui_runner_lib::wind_down::GridIdle::Idle { since_ms: 0 },
         ));
         assert_eq!(f.outcome(), unknown("eligibility", "work_status_unknown"));
 
