@@ -13,7 +13,7 @@
  * - "Restore deferred by drain — N waiting" while the coord device drain
  *   holds the restore back.
  *
- * Dismissible (remembered per restart). A sibling of `ResumeFailedBanner` in
+ * Dismissible (remembered per restart). A sibling of `SessionFailureBanner` in
  * the top-right advisory column; the model is pure (`stripModel`).
  */
 

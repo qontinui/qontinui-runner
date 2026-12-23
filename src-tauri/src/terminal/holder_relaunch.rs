@@ -392,7 +392,9 @@ pub async fn decide_relaunch<R, RF, P, PF, E, C, B>(
 /// that cannot be read — the oracle `terminal_claude_session_list_live` serves
 /// the webview, read the same way (an empty process table is a failed read).
 async fn live_session_ids() -> Option<HashSet<String>> {
-    let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
+    let config_dirs = crate::terminal::transcript::find_transcript_config_dirs(
+        &qontinui_runner_lib::cli_profile::claude::PROFILE,
+    );
     let snapshot = crate::process_capture::process_tree::snapshot_process_table_public().await;
     let live_pids =
         crate::session::claude_session_registry::live_pids_from_snapshot(&snapshot).ok()?;

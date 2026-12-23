@@ -341,6 +341,9 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     // finished-status-from-one-honest-door, Phase 5a): echoes the free-text
     // `finish_reason` and names coord row ids — the same class as stop-reason.
     "GET /sessions/{id}",
+    // The permission requests a structured session is waiting on, each with
+    // the tool's full input (commands, file contents) — the transcript's class.
+    "GET /sessions/{id}/permission-requests",
     "/session-repository",
     "/session-repository/*",
     "GET /health/diagnostic-screenshot",

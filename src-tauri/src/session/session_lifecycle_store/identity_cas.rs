@@ -450,6 +450,7 @@ mod tests {
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
             gate_dispatched_at: None,
+            lane: crate::session::session_lifecycle_store::SessionLane::Pty,
         }
     }
 

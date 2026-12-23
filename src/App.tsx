@@ -736,7 +736,7 @@ function AppContent() {
                   `position: fixed` stack that `SessionRecoveryBanner` below
                   and the terminal-page banners (`MidSessionToast`,
                   `HoldingLockBanner`, `WaitingLockBanner`,
-                  `ResumeFailedBanner`, and — as of the #1683 follow-up —
+                  `SessionFailureBanner`, and — as of the #1683 follow-up —
                   `DeconflictAdvisoryBanner`) portal into via `AdvisorySlot`,
                   so none of them can render superimposed on another.
                 */}

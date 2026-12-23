@@ -6004,13 +6004,19 @@ pub(crate) fn notify_continuation_holder_finished(terminal_id: &str, finished_at
     );
 }
 
+/// Whether `terminal_id` hosts a registered gate continuation. Its crash is
+/// coord's to re-deliver ([`notify_continuation_terminal_exit`] reports it), so
+/// the runner's own crash resume stands down.
+pub(crate) fn hosts_live_continuation(terminal_id: &str) -> bool {
+    lock_recover(continuation_sessions(), "continuation_sessions")
+        .live
+        .contains_key(terminal_id)
+}
+
 /// Whether a finished mark of `finished_at` on `terminal_id` releases a
 /// registered continuation's anchor slot.
 fn finish_releases_a_continuation(terminal_id: &str, finished_at: Option<i64>) -> bool {
-    finished_at.is_some()
-        && lock_recover(continuation_sessions(), "continuation_sessions")
-            .live
-            .contains_key(terminal_id)
+    finished_at.is_some() && hosts_live_continuation(terminal_id)
 }
 
 /// Fire the runner-side work-outcome fallback for one ended continuation, if it
@@ -10416,7 +10422,7 @@ pub(crate) fn build_continuation_claude_command(
     // and it keeps this builder pure so the argv-shape regressions below assert
     // against a fixed vector instead of whatever is on the machine's disk.
     hook_settings_args: Vec<String>,
-    launch_cfg: &crate::claude_session::launch_spec::LaunchConfig,
+    launch_cfg: &crate::session::launch_spec::LaunchConfig,
     // The model family coord decided for this spawn (`launch_model`, validated
     // by [`LaunchFrame::resolve`]). Bound into `LaunchSpec.model`, which
     // renders exactly one `--model` and drops any template `--model`, in
@@ -10428,7 +10434,7 @@ pub(crate) fn build_continuation_claude_command(
     // dropped. `None` keeps the template / account default.
     launch_effort: Option<String>,
 ) -> Vec<String> {
-    use crate::claude_session::launch_spec::{render_argv, LaunchSpec, PermissionMode};
+    use crate::session::launch_spec::{render_argv, LaunchSpec, PermissionMode};
 
     // `extra_required` is the caller-authoritative, verbatim tail — never
     // reordered or deduped by the seam. It carries, IN ORDER:
@@ -10608,7 +10614,7 @@ async fn run_continuation_terminal(
     let spawn_name = payload
         .session_name
         .as_deref()
-        .and_then(crate::claude_session::launch_spec::sanitize_session_name);
+        .and_then(crate::session::launch_spec::sanitize_session_name);
     let title = spawn_name.clone().unwrap_or_else(|| {
         payload
             .anchor_key
@@ -10668,9 +10674,8 @@ async fn run_continuation_terminal(
     // carries the runner-context briefing and that briefing's memory clause is
     // gated on the per-session provisioning OUTCOME (plan
     // `2026-08-21-memory-clause-liveness-gate-is-coarser-than-the-session`).
-    let launch_cfg = crate::claude_session::launch_spec::LaunchConfig::from_settings(
-        selected_config_dir.as_deref(),
-    );
+    let launch_cfg =
+        crate::session::launch_spec::LaunchConfig::from_settings(selected_config_dir.as_deref());
 
     // First repo (if any) is the session's intent_repo for coord attribution.
     let intent_repo = payload.repos.first().cloned();
@@ -12045,7 +12050,9 @@ fn continuation_transcripts(
     let paths = selected_config_dir
         .map(std::path::PathBuf::from)
         .into_iter()
-        .chain(crate::terminal::transcript::find_claude_config_dirs())
+        .chain(crate::terminal::transcript::find_transcript_config_dirs(
+            &qontinui_runner_lib::cli_profile::claude::PROFILE,
+        ))
         .flat_map(|dir| {
             spellings
                 .iter()
@@ -13337,9 +13344,10 @@ async fn run_condition_check_terminal(
     // Title from a short run-id prefix: "Condition check <8 chars>".
     let run_id_short: String = payload.run_id.chars().take(8).collect();
     // `check-<condition name>` when coord supplies one, else the run-id label.
-    let spawn_name = payload.condition_name.as_deref().and_then(|n| {
-        crate::claude_session::launch_spec::sanitize_session_name(&format!("check-{n}"))
-    });
+    let spawn_name = payload
+        .condition_name
+        .as_deref()
+        .and_then(|n| crate::session::launch_spec::sanitize_session_name(&format!("check-{n}")));
     let title = spawn_name
         .clone()
         .unwrap_or_else(|| format!("Condition check {run_id_short}"));
@@ -13375,9 +13383,8 @@ async fn run_condition_check_terminal(
     // into the shared launch seam. This spawn's OWN pick, never the shared
     // resolved dir read back after it.
     let selected_config_dir = resolve_account_for_spawn(None).await.dir;
-    let launch_cfg = crate::claude_session::launch_spec::LaunchConfig::from_settings(
-        selected_config_dir.as_deref(),
-    );
+    let launch_cfg =
+        crate::session::launch_spec::LaunchConfig::from_settings(selected_config_dir.as_deref());
     // coord's launch decision for this check (`conditions/dispatch.rs`
     // `spawn_frame` stamps the same `launch_*` keys): model via
     // `LaunchSpec.model`, effort via `LaunchSpec.effort`.
@@ -17286,13 +17293,13 @@ fn pinned_session_args(session_id: uuid::Uuid) -> Vec<String> {
 /// flag and neither is ever emitted twice (plan
 /// `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` V7).
 ///
-/// [`PermissionMode::DangerouslySkip`]: crate::claude_session::launch_spec::PermissionMode::DangerouslySkip
+/// [`PermissionMode::DangerouslySkip`]: crate::session::launch_spec::PermissionMode::DangerouslySkip
 fn headless_agent_args(
-    permission: &crate::claude_session::launch_spec::SessionPermissionSetting,
+    permission: &crate::session::launch_spec::SessionPermissionSetting,
     launch: &AppliedLaunch,
     session_args: Vec<String>,
 ) -> Vec<String> {
-    use crate::claude_session::launch_spec::PermissionMode;
+    use crate::session::launch_spec::PermissionMode;
     let mut args = permission.apply(PermissionMode::DangerouslySkip).render();
     args.extend(launch.headless_args());
     args.extend(session_args);
@@ -20576,7 +20583,7 @@ mod tests {
                 "-p do \"it\"".to_string(),
                 None,
                 Vec::new(),
-                &crate::claude_session::launch_spec::LaunchConfig::default(),
+                &crate::session::launch_spec::LaunchConfig::default(),
                 None,
                 None,
             )
@@ -20617,7 +20624,7 @@ mod tests {
                 policy_sha: "ab".repeat(32),
             }),
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20648,7 +20655,7 @@ mod tests {
             "do the thing".to_string(),
             None,
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20677,7 +20684,7 @@ mod tests {
             "run /implement-plan plans/x.md".to_string(),
             None,
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20709,7 +20716,7 @@ mod tests {
             "-prompt with dash".to_string(),
             None,
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20736,7 +20743,7 @@ mod tests {
                 "You are inside the Qontinui Runner.".to_string(),
             )),
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20794,7 +20801,7 @@ mod tests {
                 briefing,
             )),
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20836,7 +20843,7 @@ mod tests {
                 "--settings".to_string(),
                 "C:/hooks/claude_hook_settings.json".to_string(),
             ],
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20870,7 +20877,7 @@ mod tests {
             "do the thing".to_string(),
             None,
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20897,7 +20904,7 @@ mod tests {
                 "briefing".to_string(),
             )),
             vec!["--settings".to_string(), "C:/hooks/s.json".to_string()],
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20930,7 +20937,7 @@ mod tests {
             "do the thing".to_string(),
             Some(carrier),
             vec!["--settings".to_string(), "C:/hooks/s.json".to_string()],
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -20967,7 +20974,7 @@ mod tests {
                 "do the thing".to_string(),
                 Some(carrier.clone()),
                 vec![],
-                &crate::claude_session::launch_spec::LaunchConfig {
+                &crate::session::launch_spec::LaunchConfig {
                     default_template: template.map(str::to_string),
                     account_command: None,
                     ..Default::default()
@@ -21011,7 +21018,7 @@ mod tests {
                 "do the thing".to_string(),
                 None,
                 vec![],
-                &crate::claude_session::launch_spec::LaunchConfig {
+                &crate::session::launch_spec::LaunchConfig {
                     default_template: Some("claude --model opus".to_string()),
                     account_command: None,
                     ..Default::default()
@@ -21126,7 +21133,7 @@ mod tests {
                 "do the thing".to_string(),
                 carrier.clone(),
                 vec!["--settings".to_string(), "/h/s.json".to_string()],
-                &crate::claude_session::launch_spec::LaunchConfig::default(),
+                &crate::session::launch_spec::LaunchConfig::default(),
                 None,
                 None,
             );
@@ -22352,7 +22359,7 @@ mod tests {
                 compose_continuation_system_prompt("RUNNER CONTEXT".to_string(), Some(&brief)),
             )),
             Vec::new(),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             None,
             None,
         );
@@ -24817,7 +24824,7 @@ mod tests {
     /// terminal seam passes — so it never stalls on a prompt it cannot answer.
     #[test]
     fn headless_agent_args_skip_permissions_by_default() {
-        use crate::claude_session::launch_spec::SessionPermissionSetting;
+        use crate::session::launch_spec::SessionPermissionSetting;
         let id = uuid::Uuid::parse_str("99999999-9999-4999-8999-999999999999").unwrap();
         assert_eq!(
             headless_agent_args(
@@ -24837,7 +24844,7 @@ mod tests {
     /// `dontAsk` with exactly the configured tools, never the bypass flag.
     #[test]
     fn headless_agent_args_follow_an_allow_list_posture() {
-        use crate::claude_session::launch_spec::SessionPermissionSetting;
+        use crate::session::launch_spec::SessionPermissionSetting;
         let id = uuid::Uuid::parse_str("99999999-9999-4999-8999-999999999999").unwrap();
         let posture = SessionPermissionSetting::AllowList {
             tools: vec!["Read".to_string(), "Bash(git status)".to_string()],
@@ -24865,7 +24872,7 @@ mod tests {
     /// the permission posture and the session pin.
     #[test]
     fn headless_agent_args_carry_the_frames_launch_decision() {
-        use crate::claude_session::launch_spec::SessionPermissionSetting;
+        use crate::session::launch_spec::SessionPermissionSetting;
         let id = uuid::Uuid::parse_str("99999999-9999-4999-8999-999999999999").unwrap();
         let launch: LaunchFrame = serde_json::from_value(serde_json::json!({
             "launch_model": "sonnet",
@@ -24895,7 +24902,7 @@ mod tests {
     /// while a valid `launch_model` beside it still applies.
     #[test]
     fn headless_agent_args_drop_an_invalid_launch_effort() {
-        use crate::claude_session::launch_spec::SessionPermissionSetting;
+        use crate::session::launch_spec::SessionPermissionSetting;
         let id = uuid::Uuid::parse_str("99999999-9999-4999-8999-999999999999").unwrap();
         let launch: LaunchFrame = serde_json::from_value(serde_json::json!({
             "launch_model": "opus",
@@ -25167,7 +25174,7 @@ mod tests {
             // ahead of the session pin, so the headless child never runs in
             // `default` mode and stalls on a prompt it cannot answer.
             let expected = crate::settings::get_claude_session_permission()
-                .apply(crate::claude_session::launch_spec::PermissionMode::DangerouslySkip)
+                .apply(crate::session::launch_spec::PermissionMode::DangerouslySkip)
                 .render();
             let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
             assert!(

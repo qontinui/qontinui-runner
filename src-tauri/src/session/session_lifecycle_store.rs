@@ -777,6 +777,20 @@ impl SessionIdentityUpdate {
     }
 }
 
+/// Which lane hosts a session (plan
+/// `2026-09-20-ai-session-handling-is-claude-shaped-provider-manifest-and-failure-taxonomy`,
+/// Phase 6). Wire spelling `"pty"` / `"structured"`, mirrored by the frontend
+/// `SessionLane` union in `src/components/terminal/types.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLane {
+    /// The CLI's TUI in a PTY, driven by keystrokes.
+    #[default]
+    Pty,
+    /// The CLI's machine protocol (Claude's stream-json) — no PTY.
+    Structured,
+}
+
 /// One persisted terminal-session lifecycle record, keyed by
 /// `claude_session_id`. Timestamps are unix epoch millis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,6 +844,11 @@ pub struct TerminalSessionRecord {
     /// [`default_provider`]); they are all Claude today.
     #[serde(default = "default_provider")]
     pub provider: String,
+    /// Which lane hosts the session: a PTY-hosted TUI, or the structured
+    /// (stream-json) lane. `#[serde(default)]`: every record written before the
+    /// field existed was a PTY session's, and reads back as `pty`.
+    #[serde(default)]
+    pub lane: SessionLane,
     /// How `claude_session_id` was bound:
     ///
     /// - `"authoritative"` — the runner KNOWS the id exactly (it pre-pinned
@@ -1466,6 +1485,7 @@ impl TerminalSessionRecord {
             closed_at: None,
             close_reason: None,
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: SessionLane::Pty,
             origin: Some(origin.to_string()),
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -2597,6 +2617,9 @@ impl SessionLifecycleStore {
             entry.terminal_id = rec.terminal_id;
         }
         entry.provider = rec.provider;
+        // The lane of the latest write: one session id can move between lanes,
+        // and the writer knows which one it runs in.
+        entry.lane = rec.lane;
         // Unasserted origin (zone-move backstop / boot re-assert) must not
         // degrade an authoritative binding to reconciled — preserve on
         // None. The incoming value is normalized so a legacy caller still
@@ -2887,6 +2910,14 @@ impl SessionLifecycleStore {
                 "session_lifecycle_store: lock poisoned on hold_session_closes"
             ),
         }
+    }
+
+    /// Is a respawn proving a pane of `claude_session_id` right now — are its
+    /// closes held ([`Self::hold_session_closes`])?
+    pub fn is_session_held(&self, claude_session_id: &str) -> bool {
+        self.held_sessions
+            .lock()
+            .is_ok_and(|held| held.contains_key(claude_session_id))
     }
 
     /// The close held for `terminal_id` of a held session, without taking it.
@@ -3799,7 +3830,7 @@ impl SessionLifecycleStore {
     ///
     /// Both backend writers that record a `POST /terminals` session (the
     /// spawn-time identity seam in `terminal/session.rs` and the typed-line
-    /// sniff in `terminal/claude_resume_sniff.rs`) have no view of the grid,
+    /// sniff in `terminal/typed_resume_sniff.rs`) have no view of the grid,
     /// so they write `zone_index: 0`. The frontend's zone backstop
     /// (`useRecordedZoneBackstop`) is the only party that sees where the tab
     /// actually landed, and it never wrote these records, so it must not
@@ -7261,7 +7292,7 @@ fn awaiting_prior_boot_restore(
 ///    ([`crate::session::session_ledger::resolve_config_dir`]), where an
 ///    unprobed holder set is unknown.
 fn boot_restore_needs_account(r: &TerminalSessionRecord, probe: &dyn TranscriptProbe) -> bool {
-    use crate::session::provider_adapter::{adapter_for, RestoreTier};
+    use crate::session::provider_adapter::RestoreTier;
     if !crate::session::session_id::is_valid_session_id(&r.claude_session_id) {
         return false;
     }
@@ -7275,8 +7306,14 @@ fn boot_restore_needs_account(r: &TerminalSessionRecord, probe: &dyn TranscriptP
     if working_dir.is_some_and(|wd| !probe.transcript_exists(&r.claude_session_id, Some(wd))) {
         return false;
     }
-    let adapter = adapter_for(&r.provider);
-    if adapter.provider() != DEFAULT_PROVIDER || adapter.restore_tier() != RestoreTier::Full {
+    // A provider with no profile is never full (plan
+    // 2026-09-20-ai-session-handling-is-claude-shaped-provider-manifest-and-failure-taxonomy).
+    let Some(profile) = qontinui_runner_lib::cli_profile::profile_for(&r.provider) else {
+        return false;
+    };
+    if profile.id != DEFAULT_PROVIDER
+        || RestoreTier::from(profile.restore_tier) != RestoreTier::Full
+    {
         return false;
     }
     let has_recorded = r
@@ -8627,6 +8664,7 @@ pub(crate) fn test_open_record(id: &str) -> TerminalSessionRecord {
         closed_at: None,
         close_reason: None,
         provider: DEFAULT_PROVIDER.to_string(),
+        lane: SessionLane::Pty,
         origin: None,
         restore_pending_at: None,
         awaiting_account_since: None,
@@ -8865,6 +8903,7 @@ mod tests {
             closed_at: None,
             close_reason: None,
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: SessionLane::Pty,
             origin: None,
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -14309,6 +14348,7 @@ mod tests {
             closed_at,
             close_reason: close_reason.map(str::to_string),
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: SessionLane::Pty,
             origin: None,
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -15099,10 +15139,11 @@ mod tests {
         let mut no_origin = unrecorded("no-origin");
         no_origin.origin = None;
         let no_transcript = unrecorded("no-transcript");
-        // Parity, not a gemini rule: no Gemini adapter ships, so the frontend's
-        // `providerDescriptorFor` (like `adapter_for` here) resolves `gemini`
-        // to the full-tier Claude descriptor and calls this row needs-account.
-        // When a Gemini adapter lands on both sides this row stops being held.
+        // Parity, not a gemini rule: no Gemini profile ships, so the frontend's
+        // `providerDescriptorFor` returns null for `gemini` and `profile_for`
+        // here returns None — neither falls back to the Claude descriptor, so
+        // the row is never needs-account and is NOT held (plan
+        // 2026-09-20-ai-session-handling-is-claude-shaped-provider-manifest-and-failure-taxonomy).
         let mut gemini = unrecorded("gemini");
         gemini.provider = "gemini".to_string();
         write_fixture(
@@ -15127,7 +15168,6 @@ mod tests {
         assert_eq!(
             held,
             vec![
-                "gemini".to_string(),
                 "no-holder".to_string(),
                 "observed".to_string(),
                 "two-holders".to_string()

@@ -63,6 +63,7 @@ pub mod claude_activity; // The ACTIVITY axis of a live `claude` (working/idle/s
 pub mod claude_hook;
 pub mod claude_session_registry;
 pub mod closeout_spool; // Producer for the two closeout outbox kinds — the loopback coord-write forwarders spool here when coord is UNREACHABLE (plan 2026-08-28-closeout-has-no-durable-store-when-the-runner-is-offline, Phase 3)
+pub mod codex_capture; // Codex read-back identity: the session id from its rollout file, matched by cwd (plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 6)
 pub mod continuation_finish_relay; // Relays a gate continuation's own work_completed/work_abandoned onto session_status finished, on its own ticker (plan 2026-10-28-finished-gate-continuations-never-free-a-slot-so-the-box-deadlocks-at-the-continuation-cap, Phase 2)
 pub mod continuation_outcome_outbox; // Durable retry for a gate continuation's consume OUTCOME post (plan 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume, Phase 2)
 pub mod coord_identity; // THE seam that re-keys a pane's coord row to the harness id pid-exact evidence names — hook, rung 2, R2 resume (plan 2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row, D1)
@@ -73,10 +74,13 @@ pub mod create; // Remote-CREATE grants: the `create_request` directive arm + de
 #[cfg(test)]
 pub(crate) mod drain_probe; // Loopback coord that fails a test when a response body is left unread (lifecycle plan Phase 85)
 pub mod duplicate_hosts; // Report a session live in two processes from the provider registry, report-only (plan 2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions, Phase 5)
+pub mod failure; // One session-failure taxonomy + classifier + recovery table (plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 7)
+pub mod failure_recovery; // Records, announces and executes the recovery policy for a classified failure (same plan, Phase 7)
 pub mod handoff;
 pub mod identity_stamp; // Reports every session id this machine can resolve (account root + names, live or ended) to coord's POST /coord/session-identity/:device_id (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
 pub mod in_flight; // The ONE session-scope in-flight registry — migration, resume door and respawn receiver; held by the lifecycle poll (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
 pub mod intent;
+pub mod launch_spec; // The profile-driven AI-CLI launch builder: one flag model, argv + PTY renderers (moved from claude_session/ by plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 6)
 pub mod live_holders; // The ONE pid -> runner-pane attribution for live claude processes (plan 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity, Phase 2)
 pub mod local_store;
 #[cfg(all(test, target_os = "linux"))]

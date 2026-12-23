@@ -1263,6 +1263,11 @@ impl TerminalManager {
         let page_id = page_id.unwrap_or_else(|| "default".to_string());
 
         let emitter = app_handle.clone();
+        // A remote pane's child is on another machine: its exit is not an
+        // AI-session failure this runner can recover, and its cell stays empty.
+        // An adopted holder pane's child is LOCAL, and is identified below.
+        let pane_cli = crate::session::failure_recovery::PaneCliCell::default();
+        let adopted_child = holder_state.is_some().then(|| io.pid()).flatten();
         let session = TerminalSession::spawn_with_io(
             id.clone(),
             title,
@@ -1274,7 +1279,13 @@ impl TerminalManager {
             self.interceptor.clone(),
             io,
             pinned_session_id,
+            pane_cli.clone(),
         )?;
+        crate::session::failure_recovery::identify_adopted_child(
+            pane_cli,
+            id.clone(),
+            adopted_child,
+        );
 
         if let Some(state) = holder_state {
             session.set_holder_state(state);
@@ -1971,29 +1982,24 @@ impl TerminalManager {
     }
 }
 
-/// Whether a spawn command line implies a Claude session running with tool
+/// Whether a spawn command line implies an AI-CLI session running with tool
 /// permissions bypassed — i.e. one that can never legitimately stall on a
 /// tool-approval prompt.
 ///
-/// True iff the argv contains either:
-/// - `--dangerously-skip-permissions` (the runner-spawned gate-continuation
-///   form, `agent_runtime.rs`), or
-/// - `--permission-mode bypassPermissions` (the operator-resume form). The two
-///   tokens may be a single joined arg (`--permission-mode=bypassPermissions`)
-///   or two adjacent args (`--permission-mode`, `bypassPermissions`); both are
-///   handled. The whole command is joined and substring-matched so a flag
-///   embedded inside a shell wrapper string (e.g.
-///   `CLAUDE_CONFIG_DIR=… claude --permission-mode bypassPermissions`) is still
-///   caught.
+/// True iff the argv, joined with spaces, carries one of any CLI profile's
+/// auto-approve `detect` spellings
+/// ([`qontinui_runner_lib::cli_profile::command_implies_auto_approve`]) — for
+/// Claude Code the runner-spawned gate-continuation form
+/// (`--dangerously-skip-permissions`, `agent_runtime.rs`) and the
+/// operator-resume form (`--permission-mode bypassPermissions`, as one joined
+/// arg or two adjacent ones). Joining is what catches a flag embedded inside a
+/// shell wrapper string (`CLAUDE_CONFIG_DIR=… claude --permission-mode …`).
 ///
 /// `pub(crate)` so the typed-input resume sniff
-/// ([`super::claude_resume_sniff`], #548 Phase 2) reuses the SAME matcher —
+/// ([`super::typed_resume_sniff`], #548 Phase 2) reuses the SAME matcher —
 /// one definition of "bypass-implying command" for spawn-argv and typed paths.
 pub(crate) fn command_implies_bypass_permissions(argv: &[String]) -> bool {
-    let joined = argv.join(" ");
-    joined.contains("--dangerously-skip-permissions")
-        || joined.contains("--permission-mode bypassPermissions")
-        || joined.contains("--permission-mode=bypassPermissions")
+    qontinui_runner_lib::cli_profile::command_implies_auto_approve(argv)
 }
 
 /// What the lifecycle record's `tenant_id` is stamped with for a spawn: the

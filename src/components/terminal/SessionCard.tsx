@@ -44,6 +44,7 @@ import {
   type SessionLocation,
   type SessionStatus,
 } from "./sessionStatusModel";
+import { providerLabel } from "./providerAdapter";
 
 interface PromoteToWorktreeData {
   worktree_id: string;
@@ -708,6 +709,7 @@ function SessionCardInner({
         data-session-unseen={unseen ? unseenAttr(unseen) : "untracked"}
         aria-selected={isChecked}
         aria-current={isOnScreen ? "true" : undefined}
+        data-session-provider={session.provider}
         // `accessibleName` and `ai/find` resolve on this. `title` carries the
         // rich multi-line tooltip, which makes a poor name, so the headline is
         // stated separately here; the tooltip is unchanged visually.
@@ -754,6 +756,12 @@ function SessionCardInner({
               role="img"
             />
           )}
+          <span
+            className="px-1 py-0 rounded text-[9px] font-medium shrink-0 bg-[#7aa2f7]/10 text-[#7aa2f7]"
+            data-testid={`session-card-provider-${session.sessionId}`}
+          >
+            {providerLabel(session.provider)}
+          </span>
           {isOnScreen && (
             <span
               data-testid="session-card-on-screen"

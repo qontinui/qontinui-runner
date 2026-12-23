@@ -105,7 +105,7 @@ pub fn inherited_markers_detail(markers: &[&str]) -> String {
 /// identity shim (`bin/qontinui_shim.rs`) decides from it whether to append
 /// `--session-id $QONTINUI_PINNED_SESSION_ID`, the runner's terminal seam
 /// decides from it whether a pane started without that shim lost its pin, and
-/// the launch-template composer (`claude_session::launch_spec`) drops a
+/// the launch-template composer (`session::launch_spec`) drops a
 /// template unit it matches when the spec pins the session (plan
 /// `2026-11-21-a-live-claude-session-loses-its-sessions-pid-json-record`,
 /// Phase 2). The `.bash` and `.cmd` script shims

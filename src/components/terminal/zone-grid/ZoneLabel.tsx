@@ -15,6 +15,7 @@ import { useDisplayTitle, usePaneLabel } from "../displayTitle";
 import { PaneLabelText, TabPaneLabel } from "../PaneLabelView";
 import { zoneHeaderReserveClass, zoneHeaderToggleClass } from "./headerReserve";
 import { formatTotalOutput } from "./outputSize";
+import { providerLabel } from "../providerAdapter";
 
 /**
  * UI Bridge registration spec for a zone header (boot-restore remediation
@@ -211,6 +212,17 @@ export function ZoneLabel({
           data-tmux-position={`${position.index}/${position.count}`}
         >
           {position.index} / {position.count}
+        </span>
+      )}
+
+      {/* Which AI CLI the tab launched (Phase 6). Absent for a plain shell and
+          for a tab whose provider is not yet known. */}
+      {tab.sessionProvider && (
+        <span
+          className="shrink-0 text-[8px] text-[#7aa2f7] bg-[#7aa2f7]/10 px-1 py-0 rounded"
+          data-session-provider={tab.sessionProvider}
+        >
+          {providerLabel(tab.sessionProvider)}
         </span>
       )}
 

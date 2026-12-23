@@ -1368,7 +1368,9 @@ fn transcript_conjuncts(
     claude_pid: u32,
     process_started_ms: Option<i64>,
 ) -> (Result<bool, String>, Result<bool, String>) {
-    let mut roots = crate::terminal::transcript::find_claude_config_dirs();
+    let mut roots = crate::terminal::transcript::find_transcript_config_dirs(
+        &qontinui_runner_lib::cli_profile::claude::PROFILE,
+    );
     if let Some(own) =
         crate::process_capture::process_tree::config_dir_of_pid(claude_pid).map(PathBuf::from)
     {
@@ -3808,6 +3810,7 @@ mod tests {
             closed_at: None,
             close_reason: None,
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: crate::session::session_lifecycle_store::SessionLane::Pty,
             origin: Some(crate::session::session_lifecycle_store::ORIGIN_AUTHORITATIVE.to_string()),
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -4427,6 +4430,7 @@ mod tests {
         use crate::terminal::graceful_exit::{ClaudeProbe, PaneProcesses, ProcIdentity};
         let no_claude = ClaudeProbe::Readable(PaneProcesses {
             subtree_claude: vec![],
+            provider: None,
             top_level_children: 0,
             exempted_children: Vec::new(),
             tracked_alive: vec![],
@@ -4446,6 +4450,7 @@ mod tests {
                 pid: 42,
                 started_at: 1,
             }],
+            provider: Some("claude".to_string()),
             top_level_children: 0,
             exempted_children: Vec::new(),
             tracked_alive: vec![],

@@ -550,7 +550,11 @@ fn is_limit_wait_banner(row: &str) -> bool {
     let n = normalize(row);
     n.contains("continuing automatically at")
         || (n.contains("esc to cancel")
-            && crate::terminal::usage_limit::window_indicates_usage_limit(row).is_some())
+            && crate::terminal::usage_limit::window_indicates_usage_limit(
+                row,
+                &qontinui_runner_lib::cli_profile::claude::PROFILE.usage_limit_phrases,
+            )
+            .is_some())
 }
 
 /// Pure: whether the one `Esc` may be sent on `screen`, re-read IMMEDIATELY

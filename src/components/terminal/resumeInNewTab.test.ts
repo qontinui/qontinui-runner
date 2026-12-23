@@ -21,7 +21,9 @@ vi.mock("@/lib/instance-storage", () => ({
 }));
 
 import { invoke } from "@tauri-apps/api/core";
+import servedProfiles from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
 import { recallSessionId } from "./lastKnownSessionIds";
+import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 import {
   describeResumeFailure,
   forkInNewTab,
@@ -546,7 +548,7 @@ describe("resumeProfileBatch — the zone-profile restore under the in-flight cl
   });
 });
 
-describe("retryResumeArgs (the ResumeFailedBanner Retry)", () => {
+describe("retryResumeArgs (the SessionFailureBanner Retry)", () => {
   it("records a default-home session under its explicit path while typing no dir", () => {
     const tab = {
       id: "tab-1",
@@ -683,6 +685,9 @@ describe("forkInNewTab (the resume-live dialog's 'Fork as a new conversation')",
 });
 
 describe("runVerifiedFork", () => {
+  beforeEach(() => setCliProfiles(servedProfiles as ServedCliProfile[]));
+  afterEach(() => resetCliProfiles());
+
   const base = {
     terminalRefs: new Map(),
     tabId: "tab-1",
@@ -710,6 +715,18 @@ describe("runVerifiedFork", () => {
     for (const [, updates] of updateTab.mock.calls) {
       expect(updates).not.toHaveProperty("resumeFailed");
     }
+  });
+
+  it("types nothing when the runner serves no profile for the provider", async () => {
+    const typeAndVerify = vi.fn(async () => "verified" as const);
+    const buildCommand = vi.fn(async () => "x --resume abc-123\r");
+    const updateTab = vi.fn();
+    await expect(
+      runVerifiedFork({ ...base, provider: "nosuch", updateTab, buildCommand, typeAndVerify }),
+    ).resolves.toBe("unavailable");
+    expect(buildCommand).not.toHaveBeenCalled();
+    expect(typeAndVerify).not.toHaveBeenCalled();
+    expect(updateTab).toHaveBeenLastCalledWith("tab-1", { isReconnecting: false });
   });
 
   it("types nothing when the command does not end in --resume <id>", async () => {

@@ -1,11 +1,22 @@
 //! Usage-limit detection over the rendered terminal grid.
 //!
 //! A periodic poller ([`scan_grids_once`] / [`spawn_grid_scan_loop`]) reads each
-//! live terminal's *rendered* VT grid (not its raw byte stream) and watches for
-//! the Claude CLI's token-exhaustion messages ("Claude usage limit reached",
-//! "5-hour limit reached ∙ resets …", "You've hit your weekly limit · resets …",
-//! …). When one appears it hands a (debounced) hint to
-//! [`super::account_migration::handle_usage_limit_hint`].
+//! live AI session's *rendered* VT grid (not its raw byte stream) and watches
+//! for the usage-limit phrases its CLI's profile declares
+//! (`CliProfile::usage_limit_phrases` — for Claude "usage limit reached",
+//! "5-hour limit reached ∙ resets …", …), keyed by the provider the terminal's
+//! lifecycle record names. When one appears it REPORTS a (debounced)
+//! `FailureSignal::GridPhrase` to `session::failure_recovery`, and does nothing
+//! else: the recovery table decides what a `quota_exhausted` hint means (today
+//! the confirm-then-migrate path in
+//! [`super::account_migration::handle_usage_limit_hint`]). This scanner holds
+//! no phrase list of its own and takes no action of its own (plan
+//! `2026-09-20-ai-session-handling-is-claude-shaped-provider-manifest-and-failure-taxonomy`,
+//! Phase 7), so a limit is never handled twice.
+//!
+//! A terminal with no lifecycle record, or whose recorded provider has no
+//! profile, is not scanned: it has no declared phrases, and the migration path
+//! could not act on it anyway (it needs the record's transcript binding).
 //!
 //! ## Why scan the grid, not the byte stream
 //!
@@ -67,66 +78,6 @@ use tracing::{debug, info, warn};
 use super::output_scan::normalize;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
-/// Lowercased substrings that indicate the Claude CLI hit a usage limit.
-///
-/// Matched against a lowercased, whitespace-collapsed snapshot of the rendered
-/// screen (the VT grid is already ANSI-resolved). Generous on purpose — a false
-/// hint costs one
-/// (rate-limited) usage probe downstream, while a missed hint strands a session
-/// on a dead account.
-const USAGE_LIMIT_PATTERNS: &[&str] = &[
-    "usage limit reached",
-    "5-hour limit reached",
-    "weekly limit reached",
-    "hit your usage limit",
-    // CLI 2.1.x banner: "You've hit your weekly limit · resets Oct 17, 10pm".
-    // None of the "… limit reached" spellings match it (2026-10-16 and
-    // 2026-10-20: sessions stranded on it with a healthy migration target
-    // idle). The leading "You've" is omitted — apostrophe style varies.
-    "hit your weekly limit",
-    "hit your 5-hour limit",
-    "hit your session limit",
-    "out of extra usage",
-    "session limit reached",
-    "hit your opus limit",
-    "hit your sonnet limit",
-    "hit your fable limit",
-    // A per-model cap's other spelling: "You've reached your Fable limit. Run
-    // /usage-credits to continue or switch models".
-    "reached your fable limit",
-    "hit your limit",
-    // An org/account monthly SPEND cap: "You've hit your org's monthly spend
-    // limit". No "… limit reached" / "hit your limit" spelling matches it
-    // (plan 2026-11-13-devops-scheduled-remote-agent-relaunches-into-an-exhausted-account,
-    // Evidence 3). The usage probe cannot see a spend cap, so this banner is
-    // the only signal there is. The headless classifier (`ai_provider::limit_hit`)
-    // treats it as a catch-all that only a stated reset confirms.
-    "spend limit",
-    // Generic catch-alls LAST (specific patterns above win the label). The
-    // CLI's phrasing shifts across releases ("Opus weekly limit reached",
-    // "limit reached ∙ resets 3am", "You're out of usage until…") — a missed
-    // hint strands a session on a dead account, while a false hint costs one
-    // probe-confirmed no-op.
-    "limit reached",
-    "out of usage",
-    // Menu-only signal, after the catch-alls; any banner keeps the label (plan
-    // 2026-11-12-a-limit-hit-by-a-background-subagent-shows-only-the-rate-limit-menu-so-the-pane-is-never-migrated).
-    // When a BACKGROUND subagent hits the limit, the pane paints only the
-    // /rate-limit-options menu ("What do you want to do? 1. Stop and wait for
-    // limit to reset …") under "Waiting for 1 background agent to finish" —
-    // no "hit your …" banner, so none of the entries above matched and the
-    // pane sat unmigrated for 14 h. The menu's stop option is matched, not
-    // its question, because "What do you want to do?" titles unrelated Claude
-    // Code menus too; claude-config's `LIMIT_MENU` (close-finished-sessions.py)
-    // reads this menu by the same option text. The label is conditional in
-    // the CLI (2.1.323): it is just "Stop" for a usage-billed account, and for
-    // a `credits_required` overage rejection on any account, and this entry
-    // is read by `limit_menu_stop` instead (plan follow-up d5c89e8e). A weekly or
-    // 5-hour limit on a subscription account, the measured case, draws the
-    // full text.
-    "stop and wait for limit to reset",
-];
-
 /// Minimum gap between two hint firings for the same terminal. A limit message
 /// that stays painted (full-screen TUI) must not hammer the probe path.
 const HINT_DEBOUNCE: Duration = Duration::from_secs(300);
@@ -135,8 +86,29 @@ const HINT_DEBOUNCE: Duration = Duration::from_secs(300);
 
 /// Label returned for the bare-"Stop" `/rate-limit-options` menu (plan
 /// 2026-11-14-a-rate-limit-menu-whose-first-option-is-a-bare-stop-is-never-read-as-a-usage-limit).
-/// Not in [`USAGE_LIMIT_PATTERNS`]: it is a structural match, not a substring.
+/// Not among a profile's `usage_limit_phrases`: it is a structural match, not a
+/// substring.
 const LIMIT_MENU_STOP_LABEL: &str = "rate-limit menu: stop";
+
+/// The menu's full first option, as the Claude profile declares it. A profile
+/// that declares this phrase is one whose CLI draws the menu, so only its
+/// screens are also read for the bare-"Stop" form ([`limit_menu_stop`]).
+const LIMIT_MENU_FULL_STOP_OPTION: &str = "stop and wait for limit to reset";
+
+/// Whether `profile`'s CLI draws the `/rate-limit-options` menu.
+fn draws_limit_menu(phrases: &[String]) -> bool {
+    phrases.iter().any(|p| p == LIMIT_MENU_FULL_STOP_OPTION)
+}
+
+/// Whether `label` is what the scanner reports for `profile`'s bare-"Stop"
+/// limit menu. The classifier asks: the label is not a usage-limit phrase, so
+/// without this a detected menu would read as an unknown failure.
+pub(crate) fn is_limit_menu_label(
+    profile: &qontinui_types::cli_session::CliProfile,
+    label: &str,
+) -> bool {
+    label == LIMIT_MENU_STOP_LABEL && draws_limit_menu(&profile.usage_limit_phrases)
+}
 
 /// The menu's first option as a whole option: `1. stop` and then either the
 /// numbered second row (capture 1 = `2. `) or the key hint (`enter to confirm`),
@@ -211,21 +183,33 @@ pub(crate) fn limit_menu_stop(normalized: &str) -> Option<&'static str> {
     None
 }
 
-/// First matching usage-limit pattern in ALREADY-normalized screen text, if any.
-fn normalized_indicates_usage_limit(normalized: &str) -> Option<&'static str> {
-    USAGE_LIMIT_PATTERNS
+/// First of `phrases` (a profile's `usage_limit_phrases`, already lowercase,
+/// in the profile's order — specific phrasings first, so they win the label)
+/// found in ALREADY-normalized screen text.
+///
+/// The match is generous on purpose: a false hint costs one probe-confirmed
+/// no-op downstream, while a missed hint strands a session on a dead account.
+fn normalized_indicates_usage_limit<'a>(
+    normalized: &str,
+    phrases: &'a [String],
+) -> Option<&'a str> {
+    phrases
         .iter()
-        .find(|p| normalized.contains(*p))
-        .copied()
-        .or_else(|| limit_menu_stop(normalized))
+        .map(String::as_str)
+        .find(|p| normalized.contains(p))
+        .or_else(|| {
+            draws_limit_menu(phrases)
+                .then(|| limit_menu_stop(normalized))
+                .flatten()
+        })
 }
 
-/// First matching usage-limit pattern in a raw (un-normalized) screen/window.
-/// Normalizes then delegates — the matcher [`scan_grids_once`] runs (through
-/// [`scan_pane`], on the bottom rows alone for a lifted respawned pane) on every
-/// due terminal's rendered screen, and the seam the unit tests enter through.
-pub fn window_indicates_usage_limit(window: &str) -> Option<&'static str> {
-    normalized_indicates_usage_limit(&normalize(window))
+/// [`normalized_indicates_usage_limit`] over a raw (un-normalized) screen — the
+/// matcher [`scan_grids_once`] runs (through [`scan_pane`], on the bottom rows
+/// alone for a lifted respawned pane) on every due terminal's rendered screen,
+/// and the seam the unit tests enter through.
+pub fn window_indicates_usage_limit<'a>(window: &str, phrases: &'a [String]) -> Option<&'a str> {
+    normalized_indicates_usage_limit(&normalize(window), phrases)
 }
 
 /// Painted by the Claude CLI's spinner row while a turn is in progress.
@@ -263,17 +247,20 @@ pub fn screen_shows_turn(screen: &str) -> bool {
 /// verdict. A pane the migration respawned never matches while suppressed,
 /// and afterwards matches only a banner in [`bottom_rows_text`] — the replayed
 /// one can still sit higher up the screen (2026-10-23 review fix 3).
-fn match_for_verdict(
+fn match_for_verdict<'a>(
     screen: &str,
     verdict: super::migration_handoff::ReplayVerdict,
-) -> Option<&'static str> {
+    phrases: &'a [String],
+) -> Option<&'a str> {
     use super::migration_handoff::ReplayVerdict;
     match verdict {
         // The same matcher the unit tests enter through, so every fixture
         // there is a statement about this scan's matcher.
-        ReplayVerdict::NotRespawned => window_indicates_usage_limit(screen),
+        ReplayVerdict::NotRespawned => window_indicates_usage_limit(screen, phrases),
         ReplayVerdict::Suppressed => None,
-        ReplayVerdict::BottomRowsOnly => window_indicates_usage_limit(&bottom_rows_text(screen)),
+        ReplayVerdict::BottomRowsOnly => {
+            window_indicates_usage_limit(&bottom_rows_text(screen), phrases)
+        }
     }
 }
 
@@ -282,12 +269,13 @@ fn match_for_verdict(
 /// suppression is due to end is scanned even on an unchanged grid, so a
 /// banner frozen on a static screen fires once the window has passed
 /// (2026-10-23 review fix 4).
-fn scan_pane(
+fn scan_pane<'a>(
     terminal_id: &str,
     grid_changed: bool,
     read_screen: impl FnOnce() -> String,
+    phrases: &'a [String],
     now: Instant,
-) -> Option<Option<&'static str>> {
+) -> Option<Option<&'a str>> {
     let releasing = super::migration_handoff::replay_release_due(terminal_id, now);
     if !grid_changed && !releasing {
         return None;
@@ -298,9 +286,9 @@ fn scan_pane(
         screen_shows_turn(&text),
         now,
     );
-    let matched = match_for_verdict(&text, verdict);
+    let matched = match_for_verdict(&text, verdict, phrases);
     if verdict == super::migration_handoff::ReplayVerdict::Suppressed {
-        if let Some(pattern) = normalized_indicates_usage_limit(&normalize(&text)) {
+        if let Some(pattern) = normalized_indicates_usage_limit(&normalize(&text), phrases) {
             debug!(
                 terminal_id = %terminal_id,
                 pattern,
@@ -327,13 +315,13 @@ static SCAN_GATE: Mutex<Option<super::scan_gate::ScanGate>> = Mutex::new(None);
 
 /// Pure firing decision: given the matched pattern (if any), the terminal's
 /// last-fired time, and `now`, return the pattern iff a hint should fire and
-/// update `last_fired`. The unit-test seam.
-fn should_fire(
-    matched: Option<&'static str>,
+/// update `last_fired`. Debounce-gated level trigger. The unit-test seam.
+fn should_fire<'a>(
+    matched: Option<&'a str>,
     last_fired: &mut Option<Instant>,
     now: Instant,
     debounce: Duration,
-) -> Option<&'static str> {
+) -> Option<&'a str> {
     let pattern = matched?;
     if let Some(prev) = *last_fired {
         if now.duration_since(prev) < debounce {
@@ -349,14 +337,14 @@ fn should_fire(
 /// and that then freezes (a menu painted just after an earlier hint) would never
 /// be scanned again. Forgetting the watermark keeps it due until the debounce
 /// lets it fire.
-fn fire_or_keep_due(
+fn fire_or_keep_due<'a>(
     terminal_id: &str,
-    matched: Option<&'static str>,
+    matched: Option<&'a str>,
     last_fired: &mut Option<Instant>,
     gate: &mut super::scan_gate::ScanGate,
     now: Instant,
     debounce: Duration,
-) -> Option<&'static str> {
+) -> Option<&'a str> {
     let fired = should_fire(matched, last_fired, now, debounce);
     if matched.is_some() && fired.is_none() {
         gate.forget(terminal_id);
@@ -391,11 +379,54 @@ pub(crate) fn mark_due(terminal_id: &str) {
 
 // ── Grid scanner ─────────────────────────────────────────────────────────────
 
+/// What terminal `tid`'s open row lets a limit screen on it mean, and the
+/// profile whose phrases the screen is scanned for. `None` — nothing to look
+/// for — when no row is open on it or its provider has no profile.
+///
+/// A CONFIRMED session's limit screen is that session's failure. The
+/// spawn-time identity seam also writes a PROVISIONAL row for every pane,
+/// plain shells included, so an unconfirmed row's match names no failure
+/// (`SessionLifecycleStore::find_confirmed_open_by_terminal`). It is still
+/// scanned: a CLI whose SessionStart hook never reported, or has not yet, sits
+/// on a real limit screen the same way, and the usage-limit path proves which
+/// session the pane runs before it moves anything.
+fn scan_target(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    tid: &str,
+) -> Option<(ScanTarget, &'static qontinui_types::cli_session::CliProfile)> {
+    let (target, provider) = match store.find_confirmed_open_by_terminal(tid) {
+        Some(record) => {
+            let provider = record.provider.clone();
+            (ScanTarget::Session(Box::new(record)), provider)
+        }
+        None => (
+            ScanTarget::Unconfirmed,
+            store.find_open_by_terminal(tid)?.provider,
+        ),
+    };
+    let profile = qontinui_runner_lib::cli_profile::profile_for(&provider)?;
+    Some((target, profile))
+}
+
+/// Whose limit screen a match is — see [`scan_target`].
+#[derive(Debug)]
+enum ScanTarget {
+    /// A confirmed session's: reported as its failure.
+    Session(Box<crate::session::session_lifecycle_store::TerminalSessionRecord>),
+    /// An unconfirmed row's: handed to the usage-limit path, no failure
+    /// recorded.
+    Unconfirmed,
+}
+
 /// One scan pass over every live terminal: read its rendered screen, and for
-/// any terminal showing a usage-limit message (debounce-permitting) spawn the
-/// account-migration hint. Cheap: one `text_snapshot` + substring scan per
-/// terminal the scan gate reports as due, per tick.
+/// any AI session showing one of its profile's usage-limit phrases
+/// (debounce-permitting) report a grid-phrase failure signal — or, for a pane
+/// whose session is unconfirmed, run the usage-limit path alone. Cheap: one
+/// `text_snapshot` + substring scan per changed AI-session terminal per tick.
 pub fn scan_grids_once() {
+    use crate::session::failure::FailureSignal;
+    use crate::session::failure_recovery::{self, RecoveryTarget};
+    use crate::session::session_lifecycle_store::SessionLifecycleStore;
     use tauri::Manager;
 
     let Some(app) = crate::tauri_app_handle::current() else {
@@ -407,11 +438,14 @@ pub fn scan_grids_once() {
     // Taken BEFORE the terminal list: a pane respawned after this instant may
     // be missing from `sessions`, and the replay guard's retain keeps it.
     let scan_started = Instant::now();
+    let Some(store) = app.try_state::<Arc<SessionLifecycleStore>>() else {
+        return;
+    };
     let sessions = tm.sessions_snapshot();
 
-    // Decide under the fire-state lock, then dispatch with NO lock held (the
-    // hint handler is async + re-locks its own state).
-    let mut to_fire: Vec<(String, &'static str)> = Vec::new();
+    // Decide under the fire-state lock, then report with NO lock held (the
+    // recovery path re-locks its own state).
+    let mut to_fire: Vec<(String, ScanTarget, &'static str)> = Vec::new();
     {
         let mut state = FIRE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let map = state.get_or_insert_with(HashMap::new);
@@ -427,6 +461,18 @@ pub fn scan_grids_once() {
             // (`scan_pane`). The gate is always consulted, so its watermark
             // stays current.
             let grid_changed = gate.should_scan(tid, session.grid_generation());
+            // Cheap pre-check, so the session lookup below runs only for a pane
+            // `scan_pane` would read.
+            if !grid_changed && !super::migration_handoff::replay_release_due(tid, now) {
+                continue;
+            }
+            let Some((target, profile)) = scan_target(&store, tid) else {
+                // Not read, so not seen: the watermark must not record this
+                // screen, or a row opened over a frozen limit screen would
+                // never be scanned.
+                gate.forget(tid);
+                continue;
+            };
             // Read the *rendered* screen text (rows joined by `\n`). The grid is
             // the VT-parsed cell buffer, so this sees text inside a full-screen
             // TUI that synchronized-output batching hides from a byte scan. A
@@ -441,6 +487,7 @@ pub fn scan_grids_once() {
                     let guard = grid.lock().unwrap_or_else(|e| e.into_inner());
                     guard.text_snapshot().text
                 },
+                &profile.usage_limit_phrases,
                 now,
             ) else {
                 continue;
@@ -451,7 +498,7 @@ pub fn scan_grids_once() {
             if let Some(pattern) =
                 fire_or_keep_due(tid, matched, last_fired, gate, now, HINT_DEBOUNCE)
             {
-                to_fire.push((tid.clone(), pattern));
+                to_fire.push((tid.clone(), target, pattern));
             }
         }
         // Drop state for terminals that have gone away.
@@ -461,14 +508,53 @@ pub fn scan_grids_once() {
         super::migration_handoff::retain_live_panes(&live, scan_started);
     } // fire-state + scan-gate locks released
 
-    for (tid, pattern) in to_fire {
+    // A failure recorded against a terminal that has gone away described a
+    // session that is gone too. Outside the locks: it announces the clears.
+    failure_recovery::retain_live_terminals(&sessions.iter().map(|(t, _)| t).collect());
+    // Likewise a structured session the SessionManager no longer holds.
+    if let Some(sm) = app.try_state::<Arc<crate::claude_session::manager::SessionManager>>() {
+        let live: Vec<String> = sm
+            .list_all_with_state()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        failure_recovery::retain_live_structured(&live.iter().collect());
+    }
+
+    for (terminal_id, target, pattern) in to_fire {
+        let record = match target {
+            ScanTarget::Session(record) => record,
+            ScanTarget::Unconfirmed => {
+                info!(
+                    terminal_id,
+                    pattern, "usage-limit message detected on a pane with no confirmed session"
+                );
+                tauri::async_runtime::spawn(failure_recovery::run_usage_limit_hint(
+                    terminal_id,
+                    pattern.to_string(),
+                ));
+                continue;
+            }
+        };
         info!(
-            terminal_id = %tid,
+            terminal_id = %record.terminal_id,
+            provider = %record.provider,
             pattern, "usage-limit message detected on terminal screen"
         );
-        tauri::async_runtime::spawn(super::account_migration::handle_usage_limit_hint(
-            tid, pattern,
-        ));
+        let provider = record.provider.clone();
+        let account = record.config_dir.clone();
+        failure_recovery::report(
+            RecoveryTarget::Pty {
+                terminal_id: record.terminal_id.clone(),
+                record: Some(record),
+            },
+            &provider,
+            account,
+            FailureSignal::GridPhrase {
+                provider: provider.clone(),
+                phrase: pattern.to_string(),
+            },
+        );
     }
 
     // Parked limit stops whose time has come, and the first-sight transcript
@@ -516,6 +602,109 @@ pub fn spawn_grid_scan_loop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C1: only a CONFIRMED session's limit screen is that session's failure;
+    /// the provisional spawn-time row every pane carries is not a session. It
+    /// is scanned all the same, for the usage-limit path to judge.
+    #[test]
+    fn only_a_confirmed_session_can_fail() {
+        use crate::session::session_lifecycle_store::SessionLifecycleStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        crate::commands::terminal::record_pinned_session_open(
+            &store,
+            "minted".to_string(),
+            "pane-1".to_string(),
+            None,
+            "/w".to_string(),
+            "t".to_string(),
+            "default".to_string(),
+            0,
+            qontinui_runner_lib::cli_profile::claude::ID.to_string(),
+            None,
+        );
+        assert!(
+            scan_target(&store, "no-row").is_none(),
+            "no row: nothing to scan"
+        );
+        let (target, profile) = scan_target(&store, "pane-1").expect("provisional: scanned");
+        assert!(matches!(target, ScanTarget::Unconfirmed), "{target:?}");
+        assert_eq!(profile.id, qontinui_runner_lib::cli_profile::claude::ID);
+        store.confirm_session("minted");
+        let (target, profile) = scan_target(&store, "pane-1").expect("confirmed: scanned");
+        let ScanTarget::Session(record) = target else {
+            panic!("a confirmed row is a session: {target:?}");
+        };
+        assert_eq!(record.claude_session_id, "minted");
+        assert_eq!(profile.id, qontinui_runner_lib::cli_profile::claude::ID);
+    }
+
+    /// Every label the scanner can report for a Claude screen classifies as
+    /// the account's quota being gone — the one kind whose policy runs the
+    /// usage-limit path. The bare-"Stop" menu's label is in no phrase list.
+    #[test]
+    fn every_label_the_scanner_reports_classifies_as_a_spent_quota() {
+        use crate::session::failure::{classify, FailureSignal};
+        use qontinui_types::cli_session::{FailureKind, RecoveryPolicy};
+        let claude = qontinui_runner_lib::cli_profile::profile_for(
+            qontinui_runner_lib::cli_profile::claude::ID,
+        )
+        .unwrap();
+        let labels = phrases()
+            .iter()
+            .map(String::as_str)
+            .chain([LIMIT_MENU_STOP_LABEL]);
+        for label in labels {
+            let f = classify(
+                &FailureSignal::GridPhrase {
+                    provider: claude.id.clone(),
+                    phrase: label.to_string(),
+                },
+                claude,
+            )
+            .unwrap_or_else(|| panic!("{label:?} is no failure"));
+            assert_eq!(f.kind, FailureKind::QuotaExhausted, "{label:?}");
+            assert_eq!(
+                f.recovery_policy,
+                RecoveryPolicy::MigrateAccount,
+                "{label:?}"
+            );
+        }
+        let codex = qontinui_runner_lib::cli_profile::profile_for(
+            qontinui_runner_lib::cli_profile::codex::ID,
+        )
+        .unwrap();
+        assert!(!is_limit_menu_label(codex, LIMIT_MENU_STOP_LABEL));
+    }
+
+    /// The Claude profile's declared phrases — the list a Claude session's
+    /// grid is scanned for.
+    fn phrases() -> &'static [String] {
+        &qontinui_runner_lib::cli_profile::profile_for(qontinui_runner_lib::cli_profile::claude::ID)
+            .unwrap()
+            .usage_limit_phrases
+    }
+
+    fn window_indicates_usage_limit(window: &str) -> Option<&'static str> {
+        super::window_indicates_usage_limit(window, phrases())
+    }
+
+    /// A provider that declares no phrases is never matched: the scanner has
+    /// no list of its own to fall back to.
+    #[test]
+    fn a_profile_with_no_phrases_matches_nothing() {
+        assert_eq!(
+            super::window_indicates_usage_limit("Claude usage limit reached", &[]),
+            None
+        );
+    }
+
+    /// The bare-"Stop" menu reader is keyed on the profile declaring the
+    /// menu's full first option, so the Claude profile must keep declaring it.
+    #[test]
+    fn the_claude_profile_declares_the_limit_menus_full_stop_option() {
+        assert!(phrases().iter().any(|p| p == LIMIT_MENU_FULL_STOP_OPTION));
+    }
 
     #[test]
     fn plain_limit_message_matches() {
@@ -565,14 +754,15 @@ mod tests {
         // `find` returns the FIRST match, so a pattern that repeats an earlier
         // one, or contains an earlier one as a substring, can never be the
         // label returned. Two parallel fixes once left five such dead entries.
-        for (j, later) in USAGE_LIMIT_PATTERNS.iter().enumerate() {
-            for earlier in &USAGE_LIMIT_PATTERNS[..j] {
+        let patterns = phrases();
+        for (j, later) in patterns.iter().enumerate() {
+            for earlier in &patterns[..j] {
                 assert!(
-                    !later.contains(earlier),
+                    !later.contains(earlier.as_str()),
                     "pattern {later:?} is shadowed by earlier pattern {earlier:?}"
                 );
             }
-            assert_eq!(window_indicates_usage_limit(later), Some(*later));
+            assert_eq!(window_indicates_usage_limit(later), Some(later.as_str()));
         }
     }
 
@@ -816,7 +1006,7 @@ mod tests {
 
     #[test]
     fn no_list_pattern_equals_the_structural_label() {
-        assert!(!USAGE_LIMIT_PATTERNS.contains(&LIMIT_MENU_STOP_LABEL));
+        assert!(!phrases().iter().any(|p| p == LIMIT_MENU_STOP_LABEL));
     }
 
     #[test]
@@ -1110,13 +1300,17 @@ mod tests {
     fn a_lifted_respawned_pane_matches_only_a_bottom_row_banner() {
         use super::super::migration_handoff::ReplayVerdict;
         assert_eq!(
-            match_for_verdict(&banner_high(), ReplayVerdict::BottomRowsOnly),
+            match_for_verdict(&banner_high(), ReplayVerdict::BottomRowsOnly, phrases()),
             None
         );
-        assert!(match_for_verdict(&banner_low(), ReplayVerdict::BottomRowsOnly).is_some());
-        assert!(match_for_verdict(&banner_high(), ReplayVerdict::NotRespawned).is_some());
+        assert!(
+            match_for_verdict(&banner_low(), ReplayVerdict::BottomRowsOnly, phrases()).is_some()
+        );
+        assert!(
+            match_for_verdict(&banner_high(), ReplayVerdict::NotRespawned, phrases()).is_some()
+        );
         assert_eq!(
-            match_for_verdict(&banner_low(), ReplayVerdict::Suppressed),
+            match_for_verdict(&banner_low(), ReplayVerdict::Suppressed, phrases()),
             None
         );
         assert_eq!(
@@ -1138,13 +1332,23 @@ mod tests {
             idle_prompt_rows()
         );
         assert_eq!(
-            scan_pane(tid, true, || turning.clone(), t0 + Duration::from_secs(3)),
+            scan_pane(
+                tid,
+                true,
+                || turning.clone(),
+                phrases(),
+                t0 + Duration::from_secs(3)
+            ),
             Some(None)
         );
-        assert!(
-            scan_pane(tid, true, banner_low, t0 + Duration::from_secs(6))
-                .is_some_and(|m| m.is_some())
-        );
+        assert!(scan_pane(
+            tid,
+            true,
+            banner_low,
+            phrases(),
+            t0 + Duration::from_secs(6)
+        )
+        .is_some_and(|m| m.is_some()));
     }
 
     /// Fix 4: a static (unchanged-grid) screen still showing the replayed
@@ -1159,21 +1363,39 @@ mod tests {
         let tid = "usage-limit-scan-static";
         super::super::migration_handoff::note_respawned_pane(tid, t0);
         assert_eq!(
-            scan_pane(tid, true, banner_low, t0 + Duration::from_secs(2)),
+            scan_pane(
+                tid,
+                true,
+                banner_low,
+                phrases(),
+                t0 + Duration::from_secs(2)
+            ),
             Some(None),
             "suppressed"
         );
         assert_eq!(
-            scan_pane(tid, false, banner_low, t0 + Duration::from_secs(300)),
+            scan_pane(
+                tid,
+                false,
+                banner_low,
+                phrases(),
+                t0 + Duration::from_secs(300)
+            ),
             None,
             "unchanged and nothing to release: skipped"
         );
         let past = t0
             + super::super::migration_handoff::REPLAY_SUPPRESSION_WINDOW
             + Duration::from_secs(1);
-        assert!(scan_pane(tid, false, banner_low, past).is_some_and(|m| m.is_some()));
+        assert!(scan_pane(tid, false, banner_low, phrases(), past).is_some_and(|m| m.is_some()));
         assert_eq!(
-            scan_pane(tid, false, banner_low, past + Duration::from_secs(2)),
+            scan_pane(
+                tid,
+                false,
+                banner_low,
+                phrases(),
+                past + Duration::from_secs(2)
+            ),
             None,
             "released once; back behind the grid gate"
         );
