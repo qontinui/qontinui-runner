@@ -658,6 +658,9 @@ struct ExecutorState {
     /// [`finished_close::plan_pass`]. In-memory on purpose: a respawned loop
     /// simply looks on its first eligible tick.
     finished_close_last_census: Option<Instant>,
+    /// When the `finished_close` arm last read each candidate's obligations,
+    /// so its per-pass read budget goes to the longest-unread first.
+    finished_close_obligations_read: ObligationsReadLog,
 }
 
 async fn tick_once(state: &mut ExecutorState) {
@@ -720,7 +723,16 @@ async fn tick_once(state: &mut ExecutorState) {
     );
     let passes = tick_passes(action);
     let guarded = if passes.finished_close {
-        Some(finished_close_once(&app, grace, clock, &mut state.finished_close_last_census).await)
+        Some(
+            finished_close_once(
+                &app,
+                grace,
+                clock,
+                &mut state.finished_close_last_census,
+                &mut state.finished_close_obligations_read,
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -1235,6 +1247,26 @@ pub(crate) fn judge_obligations(read: &ObligationsRead, covered: &[String]) -> O
 /// candidate past the cap is `Unknown(Deferred)` this pass, never watched.
 pub const OBLIGATIONS_READS_PER_PASS: usize = MAX_CLOSES_PER_TICK * 2;
 
+/// `claude_session_id` → when a `finished_close` pass last spent one of its
+/// [`OBLIGATIONS_READS_PER_PASS`] on it.
+pub(crate) type ObligationsReadLog = std::collections::HashMap<String, Instant>;
+
+/// PURE: the candidates in the order a pass judges them — never-read first,
+/// then the longest ago, ties in census order. The census order is stable, so
+/// without this the same first sessions, unwatched pass after pass, would
+/// spend the whole read budget every time and everything behind them would
+/// stay `obligations_deferred` for good. Sessions that are no longer
+/// candidates are dropped from the log.
+fn longest_unread_first(
+    mut candidates: Vec<(String, String)>,
+    log: &mut ObligationsReadLog,
+) -> Vec<(String, String)> {
+    log.retain(|session, _| candidates.iter().any(|(s, _)| s == session));
+    // `None` sorts before every `Some`; `sort_by_key` is stable.
+    candidates.sort_by_key(|(session, _)| log.get(session).copied());
+    candidates
+}
+
 /// Everything ONE `finished_close` tick reads from, or does to, the world —
 /// the seam that makes [`finished_close_tick`] testable end to end. The
 /// shipped implementation is [`LiveFinishedCloseWorld`].
@@ -1284,8 +1316,9 @@ pub(crate) trait FinishedCloseWorld: Sync {
     ) -> SessionCustodyContext;
     /// The custody probe.
     fn probe(&self) -> &dyn CustodyProbe;
-    /// Publish this pass's custody verdicts for `/restart-readiness`.
-    fn publish_custody(&self, verdicts: &[(String, CustodyVerdict)]);
+    /// Publish this pass's custody verdicts for `/restart-readiness`, stamped
+    /// with the time the pass started.
+    fn publish_custody(&self, verdicts: &[(String, CustodyVerdict)], judged_at_ms: i64);
     /// Attach how each ledger path was resolved to the verdicts
     /// [`Self::publish_custody`] just published. Reporting only, so a world
     /// with nothing to report keeps the no-op default.
@@ -1303,8 +1336,9 @@ pub(crate) trait FinishedCloseWorld: Sync {
     /// candidate whose custody was clean, and at most
     /// [`OBLIGATIONS_READS_PER_PASS`] times per pass.
     async fn obligations(&self, claude_session_id: &str) -> ObligationsRead;
-    /// Publish this pass's obligations verdicts for `/restart-readiness`.
-    fn publish_obligations(&self, verdicts: &[(String, ObligationsVerdict)]);
+    /// Publish this pass's obligations verdicts for `/restart-readiness`,
+    /// stamped as the custody ones are.
+    fn publish_obligations(&self, verdicts: &[(String, ObligationsVerdict)], judged_at_ms: i64);
     /// Run [`close_batch`] for the `finished_close` arm over `clean`, through
     /// this world's [`CloseEffects`]. `ownership` is the pass's own read,
     /// made at `ownership_read_at`, which the per-close custody re-check may
@@ -1366,7 +1400,8 @@ pub(crate) enum FinishedCloseTick {
 ///    the other. Once one read fails, the rest of the pass does not repeat it
 ///    (each would wait out the same deadline): they are UNKNOWN too. And no
 ///    pass makes more than [`OBLIGATIONS_READS_PER_PASS`] reads: past that,
-///    a candidate is UNKNOWN (`obligations_deferred`) until a later pass.
+///    a candidate is UNKNOWN (`obligations_deferred`) until a later pass,
+///    which starts with the longest-unread ([`longest_unread_first`]).
 /// 4. Every verdict reached is published (replacing the previous pass's),
 ///    and ONLY the candidates that are both go to the SAME [`close_batch`] the
 ///    drain arm uses — which re-checks eligibility, custody and obligations
@@ -1375,9 +1410,14 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
     world: &W,
     clock: ClockVerdict,
     last_census: &mut Option<Instant>,
+    obligations_read_log: &mut ObligationsReadLog,
     now: Instant,
     grace: Duration,
 ) -> FinishedCloseTick {
+    // The verdicts are stamped with the time this pass STARTED, before any of
+    // its reads: a turn that lands while the pass probes git and reads coord is
+    // then newer than the verdict, never covered by it.
+    let judged_at_ms = Utc::now().timestamp_millis();
     let shadow = match finished_close::plan_pass(
         world.mode(),
         clock,
@@ -1388,8 +1428,8 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
     ) {
         PassPlan::Census { shadow } => shadow,
         PassPlan::Skip(SkipReason::Off) => {
-            world.publish_custody(&[]);
-            world.publish_obligations(&[]);
+            world.publish_custody(&[], judged_at_ms);
+            world.publish_obligations(&[], judged_at_ms);
             world.publish_close_guards(&[]);
             return FinishedCloseTick::Skipped(SkipReason::Off);
         }
@@ -1417,8 +1457,8 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
             .collect()
     };
     if candidates.is_empty() {
-        world.publish_custody(&[]);
-        world.publish_obligations(&[]);
+        world.publish_custody(&[], judged_at_ms);
+        world.publish_obligations(&[], judged_at_ms);
         world.publish_close_guards(&[]);
         return FinishedCloseTick::Ran {
             judged: Vec::new(),
@@ -1428,6 +1468,7 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
         };
     }
 
+    let candidates = longest_unread_first(candidates, obligations_read_log);
     let candidate_ids: Vec<String> = candidates.iter().map(|(s, _)| s.clone()).collect();
     let ownership = world.ownership(&candidate_ids).await;
     let ownership_read_at = Instant::now();
@@ -1479,6 +1520,9 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
                 })
             } else {
                 obligations_reads += 1;
+                // Stamped whatever the answer, so a read that fails goes to the
+                // back too instead of failing first in every pass.
+                obligations_read_log.insert(session_id.clone(), Instant::now());
                 let read = world.obligations(&session_id).await;
                 let judged = judge_obligations(&read, &covered);
                 if let ObligationsVerdict::Unknown(ObligationsUnknown::Unreadable { detail }) =
@@ -1510,9 +1554,9 @@ pub(crate) async fn finished_close_tick<W: FinishedCloseWorld>(
         resolutions_judged.push((session_id.clone(), resolutions));
         judged.push((session_id, verdict));
     }
-    world.publish_custody(&judged);
+    world.publish_custody(&judged, judged_at_ms);
     world.publish_custody_resolutions(&resolutions_judged);
-    world.publish_obligations(&obligations_judged);
+    world.publish_obligations(&obligations_judged, judged_at_ms);
 
     if clean.is_empty() {
         world.publish_close_guards(&[]);
@@ -1636,8 +1680,8 @@ impl FinishedCloseWorld for LiveFinishedCloseWorld<'_> {
         &self.probe
     }
 
-    fn publish_custody(&self, verdicts: &[(String, CustodyVerdict)]) {
-        finished_close::publish_custody(verdicts, Utc::now().timestamp_millis());
+    fn publish_custody(&self, verdicts: &[(String, CustodyVerdict)], judged_at_ms: i64) {
+        finished_close::publish_custody(verdicts, judged_at_ms);
     }
 
     fn publish_custody_resolutions(
@@ -1651,8 +1695,8 @@ impl FinishedCloseWorld for LiveFinishedCloseWorld<'_> {
         wind_down_observer::fetch_obligations(claude_session_id).await
     }
 
-    fn publish_obligations(&self, verdicts: &[(String, ObligationsVerdict)]) {
-        finished_close::publish_obligations(verdicts, Utc::now().timestamp_millis());
+    fn publish_obligations(&self, verdicts: &[(String, ObligationsVerdict)], judged_at_ms: i64) {
+        finished_close::publish_obligations(verdicts, judged_at_ms);
     }
 
     fn publish_close_guards(&self, views: &[(String, wind_down::CloseGuardView)]) {
@@ -1700,13 +1744,22 @@ async fn finished_close_once(
     grace: Duration,
     clock: ClockVerdict,
     last_census: &mut Option<Instant>,
+    obligations_read_log: &mut ObligationsReadLog,
 ) -> FinishedCloseTick {
     let world = LiveFinishedCloseWorld {
         app,
         grace,
         probe: GitCustodyProbe::default(),
     };
-    finished_close_tick(&world, clock, last_census, Instant::now(), grace).await
+    finished_close_tick(
+        &world,
+        clock,
+        last_census,
+        obligations_read_log,
+        Instant::now(),
+        grace,
+    )
+    .await
 }
 
 /// [`close_one_now`]'s world: another world (the live one, in production),
@@ -1777,7 +1830,7 @@ impl<W: FinishedCloseWorld> FinishedCloseWorld for OnePaneWorld<'_, W> {
         self.inner.probe()
     }
 
-    fn publish_custody(&self, _verdicts: &[(String, CustodyVerdict)]) {}
+    fn publish_custody(&self, _verdicts: &[(String, CustodyVerdict)], _judged_at_ms: i64) {}
 
     fn publish_close_guards(&self, _views: &[(String, wind_down::CloseGuardView)]) {}
 
@@ -1785,7 +1838,7 @@ impl<W: FinishedCloseWorld> FinishedCloseWorld for OnePaneWorld<'_, W> {
         self.inner.obligations(claude_session_id).await
     }
 
-    fn publish_obligations(&self, _verdicts: &[(String, ObligationsVerdict)]) {}
+    fn publish_obligations(&self, _verdicts: &[(String, ObligationsVerdict)], _judged_at_ms: i64) {}
 
     async fn close_clean(
         &self,
@@ -2019,6 +2072,8 @@ async fn one_pane_pass(app: &tauri::AppHandle, terminal_id: &str) -> CloseNowRep
         &world,
         peek_clock(),
         &mut last_census,
+        // One pane, one read: the arm's own rotation is not touched.
+        &mut ObligationsReadLog::new(),
         Instant::now(),
         grace,
     )
@@ -6010,6 +6065,9 @@ mod tests {
         /// Every session the pass read obligations for, in order.
         obligations_read: std::sync::Mutex<Vec<String>>,
         published_obligations: std::sync::Mutex<Vec<Vec<(String, ObligationsVerdict)>>>,
+        /// Every publication's `judged_at_ms`, and when the first read was made.
+        stamps: std::sync::Mutex<Vec<i64>>,
+        first_read_ms: std::sync::Mutex<Option<i64>>,
     }
 
     impl FakeWorld {
@@ -6044,6 +6102,8 @@ mod tests {
                 obligations: HashMap::new(),
                 obligations_read: std::sync::Mutex::new(Vec::new()),
                 published_obligations: std::sync::Mutex::new(Vec::new()),
+                stamps: std::sync::Mutex::new(Vec::new()),
+                first_read_ms: std::sync::Mutex::new(None),
             }
         }
         /// Script the pass's obligations answer for `session_id`.
@@ -6085,6 +6145,8 @@ mod tests {
         async fn census(&self) -> Option<Self::Pass> {
             self.census_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(2));
+            *self.first_read_ms.lock().unwrap() = Some(Utc::now().timestamp_millis());
             self.census.clone()
         }
         fn census_view<'p>(
@@ -6127,8 +6189,9 @@ mod tests {
         fn probe(&self) -> &dyn CustodyProbe {
             &self.probe
         }
-        fn publish_custody(&self, verdicts: &[(String, CustodyVerdict)]) {
+        fn publish_custody(&self, verdicts: &[(String, CustodyVerdict)], judged_at_ms: i64) {
             self.published.lock().unwrap().push(verdicts.to_vec());
+            self.stamps.lock().unwrap().push(judged_at_ms);
         }
         async fn obligations(&self, claude_session_id: &str) -> ObligationsRead {
             self.obligations_read
@@ -6140,7 +6203,12 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(watched_read)
         }
-        fn publish_obligations(&self, verdicts: &[(String, ObligationsVerdict)]) {
+        fn publish_obligations(
+            &self,
+            verdicts: &[(String, ObligationsVerdict)],
+            judged_at_ms: i64,
+        ) {
+            self.stamps.lock().unwrap().push(judged_at_ms);
             self.published_obligations
                 .lock()
                 .unwrap()
@@ -6168,11 +6236,20 @@ mod tests {
     }
 
     async fn tick<W: FinishedCloseWorld>(world: &W) -> FinishedCloseTick {
+        tick_with_log(world, &mut ObligationsReadLog::new()).await
+    }
+
+    /// One due pass over `world` that carries the obligations-read log on.
+    async fn tick_with_log<W: FinishedCloseWorld>(
+        world: &W,
+        log: &mut ObligationsReadLog,
+    ) -> FinishedCloseTick {
         let mut last = None;
         finished_close_tick(
             world,
             ClockVerdict::Trustworthy,
             &mut last,
+            log,
             Instant::now(),
             GRACE,
         )
@@ -7127,6 +7204,58 @@ mod tests {
             assert_eq!(verdict.reason(), Some("obligations_deferred"), "{session}");
         }
         assert!(world.exits().is_empty());
+    }
+
+    /// Both halves carry one stamp, taken before the pass's first read.
+    #[tokio::test]
+    async fn verdicts_are_stamped_with_the_start_of_the_pass() {
+        let world = FakeWorld::with_sessions(&["t1"]);
+        let _ = tick(&world).await;
+        let stamps = world.stamps.lock().unwrap().clone();
+        let first_read = world.first_read_ms.lock().unwrap().expect("a read");
+        assert_eq!(stamps.len(), 2, "{stamps:?}");
+        assert_eq!(stamps[0], stamps[1]);
+        assert!(stamps[0] < first_read, "{} vs {first_read}", stamps[0]);
+    }
+
+    /// Sessions that stay unwatched do not keep the budget: the next pass
+    /// reads the ones the last pass deferred, so a watched session behind a
+    /// full budget of stuck ones is reached and closed.
+    #[tokio::test]
+    async fn a_later_pass_reads_the_sessions_the_last_one_deferred() {
+        let ids: Vec<String> = (0..OBLIGATIONS_READS_PER_PASS + 1)
+            .map(|i| format!("t{i}"))
+            .collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut world = FakeWorld::with_sessions(&refs);
+        for id in &ids[..OBLIGATIONS_READS_PER_PASS] {
+            world = world.obligations(&format!("s-{id}"), unwatched());
+        }
+        let behind = format!("t{OBLIGATIONS_READS_PER_PASS}");
+        let mut log = ObligationsReadLog::new();
+
+        let _ = tick_with_log(&world, &mut log).await;
+        assert!(!world.obligations_read().contains(&format!("s-{behind}")));
+        assert!(world.exits().is_empty());
+
+        let _ = tick_with_log(&world, &mut log).await;
+        assert_eq!(world.exits(), vec![format!("exit:{behind}")]);
+    }
+
+    #[test]
+    fn longest_unread_first_orders_by_last_read_and_forgets_the_gone() {
+        let pair = |s: &str| (s.to_string(), format!("term-{s}"));
+        let t0 = Instant::now();
+        let mut log = ObligationsReadLog::from([
+            ("a".to_string(), t0 + Duration::from_secs(2)),
+            ("b".to_string(), t0 + Duration::from_secs(1)),
+            ("gone".to_string(), t0),
+        ]);
+        let ordered =
+            longest_unread_first(vec![pair("a"), pair("b"), pair("c"), pair("d")], &mut log);
+        assert_eq!(ordered, vec![pair("c"), pair("d"), pair("b"), pair("a")]);
+        assert!(!log.contains_key("gone"));
+        assert_eq!(log.len(), 2);
     }
 
     /// Concern 5: the PRODUCTION judge — the one the live pass and the live
