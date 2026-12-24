@@ -298,6 +298,24 @@ observes = [
 ]
 
 [[targets]]
+# forbid-new-cli-shaped-sites: scans the session code's Rust and TS roots
+# (RUST_ROOTS / TS_ROOTS in its script) against its classified allowlist.
+name = "forbid-new-cli-shaped-sites"
+observes = [
+  "scripts/check_cli_shaped_sites.py",
+  "scripts/cli-shaped-sites-allowlist.json",
+  "src-tauri/src/terminal/**",
+  "src-tauri/src/session/**",
+  "src-tauri/src/claude_session/**",
+  "src-tauri/src/process_capture/**",
+  "src-tauri/src/commands/**",
+  "src-tauri/src/install_effects_producer/**",
+  "src-tauri/src/bin/**",
+  "src/components/terminal/**",
+  ".github/workflows/forbid-new-cli-shaped-sites.yml",
+]
+
+[[targets]]
 # ci-rerun-on-declaration (pull_request to main): re-fires required CI when a
 # sibling declaration or base retarget arrives; reads PR metadata only.
 name = "ci-rerun-on-declaration"
