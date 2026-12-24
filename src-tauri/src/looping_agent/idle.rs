@@ -332,6 +332,15 @@ pub const TRUST_DIALOG_MARKERS: &[&str] = &[
     "do you trust the files in this folder",
 ];
 
+/// The question Claude Code asks about an untrusted `--add-dir` directory.
+/// Lowercased before match.
+///
+/// NOT a [`TRUST_DIALOG_MARKERS`] entry: it only names a dialog that
+/// [`snapshot_shows_dialog`] has already recognized by its key hint. As a
+/// per-row marker it would miss the dialog on a narrow pane, where the
+/// question wraps, and would make a dialog of an idle screen quoting it.
+pub const ADDED_DIRECTORY_QUESTION: &str = "is this a directory you created or one you trust";
+
 /// How many rows above the prompt/cursor a dialog-text scan reads: a dialog
 /// prints its question and hints around its choices, while an idle turn's
 /// transcript sits further up. The ONE value, shared with
@@ -360,6 +369,11 @@ pub const DIALOG_SCAN_ROWS: usize = 8;
 /// 2. Dialog chrome ([`DIALOG_CHROME_MARKERS`]) or trust-dialog text
 ///    ([`TRUST_DIALOG_MARKERS`]) at or below a point [`DIALOG_SCAN_ROWS`]
 ///    rows above that row (the whole screen when there is no `❯`).
+///
+/// A dialog decided by its chrome is reported as [`ADDED_DIRECTORY_QUESTION`]
+/// when the screen asks that question, because the key hint alone does not say
+/// the session is waiting on trust. The label is a best guess: another dialog
+/// under a transcript that quotes the question gets it too.
 pub fn snapshot_shows_dialog(lines: &[String]) -> Option<&'static str> {
     let last_prompt = lines.iter().rposition(|l| l.contains(PROMPT_MARKER));
     if last_prompt
@@ -378,10 +392,27 @@ pub fn snapshot_shows_dialog(lines: &[String]) -> Option<&'static str> {
             .chain(TRUST_DIALOG_MARKERS)
             .find(|m| lower.contains(*m))
         {
-            return Some(m);
+            return Some(
+                if DIALOG_CHROME_MARKERS.contains(m) && asks_about_an_added_directory(lines) {
+                    ADDED_DIRECTORY_QUESTION
+                } else {
+                    m
+                },
+            );
         }
     }
     None
+}
+
+/// Does the screen carry [`ADDED_DIRECTORY_QUESTION`], on one row or wrapped?
+fn asks_about_an_added_directory(lines: &[String]) -> bool {
+    let text = lines
+        .iter()
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    text.contains(ADDED_DIRECTORY_QUESTION)
 }
 
 /// `❯ 1. …`: the `❯` marker followed (after whitespace) by digits and `. `.
@@ -891,6 +922,63 @@ mod tests {
         );
         grid[13] = String::new();
         assert_eq!(snapshot_shows_dialog(&grid), Some("esc to cancel"));
+    }
+
+    /// The dialog an untrusted `--add-dir` raises (coord finding `cf5eef24`),
+    /// as Claude Code 2.1.357 paints it at 80 columns, where the question
+    /// wraps, and at 150, where it does not.
+    #[test]
+    fn the_added_directory_dialog_is_named_at_any_width() {
+        let narrow = lines(&[
+            " Adding a new directory:",
+            "",
+            " C:/Users/me/.qontinui/runner/session-restore/spawn-prompts",
+            "",
+            " This session hasn't worked here before. Is this a directory you created or one",
+            " you trust?",
+            " Claude Code'll be able to read, edit, and execute files here. Its skills,",
+            " commands, and agents load and can run commands, and so can the git settings of",
+            " its repository. Your answer holds for this session. Starting Claude Code in",
+            " this directory and trusting it there lasts, and covers its whole repository or",
+            " everything below it.",
+            "",
+            " Learn more: https://code.claude.com/docs/en/permissions",
+            "",
+            " ❯ No, exit",
+            "   Yes, add it",
+            "",
+            " enter to confirm · esc to exit",
+        ]);
+        let wide = lines(&[
+            " Adding a new directory:",
+            "",
+            " C:/Users/me/.qontinui/runner/session-restore/spawn-prompts",
+            "",
+            " This session hasn't worked here before. Is this a directory you created or one you trust?",
+            " Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run commands, and so can the git",
+            " settings of its repository. Your answer holds for this session. Starting Claude Code in this directory and trusting it there lasts, and covers its",
+            " whole repository or everything below it.",
+            "",
+            " Learn more",
+            "",
+            " ❯ No, exit",
+            "   Yes, add it",
+            "",
+            " enter to confirm · esc to exit",
+        ]);
+        for grid in [narrow, wide] {
+            assert_eq!(snapshot_shows_dialog(&grid), Some(ADDED_DIRECTORY_QUESTION));
+        }
+    }
+
+    /// The question names a dialog; it never makes one.
+    #[test]
+    fn an_idle_prompt_under_the_quoted_question_is_not_a_dialog() {
+        let grid = lines(&[
+            "● The dialog asks: Is this a directory you created or one you trust?",
+            "│ ❯                                          │",
+        ]);
+        assert_eq!(snapshot_shows_dialog(&grid), None);
     }
 
     #[test]

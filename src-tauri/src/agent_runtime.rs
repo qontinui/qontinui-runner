@@ -20609,7 +20609,7 @@ mod tests {
             "claude".to_string(),
             "abc-123",
             Some("loop-Merge Shepherd"),
-            Vec::new(),
+            vec!["--add-dir=D:/wt/sibling".to_string()],
             prompt.clone(),
             // The Merge Shepherd's real shape: a composed policy file carrier.
             Some(crate::session::spawn_prompt::SystemPromptCarrier::File {
@@ -20631,6 +20631,12 @@ mod tests {
             "{len}"
         );
         assert!(!cmd.iter().any(|a| a.contains("playbook line")));
+        // The spill adds no directory of its own: that would raise Claude Code's
+        // add-directory trust dialog, and no person is watching a looping
+        // agent's launch or relaunch (finding cf5eef24).
+        let added: Vec<_> = cmd.iter().filter(|a| a.contains("--add-dir")).collect();
+        assert_eq!(added, ["--add-dir=D:/wt/sibling"]);
+        assert!(cmd[cmd.len() - 3].starts_with("--allowedTools=Read(//"));
         // Still flags, then `--`, then ONE positional prompt.
         assert_eq!(cmd[cmd.len() - 2], "--");
         let pointer = cmd.last().unwrap();

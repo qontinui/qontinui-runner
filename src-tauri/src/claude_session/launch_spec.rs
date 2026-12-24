@@ -60,7 +60,10 @@ pub enum PermissionMode {
     /// renderer guarantees is narrower than "only these tools": the runner never
     /// widens the list — a template's own tool list, settings file, prompt tool
     /// and MCP config are dropped, and a caller's `--allowedTools` is
-    /// intersected with it. Settings layers the runner does not control (a
+    /// intersected with it. The one entry the runner adds itself is a Read of
+    /// the session's own initial prompt, when that prompt was too long for argv
+    /// and went to a file (`session::one_file_read_rule`): that file and no
+    /// other. Settings layers the runner does not control (a
     /// repository's `.claude/settings.json`, managed settings) can still
     /// pre-approve more tools; govern those to bound a session fully. An empty
     /// list renders no `--allowedTools`, so the runner pre-approves nothing.

@@ -90,7 +90,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::session::claude_hook;
+use crate::session::{claude_hook, one_file_read_rule};
 
 /// Claude Code's inline system-prompt flag — the carrier every seam used
 /// before this module.
@@ -719,9 +719,9 @@ pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Ve
 
     // Set when the positional prompt was spilled: the session must be able to
     // READ that file even under an operator allow-list permission posture
-    // (`--permission-mode dontAsk` refuses a Read outside the workdir and its
-    // `--add-dir`s), so the dir is added before the `--` below.
-    let mut spilled_prompt_dir: Option<PathBuf> = None;
+    // (`--permission-mode dontAsk` refuses a Read outside the workdir), so a
+    // rule for that one file is added before the `--` below.
+    let mut spilled_prompt: Option<PathBuf> = None;
     for (which, _) in spillable_texts(&argv) {
         if estimated_command_line_len(&argv) <= ARGV_SPILL_BUDGET {
             break;
@@ -735,7 +735,6 @@ pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Ve
                 match compose_spawn_prompt_in(base_dir, None, &argv[i]) {
                     Ok(path) => {
                         restrict_to_owner(&path);
-                        spilled_prompt_dir = path.parent().map(Path::to_path_buf);
                         tracing::info!(
                             chars,
                             file = %path.display(),
@@ -743,6 +742,7 @@ pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Ve
                              delivered via a file, the positional prompt points at it"
                         );
                         argv[i] = spilled_prompt_pointer(&path, chars);
+                        spilled_prompt = Some(path);
                     }
                     Err(e) => tracing::warn!(
                         error = %e,
@@ -791,11 +791,21 @@ pub fn fit_argv_to_command_line_in(base_dir: &Path, mut argv: Vec<String>) -> Ve
         }
     }
 
-    if let Some(dir) = spilled_prompt_dir {
-        // Attached form only: the space-separated `--add-dir` is variadic and
-        // would swallow what follows it.
-        let at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
-        argv.insert(at, format!("--add-dir={}", dir.display()));
+    if let Some(file) = spilled_prompt {
+        // Never `--add-dir` here: Claude Code asks whether it may trust an
+        // added directory, on every launch, and an unattended session (the
+        // overlord, 2026-12-24) waits on that dialog until a person answers.
+        match one_file_read_rule::allowed_tools_token(&file) {
+            Some(token) => {
+                let at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+                argv.insert(at, token);
+            }
+            None => tracing::warn!(
+                file = %file.display(),
+                "spawn-prompt: this path cannot be written as a permission rule for one file — \
+                 a session under an allow-list posture will be refused its spilled prompt"
+            ),
+        }
     }
 
     let len = estimated_command_line_len(&argv);
@@ -816,6 +826,78 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    /// `token` approves Read, and nothing else, for `file` and no other path.
+    fn assert_reads_only(token: &str, file: &Path) {
+        let rules = token
+            .strip_prefix("--allowedTools=")
+            .unwrap_or_else(|| panic!("not an attached tool rule: {token}"));
+        let name = file.file_name().unwrap().to_str().unwrap();
+        for rule in rules.split_inclusive("),").map(|r| r.trim_end_matches(',')) {
+            let pattern = rule
+                .strip_prefix("Read(//")
+                .and_then(|r| r.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("not an absolute Read rule: {rule}"));
+            assert!(pattern.ends_with(&format!("/{SPAWN_PROMPTS_DIR}/{name}")));
+            assert!(!pattern.contains('*'), "{rule}");
+        }
+        assert_eq!(
+            Some(token.to_string()),
+            one_file_read_rule::allowed_tools_token(file)
+        );
+    }
+
+    /// Coord finding `cf5eef24`: the overlord's launch stopped at Claude Code's
+    /// "Adding a new directory" dialog because the spill added its own
+    /// `--add-dir`. A relaunch builds its argv afresh, so it must hold every
+    /// time, and the caller's own sibling directories must stay as they were.
+    #[test]
+    fn no_launch_or_relaunch_adds_a_directory_for_its_spilled_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rules = Vec::new();
+        for session in ["first", "relaunch"] {
+            let argv = vec![
+                "claude".to_string(),
+                "--session-id".to_string(),
+                session.to_string(),
+                "--add-dir=D:/wt/sibling".to_string(),
+                "--".to_string(),
+                "playbook line\n".repeat(3_000),
+            ];
+            let out = fit_argv_to_command_line_in(tmp.path(), argv);
+            let added: Vec<_> = out.iter().filter(|a| a.contains("--add-dir")).collect();
+            assert_eq!(added, ["--add-dir=D:/wt/sibling"], "{session}");
+            rules.push(out[4].clone());
+        }
+        assert!(rules[0].starts_with("--allowedTools=Read("));
+        assert_eq!(rules[0], rules[1]);
+    }
+
+    /// An operator's allow list is kept as written; the spill appends only the
+    /// one file (Claude Code accumulates a repeated `--allowedTools`).
+    #[test]
+    fn an_allow_list_posture_gains_only_the_spilled_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prompt = "p".repeat(40_000);
+        let mut argv = s(&[
+            "claude",
+            "--permission-mode",
+            "dontAsk",
+            "--allowedTools",
+            "Grep",
+            "Glob",
+            "--",
+        ]);
+        argv.push(prompt.clone());
+        let out = fit_argv_to_command_line_in(tmp.path(), argv.clone());
+        assert_eq!(out[..6], argv[..6]);
+        let file = tmp
+            .path()
+            .join(SPAWN_PROMPTS_DIR)
+            .join(spawn_prompt_file_name(&prompt));
+        assert_reads_only(&out[6], &file);
+        assert_eq!(out[7], "--");
     }
 
     /// A >32K positional prompt — the Merge Shepherd's shape in finding
@@ -844,14 +926,17 @@ mod tests {
         assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
         assert!(!out.iter().any(|a| a.contains("do the thing")));
         // Every flag before the positional is untouched; the spill adds ONE
-        // attached `--add-dir` for the prompt's dir, just ahead of the `--`.
-        let dir = tmp.path().join(SPAWN_PROMPTS_DIR);
+        // attached read rule for the prompt's file, just ahead of the `--`.
+        let file = tmp
+            .path()
+            .join(SPAWN_PROMPTS_DIR)
+            .join(spawn_prompt_file_name(&prompt));
         assert_eq!(out[..4], argv[..4]);
-        assert_eq!(out[4], format!("--add-dir={}", dir.display()));
+        assert_reads_only(&out[4], &file);
         assert_eq!(out[5], "--");
         assert_eq!(out.len(), argv.len() + 1);
+        assert!(!out.iter().any(|a| a.starts_with("--add-dir")));
         let pointer = out.last().unwrap();
-        let file = dir.join(spawn_prompt_file_name(&prompt));
         assert!(pointer.contains(&file.display().to_string()), "{pointer}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), prompt);
     }
@@ -915,13 +1000,10 @@ mod tests {
         ];
         let out = fit_argv_to_command_line_in(tmp.path(), argv);
         assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
-        assert_eq!(
-            out[1],
-            format!("--add-dir={}", tmp.path().join(SPAWN_PROMPTS_DIR).display())
-        );
+        let path = out[3].lines().last().unwrap();
+        assert_reads_only(&out[1], Path::new(path));
         assert_eq!(out[2], "--");
         assert_eq!(out[4..], ["template".to_string(), "words".to_string()]);
-        let path = out[3].lines().last().unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);
     }
 
@@ -977,7 +1059,7 @@ mod tests {
         assert!(estimated_command_line_len(&out) <= ARGV_SPILL_BUDGET);
         assert_eq!(out[1], APPEND_SYSTEM_PROMPT_FILE_FLAG);
         assert_eq!(std::fs::read_to_string(&out[2]).unwrap(), brief);
-        assert!(out[3].starts_with("--add-dir="));
+        assert!(out[3].starts_with("--allowedTools=Read("));
         assert_eq!(out[4], "--");
         let path = out[5].lines().last().unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), prompt);

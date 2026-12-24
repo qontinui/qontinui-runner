@@ -82,6 +82,7 @@ pub mod local_store;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod npm_claude_fixture; // A real-process npm-installed `claude` (`node`, registry-named) for tests that cross the real /proc table and registry read (plan 2026-11-18-runner-npm-claude-liveness-follow-ups-arming-through-population-entries-and-round-3-nits, Phase 1)
 pub mod observation_epoch; // The last instant the liveness poll could SEE the process table — bounds open-row restore admission (plan 2026-10-28-force-exited-runner-strands-open-sessions-out-of-the-restore-set, Phase 2)
+pub(crate) mod one_file_read_rule; // The `--allowedTools=Read(…)` token for exactly one file: how a spilled spawn prompt is readable without an `--add-dir` trust dialog (plan 2026-12-24-a-spilled-spawn-prompt-raises-the-add-dir-trust-prompt, Phase 1)
 pub mod operator_touch; // Operator-touch idempotency-key + payload builder, shared by every B2 trigger (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod operator_touch_close; // The runner closes the touches it opened: the persisted open set, the D4 close words, the input/orphan signals (plan 2026-10-05-operator-touch-close-path, Phase 3)
 pub mod output_pipe;
