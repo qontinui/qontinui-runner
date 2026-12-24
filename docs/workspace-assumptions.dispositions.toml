@@ -1156,3 +1156,13 @@ note = "Display text of ReplayRefusal::MsysPath (qontinui-runner#3707 review A5)
 reviewed = [
     'launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \',
 ]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/cli_profile/mod.rs"
+symbol = "program_stem"
+disposition = "fallback_correct"
+note = "Strips a Windows launcher suffix (.exe/.cmd/.bat/.ps1) off a program name so `claude.cmd` and `claude` match the same CLI profile. On every other OS the names carry no suffix, the loop matches nothing and the bare basename is returned; no Windows tool is invoked."
+reviewed = [
+    "for suffix in [\".exe\", \".cmd\", \".bat\", \".ps1\"] {",
+]
