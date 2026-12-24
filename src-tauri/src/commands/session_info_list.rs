@@ -178,7 +178,9 @@ pub async fn list_sessions_info(
     // async workers: the config dirs, the transcript index and the live
     // registry are all directory walks.
     let shared = spawn_blocking_tracked(|| {
-        let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
+        let config_dirs = crate::terminal::transcript::find_transcript_config_dirs(
+            &qontinui_runner_lib::cli_profile::claude::PROFILE,
+        );
         let live = crate::session::claude_session_registry::index_live_sessions_by_id(&config_dirs);
         (live, DiskTranscriptIndex::discover())
     })

@@ -6004,13 +6004,19 @@ pub(crate) fn notify_continuation_holder_finished(terminal_id: &str, finished_at
     );
 }
 
+/// Whether `terminal_id` hosts a registered gate continuation. Its crash is
+/// coord's to re-deliver ([`notify_continuation_terminal_exit`] reports it), so
+/// the runner's own crash resume stands down.
+pub(crate) fn hosts_live_continuation(terminal_id: &str) -> bool {
+    lock_recover(continuation_sessions(), "continuation_sessions")
+        .live
+        .contains_key(terminal_id)
+}
+
 /// Whether a finished mark of `finished_at` on `terminal_id` releases a
 /// registered continuation's anchor slot.
 fn finish_releases_a_continuation(terminal_id: &str, finished_at: Option<i64>) -> bool {
-    finished_at.is_some()
-        && lock_recover(continuation_sessions(), "continuation_sessions")
-            .live
-            .contains_key(terminal_id)
+    finished_at.is_some() && hosts_live_continuation(terminal_id)
 }
 
 /// Fire the runner-side work-outcome fallback for one ended continuation, if it
@@ -12044,7 +12050,9 @@ fn continuation_transcripts(
     let paths = selected_config_dir
         .map(std::path::PathBuf::from)
         .into_iter()
-        .chain(crate::terminal::transcript::find_claude_config_dirs())
+        .chain(crate::terminal::transcript::find_transcript_config_dirs(
+            &qontinui_runner_lib::cli_profile::claude::PROFILE,
+        ))
         .flat_map(|dir| {
             spellings
                 .iter()

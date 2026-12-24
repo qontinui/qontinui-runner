@@ -33,6 +33,17 @@ import type { TerminalTab } from "./useTerminalManager";
  */
 export const PENDING_CLOSE_WINDOW_MS = ACTION_DISMISS_MS;
 
+/**
+ * Whether closing `tab` should END its session rather than hide a view of it:
+ * an operator's structured launch (`promptsForPermission`), which no Conductor
+ * owns. Pure.
+ */
+export function isOperatorOwnedStructuredTab(
+  tab: Pick<TerminalTab, "sessionBacked" | "promptsForPermission" | "taskRunId"> | undefined,
+): boolean {
+  return tab?.sessionBacked === true && tab.promptsForPermission === true && !!tab.taskRunId;
+}
+
 /** A closed tab whose PTY has not been killed yet. */
 export interface PendingClose {
   /** The tab exactly as it was when closed — what Undo puts back. */
@@ -87,7 +98,11 @@ export function routeClose(
   immediate: boolean,
 ): CloseRoute {
   if (state.pending.has(id)) return immediate ? "expedite-pending" : "already-pending";
-  if (tab?.sessionBacked === true) return "hide-worker";
+  // An operator's structured launch (plan 2026-09-20 Phase 9) is NOT a view
+  // onto someone else's session: nothing else owns its lifetime, so its close
+  // ends it like a PTY tab's (undo window included). Hiding it instead would
+  // leave a prompting session running with no cell to answer it.
+  if (tab?.sessionBacked === true && !isOperatorOwnedStructuredTab(tab)) return "hide-worker";
   if (id.startsWith("plan-") || tab?.type === "plan") return "remove-view";
   if (immediate || !tab || !tab.isAlive) return "kill-now";
   return "defer";

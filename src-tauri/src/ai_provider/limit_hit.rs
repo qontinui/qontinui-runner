@@ -52,14 +52,14 @@ pub const LIMIT_TAIL_BYTES: u64 = 8 * 1024;
 /// A child's output carried an account-limit answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitHit {
-    /// The matched pattern, from `USAGE_LIMIT_PATTERNS`.
+    /// The matched phrase, from the Claude profile's `usage_limit_phrases`.
     pub pattern: &'static str,
     /// The reset the banner states (`resets Nov 18, 10pm (Europe/Berlin)`),
     /// when one is present and parses. `None` is UNKNOWN, never "now".
     pub banner_reset: Option<DateTime<Utc>>,
 }
 
-/// The generic catch-all phrases of `USAGE_LIMIT_PATTERNS`. They are there so
+/// The generic catch-all phrases of the Claude profile's list. They are there so
 /// the terminal watcher never MISSES a limit (a false hint there costs one
 /// probe), but in a headless child's stderr they can just as well be an
 /// unrelated failure's text — so on their own they confirm nothing here.
@@ -108,7 +108,10 @@ pub fn classify_limit_tail(tail: &str) -> Option<LimitHit> {
 /// did its work.
 pub fn classify_limit_tail_at(tail: &str, now: DateTime<Utc>) -> Option<LimitHit> {
     let ending = final_lines(tail, LIMIT_BANNER_LINES);
-    let pattern = crate::terminal::usage_limit::window_indicates_usage_limit(&ending)?;
+    let pattern = crate::terminal::usage_limit::window_indicates_usage_limit(
+        &ending,
+        &qontinui_runner_lib::cli_profile::claude::PROFILE.usage_limit_phrases,
+    )?;
     Some(LimitHit {
         pattern,
         banner_reset: parse_banner_reset(&ending, now),

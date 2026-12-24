@@ -30,6 +30,7 @@ import {
   excludePendingCloses,
   expirePendingClose,
   flushPendingCloses,
+  isOperatorOwnedStructuredTab,
   patchPendingTab,
   pendingCloseMessage,
   restorePendingTab,
@@ -147,7 +148,8 @@ export interface TerminalTab {
    * True when a boot-restore typed `claude --resume` into this tab but the
    * Claude UI handshake never appeared (after one retry) — the pane is most
    * likely still a bare shell. Surfaced as an explicit operator-clickable
-   * "resume failed — retry" affordance (`ResumeFailedBanner`); cleared when a
+   * "resume failed — retry" affordance (reported to the runner as a
+   * `resume_failed` session failure, rendered by `SessionFailureBanner`); cleared when a
    * retry verifies. While set, the durable record keeps its backend
    * restore-pending marker so the liveness poll can't flip it `poll-dead`.
    */
@@ -163,7 +165,7 @@ export interface TerminalTab {
    * (backstop-guessed) origin — the guess isn't strong enough to act on, so it
    * is treated the same as no match found: do nothing beyond an honest
    * restore. No resume is typed and NO confirm banner is shown; instead the
-   * `ResumeFailedBanner`'s informational "fresh conversation" note surfaces it
+   * `RestoreTerminalOnlyNote`'s informational "fresh conversation" note surfaces it
    * so the user is never misled into thinking the conversation came back.
    * Cleared once the user dismisses the note or the tab is otherwise used.
    */
@@ -191,7 +193,7 @@ export interface TerminalTab {
    * `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
    * Phase 6): a live process still hosts the session, its liveness could not
    * be read, or the holder could not be ended (its `claude` may still be
-   * running). `ResumeFailedBanner` shows it with a Resume action, which
+   * running). `RelaunchWithheldNote` shows it with a Resume action, which
    * re-checks liveness before anything is typed.
    */
   relaunchWithheld?: {
@@ -222,13 +224,20 @@ export interface TerminalTab {
    */
   claudeRecordConfigDir?: string;
   /**
+   * Provider (CLI profile id) that owns `claudeSessionId`, copied from the
+   * durable record on restore. The operator's "Retry resume" reads it: without
+   * it the retry would have no provider, and a provider-less resume is never
+   * typed.
+   */
+  sessionProvider?: string;
+  /**
    * Orchestration `task_run_id`, copied from the `TerminalSessionRecord` of a
    * Conductor worker (`dispatch_subtask` in
    * `orchestration_loop/ai_session_executor.rs`). `workerTabFromRecord` is
    * its only writer and always sets {@link sessionBacked} beside it, so a tab
    * carrying this is a worker view and never a pty tab.
    *
-   * It is an identity, not a behaviour switch: `WorkerSessionCell` keys the
+   * It is an identity, not a behaviour switch: `StructuredSessionCell` keys the
    * conversation and steering channels on it, and `closeTerminal` records it
    * so a hidden worker can be found again. The `Worker N` title pin is NOT
    * enforced from here — see `ZoneGrid::onTitleChange`, which no longer tests
@@ -242,13 +251,21 @@ export interface TerminalTab {
    * worker (`dispatch_subtask`) — and NOT by a PTY. `id === taskRunId`, `pid`
    * is null, and there is no terminal process to attach to: `terminal_list`
    * never lists it, `terminal_close` cannot kill it, and `terminal-output`
-   * never carries its text. The grid renders it through `WorkerSessionCell`
+   * never carries its text. The grid renders it through `StructuredSessionCell`
    * (conversation via `ai-output` / `claude-session-state`, steering via
    * `send_user_message`) instead of `TerminalInstance`; `reconcileTabsWithBackend`
    * keeps it across `terminal_list` re-syncs; `closeTerminal` drops the tab
    * without touching the worker, whose lifetime the Conductor owns.
    */
   sessionBacked?: boolean;
+  /**
+   * True for a structured session the operator launched from the Terminal
+   * page (`create_structured_session`): it runs in `Prompt` mode, so the CLI
+   * asks before each tool call and the cell shows a permission card. Set by
+   * `workerTabFromRecord` from the record (`lane: "structured"` with
+   * `bypassPermissions: false`); absent on a Conductor worker, which bypasses.
+   */
+  promptsForPermission?: boolean;
   /**
    * True when the PTY child runs Claude with tool permissions bypassed
    * (`--dangerously-skip-permissions` or `--permission-mode bypassPermissions`).
@@ -504,7 +521,15 @@ const EMPTY_ID_SET: ReadonlySet<string> = new Set<string>();
 export function workerTabFromRecord(
   rec: Pick<
     TerminalSessionRecord,
-    "claudeSessionId" | "terminalId" | "taskRunId" | "title" | "workingDir" | "openedAt"
+    | "claudeSessionId"
+    | "terminalId"
+    | "taskRunId"
+    | "title"
+    | "workingDir"
+    | "openedAt"
+    | "lane"
+    | "bypassPermissions"
+    | "provider"
   >,
   now: number = Date.now(),
 ): TerminalTab | null {
@@ -520,6 +545,12 @@ export function workerTabFromRecord(
     claudeSessionId: rec.claudeSessionId,
     taskRunId: rec.taskRunId,
     sessionBacked: true,
+    // The record's provider — the badge and every provider-keyed affordance
+    // (failure retry, resume) read it off the tab.
+    ...(rec.provider ? { sessionProvider: rec.provider } : {}),
+    ...(rec.lane === "structured" && rec.bypassPermissions === false
+      ? { promptsForPermission: true }
+      : {}),
   };
 }
 
@@ -674,7 +705,7 @@ export function reconcileTabsWithBackend(
     if (t.type === "plan" || t.id.startsWith("plan-")) return true;
     if (t.__synthetic) return true;
     // A Conductor worker has no PTY; `terminal_list` is the wrong census for
-    // it (its liveness is the SessionManager's, read by `WorkerSessionCell`).
+    // it (its liveness is the SessionManager's, read by `StructuredSessionCell`).
     if (t.sessionBacked) return true;
     // The runner has already announced this terminal's exit, so its absence
     // from the list is a real teardown, not a create the snapshot predates.
@@ -1729,11 +1760,20 @@ export function useTerminalManager(
    * state is gone. Resolves to the `terminal_close` answer, rejects as it does.
    */
   const sendKill = useCallback(
-    (id: string, closeRecord: SessionCloseArgs | null): Promise<CommandResponse> => {
+    (
+      id: string,
+      closeRecord: SessionCloseArgs | null,
+      tab?: TerminalTab,
+    ): Promise<CommandResponse> => {
       if (closeRecord) {
         invoke<CommandResponse>("terminal_session_record_close", closeRecord).catch(() => {
           // Best-effort — the live close still proceeds below.
         });
+      }
+      // An operator's structured session has no PTY: ending it is
+      // `close_ai_session` on the run its tab is a view of.
+      if (isOperatorOwnedStructuredTab(tab)) {
+        return invoke<CommandResponse>("close_ai_session", { taskRunId: tab?.taskRunId });
       }
       return invoke<CommandResponse>("terminal_close", { terminalId: id });
     },
@@ -1747,14 +1787,18 @@ export function useTerminalManager(
    * never claims a kill it did not see (`describeForceCloseOutcome`).
    */
   const killTerminal = useCallback(
-    (id: string, closeRecord: SessionCloseArgs | null): Promise<TerminalCloseOutcome> => {
+    (
+      id: string,
+      closeRecord: SessionCloseArgs | null,
+      tab?: TerminalTab,
+    ): Promise<TerminalCloseOutcome> => {
       // Whatever the last close left on screen, it does not describe THIS
       // one. Clearing first means a stale warning can never be read as the
       // outcome of the close the operator just performed — and a close that
       // never answers (the `.catch` below) leaves no notice at all rather
       // than the previous one.
       setRemoteCloseNotice(null);
-      return sendKill(id, closeRecord)
+      return sendKill(id, closeRecord, tab)
         .then((res): TerminalCloseOutcome => {
           // A REMOTE tab's close reports what it did about the relay binding
           // (plan 2026-09-16-remote-tab-cannot-be-released-so-the-target-
@@ -1828,7 +1872,7 @@ export function useTerminalManager(
       pendingCloseTimersRef.current.delete(id);
       const { state, kill } = expirePendingClose(pendingCloseStateRef.current, id);
       pendingCloseStateRef.current = state;
-      return kill ? killTerminal(id, buildSessionCloseRecord([kill.tab], id)) : null;
+      return kill ? killTerminal(id, buildSessionCloseRecord([kill.tab], id), kill.tab) : null;
     },
     [killTerminal],
   );
@@ -1872,7 +1916,7 @@ export function useTerminalManager(
       const { state, kills } = flushPendingCloses(pendingCloseStateRef.current);
       pendingCloseStateRef.current = state;
       for (const k of kills) {
-        sendKill(k.tab.id, buildSessionCloseRecord([k.tab], k.tab.id)).catch(() => {
+        sendKill(k.tab.id, buildSessionCloseRecord([k.tab], k.tab.id), k.tab).catch(() => {
           // Best-effort: the page is going away and has nowhere to report it.
         });
       }
@@ -1955,7 +1999,7 @@ export function useTerminalManager(
         case "kill-now": {
           const closeRecord = buildSessionCloseRecord(tabsRef.current, id);
           removeTab(id);
-          return done(route, killTerminal(id, closeRecord));
+          return done(route, killTerminal(id, closeRecord, closingTab));
         }
         case "defer": {
           // `routeClose` only defers a tab it found, so `closingTab` is set.
@@ -2023,6 +2067,7 @@ export function useTerminalManager(
           | "claudeSessionId"
           | "claudeConfigDir"
           | "claudeRecordConfigDir"
+          | "sessionProvider"
           | "isReconnecting"
           | "resumeFailed"
           | "restoreTerminalOnly"

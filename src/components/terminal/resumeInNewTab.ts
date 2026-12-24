@@ -9,7 +9,7 @@
  * — so the typed command is the shared `buildResumeCmd` (provider-shaped,
  * `CLAUDE_CONFIG_DIR` only for a known non-default account), the handshake is
  * verified with one retry, a failed resume parks the tab in `resumeFailed`
- * (the `ResumeFailedBanner` Retry), and the registry OPEN record is written
+ * (the `SessionFailureBanner` Retry), and the registry OPEN record is written
  * only once the handshake verified. Each call takes its own spawn through the
  * resource guard (`createTerminal`'s `spawnSource`), so a bulk caller has no
  * bypass of it.
@@ -28,7 +28,7 @@ import { describeThrown } from "@/lib/utils";
 import { loadDefaultConfigHome, resolveAccountDir, typedConfigDir } from "./defaultConfigHome";
 import { rememberSessionId } from "./lastKnownSessionIds";
 import { fetchLiveClaudeSessionRead } from "./liveClaudeSessions";
-import { providerDescriptorFor } from "./providerAdapter";
+import { loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
 import { runClaimedRestoreResume, withForkSession } from "./resumeGate";
 import {
   buildPickerAnswer,
@@ -349,6 +349,19 @@ export async function runVerifiedFork(params: {
 }): Promise<"verified" | "failed" | "unavailable"> {
   const { terminalRefs, tabId, claudeSessionId, provider, updateTab } = params;
   const policy = getResumeSummaryPolicy();
+  // The fork's resume markers come from the served profile; a row recorded
+  // before providers existed is a Claude row, as in `runVerifiedResume`.
+  await loadCliProfiles();
+  const cli = provider ?? "claude";
+  const descriptor = providerDescriptorFor(cli);
+  if (descriptor === null) {
+    console.warn(
+      `[resumeInNewTab] no served CLI profile for ${cli}: ` +
+        `fork of ${claudeSessionId} not typed`,
+    );
+    updateTab(tabId, { isReconnecting: false });
+    return "unavailable";
+  }
   const home = await (params.defaultConfigHome ?? loadDefaultConfigHome)();
   let cmd: string | null;
   try {
@@ -369,7 +382,7 @@ export async function runVerifiedFork(params: {
   }
   const outcome = await (params.typeAndVerify ?? typeResumeAndVerify)(terminalRefs, tabId, cmd, {
     pickerAnswer: buildPickerAnswer(policy),
-    handshakePatterns: providerDescriptorFor(provider).handshakePatterns(),
+    handshakePatterns: descriptor.handshakePatterns(),
     sessionId: claudeSessionId,
     // A fresh plain shell: no claude can be in it before the first type.
     skipFirstProbe: true,
@@ -548,7 +561,7 @@ export async function resumeProfileSession(
 }
 
 /**
- * The `ResumeFailedBanner` Retry's resume arguments for `tab`: the TYPED dir
+ * The `SessionFailureBanner` Retry's resume arguments for `tab`: the TYPED dir
  * for the command, and the tab's never-typed `claudeRecordConfigDir` for the
  * open record re-asserted on a verified handshake — so a Retry of a
  * default-home session (typed form `undefined`) still records its account.

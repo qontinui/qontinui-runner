@@ -66,6 +66,7 @@ function runningTabRow(
     source: "tab",
     _transcript: null,
     sessionId: tabId,
+    provider: "claude",
     accountLabel: "",
     configDir: "",
     projectPath: "",

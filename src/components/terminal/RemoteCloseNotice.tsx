@@ -24,7 +24,7 @@
  *
  *  - Neither corner of the zone container is free. `top-2 right-2` already
  *    holds `MidSessionToast`, `HoldingLockBanner`, `WaitingLockBanner`,
- *    `ResumeFailedBanner` and `SessionRecoveryBanner`, all at `z-30` and NOT
+ *    `SessionFailureBanner` and `SessionRecoveryBanner`, all at `z-30` and NOT
  *    mutually exclusive with each other. `bottom-2 right-2` is the anchor
  *    `ZoneMinimap` was deliberately moved OFF (`ZoneMinimap.tsx:116-126`)
  *    because in flow mode the grid routinely puts a tile HEADER there and the

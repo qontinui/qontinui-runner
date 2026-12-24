@@ -14,8 +14,8 @@
  * call once per typed command — fresh uuid per tab/retry.
  *
  * A provider whose profile reads its id back (Codex mints its own) gets
- * `pinnedSessionId: null`. Nothing records that id until the read-back capture
- * lands, so no surface launches such a provider yet.
+ * `pinnedSessionId: null`: the record is provisional until the runner's
+ * read-back capture finds the session and stamps the tab (`session-bound`).
  *
  * Precedence, `{sessionId}` substitution, the blank→built-in fallback, and the
  * opaque per-account alias escape hatch (typed verbatim, no pin) all live in

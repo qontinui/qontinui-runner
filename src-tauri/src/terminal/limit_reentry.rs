@@ -8,7 +8,9 @@
 //! ([`super::usage_limit::scan_grids_once`]), after the screen pass, each park
 //! whose due time has passed is handed back to
 //! [`super::account_migration::handle_usage_limit_hint`] as a
-//! [`REENTRY_HINT`] hint. No screen match is needed: the handler reads the
+//! [`REENTRY_HINT`] hint (through
+//! [`crate::session::failure_recovery::run_usage_limit_hint`], so what it
+//! concludes also settles the pane's recorded failure). No screen match is needed: the handler reads the
 //! transcript, re-probes and decides again (continue, migrate or park). The
 //! scan gate is untouched.
 //!
@@ -299,9 +301,9 @@ pub(crate) fn after_screen_pass(live: &[String]) {
             due_at_ms = park.due_at_ms,
             "limit stop due — re-entering the usage-limit handler"
         );
-        tauri::async_runtime::spawn(super::account_migration::handle_usage_limit_hint(
+        tauri::async_runtime::spawn(crate::session::failure_recovery::run_usage_limit_hint(
             park.terminal_id,
-            REENTRY_HINT,
+            REENTRY_HINT.to_string(),
         ));
     }
     start_first_sight(live, &live_set);

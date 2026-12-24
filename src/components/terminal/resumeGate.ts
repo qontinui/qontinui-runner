@@ -580,7 +580,7 @@ export interface RetryGateDeps {
 }
 
 /**
- * Gate the `ResumeFailedBanner` Retry, which types into its OWN tab through
+ * Gate the `SessionFailureBanner` Retry, which types into its OWN tab through
  * `runVerifiedResume` and so bypasses the click funnel. A row held in this
  * very tab is not another writer — the resume landed after all, and
  * `runVerifiedResume`'s pane probe verifies it without typing — so it is left

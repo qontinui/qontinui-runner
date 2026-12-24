@@ -16,6 +16,7 @@ pub mod federation;
 pub(crate) mod heartbeat;
 pub mod manager;
 pub(crate) mod pane_row_owner;
+pub mod permission; // Typed permission requests: the by-subtype control-request answerer (plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 9)
 pub mod resume;
 pub mod runner;
 pub mod session;

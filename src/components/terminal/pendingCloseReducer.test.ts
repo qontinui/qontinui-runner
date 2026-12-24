@@ -189,6 +189,13 @@ describe("routeClose", () => {
       "hide-worker",
     ],
     [
+      "an operator's structured session defers like a PTY tab",
+      "s1",
+      tab("s1", { sessionBacked: true, taskRunId: "s1", promptsForPermission: true }),
+      false,
+      "defer",
+    ],
+    [
       "a plan tab is just removed (no PTY)",
       "plan-1",
       tab("plan-1", { type: "plan" }),

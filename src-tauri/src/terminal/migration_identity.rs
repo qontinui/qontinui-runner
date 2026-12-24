@@ -326,7 +326,9 @@ async fn resolve_migration_identity_with(
     let pane_pids = look.claude_pids(root);
     let record_sid_owned = record_sid.to_string();
     let identity = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
-        let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
+        let config_dirs = crate::terminal::transcript::find_transcript_config_dirs(
+            &qontinui_runner_lib::cli_profile::claude::PROFILE,
+        );
         let rows =
             crate::session::claude_session_registry::read_registry_rows(&config_dirs, &snapshot);
         resolve_with_pane_pids(pane_pids, &record_sid_owned, &rows, clock_verified)

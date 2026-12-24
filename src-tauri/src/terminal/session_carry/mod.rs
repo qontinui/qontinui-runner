@@ -477,7 +477,7 @@ pub(super) fn copy_transcript(
 /// [`copy_transcript`] over explicit discovery inputs: `ambient` and the
 /// settings roster `configured`. The account roots ranked are
 /// [`super::transcript::claude_config_dirs_from`] over them, the composition
-/// [`super::transcript::find_claude_config_dirs`] applies to this process's
+/// [`super::transcript::find_transcript_config_dirs`] applies to this process's
 /// inputs (the enumeration `DiskTranscriptIndex::transcript_config_dirs`
 /// uses), in its order.
 fn copy_transcript_discovering(

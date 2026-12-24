@@ -53,15 +53,30 @@ pub(crate) trait HintEnv {
     /// The session no longer stops at a limit: drop its pane's pending park
     /// and reported reason, so a later stop's park is news again.
     fn forget_park(&self);
-    /// Continue the session in place.
-    fn continue_stop(&self, stop: LimitStop) -> impl Future<Output = ()> + Send;
+    /// Continue the session in place; how that ended.
+    fn continue_stop(&self, stop: LimitStop) -> impl Future<Output = HintEnd> + Send;
+}
+
+/// What the hint path did with a hint it finished itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HintEnd {
+    /// Nothing to do, and why.
+    Skipped(SkipReason),
+    /// Parked until its due time.
+    Parked,
+    /// Prompted in place, or already working.
+    Continued,
+    /// Another continue of the same session is running and settles the stop.
+    HandledElsewhere,
+    /// The continue is out of attempts.
+    GaveUp,
 }
 
 /// How [`run_hint`] ended.
 #[derive(Debug, Clone)]
 pub(crate) enum HintFlow {
     /// Skipped, parked or continued: nothing left for the handler.
-    Done,
+    Done(HintEnd),
     /// The handler's existing migration runs. `usage` is the roster probe it
     /// read (for the cooldown); `park_fallback` parks a stop the cap or the
     /// target pick refuses.
@@ -102,7 +117,7 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
     let no_stop = LimitStopRead::NotStopped;
     if !hint_wanted(auto_migrate, auto_continue) {
         env.skip(SkipReason::Disabled, &no_stop);
-        return HintFlow::Done;
+        return HintFlow::Done(HintEnd::Skipped(SkipReason::Disabled));
     }
     // Did the session STOP at a limit? The transcript says; the screen match
     // that brought the hint here is only a hint.
@@ -153,7 +168,7 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
             if matches!(read, LimitStopRead::Stopped(_)) || why == SkipReason::Finished {
                 env.forget_park();
             }
-            HintFlow::Done
+            HintFlow::Done(HintEnd::Skipped(why))
         }
         LimitAction::Park {
             due_at_ms,
@@ -167,16 +182,13 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
                 _ => due_at_ms,
             };
             env.park(due_at_ms, ParkReason::ProbeUnknown);
-            HintFlow::Done
+            HintFlow::Done(HintEnd::Parked)
         }
         LimitAction::Park { due_at_ms, reason } => {
             env.park(due_at_ms, reason);
-            HintFlow::Done
+            HintFlow::Done(HintEnd::Parked)
         }
-        LimitAction::Continue(stop) => {
-            env.continue_stop(stop).await;
-            HintFlow::Done
-        }
+        LimitAction::Continue(stop) => HintFlow::Done(env.continue_stop(stop).await),
         LimitAction::Migrate { park_fallback } => HintFlow::Migrate {
             park_fallback,
             usage,

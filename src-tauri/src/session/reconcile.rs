@@ -412,7 +412,7 @@ pub fn decide_bind_for_live_pty(
 /// already holds. A guess can therefore never overwrite a known value.
 ///
 /// The bind used to take the FIRST candidate holding the id. Candidates arrive
-/// in `find_claude_config_dirs()` order, and the transcript carry never deletes
+/// in `find_transcript_config_dirs()` order, and the transcript carry never deletes
 /// its source, so after an account migration both roots hold the transcript and
 /// the first one in the roster won: on device 4b426e2b (2026-11-15) a boot
 /// reconcile re-wrote a session migrated to `.claude-erik` back to `~/.claude`
@@ -873,7 +873,9 @@ pub struct DiskTranscriptIndex {
 impl DiskTranscriptIndex {
     pub fn discover() -> Self {
         Self {
-            config_dirs: crate::terminal::transcript::find_claude_config_dirs(),
+            config_dirs: crate::terminal::transcript::find_transcript_config_dirs(
+                &qontinui_runner_lib::cli_profile::claude::PROFILE,
+            ),
         }
     }
 
@@ -1736,11 +1738,11 @@ pub fn compute_provider_rows_blocking(
 pub async fn compute_provider_rows(live: &[LivePty], look: &PaneLook) -> ProviderRows {
     let (live, look) = (live.to_vec(), look.clone());
     spawn_blocking_tracked(move || {
-        compute_provider_rows_blocking(
-            &live,
-            &look,
-            crate::terminal::transcript::find_claude_config_dirs,
-        )
+        compute_provider_rows_blocking(&live, &look, || {
+            crate::terminal::transcript::find_transcript_config_dirs(
+                &qontinui_runner_lib::cli_profile::claude::PROFILE,
+            )
+        })
     })
     .await
     .unwrap_or_default()
@@ -1999,7 +2001,7 @@ pub async fn run_at_boot(
 pub async fn read_registry_off_runtime() -> RawRegistry {
     spawn_blocking_tracked(|| {
         crate::session::claude_session_registry::read_raw_registry(
-            &crate::terminal::transcript::find_claude_config_dirs(),
+            &crate::terminal::transcript::find_transcript_config_dirs(&qontinui_runner_lib::cli_profile::claude::PROFILE),
         )
     })
     .await
@@ -2349,6 +2351,7 @@ mod tests {
             closed_at: None,
             close_reason: None,
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: crate::session::session_lifecycle_store::SessionLane::Pty,
             origin: Some(ORIGIN_AUTHORITATIVE.to_string()),
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -2981,6 +2984,7 @@ mod tests {
             closed_at: None,
             close_reason: None,
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: crate::session::session_lifecycle_store::SessionLane::Pty,
             origin: Some(ORIGIN_AUTHORITATIVE.to_string()),
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -3160,6 +3164,7 @@ mod tests {
             closed_at: None,
             close_reason: None,
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: crate::session::session_lifecycle_store::SessionLane::Pty,
             origin: Some(ORIGIN_AUTHORITATIVE.to_string()),
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -3259,6 +3264,7 @@ mod tests {
             closed_at: None,
             close_reason: None,
             provider: DEFAULT_PROVIDER.to_string(),
+            lane: crate::session::session_lifecycle_store::SessionLane::Pty,
             origin: Some(ORIGIN_AUTHORITATIVE.to_string()),
             restore_pending_at: None,
             awaiting_account_since: None,
@@ -3570,7 +3576,7 @@ mod tests {
     // ── A bind never writes a roster-order config dir (plan
     //    2026-11-16-boot-reconcile-reverts-…, D1 rules 2-3) ──────────────
 
-    /// Two account roots in `find_claude_config_dirs()` order, with the default
+    /// Two account roots in `find_transcript_config_dirs()` order, with the default
     /// home first. That order is device-specific: `discover_account_homes` puts
     /// `~/.claude` LAST unless `CLAUDE_CONFIG_DIR` or the settings roster names
     /// it, and on device 4b426e2b the roster listed it at index 0.

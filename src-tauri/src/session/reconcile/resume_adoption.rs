@@ -258,6 +258,7 @@ pub fn adopt_running_ids(
             provider: None,
             config_dir: Some(config_dir.to_string()),
             cwd: None,
+            resume_id: None,
             // Absent, not `null`: an adoption is not the SessionStart hook and
             // must not claim the hook reported no argv. As a non-startup first
             // report it closes the relaunch-flag slot (ClosedNotStartup).
@@ -991,6 +992,7 @@ mod tests {
             provider: None,
             config_dir: Some(dir.to_string()),
             cwd: None,
+            resume_id: None,
             argv: None,
         }
     }

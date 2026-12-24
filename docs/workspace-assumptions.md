@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 129 | 130 | 96 | 32 | 1 | 0 |
+| `os_bound_tooling` | 129 | 130 | 95 | 33 | 1 | 0 |
 
 ## `repo_layout` (76 rows)
 
@@ -320,6 +320,7 @@ _No hits._
 | `src/health_monitor.rs` | `probe_ui_thread_blocking` | `cfg(windows)-only fn 'probe_ui_thread_blocking' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/install_effects_producer/intercept/shim_materializer.rs` | `copy_exe_stub` | `cfg(windows)-only fn 'copy_exe_stub' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/install_effects_producer/intercept/shim_materializer.rs` | `exe_shadow_needed` | `cfg(windows)-only fn 'exe_shadow_needed' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
+| `src/install_effects_producer/intercept/shim_materializer.rs` | `identity_cmd_template` | `cfg(windows)-only fn 'identity_cmd_template' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The Windows '.cmd' flavour of the identity shim, called only from the cfg(windows) block of write_identity_shims_for. Every OS gets the extensionless bash shim from identity_bash_template, so a non-Windows sibling would have nothing to render. |
 | `src/install_effects_producer/intercept/shim_materializer.rs` | `locate_stub_exe` | `cfg(windows)-only fn 'locate_stub_exe' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/mcp/ai_session.rs` | `const AI_SESSION_SUPERVISOR_RESTART_RECIPE` | `From Windows PowerShell spell it 'curl.exe' (bare 'curl' there is an alias of 'Invoke-WebRequest'), or use 'Invoke-RestMethod -Method Pos...` | 1 | unreviewed |
 | `src/mcp/test_fixtures/pending_message_seam.rs` | `pane_command` | `"cmd.exe".to_string(),` | 1 | dev_only_surface — The debug-build test seam's bare-shell pane (POST /ui-bridge/test/open-bound-terminal): cmd.exe on Windows, sh elsewhere — a cfg!(windows) branch with a non-Windows sibling, compiled only under debug_assertions / the test-fixtures feature. |
@@ -363,7 +364,6 @@ _No hits._
 | `src/step_executor/legacy_steps.rs` | `StepExecutor::execute_check_step` | `let mut c = crate::process_helpers::tokio_no_window("powershell");` | 1 | unreviewed |
 | `src/step_executor/legacy_steps.rs` | `StepExecutor::execute_shell_command_step` | `"powershell"` | 1 | unreviewed |
 | `src/step_executor/legacy_steps.rs` | `StepExecutor::execute_shell_command_step` | `let mut c = crate::process_helpers::tokio_no_window("powershell");` | 1 | unreviewed |
-| `src/terminal/claude_resume_sniff.rs` | `is_claude_program` | `matches!(base, "claude" \| "claude.exe" \| "claude.cmd" \| "claude.ps1")` | 1 | unreviewed |
 | `src/terminal/migration_identity.rs` | `key` | `cfg(windows)-only fn 'key' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — A helper nested in same_config_path's cfg(windows) block that folds case, separators and the \\?\ / \\?\UNC\ verbatim prefixes before comparing. The enclosing fn has its own cfg(not(windows)) arm (Path equality, component by component and case-sensitive; a case-only pair on a case-insensitive volume yields duplicate registry rows and the migration proceeds on its record, as off Windows it does whenever identity is unestablished), so every target compares paths. |
 | `src/terminal/session.rs` | `TerminalSession::assign_to_job_object` | `cfg(windows)-only fn 'assign_to_job_object' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/ui_thread_probe.rs` | `publish_ui_thread_of` | `cfg(windows)-only fn 'publish_ui_thread_of' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Captures the main window's owning thread id via GetWindowThreadProcessId when the HWND is cached; called only from the cfg(windows) HWND-cache path, and off Windows there is no HWND, and the record's 'ui_thread' field reads "unsupported_platform". |

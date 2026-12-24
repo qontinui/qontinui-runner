@@ -662,8 +662,8 @@ pub fn save_claude_session_permission(
 /// Returns `{ command, pinnedSessionId }` matching the `AiLaunchCommand` TS
 /// contract. `pinnedSessionId` is the passed `session_id` only when the command
 /// actually pins it. It is `null` for a profile that reads its id back (Codex
-/// mints its own, and nothing records it until the read-back capture lands, so
-/// no surface launches it yet) and when a Claude per-account override was an opaque alias returned
+/// mints its own; the runner records it once its identity shim signals the
+/// start) and when a Claude per-account override was an opaque alias returned
 /// verbatim (no pin). The alias case is detected the way the frontend did: a
 /// pinned command contains the id; a verbatim alias does not.
 #[tauri::command]

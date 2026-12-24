@@ -12,9 +12,13 @@
 //!
 //! ## Flow
 //!
-//! 1. **Hint** — [`super::usage_limit::scan_grids_once`] sees a usage-limit
-//!    message on a terminal's rendered screen and calls
-//!    [`handle_usage_limit_hint`] (debounced per terminal).
+//! 1. **Hint** — the usage-limit grid scan ([`super::usage_limit`]) sees one
+//!    of the session's profile phrases on the rendered screen and reports a
+//!    `quota_exhausted` hint to `session::failure_recovery`, whose recovery
+//!    table routes that kind's `migrate_account` policy here, to
+//!    [`handle_usage_limit_hint`] (debounced per terminal). The returned
+//!    [`HintOutcome`] is what turns the failure's `Hint` into `Confirmed`, or
+//!    clears it.
 //! 2. **Confirm** — re-probe every configured account
 //!    (`refresh_account_usage_snapshot`) and require the *probe* to agree the
 //!    session's account is exhausted. Conversation text that merely quotes a
@@ -697,25 +701,89 @@ pub struct MigrationOutcome {
     pub to_config_dir: String,
 }
 
-/// Entry point for a usage-limit hint (spawned async by the grid scanner,
-/// [`super::usage_limit::scan_grids_once`]). Resolves everything it needs from
-/// the global app handle, mirrors `agent_runtime`'s state-access pattern.
-pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'static str) {
+/// What the confirm-then-migrate path concluded about one usage-limit hint.
+/// `session::failure_recovery` turns it into evidence on the failure the hint
+/// raised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HintOutcome {
+    /// The path could not judge the hint (no registered session, unknown
+    /// account, auto-migration off, a single account, no app state). The
+    /// failure stays as observed.
+    NotApplicable(&'static str),
+    /// The usage probe found the account NOT exhausted — the phrase was echoed
+    /// text or a historical repaint.
+    NotConfirmed,
+    /// The probe confirmed exhaustion. `migrated_to` is the replacement
+    /// terminal when the session was moved; `None` when it could not be (the
+    /// cap, no usable target, a failed respawn).
+    Confirmed { migrated_to: Option<String> },
+    /// The session waits: its stop is parked until the limit resets (or until
+    /// an unanswered probe is retried), and [`super::limit_reentry`] hands it
+    /// back here then.
+    Parked,
+    /// The account has reset and the session was prompted to go on in place
+    /// (or was found already working).
+    Continued,
+    /// Another continue of this same session is running and settles the stop.
+    HandledElsewhere,
+}
+
+/// What a hint that [`super::limit_hint::run_hint`] finished itself concluded.
+fn hint_end_outcome(end: super::limit_hint::HintEnd) -> HintOutcome {
+    use super::limit_hint::HintEnd;
+    use super::limit_reset::SkipReason;
+    match end {
+        HintEnd::Parked => HintOutcome::Parked,
+        HintEnd::Continued => HintOutcome::Continued,
+        HintEnd::HandledElsewhere => HintOutcome::HandledElsewhere,
+        HintEnd::GaveUp => HintOutcome::NotApplicable(
+            "the limit has reset, but the prompt to continue did not reach the session",
+        ),
+        // The account is not exhausted, and nothing says the session waits on it.
+        HintEnd::Skipped(SkipReason::Echoed | SkipReason::MigratedSinceStop) => {
+            HintOutcome::NotConfirmed
+        }
+        HintEnd::Skipped(SkipReason::Finished) => {
+            HintOutcome::NotApplicable("the session is marked finished")
+        }
+        HintEnd::Skipped(SkipReason::TranscriptUnreadable) => {
+            HintOutcome::NotApplicable("the session's transcript could not be read")
+        }
+        HintEnd::Skipped(SkipReason::ContinueDisabled) => {
+            HintOutcome::NotApplicable("continuing after a limit reset is disabled")
+        }
+        HintEnd::Skipped(SkipReason::MigrateDisabled) => {
+            HintOutcome::NotApplicable("auto-migration disabled")
+        }
+        HintEnd::Skipped(SkipReason::NoOtherAccount) => {
+            HintOutcome::NotApplicable("fewer than two accounts")
+        }
+        HintEnd::Skipped(SkipReason::Disabled) => {
+            HintOutcome::NotApplicable("auto-migration and the reset-continue are disabled")
+        }
+    }
+}
+
+/// Entry point for a PTY usage-limit hint (spawned async by
+/// `session::failure_recovery`). Resolves everything it needs from the global
+/// app handle, mirrors `agent_runtime`'s state-access pattern.
+pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: String) -> HintOutcome {
     use tauri::Manager;
 
     // Migration moves a session between subscription accounts, and those are
     // off while a model gateway is declared (`crate::model_gateway`).
     if crate::model_gateway::gateway_declared() {
         crate::model_gateway::note_subscription_path_off("account_migration");
-        return;
+        return HintOutcome::NotApplicable("a model gateway is declared");
     }
 
     let Some(app) = crate::tauri_app_handle::current() else {
-        return;
+        return HintOutcome::NotApplicable("no app handle");
     };
     let Some(store) = app.try_state::<std::sync::Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>() else {
-        return;
+        return HintOutcome::NotApplicable("no session lifecycle store");
     };
+    let matched_pattern = matched_pattern.as_str();
 
     // Only sessions the lifecycle registry knows about can migrate — a plain
     // shell pane (or an unregistered session) has no transcript binding.
@@ -728,7 +796,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
             matched_pattern,
             "usage-limit hint on a terminal with no registered Claude session — ignoring"
         );
-        return;
+        return HintOutcome::NotApplicable("no registered session");
     };
 
     // Another mover holds this session (a migration proving its new pane
@@ -749,7 +817,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
             session = %record.claude_session_id,
             "usage-limit hint on a session another mover (a respawn, a reset-continue or a migration follow-up) holds — ignoring"
         );
-        return;
+        return HintOutcome::HandledElsewhere;
     }
 
     // IDENTITY, before the exhaustion probe: which session does this pane
@@ -778,7 +846,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
                     session = %record.claude_session_id,
                     "usage-limit hint but the session's account is unknown — cannot migrate"
                 );
-                return;
+                return HintOutcome::NotApplicable("session account unknown");
             }
         },
     };
@@ -802,7 +870,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
         matched_pattern,
     };
     let (park_fallback, usage) = match super::limit_hint::run_hint(&env, &src).await {
-        super::limit_hint::HintFlow::Done => return,
+        super::limit_hint::HintFlow::Done(end) => return hint_end_outcome(end),
         super::limit_hint::HintFlow::Migrate {
             park_fallback,
             usage,
@@ -817,18 +885,23 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
         Ok(subject) => subject,
         Err(reason) => {
             let exhausted = crate::ai_provider::account_known_exhausted(&src);
-            match identity_refusal_report(&reason, exhausted) {
-                Some(reason) => emit_skipped(&app, &record, &src, reason),
-                None => info!(
+            return match identity_refusal_report(&reason, exhausted) {
+                Some(reason) => {
+                    emit_skipped(&app, &record, &src, reason);
+                    HintOutcome::Confirmed { migrated_to: None }
+                }
+                None => {
+                    info!(
                     terminal_id,
                     session = %record.claude_session_id,
                     account = %src,
                     matched_pattern,
                     reason = %reason,
                     "usage-limit migration NOT confirmed by probe, and the identity was refused — nothing to report (likely echoed text)"
-                ),
-            }
-            return;
+                    );
+                    HintOutcome::NotConfirmed
+                }
+            };
         }
     };
     // Confirmed: only now does a `Rebound` correction reach the store — before
@@ -856,14 +929,13 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
                 cap = MIGRATION_CAP,
                 "migration cap reached for this session — not migrating again"
             );
-            report_migration_refused(
+            return report_migration_refused(
                 &app,
                 &record,
                 &src,
                 park_fallback,
                 super::limit_reset::ParkReason::MigrationCapReached,
             );
-            return;
         }
         Err(_) => {
             // No migration ran, so `admit_hint` already gave the cap slot
@@ -874,14 +946,13 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
                 from = %src,
                 "no usable migration target (every other account exhausted/cooled/unauthenticated) — the cap slot is given back"
             );
-            report_migration_refused(
+            return report_migration_refused(
                 &app,
                 &record,
                 &src,
                 park_fallback,
                 super::limit_reset::ParkReason::NoUsableTarget,
             );
-            return;
         }
     };
 
@@ -915,7 +986,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: &'sta
         result,
         || crate::ai_provider::unrecord_handoff(&dst),
         |reason| emit_skipped(&app, &record, &src, reason),
-    );
+    )
 }
 
 /// How long the account a session migrates OFF is cooled: until its 5-hour
@@ -943,7 +1014,7 @@ struct ProdHintEnv<'a> {
     app: &'a tauri::AppHandle,
     record: &'a TerminalSessionRecord,
     src: &'a str,
-    matched_pattern: &'static str,
+    matched_pattern: &'a str,
 }
 
 impl super::limit_hint::HintEnv for ProdHintEnv<'_> {
@@ -1025,8 +1096,11 @@ impl super::limit_hint::HintEnv for ProdHintEnv<'_> {
         super::limit_stop::with_parks(|p| p.forget(&self.record.terminal_id));
     }
 
-    async fn continue_stop(&self, stop: super::limit_stop::LimitStop) {
-        continue_after_reset(self.app, self.record, self.src, stop).await;
+    async fn continue_stop(
+        &self,
+        stop: super::limit_stop::LimitStop,
+    ) -> super::limit_hint::HintEnd {
+        continue_after_reset(self.app, self.record, self.src, stop).await
     }
 }
 
@@ -1142,16 +1216,20 @@ fn report_migration_refused(
     src: &str,
     park_fallback: Option<i64>,
     reason: super::limit_reset::ParkReason,
-) {
+) -> HintOutcome {
     match super::limit_reset::migration_refused(
         park_fallback,
         reason,
         chrono::Utc::now().timestamp_millis(),
     ) {
         super::limit_reset::RefusalReport::Park { due_at_ms, reason } => {
-            park_stop(app, record, src, due_at_ms, reason)
+            park_stop(app, record, src, due_at_ms, reason);
+            HintOutcome::Parked
         }
-        super::limit_reset::RefusalReport::Skipped(why) => emit_skipped(app, record, src, why),
+        super::limit_reset::RefusalReport::Skipped(why) => {
+            emit_skipped(app, record, src, why);
+            HintOutcome::Confirmed { migrated_to: None }
+        }
     }
 }
 
@@ -1170,7 +1248,8 @@ async fn continue_after_reset(
     record: &TerminalSessionRecord,
     src: &str,
     stop: super::limit_stop::LimitStop,
-) {
+) -> super::limit_hint::HintEnd {
+    use super::limit_hint::HintEnd;
     use super::limit_reset::{ContinueRun, ParkReason, Settled};
     let terminal_id = record.terminal_id.clone();
     let _in_flight = match claim_for_continue(&record.claude_session_id) {
@@ -1182,7 +1261,7 @@ async fn continue_after_reset(
                     session = %record.claude_session_id,
                     "limit-reset-continue not started — another continue of this session is running and settles its stop"
                 );
-                return;
+                return HintEnd::HandledElsewhere;
             }
             info!(
                 terminal_id,
@@ -1193,7 +1272,7 @@ async fn continue_after_reset(
             let due_at_ms =
                 chrono::Utc::now().timestamp_millis() + super::limit_reset::LIMIT_RESET_MARGIN_MS;
             park_stop(app, record, src, due_at_ms, ParkReason::ContinueRetry);
-            return;
+            return HintEnd::Parked;
         }
     };
     let run = super::limit_reset::run_continue(
@@ -1224,7 +1303,11 @@ async fn continue_after_reset(
                 entry_uuid = %stop.entry_uuid,
                 ?claim,
                 "limit-reset-continue not started — this stop's continue is in flight, done, or out of attempts"
-            )
+            );
+            match claim {
+                super::limit_reset::Claim::OutOfAttempts => HintEnd::GaveUp,
+                _ => HintEnd::Continued,
+            }
         }
         ContinueRun::Ran {
             outcome: IdlePromptOutcome::Submitted,
@@ -1247,6 +1330,7 @@ async fn continue_after_reset(
             if let Err(e) = app.emit(event, payload) {
                 warn!(error = %e, "failed to emit {event}");
             }
+            HintEnd::Continued
         }
         ContinueRun::Ran {
             settled: Settled::Kept,
@@ -1258,7 +1342,8 @@ async fn continue_after_reset(
             session = %record.claude_session_id,
             entry_uuid = %stop.entry_uuid,
             "limit-reset-continue: the session was already working — nothing typed"
-            )
+            );
+            HintEnd::Continued
         }
         ContinueRun::Ran {
             outcome,
@@ -1277,6 +1362,7 @@ async fn continue_after_reset(
                 let due_at_ms = chrono::Utc::now().timestamp_millis()
                     + super::limit_reset::LIMIT_RESET_MARGIN_MS;
                 park_stop(app, record, src, due_at_ms, ParkReason::ContinueRetry);
+                HintEnd::Parked
             } else {
                 // Out of attempts: told, and not tried again.
                 super::limit_stop::with_parks(|p| p.forget(&terminal_id));
@@ -1289,6 +1375,7 @@ async fn continue_after_reset(
                 if let Err(e) = app.emit(event, payload) {
                     warn!(error = %e, "failed to emit {event}");
                 }
+                HintEnd::GaveUp
             }
         }
     }
@@ -1368,9 +1455,8 @@ fn admit_hint(
     Ok((slot.launch(), dst))
 }
 
-/// The automatic path's answer to the migration's result. Returns the
-/// session's remaining cap slots (`cap_left`) after the refund decision, which
-/// every arm also logs.
+/// The automatic path's answer to the migration's result. Every arm logs the
+/// session's remaining cap slots (`cap_left`) after the refund decision.
 ///
 /// - Migrated: logged. The slot stays consumed: a hop.
 /// - [`MigrateError::Refused`]: another migration of this session holds its
@@ -1405,6 +1491,10 @@ fn admit_hint(
 /// ([`MigrateError::reached_destination`]) `unrecord_handoff`s: the session
 /// never reached the target this hint picked, so it must not count as a
 /// handoff to it.
+///
+/// The exhaustion was confirmed before this runs, so every arm answers
+/// [`HintOutcome::Confirmed`]; only a migration that reached its destination
+/// names its new pane.
 fn settle_hint_migration(
     claude_session_id: &str,
     cap_stamp: i64,
@@ -1412,15 +1502,20 @@ fn settle_hint_migration(
     result: Result<MigrationOutcome, MigrateError>,
     unrecord_handoff: impl FnOnce(),
     emit_skipped: impl FnOnce(&str),
-) -> usize {
-    match result {
-        Ok(outcome) => info!(
-            session = %claude_session_id,
-            new_terminal = %outcome.new_terminal_id,
-            from = %outcome.from_config_dir,
-            to = %outcome.to_config_dir,
-            "session migrated"
-        ),
+) -> HintOutcome {
+    let outcome = match result {
+        Ok(outcome) => {
+            info!(
+                session = %claude_session_id,
+                new_terminal = %outcome.new_terminal_id,
+                from = %outcome.from_config_dir,
+                to = %outcome.to_config_dir,
+                "session migrated"
+            );
+            HintOutcome::Confirmed {
+                migrated_to: Some(outcome.new_terminal_id),
+            }
+        }
         Err(MigrateError::Refused(refusal)) => {
             info!(
                 session = %claude_session_id,
@@ -1429,6 +1524,7 @@ fn settle_hint_migration(
             );
             unrecord_handoff();
             refund_migration_cap(claude_session_id, cap_stamp, CapRefund::NeverStarted);
+            HintOutcome::Confirmed { migrated_to: None }
         }
         Err(e) => {
             warn!(
@@ -1436,6 +1532,12 @@ fn settle_hint_migration(
                 error = %e,
                 "session migration failed"
             );
+            let migrated_to = match &e {
+                MigrateError::Unconfirmed {
+                    new_terminal_id, ..
+                } if e.reached_destination() => Some(new_terminal_id.clone()),
+                _ => None,
+            };
             if !e.reached_destination() {
                 unrecord_handoff();
             }
@@ -1454,11 +1556,12 @@ fn settle_hint_migration(
                     emit_skipped(&reason);
                 }
             }
+            HintOutcome::Confirmed { migrated_to }
         }
-    }
+    };
     let cap_left = migration_cap_left(claude_session_id, now_ms);
     info!(session = %claude_session_id, cap_left, "migration cap: settled");
-    cap_left
+    outcome
 }
 
 /// The model the session was last actually running on, from the transcript's
@@ -2190,6 +2293,38 @@ pub(crate) async fn sniff_transcript_model(path: std::path::PathBuf) -> Option<S
         .await
         .ok()
         .flatten()
+}
+
+/// Why nothing can be done about a usage limit at all, from settings alone —
+/// known synchronously, so a failure can be announced as manual up front
+/// instead of after an asynchronous confirm. `Ok` when the hint path may
+/// migrate the session, or continue it in place once the limit resets.
+pub(crate) fn migration_unavailable() -> Result<(), &'static str> {
+    let switches = super::limit_hint::hint_switches(&crate::settings::get_ai_settings().claude_cli);
+    migration_precondition(
+        switches.auto_migrate,
+        switches.auto_continue,
+        crate::settings::get_claude_config_dirs().len(),
+    )
+}
+
+/// [`migration_unavailable`]'s decision. Pure. With the reset-continue on, one
+/// account is enough: the session goes on in place when its limit resets.
+pub(crate) fn migration_precondition(
+    auto_migrate: bool,
+    auto_continue: bool,
+    accounts: usize,
+) -> Result<(), &'static str> {
+    if auto_continue {
+        return Ok(());
+    }
+    if !auto_migrate {
+        return Err("auto-migration disabled");
+    }
+    if accounts < 2 {
+        return Err("fewer than two accounts"); // nothing to migrate to
+    }
+    Ok(())
 }
 
 /// Spawn `claude --permission-mode bypassPermissions [--model m] --resume <sid>`
@@ -4544,7 +4679,7 @@ mod tests {
             "a refused continue re-parks"
         );
         assert!(
-            refused.contains("return;"),
+            refused.contains("return HintEnd::Parked;"),
             "a refused continue stops there"
         );
     }
@@ -5370,7 +5505,7 @@ mod tests {
     // ---- plan 2026-11-10-migration-holds-for-missing-claude-cli, Phases 4-5 --
 
     /// `settle_hint_migration` once, after the hint took its slot at `stamp`:
-    /// (cap_left it returned and logged, skipped reason).
+    /// (the cap slots left as it logs them, skipped reason).
     fn settled_cap_left(
         sid: &str,
         stamp: i64,
@@ -5378,7 +5513,7 @@ mod tests {
     ) -> (usize, Option<String>) {
         assert!(migration_cap_permits(sid, stamp), "the hint takes a slot");
         let mut skipped = None;
-        let left = settle_hint_migration(
+        settle_hint_migration(
             sid,
             stamp,
             stamp + 10,
@@ -5386,7 +5521,7 @@ mod tests {
             || {},
             |reason| skipped = Some(reason.to_string()),
         );
-        (left, skipped)
+        (migration_cap_left(sid, stamp + 10), skipped)
     }
 
     fn died(all_launch_failures: bool) -> MigrateError {

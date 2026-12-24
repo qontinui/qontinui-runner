@@ -31,7 +31,7 @@
  * Post-merge follow-up to #1683: this banner now portals into
  * `AdvisoryStack`'s shared `position: fixed` container via `AdvisorySlot`,
  * same as `HoldingLockBanner` / `WaitingLockBanner` / `MidSessionToast` /
- * `ResumeFailedBanner` / `SessionRecoveryBanner`. Before this it stayed
+ * `SessionFailureBanner` / `SessionRecoveryBanner`. Before this it stayed
  * `absolute top-14 right-2` in `TerminalPage`'s own zone-grid container —
  * a position #1671 had already made meaningless, since it was calibrated
  * against a `HoldingLockBanner`/`WaitingLockBanner` that no longer rendered

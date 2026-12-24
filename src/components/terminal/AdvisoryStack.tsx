@@ -2,7 +2,7 @@
  * Single owner of the terminal UI's top-right advisory corner.
  *
  * Finding c91550f0 (post-merge follow-up to #1633): `MidSessionToast`,
- * `HoldingLockBanner`, `WaitingLockBanner`, `ResumeFailedBanner` and
+ * `HoldingLockBanner`, `WaitingLockBanner`, `SessionFailureBanner` and
  * `SessionRecoveryBanner` each self-positioned at `absolute top-2 right-2
  * z-30` inside DIFFERENT positioned ancestors (`App.tsx`'s `<main>` for
  * `SessionRecoveryBanner`, `TerminalPage`'s zone container for the other
