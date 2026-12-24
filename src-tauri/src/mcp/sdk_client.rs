@@ -8081,15 +8081,23 @@ pub fn routes() -> Router<Arc<ApiState>> {
         )
         .route(
             "/ui-bridge/sdk/design/compare",
-            post(handle_design_compare).layer(axum::extract::DefaultBodyLimit::max(
-                crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
-            )),
+            post(handle_design_compare)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::mcp::ui_bridge::vision_routes::limit_untrusted_vision_body,
+                )),
         )
         .route(
             "/ui-bridge/sdk/design/style-fingerprint",
-            post(handle_design_style_fingerprint).layer(axum::extract::DefaultBodyLimit::max(
-                crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
-            )),
+            post(handle_design_style_fingerprint)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::mcp::ui_bridge::vision_routes::limit_untrusted_vision_body,
+                )),
         )
         .route(
             "/ui-bridge/sdk/design/style-guide/load",

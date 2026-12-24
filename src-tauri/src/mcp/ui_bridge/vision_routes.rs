@@ -2812,8 +2812,10 @@ pub(crate) const UNTRUSTED_VISION_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// answered 413 without reading the body; any other body — chunked, with no
 /// length — is read only until it passes the limit, and then answered 413.
 /// What was read is handed on unchanged. A trusted requester passes untouched.
-/// Mounted on those two routes and on `POST /ui-bridge/vision/component-baseline`.
-async fn limit_untrusted_vision_body(
+/// Mounted on those two routes, on `POST /ui-bridge/vision/component-baseline`,
+/// and on the design compare / fingerprint routes, under their own raised limit
+/// (`design::DESIGN_COMPARE_BODY_LIMIT`).
+pub(crate) async fn limit_untrusted_vision_body(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -2834,10 +2836,9 @@ async fn limit_untrusted_vision_body(
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(ApiResponse::<()>::error_with_code(
                 format!(
-                    "Request body exceeds {UNTRUSTED_VISION_BODY_LIMIT} bytes, the limit for a \
-                     requester that may not send frame B (requester class: {}); only a \
-                     non-browser caller or the runner's own UI may send up to \
-                     {VISION_FRAME_BODY_LIMIT} bytes",
+                    "Request body exceeds {UNTRUSTED_VISION_BODY_LIMIT} bytes, the limit for this \
+                     requester (requester class: {}); only a non-browser caller or the \
+                     runner's own UI may send a larger one to this route",
                     class.map(OriginClass::as_str).unwrap_or("unknown")
                 ),
                 "PAYLOAD_TOO_LARGE",

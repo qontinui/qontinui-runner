@@ -333,12 +333,23 @@ describe("useDesignEvents — compare and style fingerprint", () => {
   });
 
   it("design_style_fingerprint answers the live page, and its distance to a prior answer", async () => {
-    const { send } = setup([registered("save")]);
+    // Two boxes with styles: jsdom lays nothing out, and an element with no box
+    // leaves every component unknown, so there would be no distance to read.
+    const styled = (id: string, css: string, y: number) => {
+      const el = mount(id);
+      el.style.cssText = css;
+      el.getBoundingClientRect = () => new DOMRect(10, y, 200, 40);
+      return registered(id, el);
+    };
+    const { send } = setup([
+      styled("title", "font-size: 32px; font-weight: 700; padding: 8px; border-radius: 4px", 10),
+      styled("save", "font-size: 16px; font-weight: 400; padding: 16px; border-radius: 8px", 80),
+    ]);
 
     const first = await send("design_style_fingerprint", { side: { live: {} } });
     expect(first.success).toBe(true);
     const { fingerprint } = first.data as { fingerprint: unknown };
-    expect(first.data).toMatchObject({ capture: { side: { elementsSampled: 1 } } });
+    expect(first.data).toMatchObject({ capture: { side: { elementsSampled: 2 } } });
 
     const second = await send("design_style_fingerprint", {
       side: { live: {} },
@@ -346,7 +357,13 @@ describe("useDesignEvents — compare and style fingerprint", () => {
     });
     expect(second.success).toBe(true);
     expect(second.data).toMatchObject({ capture: { against: { source: "fingerprint" } } });
-    expect((second.data as { distance?: unknown }).distance).toBeDefined();
+    // The page did not change between the two calls.
+    const { distance } = second.data as {
+      distance: { components: { status: string; delta: number | null; equal?: boolean }[] };
+    };
+    const measured = distance.components.filter((c) => c.status === "measured");
+    expect(measured.length).toBeGreaterThan(0);
+    expect(measured.filter((c) => (c.equal ?? c.delta === 0) !== true)).toEqual([]);
   });
 
   it.each(["design_compare", "design_style_fingerprint"])(
