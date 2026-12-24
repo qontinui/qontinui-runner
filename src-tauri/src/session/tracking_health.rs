@@ -745,7 +745,9 @@ pub fn is_mcp_server_shell_wrapper(kid: u32, parent: u32, snapshot: &ProcessSnap
 /// over one snapshot? [`child_signals_work`] on its own image and times, except
 /// that a [`is_mcp_server_shell_wrapper`] and Claude Code's proven search
 /// helper ([`ProcessSnapshot::search_helpers`]) are infrastructure. The ONE predicate
-/// every census and stray pass reads a `claude`'s children through.
+/// every census and stray pass reads a `claude`'s children through, except that
+/// [`TrackingHealthReport::replace_boot_window_for_finished`] replaces its
+/// answer for a finished terminal session.
 pub fn child_signals_work_in(kid: u32, parent: u32, snapshot: &ProcessSnapshot) -> bool {
     !snapshot.search_helpers.contains(&kid)
         && child_signals_work(
@@ -3182,32 +3184,38 @@ mod tests {
         );
         let census = |snap: &ProcessSnapshot, plane: usize| {
             let (mut agent, mut ai) = (HashSet::new(), HashSet::new());
-            if plane == 0 {
-                agent.insert(40u32)
-            } else {
-                ai.insert(40u32)
-            };
+            let (mut records, mut terminals) = (Vec::new(), HashMap::new());
+            match plane {
+                0 => _ = agent.insert(40u32),
+                1 => _ = ai.insert(40u32),
+                _ => {
+                    records.push(record("sess-a", "t-a", born * 1000));
+                    terminals.insert("t-a".to_string(), 40u32);
+                }
+            }
             let report = evaluate(
                 &PaneLook::image_only(snap),
                 1,
-                &[],
-                &HashMap::new(),
+                &records,
+                &terminals,
                 &agent,
                 &ai,
                 &HashMap::new(),
                 &HashMap::new(),
-                now_s * 1000,
+                // The runner started before the pane, or the terminal's pid
+                // reads as a reused one and claims nothing.
+                (born - 60) * 1000,
                 now_s * 1000,
                 &HolderCensus::default(),
             );
-            let rows = if plane == 0 {
-                report.headless_exempt
-            } else {
-                report.ai_plane
+            let rows = match plane {
+                0 => report.headless_exempt,
+                1 => report.ai_plane,
+                _ => report.terminal_hosted,
             };
             (report.live_claude_total, rows)
         };
-        for plane in [0, 1] {
+        for plane in [0, 1, 2] {
             snap.search_helpers.clear();
             let (total, rows) = census(&snap, plane);
             assert_eq!((total, rows.len()), (2, 2), "unproven, plane {plane}");

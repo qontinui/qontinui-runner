@@ -3183,7 +3183,20 @@ mod tests {
         assert_eq!(view.subtree_claude, vec![id(200, 20)]);
         assert_eq!(view.top_level_children, 1);
 
-        let mut left = snapshot(&[(100, 1, "bash", 10), (210, 100, "claude.exe", 21)]);
+        // Admitted as an exemption, nothing is left to refuse the exit.
+        let admitted = view_of(probe_from_snapshot_exempting(
+            100,
+            &snap,
+            &[],
+            &RegistryWitness::naming(&[]),
+            &set(&[210]),
+        ));
+        assert_eq!(admitted.top_level_children, 0);
+
+        // The pane's root WAS the claude, and it is gone: Windows leaves the
+        // helper listed under the dead pid.
+        let mut left = snapshot(&[(300, 1, "sshd", 5), (210, 100, "claude.exe", 21)]);
+        assert_eq!(read(&left).subtree_claude.len(), 1, "unproven");
         left.search_helpers.insert(210);
         assert!(read(&left).subtree_claude.is_empty());
     }

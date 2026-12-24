@@ -32,8 +32,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::process_tree::{is_countable_claude, ProcessSnapshot};
 
-/// The helper's whole command line, as Claude Code starts it (measured on 34 of
-/// 34 helpers of one box, Claude Code 2.1.355 and 2.1.357).
+/// The helper's whole command line, as Claude Code starts it.
 const HELPER_COMMAND_LINE: &str = "rg --ant-search-server";
 
 /// One process: its pid and its exact creation time (a Windows FILETIME).
@@ -47,26 +46,32 @@ type Identity = (u32, u64);
 /// and a proven helper whose session exits first is still known for what it is.
 pub(super) fn prove_in(snapshot: &mut ProcessSnapshot) {
     static PROVEN: OnceLock<Mutex<HashSet<Identity>>> = OnceLock::new();
-    if !cfg!(windows) {
-        return;
+    if cfg!(windows) {
+        prove_with(snapshot, PROVEN.get_or_init(Mutex::default), read_process);
     }
-    let proven = PROVEN.get_or_init(Mutex::default);
-    let lock = || proven.lock().unwrap_or_else(|e| e.into_inner());
+}
+
+/// [`prove_in`] over a given store and reader.
+fn prove_with(
+    snapshot: &mut ProcessSnapshot,
+    store: &Mutex<HashSet<Identity>>,
+    read: impl Fn(u32) -> Option<(u64, String)>,
+) {
+    let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
     // Never held across the reads below: they enter the kernel.
     let remembered = lock().clone();
-    let (helpers, newly) = prove(snapshot, &remembered, read_process);
-    {
-        let mut proven = lock();
-        proven.extend(newly);
-        proven.retain(|&(pid, created)| {
-            // A pid the table lists with an unread creation time is UNKNOWN,
-            // so its proof is kept.
-            match snapshot.creation_filetimes.get(&pid) {
-                Some(&now) => now == created,
-                None => snapshot.names.contains_key(&pid),
-            }
-        });
-    }
+    let (helpers, newly) = prove(snapshot, &remembered, read);
+    let mut proven = lock();
+    proven.extend(newly);
+    proven.retain(|&(pid, created)| {
+        // A pid the table lists with an unread creation time is UNKNOWN, so its
+        // proof is kept.
+        match snapshot.creation_filetimes.get(&pid) {
+            Some(&now) => now == created,
+            None => snapshot.names.contains_key(&pid),
+        }
+    });
+    drop(proven);
     snapshot.search_helpers = helpers;
 }
 
@@ -153,7 +158,9 @@ mod tests {
 
     #[test]
     fn the_measured_helper_is_proven_and_reported_as_new() {
-        let (helpers, newly) = prove(&table(), &HashSet::new(), reads(BORN, HELPER_COMMAND_LINE));
+        // The literal, so a typo in the constant cannot agree with itself.
+        let line = "rg --ant-search-server";
+        let (helpers, newly) = prove(&table(), &HashSet::new(), reads(BORN, line));
         assert_eq!(helpers, HashSet::from([HELPER]));
         assert_eq!(newly, vec![(HELPER, BORN)]);
     }
@@ -221,6 +228,55 @@ mod tests {
         let mut busy = table();
         busy.parent_map.insert(HELPER, vec![44]);
         assert!(prove(&busy, &remembered, |_| None).0.is_empty());
+    }
+
+    #[test]
+    fn the_store_remembers_a_proof_until_the_process_is_gone() {
+        let store = Mutex::new(HashSet::new());
+        let held = |store: &Mutex<HashSet<Identity>>| store.lock().unwrap().clone();
+        let mut snap = table();
+        prove_with(&mut snap, &store, reads(BORN, HELPER_COMMAND_LINE));
+        assert_eq!(snap.search_helpers, HashSet::from([HELPER]));
+        assert_eq!(held(&store), HashSet::from([(HELPER, BORN)]));
+        // Listed with an unread time: not a helper in THIS table, proof kept.
+        let mut unread = table();
+        unread.creation_filetimes.remove(&HELPER);
+        prove_with(&mut unread, &store, |_| None);
+        assert!(unread.search_helpers.is_empty());
+        assert_eq!(held(&store), HashSet::from([(HELPER, BORN)]));
+        // The next table is answered from the store.
+        let mut again = table();
+        prove_with(&mut again, &store, |_| None);
+        assert_eq!(again.search_helpers, HashSet::from([HELPER]));
+        // The pid names another process now: the proof is dropped.
+        let mut reused = table();
+        reused.creation_filetimes.insert(HELPER, BORN + 7);
+        prove_with(&mut reused, &store, |_| None);
+        assert!(reused.search_helpers.is_empty());
+        assert!(held(&store).is_empty());
+        // And so is one whose pid is gone.
+        store.lock().unwrap().insert((HELPER, BORN));
+        prove_with(&mut ProcessSnapshot::default(), &store, |_| None);
+        assert!(held(&store).is_empty());
+    }
+
+    /// The provider's three shared reads walk AND prove; the observer's private
+    /// read runs the bare walk, and no other code proves a table (so the
+    /// PowerShell fallback's proves nothing).
+    #[test]
+    fn only_the_shared_reads_prove() {
+        let src = include_str!("process_table.rs").replace("\r\n", "\n");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(prod.len() < src.len(), "the tests were not split off");
+        let count = |needle: &str| prod.matches(needle).count();
+        assert_eq!(
+            count("        walk_and_prove,\n"),
+            2,
+            "snapshot and snapshot_fresh"
+        );
+        assert_eq!(count("lead_or_join(MEMO_TTL, walk_and_prove)"), 1);
+        assert_eq!(count("read_unshared(walk_in_process, "), 1);
+        assert_eq!(count("search_helper::prove_in("), 1);
     }
 
     /// The one-handle read against a live process: this test's own.

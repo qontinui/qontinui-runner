@@ -30513,6 +30513,7 @@ mod tests {
             exe_paths: Default::default(),
             creation_filetimes: [(77u32, 42u64)].into_iter().collect(),
             start_ticks: Default::default(),
+            search_helpers: Default::default(),
         };
         let fresh = identity_from::<String>(77, Ok(snapshot(false)));
         assert_eq!(fresh.spawned_at_unix, 1_700_000_000);

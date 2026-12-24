@@ -30,7 +30,8 @@
 //!    MCP server started with the session no longer counts — nor, since plan
 //!    `2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling`
 //!    Phase 7b, the boot-time `cmd.exe` Claude Code wraps one in on Windows
-//!    (`tracking_health::is_mcp_server_shell_wrapper`) — so a pane holding
+//!    (`tracking_health::is_mcp_server_shell_wrapper`), nor Claude Code's own
+//!    search helper (`process_capture::search_helper`) — so a pane holding
 //!    only that is decided `idle` here rather than falling through to the
 //!    record, while a background `bash` loop still does. `Some(true)` remains
 //!    only a VETO on a pane-idle verdict, and `None` (uncomputable) cannot
