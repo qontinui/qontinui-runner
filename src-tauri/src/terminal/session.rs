@@ -3686,7 +3686,7 @@ impl TerminalSession {
     ///
     /// The resume forms are NOT optional extras: the account-migration respawn
     /// ([`crate::terminal::account_migration`]) composes its argv through
-    /// [`crate::claude_session::launch_spec::render_argv`], which renders
+    /// [`crate::session::launch_spec::render_argv`], which renders
     /// `--resume <id>` and DROPS `--session-id`. Without them this function
     /// returned `None` for that whole class and the seam minted a fresh uuid no
     /// process ever ran under — an authoritative row unconfirmable by
@@ -3701,7 +3701,7 @@ impl TerminalSession {
     /// flag, the RESUME id wins, because that is the id the launched process
     /// will actually run under. This mirrors `launch_spec::render_argv` step 3
     /// ("Session — … resume takes precedence over session-id",
-    /// `claude_session/launch_spec.rs:225-235`), which emits `--resume` and
+    /// `compose_flags` in `session/launch_spec.rs`), which emits `--resume` and
     /// omits `--session-id` when both are specified. Getting this backwards
     /// would re-introduce the phantom for that argv shape.
     fn explicit_session_id_from(cmd: &CommandBuilder) -> Option<String> {
@@ -3739,7 +3739,7 @@ impl TerminalSession {
             }
         }
 
-        // resume beats session-id (launch_spec.rs:225-235).
+        // resume beats session-id (launch_spec.rs `compose_flags`).
         resume_id.or(session_id)
     }
 

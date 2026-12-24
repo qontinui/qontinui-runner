@@ -1056,6 +1056,15 @@
     },
     {
       "class": "os_bound_tooling",
+      "file": "src/session/launch_spec.rs",
+      "symbol": "is_command_of",
+      "excerpt": "if [\".cmd\", \".bat\", \".ps1\"].iter().any(|x| lower.ends_with(x)) {",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Keeps an account command that names a script launcher (.cmd/.bat/.ps1) as an opaque alias, so the operator's own wrapper runs as typed. A string check on the configured command; on every other OS such names do not occur and the check never matches. No Windows tool is invoked."
+    },
+    {
+      "class": "os_bound_tooling",
       "file": "src/session/resume_argv.rs",
       "symbol": "ReplayRefusal::fmt",
       "excerpt": "launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \\",

@@ -77,6 +77,7 @@ pub mod handoff;
 pub mod identity_stamp; // Reports every session id this machine can resolve (account root + names, live or ended) to coord's POST /coord/session-identity/:device_id (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
 pub mod in_flight; // The ONE session-scope in-flight registry — migration, resume door and respawn receiver; held by the lifecycle poll (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
 pub mod intent;
+pub mod launch_spec; // The profile-driven AI-CLI launch builder: one flag model, argv + PTY renderers (moved from claude_session/ by plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 6)
 pub mod live_holders; // The ONE pid -> runner-pane attribution for live claude processes (plan 2026-10-27-click-resume-forks-a-live-conversation-and-pane-titles-hide-its-identity, Phase 2)
 pub mod local_store;
 #[cfg(all(test, target_os = "linux"))]

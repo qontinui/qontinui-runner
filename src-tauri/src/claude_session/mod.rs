@@ -14,7 +14,6 @@ pub mod coord_register;
 pub mod dispatcher;
 pub mod federation;
 pub(crate) mod heartbeat;
-pub mod launch_spec;
 pub mod manager;
 pub(crate) mod pane_row_owner;
 pub mod resume;

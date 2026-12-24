@@ -411,11 +411,11 @@ impl ClaudeSession {
         // with no operator config the composed tail is byte-identical to the
         // historical hand-built argv.
         let spec = stream_json_launch_spec(cli_pin, model_override, extra_required);
-        let launch_cfg = crate::claude_session::launch_spec::LaunchConfig::from_settings(
+        let launch_cfg = crate::session::launch_spec::LaunchConfig::from_settings(
             effective_config_dir.as_deref(),
         );
         let (program, cli_args) =
-            crate::claude_session::launch_spec::render_program_and_argv(&spec, &launch_cfg);
+            crate::session::launch_spec::render_program_and_argv(&spec, &launch_cfg);
 
         let mut cmd = crate::process_helpers::no_window(&program);
         let cli_arg_refs: Vec<&str> = cli_args.iter().map(|s| s.as_str()).collect();

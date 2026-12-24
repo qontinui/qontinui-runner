@@ -1438,7 +1438,7 @@ function TerminalPageInner({
         // answers null — we skip the tab rather than type into a dead one.
         const launch = await buildAiLaunchCommandForTab(
           tabId,
-          { configDir, isWindows, sessionId: crypto.randomUUID() },
+          { provider: "claude", configDir, isWindows, sessionId: crypto.randomUUID() },
           {
             disposeTab: (id) => closeTerminal(id, { immediate: true }),
             notify: (message) => workflowGen.setNotification({ message, type: "error" }),

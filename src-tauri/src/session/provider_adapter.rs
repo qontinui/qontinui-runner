@@ -201,7 +201,7 @@ pub struct ClaudeAdapter;
 /// renderer so this site cannot drift from the others.
 fn claude_identity_argv(
     pinned: &str,
-    permission: &crate::claude_session::launch_spec::PermissionMode,
+    permission: &crate::session::launch_spec::PermissionMode,
 ) -> Vec<String> {
     let mut argv = vec!["claude".to_string()];
     argv.extend(permission.render());
@@ -227,7 +227,7 @@ impl SessionProviderAdapter for ClaudeAdapter {
         // M2): bypass by default, `dontAsk` + the allow-list when selected.
         let pinned = uuid::Uuid::new_v4().to_string();
         let permission = crate::settings::get_claude_session_permission()
-            .apply(crate::claude_session::launch_spec::PermissionMode::BypassPermissions);
+            .apply(crate::session::launch_spec::PermissionMode::BypassPermissions);
         let mut argv = claude_identity_argv(&pinned, &permission);
         // Attach the SessionStart capture hook ADDITIVELY via `--settings`
         // (never touches `~/.claude`). When the delivery resolves to a settings
@@ -343,7 +343,7 @@ mod tests {
     /// Review M2: the provider-adapter launch honours the allow-list posture.
     #[test]
     fn identity_argv_renders_the_session_permission_posture() {
-        use crate::claude_session::launch_spec::PermissionMode;
+        use crate::session::launch_spec::PermissionMode;
         let argv = claude_identity_argv(
             "pin-1",
             &PermissionMode::AllowList {
