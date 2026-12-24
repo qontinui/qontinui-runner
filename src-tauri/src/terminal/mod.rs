@@ -15,7 +15,6 @@ pub mod agent_status_sideband;
 pub mod auto_response;
 pub mod auto_response_fleet;
 pub mod child_path; // The base PATH every hosted-session child is composed from (plan 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path)
-pub mod claude_resume_sniff;
 pub(crate) mod cli_availability; // An account migration holds for a stably launchable `claude` (plan 2026-11-10-migration-holds-for-missing-claude-cli, Phase 4)
 pub mod close_authority;
 pub mod commit_report;
@@ -64,6 +63,7 @@ pub mod transcript_watcher;
 #[cfg(test)]
 mod transport_cost;
 pub mod transport_stats;
+pub mod typed_resume_sniff;
 pub mod types;
 pub mod usage_limit;
 pub mod visibility;

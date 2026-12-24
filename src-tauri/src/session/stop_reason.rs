@@ -535,6 +535,7 @@ mod tests {
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
             gate_dispatched_at: None,
+            lane: crate::session::session_lifecycle_store::SessionLane::Pty,
         }
     }
 
@@ -1536,6 +1537,16 @@ mod tests {
                 "mcp/test_fixtures/pending_message_seam.rs",
                 "close_seam_terminal",
                 "CLOSE_REASON_PTY_EXIT",
+            ),
+            (
+                "session/codex_capture.rs",
+                "record_captured_session",
+                "CLOSE_REASON_SUPERSEDED",
+            ),
+            (
+                "session/failure_recovery.rs",
+                "forward_close_of_dead_pane",
+                "CLOSE_REASON_EXPLICIT",
             ),
             (
                 "orchestration_loop/ai_session_executor.rs",

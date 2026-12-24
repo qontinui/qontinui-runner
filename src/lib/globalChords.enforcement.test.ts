@@ -254,16 +254,16 @@ const MODIFIER_FIELD_ROSTER: Record<string, string> = {
     "palette input: Enter opens the picked session, Shift+Enter opens it in a new zone. " +
     "ELEMENT-scoped `onKeyDown` on the focused input; the palette's GLOBAL chord " +
     "(Ctrl+Shift+Space) is routed through the table from sessionSearchPaletteStore.ts.",
+  "components/terminal/StructuredSessionCell.tsx":
+    "steering textarea: Enter sends, Shift+Enter newlines. The file landed on main " +
+    "after this branch opened (`15cf2c860`, 2026-09-16); ELEMENT-scoped `onKeyDown` " +
+    "on the textarea, so it claims no global chord and needs no KNOWN_KEY_CLAIMS row.",
   "components/terminal/TerminalFindBar.tsx":
     "F3 / Shift+F3 pick the find direction. Shift-only, and `matchesChord` cannot " +
     "express a shift-only chord — see keyClaimScan.ts::CONTROL_TAGS.",
   "components/terminal/TerminalInstance.tsx":
     "xterm `attachCustomKeyEventHandler` — clipboard + find, PTY-scoped (the paste " +
     "chord's test is delegated to pasteChord.ts). Inventoried in KNOWN_KEY_CLAIMS.",
-  "components/terminal/WorkerSessionCell.tsx":
-    "steering textarea: Enter sends, Shift+Enter newlines. The file landed on main " +
-    "after this branch opened (`15cf2c860`, 2026-09-16); ELEMENT-scoped `onKeyDown` " +
-    "on the textarea, so it claims no global chord and needs no KNOWN_KEY_CLAIMS row.",
   "components/terminal/ZoneControlPanel.tsx": "textarea: Enter submits, Shift+Enter newlines",
   "components/terminal/ZoneGrid.tsx":
     "Ctrl/Cmd+CLICK multi-selects a zone. A pointer modifier, not a key chord.",

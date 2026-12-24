@@ -620,7 +620,9 @@ pub fn scan_session_in(
 /// the shipped bounds.
 pub fn scan_session(session_id: &str) -> TranscriptScan {
     scan_session_in(
-        &crate::terminal::transcript::find_claude_config_dirs(),
+        &crate::terminal::transcript::find_transcript_config_dirs(
+            &qontinui_runner_lib::cli_profile::claude::PROFILE,
+        ),
         session_id,
         SCAN_MAX_BYTES,
         SCAN_DEADLINE,

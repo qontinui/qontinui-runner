@@ -6,7 +6,7 @@
 //!
 //! Every [`CENSUS_INTERVAL`] the PRIMARY runner enumerates every live Claude
 //! Code process on this machine — across EVERY account home
-//! ([`crate::terminal::transcript::find_claude_config_dirs`], which since
+//! ([`crate::terminal::transcript::find_transcript_config_dirs`], which since
 //! Phase 1 scans `~/.claude-*` on POSIX as well as `C:\claude\.claude-*` on
 //! Windows) — from Claude Code's own registry
 //! ([`super::claude_session_registry::read_live_sessions`]) and posts the whole
@@ -886,7 +886,9 @@ async fn tick(app: &tauri::AppHandle, client: Option<&reqwest::Client>) -> PostS
         let own_anchor = |pid: u32| anchors.get(&pid).cloned();
         let may_host = super::claude_session_registry::may_host_claude(&snap);
         let mut built = build_snapshot(
-            &crate::terminal::transcript::find_claude_config_dirs(),
+            &crate::terminal::transcript::find_transcript_config_dirs(
+                &qontinui_runner_lib::cli_profile::claude::PROFILE,
+            ),
             &live_pids,
             Utc::now(),
             Some(env!("RUNNER_BUILD_ID").to_string()),

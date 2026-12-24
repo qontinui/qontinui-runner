@@ -10,6 +10,7 @@ import type { UnseenVerdict } from "./sessionUnseen";
 import { X, CheckSquare, History, Radio, Server } from "lucide-react";
 import { SessionManagerHeader } from "./SessionManagerHeader";
 import { StewardControl } from "./StewardControl";
+import { ProviderLaunchMenu } from "./ProviderLaunchMenu";
 import { SessionCard } from "./SessionCard";
 import { WorktreesPanel } from "../worktrees/WorktreesPanel";
 import { PastSessionsView } from "./PastSessionsView";
@@ -80,6 +81,13 @@ interface SessionManagerPanelProps {
    */
   view: SessionPanelView;
   onViewChange: (view: SessionPanelView) => void;
+  /**
+   * Launch a new PTY session of the served CLI profile `provider`, from the
+   * provider launch menu. Wired in `TerminalPage`; undefined ⇒ no menu.
+   */
+  onLaunchProvider?: (provider: string) => void;
+  /** Launch a structured (permission-prompting) session of `provider` (plan Phase 9). */
+  onLaunchStructured?: (provider: string) => void;
 }
 
 /** The panel's three views. */
@@ -103,6 +111,8 @@ export function SessionManagerPanel({
   onNewSessionInGroup,
   view,
   onViewChange: setView,
+  onLaunchProvider,
+  onLaunchStructured,
 }: SessionManagerPanelProps) {
   const {
     sessions,
@@ -494,6 +504,12 @@ export function SessionManagerPanel({
         />
       ) : (
         <>
+          {onLaunchProvider && (
+            <ProviderLaunchMenu
+              onLaunch={onLaunchProvider}
+              onLaunchStructured={onLaunchStructured}
+            />
+          )}
           <StewardControl />
           <SessionManagerHeader
             loading={loading}

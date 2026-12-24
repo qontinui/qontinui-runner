@@ -32,7 +32,7 @@
 //! - **The sandbox.** The fixture OWNS a [`crate::test_env::IsolatedAmbient`],
 //!   taken before anything else, with `XDG_CONFIG_HOME` pinned inside it too.
 //!   The registry read behind `take_fresh` also sweeps every Claude config
-//!   home the process itself can discover (`find_claude_config_dirs`,
+//!   home the process itself can discover (`find_transcript_config_dirs`,
 //!   `claude_default_config_home`), so without the sandbox a verdict would
 //!   depend on the HOST's homes: an unlistable real `sessions/` dir or a slow
 //!   sweep of many accounts flips it (plan
@@ -273,7 +273,9 @@ impl NpmClaudeFixture {
     /// see it.
     fn assert_discovery_confined(&self) {
         let root = self._ambient.dir();
-        for home in crate::terminal::transcript::find_claude_config_dirs() {
+        for home in crate::terminal::transcript::find_transcript_config_dirs(
+            &qontinui_runner_lib::cli_profile::claude::PROFILE,
+        ) {
             assert_inside(&home, root, "discovered Claude config home");
         }
         let roster = crate::claude_accounts::claude_accounts_file_path()

@@ -84,10 +84,6 @@ pub enum PermissionMode {
     /// only an operator's explicit structured launch from an interactive
     /// surface asks for it, because a request nobody answers stalls the turn
     /// until the runner's fail-closed deny.
-    ///
-    /// NOT USABLE YET: the broker that parks and answers those requests is not
-    /// in this tree, whose dispatcher auto-allows `can_use_tool`. No production
-    /// code constructs this mode until it lands.
     Prompt,
     /// `--permission-mode dontAsk --allowedTools <tools…>`: autonomy without
     /// bypass (plan `2026-10-09-spec-front-end-of-the-software-factory` D7), for

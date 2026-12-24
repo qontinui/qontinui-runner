@@ -354,6 +354,25 @@ fn live_gateway_refusal() -> Option<String> {
     gateway_refusal(crate::model_gateway::gateway_declared())
 }
 
+/// Why `--resume <id>` would find nothing to resume on this machine: a model
+/// gateway replaces the account dir the transcript is under, the transcript is
+/// not there (a missing one must never become `--resume` of nothing), or the
+/// working dir is gone.
+pub(super) fn nothing_to_resume(config_dir: &str, working_dir: &str, id: &str) -> Option<String> {
+    if let Some(why) = live_gateway_refusal() {
+        return Some(why);
+    }
+    let transcript = crate::terminal::transcript::session_transcript_path(
+        Path::new(config_dir),
+        working_dir,
+        id,
+    );
+    if !transcript.is_file() {
+        return Some("no_transcript".to_string());
+    }
+    (!Path::new(working_dir).is_dir()).then(|| "working_dir_missing".to_string())
+}
+
 /// One live `claude` process as read from the process table.
 #[derive(Debug, Clone)]
 struct ClaudeProc {
@@ -466,7 +485,7 @@ fn holder_of(procs: &[(u32, String)], id: &str) -> Option<u32> {
 /// (`--resume <id>` or `--session-id <id>`)? `Err` when the process table
 /// could not be read — which must NOT read as "nobody holds it": a resume of a
 /// live session is a second process writing one transcript.
-async fn live_holder(id: &str) -> Result<Option<u32>, String> {
+pub(super) async fn live_holder(id: &str) -> Result<Option<u32>, String> {
     use crate::process_capture::process_tree as pt;
     // A read begun now, never the memo: a `claude` started moments ago is the
     // very holder this guard exists to see.
@@ -478,7 +497,7 @@ async fn live_holder(id: &str) -> Result<Option<u32>, String> {
         .names
         .keys()
         .copied()
-        .filter(|p| pt::is_countable_claude(*p, &snap))
+        .filter(|p| pt::is_countable_ai_cli(*p, &snap))
         .collect();
     holder_from_command_lines(pt::command_lines_for_pids(&pids).await, id)
 }
@@ -679,18 +698,8 @@ async fn resume_one(
         Ok(Some(pid)) => return ResumeRow::skipped(&cand.id, format!("live_process(pid {pid})")),
         Err(why) => return ResumeRow::skipped(&cand.id, why),
     }
-    // The transcript, local — a missing one must never become `--resume` of
-    // nothing.
-    let transcript = crate::terminal::transcript::session_transcript_path(
-        Path::new(&cand.config_dir),
-        &cand.working_dir,
-        &cand.id,
-    );
-    if !transcript.is_file() {
-        return ResumeRow::skipped(&cand.id, "no_transcript");
-    }
-    if !Path::new(&cand.working_dir).is_dir() {
-        return ResumeRow::skipped(&cand.id, "working_dir_missing");
+    if let Some(why) = nothing_to_resume(&cand.config_dir, &cand.working_dir, &cand.id) {
+        return ResumeRow::skipped(&cand.id, why);
     }
     // The drain gate is read BEFORE the unattended spawn gate: it is this door's
     // dispatch filter, so a drained id never enters the gate. It is not read again
@@ -1212,6 +1221,7 @@ mod tests {
             closed_at: Some(5),
             close_reason: None,
             provider: super::super::session_lifecycle_store::DEFAULT_PROVIDER.to_string(),
+            lane: super::super::session_lifecycle_store::SessionLane::Pty,
             origin: None,
             restore_pending_at: None,
             awaiting_account_since: None,

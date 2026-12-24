@@ -128,8 +128,9 @@ impl HintEnv for Fake {
     fn forget_park(&self) {
         self.calls().forgets += 1;
     }
-    async fn continue_stop(&self, stop: LimitStop) {
+    async fn continue_stop(&self, stop: LimitStop) -> HintEnd {
         self.calls().continued.push(stop);
+        HintEnd::Continued
     }
 }
 
@@ -143,7 +144,7 @@ async fn a_single_account_runner_probes_its_own_account_and_continues() {
     env.dirs = 1;
     env.roster = Vec::new(); // the roster probe returns no rows below two accounts
     let flow = run_hint(&env, SRC).await;
-    assert!(matches!(flow, HintFlow::Done));
+    assert!(matches!(flow, HintFlow::Done(HintEnd::Continued)));
     let calls = env.calls();
     assert_eq!(calls.own_probes, 1);
     assert_eq!(calls.continued, vec![stop(Some(NOW - 1_000))]);
@@ -246,7 +247,7 @@ async fn an_exhausted_stop_is_handed_back_for_the_migration() {
             assert_eq!(park_fallback, Some(NOW + 600_000 + 120_000));
             assert_eq!(usage.len(), 1);
         }
-        HintFlow::Done => panic!("expected the migration"),
+        HintFlow::Done(_) => panic!("expected the migration"),
     }
 }
 

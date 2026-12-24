@@ -89,6 +89,7 @@ function tabRow(id: string, activity: SessionActivity = "working"): UnifiedSessi
   return {
     source: "tab",
     _transcript: null,
+    provider: "claude",
     sessionId: id,
     accountLabel: "",
     configDir: "",

@@ -745,7 +745,10 @@ fn the_catch_up_stands_down_on_a_usage_limit_stop() {
     // `shows_rate_limit_menu` (it needs the full option text) does not admit.
     let bare = scr(BARE_STOP_MENU);
     assert_eq!(
-        crate::terminal::usage_limit::window_indicates_usage_limit(BARE_STOP_MENU),
+        crate::terminal::usage_limit::window_indicates_usage_limit(
+            BARE_STOP_MENU,
+            &qontinui_runner_lib::cli_profile::claude::PROFILE.usage_limit_phrases
+        ),
         Some("rate-limit menu: stop"),
         "the scanner fires on it"
     );
