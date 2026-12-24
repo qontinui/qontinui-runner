@@ -2,14 +2,17 @@ import { useCallback, useRef } from "react";
 import {
   captureQualityBaseline,
   captureStateVariations,
+  compareRegisteredDesigns,
   DesignRequestError,
   designAuditOf,
+  designCompareFailureCode,
   designFailureCode,
   designSnapshotOf,
   diffRegisteredDesignTokens,
   diffQualityBaseline,
   elementStylesOf,
   evaluateRegisteredQuality,
+  fingerprintRegistered,
   inferRegisteredStyleGuide,
   listContexts,
   qualityFailureCode,
@@ -36,6 +39,7 @@ function paramsOf(payload: UIBridgeRequestPayload): Record<string, unknown> {
  *          design_get_responsive, design_run_audit, design_load_style_guide,
  *          design_get_style_guide, design_clear_style_guide,
  *          design_infer_style_guide, design_diff_tokens,
+ *          design_compare, design_style_fingerprint,
  *          design_evaluate, design_evaluate_baseline, design_evaluate_contexts,
  *          design_evaluate_diff, set_viewport_constraints
  *
@@ -107,6 +111,8 @@ export function useDesignEvents(
       const design = (routeCode: string) => (err: unknown) => designFailureCode(err, routeCode);
       const inference = (routeCode: string) => (err: unknown) =>
         styleInferenceFailureCode(err, routeCode);
+      const compare = (routeCode: string) => (err: unknown) =>
+        designCompareFailureCode(err, routeCode);
       const quality = (routeCode: string) => (err: unknown) => qualityFailureCode(err, routeCode);
 
       switch (type) {
@@ -268,6 +274,18 @@ export function useDesignEvents(
                 loadedStyleGuideRef.current,
               ),
             inference("TOKEN_DRIFT_ERROR"),
+          );
+
+        case "design_compare":
+          return answer(
+            () => compareRegisteredDesigns(currentBridge.elements, payload.params),
+            compare("DESIGN_COMPARE_ERROR"),
+          );
+
+        case "design_style_fingerprint":
+          return answer(
+            () => fingerprintRegistered(currentBridge.elements, payload.params),
+            compare("STYLE_FINGERPRINT_ERROR"),
           );
 
         // ==================================================================

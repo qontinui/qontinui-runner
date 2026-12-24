@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     response::Json,
 };
@@ -244,6 +244,40 @@ pub async fn ui_bridge_design_tokens_drift_handler(
     )
 }
 
+/// The request-body ceiling of the four compare / fingerprint routes (these two
+/// and their `/ui-bridge/sdk/design/*` proxies), raised from axum's 2 MiB
+/// `Json` default: a `design/compare` body can carry two stored captures, which
+/// ui-bridge caps by element count to fit under 4 MiB (`MAX_COMPARE_ELEMENTS`).
+/// The page answers an over-cap capture with a typed refusal naming that cap,
+/// so this limit is only the outer guard.
+pub(crate) const DESIGN_COMPARE_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Compare a target page with a reference, dimension by dimension (SDK action
+/// `compareDesigns`, `POST /design/compare`). Same relay shape as the infer
+/// route; a `live` side is captured in the webview.
+pub async fn ui_bridge_design_compare_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    info!("UI Bridge API: Design - compare designs");
+
+    wrap_ipc_result(ui_bridge_request_sync(&state, "design_compare", params_payload(body)).await)
+}
+
+/// Report one page's per-component style vector and, with `against`, its
+/// per-component distance to another (SDK action `styleFingerprint`,
+/// `POST /design/style-fingerprint`). Same relay shape as the compare route.
+pub async fn ui_bridge_design_style_fingerprint_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    info!("UI Bridge API: Design - style fingerprint");
+
+    wrap_ipc_result(
+        ui_bridge_request_sync(&state, "design_style_fingerprint", params_payload(body)).await,
+    )
+}
+
 /// Manual design-review routes (does not include the macro-generated
 /// `design/evaluate*` family — those stay in `mod.rs`).
 pub fn routes() -> axum::Router<Arc<ApiState>> {
@@ -318,6 +352,16 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
             post(ui_bridge_design_tokens_drift_handler),
         )
         .route(
+            "/ui-bridge/design/compare",
+            post(ui_bridge_design_compare_handler)
+                .layer(DefaultBodyLimit::max(DESIGN_COMPARE_BODY_LIMIT)),
+        )
+        .route(
+            "/ui-bridge/design/style-fingerprint",
+            post(ui_bridge_design_style_fingerprint_handler)
+                .layer(DefaultBodyLimit::max(DESIGN_COMPARE_BODY_LIMIT)),
+        )
+        .route(
             "/ui-bridge/design/style-guide/load",
             post(ui_bridge_design_load_style_guide_handler),
         )
@@ -353,6 +397,8 @@ pub fn route_entries() -> &'static [(&'static str, &'static str)] {
         ("POST", "/ui-bridge/design/audit"),
         ("POST", "/ui-bridge/design/style-guide/infer"),
         ("POST", "/ui-bridge/design/tokens/drift"),
+        ("POST", "/ui-bridge/design/compare"),
+        ("POST", "/ui-bridge/design/style-fingerprint"),
         ("POST", "/ui-bridge/design/style-guide/load"),
         ("GET", "/ui-bridge/design/style-guide"),
         ("DELETE", "/ui-bridge/design/style-guide"),

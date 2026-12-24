@@ -305,6 +305,60 @@ describe("useDesignEvents — style inference and drift", () => {
   });
 });
 
+describe("useDesignEvents — compare and style fingerprint", () => {
+  it("design_compare measures a live side against a stored one, per dimension", async () => {
+    const { send } = setup([registered("save")]);
+
+    const captured = await send("design_style_fingerprint", {
+      side: { live: {} },
+      returnSnapshot: true,
+    });
+    const { snapshot } = captured.data as { snapshot: unknown };
+
+    const response = await send("design_compare", {
+      reference: { snapshot },
+      target: { live: {} },
+    });
+
+    expect(response.success).toBe(true);
+    const data = response.data as {
+      status: string;
+      pairs: unknown[];
+      capture: { reference: unknown; target: unknown };
+    };
+    expect(data.status).toBe("compared");
+    expect(data.pairs).toHaveLength(1);
+    expect(data.capture.reference).toEqual({ source: "stored", snapshots: 1 });
+    expect(data.capture.target).toMatchObject({ source: "live", elementsSampled: 1 });
+  });
+
+  it("design_style_fingerprint answers the live page, and its distance to a prior answer", async () => {
+    const { send } = setup([registered("save")]);
+
+    const first = await send("design_style_fingerprint", { side: { live: {} } });
+    expect(first.success).toBe(true);
+    const { fingerprint } = first.data as { fingerprint: unknown };
+    expect(first.data).toMatchObject({ capture: { side: { elementsSampled: 1 } } });
+
+    const second = await send("design_style_fingerprint", {
+      side: { live: {} },
+      against: fingerprint,
+    });
+    expect(second.success).toBe(true);
+    expect(second.data).toMatchObject({ capture: { against: { source: "fingerprint" } } });
+    expect((second.data as { distance?: unknown }).distance).toBeDefined();
+  });
+
+  it.each(["design_compare", "design_style_fingerprint"])(
+    "%s refuses a body with no side as INVALID_REQUEST",
+    async (type) => {
+      const { send } = setup([registered("save")]);
+
+      expect(await send(type, {})).toMatchObject({ success: false, code: "INVALID_REQUEST" });
+    },
+  );
+});
+
 describe("useDesignEvents — inline answers", () => {
   it("design_evaluate_contexts answers the SDK's own context list", async () => {
     const { send } = setup([]);
