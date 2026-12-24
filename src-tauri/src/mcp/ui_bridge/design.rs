@@ -555,12 +555,20 @@ mod request_name_tests {
         let (sender, _) = include_str!("design.rs")
             .split_once("#[cfg(test)]")
             .expect("the test modules follow the handlers");
-        let sent = names(r#""(design_[a-z_]+)""#, sender);
-        // One distinct name per send: a name this scan cannot read (a constant,
-        // a `format!`) shows up as a missing one, and zero names never passes.
-        let sends = sender.matches("ui_bridge_request_sync(&state").count();
+        // Every send names its request as a literal this scan can read (not a
+        // constant or a `format!`); two handlers may send the same one.
+        let sends = regex::Regex::new(r"ui_bridge_request_sync\(\s*&state")
+            .expect("pattern compiles")
+            .find_iter(sender)
+            .count();
+        let named = r#"ui_bridge_request_sync\(\s*&state,\s*"(design_[a-z_]+)""#;
+        let readable = regex::Regex::new(named)
+            .expect("pattern compiles")
+            .find_iter(sender)
+            .count();
         assert!(sends > 0, "no ui_bridge_request_sync call found");
-        assert_eq!(sent.len(), sends, "{sent:?}");
+        assert_eq!(readable, sends, "a send names no design_* literal");
+        let sent = names(named, sender);
         for name in ["design_compare", "design_style_fingerprint"] {
             assert!(sent.contains(name), "{name} is not sent: {sent:?}");
         }
@@ -657,30 +665,56 @@ mod compare_body_limit_tests {
         }
     }
 
+    /// The code of `src`'s `routes()`, comments and whitespace removed. (No
+    /// string in either `routes()` holds a `//`.)
+    fn routes_code(src: &str) -> String {
+        let (_, rest) = src.split_once("\npub fn routes()").expect("routes()");
+        let (body, _) = rest.split_once("\n}\n").expect("the end of routes()");
+        body.lines()
+            .filter_map(|line| line.split("//").next())
+            .flat_map(str::split_whitespace)
+            .collect()
+    }
+
     /// All four routes raise the limit, under the untrusted one: without the
-    /// first, a two-capture body is refused at axum's 2 MiB default.
+    /// first, a two-capture body is refused at axum's 2 MiB default. And no
+    /// other route in either `routes()` raises it without the untrusted limit.
     #[test]
     fn all_four_compare_routes_mount_the_body_limits() {
-        let design = include_str!("design.rs");
-        let sdk = include_str!("../sdk_client.rs");
-        for (src, path) in [
-            (design, "/ui-bridge/design/compare"),
-            (design, "/ui-bridge/design/style-fingerprint"),
-            (sdk, "/ui-bridge/sdk/design/compare"),
-            (sdk, "/ui-bridge/sdk/design/style-fingerprint"),
+        let raised = regex::Regex::new(
+            r"\.layer\((?:\w+::)*DefaultBodyLimit::max\((?:\w+::)*DESIGN_COMPARE_BODY_LIMIT,?\),?\)",
+        )
+        .expect("pattern compiles");
+        let guard = regex::Regex::new(
+            r"\.layer\((?:\w+::)*from_fn\((?:\w+::)*limit_untrusted_vision_body,?\),?\)",
+        )
+        .expect("pattern compiles");
+        for (src, prefix) in [
+            (include_str!("design.rs"), "/ui-bridge/design"),
+            (include_str!("../sdk_client.rs"), "/ui-bridge/sdk/design"),
         ] {
-            let (_, rest) = src
-                .split_once(&format!(".route(\n            \"{path}\","))
-                .unwrap_or_else(|| panic!("{path} is not mounted"));
-            let (mount, _) = rest.split_once(".route(").expect("another route follows");
-            let pos = |needle: &str| {
-                mount
-                    .find(needle)
-                    .unwrap_or_else(|| panic!("{path}: `{needle}` not in {mount}"))
-            };
-            assert!(
-                pos("DESIGN_COMPARE_BODY_LIMIT") < pos("limit_untrusted_vision_body"),
-                "{path}: the untrusted limit wraps the raised one: {mount}"
+            let routes = routes_code(src);
+            for path in ["compare", "style-fingerprint"] {
+                let path = format!("{prefix}/{path}");
+                let (_, rest) = routes
+                    .split_once(&format!(".route(\"{path}\","))
+                    .unwrap_or_else(|| panic!("{path} is not mounted"));
+                let mount = rest.split(".route(").next().unwrap_or(rest);
+                let at = |layer: &regex::Regex| {
+                    layer
+                        .find(mount)
+                        .unwrap_or_else(|| panic!("{path}: no `{layer}` in {mount}"))
+                        .start()
+                };
+                assert!(
+                    at(&raised) < at(&guard),
+                    "{path}: the untrusted limit wraps the raised one: {mount}"
+                );
+            }
+            assert_eq!(
+                routes.matches("DefaultBodyLimit::max(").count(),
+                guard.find_iter(&routes).count(),
+                "{prefix}: a route that raises the body limit needs the untrusted limit too"
             );
         }
     }
