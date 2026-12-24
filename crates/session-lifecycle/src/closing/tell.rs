@@ -39,6 +39,20 @@ impl Phase {
             Phase::Audited => "audited",
         }
     }
+
+    /// The phase a stored word stands for. `None` for a word of another build.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [
+            Phase::CloseEligible,
+            Phase::Closed,
+            Phase::Held,
+            Phase::Waiting,
+            Phase::Gone,
+            Phase::Audited,
+        ]
+        .into_iter()
+        .find(|phase| phase.word() == word)
+    }
 }
 
 /// How a tab ended that the closer did not close.
@@ -75,7 +89,8 @@ impl Event {
     }
 }
 
-/// What coord was told last. Belongs to one finish, as [`super::Holds`] does.
+/// What coord was told last about a session. A hold it was told of outlives the
+/// finish it was about: coord believes in it until it hears something else.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Told {
     last: Option<(Phase, Ms)>,
@@ -83,16 +98,29 @@ pub struct Told {
 }
 
 impl Told {
-    /// From the hold that was stored with the session.
-    pub fn held(reasons: Vec<&'static str>, at: Ms) -> Self {
+    /// From what was stored with the session.
+    pub fn of(phase: Phase, at: Ms, reasons: Vec<&'static str>) -> Self {
         Told {
-            last: Some((Phase::Held, at)),
+            last: Some((phase, at)),
             reasons,
         }
     }
 
-    pub fn last(&self) -> Option<Phase> {
+    pub fn last(&self) -> Option<(Phase, Ms)> {
+        self.last
+    }
+
+    pub fn reasons(&self) -> &[&'static str] {
+        &self.reasons
+    }
+
+    fn phase(&self) -> Option<Phase> {
         self.last.map(|(phase, _)| phase)
+    }
+
+    /// Coord believes in a hold or in a near close.
+    fn awaits_an_end(&self) -> bool {
+        matches!(self.phase(), Some(Phase::CloseEligible | Phase::Held))
     }
 
     fn note(&mut self, event: &Event, now: Ms) {
@@ -122,9 +150,9 @@ pub fn news(told: &mut Told, decision: &Decision, f: &Facts) -> Option<Event> {
     };
     let event = Event::of(phase, decision);
     let is_news = match phase {
-        Phase::CloseEligible => told.last() != Some(phase),
-        Phase::Held => told.last() != Some(phase) || told.reasons != event.reasons,
-        _ => matches!(told.last(), Some(Phase::CloseEligible | Phase::Held)),
+        Phase::CloseEligible => told.phase() != Some(phase),
+        Phase::Held => told.phase() != Some(phase) || told.reasons != event.reasons,
+        _ => told.awaits_an_end(),
     };
     let too_soon = told.last.is_some_and(|(_, at)| f.now - at < AGAIN);
     if !is_news || (too_soon && phase != Phase::CloseEligible) {
@@ -134,12 +162,28 @@ pub fn news(told: &mut Told, decision: &Decision, f: &Facts) -> Option<Event> {
     Some(event)
 }
 
+/// The session reported something else than finished, so nothing is decided about
+/// it any more. What coord still believes ends here.
+pub fn let_go(told: &mut Told, now: Ms) -> Option<Event> {
+    let event = Event {
+        phase: Phase::Waiting,
+        rule: None,
+        reasons: Vec::new(),
+        action: None,
+        false_close: false,
+    };
+    told.awaits_an_end().then(|| {
+        told.note(&event, now);
+        event
+    })
+}
+
 /// After the read-back of a close the closer made. A tab a person used gets no
 /// `close_eligible`, so that the time between the two keeps meaning sessions
 /// nobody attended.
 pub fn closed(told: &mut Told, decision: &Decision, f: &Facts) -> Vec<Event> {
     let mut events = Vec::with_capacity(2);
-    if !f.person && told.last() != Some(Phase::CloseEligible) {
+    if !f.person && told.phase() != Some(Phase::CloseEligible) {
         events.push(Event::of(Phase::CloseEligible, decision));
     }
     let closed = Event {
@@ -220,7 +264,7 @@ mod tests {
     #[test]
     fn a_close_nobody_announced_is_said_with_both() {
         let f = finished();
-        let mut told = Told::held(vec!["exit_stuck"], NOW - HOUR);
+        let mut told = Told::of(Phase::Held, NOW - HOUR, vec!["exit_stuck"]);
         let events = closed(&mut told, &decide(&f, &Holds::default()), &f);
         let words: Vec<_> = events.iter().map(|e| e.phase.word()).collect();
         assert_eq!(words, ["close_eligible", "closed"]);
@@ -322,6 +366,16 @@ mod tests {
     }
 
     #[test]
+    fn what_coord_believes_ends_when_the_session_goes_on() {
+        let mut told = Told::of(Phase::Held, NOW, vec!["own_unsaved_work"]);
+        let event = let_go(&mut told, NOW + 1).unwrap();
+        assert_eq!(event.phase, Phase::Waiting);
+        assert_eq!(event.rule, None);
+        assert_eq!(let_go(&mut told, NOW + 2), None);
+        assert_eq!(let_go(&mut Told::default(), NOW), None);
+    }
+
+    #[test]
     fn a_failed_exit_keeps_its_hold_over_every_further_try() {
         let mut f = finished();
         f.exit_failed = Some(ExitFailed {
@@ -334,6 +388,14 @@ mod tests {
         let again = at(f.clone(), NOW + HOUR);
         assert_eq!(decide(&again, &Holds::default()).step, Step::Close);
         assert_eq!(said(&mut told, &[f, again]), ["held"]);
+    }
+
+    #[test]
+    fn a_stored_phase_reads_back() {
+        for phase in [Phase::CloseEligible, Phase::Held, Phase::Gone] {
+            assert_eq!(Phase::from_word(phase.word()), Some(phase));
+        }
+        assert_eq!(Phase::from_word("not_a_phase"), None);
     }
 
     #[test]

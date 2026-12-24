@@ -1,0 +1,308 @@
+use session_lifecycle::closing::{
+    Claude, Finish, FirstResult, Holds, OffBy, OwnWork, Prompt, Status, Step, Switch, Transcript,
+    HOUR,
+};
+use uuid::Uuid;
+
+use super::super::standing::Status as Word;
+use super::*;
+
+const NOW: Ms = 1_000 * HOUR;
+const FINISHED: Ms = NOW - HOUR;
+
+const MARK: Option<Mark> = Some(Mark {
+    at: FINISHED,
+    synced: true,
+});
+
+fn about() -> Option<Subject> {
+    Some(Subject {
+        session_id: Uuid::from_u128(7),
+        tenant_id: None,
+    })
+}
+
+fn says(status: Word, since: Ms) -> Read<Option<CoordRow>> {
+    Read::Known(Some(CoordRow {
+        status,
+        since: Some(since),
+    }))
+}
+
+/// Nothing holds it, except what `own_work` says.
+fn facts(finish: Finish, own_work: OwnWork) -> Facts {
+    Facts {
+        now: NOW,
+        finish,
+        elsewhere: None,
+        opened_at: Some(0),
+        question_open: Read::Known(false),
+        first_result: FirstResult::Nothing,
+        claude: Claude::Says(Status::Idle),
+        transcript: Read::Known(Transcript {
+            last_work: Some(FINISHED),
+            turn_ended: true,
+            ..Transcript::default()
+        }),
+        prompt: Read::Known(Prompt::Clear),
+        own_work,
+        person: false,
+        last_input: None,
+        last_in_front: None,
+        switch: Switch::On,
+        exit_failed: None,
+    }
+}
+
+const STANDING: Finish = Finish::Standing { at: FINISHED };
+
+/// A state in which session `s` has finished and is known to coord.
+fn finished() -> State {
+    let mut s = State::default();
+    s.settle("s", MARK, Read::Unread, about(), true, NOW);
+    s
+}
+
+/// The same, and coord was told that its work holds it.
+fn held() -> State {
+    let mut s = finished();
+    let (decision, event) = s
+        .judge("s", &facts(STANDING, OwnWork::OnlyHere), None, true)
+        .unwrap();
+    assert_eq!(decision.step, Step::List);
+    assert_eq!(event.unwrap().phase.word(), "held");
+    s
+}
+
+#[test]
+fn a_mark_is_remembered_with_its_place_at_coord() {
+    let s = finished();
+    let kept = &s.memory.sessions["s"];
+    assert_eq!((kept.finish, kept.coord), (Some(FINISHED), about()));
+}
+
+#[test]
+fn a_finish_only_coord_has_is_taken_over() {
+    let mut s = State::default();
+    let row = says(Word::Finished, FINISHED);
+    let settled = s.settle("s", None, row, about(), true, NOW);
+    assert_eq!(settled.record, Some(ToRecord::Adopt(FINISHED)));
+    assert_eq!(s.memory.sessions["s"].finish, Some(FINISHED));
+}
+
+#[test]
+fn a_later_report_drops_the_mark_and_ends_the_hold_at_coord() {
+    let mut s = held();
+    let row = says(Word::Other, FINISHED + HOUR / 2);
+    let settled = s.settle("s", MARK, row, about(), true, NOW + HOUR);
+    assert_eq!(settled.record, Some(ToRecord::Drop(FINISHED)));
+    assert_eq!(settled.event.unwrap().phase.word(), "waiting");
+    // Said and done once.
+    let again = s.settle("s", None, row, about(), true, NOW + HOUR);
+    assert_eq!(again, Settled::default());
+}
+
+#[test]
+fn a_look_at_an_older_finish_decides_nothing() {
+    let mut s = finished();
+    let older = Finish::Standing { at: FINISHED - 1 };
+    assert!(s
+        .judge("s", &facts(older, OwnWork::Saved), None, true)
+        .is_none());
+    let none = s.judge("other", &facts(STANDING, OwnWork::Saved), None, true);
+    assert!(none.is_none());
+}
+
+#[test]
+fn a_finish_that_does_not_stand_is_taken_back_in_the_memory() {
+    let mut s = finished();
+    let mut asked = facts(STANDING, OwnWork::Saved);
+    asked.question_open = Read::Known(true);
+    let (decision, _) = s.judge("s", &asked, None, true).unwrap();
+    assert_eq!(decision.step, Step::NotFinished);
+    let kept = &s.memory.sessions["s"];
+    assert_eq!((kept.finish, kept.taken_back), (None, Some(NOW)));
+    // The session itself asked the question.
+    assert_eq!(kept.to_say, None);
+    // Coord has not heard yet. That does not bring the finish back.
+    let row = says(Word::Finished, FINISHED);
+    let settled = s.settle("s", None, row, about(), true, NOW + 1);
+    assert_eq!(settled, Settled::default());
+    assert_eq!(s.memory.sessions["s"].taken_back, Some(NOW));
+}
+
+#[test]
+fn a_session_is_told_once_why_its_finish_no_longer_counts() {
+    let heads = |names: &[&str]| -> Option<Vec<Head>> {
+        let heads = names.iter().map(|name| Head {
+            pull_request: (*name).into(),
+            sha: "aa".into(),
+        });
+        Some(heads.collect())
+    };
+    let mut s = finished();
+    let mut red = facts(STANDING, OwnWork::Saved);
+    red.first_result = FirstResult::Red;
+    s.judge("s", &red, heads(&["o/r#1"]), true).unwrap();
+    assert_eq!(s.to_say("s"), Some(ToSay::RedResult(vec!["o/r#1".into()])));
+    assert_eq!(s.to_say("s"), None);
+
+    let mut s = finished();
+    let mut later = facts(STANDING, OwnWork::Saved);
+    later.transcript = Read::Known(Transcript {
+        last_turn_opened: Some(FINISHED + 60_000),
+        ..Transcript::default()
+    });
+    s.judge("s", &later, heads(&["o/r#1"]), true).unwrap();
+    assert_eq!(s.to_say("s"), Some(ToSay::WorkedOn));
+}
+
+#[test]
+fn a_refused_report_after_which_the_session_worked_on_is_like_a_finish_taken_back() {
+    let mut s = State::default();
+    s.worked_on("s", about(), NOW);
+    let kept = &s.memory.sessions["s"];
+    assert_eq!(kept.the_finish(), Some(Finish::TakenBack { at: NOW }));
+    assert_eq!(kept.coord, about());
+    assert_eq!(s.to_say("s"), Some(ToSay::WorkedOn));
+}
+
+#[test]
+fn what_was_open_at_the_report_is_kept_with_the_finish() {
+    use session_lifecycle::closing::finish::Kind;
+
+    use super::super::open_things::Thing;
+    use super::super::reports::Report;
+    let things = [Thing::open(Kind::WakeUp, "9", "a wake-up".into(), "")];
+    let mut s = State::default();
+    let report = Report {
+        at: FINISHED - 2_000,
+        reason: None,
+        in_a_turn: Read::Known(false),
+        things: &things,
+        perhaps_an_agents: false,
+    };
+    s.reports.answer("s", &report);
+    s.settle("s", MARK, Read::Unread, about(), true, NOW);
+    assert_eq!(s.memory.sessions["s"].open_at_finish, ["a wake-up"]);
+    // The next pass does not lose it.
+    s.settle("s", MARK, Read::Unread, about(), true, NOW + 1);
+    assert_eq!(s.memory.sessions["s"].open_at_finish, ["a wake-up"]);
+}
+
+#[test]
+fn failures_count_for_their_own_finish_only() {
+    let mut s = finished();
+    s.close_failed("s", false, NOW);
+    s.close_failed("s", true, NOW + HOUR);
+    let failed = s.exit_failed("s", Some(FINISHED)).unwrap();
+    assert_eq!((failed.times, failed.stuck), (2, true));
+    assert_eq!((failed.first, failed.last), (NOW, NOW + HOUR));
+    let later = Some(Mark {
+        at: NOW,
+        synced: true,
+    });
+    s.settle("s", later, Read::Unread, about(), true, NOW);
+    assert_eq!(s.exit_failed("s", Some(NOW)), None);
+    s.close_failed("s", true, NOW);
+    assert_eq!(s.exit_failed("s", Some(NOW)).unwrap().times, 1);
+    s.close_failed("nobody", true, NOW);
+    assert_eq!(s.failed.len(), 1);
+}
+
+#[test]
+fn a_close_is_told_and_waits_for_its_two_looks() {
+    let mut s = finished();
+    let facts = facts(STANDING, OwnWork::Saved);
+    let (decision, near) = s.judge("s", &facts, None, true).unwrap();
+    assert_eq!(decision.step, Step::Close);
+    assert_eq!(near.unwrap().phase.word(), "close_eligible");
+    let trees = vec!["D:/w".into()];
+    let (whose, events) = s.closed("s", &decision, &facts, trees, NOW + 5);
+    assert_eq!(whose, about());
+    let words: Vec<_> = events.iter().map(|e| e.phase.word()).collect();
+    assert_eq!(words, ["closed"]);
+    assert!(s.memory.sessions.is_empty());
+    let close = &s.memory.closes[0];
+    assert_eq!(
+        (close.at, close.looked_1h, close.coord),
+        (NOW + 5, false, about())
+    );
+    // Its record closes a moment later. That is no news.
+    assert_eq!(s.ended("s", Ended::Exited, NOW + 6), None);
+}
+
+#[test]
+fn a_tab_that_ended_some_other_way_is_told_once() {
+    let mut s = held();
+    let (whose, event) = s.ended("s", Ended::ByAPerson, NOW).unwrap();
+    assert_eq!(Some(whose), about());
+    assert_eq!((event.phase.word(), event.action), ("gone", Some("person")));
+    assert_eq!(s.ended("s", Ended::ByAPerson, NOW), None);
+    // Its tab is still there: nothing more is said about it, and nothing is
+    // forgotten yet.
+    let still = facts(STANDING, OwnWork::OnlyHere);
+    assert_eq!(s.judge("s", &still, None, false).unwrap().1, None);
+    s.forget(|_| true);
+    assert!(s.memory.sessions.contains_key("s"));
+    s.forget(|_| false);
+    assert!(s.memory.sessions.is_empty());
+}
+
+#[test]
+fn a_session_that_opens_again_can_end_again() {
+    let mut s = held();
+    assert!(s.ended("s", Ended::Exited, NOW).is_some());
+    s.settle("s", MARK, Read::Unread, about(), true, NOW);
+    assert!(s.ended("s", Ended::Exited, NOW + HOUR).is_some());
+}
+
+#[test]
+fn a_hold_after_a_finish_that_was_taken_back_ends_as_well() {
+    let mut s = finished();
+    s.memory.taken_back("s", FINISHED);
+    let back = Finish::TakenBack { at: FINISHED };
+    let mut quiet = facts(back, OwnWork::Saved);
+    quiet.now = FINISHED + 2 * HOUR;
+    let (decision, event) = s.judge("s", &quiet, None, true).unwrap();
+    assert_eq!(decision.step, Step::List);
+    assert_eq!(event.unwrap().phase.word(), "held");
+    let (_, event) = s.ended("s", Ended::Exited, quiet.now + HOUR).unwrap();
+    assert_eq!(event.phase.word(), "waiting");
+}
+
+#[test]
+fn what_never_finished_is_forgotten_with_its_tab() {
+    let mut s = State::default();
+    s.memory.person_used("typed-in", NOW);
+    s.forget(|_| true);
+    assert!(s.memory.sessions.contains_key("typed-in"));
+    s.forget(|_| false);
+    assert!(s.memory.sessions.is_empty());
+    // A finished one stays until its end was told.
+    let mut s = finished();
+    s.forget(|_| false);
+    assert!(s.memory.sessions.contains_key("s"));
+}
+
+#[test]
+fn the_memory_is_the_same_after_its_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("deeper").join("finished-sessions.json");
+    assert_eq!(load(&path), Memory::default());
+    let memory = held().memory;
+    write(&path, &memory).unwrap();
+    assert_eq!(load(&path), memory);
+    std::fs::write(&path, b"{ half a file").unwrap();
+    assert_eq!(load(&path), Memory::default());
+}
+
+#[test]
+fn a_switched_off_computer_says_so_in_the_list() {
+    let mut s = finished();
+    let mut off = facts(STANDING, OwnWork::Saved);
+    off.switch = Switch::Off(OffBy::MachineSwitch);
+    let (decision, _) = s.judge("s", &off, None, true).unwrap();
+    assert_eq!(decision.step, Step::List);
+    assert_ne!(s.memory.sessions["s"].holds(), Holds::default());
+}

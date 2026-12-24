@@ -352,6 +352,17 @@ pub async fn retire_before_conditional_finishes(
         .collect()
 }
 
+/// Does this call of a finish door write a mark? Not so an unmark, one for an
+/// unknown id, and the read-back.
+pub(crate) fn writes_a_mark(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    finished: bool,
+    reason: Option<&str>,
+) -> bool {
+    no_retire(store, claude_session_id, finished, reason, false).is_none()
+}
+
 /// `Some(report)` when a finish door must NOT run the retire: an unmark, an
 /// unknown id, or a finish that writes no mark.
 fn no_retire(

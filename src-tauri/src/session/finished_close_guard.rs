@@ -146,6 +146,19 @@ pub struct GuardClose {
 }
 
 impl GuardClose {
+    /// The token for one tab that the closing rule has just said closes; `None`
+    /// for any other answer.
+    pub(crate) fn decided(
+        decision: &session_lifecycle::closing::Decision,
+        session_id: &str,
+        terminal_id: &str,
+    ) -> Option<Self> {
+        (decision.step == session_lifecycle::closing::Step::Close).then(|| Self {
+            session_id: session_id.to_string(),
+            terminal_id: terminal_id.to_string(),
+        })
+    }
+
     /// A token for the executor's own tests, which exercise the minter's
     /// refusals (an id that does not match the close, a drain-arm call). Test-only
     /// by construction: no shipped build can call it.
@@ -701,6 +714,7 @@ mod tests {
             last_asst_ms: Some(NOW - 60 * M),
             window_floor_ms: Some(NOW - 63 * M),
             whole_file: true,
+            turn_ended: false,
         }
     }
 

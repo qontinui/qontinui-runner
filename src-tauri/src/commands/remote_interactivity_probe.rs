@@ -1569,6 +1569,8 @@ impl ProbeDoors for RunnerDoors {
             limit: Some(FLEET_PAGE_LIMIT),
             cursor,
             tenant: tenant.map(str::to_string),
+            left_open: false,
+            computers: false,
         })
         .await
     }

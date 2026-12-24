@@ -107,6 +107,17 @@ pub struct FleetSessionsArgs {
     /// its walk on this field for that reason.
     #[serde(default)]
     pub tenant: Option<String>,
+    /// Only sessions that reported finished more than three hours ago and whose
+    /// tab is still open (`?left_open=true`, plan
+    /// `2026-12-23-finished-sessions-close-themselves`). An older coord ignores
+    /// it and serves every open session, so trust the list only when the same
+    /// answer carries `computers`.
+    #[serde(default)]
+    pub left_open: bool,
+    /// Add `computers` to the answer: for each computer how many finished
+    /// sessions are left open there, why, and whether it closes them by itself.
+    #[serde(default)]
+    pub computers: bool,
 }
 
 /// Per-request deadline. Discovery is a foreground read behind a picker, so a
@@ -149,6 +160,12 @@ fn build_fleet_url(base: &str, args: &FleetSessionsArgs) -> String {
     }
     if args.include_closed {
         query.push(("include_closed", "true".to_string()));
+    }
+    if args.left_open {
+        query.push(("left_open", "true".to_string()));
+    }
+    if args.computers {
+        query.push(("computers", "true".to_string()));
     }
     if let Some(l) = args.limit {
         query.push(("limit", l.to_string()));
@@ -325,6 +342,7 @@ mod tests {
                 limit: None,
                 cursor: None,
                 tenant: None,
+                ..Default::default()
             },
         );
         assert_eq!(url, "https://coord.example.test/coord/sessions/fleet");
@@ -345,6 +363,7 @@ mod tests {
                 limit: Some(25),
                 cursor: None,
                 tenant: None,
+                ..Default::default()
             },
         );
         assert!(url.contains("device_id=abc-123"));
@@ -461,6 +480,7 @@ mod tests {
                 limit: Some(100),
                 cursor: Some("tok".to_string()),
                 tenant: None,
+                ..Default::default()
             },
         );
         for expected in [
@@ -641,6 +661,22 @@ mod tests {
         assert!(
             !body.contains("coord_http::coord_get("),
             "the defaulting coord_get presents the default slot whatever tenant was asked:\n{body}"
+        );
+    }
+
+    #[test]
+    fn the_list_of_finished_sessions_left_open_is_asked_for_by_name() {
+        let url = build_fleet_url(
+            BASE,
+            &FleetSessionsArgs {
+                left_open: true,
+                computers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            url,
+            "https://coord.example.test/coord/sessions/fleet?left_open=true&computers=true"
         );
     }
 

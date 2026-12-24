@@ -85,14 +85,28 @@ impl Reason {
         }
     }
 
-    /// The reason a stored word stands for. `None` for a word of another build.
+    /// The reason a word stands for. `None` for a word of another build.
     pub fn from_word(word: &str) -> Option<Self> {
         ALL.into_iter().find(|r| r.word() == word)
+    }
+
+    /// What a hold is stored under: its word, except that two reasons which
+    /// share one are told apart. One of them ends by itself, and read back as
+    /// the other it would never end.
+    pub fn key(self) -> &'static str {
+        match self {
+            Reason::OwnWorkUnread => "own_work_unread",
+            _ => self.word(),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        ALL.into_iter().find(|r| r.key() == key)
     }
 }
 
 /// Every reason. `OwnWorkUnread` comes after the reason whose word it shares, so
-/// a stored `own_unsaved_work` reads as work that is really there.
+/// `own_unsaved_work` reads as work that is really there.
 const ALL: [Reason; 18] = [
     Reason::BackgroundWork,
     Reason::DialogOpen,

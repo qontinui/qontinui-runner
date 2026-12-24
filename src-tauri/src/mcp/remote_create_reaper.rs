@@ -1228,6 +1228,7 @@ mod tests {
                 exempted_children: Vec::new(),
                 tracked_alive: Vec::new(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
+                session: None,
             },
         )
     }
@@ -1243,6 +1244,7 @@ mod tests {
                 exempted_children: Vec::new(),
                 tracked_alive: Vec::new(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
+                session: None,
             },
         )
     }

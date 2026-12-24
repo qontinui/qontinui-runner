@@ -29,8 +29,6 @@ pub enum Kind {
     /// Unanswered, and no gate carries the answer.
     OperatorQuestion,
     WaitingMessages,
-    /// Other programs it started. They end with the tab.
-    Programs,
 }
 
 impl Kind {
@@ -44,13 +42,12 @@ impl Kind {
             Kind::PullRequest => "pull_request",
             Kind::OperatorQuestion => "operator_question",
             Kind::WaitingMessages => "waiting_messages",
-            Kind::Programs => "programs",
         }
     }
 
     /// Whether a report is refused for it.
     fn refuses(self) -> bool {
-        !matches!(self, Kind::OperatorQuestion | Kind::Programs)
+        self != Kind::OperatorQuestion
     }
 }
 
@@ -220,15 +217,6 @@ mod tests {
         assert_eq!(r.answer(IN_TURN, &both, 0), Answer::Refused);
         assert_eq!(r.answer(IN_TURN, &both, 3 * MINUTE), Answer::Refused);
         assert_eq!(r.answer(IN_TURN, &both, 6 * MINUTE), Answer::WaitingHuman);
-    }
-
-    #[test]
-    fn programs_never_refuse() {
-        let programs = [open(Kind::Programs, "node.exe")];
-        assert_eq!(
-            Refusals::default().answer(IN_TURN, &programs, 0),
-            Answer::Taken
-        );
     }
 
     #[test]

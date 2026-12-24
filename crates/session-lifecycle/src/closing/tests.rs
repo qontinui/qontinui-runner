@@ -167,6 +167,42 @@ fn row_2_a_taken_back_finish_is_listed_when_nobody_renews_it() {
 }
 
 #[test]
+fn a_taken_back_finish_is_spoken_of_only_to_a_session_that_waits_for_nothing() {
+    let taken_back = |change: fn(&mut Facts)| {
+        with(|f| {
+            f.finish = Finish::TakenBack { at: NOW - HOUR };
+            change(f);
+        })
+    };
+    let stopped = taken_back(|_| ());
+    assert!(may_be_told(&stopped));
+    // The turn has only just ended.
+    assert!(!may_be_told(&at(stopped, NOW - AGO + SECOND)));
+    for change in [
+        (|f| f.finish = Finish::Standing { at: NOW - HOUR }) as fn(&mut Facts),
+        |f| f.elsewhere = Some(Elsewhere::KeptRunning),
+        |f| f.person = true,
+        |f| f.claude = Claude::Says(Status::Shell),
+        |f| f.claude = Claude::Unread,
+        |f| f.claude = Claude::Gone,
+        |f| f.prompt = Read::Known(Prompt::UnsentText),
+        |f| f.prompt = Read::Unread,
+        |f| f.question_open = Read::Known(true),
+        |f| f.question_open = Read::Unread,
+        |f| f.transcript = Read::Unread,
+        |f| transcript(f).turn_ended = false,
+        |f| transcript(f).background_open = true,
+        |f| transcript(f).schedule.repeating = true,
+        |f| transcript(f).schedule.wake_up = Some(NOW + HOUR),
+        |f| f.switch = Switch::Shadow,
+        |f| f.switch = Switch::Paused,
+    ] {
+        let facts = taken_back(change);
+        assert!(!may_be_told(&facts), "{facts:?}");
+    }
+}
+
+#[test]
 fn row_2_what_cannot_be_read_closes_nothing() {
     let coord = with(|f| f.question_open = Read::Unread);
     assert_eq!(
@@ -281,6 +317,23 @@ fn row_7_a_tree_that_cannot_be_read_holds_for_two_hours() {
     assert_eq!(d.closes_at, Some(NOW + LIST_AFTER));
     assert_eq!(after(&f, LIST_AFTER - 1).step, Step::Wait);
     assert_eq!(after(&f, LIST_AFTER).step, Step::Close);
+}
+
+/// A pass closes four tabs at most, and everything is read once more right
+/// before a close. Neither may begin the two hours again.
+#[test]
+fn row_7_a_tree_that_stays_unread_does_not_hold_anew() {
+    let f = with(|f| f.own_work = OwnWork::Unread);
+    let later = |pass: Ms| NOW + LIST_AFTER + pass * PASS_EVERY;
+    let mut holds = first(&f).holds;
+    for pass in 0..5 {
+        let d = decide(&at(f.clone(), later(pass)), &holds);
+        assert_eq!((d.step, d.reasons.len()), (Step::Close, 0));
+        holds = d.holds;
+    }
+    // Read in between: the next failure counts from its own start.
+    let holds = decide(&at(finished(), later(5)), &holds).holds;
+    assert_eq!(decide(&at(f, later(6)), &holds).step, Step::Wait);
 }
 
 #[test]
@@ -474,4 +527,17 @@ fn a_stored_reason_reads_back() {
         Some(Reason::OwnUnsavedWork)
     );
     assert_eq!(Reason::from_word("a_word_of_a_later_build"), None);
+}
+
+#[test]
+fn a_stored_hold_reads_back_as_the_same_reason() {
+    for reason in [
+        Reason::OwnUnsavedWork,
+        Reason::OwnWorkUnread,
+        Reason::ClosingOff(OffBy::MachineSwitch),
+        Reason::ExitStuck,
+    ] {
+        assert_eq!(Reason::from_key(reason.key()), Some(reason));
+    }
+    assert_eq!(Reason::from_key("a_word_of_a_later_build"), None);
 }

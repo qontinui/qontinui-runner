@@ -1,0 +1,500 @@
+//! What the closer remembers between two passes and over a restart.
+//!
+//! A small file of its own beside the runner's record of its sessions. That
+//! record's `finished_at` stays the one truth about a finish; what is kept here
+//! belongs to one finish and goes when a new one comes. Two things outlive it:
+//! that a person used the tab, and a hold coord was told of, because coord
+//! believes in it until it hears that it ended.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use session_lifecycle::closing::tell::{self, Event, Phase, Told};
+use session_lifecycle::closing::{decide, Decision, Facts, Finish, Holds, Ms, Reason, HOUR};
+use uuid::Uuid;
+
+/// How long a close is remembered whose two looks were not both made.
+const FORGET_A_CLOSE: Ms = 14 * 24 * HOUR;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Memory {
+    pub pause: Option<Pause>,
+    /// By Claude session id: every session with a finish, or that a person used.
+    pub sessions: BTreeMap<String, Kept>,
+    /// The closes the closer made and still has to look at again.
+    pub closes: Vec<Closed>,
+}
+
+/// Closing by itself is stopped on this computer: a close ended something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pause {
+    pub since: Ms,
+    /// The session that was closed with work left, and what was open.
+    pub claude_session_id: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Kept {
+    /// Where coord keeps it, noted while the tab is there: the runner forgets
+    /// it when the tab closes.
+    pub coord: Option<Subject>,
+    /// The finish that the rest belongs to.
+    pub finish: Option<Ms>,
+    /// It was taken back at this time, and no new one came.
+    pub taken_back: Option<Ms>,
+    /// What held the tab at the last look, each with the time since when.
+    pub held: Vec<(String, Ms)>,
+    /// What coord was told last.
+    pub told: Option<Said>,
+    /// What was open, or could not be read, when the session finished.
+    pub open_at_finish: Vec<String>,
+    /// What the session still has to be told about the finish that was taken
+    /// back.
+    pub to_say: Option<ToSay>,
+    /// The heads it had pushed that had no CI result at the first look after
+    /// the finish. `None`: that look was not made yet.
+    pub waits_for: Option<Vec<Head>>,
+    /// When a person last started this tab in the window or typed in it.
+    pub person: Option<Ms>,
+    /// Coord was told that the tab is gone.
+    pub ended: bool,
+}
+
+/// Why a finish was taken back, for the session itself: it believes that it is
+/// finished, and nobody else would come to tell it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToSay {
+    WorkedOn,
+    /// The first CI result of these pull requests is red.
+    RedResult(Vec<String>),
+}
+
+impl ToSay {
+    pub fn sentence(&self) -> String {
+        match self {
+            ToSay::WorkedOn => "The runner: you went on working after you reported finished, so \
+                                that report no longer counts and your session stays open. If \
+                                nothing is left to do, report finished again."
+                .into(),
+            ToSay::RedResult(pull_requests) => format!(
+                "The runner: a check failed on {}, the first result of what you pushed. So your \
+                 finish report no longer counts and your session stays open. Repair it, or \
+                 register a gate that carries the repair, then report finished again.",
+                pull_requests.join(" and ")
+            ),
+        }
+    }
+}
+
+/// A session's row at coord, and whose it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subject {
+    pub session_id: Uuid,
+    pub tenant_id: Option<Uuid>,
+}
+
+/// One message to coord, in the words it was sent in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    pub phase: String,
+    pub at: Ms,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// A head the session pushed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Head {
+    /// `owner/name#12`
+    pub pull_request: String,
+    pub sha: String,
+}
+
+/// A close the closer made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Closed {
+    pub claude_session_id: String,
+    pub coord: Option<Subject>,
+    pub at: Ms,
+    /// Its own worktrees at that moment.
+    #[serde(default)]
+    pub trees: Vec<PathBuf>,
+    /// The two looks after it.
+    pub looked_1h: bool,
+    pub looked_20h: bool,
+}
+
+impl Memory {
+    /// A finish the memory does not know yet starts anew.
+    pub fn finished(&mut self, claude_session_id: &str, at: Ms) -> &mut Kept {
+        let kept = self
+            .sessions
+            .entry(claude_session_id.to_string())
+            .or_default();
+        if kept.finish != Some(at) {
+            let held = |said: &Said| said.phase == Phase::Held.word();
+            *kept = Kept {
+                coord: kept.coord,
+                finish: Some(at),
+                person: kept.person,
+                told: kept.told.take().filter(held),
+                ..Kept::default()
+            };
+        }
+        kept
+    }
+
+    /// The finish does not stand. What held the tab counts from the start again.
+    pub fn taken_back(&mut self, claude_session_id: &str, at: Ms) -> &mut Kept {
+        let kept = self
+            .sessions
+            .entry(claude_session_id.to_string())
+            .or_default();
+        kept.finish = None;
+        kept.taken_back = Some(at);
+        kept.held.clear();
+        kept.waits_for = None;
+        kept.to_say = None;
+        kept
+    }
+
+    /// The session reported something else, or its tab is gone: nothing is left
+    /// to decide about it.
+    pub fn let_go(&mut self, claude_session_id: &str) {
+        if let Some(kept) = self.sessions.get_mut(claude_session_id) {
+            *kept = Kept {
+                coord: kept.coord,
+                person: kept.person,
+                ended: kept.ended,
+                ..Kept::default()
+            };
+        }
+    }
+
+    /// A person started this tab or typed in it. Written at most once a minute,
+    /// so that typing does not write the file on every pass.
+    pub fn person_used(&mut self, claude_session_id: &str, at: Ms) {
+        let known = self.sessions.get(claude_session_id).and_then(|k| k.person);
+        if known.is_none_or(|known| at >= known + 60_000) {
+            self.sessions
+                .entry(claude_session_id.to_string())
+                .or_default()
+                .person = Some(at);
+        }
+    }
+
+    /// Closes whose looks are done, and those nobody will look at any more.
+    pub fn forget_old_closes(&mut self, now: Ms) {
+        self.closes
+            .retain(|c| !(c.looked_1h && c.looked_20h) && now - c.at < FORGET_A_CLOSE);
+    }
+}
+
+impl Kept {
+    /// The finish to decide about, standing or taken back.
+    pub fn the_finish(&self) -> Option<Finish> {
+        let standing = self.finish.map(|at| Finish::Standing { at });
+        standing.or(self.taken_back.map(|at| Finish::TakenBack { at }))
+    }
+
+    pub fn has_a_finish(&self) -> bool {
+        self.the_finish().is_some()
+    }
+
+    /// Since when what holds the tab has held it. A word of another build is
+    /// left out; its hold counts from the next look.
+    pub fn holds(&self) -> Holds {
+        Holds::of(
+            self.held
+                .iter()
+                .filter_map(|(key, since)| Some((Reason::from_key(key)?, *since))),
+        )
+    }
+
+    /// Decide about this finish. The second answer is what coord is to hear, and
+    /// only comes when `tells`: nothing is said about a tab whose session has
+    /// already ended.
+    pub fn judge(&mut self, facts: &Facts, tells: bool) -> (Decision, Option<Event>) {
+        let decision = decide(facts, &self.holds());
+        self.held = decision
+            .holds
+            .entries()
+            .iter()
+            .map(|(reason, since)| (reason.key().to_string(), *since))
+            .collect();
+        let mut told = self.was_told();
+        let event = tells
+            .then(|| tell::news(&mut told, &decision, facts))
+            .flatten();
+        self.remember_told(&told);
+        (decision, event)
+    }
+
+    /// What coord was told last. A word of another build says nothing here.
+    pub fn was_told(&self) -> Told {
+        let Some(said) = &self.told else {
+            return Told::default();
+        };
+        let Some(phase) = Phase::from_word(&said.phase) else {
+            return Told::default();
+        };
+        let reasons = said.reasons.iter();
+        let reasons = reasons.filter_map(|word| Reason::from_word(word).map(Reason::word));
+        Told::of(phase, said.at, reasons.collect())
+    }
+
+    pub fn remember_told(&mut self, told: &Told) {
+        if let Some((phase, at)) = told.last() {
+            self.told = Some(Said {
+                phase: phase.word().to_string(),
+                at,
+                reasons: told.reasons().iter().map(|w| (*w).to_string()).collect(),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use session_lifecycle::closing::{
+        Claude, FirstResult, OwnWork, Prompt, Read, Status, Step, Switch, Transcript, LEFT_OPEN,
+        MINUTE,
+    };
+
+    const NOW: Ms = 1_800_000_000_000;
+
+    fn said(phase: Phase, reasons: &[&str]) -> Option<Said> {
+        Some(Said {
+            phase: phase.word().into(),
+            at: NOW,
+            reasons: reasons.iter().map(|r| (*r).to_string()).collect(),
+        })
+    }
+
+    /// A finished session that is quiet and holds nothing.
+    fn quiet(finished: Ms, now: Ms) -> Facts {
+        Facts {
+            now,
+            finish: Finish::Standing { at: finished },
+            elsewhere: None,
+            opened_at: Some(finished - HOUR),
+            question_open: Read::Known(false),
+            first_result: FirstResult::Nothing,
+            claude: Claude::Says(Status::Idle),
+            transcript: Read::Known(Transcript {
+                last_turn_opened: Some(finished - MINUTE),
+                last_work: Some(finished),
+                turn_ended: true,
+                ..Transcript::default()
+            }),
+            prompt: Read::Known(Prompt::Clear),
+            own_work: OwnWork::Saved,
+            person: false,
+            last_input: None,
+            last_in_front: None,
+            switch: Switch::On,
+            exit_failed: None,
+        }
+    }
+
+    const AT_COORD: Option<Subject> = Some(Subject {
+        session_id: Uuid::nil(),
+        tenant_id: None,
+    });
+
+    #[test]
+    fn a_new_finish_starts_anew_but_a_person_stays() {
+        let mut m = Memory::default();
+        m.person_used("s", NOW - 5);
+        let kept = m.finished("s", NOW);
+        kept.coord = AT_COORD;
+        kept.held = vec![("background_work".into(), NOW)];
+        kept.waits_for = Some(vec![]);
+        kept.told = said(Phase::CloseEligible, &[]);
+        // The same finish again changes nothing.
+        assert_eq!(m.finished("s", NOW).held.len(), 1);
+
+        let kept = m.finished("s", NOW + 1);
+        assert_eq!(
+            *kept,
+            Kept {
+                coord: AT_COORD,
+                finish: Some(NOW + 1),
+                person: Some(NOW - 5),
+                ..Kept::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_hold_coord_was_told_of_outlives_the_finish() {
+        let mut m = Memory::default();
+        let kept = m.finished("s", NOW);
+        kept.told = said(Phase::Held, &["own_unsaved_work"]);
+        kept.held = vec![("own_unsaved_work".into(), NOW)];
+        let kept = m.taken_back("s", NOW + 9);
+        assert!(kept.has_a_finish());
+        assert_eq!(kept.finish, None);
+        assert_eq!(kept.taken_back, Some(NOW + 9));
+        assert!(kept.held.is_empty());
+
+        let kept = m.finished("s", NOW + 10);
+        assert_eq!(kept.taken_back, None);
+        assert_eq!(kept.was_told().last(), Some((Phase::Held, NOW)));
+        // Coord hears that it ended, although this finish never had it.
+        let (decision, event) = kept.judge(&quiet(NOW + 10, NOW + 11), true);
+        assert_eq!(decision.step, Step::Wait);
+        assert_eq!(event.map(|e| e.phase), Some(Phase::CloseEligible));
+    }
+
+    #[test]
+    fn letting_go_keeps_the_person() {
+        let mut m = Memory::default();
+        m.person_used("s", NOW);
+        let kept = m.finished("s", NOW);
+        kept.told = said(Phase::Held, &["dialog_open"]);
+        kept.coord = AT_COORD;
+        kept.ended = true;
+        m.let_go("s");
+        m.let_go("not_known");
+        assert_eq!(
+            m.sessions["s"],
+            Kept {
+                coord: AT_COORD,
+                person: Some(NOW),
+                ended: true,
+                ..Kept::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_hold_lasts_over_the_file_and_is_told_once() {
+        let since = NOW + 5 * MINUTE;
+        let late = NOW + LEFT_OPEN;
+        let held = |now| Facts {
+            claude: Claude::Says(Status::Shell),
+            ..quiet(NOW, now)
+        };
+        let mut m = Memory::default();
+        let (decision, event) = m.finished("s", NOW).judge(&held(since), true);
+        assert_eq!((decision.step, event), (Step::Wait, None));
+
+        let text = serde_json::to_string(&m).unwrap();
+        let mut back: Memory = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, m);
+        let kept = back.finished("s", NOW);
+        let (decision, event) = kept.judge(&held(late), true);
+        assert_eq!(decision.step, Step::List);
+        assert_eq!(decision.since, Some(since));
+        assert_eq!(event.unwrap().reasons, ["background_work"]);
+        assert_eq!(kept.told.as_ref().unwrap().at, late);
+
+        let mut again: Memory =
+            serde_json::from_str(&serde_json::to_string(&back).unwrap()).unwrap();
+        let (_, event) = again.finished("s", NOW).judge(&held(late + MINUTE), true);
+        assert_eq!(event, None);
+    }
+
+    #[test]
+    fn nothing_is_said_about_a_tab_whose_session_has_ended() {
+        let mut m = Memory::default();
+        let facts = Facts {
+            claude: Claude::Gone,
+            ..quiet(NOW, NOW + LEFT_OPEN)
+        };
+        let kept = m.finished("s", NOW);
+        let (decision, event) = kept.judge(&facts, false);
+        assert_eq!((decision.step, event), (Step::Close, None));
+        assert_eq!(kept.told, None);
+    }
+
+    #[test]
+    fn a_word_of_another_build_does_not_spoil_the_file() {
+        let text = r#"{"sessions":{
+            "s":{"finish":7,"held":[["not_a_reason",1],["dialog_open",2]],"somethingNew":true,
+                "told":{"phase":"held","at":3,"reasons":["not_a_reason","dialog_open"]}},
+            "t":{"told":{"phase":"not_a_phase","at":3}}},"alsoNew":1}"#;
+        let m: Memory = serde_json::from_str(text).unwrap();
+        let kept = &m.sessions["s"];
+        assert_eq!(kept.holds().entries(), [(Reason::DialogOpen, 2)]);
+        assert_eq!(kept.was_told().reasons(), ["dialog_open"]);
+        assert_eq!(m.sessions["t"].was_told(), Told::default());
+    }
+
+    #[test]
+    fn a_tree_that_stays_unread_holds_for_two_hours_and_not_again() {
+        let mut m = Memory::default();
+        let mut pass = |after: Ms| {
+            let facts = Facts {
+                own_work: OwnWork::Unread,
+                ..quiet(NOW - HOUR, NOW + after)
+            };
+            // As over a restart between any two passes.
+            m = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            m.finished("s", NOW - HOUR).judge(&facts, true).0.step
+        };
+        assert_eq!(pass(0), Step::Wait);
+        assert_eq!(pass(2 * HOUR - 1), Step::Wait);
+        assert_eq!(pass(2 * HOUR), Step::Close);
+        assert_eq!(pass(2 * HOUR + MINUTE), Step::Close);
+    }
+
+    #[test]
+    fn what_is_to_be_said_names_the_pull_request() {
+        let red = ToSay::RedResult(vec!["o/a#1".into(), "o/b#2".into()]);
+        let said = red.sentence();
+        assert!(said.contains("a check failed on o/a#1 and o/b#2, the first"));
+        // Typed into an input line: one line, however long.
+        assert!(!said.contains('\n') && !ToSay::WorkedOn.sentence().contains('\n'));
+
+        let mut m = Memory::default();
+        m.taken_back("s", NOW).to_say = Some(red);
+        let text = serde_json::to_string(&m).unwrap();
+        assert_eq!(serde_json::from_str::<Memory>(&text).unwrap(), m);
+        // It is about that finish only.
+        assert_eq!(m.finished("s", NOW + 1).to_say, None);
+    }
+
+    #[test]
+    fn typing_is_written_once_a_minute() {
+        let mut m = Memory::default();
+        m.person_used("s", NOW);
+        m.person_used("s", NOW + 59_999);
+        assert_eq!(m.sessions["s"].person, Some(NOW));
+        m.person_used("s", NOW + 60_000);
+        assert_eq!(m.sessions["s"].person, Some(NOW + 60_000));
+        assert!(!m.sessions["s"].has_a_finish());
+    }
+
+    #[test]
+    fn a_close_is_forgotten_once_both_looks_are_made() {
+        let close = |at, looked_1h, looked_20h| Closed {
+            claude_session_id: "s".into(),
+            coord: None,
+            at,
+            trees: vec![],
+            looked_1h,
+            looked_20h,
+        };
+        let mut m = Memory {
+            closes: vec![
+                close(NOW, true, true),
+                close(NOW - HOUR, true, false),
+                close(NOW - FORGET_A_CLOSE, false, false),
+            ],
+            ..Memory::default()
+        };
+        m.forget_old_closes(NOW);
+        assert_eq!(m.closes, [close(NOW - HOUR, true, false)]);
+    }
+}

@@ -63,6 +63,7 @@ pub mod claude_activity; // The ACTIVITY axis of a live `claude` (working/idle/s
 pub mod claude_hook;
 pub mod claude_session_registry;
 pub mod closeout_spool; // Producer for the two closeout outbox kinds — the loopback coord-write forwarders spool here when coord is UNREACHABLE (plan 2026-08-28-closeout-has-no-durable-store-when-the-runner-is-offline, Phase 3)
+pub mod closing; // Finished sessions close themselves: which finish stands, what still lives in the tab, the typed /exit, the list of those still open (plan 2026-12-23-finished-sessions-close-themselves)
 pub mod continuation_finish_relay; // Relays a gate continuation's own work_completed/work_abandoned onto session_status finished, on its own ticker (plan 2026-10-28-finished-gate-continuations-never-free-a-slot-so-the-box-deadlocks-at-the-continuation-cap, Phase 2)
 pub mod continuation_outcome_outbox; // Durable retry for a gate continuation's consume OUTCOME post (plan 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume, Phase 2)
 pub mod coord_identity; // THE seam that re-keys a pane's coord row to the harness id pid-exact evidence names — hook, rung 2, R2 resume (plan 2026-10-23-a-hookless-resume-in-a-runner-pane-leaves-the-session-with-no-active-coord-row, D1)
@@ -559,6 +560,17 @@ pub enum SessionEventKind {
     /// `every_session_outbox_kind_has_a_dispatch_arm` fails if it is missed.
     #[serde(rename = "operator_touch_close")]
     OperatorTouchClose,
+    /// What the runner's closer decided about a finished session, or found when
+    /// it looked again at one it closed (plan
+    /// `2026-12-23-finished-sessions-close-themselves`, Phase 4). Written by
+    /// `session::closing::events` with payload `{event, tenant_id?}`; `event`
+    /// is the body of `POST /sessions/:id/lifecycle-events`, sent as it stands.
+    ///
+    /// Not best-effort: coord counts a close only when its `closed` directly
+    /// follows a `close_eligible`, and it orders the rows by their arrival. So
+    /// a transport failure holds the session's later rows, as for every other
+    /// kind of the session's own chain; a 4xx drops the row.
+    LifecycleEvent,
 }
 
 impl SessionEventKind {
@@ -589,6 +601,7 @@ impl SessionEventKind {
             SessionEventKind::OperatorInput => "operator_input",
             SessionEventKind::UsageTotals => "usage_totals",
             SessionEventKind::OperatorTouchClose => "operator_touch_close",
+            SessionEventKind::LifecycleEvent => "lifecycle_event",
         }
     }
 }

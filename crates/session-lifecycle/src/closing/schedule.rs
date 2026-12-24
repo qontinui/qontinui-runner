@@ -32,8 +32,10 @@ pub enum Seen {
     JobGone {
         id: String,
     },
-    /// A later process took the armed jobs over.
-    TakenOver,
+    /// Claude Code wrote down what it has armed, as it does when it takes a
+    /// session up again: the records that follow are the whole list. Durable
+    /// jobs are not in it.
+    Anew,
 }
 
 /// What is ahead.
@@ -54,22 +56,20 @@ impl Ahead {
 
 /// What the records leave armed. `process_started` is when the `claude` that
 /// runs now began: what an earlier one armed died with it, unless it was durable
-/// or taken over. `None`, when that is not known, keeps everything.
+/// or written down again. `None`, when that is not known, keeps everything.
 pub fn ahead(seen: &[Seen], process_started: Option<Ms>) -> Ahead {
     struct Job<'a> {
         id: &'a str,
         repeating: bool,
+        durable: bool,
         due: Option<Ms>,
     }
-    let alive = |armed: Ms, index: usize| {
-        process_started.is_none_or(|start| armed >= start)
-            || seen.iter().skip(index).any(|s| *s == Seen::TakenOver)
-    };
+    let alive = |armed: Ms| process_started.is_none_or(|start| armed >= start);
     let mut wake_up: Option<Ms> = None;
     let mut jobs: Vec<Job<'_>> = Vec::new();
-    for (index, record) in seen.iter().enumerate() {
+    for record in seen {
         match record {
-            Seen::WakeUp { at, due } => wake_up = alive(*at, index).then_some(*due),
+            Seen::WakeUp { at, due } => wake_up = alive(*at).then_some(*due),
             Seen::NoWakeUp => wake_up = None,
             Seen::Job {
                 at,
@@ -79,16 +79,20 @@ pub fn ahead(seen: &[Seen], process_started: Option<Ms>) -> Ahead {
                 due,
             } => {
                 jobs.retain(|j| j.id != id);
-                if *durable || alive(*at, index) {
+                if *durable || alive(*at) {
                     jobs.push(Job {
                         id,
                         repeating: *repeating,
+                        durable: *durable,
                         due: *due,
                     });
                 }
             }
             Seen::JobGone { id } => jobs.retain(|j| j.id != id),
-            Seen::TakenOver => {}
+            Seen::Anew => {
+                wake_up = None;
+                jobs.retain(|j| j.durable);
+            }
         }
     }
     Ahead {
@@ -171,12 +175,22 @@ mod tests {
         assert_eq!(ahead(&armed, Some(100)), Ahead::default());
         assert!(ahead(&armed, Some(5)).repeating);
 
-        let mut taken_over = armed.to_vec();
-        taken_over.push(Seen::TakenOver);
-        assert!(ahead(&taken_over, Some(100)).repeating);
-        assert_eq!(ahead(&taken_over, Some(100)).wake_up, Some(900));
-
         let durable = [job(5, "loop", true, true, None)];
         assert!(ahead(&durable, Some(100)).repeating);
+    }
+
+    #[test]
+    fn a_written_list_replaces_what_was_armed_before() {
+        let mut seen = vec![
+            Seen::WakeUp { at: 5, due: 900 },
+            job(5, "loop", true, false, None),
+            job(5, "kept", true, true, None),
+            Seen::Anew,
+            Seen::WakeUp { at: 120, due: 950 },
+        ];
+        let after = ahead(&seen, Some(100));
+        assert_eq!((after.wake_up, after.repeating), (Some(950), true));
+        seen.push(Seen::JobGone { id: "kept".into() });
+        assert!(!ahead(&seen, Some(100)).repeating);
     }
 }

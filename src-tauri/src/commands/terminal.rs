@@ -467,6 +467,13 @@ pub async fn terminal_create(
     // declares none. A bad or unresolvable entry is refused with an `Err`
     // before anything is allocated.
     edit_siblings: Option<Vec<String>>,
+    // Whether a person's click or key press opened this terminal
+    // (`navigator.userActivation`). `false` for the tabs the window opens by
+    // itself, at its start and for a gate. Absent when the window cannot tell,
+    // which counts as a person: the closer of finished sessions leaves a
+    // person's tab open longer (plan
+    // 2026-12-23-finished-sessions-close-themselves, D3 row 8).
+    started_by_person: Option<bool>,
 ) -> Result<CommandResponse, String> {
     // Spawn-time resource gate, EARLY-OUT arm (§Part D). The authority is still
     // the gate inside `TerminalSession::spawn` — every unattended seam reaches
@@ -625,6 +632,13 @@ pub async fn terminal_create(
     let info = settle_terminal_spawn(joined, &mut isolated_ctx, |ctx, e| {
         ctx.remove_unspawned("terminal_create command", e.child_started, &e.message)
     })?;
+    if started_by_person.unwrap_or(true) {
+        if let Some(session) = terminal_manager.get(&info.id) {
+            session
+                .persons_use()
+                .used(chrono::Utc::now().timestamp_millis());
+        }
+    }
 
     // The D1 durable tenant stamp is written inside `create` (the chokepoint
     // every tenant-offering door shares); `Intent.tenant_id` below carries the
@@ -1359,6 +1373,23 @@ pub fn terminal_ack(
         message: None,
         data: None,
     })
+}
+
+/// The window reports that this terminal has the keyboard and a person is there
+/// (they pressed a key or used the pointer), at most every half minute. The
+/// closer of finished sessions leaves such a tab open for its quiet time (plan
+/// `2026-12-23-finished-sessions-close-themselves`, D3 row 8). An id this
+/// runner does not know is ignored: a tab can close in between.
+#[tauri::command]
+pub fn terminal_in_front(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    terminal_id: String,
+) {
+    if let Some(session) = terminal_manager.get(&terminal_id) {
+        session
+            .persons_use()
+            .in_front(chrono::Utc::now().timestamp_millis());
+    }
 }
 
 /// Report this window's visibility tier for a set of terminals (Phase 5 of
@@ -5263,6 +5294,7 @@ mod tests {
                 image: image.map(str::to_string),
                 descendants,
             },
+            session: None,
         }
     }
 

@@ -55,6 +55,7 @@ fn write_opens_an_operator_input_episode_only_for_human_and_ambiguous_doors() {
         PtyWriteCaller::HttpCreateInitialCommand,
         PtyWriteCaller::StewardLaunchCommand,
         PtyWriteCaller::GracefulExit,
+        PtyWriteCaller::FinishTakenBack,
         PtyWriteCaller::Test,
     ];
     let mut emitting = 0;

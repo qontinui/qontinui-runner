@@ -1175,6 +1175,9 @@ pub enum PtyWriteCaller {
     /// in order to END it, so it gets its own tag rather than riding one of
     /// the keystroke variants above.
     GracefulExit,
+    /// The closer of finished sessions telling a session that its finish was
+    /// taken back (`session/closing/remind.rs`). A `submit_prompt` producer.
+    FinishTakenBack,
     /// Unit-test fixtures only.
     #[cfg(test)]
     Test,
@@ -1210,6 +1213,7 @@ impl PtyWriteCaller {
             Self::HttpCreateInitialCommand => "http_create_initial_command",
             Self::StewardLaunchCommand => "steward_launch_command",
             Self::GracefulExit => "graceful_exit",
+            Self::FinishTakenBack => "finish_taken_back",
             #[cfg(test)]
             Self::Test => "test",
         })
@@ -2059,6 +2063,8 @@ pub struct TerminalSession {
     /// terminal last emitted an operator-input event for. Lives and dies
     /// with the terminal. See [`super::operator_input`].
     operator_input: super::operator_input::InputEpisodes,
+    /// See [`super::operator_input::PersonsUse`].
+    persons_use: super::operator_input::PersonsUse,
     /// WALL-CLOCK time (unix millis) of the last INPUT written to this PTY —
     /// a write or a submit from any producer, operator or runner; never a
     /// terminal control response. `0` means none since this process created
@@ -3061,6 +3067,7 @@ impl TerminalSession {
             input_line_buf: Arc::new(Mutex::new(String::new())),
             last_input: Mutex::new(PtyInputSlots::default()),
             operator_input: Default::default(),
+            persons_use: Default::default(),
             last_input_wall_ms: std::sync::atomic::AtomicI64::new(0),
             pinned_session_id,
             wire_flow,
@@ -5614,6 +5621,11 @@ impl TerminalSession {
         &self.operator_input
     }
 
+    /// When a person last used this terminal, and when it last had the keyboard.
+    pub fn persons_use(&self) -> &super::operator_input::PersonsUse {
+        &self.persons_use
+    }
+
     /// The rendered grid with the cursor position — the input the graceful-exit
     /// screen checks read. Lock-poison tolerant, like [`Self::grid_text`].
     pub fn grid_screen(&self) -> crate::terminal::graceful_exit::ScreenText {
@@ -7227,6 +7239,7 @@ pub(crate) mod tests {
             input_line_buf: Arc::new(Mutex::new(String::new())),
             last_input: Mutex::new(PtyInputSlots::default()),
             operator_input: Default::default(),
+            persons_use: Default::default(),
             last_input_wall_ms: std::sync::atomic::AtomicI64::new(0),
             pinned_session_id: "test-pinned-session".to_string(),
         }
@@ -7524,6 +7537,7 @@ pub(crate) mod tests {
                 exempted_children: Vec::new(),
                 tracked_alive: Vec::new(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
+                session: None,
             },
             children,
         );
@@ -7664,6 +7678,7 @@ pub(crate) mod tests {
                 exempted_children: Vec::new(),
                 tracked_alive: alive.to_vec(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
+                session: None,
             },
         )
     }
@@ -10615,6 +10630,7 @@ pub(crate) mod tests {
             PtyWriteCaller::HttpCreateInitialCommand,
             PtyWriteCaller::StewardLaunchCommand,
             PtyWriteCaller::GracefulExit,
+            PtyWriteCaller::FinishTakenBack,
         ]
     }
 
@@ -10653,6 +10669,7 @@ pub(crate) mod tests {
                 "http_create_initial_command",
                 "steward_launch_command",
                 "graceful_exit",
+                "finish_taken_back",
             ]
         );
         let distinct: BTreeSet<&String> = tags.iter().collect();

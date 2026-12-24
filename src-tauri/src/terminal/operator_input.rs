@@ -319,6 +319,7 @@ pub fn classify(caller: &PtyWriteCaller) -> Option<Door> {
         | PtyWriteCaller::HttpCreateInitialCommand
         | PtyWriteCaller::StewardLaunchCommand
         | PtyWriteCaller::GracefulExit
+        | PtyWriteCaller::FinishTakenBack
         // The frontend's auto-approve rule, and the launch / resume lines it
         // types into a pane it created or restored.
         | PtyWriteCaller::TauriAutoApprove
@@ -371,6 +372,37 @@ impl Default for InputEpisodes {
             state_reads: AtomicU64::new(0),
             enqueued: AtomicU64::new(0),
         }
+    }
+}
+
+/// When a person last used this terminal, and when it last had the keyboard in
+/// the window in front (wall clock, unix millis; 0 = never). The closer of
+/// finished sessions leaves a person more time with their tab than it leaves a
+/// tab nobody looked at (plan `2026-12-23-finished-sessions-close-themselves`,
+/// D3 row 8). Lives and dies with the terminal.
+#[derive(Debug, Default)]
+pub struct PersonsUse {
+    used: AtomicI64,
+    in_front: AtomicI64,
+}
+
+impl PersonsUse {
+    /// A person started this terminal in the window, or typed in it.
+    pub fn used(&self, now_ms: i64) {
+        self.used.fetch_max(now_ms, Ordering::Relaxed);
+    }
+
+    pub fn last_used(&self) -> Option<i64> {
+        Some(self.used.load(Ordering::Relaxed)).filter(|&ms| ms > 0)
+    }
+
+    /// The window reports that this terminal has the keyboard.
+    pub fn in_front(&self, now_ms: i64) {
+        self.in_front.fetch_max(now_ms, Ordering::Relaxed);
+    }
+
+    pub fn last_in_front(&self) -> Option<i64> {
+        Some(self.in_front.load(Ordering::Relaxed)).filter(|&ms| ms > 0)
     }
 }
 
@@ -516,6 +548,9 @@ pub fn on_input(session: &TerminalSession, caller: &PtyWriteCaller, now_unix_sec
     // `self_resolved`, and every keystroke (not just the latch-opening one)
     // must see an open that appeared mid-bucket. Never blocks.
     crate::session::operator_touch_close::on_terminal_input(session.id(), caller);
+    if actor_class_of(caller) == Some(ActorClass::Human) {
+        session.persons_use().used(now_unix_secs * 1000);
+    }
     let Some(episode) = session
         .operator_input_episodes()
         .observe(caller, now_unix_secs)
@@ -1022,6 +1057,28 @@ mod tests {
         }
     }
 
+    /// Only what a person did counts as a person's use of the tab. A write of
+    /// the runner's own does not, and neither does one whose author is unknown.
+    #[test]
+    fn only_a_persons_input_is_a_persons_use() {
+        for (caller, class) in every_caller_with_expected_class() {
+            let session = crate::terminal::session::tests::make_test_session_with_id("t1");
+            assert_eq!(session.persons_use().last_used(), None);
+            on_input(&session, &caller, 1_000);
+            let expected = (class == Some(ActorClass::Human)).then_some(1_000_000);
+            assert_eq!(session.persons_use().last_used(), expected, "{caller:?}");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_in_front_is_not_a_use() {
+        let tab = PersonsUse::default();
+        tab.in_front(2_000);
+        tab.in_front(1_000);
+        assert_eq!(tab.last_in_front(), Some(2_000));
+        assert_eq!(tab.last_used(), None);
+    }
+
     /// Every [`PtyWriteCaller`] variant, with its expected actor class. The
     /// compile-time guarantee lives in [`classify`]'s wildcard-free match. The
     /// `match` below is wildcard-free too, so a new variant forces a decision
@@ -1056,6 +1113,7 @@ mod tests {
             PtyWriteCaller::HttpCreateInitialCommand,
             PtyWriteCaller::StewardLaunchCommand,
             PtyWriteCaller::GracefulExit,
+            PtyWriteCaller::FinishTakenBack,
             PtyWriteCaller::Test,
         ];
         callers
@@ -1087,6 +1145,7 @@ mod tests {
                     | PtyWriteCaller::HttpCreateInitialCommand
                     | PtyWriteCaller::StewardLaunchCommand
                     | PtyWriteCaller::GracefulExit
+                    | PtyWriteCaller::FinishTakenBack
                     | PtyWriteCaller::TauriAutoApprove
                     | PtyWriteCaller::TauriLaunch
                     | PtyWriteCaller::Test => None,
@@ -1101,8 +1160,8 @@ mod tests {
         let table = every_caller_with_expected_class();
         assert_eq!(
             table.len(),
-            25,
-            "23 production variants + Test, the relayed one once per gate arm"
+            26,
+            "24 production variants + Test, the relayed one once per gate arm"
         );
         for (caller, expected) in &table {
             assert_eq!(actor_class_of(caller), *expected, "{caller}");
@@ -1115,7 +1174,7 @@ mod tests {
         };
         assert_eq!(count(Some(ActorClass::Human)), 3);
         assert_eq!(count(Some(ActorClass::Unknown)), 8);
-        assert_eq!(count(None), 14);
+        assert_eq!(count(None), 15);
     }
 
     #[test]

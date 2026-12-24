@@ -36,6 +36,9 @@
 //!   command's caveat or output, an interrupt) open none. Counting the queue
 //!   record is the conservative direction: it can only hold a close.
 //! * **Assistant work** (`last_asst_ms`): the newest `assistant` line.
+//! * **The end of the turn** (`turn_ended`): no reply is being written and no
+//!   tool result is still to come. A Stop hook that lets a turn go on continues
+//!   that turn; its text opens none.
 //!
 //! A compaction summary is none of the three: Claude Code compacts an IDLE
 //! session on its own, writing an `isCompactSummary` user line with no turn
@@ -91,6 +94,9 @@ pub const NOT_A_TURN: [&str; 4] = [
     "[Request interrupted",
 ];
 
+/// How a Stop hook's reason stands in the transcript.
+const STOP_HOOK_FEEDBACK: &str = "Stop hook feedback:";
+
 /// The record Claude Code writes after a built-in command it answered itself.
 const LOCAL_OUTPUT: [&str; 2] = ["<local-command-stdout", "<local-command-stderr"];
 
@@ -103,6 +109,9 @@ pub struct TranscriptFacts {
     pub last_turn_open_ms: Option<i64>,
     /// The newest assistant line.
     pub last_asst_ms: Option<i64>,
+    /// The newest turn has ended: its last reply says so, or the record Claude
+    /// Code writes at the end of a turn does, or it was interrupted.
+    pub turn_ended: bool,
     /// The oldest timestamp the window held — how far back it reached.
     pub window_floor_ms: Option<i64>,
     /// The window held the whole file, so nothing older exists.
@@ -148,10 +157,14 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
     let mut turn_in = false;
     // What the newest opener / prompt replaced, so a `<command-name>` answered
     // locally can be taken back off.
-    let mut turn_before: Option<(Option<i64>, String)> = None;
+    let mut turn_before: Option<(Option<i64>, String, bool)> = None;
     let mut turn_text = String::new();
     let mut prompt_before: Option<(Option<i64>, String)> = None;
     let mut prompt_text = String::new();
+    // Whether the newest turn is still running, and the prompt that opened it
+    // as long as its end has not been written down.
+    let mut running = false;
+    let mut opened_by: Option<String> = None;
     for line in tail.lines() {
         let Ok(e) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -169,7 +182,13 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
         if kind == "queue-operation" {
             if e.get("operation").and_then(Value::as_str) == Some("enqueue") {
                 f.last_turn_open_ms = Some(f.last_turn_open_ms.map_or(at, |t| t.max(at)));
+                running = true;
             }
+            continue;
+        }
+        if kind == "system" && e.get("subtype").and_then(Value::as_str) == Some("turn_duration") {
+            running = false;
+            opened_by = None;
             continue;
         }
         let Some(message) = e.get("message").filter(|m| m.is_object()) else {
@@ -180,7 +199,11 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
         match kind {
             "assistant" => {
                 prompt_before = None;
-                turn_in = message.get("stop_reason").and_then(Value::as_str) == Some("tool_use");
+                let stop_reason = message.get("stop_reason").and_then(Value::as_str);
+                turn_in = stop_reason == Some("tool_use");
+                // No reason yet: a reply that is still being written.
+                running = matches!(stop_reason, None | Some("tool_use" | "pause_turn"))
+                    && !flag("isApiErrorMessage");
                 turn_before = None;
                 f.last_asst_ms = Some(at);
             }
@@ -216,25 +239,38 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                 let t = text.trim_start();
                 let meta = flag("isMeta");
                 let compact = flag("isCompactSummary");
+                let prompt_id = e.get("promptId").and_then(Value::as_str);
+                // A Stop hook that lets the turn go on: the rest of that turn,
+                // not a new one.
+                let goes_on = meta
+                    && t.starts_with(STOP_HOOK_FEEDBACK)
+                    && prompt_id.is_some()
+                    && prompt_id == opened_by.as_deref();
 
                 // Turn openers (`turn_open` in the script).
                 if starts_with_any(t, &LOCAL_OUTPUT) {
-                    if let Some((at_before, text_before)) = turn_before.take() {
+                    if let Some((at_before, text_before, was_running)) = turn_before.take() {
                         if turn_text.starts_with("<command-name>") {
                             f.last_turn_open_ms = at_before;
                             turn_text = text_before;
+                            running = was_running;
                         }
                     }
                 } else if t.starts_with("[Request interrupted") {
                     turn_in = false;
+                    running = false;
+                } else if goes_on || has_tool_result {
+                    running = true;
                 } else {
                     let not_a_turn = starts_with_any(t, &NOT_A_TURN)
                         && (meta || !t.starts_with("<system-reminder>"));
                     let empty = t.is_empty() && !has_attachment;
-                    if !(turn_in || empty || compact || not_a_turn || has_tool_result) {
-                        turn_before = Some((f.last_turn_open_ms, turn_text.clone()));
+                    if !(turn_in || empty || compact || not_a_turn) {
+                        turn_before = Some((f.last_turn_open_ms, turn_text.clone(), running));
                         f.last_turn_open_ms = Some(at);
                         turn_text = unwrap_pasted(t).to_string();
+                        opened_by = prompt_id.map(str::to_string);
+                        running = true;
                     }
                 }
 
@@ -260,6 +296,7 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
             _ => {}
         }
     }
+    f.turn_ended = !running;
     f
 }
 
@@ -666,6 +703,97 @@ mod tests {
         ]);
         assert_eq!(g.last_prompt_ms, Some(t(0)));
         assert_eq!(g.last_turn_open_ms, Some(t(0)));
+    }
+
+    #[test]
+    fn a_turn_ends_with_its_last_reply() {
+        let asked = user(0, serde_json::json!("fix the bug"), &[]);
+        let ended = |rest: &[String]| {
+            let mut lines = vec![asked.clone()];
+            lines.extend_from_slice(rest);
+            facts(&lines).turn_ended
+        };
+        assert!(facts(&[]).turn_ended);
+        assert!(!ended(&[]), "no reply yet");
+        assert!(ended(&[said(5, "end_turn")]));
+        assert!(!ended(&[tool_call(5)]));
+        assert!(!ended(&[tool_call(5), tool_result(6)]));
+        assert!(ended(&[tool_call(5), tool_result(6), said(7, "end_turn")]));
+
+        let record = |sec: i64, kind: &str, more: serde_json::Value| {
+            let mut e = serde_json::json!({"type": kind, "timestamp": at(sec)});
+            e.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            e.to_string()
+        };
+        // Claude Code writes each block of a reply as it comes, the reason with
+        // the last one.
+        let half = record(
+            5,
+            "assistant",
+            serde_json::json!({"message": {"role": "assistant", "stop_reason": null, "content": []}}),
+        );
+        assert!(!ended(&[half]));
+        let limit = record(
+            5,
+            "assistant",
+            serde_json::json!({"isApiErrorMessage": true,
+                "message": {"role": "assistant", "stop_reason": null, "content": []}}),
+        );
+        assert!(ended(&[limit]));
+        let over = record(7, "system", serde_json::json!({"subtype": "turn_duration"}));
+        assert!(ended(&[tool_call(5), over]));
+        let interrupted = user(6, serde_json::json!("[Request interrupted by user]"), &[]);
+        assert!(ended(&[tool_call(5), interrupted]));
+        let queued = record(
+            6,
+            "queue-operation",
+            serde_json::json!({"operation": "enqueue"}),
+        );
+        assert!(!ended(&[said(5, "end_turn"), queued]));
+
+        // A command Claude Code answers itself leaves things as they were.
+        let command = user(
+            8,
+            serde_json::json!("<command-name>/model</command-name>"),
+            &[],
+        );
+        let answer = user(9, serde_json::json!("<local-command-stdout>ok"), &[]);
+        assert!(ended(&[
+            said(5, "end_turn"),
+            command.clone(),
+            answer.clone()
+        ]));
+        assert!(!ended(&[command, answer]));
+    }
+
+    #[test]
+    fn a_stop_hook_that_lets_a_turn_go_on_opens_none() {
+        let of = |sec: i64, prompt_id: &str, text: &str, meta: bool| {
+            serde_json::json!({
+                "type": "user", "timestamp": at(sec), "promptId": prompt_id, "isMeta": meta,
+                "message": {"role": "user", "content": text},
+            })
+            .to_string()
+        };
+        let turn = |feedback_of: &str| {
+            facts(&[
+                of(0, "p1", "fix the bug", false),
+                said(5, "end_turn"),
+                of(6, feedback_of, "Stop hook feedback:\nreport it first", true),
+            ])
+        };
+        let same = turn("p1");
+        assert_eq!(
+            (same.last_turn_open_ms, same.turn_ended),
+            (Some(t(0)), false)
+        );
+        let another = turn("p2");
+        assert_eq!(
+            (another.last_turn_open_ms, another.turn_ended),
+            (Some(t(6)), false)
+        );
     }
 
     const WAKE: &str = "<task-notification>scheduled wake-up</task-notification>";

@@ -1,0 +1,348 @@
+//! What one session started, armed and edited, from its transcript.
+//!
+//! A command can have been started at any time in a session, so the file is
+//! read once from its beginning, and after that only what was added. Most lines
+//! say nothing here; a search for a few words picks out the rest before any of
+//! them is parsed.
+//!
+//! **How a background command ends in a transcript** (measured on 3,520 of
+//! them): with a `<task-notification>` that carries a `<status>`, or with the
+//! result of the `TaskStop` that ended it, which writes no notification. A
+//! monitor's notification without a status is one of its events, not its end.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use regex::bytes::Regex;
+use serde_json::Value;
+
+use session_lifecycle::closing::schedule::Seen;
+use session_lifecycle::closing::{Ms, MINUTE};
+
+/// A line without one of these holds nothing for the ledger.
+static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#""name":"(?:Bash|PowerShell|Monitor|Agent|Task|CronDelete|Edit|Write|MultiEdit|NotebookEdit)""#,
+        r#"|backgroundTaskId|<task-notification>|session_cron_carry"#,
+        r#"|"task_id":|"persistent":|"scheduledFor":|"nextFireAt":"#,
+    ))
+    .expect("a constant pattern")
+});
+
+/// How many tool calls are remembered until their result comes. A result names
+/// only the id of its call.
+const CALLS: usize = 64;
+/// How long a description may get.
+const WHAT: usize = 100;
+/// How many transcripts are remembered.
+const KEPT: usize = 256;
+
+/// A command or a monitor in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub id: String,
+    pub monitor: bool,
+    /// When it was started. `None` when its record holds no time.
+    pub at: Option<Ms>,
+    /// A monitor that is not persistent ends by itself at this time.
+    pub until: Option<Ms>,
+    /// What it does, in the words of the call, shortened.
+    pub what: String,
+}
+
+/// A tool call by its id, and what it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub id: String,
+    pub what: String,
+}
+
+/// Everything read from one transcript up to now.
+#[derive(Debug, Clone, Default)]
+pub struct Ledger {
+    /// Started, and no end seen.
+    tasks: Vec<Task>,
+    /// Agent calls whose result has not come.
+    agent_calls: Vec<Call>,
+    seen: Vec<Seen>,
+    /// The files its own edit tools wrote, with the time of the last edit.
+    edits: BTreeMap<String, Ms>,
+    calls: VecDeque<Call>,
+}
+
+impl Ledger {
+    /// What runs in the background now. What an earlier `claude` of this session
+    /// started has died with it, and a monitor past its time is over.
+    pub fn running(&self, process_started: Option<Ms>, now: Ms) -> Vec<&Task> {
+        let of_this_process =
+            |t: &Task| !matches!((t.at, process_started), (Some(at), Some(start)) if at < start);
+        let in_time = |t: &Task| t.until.is_none_or(|until| now < until + MINUTE);
+        self.tasks
+            .iter()
+            .filter(|t| of_this_process(t) && in_time(t))
+            .collect()
+    }
+
+    /// Agents the session waits for in its turn.
+    pub fn agents_in_turn(&self) -> &[Call] {
+        &self.agent_calls
+    }
+
+    /// What was armed and disarmed, in order.
+    pub fn seen(&self) -> &[Seen] {
+        &self.seen
+    }
+
+    pub fn edits(&self) -> &BTreeMap<String, Ms> {
+        &self.edits
+    }
+
+    fn line(&mut self, line: &[u8]) {
+        let waits = |call: &Call| memmem(line, call.id.as_bytes());
+        if !WORDS.is_match(line) && !self.agent_calls.iter().any(waits) {
+            return;
+        }
+        // A line that is not JSON is one Claude Code was still writing when it
+        // was stopped.
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if record["isSidechain"] == true {
+            return;
+        }
+        let at = time_of(&record);
+        match record["type"].as_str() {
+            Some("assistant") => self.calls_in(&record, at),
+            Some("user") => {
+                self.results_in(&record, at);
+                self.ends_in(record["message"]["content"].as_str());
+            }
+            Some("queue-operation") => self.ends_in(record["content"].as_str()),
+            Some("attachment") => {
+                let attachment = &record["attachment"];
+                self.ends_in(attachment["prompt"].as_str());
+                if attachment["type"] == "session_cron_carry" {
+                    self.written_down(attachment, at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn calls_in(&mut self, record: &Value, at: Option<Ms>) {
+        for block in blocks(record).filter(|b| b["type"] == "tool_use") {
+            let input = &block["input"];
+            let id = block["id"].as_str().unwrap_or_default().to_string();
+            match block["name"].as_str().unwrap_or_default() {
+                "Bash" | "PowerShell" | "Monitor" => {
+                    let what = shortened(&input["description"], &input["command"]);
+                    if self.calls.len() == CALLS {
+                        self.calls.pop_front();
+                    }
+                    self.calls.push_back(Call { id, what });
+                }
+                "Agent" | "Task" => {
+                    let what = shortened(&input["description"], &input["prompt"]);
+                    self.agent_calls.push(Call { id, what });
+                }
+                // Deleting a job that is not there fails and changes nothing, so
+                // the call says as much as its result.
+                "CronDelete" => {
+                    if let Some(id) = input["id"].as_str() {
+                        self.seen.push(Seen::JobGone { id: id.into() });
+                    }
+                }
+                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                    let path = input["file_path"]
+                        .as_str()
+                        .or(input["notebook_path"].as_str());
+                    if let (Some(path), Some(at)) = (path, at) {
+                        self.edits.insert(path.into(), at);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn results_in(&mut self, record: &Value, at: Option<Ms>) {
+        let call = blocks(record).find_map(|b| b["tool_use_id"].as_str());
+        if let Some(call) = call {
+            self.agent_calls.retain(|c| c.id != call);
+        }
+        let result = &record["toolUseResult"];
+        let what = || {
+            let made = self.calls.iter().find(|c| Some(c.id.as_str()) == call);
+            made.map(|c| c.what.clone()).unwrap_or_default()
+        };
+        if let Some(id) = result["backgroundTaskId"].as_str() {
+            let task = Task {
+                id: id.into(),
+                monitor: false,
+                at,
+                until: None,
+                what: what(),
+            };
+            self.started(task);
+        } else if let (Some(id), Some(persistent)) =
+            (result["taskId"].as_str(), result["persistent"].as_bool())
+        {
+            let length = result["timeoutMs"].as_i64().filter(|_| !persistent);
+            let task = Task {
+                id: id.into(),
+                monitor: true,
+                at,
+                until: at.zip(length).map(|(at, length)| at + length),
+                what: what(),
+            };
+            self.started(task);
+        } else if let Some(id) = result["task_id"].as_str() {
+            // `TaskStop`. Reading a task's output names it differently.
+            self.ended(id);
+        } else if let Some(due) = result["scheduledFor"].as_i64() {
+            self.seen.push(if result["stopped"] == true || due <= 0 {
+                Seen::NoWakeUp
+            } else {
+                Seen::WakeUp {
+                    at: at.unwrap_or(due),
+                    due,
+                }
+            });
+        } else if let (Some(id), Some(next)) =
+            (result["id"].as_str(), result["nextFireAt"].as_f64())
+        {
+            self.seen.push(Seen::Job {
+                at: at.unwrap_or(next as Ms),
+                id: id.into(),
+                repeating: result["recurring"] != false,
+                durable: result["durable"] == true,
+                due: Some(next as Ms),
+            });
+        }
+    }
+
+    /// The list of armed jobs Claude Code writes when it takes a session up
+    /// again. A job in it carries no time of its next run.
+    fn written_down(&mut self, list: &Value, at: Option<Ms>) {
+        let Some(at) = at else { return };
+        self.seen.push(Seen::Anew);
+        if let Some(due) = list["wakeup"]["scheduledFor"].as_i64() {
+            self.seen.push(Seen::WakeUp { at, due });
+        }
+        for job in list["tasks"].as_array().into_iter().flatten() {
+            if let Some(id) = job["id"].as_str() {
+                self.seen.push(Seen::Job {
+                    at,
+                    id: id.into(),
+                    repeating: job["recurring"] != false,
+                    durable: false,
+                    due: None,
+                });
+            }
+        }
+    }
+
+    fn started(&mut self, task: Task) {
+        self.ended(&task.id);
+        self.tasks.push(task);
+    }
+
+    fn ended(&mut self, id: &str) {
+        self.tasks.retain(|t| t.id != id);
+    }
+
+    /// `text` counts only when it is a notification, never when it quotes one.
+    fn ends_in(&mut self, text: Option<&str>) {
+        let Some(notification) =
+            text.and_then(|t| t.trim_start().strip_prefix("<task-notification>"))
+        else {
+            return;
+        };
+        if let (Some(id), Some(_)) = (tag(notification, "task-id"), tag(notification, "status")) {
+            self.ended(id);
+        }
+    }
+}
+
+/// The ledger of `path`, read on from where the last reading stopped. Reads a
+/// file: not on the async executor.
+pub fn read(path: &Path) -> Result<Arc<Ledger>, String> {
+    static READ: LazyLock<Mutex<HashMap<PathBuf, (u64, Arc<Ledger>)>>> =
+        LazyLock::new(Mutex::default);
+    let kept = || READ.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // Taken out while it is read: two readers at once cost a second reading,
+    // and neither waits for the other.
+    let before = kept().remove(path);
+    let (read_to, ledger) =
+        read_on(path, before).map_err(|e| format!("{}: {e}", path.display()))?;
+    let ledger = Arc::new(ledger);
+    let mut kept = kept();
+    if kept.len() >= KEPT {
+        kept.clear();
+    }
+    kept.insert(path.into(), (read_to, Arc::clone(&ledger)));
+    Ok(ledger)
+}
+
+/// Reads whole lines only: the last one may still be in the writing.
+fn read_on(path: &Path, before: Option<(u64, Arc<Ledger>)>) -> std::io::Result<(u64, Ledger)> {
+    let mut file = std::fs::File::open(path)?;
+    let (mut read_to, mut ledger) = match before {
+        // Shorter than before: another file under the same name.
+        Some((read_to, ledger)) if file.metadata()?.len() >= read_to => {
+            (read_to, Arc::unwrap_or_clone(ledger))
+        }
+        _ => (0, Ledger::default()),
+    };
+    file.seek(SeekFrom::Start(read_to))?;
+    let mut lines = BufReader::with_capacity(1 << 20, file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let length = lines.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Ok((read_to, ledger));
+        }
+        read_to += length as u64;
+        ledger.line(&line);
+    }
+}
+
+fn blocks(record: &Value) -> impl Iterator<Item = &Value> {
+    let content = record["message"]["content"].as_array();
+    content.into_iter().flatten()
+}
+
+fn time_of(record: &Value) -> Option<Ms> {
+    let text = record["timestamp"].as_str()?;
+    let time = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(time.timestamp_millis())
+}
+
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let (_, after) = text.split_once(&format!("<{name}>"))?;
+    let (value, _) = after.split_once(&format!("</{name}>"))?;
+    Some(value.trim()).filter(|v| !v.is_empty())
+}
+
+/// The description, or else the first line of the command.
+fn shortened(description: &Value, command: &Value) -> String {
+    let text = [description, command]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|t| !t.trim().is_empty())
+        .unwrap_or_default();
+    let line = text.trim().lines().next().unwrap_or_default();
+    line.chars().take(WHAT).collect()
+}
+
+fn memmem(text: &[u8], word: &[u8]) -> bool {
+    !word.is_empty() && text.windows(word.len()).any(|w| w == word)
+}
+
+#[cfg(test)]
+#[path = "ledger_tests.rs"]
+mod tests;

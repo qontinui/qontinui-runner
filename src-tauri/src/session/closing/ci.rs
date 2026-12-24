@@ -1,0 +1,436 @@
+//! The pull requests of a session: the first CI result of the heads it had
+//! pushed when it finished (D3 row 6), and what it still has to do about them
+//! when it reports finished (D2).
+//!
+//! At the first look after the finish the closer notes every head that has no
+//! result yet. The tab waits for those, for two hours at most, and one that
+//! comes back red takes the finish back. A head that was red already is not
+//! noted: the session finished knowing it.
+
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use serde_json::Value;
+use session_lifecycle::closing::{FirstResult, Ms, FIRST_RESULT_WAIT, SECOND};
+
+use super::beside::Beside;
+use super::memory::Head;
+use crate::auth::TenantScope;
+
+/// Coord builds this answer from many reads and gives itself 25 seconds.
+const LIMIT: Duration = Duration::from_secs(30);
+const AGAIN: Ms = 90 * SECOND;
+
+/// Coord's list of the pull requests of a session, or why there is none.
+pub(super) type Reading = Result<Vec<PullRequest>, String>;
+
+pub(super) static READINGS: LazyLock<Beside<Reading>> = LazyLock::new(Beside::default);
+
+/// One pull request of a session, as coord sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PullRequest {
+    /// `owner/name#12`
+    pub name: String,
+    pub open: bool,
+    pub head: String,
+    pub checks: Checks,
+    /// Coord's picture of it is recent and complete.
+    pub known: bool,
+    /// What its author has to do, as far as that was positively read.
+    pub owed: Vec<Owed>,
+}
+
+/// What nobody but the author, or a gate the author registers, will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owed {
+    /// A check of its head failed, and no gate carries the repair.
+    Repair,
+    /// It conflicts with its base.
+    Rebase,
+    /// Nothing waits for its landing.
+    Gate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Checks {
+    /// At least one failed.
+    Red,
+    /// All have ended, none failed.
+    Passed,
+    /// No result yet.
+    Running,
+    /// Coord's own picture of it is old or incomplete.
+    Unread,
+}
+
+/// The first result as of now. The second answer is what the finish waits for
+/// from here on, or what came back red; `None` when the first look could not be
+/// made yet.
+pub(super) fn first_result(
+    claude_session_id: &str,
+    tenant: TenantScope,
+    finished_at: Ms,
+    waits_for: Option<&[Head]>,
+    now: Ms,
+) -> (FirstResult, Option<Vec<Head>>) {
+    let before = waits_for.map(<[Head]>::to_vec);
+    if now >= finished_at + FIRST_RESULT_WAIT || before.as_ref().is_some_and(Vec::is_empty) {
+        return (FirstResult::Nothing, before);
+    }
+    let id = claude_session_id.to_string();
+    let ask = || async move { read(&id, tenant).await };
+    let reading = READINGS.answer(claude_session_id, finished_at, AGAIN, now, ask);
+    match reading {
+        Some(Ok(pull_requests)) => judge(waits_for, &pull_requests),
+        Some(Err(_)) | None => (FirstResult::Waiting, before),
+    }
+}
+
+fn judge(waits_for: Option<&[Head]>, now: &[PullRequest]) -> (FirstResult, Option<Vec<Head>>) {
+    let Some(waits_for) = waits_for else {
+        let open = || now.iter().filter(|p| p.open);
+        // A picture that is old may show the head before the last push.
+        if open().any(|p| p.checks == Checks::Unread) {
+            return (FirstResult::Waiting, None);
+        }
+        let noted = open().filter(|p| p.checks == Checks::Running);
+        let noted: Vec<Head> = noted
+            .map(|p| Head {
+                pull_request: p.name.clone(),
+                sha: p.head.clone(),
+            })
+            .collect();
+        return (waiting(&noted), Some(noted));
+    };
+    let (mut still, mut red) = (Vec::new(), Vec::new());
+    for head in waits_for {
+        // Gone, closed, landed, or pushed again: that is not this result.
+        let same = |p: &&PullRequest| p.open && p.name == head.pull_request && p.head == head.sha;
+        match now.iter().find(same).map(|p| p.checks) {
+            Some(Checks::Red) => red.push(head.clone()),
+            Some(Checks::Running | Checks::Unread) => still.push(head.clone()),
+            Some(Checks::Passed) | None => {}
+        }
+    }
+    if red.is_empty() {
+        (waiting(&still), Some(still))
+    } else {
+        (FirstResult::Red, Some(red))
+    }
+}
+
+fn waiting(heads: &[Head]) -> FirstResult {
+    if heads.is_empty() {
+        FirstResult::Nothing
+    } else {
+        FirstResult::Waiting
+    }
+}
+
+/// Ask coord which pull requests are this session's.
+pub(super) async fn read(claude_session_id: &str, tenant: TenantScope) -> Reading {
+    let list = format!("/coord/overlord/session-obligations/{claude_session_id}?sources=prs");
+    pull_requests(&super::coord::get(&list, tenant, LIMIT).await?)
+}
+
+/// Absent is never "none": the list counts only when coord says that it could
+/// place the session and read all of it.
+fn pull_requests(answer: &Value) -> Reading {
+    if answer["session_proven_in_tenant"] != true {
+        return Err("coord does not know this session under this credential".into());
+    }
+    let list = &answer["prs"];
+    let items = list["items"].as_array();
+    match items {
+        Some(items) if list["coverage"] == "read" && list["truncated"] == false => {
+            Ok(items.iter().filter_map(pull_request).collect())
+        }
+        _ => Err("coord could not read all pull requests of this session".into()),
+    }
+}
+
+/// `None` for an entry that names no pull request: a branch without one.
+fn pull_request(item: &Value) -> Option<PullRequest> {
+    let number = item["item"]["pr_number"].as_i64()?;
+    let repository = item["item"]["repo"].as_str().unwrap_or_default();
+    let facts = &item["facts"];
+    let is =
+        |value: &Value, word: &str| value.as_str().is_some_and(|v| v.eq_ignore_ascii_case(word));
+    let state = &facts["pr_state"];
+    let over = matches!(item["verdict"].as_str(), Some("landed" | "retired"))
+        || is(state, "closed")
+        || is(state, "merged");
+    let head = facts["head_sha"].as_str().unwrap_or_default().trim();
+    let recent = is(&facts["confidence"], "fresh") && !head.is_empty();
+    let checks = match facts["checks"].as_array() {
+        Some(checks) if recent => result_of(checks),
+        _ => Checks::Unread,
+    };
+    let carried = repair_is_carried(&facts["repair_lane"]);
+    let conflicts = facts["mergeable"] == false || is(&facts["merge_state_status"], "dirty");
+    let owed = [
+        (
+            Owed::Repair,
+            checks == Checks::Red && carried == Some(false),
+        ),
+        (Owed::Rebase, conflicts),
+        (Owed::Gate, item["owed_class"] == "no_land_watch"),
+    ];
+    let owed = owed
+        .into_iter()
+        .filter(|(_, owed)| *owed && recent && !over);
+    Some(PullRequest {
+        name: format!("{repository}#{number}"),
+        open: !over,
+        head: head.to_string(),
+        checks,
+        known: match checks {
+            Checks::Unread => false,
+            Checks::Red => carried.is_some(),
+            Checks::Passed | Checks::Running => true,
+        },
+        owed: owed.map(|(owed, _)| owed).collect(),
+    })
+}
+
+/// Does a gate carry the repair of a red pull request? A gate that would start
+/// one is enough, whatever coord could prove about it. `None`: coord did not
+/// read that.
+fn repair_is_carried(lane: &Value) -> Option<bool> {
+    if lane["gate_ids"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        return Some(true);
+    }
+    match lane["state"].as_str()? {
+        "proven" => Some(true),
+        "no_watch" | "disproven" | "unproven" => Some(false),
+        _ => None,
+    }
+}
+
+/// Coord's own gates stand in the same list and are no CI result.
+fn result_of(checks: &[Value]) -> Checks {
+    let word = |value: &Value| value.as_str().map(str::to_ascii_lowercase);
+    let mut all_ended = true;
+    let mut any = false;
+    let mut unread = false;
+    for check in checks.iter().filter(|c| c["coord_gate"] != true) {
+        any = true;
+        if word(&check["status"]).as_deref() != Some("completed") {
+            all_ended = false;
+            continue;
+        }
+        match word(&check["conclusion"]).as_deref() {
+            Some("success" | "skipped" | "neutral") => {}
+            Some(_) => return Checks::Red,
+            None => unread = true,
+        }
+    }
+    match (unread, any && all_ended) {
+        (true, _) => Checks::Unread,
+        (false, true) => Checks::Passed,
+        (false, false) => Checks::Running,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pr(name: &str, head: &str, checks: Checks) -> PullRequest {
+        PullRequest {
+            name: name.into(),
+            open: true,
+            head: head.into(),
+            checks,
+            known: checks != Checks::Unread,
+            owed: Vec::new(),
+        }
+    }
+
+    fn head(name: &str, sha: &str) -> Head {
+        Head {
+            pull_request: name.into(),
+            sha: sha.into(),
+        }
+    }
+
+    #[test]
+    fn the_first_look_notes_what_has_no_result_yet() {
+        let now = [
+            pr("o/a#1", "aa", Checks::Running),
+            pr("o/a#2", "bb", Checks::Red),
+            pr("o/a#3", "cc", Checks::Passed),
+        ];
+        assert_eq!(
+            judge(None, &now),
+            (FirstResult::Waiting, Some(vec![head("o/a#1", "aa")]))
+        );
+        assert_eq!(judge(None, &now[1..]), (FirstResult::Nothing, Some(vec![])));
+        assert_eq!(judge(None, &[]), (FirstResult::Nothing, Some(vec![])));
+    }
+
+    #[test]
+    fn an_old_picture_is_no_first_look() {
+        let mut now = [
+            pr("o/a#1", "aa", Checks::Running),
+            pr("o/a#2", "bb", Checks::Unread),
+        ];
+        assert_eq!(judge(None, &now), (FirstResult::Waiting, None));
+        // One that is over does not matter.
+        now[1].open = false;
+        assert_eq!(judge(None, &now).1, Some(vec![head("o/a#1", "aa")]));
+    }
+
+    #[test]
+    fn a_noted_head_is_waited_for_until_its_result() {
+        let noted = [head("o/a#1", "aa"), head("o/a#2", "bb")];
+        let after = |one, two| {
+            let now = [pr("o/a#1", "aa", one), pr("o/a#2", "bb", two)];
+            judge(Some(&noted), &now)
+        };
+        assert_eq!(
+            after(Checks::Passed, Checks::Unread),
+            (FirstResult::Waiting, Some(vec![noted[1].clone()]))
+        );
+        assert_eq!(
+            after(Checks::Passed, Checks::Passed),
+            (FirstResult::Nothing, Some(vec![]))
+        );
+        // Only what came back red is named.
+        assert_eq!(
+            after(Checks::Running, Checks::Red),
+            (FirstResult::Red, Some(vec![noted[1].clone()]))
+        );
+    }
+
+    #[test]
+    fn a_head_that_is_no_longer_there_is_not_waited_for() {
+        let noted = [head("o/a#1", "aa")];
+        let gone = (FirstResult::Nothing, Some(vec![]));
+        assert_eq!(judge(Some(&noted), &[]), gone);
+        // Pushed again: whoever pushed answers for the new head.
+        let again = pr("o/a#1", "bb", Checks::Red);
+        assert_eq!(judge(Some(&noted), &[again]), gone);
+        let mut landed = pr("o/a#1", "aa", Checks::Red);
+        landed.open = false;
+        assert_eq!(judge(Some(&noted), &[landed]), gone);
+    }
+
+    #[test]
+    fn after_two_hours_nothing_is_waited_for() {
+        let noted = [head("o/a#1", "aa")];
+        let late = first_result("s", TenantScope::Device, 0, Some(&noted), FIRST_RESULT_WAIT);
+        assert_eq!(late, (FirstResult::Nothing, Some(noted.to_vec())));
+        let none = first_result("s", TenantScope::Device, 0, Some(&[]), 5);
+        assert_eq!(none, (FirstResult::Nothing, Some(vec![])));
+    }
+
+    fn answer(item: Value) -> Value {
+        json!({
+            "session_proven_in_tenant": true,
+            "prs": { "coverage": "read", "truncated": false, "count": 1, "items": [item] }
+        })
+    }
+
+    fn check(status: &str, conclusion: Value, gate: bool) -> Value {
+        json!({ "name": "c", "status": status, "conclusion": conclusion, "coord_gate": gate })
+    }
+
+    fn item(checks: Value) -> Value {
+        json!({
+            "item": { "pr_number": 12, "repo": "o/a" },
+            "verdict": "watched",
+            "facts": {
+                "pr_state": "open", "head_sha": "aa", "confidence": "fresh", "checks": checks
+            }
+        })
+    }
+
+    #[test]
+    fn coord_s_list_is_read() {
+        let checks = |list: Value| pull_requests(&answer(item(list))).unwrap()[0].checks;
+        let passed = check("completed", json!("success"), false);
+        let queued = check("queued", Value::Null, false);
+        assert_eq!(checks(json!([])), Checks::Running);
+        assert_eq!(checks(json!([passed, queued])), Checks::Running);
+        assert_eq!(checks(json!([passed])), Checks::Passed);
+        let failed = check("COMPLETED", json!("FAILURE"), false);
+        assert_eq!(checks(json!([queued, failed])), Checks::Red);
+        let of_coord = check("completed", json!("failure"), true);
+        assert_eq!(checks(json!([passed, of_coord])), Checks::Passed);
+        let unknown = check("completed", Value::Null, false);
+        assert_eq!(checks(json!([passed, unknown])), Checks::Unread);
+
+        let read = pull_requests(&answer(item(json!([passed])))).unwrap();
+        assert_eq!(read, [pr("o/a#12", "aa", Checks::Passed)]);
+    }
+
+    #[test]
+    fn what_an_author_still_owes_is_read() {
+        let owed = |change: fn(&mut Value)| {
+            let failed = check("completed", json!("failure"), false);
+            let mut item = item(json!([failed]));
+            item["facts"]["repair_lane"] = json!({ "state": "no_watch", "gate_ids": [] });
+            change(&mut item);
+            let read = pull_requests(&answer(item)).unwrap().remove(0);
+            (read.owed, read.known)
+        };
+        assert_eq!(owed(|_| ()), (vec![Owed::Repair], true));
+        // A gate carries the repair, whether or not coord could prove it.
+        let carried = |i: &mut Value| {
+            i["facts"]["repair_lane"] = json!({ "state": "unproven", "gate_ids": ["g"] });
+        };
+        assert_eq!(owed(carried), (vec![], true));
+        let not_read = |i: &mut Value| i["facts"]["repair_lane"]["state"] = json!("not_read");
+        assert_eq!(owed(not_read), (vec![], false));
+        // One whose checks still run owes nothing.
+        let running = |i: &mut Value| i["facts"]["checks"] = json!([]);
+        assert_eq!(owed(running), (vec![], true));
+        let conflicts = |i: &mut Value| {
+            i["facts"]["checks"] = json!([]);
+            i["facts"]["mergeable"] = json!(false);
+        };
+        assert_eq!(owed(conflicts), (vec![Owed::Rebase], true));
+        let dirty = |i: &mut Value| i["facts"]["merge_state_status"] = json!("DIRTY");
+        assert_eq!(owed(dirty).0, [Owed::Repair, Owed::Rebase]);
+        let no_gate = |i: &mut Value| i["owed_class"] = json!("no_land_watch");
+        assert_eq!(owed(no_gate).0, [Owed::Repair, Owed::Gate]);
+        // An old picture refuses nothing, and neither does one that has landed.
+        let old = |i: &mut Value| {
+            i["owed_class"] = json!("no_land_watch");
+            i["facts"]["confidence"] = json!("stale");
+        };
+        assert_eq!(owed(old), (vec![], false));
+        assert_eq!(owed(|i| i["verdict"] = json!("landed")).0, []);
+    }
+
+    #[test]
+    fn what_coord_did_not_read_is_not_nothing() {
+        let mut old = item(json!([]));
+        old["facts"]["confidence"] = json!("stale");
+        let read = pull_requests(&answer(old)).unwrap();
+        assert_eq!(read[0].checks, Checks::Unread);
+
+        let mut landed = item(json!([]));
+        landed["verdict"] = json!("landed");
+        landed["facts"] = Value::Null;
+        assert!(!pull_requests(&answer(landed)).unwrap()[0].open);
+
+        let branch = json!({ "item": { "pr_number": null, "repo": "o/a", "branch": "b" } });
+        assert_eq!(pull_requests(&answer(branch)), Ok(vec![]));
+
+        for (key, value) in [("coverage", json!("degraded")), ("truncated", json!(true))] {
+            let mut partly = answer(item(json!([])));
+            partly["prs"][key] = value;
+            assert!(pull_requests(&partly).is_err());
+        }
+        let mut foreign = answer(item(json!([])));
+        foreign["session_proven_in_tenant"] = json!(false);
+        assert!(pull_requests(&foreign).is_err());
+        assert!(pull_requests(&json!({})).is_err());
+    }
+}

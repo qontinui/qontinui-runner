@@ -31,9 +31,7 @@ fn observed(status: Option<&str>, since: Option<&str>, coord: Option<&str>) -> O
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.timestamp_millis()),
         coord_session_id: coord.map(str::to_string),
-        state: None,
-        started_at: None,
-        started_at_ms: None,
+        ..Default::default()
     }
 }
 

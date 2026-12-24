@@ -146,7 +146,7 @@ fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
 
 /// Append every background Agent subagent with no `finished` key; a meta
 /// that cannot be read or recognised is named in `unknown` and skipped.
-fn running_subagents(
+pub(crate) fn running_subagents(
     transcript: &Path,
     now: SystemTime,
     out: &mut Vec<(String, Duration)>,

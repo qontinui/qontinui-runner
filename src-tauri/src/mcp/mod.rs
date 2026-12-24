@@ -43,6 +43,7 @@ pub mod bridges;
 pub mod canvas;
 pub mod cascade;
 pub mod checks;
+pub mod closing_door; // The doors of the closer of finished sessions: GET /sessions/closing, POST /sessions/closing/unpause, POST /terminals/{id}/graceful-exit, GET /sessions/{id}/finish-check (plan 2026-12-23-finished-sessions-close-themselves)
 pub mod code_semantics;
 pub mod command_relay;
 pub mod comparison_api;
@@ -70,6 +71,7 @@ pub mod decision_trail_api;
 pub mod development_intelligence;
 pub mod device_jwt_refresher;
 pub mod discovery;
+pub mod finish_report; // Judges a finish report on its way to coord (plan 2026-12-23-finished-sessions-close-themselves, Phase 5)
 pub mod wrapper_manifest;
 // `GET /disk/reclaimable` — the runner-local disk-reclaim preview (INV-D1:
 // answers with a build in flight, never gated on the deletion gates).
@@ -86,7 +88,6 @@ pub mod extraction;
 pub mod file_browser;
 pub mod file_registry;
 pub mod findings_api;
-pub mod finished_close_door; // POST /terminals/{id}/graceful-exit — an on-demand pass of the wind-down executor's finished_close arm over one pane (plan 2026-10-01 overlord Phase 6)
 pub mod fleet_capacity_api;
 pub mod fleet_policy_poller;
 pub mod generation_rules_api;

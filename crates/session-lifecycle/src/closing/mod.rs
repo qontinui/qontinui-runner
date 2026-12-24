@@ -324,6 +324,9 @@ struct Rows<'a> {
     now: Ms,
     before: &'a Holds,
     hits: Vec<Hit>,
+    /// Is still so, but holds the tab no longer. Kept with the others, or it
+    /// would count as new on the next pass and hold the tab all over again.
+    over: Vec<(Reason, Ms)>,
 }
 
 struct Hit {
@@ -374,9 +377,12 @@ impl Rows<'_> {
             .iter()
             .map(|h| h.closes_at)
             .try_fold(self.now, |latest, at| at.map(|at| latest.max(at)));
+        let reasons = holds.iter().map(|(r, _)| *r).collect();
+        holds.extend(self.over);
         let Some(first) = self.hits.first() else {
             return Decision {
                 closes_at: Some(self.now),
+                holds: Holds(holds),
                 ..Decision::plain(Step::Close, 9)
             };
         };
@@ -384,7 +390,7 @@ impl Rows<'_> {
             step: first.step,
             row: first.row,
             reason: first.reason,
-            reasons: holds.iter().map(|(r, _)| *r).collect(),
+            reasons,
             since: first.since,
             closes_at,
             take_back: None,
@@ -414,6 +420,7 @@ pub fn decide(f: &Facts, before: &Holds) -> Decision {
         now: f.now,
         before,
         hits: Vec::new(),
+        over: Vec::new(),
     };
     // Row 2, the part that could not be read: whether the finish stands is not
     // known, so the tab stays.
@@ -447,9 +454,12 @@ pub fn decide(f: &Facts, before: &Holds) -> Decision {
         OwnWork::Saved => {}
         OwnWork::OnlyHere => rows.hit(7, Step::List, Reason::OwnUnsavedWork, None),
         OwnWork::Unread => {
-            let until = rows.since(Reason::OwnWorkUnread) + LIST_AFTER;
+            let since = rows.since(Reason::OwnWorkUnread);
+            let until = since + LIST_AFTER;
             if f.now < until {
                 rows.hit(7, Step::Wait, Reason::OwnWorkUnread, Some(until));
+            } else {
+                rows.over.push((Reason::OwnWorkUnread, since));
             }
         }
     }
@@ -461,8 +471,8 @@ pub fn decide(f: &Facts, before: &Holds) -> Decision {
 }
 
 /// Row 2: does the finish stand? `Some` says why it does not. Only what was
-/// positively read takes a finish back. The end-of-turn hook asks this alone.
-pub fn does_not_stand(f: &Facts, at: Ms) -> Option<Why> {
+/// positively read takes a finish back.
+fn does_not_stand(f: &Facts, at: Ms) -> Option<Why> {
     if f.question_open == Read::Known(true) {
         return Some(Why::QuestionOpen);
     }
@@ -492,7 +502,7 @@ pub fn does_not_stand(f: &Facts, at: Ms) -> Option<Why> {
 fn after_taking_back(f: &Facts, at: Ms) -> Decision {
     let waits_for_the_operator = f.question_open == Read::Known(true);
     let in_a_turn = f.claude == Claude::Says(Status::Busy);
-    let quiet_since = last_activity(f).map_or(at, |last| last.max(at));
+    let quiet_since = quiet_since(f, at);
     if waits_for_the_operator || in_a_turn || f.now - quiet_since < LIST_AFTER {
         return Decision::plain(Step::NotFinished, 2);
     }
@@ -504,6 +514,27 @@ fn after_taking_back(f: &Facts, at: Ms) -> Decision {
         holds: Holds(vec![(reason, quiet_since)]),
         ..Decision::plain(Step::List, 2)
     }
+}
+
+/// May the runner type a sentence into the tab, that the finish was taken back?
+/// Only where no person ever was, and only at the empty prompt of a session that
+/// has stopped and waits for nothing.
+pub fn may_be_told(f: &Facts) -> bool {
+    let (Finish::TakenBack { at }, Read::Known(t)) = (f.finish, f.transcript) else {
+        return false;
+    };
+    let goes_on = !t.turn_ended
+        || t.background_open
+        || t.schedule.repeating
+        || t.schedule.wakes(f.now)
+        || f.now - quiet_since(f, at) < MINUTE;
+    f.elsewhere.is_none()
+        && !f.person
+        && !goes_on
+        && f.claude == Claude::Says(Status::Idle)
+        && f.prompt == Read::Known(Prompt::Clear)
+        && f.question_open == Read::Known(false)
+        && f.switch == Switch::On
 }
 
 /// Row 3: does something run? Claude Code's record says so; when it cannot be
@@ -526,7 +557,7 @@ fn row_3_running(f: &Facts, rows: &mut Rows<'_>) {
 
 /// Row 8: quiet for ten minutes, or an hour when a person used the tab.
 fn row_8_quiet(f: &Facts, at: Ms, rows: &mut Rows<'_>) {
-    let quiet_since = last_activity(f).map_or(at, |last| last.max(at));
+    let quiet_since = quiet_since(f, at);
     let (long, reason) = if f.person {
         (QUIET_AFTER_A_PERSON, Some(Reason::PersonPresent))
     } else {
@@ -573,8 +604,9 @@ fn row_9_close(f: &Facts, rows: &mut Rows<'_>) {
     }
 }
 
-/// The last sign of anyone at this tab: a turn, a key, the keyboard in it.
-fn last_activity(f: &Facts) -> Option<Ms> {
+/// Since when nobody has been at this tab: no turn, no key, no keyboard in it.
+/// At the earliest since `at`, the finish or its end.
+fn quiet_since(f: &Facts, at: Ms) -> Ms {
     let (opened, work) = match f.transcript {
         Read::Known(t) => (t.last_turn_opened, t.last_work),
         Read::Unread => (None, None),
@@ -582,5 +614,5 @@ fn last_activity(f: &Facts) -> Option<Ms> {
     [opened, work, f.last_input, f.last_in_front]
         .into_iter()
         .flatten()
-        .max()
+        .fold(at, Ms::max)
 }

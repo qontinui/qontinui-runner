@@ -1,0 +1,162 @@
+//! Ending one tab, after the rule has said that it closes.
+//!
+//! A session is ended by typing `/exit` at its empty prompt, as a person would,
+//! so that Claude Code writes its transcript to the end. Nothing is ever killed
+//! for being finished.
+
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
+use qontinui_runner_lib::wind_down::SessionKind;
+use session_lifecycle::closing::{Claude, Decision, Facts, Read};
+use tracing::warn;
+
+use super::tabs::Tab;
+use super::Here;
+use crate::session::finished_close_guard::GuardClose;
+use crate::session::wind_down_executor::{
+    claude_was_observed, outcome_word, wind_down_exit, CloseArm,
+};
+use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome};
+
+/// What came of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    /// Claude Code left and the tab is gone, both read back.
+    Closed,
+    /// Its session had left before. Only the tab was still there, and is gone.
+    Removed,
+    /// Claude Code left just now without the tab. The next pass looks at what is
+    /// left of it.
+    Emptied,
+    /// It is still there. `stuck`: `/exit` was typed and nothing came of it.
+    Failed { stuck: bool },
+}
+
+/// End the tab. `decision` is the rule's answer about `facts`, which were read a
+/// moment ago. Anything but a close is refused.
+pub(super) async fn end(here: &Here, tab: &Tab, decision: &Decision, facts: &Facts) -> Ending {
+    let Some(token) = GuardClose::decided(decision, tab.claude_session_id(), &tab.id) else {
+        return Ending::Failed { stuck: false };
+    };
+    if facts.claude == Claude::Gone {
+        return remove_left_over_tab(here, tab).await;
+    }
+    // The programs under an idle Claude Code are its own helpers: a command it
+    // had started would show in its record, and the transcript says the same.
+    let nothing_open = matches!(
+        facts.transcript,
+        Read::Known(t) if t.turn_ended && !t.background_open
+    );
+    let outcome = wind_down_exit(
+        &here.manager,
+        CloseArm::FinishedClose,
+        tab.claude_session_id(),
+        &tab.id,
+        SessionKind::Terminal,
+        ChildExemptions::of_an_idle_session(nothing_open),
+        Some(token),
+    )
+    .await;
+    match outcome {
+        Ok(outcome) => {
+            note(here, tab, &outcome);
+            what_came_of(&outcome, here.manager.get(&tab.id).is_none())
+        }
+        Err(why) => {
+            warn!(session = %tab.claude_session_id(), tab = %tab.id, %why, "closing: /exit was not typed");
+            Ending::Failed { stuck: false }
+        }
+    }
+}
+
+fn what_came_of(outcome: &GracefulExitOutcome, tab_is_gone: bool) -> Ending {
+    match outcome {
+        GracefulExitOutcome::Exited { .. } => Ending::Closed,
+        GracefulExitOutcome::CloseOutcomeUnknown { .. } if tab_is_gone => Ending::Closed,
+        GracefulExitOutcome::CloseOutcomeUnknown { .. }
+        | GracefulExitOutcome::CloseRefused { .. }
+        | GracefulExitOutcome::NoLiveClaude => Ending::Emptied,
+        GracefulExitOutcome::ExitStuck { .. } => Ending::Failed { stuck: true },
+        GracefulExitOutcome::Refused { .. }
+        | GracefulExitOutcome::NoCloseAuthority { .. }
+        | GracefulExitOutcome::ProbeUnavailable { .. }
+        | GracefulExitOutcome::WriteFailed { .. } => Ending::Failed { stuck: false },
+    }
+}
+
+/// On the session's record, for the views that show it.
+fn note(here: &Here, tab: &Tab, outcome: &GracefulExitOutcome) {
+    if let Some(word) = outcome_word(outcome) {
+        here.store.set_wind_down_outcome(
+            tab.claude_session_id(),
+            word,
+            CloseArm::FinishedClose.word(),
+            super::now(),
+        );
+    }
+    if claude_was_observed(outcome) {
+        crate::mcp::steward::record_claude_seen(&tab.id);
+    }
+}
+
+/// Its session has left, and nothing runs in the shell that may be left of the
+/// tab: that was read a moment ago.
+async fn remove_left_over_tab(here: &Here, tab: &Tab) -> Ending {
+    let (manager, id) = (here.manager.clone(), tab.id.clone());
+    let closed = spawn_blocking_tracked(move || manager.close(&id)).await;
+    if let Ok(Err(why)) = &closed {
+        warn!(tab = %tab.id, %why, "closing: the tab of an ended session did not close");
+    }
+    match here.manager.get(&tab.id) {
+        None => Ending::Removed,
+        Some(_) => Ending::Failed { stuck: false },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_session_that_is_still_there_counts_as_a_failure() {
+        use GracefulExitOutcome as Outcome;
+        let pids = || vec![7];
+        let exited = Outcome::Exited {
+            waited_ms: 900,
+            claude_pids: pids(),
+        };
+        let unknown = Outcome::CloseOutcomeUnknown {
+            waited_ms: 900,
+            claude_pids: pids(),
+            detail: String::new(),
+        };
+        let refused = Outcome::CloseRefused {
+            waited_ms: 900,
+            claude_pids: pids(),
+            reason: String::new(),
+        };
+        let stuck = Outcome::ExitStuck {
+            waited_ms: 60_000,
+            claude_pids: pids(),
+            last_probe_unreadable: false,
+        };
+        let not_typed = Outcome::Refused {
+            reason: String::new(),
+            claude_pids: pids(),
+        };
+        let unread = Outcome::ProbeUnavailable {
+            detail: String::new(),
+        };
+        for (outcome, gone, ending) in [
+            (&exited, true, Ending::Closed),
+            (&unknown, true, Ending::Closed),
+            (&unknown, false, Ending::Emptied),
+            (&refused, false, Ending::Emptied),
+            (&Outcome::NoLiveClaude, false, Ending::Emptied),
+            (&stuck, false, Ending::Failed { stuck: true }),
+            (&not_typed, false, Ending::Failed { stuck: false }),
+            (&unread, false, Ending::Failed { stuck: false }),
+        ] {
+            assert_eq!(what_came_of(outcome, gone), ending, "{outcome:?}");
+        }
+    }
+}

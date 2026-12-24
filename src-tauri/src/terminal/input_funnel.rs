@@ -170,6 +170,7 @@ impl InputWriter {
             | PtyWriteCaller::PtyTransport
             | PtyWriteCaller::ClaudeCliTransport
             | PtyWriteCaller::GracefulExit
+            | PtyWriteCaller::FinishTakenBack
             | PtyWriteCaller::TauriAutoApprove
             | PtyWriteCaller::TauriLaunch => Self::Runner,
             PtyWriteCaller::TauriTerminalWrite

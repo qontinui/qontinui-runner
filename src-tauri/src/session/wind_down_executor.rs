@@ -300,21 +300,13 @@ pub(crate) struct DrainShare {
 /// authority (plan D3), so leaving it to the drain would change nothing but
 /// the lifecycle record's `wind_down_arm`.
 ///
-/// PURE: the drain arm's share of a tick after the guarded pass reported
-/// `guarded` (`None` when it did not run). Every candidate the guarded batch
-/// took, whatever its outcome, spent one slot of [`MAX_CLOSES_PER_TICK`].
-pub(crate) fn drain_share_after(guarded: Option<&FinishedCloseTick>) -> DrainShare {
-    match guarded {
-        Some(FinishedCloseTick::Ran {
-            batched, outcomes, ..
-        }) => DrainShare {
-            budget: MAX_CLOSES_PER_TICK.saturating_sub(outcomes.len()),
-            skip: batched.iter().cloned().collect(),
-        },
-        _ => DrainShare {
-            budget: MAX_CLOSES_PER_TICK,
-            skip: BTreeSet::new(),
-        },
+/// PURE: the drain arm's share of a tick on which the closer of finished
+/// sessions ([`crate::session::closing`]) tried to close `tried`. Every try,
+/// whatever came of it, spent one slot of [`MAX_CLOSES_PER_TICK`].
+pub(crate) fn drain_share_after(tried: Vec<String>) -> DrainShare {
+    DrainShare {
+        budget: MAX_CLOSES_PER_TICK.saturating_sub(tried.len()),
+        skip: tried.into_iter().collect(),
     }
 }
 
@@ -535,7 +527,9 @@ fn close_pass() -> &'static tokio::sync::Mutex<()> {
 
 /// Take [`close_pass`], waiting at most `wait`. `None` when another pass (the
 /// tick, or another request) still held it after `wait`.
-async fn acquire_close_pass(wait: Duration) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+pub(crate) async fn acquire_close_pass(
+    wait: Duration,
+) -> Option<tokio::sync::MutexGuard<'static, ()>> {
     tokio::time::timeout(wait, close_pass().lock()).await.ok()
 }
 
@@ -614,10 +608,8 @@ impl StoppedByDrain {
 /// next runner restart.
 pub fn start() {
     if !enabled() {
-        info!("wind_down_executor: disabled by {ENABLE_ENV}=0 — a drained runner will not wind down, and no finished session is closed, on this machine");
-        return;
-    }
-    if finished_close::kill_switch_engaged() {
+        info!("wind_down_executor: disabled by {ENABLE_ENV}=0 — a drained runner will not wind down on this machine, and finished sessions are listed but not closed");
+    } else if finished_close::kill_switch_engaged() {
         info!(
             "wind_down_executor: the finished_close arm is disabled by {}=0 — finished sessions close only under a drain on this machine",
             finished_close::KILL_ENV
@@ -725,11 +717,13 @@ async fn tick_once(state: &mut ExecutorState) {
         &drain,
         role,
     );
-    let passes = tick_passes(action);
-    let guarded = if passes.finished_close {
-        Some(finished_close_once(&app, grace, clock, &mut state.finished_close_last_census).await)
-    } else {
-        None
+    // Finished sessions are looked after on every tick, whatever the drain state
+    // says, and before the drain arm: a list of what is still open must be right
+    // on a computer that closes nothing, too.
+    let tried = crate::session::closing::pass(&app).await;
+    let passes = match enabled() {
+        true => tick_passes(action),
+        false => TickPasses::default(),
     };
     if passes.undrain {
         // `undrain` reports what it could not restart, so a kind the drain
@@ -740,7 +734,7 @@ async fn tick_once(state: &mut ExecutorState) {
         state.was_drained = true;
         match clock {
             ClockVerdict::Trustworthy => {
-                wind_down_once(&app, grace, drain_share_after(guarded.as_ref())).await
+                wind_down_once(&app, grace, drain_share_after(tried)).await
             }
             // Hazard 1. Fail closed: no close is attempted on an idle
             // window measured across a clock step. Already logged at
@@ -3894,6 +3888,7 @@ mod tests {
             last_asst_ms: Some(500),
             window_floor_ms: Some(-60_000),
             whole_file: true,
+            turn_ended: false,
         }
     }
 
@@ -5939,42 +5934,19 @@ mod tests {
     }
 
     /// Review A2: on a drained tick the two passes spend ONE budget. The drain
-    /// arm gets what the guarded batch left, and skips every session that
-    /// batch judged; with no guarded batch it gets the whole budget.
+    /// arm gets what the closer of finished sessions left, and skips every
+    /// session that one tried to close.
     #[test]
-    fn a_drained_tick_spends_one_budget_and_skips_what_the_guard_judged() {
-        let none = drain_share_after(None);
+    fn a_drained_tick_spends_one_budget_and_skips_what_was_tried() {
+        let none = drain_share_after(Vec::new());
         assert_eq!(none.budget, MAX_CLOSES_PER_TICK);
         assert!(none.skip.is_empty());
-        assert_eq!(
-            drain_share_after(Some(&FinishedCloseTick::NoCensus)).budget,
-            MAX_CLOSES_PER_TICK
-        );
 
-        let ran = FinishedCloseTick::Ran {
-            judged: Vec::new(),
-            batched: vec!["s1".to_string(), "s2".to_string(), "s3".to_string()],
-            obligations: Vec::new(),
-            outcomes: vec![
-                CandidateOutcome::GuardHeld,
-                CandidateOutcome::Shadowed,
-                ATTEMPTED_CLOSED,
-            ],
-        };
-        let share = drain_share_after(Some(&ran));
+        let tried = |n: usize| (0..n).map(|i| format!("s{i}")).collect::<Vec<_>>();
+        let share = drain_share_after(tried(3));
         assert_eq!(share.budget, MAX_CLOSES_PER_TICK - 3);
-        assert_eq!(
-            share.skip,
-            ["s1", "s2", "s3"].iter().map(|s| s.to_string()).collect()
-        );
-
-        let full = FinishedCloseTick::Ran {
-            judged: Vec::new(),
-            batched: Vec::new(),
-            obligations: Vec::new(),
-            outcomes: vec![CandidateOutcome::GuardHeld; MAX_CLOSES_PER_TICK + 1],
-        };
-        assert_eq!(drain_share_after(Some(&full)).budget, 0);
+        assert_eq!(share.skip, tried(3).into_iter().collect());
+        assert_eq!(drain_share_after(tried(MAX_CLOSES_PER_TICK + 1)).budget, 0);
     }
 
     /// A steward a `finished_close` batch somehow reached is NOT recorded as
@@ -6040,25 +6012,22 @@ mod tests {
                 ..TickPasses::default()
             }
         );
-        // `tick_once` dispatches through `tick_passes`, and runs the guarded
-        // pass before the drain arm.
+        // `tick_once` looks after the finished sessions on every tick, before
+        // anything the drain state decides.
         let executor = executable_lines(include_str!("wind_down_executor.rs"));
-        let dispatch = executor
-            .find("let passes = tick_passes(action);")
+        let finished = executor
+            .find("let tried = crate::session::closing::pass(&app).await;")
+            .expect("tick_once looks after the finished sessions");
+        let after = executor.get(finished..).expect("a char boundary");
+        let dispatch = after
+            .find("true => tick_passes(action),")
             .expect("tick_once dispatches through tick_passes");
-        let after_dispatch = executor.get(dispatch..).expect("a char boundary");
-        let guarded = after_dispatch
-            .find("if passes.finished_close {")
-            .expect("the guarded pass");
-        let drain = after_dispatch
-            .find("if passes.drain {")
-            .expect("the drain pass");
-        assert!(guarded < drain, "the guarded pass runs first");
-        // Review A2, round 2: the drain arm is handed the guarded pass's
-        // result, and it applies both halves of its share.
+        let drain = after.find("if passes.drain {").expect("the drain pass");
+        assert!(dispatch < drain);
+        // Review A2, round 2: the drain arm is handed what the first pass
+        // tried, and it applies both halves of its share.
         assert!(
-            after_dispatch
-                .contains("wind_down_once(&app, grace, drain_share_after(guarded.as_ref()))"),
+            after.contains("wind_down_once(&app, grace, drain_share_after(tried))"),
             "tick_once hands the drain arm its share of the one budget"
         );
         assert!(
@@ -6742,8 +6711,8 @@ mod tests {
                 "fn for_finished_close(",
             ),
             (
-                "finished_close_door",
-                include_str!("../mcp/finished_close_door.rs"),
+                "closing_door",
+                include_str!("../mcp/closing_door.rs"),
                 "pub fn routes(",
             ),
         ] {

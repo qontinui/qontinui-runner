@@ -1,0 +1,234 @@
+//! `POST /terminals/{id}/graceful-exit`: judge one tab now, by the same nine
+//! rows, and close it when nothing holds it. It works while closing by itself is
+//! switched off or paused, because then these requests are what closes tabs.
+
+use std::time::Duration;
+
+use serde::Serialize;
+use session_lifecycle::closing::{Decision, Ms, Read, Reason, Step};
+use tauri::AppHandle;
+use tracing::info;
+
+use super::closer::Ending;
+use super::pass::{close, rows_of, seen, settle, By, Came};
+use super::Here;
+use crate::session::wind_down_executor::acquire_close_pass;
+
+/// How long a request waits for the pass that is under way.
+pub(crate) const WAIT_FOR_THE_PASS: Duration = Duration::from_secs(30);
+
+/// What came of the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CloseNowResult {
+    /// The session has ended and its tab is gone.
+    Closed,
+    /// Something holds the tab (`reasons`), only its quiet time is left
+    /// (`closesAt`), or `/exit` did not end it.
+    NotClosed,
+    /// The tab has no session that reported finished.
+    NotACandidate,
+    /// The runner has not started completely yet.
+    Skipped,
+    /// A pass was under way all the time. Nothing was looked at.
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CloseNowReply {
+    pub terminal_id: String,
+    pub result: CloseNowResult,
+    /// What holds the tab, in the words of `GET /sessions/closing`.
+    pub reason: Option<&'static str>,
+    pub reasons: Vec<&'static str>,
+    /// When it closes by itself if nothing changes.
+    pub closes_at: Option<Ms>,
+    pub claude_session_id: Option<String>,
+    /// `clean`, `dirty` or `unknown`: the session's own worktrees.
+    pub custody: Option<&'static str>,
+    /// What the attempt to close came to, when there was one.
+    pub wind_down_outcome: Option<&'static str>,
+}
+
+impl CloseNowReply {
+    pub(crate) fn bare(
+        terminal_id: &str,
+        result: CloseNowResult,
+        reason: Option<&'static str>,
+    ) -> Self {
+        CloseNowReply {
+            terminal_id: terminal_id.to_string(),
+            result,
+            reason,
+            reasons: reason.into_iter().collect(),
+            closes_at: None,
+            claude_session_id: None,
+            custody: None,
+            wind_down_outcome: None,
+        }
+    }
+
+    fn of(terminal_id: &str, claude_session_id: &str, came: &Came) -> Self {
+        let Some(decision) = &came.decision else {
+            return Self {
+                claude_session_id: Some(claude_session_id.to_string()),
+                ..Self::bare(
+                    terminal_id,
+                    CloseNowResult::NotACandidate,
+                    Some("not_finished"),
+                )
+            };
+        };
+        let (result, failed) = match came.ending {
+            Some(Ending::Closed | Ending::Removed) => (CloseNowResult::Closed, None),
+            Some(Ending::Failed { stuck: true }) => {
+                (CloseNowResult::NotClosed, Some(Reason::ExitStuck))
+            }
+            Some(Ending::Failed { stuck: false }) => {
+                (CloseNowResult::NotClosed, Some(Reason::ExitRefused))
+            }
+            Some(Ending::Emptied) | None => (CloseNowResult::NotClosed, None),
+        };
+        let reasons: Vec<Reason> = match failed {
+            Some(failed) => vec![failed],
+            None => decision.reasons.clone(),
+        };
+        // Two answers that hold no tab, but say why this one did not close.
+        let beside = match decision.step {
+            Step::Elsewhere => Some("elsewhere"),
+            Step::NotFinished => Some(Reason::FinishTakenBack.word()),
+            Step::Wait | Step::List | Step::Close => None,
+        };
+        let words = reasons.iter().map(|reason| reason.word());
+        let words: Vec<&'static str> = words.chain(beside).collect();
+        CloseNowReply {
+            terminal_id: terminal_id.to_string(),
+            result,
+            reason: words.first().copied(),
+            reasons: words,
+            closes_at: decision.closes_at.filter(|_| came.ending.is_none()),
+            claude_session_id: Some(claude_session_id.to_string()),
+            custody: custody(decision),
+            wind_down_outcome: came.ending.map(|ending| match ending {
+                Ending::Closed | Ending::Removed => "closed",
+                Ending::Emptied => "close_refused",
+                Ending::Failed { stuck: true } => "exit_stuck",
+                Ending::Failed { stuck: false } => "not_attempted",
+            }),
+        }
+    }
+}
+
+/// The session's own worktrees, in the words this answer has always used.
+fn custody(decision: &Decision) -> Option<&'static str> {
+    match decision.step {
+        Step::Elsewhere | Step::NotFinished => None,
+        _ if decision.reasons.contains(&Reason::OwnUnsavedWork) => Some("dirty"),
+        _ if decision.holds.since(Reason::OwnWorkUnread).is_some() => Some("unknown"),
+        _ => Some("clean"),
+    }
+}
+
+/// Close the tab when nothing holds it.
+pub(crate) async fn close_now(app: &AppHandle, terminal_id: &str) -> CloseNowReply {
+    let reply = judge_and_close(app, terminal_id).await;
+    info!(
+        tab = %terminal_id,
+        result = ?reply.result,
+        reasons = ?reply.reasons,
+        session = reply.claude_session_id.as_deref().unwrap_or("-"),
+        "closing: one tab, on request"
+    );
+    reply
+}
+
+async fn judge_and_close(app: &AppHandle, terminal_id: &str) -> CloseNowReply {
+    let bare = |result, reason| CloseNowReply::bare(terminal_id, result, reason);
+    let Some(here) = Here::of(app) else {
+        return bare(CloseNowResult::Skipped, Some("starting"));
+    };
+    let Some(_pass) = acquire_close_pass(WAIT_FOR_THE_PASS).await else {
+        return bare(CloseNowResult::Busy, None);
+    };
+    let Some(mut seen) = seen(&here).await else {
+        return bare(CloseNowResult::Skipped, Some("records_unreadable"));
+    };
+    seen.tabs.retain(|tab| tab.id == terminal_id);
+    let Some(tab) = seen.tabs.first() else {
+        return bare(CloseNowResult::NotACandidate, Some("no_session"));
+    };
+    if tab.mirror {
+        return bare(CloseNowResult::NotACandidate, Some("other_computer"));
+    }
+    let mut rows = rows_of(&seen.tabs).await;
+    settle(&here, &seen.tabs, &rows).await;
+    let row = rows.remove(tab.claude_session_id()).unwrap_or(Read::Unread);
+    let came = close(&here, tab, row, By::ARequest).await;
+    CloseNowReply::of(terminal_id, tab.claude_session_id(), &came)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use session_lifecycle::closing::Holds;
+
+    fn came(step: Step, reasons: Vec<Reason>, ending: Option<Ending>) -> Came {
+        Came {
+            decision: Some(Decision {
+                step,
+                row: 7,
+                reason: reasons.first().copied(),
+                holds: Holds::of(reasons.iter().map(|r| (*r, 5))),
+                reasons,
+                since: None,
+                closes_at: Some(9),
+                take_back: None,
+            }),
+            ending,
+        }
+    }
+
+    #[test]
+    fn a_request_hears_what_holds_the_tab() {
+        let held = came(
+            Step::List,
+            vec![Reason::OwnUnsavedWork, Reason::BackgroundWork],
+            None,
+        );
+        let reply = CloseNowReply::of("t", "s", &held);
+        assert_eq!(reply.result, CloseNowResult::NotClosed);
+        assert_eq!(reply.reason, Some("own_unsaved_work"));
+        assert_eq!(reply.reasons, ["own_unsaved_work", "background_work"]);
+        assert_eq!((reply.custody, reply.closes_at), (Some("dirty"), Some(9)));
+        assert_eq!(reply.wind_down_outcome, None);
+    }
+
+    #[test]
+    fn a_failed_exit_is_named_and_a_close_names_nothing() {
+        let stuck = came(Step::Close, vec![], Some(Ending::Failed { stuck: true }));
+        let reply = CloseNowReply::of("t", "s", &stuck);
+        assert_eq!(reply.result, CloseNowResult::NotClosed);
+        assert_eq!(reply.reasons, ["exit_stuck"]);
+        assert_eq!(reply.wind_down_outcome, Some("exit_stuck"));
+
+        let closed = came(Step::Close, vec![], Some(Ending::Closed));
+        let reply = CloseNowReply::of("t", "s", &closed);
+        assert_eq!(reply.result, CloseNowResult::Closed);
+        assert_eq!((reply.reason, reply.custody), (None, Some("clean")));
+    }
+
+    #[test]
+    fn a_session_that_did_not_finish_is_no_candidate() {
+        let none = Came {
+            decision: None,
+            ending: None,
+        };
+        let reply = CloseNowReply::of("t", "s", &none);
+        assert_eq!(reply.result, CloseNowResult::NotACandidate);
+        assert_eq!(reply.reason, Some("not_finished"));
+        let elsewhere = CloseNowReply::of("t", "s", &came(Step::Elsewhere, vec![], None));
+        assert_eq!(elsewhere.reason, Some("elsewhere"));
+        assert_eq!(elsewhere.custody, None);
+    }
+}
