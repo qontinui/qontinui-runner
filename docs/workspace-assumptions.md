@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 128 | 129 | 96 | 31 | 1 | 0 |
+| `os_bound_tooling` | 129 | 130 | 96 | 32 | 1 | 0 |
 
 ## `repo_layout` (76 rows)
 
@@ -255,7 +255,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (128 rows)
+## `os_bound_tooling` (129 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -353,6 +353,7 @@ _No hits._
 | `src/screen/dpi.rs` | `set_windows_dpi_awareness` | `cfg(windows)-only fn 'set_windows_dpi_awareness' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/session/claude_hook.rs` | `const SHELL_PROGRAMS` | `"powershell",` | 1 | fallback_correct — Shell-name stems compared against the argv[0] of a spawn on every OS, never launched or required: the env-var carrier applies only where an interactive shell resolves 'claude' through the identity shim. pwsh/powershell are two entries among ten (bash, sh, zsh, fish, dash, ksh, cmd, nu); on a box without PowerShell they match nothing and the rest decide as before. |
 | `src/session/claude_hook.rs` | `const SHELL_PROGRAMS` | `"pwsh",` | 1 | fallback_correct — Shell-name stems compared against the argv[0] of a spawn on every OS, never launched or required: the env-var carrier applies only where an interactive shell resolves 'claude' through the identity shim. pwsh/powershell are two entries among ten (bash, sh, zsh, fish, dash, ksh, cmd, nu); on a box without PowerShell they match nothing and the rest decide as before. |
+| `src/session/launch_spec.rs` | `is_command_of` | `if [".cmd", ".bat", ".ps1"].iter().any(\|x\| lower.ends_with(x)) {` | 1 | fallback_correct — Keeps an account command that names a script launcher (.cmd/.bat/.ps1) as an opaque alias, so the operator's own wrapper runs as typed. A string check on the configured command; on every other OS such names do not occur and the check never matches. No Windows tool is invoked. |
 | `src/session/resume_argv.rs` | `ReplayRefusal::fmt` | `launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \` | 1 | fallback_correct — Display text of ReplayRefusal::MsysPath (qontinui-runner#3707 review A5). On Windows a persisted absolute MSYS --add-dir (/c/work/lib) is refused instead of being typed into a PowerShell pane that cannot resolve it; the refusal falls back to the default resume (resumePlanFor -> kind: default with this reason logged), so the session still resumes, without that one flag. Nothing here assumes a developer box: it names the shell the pane runs and refuses rather than guesses. |
 | `src/session/tracking_health.rs` | `const WORK_CHILD_IMAGES` | `"powershell",` | 1 | fallback_correct — Process-IMAGE names compared against a session's direct children on every OS, never launched or required: a pwsh/powershell direct child (a shell a tool runs under) counts as WORK. On a box without PowerShell nothing matches, and the rest of child_signals_work decides as before. |
 | `src/session/tracking_health.rs` | `const WORK_CHILD_IMAGES` | `"pwsh",` | 1 | fallback_correct — Process-IMAGE names compared against a session's direct children on every OS, never launched or required: a pwsh/powershell direct child (a shell a tool runs under) counts as WORK. On a box without PowerShell nothing matches, and the rest of child_signals_work decides as before. |

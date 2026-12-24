@@ -2225,7 +2225,7 @@ pub(crate) fn spawn_resumed_pane(
     // `claude --permission-mode bypassPermissions [--model m] --resume <id>`
     // plus the `--settings <hook file>` pair below.
     let launch_cfg =
-        crate::claude_session::launch_spec::LaunchConfig::from_settings(Some(spec.config_dir));
+        crate::session::launch_spec::LaunchConfig::from_settings(Some(spec.config_dir));
     let prompt_carrier =
         crate::session::spawn_prompt::resolve_system_prompt_carrier(None, spec.policy_tenant);
     // A migrated GATE continuation keeps its Stop-armed carrier.
@@ -2375,12 +2375,12 @@ fn resume_respawn_argv(
     claude_bin: &str,
     claude_session_id: &str,
     model: Option<String>,
-    launch_cfg: &crate::claude_session::launch_spec::LaunchConfig,
+    launch_cfg: &crate::session::launch_spec::LaunchConfig,
     extra_required: Vec<String>,
 ) -> Vec<String> {
-    crate::claude_session::launch_spec::render_argv(
-        &crate::claude_session::launch_spec::LaunchSpec {
-            permission: crate::claude_session::launch_spec::PermissionMode::BypassPermissions,
+    crate::session::launch_spec::render_argv(
+        &crate::session::launch_spec::LaunchSpec {
+            permission: crate::session::launch_spec::PermissionMode::BypassPermissions,
             resume_id: Some(claude_session_id.to_string()),
             model,
             extra_required,
@@ -4284,7 +4284,7 @@ mod tests {
     /// cap slot is kept. Wiring the evidence from the argv fails this.
     #[test]
     fn an_operator_settings_flag_is_not_hook_delivery() {
-        let cfg = crate::claude_session::launch_spec::LaunchConfig {
+        let cfg = crate::session::launch_spec::LaunchConfig {
             default_template: Some("claude --settings /operator/own.json".to_string()),
             ..Default::default()
         };
@@ -4346,7 +4346,7 @@ mod tests {
             bin,
             "7b4a9fb4-5526-4ab0-b89e-f13b6316874a",
             Some("claude-opus-5".to_string()),
-            &crate::claude_session::launch_spec::LaunchConfig::default(),
+            &crate::session::launch_spec::LaunchConfig::default(),
             vec!["--settings".to_string(), "hooks.json".to_string()],
         );
         assert_eq!(

@@ -192,7 +192,7 @@ pub fn inclusive_subtree_pids(root_pid: u32, snapshot: &ProcessSnapshot) -> Vec<
 ///   - `-r <uuid>`  (claude's short `--resume`)
 ///
 /// The resume forms matter because a resumed session's argv carries ONLY
-/// `--resume` — `claude_session::launch_spec::render_argv` drops `--session-id`
+/// `--resume` — `session::launch_spec::render_argv` drops `--session-id`
 /// when a resume id is present. Reading them here is the SAME class of evidence
 /// as reading `--session-id`: this is the live anchor process's own argv, which
 /// names the id that process is demonstrably running under, so the resulting
@@ -203,7 +203,7 @@ pub fn inclusive_subtree_pids(root_pid: u32, snapshot: &ProcessSnapshot) -> Vec<
 ///
 /// PRECEDENCE: `--resume` beats `--session-id`, mirroring
 /// `launch_spec::render_argv` step 3 ("resume takes precedence over
-/// session-id", `claude_session/launch_spec.rs:225-235`) — the resume id is the
+/// session-id", `compose_flags` in `session/launch_spec.rs`) — the resume id is the
 /// one the process actually runs under.
 ///
 /// FORK: `--resume X --fork-session` names the PARENT, while the process runs a

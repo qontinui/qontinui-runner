@@ -127,7 +127,7 @@ pub(crate) enum CliPin {
 
 impl CliPin {
     /// The `(session_id, resume_id)` fields of a
-    /// [`crate::claude_session::launch_spec::LaunchSpec`] — exactly one is
+    /// [`crate::session::launch_spec::LaunchSpec`] — exactly one is
     /// `Some`.
     pub(crate) fn into_spec_ids(self) -> (Option<String>, Option<String>) {
         match self {
@@ -182,10 +182,10 @@ pub(crate) fn stream_json_launch_spec(
     pin: CliPin,
     model_override: Option<&str>,
     extra_required: Vec<String>,
-) -> crate::claude_session::launch_spec::LaunchSpec {
+) -> crate::session::launch_spec::LaunchSpec {
     let (session_id, resume_id) = pin.into_spec_ids();
-    crate::claude_session::launch_spec::LaunchSpec {
-        permission: crate::claude_session::launch_spec::PermissionMode::BypassPermissions,
+    crate::session::launch_spec::LaunchSpec {
+        permission: crate::session::launch_spec::PermissionMode::BypassPermissions,
         session_id,
         resume_id,
         model: model_override.map(str::to_string),
@@ -704,9 +704,9 @@ fn run_claude_session_inline(
         resolve_inline_config_dir(&ai.claude_cli, session_ctx.as_ref())?
     };
     let launch_cfg =
-        crate::claude_session::launch_spec::LaunchConfig::from_settings(config_dir.as_deref());
+        crate::session::launch_spec::LaunchConfig::from_settings(config_dir.as_deref());
     let (program, cli_args) =
-        crate::claude_session::launch_spec::render_program_and_argv(&spec, &launch_cfg);
+        crate::session::launch_spec::render_program_and_argv(&spec, &launch_cfg);
 
     // DERIVE the workspace-trust pre-accept for `working_dir` before the child
     // starts. Untrusted here does not prompt (non-interactive child) -- it
@@ -3109,7 +3109,7 @@ mod cli_session_pin_tests {
     //! session id in argv. The argv is rendered through the real launch seam
     //! and asserted as literal tokens.
     use super::{cli_session_pin, stream_json_launch_spec, CliPin, CliSessionContext};
-    use crate::claude_session::launch_spec::{render_argv, LaunchConfig};
+    use crate::session::launch_spec::{render_argv, LaunchConfig};
 
     /// The argv a stream-json spawn renders for `ctx`, through the same two
     /// functions both seams call: `cli_session_pin` and

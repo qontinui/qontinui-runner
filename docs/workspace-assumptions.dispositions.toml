@@ -1166,3 +1166,13 @@ note = "Strips a Windows launcher suffix (.exe/.cmd/.bat/.ps1) off a program nam
 reviewed = [
     "for suffix in [\".exe\", \".cmd\", \".bat\", \".ps1\"] {",
 ]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/session/launch_spec.rs"
+symbol = "is_command_of"
+disposition = "fallback_correct"
+note = "Keeps an account command that names a script launcher (.cmd/.bat/.ps1) as an opaque alias, so the operator's own wrapper runs as typed. A string check on the configured command; on every other OS such names do not occur and the check never matches. No Windows tool is invoked."
+reviewed = [
+    "if [\".cmd\", \".bat\", \".ps1\"].iter().any(|x| lower.ends_with(x)) {",
+]
