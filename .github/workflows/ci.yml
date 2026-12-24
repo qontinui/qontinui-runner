@@ -3312,7 +3312,7 @@ jobs:
   # 193 x 1.5 = 289.5 s would give 5 min, and one more is added because the
   # real length of those six is unknown.
   #
-  # Both were raised again on 2026-12-24. Across 36 build steps from the ~26 h
+  # Both were raised again on 2026-12-24. Across 36 build steps from the ~23 h
   # before it, 34 passed in 65-280 s and two were stopped by the 6 min bound at
   # 372-373 s (jobs of #3804 and #3805; #3804 passed in 118 s when re-run), so
   # that bound sat on the tail too. Build: 373 x 1.5 = 559.5 s, rounded up to
