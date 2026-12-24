@@ -129,6 +129,12 @@ pub struct ProcessSnapshot {
     /// Populated on Linux only. Empty elsewhere, and absent for a pid whose
     /// `stat` did not parse — UNKNOWN, as for `creation_filetimes`.
     pub start_ticks: HashMap<u32, u64>,
+    /// Pids PROVEN to be Claude Code's own search helper (`claude.exe` run as
+    /// `rg --ant-search-server`): part of a session, never a `claude` of its
+    /// own and never work ([`super::search_helper`]). Filled only for the
+    /// provider's own in-process reads on Windows; empty means nothing was
+    /// proven, so a helper then counts as a `claude`.
+    pub search_helpers: std::collections::HashSet<u32>,
 }
 
 /// Skew tolerance (millis) for the PID-reuse creation-time vs the reference
@@ -149,6 +155,7 @@ impl Default for ProcessSnapshot {
             exe_paths: HashMap::new(),
             creation_filetimes: HashMap::new(),
             start_ticks: HashMap::new(),
+            search_helpers: Default::default(),
         }
     }
 }
@@ -373,9 +380,10 @@ pub(crate) fn may_be_js_runtime_claude(pid: u32, snapshot: &ProcessSnapshot) -> 
 /// lives on disk, so the exclusion keys on the exe's directory (never on
 /// tree-shape heuristics like parent-is-also-claude, which miscount legitimate
 /// nested claude launches). Fail-open: a pid with no resolved exe path counts
-/// as real.
+/// as real. Claude Code's own search helper has the image too, and is excluded
+/// only when proven ([`ProcessSnapshot::search_helpers`]).
 pub(crate) fn is_countable_claude(pid: u32, snapshot: &ProcessSnapshot) -> bool {
-    if !is_claude_image(snapshot.names.get(&pid)) {
+    if !is_claude_image(snapshot.names.get(&pid)) || snapshot.search_helpers.contains(&pid) {
         return false;
     }
     match snapshot.exe_paths.get(&pid) {

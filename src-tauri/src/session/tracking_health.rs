@@ -561,7 +561,8 @@ pub const SESSION_START_CHILD_WINDOW_S: i64 = 60;
 /// A shell is work HERE because this reads one process's image alone. The one
 /// shell that is NOT work — `cmd.exe` wrapping a stdio MCP server, which is how
 /// Claude Code launches EVERY stdio MCP server on Windows
-/// (`cmd /d /s /c "…python3.exe …coord-mcp-shim.py …"`, finding `a1e753fd`) —
+/// (`cmd /d /s /c "…python3.exe …coord-mcp-shim.py …"`, finding `a1e753fd`; since
+/// 2.1.353 `cmd /d /e:on /v:off /s /c "…"`) —
 /// is recognised only from the wrapper's own children, over the snapshot, by
 /// [`is_mcp_server_shell_wrapper`]; every census reads a `claude`'s children
 /// through [`child_signals_work_in`], which applies both.
@@ -630,7 +631,8 @@ impl LiveClaudeProcess {
 }
 
 /// The shell image Claude Code wraps a stdio MCP server in: on Windows it
-/// launches every stdio server as `cmd /d /s /c "<command> <args>"`.
+/// launches every stdio server as `cmd /d /s /c "<command> <args>"` (since 2.1.353
+/// `cmd /d /e:on /v:off /s /c "…"`).
 ///
 /// Deliberately `cmd` alone, not `sh`/`bash`: Claude Code's Bash tool runs
 /// commands (and `run_in_background` jobs) under `bash`/`sh` — Git Bash on
@@ -741,14 +743,17 @@ pub fn is_mcp_server_shell_wrapper(kid: u32, parent: u32, snapshot: &ProcessSnap
 
 /// Does `kid`, a direct child of the `claude` `parent`, count as WORK, read
 /// over one snapshot? [`child_signals_work`] on its own image and times, except
-/// that a [`is_mcp_server_shell_wrapper`] is infrastructure. The ONE predicate
+/// that a [`is_mcp_server_shell_wrapper`] and Claude Code's proven search
+/// helper ([`ProcessSnapshot::search_helpers`]) are infrastructure. The ONE predicate
 /// every census and stray pass reads a `claude`'s children through.
 pub fn child_signals_work_in(kid: u32, parent: u32, snapshot: &ProcessSnapshot) -> bool {
-    child_signals_work(
-        snapshot.names.get(&kid).map(String::as_str),
-        snapshot.creation_times.get(&kid).copied(),
-        snapshot.creation_times.get(&parent).copied(),
-    ) && !is_mcp_server_shell_wrapper(kid, parent, snapshot)
+    !snapshot.search_helpers.contains(&kid)
+        && child_signals_work(
+            snapshot.names.get(&kid).map(String::as_str),
+            snapshot.creation_times.get(&kid).copied(),
+            snapshot.creation_times.get(&parent).copied(),
+        )
+        && !is_mcp_server_shell_wrapper(kid, parent, snapshot)
 }
 
 /// `pid`'s direct children that [`child_signals_work_in`] counts, over one snapshot.
@@ -3160,6 +3165,60 @@ mod tests {
             .find(|p| p.pid == 40)
             .expect("claude 40 is in the census");
         assert_eq!(row.has_live_children, Some(false));
+    }
+
+    /// Plan `2026-12-21-claude-search-helper-and-new-cmd-wrapper-read-as-session-work`
+    /// Phase 5: a session whose only extra child is Claude Code's proven search
+    /// helper is ONE process with no live children. Unproven, the same tree is
+    /// two processes and work, as before.
+    #[test]
+    fn a_proven_search_helper_is_neither_a_claude_nor_work() {
+        let now_s = chrono::Utc::now().timestamp();
+        let born = now_s - 3_600;
+        let mut snap = snap_with(
+            &[(1, &[40]), (40, &[41])],
+            &[(40, born), (41, born + 1)],
+            &[(40, "claude.exe"), (41, "claude.exe")],
+        );
+        let census = |snap: &ProcessSnapshot, plane: usize| {
+            let (mut agent, mut ai) = (HashSet::new(), HashSet::new());
+            if plane == 0 {
+                agent.insert(40u32)
+            } else {
+                ai.insert(40u32)
+            };
+            let report = evaluate(
+                &PaneLook::image_only(snap),
+                1,
+                &[],
+                &HashMap::new(),
+                &agent,
+                &ai,
+                &HashMap::new(),
+                &HashMap::new(),
+                now_s * 1000,
+                now_s * 1000,
+                &HolderCensus::default(),
+            );
+            let rows = if plane == 0 {
+                report.headless_exempt
+            } else {
+                report.ai_plane
+            };
+            (report.live_claude_total, rows)
+        };
+        for plane in [0, 1] {
+            snap.search_helpers.clear();
+            let (total, rows) = census(&snap, plane);
+            assert_eq!((total, rows.len()), (2, 2), "unproven, plane {plane}");
+            assert!(child_signals_work_in(41, 40, &snap));
+            snap.search_helpers.insert(41);
+            let (total, rows) = census(&snap, plane);
+            assert_eq!((total, rows.len()), (1, 1), "proven, plane {plane}");
+            assert_eq!(rows[0].pid, 40);
+            assert!(!rows[0].nested_under_claude);
+            assert_eq!(rows[0].has_live_children, Some(false));
+        }
     }
 
     /// Phase 7b: everything that is NOT exactly a boot-time wrapper of one

@@ -556,6 +556,24 @@ fn walk_in_process() -> Result<ProcessSnapshot, String> {
     validate_walk(snap, std::process::id())
 }
 
+/// [`walk_in_process`] for the provider's own reads: the walk, then the proof
+/// of which `claude` images are Claude Code's search helper
+/// ([`super::search_helper`]), on the same blocking thread. An unshared read
+/// ([`snapshot_unshared`]) runs the bare walk, so it proves nothing and never
+/// touches the remembered proofs.
+fn walk_and_prove() -> Result<ProcessSnapshot, String> {
+    let mut snap = walk_in_process()?;
+    super::search_helper::prove_in(&mut snap);
+    Ok(snap)
+}
+
+/// `pid`'s creation time and raw command line through ONE handle
+/// ([`platform::creation_and_raw_line`]).
+#[cfg(windows)]
+pub(super) fn creation_and_raw_line(pid: u32) -> Option<(u64, String)> {
+    platform::creation_and_raw_line(pid)
+}
+
 fn validate_walk(mut snap: ProcessSnapshot, self_pid: u32) -> Result<ProcessSnapshot, String> {
     if snap.creation_times.is_empty() {
         return Err("the in-process walk listed no processes".to_string());
@@ -574,7 +592,7 @@ pub(crate) async fn snapshot() -> ProcessSnapshot {
     read_with(
         provider(),
         MEMO_TTL,
-        walk_in_process,
+        walk_and_prove,
         platform::fallback_snapshot,
     )
     .await
@@ -588,7 +606,7 @@ pub(crate) async fn snapshot_fresh() -> ProcessSnapshot {
     read_with(
         provider(),
         Duration::ZERO,
-        walk_in_process,
+        walk_and_prove,
         platform::fallback_snapshot,
     )
     .await
@@ -706,7 +724,7 @@ where
 /// not run from here: a failed walk answers stale, and the caller applies its
 /// own fallback.
 pub(crate) fn snapshot_blocking() -> ProcessSnapshot {
-    match provider().lead_or_join(MEMO_TTL, walk_in_process) {
+    match provider().lead_or_join(MEMO_TTL, walk_and_prove) {
         Ok(snap) => snap,
         Err(flight) => flight.settle(None),
     }
@@ -1109,6 +1127,32 @@ mod platform {
             let created = qontinui_runner_win32::process_tree::creation_time(handle);
             CloseHandle(handle);
             created
+        }
+    }
+
+    /// `pid`'s creation time and RAW command line through ONE
+    /// `PROCESS_QUERY_LIMITED_INFORMATION` handle, so both are facts about the
+    /// same process whatever becomes of the pid. `None` when it cannot be
+    /// opened or either cannot be read.
+    pub(super) fn creation_and_raw_line(pid: u32) -> Option<(u64, String)> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: OpenProcess takes no pointers; a non-null handle carries the
+        // query access both reads require and is closed exactly once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let created = qontinui_runner_win32::process_tree::creation_time(handle);
+            let line = qontinui_runner_win32::process_tree::raw_command_line(handle);
+            CloseHandle(handle);
+            Some((created?, line?))
         }
     }
 

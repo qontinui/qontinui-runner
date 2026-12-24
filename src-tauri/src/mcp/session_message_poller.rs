@@ -4863,6 +4863,12 @@ mod tests {
         snap.names.insert(43, "bash".to_string());
         snap.creation_times.insert(43, 5_000);
         assert_eq!(work_child_of(42, &snap), Ok(true));
+        // Claude Code's search helper has the `claude` image: work until its
+        // command line proves it, and nothing after that.
+        snap.names.insert(43, "claude.exe".to_string());
+        assert_eq!(work_child_of(42, &snap), Ok(true));
+        snap.search_helpers.insert(43);
+        assert_eq!(work_child_of(42, &snap), Ok(false));
         assert!(work_child_of(99, &snap).is_err());
         snap.stale = true;
         assert!(work_child_of(42, &snap).is_err());

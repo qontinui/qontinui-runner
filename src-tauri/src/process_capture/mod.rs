@@ -35,6 +35,7 @@ pub mod primary_proxy;
 pub(crate) mod process;
 pub mod process_table;
 pub mod process_tree;
+mod search_helper;
 pub mod stream_parser;
 pub mod types;
 

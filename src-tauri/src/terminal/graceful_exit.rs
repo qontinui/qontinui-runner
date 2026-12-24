@@ -3159,6 +3159,35 @@ mod tests {
         pids.iter().copied().collect()
     }
 
+    /// A proven search helper is no second `claude`, but it is still a child
+    /// process: only an exemption lets an exit past it. Left behind by a
+    /// session that exited, it does not make the pane read as running `claude`.
+    #[test]
+    fn a_proven_search_helper_is_a_child_but_not_a_claude() {
+        let read = |snap: &ProcessSnapshot| {
+            view_of(probe_from_snapshot(
+                100,
+                snap,
+                &[],
+                &RegistryWitness::naming(&[]),
+            ))
+        };
+        let mut snap = snapshot(&[
+            (100, 1, "bash", 10),
+            (200, 100, "claude.exe", 20),
+            (210, 200, "claude.exe", 21),
+        ]);
+        assert_eq!(read(&snap).subtree_claude.len(), 2, "unproven");
+        snap.search_helpers.insert(210);
+        let view = read(&snap);
+        assert_eq!(view.subtree_claude, vec![id(200, 20)]);
+        assert_eq!(view.top_level_children, 1);
+
+        let mut left = snapshot(&[(100, 1, "bash", 10), (210, 100, "claude.exe", 21)]);
+        left.search_helpers.insert(210);
+        assert!(read(&left).subtree_claude.is_empty());
+    }
+
     #[test]
     fn an_admitted_only_child_is_not_counted_and_is_named() {
         let snap = claude_with_children(&[210]);
@@ -4958,6 +4987,10 @@ mod tests {
                 "session/claude_session_registry.rs",
                 "`may_host_claude` ORs it with `may_be_js_runtime_claude` — a candidate filter, \
                  never a liveness verdict",
+            ),
+            (
+                "process_capture/search_helper.rs",
+                "candidate filter for the search-helper proof, never a liveness verdict",
             ),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
