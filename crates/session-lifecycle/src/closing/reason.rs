@@ -1,0 +1,126 @@
+//! The words for what holds a finished tab open. They leave this computer: the
+//! page, the commands and coord read them, so a word is never renamed.
+
+/// What holds a finished tab open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Reason {
+    /// A command, an agent or a monitor is still running.
+    BackgroundWork,
+    /// A dialog is open.
+    DialogOpen,
+    /// Text stands at the prompt and was not sent.
+    UnsentText,
+    /// A wake-up is ahead.
+    WakeUpPending,
+    /// A person used the tab less than an hour ago.
+    PersonPresent,
+    /// A repeating job is armed.
+    RepeatingSchedule,
+    /// A pushed head has no first CI result yet.
+    FirstCiResult,
+    /// Its own worktree holds work that exists only here.
+    OwnUnsavedWork,
+    /// Its own worktree could not be read. Same word as [`Self::OwnUnsavedWork`],
+    /// but it ends after two hours, so the two are counted apart.
+    OwnWorkUnread,
+    /// It worked on after its finish and did not finish again.
+    FinishTakenBack,
+    /// Neither the status record nor the transcript can be read, or the screen
+    /// cannot.
+    ActivityUnreadable,
+    /// `/exit` could not be typed.
+    ExitRefused,
+    /// `/exit` was typed and Claude Code stayed.
+    ExitStuck,
+    /// Coord cannot be read, or is too old to say what the closer must know.
+    CoordUnreadable,
+    /// Closing is switched off on this computer.
+    ClosingOff(OffBy),
+    /// Closing is paused after a close with work left.
+    ClosingPaused,
+}
+
+/// Who switched closing off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OffBy {
+    /// The saved setting.
+    Setting,
+    /// The computer's own switch, an environment variable.
+    MachineSwitch,
+    /// The settings file cannot be read, so whether closing is wanted is not
+    /// known.
+    SettingsUnreadable,
+}
+
+impl OffBy {
+    pub fn word(self) -> &'static str {
+        match self {
+            OffBy::Setting => "setting",
+            OffBy::MachineSwitch => "machine_switch",
+            OffBy::SettingsUnreadable => "settings_unreadable",
+        }
+    }
+}
+
+impl Reason {
+    pub fn word(self) -> &'static str {
+        match self {
+            Reason::BackgroundWork => "background_work",
+            Reason::DialogOpen => "dialog_open",
+            Reason::UnsentText => "unsent_text",
+            Reason::WakeUpPending => "wake_up_pending",
+            Reason::PersonPresent => "person_present",
+            Reason::RepeatingSchedule => "repeating_schedule",
+            Reason::FirstCiResult => "first_ci_result",
+            Reason::OwnUnsavedWork | Reason::OwnWorkUnread => "own_unsaved_work",
+            Reason::FinishTakenBack => "finish_taken_back",
+            Reason::ActivityUnreadable => "activity_unreadable",
+            Reason::ExitRefused => "exit_refused",
+            Reason::ExitStuck => "exit_stuck",
+            Reason::CoordUnreadable => "coord_unreadable",
+            Reason::ClosingOff(OffBy::Setting) => "closing_off:setting",
+            Reason::ClosingOff(OffBy::MachineSwitch) => "closing_off:machine_switch",
+            Reason::ClosingOff(OffBy::SettingsUnreadable) => "closing_off:settings_unreadable",
+            Reason::ClosingPaused => "closing_paused",
+        }
+    }
+
+    /// The reason a stored word stands for. `None` for a word of another build.
+    pub fn from_word(word: &str) -> Option<Self> {
+        ALL.into_iter().find(|r| r.word() == word)
+    }
+}
+
+/// Every reason. `OwnWorkUnread` comes after the reason whose word it shares, so
+/// a stored `own_unsaved_work` reads as work that is really there.
+const ALL: [Reason; 18] = [
+    Reason::BackgroundWork,
+    Reason::DialogOpen,
+    Reason::UnsentText,
+    Reason::WakeUpPending,
+    Reason::PersonPresent,
+    Reason::RepeatingSchedule,
+    Reason::FirstCiResult,
+    Reason::OwnUnsavedWork,
+    Reason::OwnWorkUnread,
+    Reason::FinishTakenBack,
+    Reason::ActivityUnreadable,
+    Reason::ExitRefused,
+    Reason::ExitStuck,
+    Reason::CoordUnreadable,
+    Reason::ClosingOff(OffBy::Setting),
+    Reason::ClosingOff(OffBy::MachineSwitch),
+    Reason::ClosingOff(OffBy::SettingsUnreadable),
+    Reason::ClosingPaused,
+];
+
+/// The words of `reasons`, each once, in their order.
+pub fn words(reasons: &[Reason]) -> Vec<&'static str> {
+    let mut words = Vec::with_capacity(reasons.len());
+    for word in reasons.iter().map(|r| r.word()) {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words
+}

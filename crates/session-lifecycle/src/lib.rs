@@ -18,6 +18,7 @@
 //! host exists; this kernel carries only I1, I6 and I8 (see [`guard`]).
 
 pub mod classify_child;
+pub mod closing;
 #[cfg(test)]
 mod conformance;
 pub mod decide;
