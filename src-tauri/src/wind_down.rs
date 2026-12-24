@@ -856,8 +856,17 @@ pub struct CustodyView {
     pub reason: Option<&'static str>,
     /// What was found, naming the worktree.
     pub detail: Option<String>,
-    /// When the arm judged it (unix millis).
+    /// When the pass that judged it started, before any of its reads (unix
+    /// millis): anything the session did after this is not covered.
     pub judged_at: i64,
+    /// `true` exactly on a `clean` verdict of a build whose [`custody_gate`]
+    /// admits `clean` only after the session's whole transcript was read for
+    /// the trees it names (rules 5 and 6). An older build serves `clean`
+    /// without this key, whether or not it had that rule, so a reader that closes on the verdict alone
+    /// (`close-finished-sessions.py`, for a session started in no repository)
+    /// can tell a proven `clean` from an unproven one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recorded_trees_read: bool,
     /// How each coord ledger path was resolved: the roots tried and the paths
     /// that exist. Omitted when the pass resolved no ledger path.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -871,6 +880,7 @@ impl CustodyView {
             reason: verdict.reason(),
             detail: verdict.detail(),
             judged_at: judged_at_ms,
+            recorded_trees_read: verdict.is_clean(),
             worktrees: Vec::new(),
         }
     }
@@ -1292,7 +1302,8 @@ pub struct ObligationsView {
     pub detail: Option<String>,
     /// How many verdict-carrying items a `watched` verdict rests on.
     pub items_judged: Option<usize>,
-    /// When the arm judged it (unix millis).
+    /// When the pass that judged it started, before any of its reads (unix
+    /// millis): anything the session did after this is not covered.
     pub judged_at: i64,
 }
 
@@ -2444,6 +2455,25 @@ mod tests {
             serde_json::json!([unknown]),
         ));
         assert_eq!(v.reason(), Some("item_unknown"));
+    }
+
+    /// Only a `clean` view says the recorded trees were read; any other
+    /// omits the key, as a build older than the rule does.
+    #[test]
+    fn only_a_clean_custody_view_says_the_recorded_trees_were_read() {
+        let clean =
+            serde_json::to_value(CustodyView::from_verdict(&CustodyVerdict::Clean, 9)).unwrap();
+        assert_eq!(clean["verdict"], "clean");
+        assert_eq!(clean["recordedTreesRead"], true);
+        for verdict in [
+            CustodyVerdict::Unknown(CustodyUnknown::NoSessionDir),
+            CustodyVerdict::Dirty(CustodyDirty::SharedCheckout {
+                path: "/w/repo".to_string(),
+            }),
+        ] {
+            let view = serde_json::to_value(CustodyView::from_verdict(&verdict, 9)).unwrap();
+            assert!(view.get("recordedTreesRead").is_none(), "{view}");
+        }
     }
 
     /// (c) An unreadable read is UNKNOWN — a timeout, a 503, a decode failure
