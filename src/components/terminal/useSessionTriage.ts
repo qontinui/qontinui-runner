@@ -23,6 +23,7 @@ import {
   type OrgBulkAction,
 } from "./sessionBulkActions";
 import { readyToClose, readyToCloseBanner } from "./sessionReadyToClose";
+import { personActsNow } from "./spawnSource";
 import { isInjectedSession } from "./syntheticTabs";
 import type { CloseRequest } from "./useSessionPanelOrg";
 import type { UnifiedSession, UseSessionManagerReturn } from "./useSessionManager";
@@ -150,13 +151,14 @@ export function useSessionTriage({
   const resume = useCallback(
     () =>
       runBatch("Resuming", "Resumed", async (items) => {
+        const startedByPerson = personActsNow();
         const results = await bulkResumeItems(items, {
           resume: async (item) => {
             const row = selectedRows.find((r) => r.sessionId === item.sessionId);
             // Through the click gate, NON-interactively: a row the gate's own
             // fresh liveness read finds live or unknown is skipped, never
             // forked and never a dialog per row.
-            return row ? resumeSession(row, { interactive: false }) : null;
+            return row ? resumeSession(row, { interactive: false, startedByPerson }) : null;
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         });

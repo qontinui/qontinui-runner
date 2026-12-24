@@ -622,7 +622,13 @@ describe("handlers — the shapes that recurred across nine rounds", () => {
     expect(o.ledger).toEqual([
       [
         "ctx.spawnAi",
-        [1, "/cfg/gmail", "fix the --tenant handling", "2299aaaa-0000-4000-8000-000000000001"],
+        [
+          1,
+          "/cfg/gmail",
+          "fix the --tenant handling",
+          "2299aaaa-0000-4000-8000-000000000001",
+          { startedByPerson: null },
+        ],
       ],
     ]);
   });
@@ -630,7 +636,9 @@ describe("handlers — the shapes that recurred across nine rounds", () => {
   it("a QUOTED flag spelling is prompt text, not syntax", async () => {
     const o = await runOne('/spawn-ai 1 gmail "--tenant"');
     expect(o.verdict).toBe("ok");
-    expect(o.ledger).toEqual([["ctx.spawnAi", [1, "/cfg/gmail", "--tenant", undefined]]]);
+    expect(o.ledger).toEqual([
+      ["ctx.spawnAi", [1, "/cfg/gmail", "--tenant", undefined, { startedByPerson: null }]],
+    ]);
   });
 
   it("`--tenant <v>` does not steal the account field", async () => {

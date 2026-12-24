@@ -25,7 +25,7 @@ export interface UseStateTransitionEffectsParams {
   stateEntryTimeRef: React.MutableRefObject<Record<string, number>>;
   stateTimeAccumRef: React.MutableRefObject<Record<SessionState, number>>;
   setFocusedZone: (z: number) => void;
-  handleRestartInZone: (zoneIdx: number) => void;
+  handleRestartInZone: (zoneIdx: number, startedByPerson?: boolean) => void;
   addHistoryEvent: (type: string, session: string, zone?: number, color?: string) => void;
   /**
    * Tabs whose session the operator muted (`sessionMute.ts`). Their
@@ -102,7 +102,7 @@ export function useStateTransitionEffects(
     () => instanceStorage.getItem("zone-auto-restart") === "true",
   );
   const [autoRestartCount, setAutoRestartCount] = useState(0);
-  const handleRestartInZoneRef = useRef<(zoneIdx: number) => void>(() => {});
+  const handleRestartInZoneRef = useRef(handleRestartInZone);
   useEffect(() => {
     handleRestartInZoneRef.current = handleRestartInZone;
   });
@@ -245,7 +245,7 @@ export function useStateTransitionEffects(
       setPendingRestarts((prev) => ({ ...prev, [zoneIdx]: restartAt }));
 
       const timer = setTimeout(() => {
-        handleRestartInZoneRef.current(zoneIdx);
+        handleRestartInZoneRef.current(zoneIdx, false);
         setAutoRestartCount((c) => c + 1);
         addHistoryEvent("Auto-restarted", title, zoneIdx, "#7dcfff");
         setPendingRestarts((prev) => {

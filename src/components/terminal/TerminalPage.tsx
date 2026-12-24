@@ -101,6 +101,8 @@ import { useTerminalInitialization, runVerifiedResume } from "./useTerminalIniti
 import { ResumeFailedBanner } from "./ResumeFailedBanner";
 import { RemoteRestoreBanner } from "./RemoteRestoreBanner";
 import { useZoneActions } from "./useZoneActions";
+import { personActsNow, personBehind, type SpawnSource } from "./spawnSource";
+import { useTerminalInFront } from "./terminalInFront";
 import { writeWhenReady as writeWhenReadyHelper } from "./writeWhenReady";
 import { setTerminalSessions, type TerminalSessionEntry } from "@/lib/terminal-sessions-registry";
 import { UIBridgeComponentScope } from "@qontinui/ui-bridge";
@@ -255,6 +257,8 @@ function TerminalPageInner({
   // Result-card surface — the ResultCardProvider wraps TerminalPageInner
   // (see line ~71). `/metrics` + `/history` slash actions pop a card here.
   const { showCard } = useResultCard();
+
+  useTerminalInFront();
 
   // Per-page / per-terminal window detach actions (pop-out-page UI Bridge action).
   const { popOutPage } = useTerminalWindowActions();
@@ -1377,6 +1381,7 @@ function TerminalPageInner({
   };
 
   const handleQuickLaunch = async (count: number, autoCommand?: string): Promise<string[]> => {
+    const startedByPerson = personActsNow();
     growForLaunch(count);
     const title = autoCommand ? autoCommand.slice(0, 20) : undefined;
     // Plain shells have no `--tenant` grammar (F3 is `/spawn-ai` only), so
@@ -1384,7 +1389,9 @@ function TerminalPageInner({
     const spawnTenant = resolveTenantForSpawn();
     const createdTabIds: string[] = [];
     for (let i = 0; i < count; i++) {
-      const tabId = await createAndAssignTerminal(title, undefined, spawnTenant);
+      const tabId = await createAndAssignTerminal(title, undefined, spawnTenant, {
+        startedByPerson,
+      });
       if (tabId) createdTabIds.push(tabId);
     }
     if (autoCommand && createdTabIds.length > 0) {
@@ -1403,10 +1410,15 @@ function TerminalPageInner({
     /**
      * Session Manager "New session in group": the working dir to spawn in,
      * and a callback with each launched tab's pinned Claude session id (the
-     * key the group files it under).
+     * key the group files it under). `startedByPerson` is for a caller that
+     * has waited for something since it was asked.
      */
-    placement?: { workingDir?: string; onPinned?: (claudeSessionId: string) => void },
+    options?: Pick<SpawnSource, "startedByPerson"> & {
+      workingDir?: string;
+      onPinned?: (claudeSessionId: string) => void;
+    },
   ): Promise<string[]> => {
+    const startedByPerson = personBehind(options);
     growForLaunch(count);
     const spawnTenant = resolveTenantForSpawn(tenantId);
 
@@ -1416,7 +1428,9 @@ function TerminalPageInner({
     const label = customCmd ?? dirName.match(/^\.claude-(.+)$/)?.[1] ?? "claude";
     const createdTabIds: string[] = [];
     for (let i = 0; i < count; i++) {
-      const tabId = await createAndAssignTerminal(label, placement?.workingDir, spawnTenant);
+      const tabId = await createAndAssignTerminal(label, options?.workingDir, spawnTenant, {
+        startedByPerson,
+      });
       if (tabId) createdTabIds.push(tabId);
     }
     // Tabs that actually received a launch command. A build failure disposes
@@ -1452,7 +1466,7 @@ function TerminalPageInner({
           updateTab(tabId, { claudeSessionId: pinnedSessionId, claudeConfigDir: configDir });
           rememberSessionId(tabId, pinnedSessionId, configDir);
           recordSessionOpen(tabId, pinnedSessionId, configDir, "authoritative");
-          placement?.onPinned?.(pinnedSessionId);
+          options?.onPinned?.(pinnedSessionId);
         } else {
           // Custom launch command (an alias that may drop the runner's
           // `--session-id` pin) — the id is unknown up front, so fall back to
@@ -1519,7 +1533,10 @@ function TerminalPageInner({
   // weekly capacity is closest to expiring — among accounts under their
   // projected pace, the one furthest through its 7-day window, since unused
   // capacity does not roll over past the reset (`compareByUsageHeadroom`).
-  const spawnWithPromptText = async (text: string): Promise<void> => {
+  const spawnWithPromptText = async (
+    text: string,
+    options?: Pick<SpawnSource, "startedByPerson">,
+  ): Promise<void> => {
     const configDir = [...spawnAccounts].sort(compareByUsageHeadroom)[0]?.config_dir;
     if (!configDir) {
       workflowGen.setNotification({
@@ -1528,7 +1545,7 @@ function TerminalPageInner({
       });
       return;
     }
-    await handleLaunchAiSession(1, configDir, text);
+    await handleLaunchAiSession(1, configDir, text, undefined, options);
   };
 
   // Prefill (NO trailing \r — the operator reviews before submitting).
@@ -1571,7 +1588,9 @@ function TerminalPageInner({
       const seed = planSeedPrompt(hint);
       if (!seed) return;
       markSeedConsumed(seed.id);
-      void spawnSeedRef.current(seed.prompt);
+      // The click was on another tab, maybe in another window: it cannot be
+      // read here any more.
+      void spawnSeedRef.current(seed.prompt, { startedByPerson: null });
     };
     consume(getActiveProjectHint());
     return subscribeActiveProject(consume);

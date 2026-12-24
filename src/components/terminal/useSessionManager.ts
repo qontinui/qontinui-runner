@@ -75,6 +75,7 @@ import {
   type TerminalCloseOutcome,
 } from "./sessionClose";
 import type { ResumeOutcome } from "./resumeGate";
+import type { ResumeSessionOptions } from "./useShellIntegration";
 import { useRecentlyClosed, type UseRecentlyClosedResult } from "./useRecentlyClosed";
 
 export type { SessionGroupBy } from "./sessionGrouping";
@@ -353,7 +354,7 @@ export interface UseSessionManagerParams {
    */
   onResumeSession: (
     session: TranscriptSession,
-    opts?: { interactive?: boolean },
+    opts?: ResumeSessionOptions,
   ) => Promise<ResumeOutcome>;
   onSelectSession: (sessionId: string) => void;
   /**
@@ -450,7 +451,7 @@ export interface UseSessionManagerReturn {
    */
   resumeSession: (
     session: UnifiedSession,
-    opts?: { interactive?: boolean },
+    opts?: ResumeSessionOptions,
   ) => Promise<ResumeOutcome | null>;
   viewTranscript: (session: UnifiedSession) => void;
   /**
@@ -1275,10 +1276,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
   }, [refreshDigests, refreshSessionInfo]);
 
   const resumeSession = useCallback(
-    async (
-      session: UnifiedSession,
-      opts?: { interactive?: boolean },
-    ): Promise<ResumeOutcome | null> => {
+    async (session: UnifiedSession, opts?: ResumeSessionOptions): Promise<ResumeOutcome | null> => {
       // A tab-sourced row has no transcript to resume — it IS the live tab.
       if (session.source !== "transcript") return null;
       // F1 inertness: a debug-injected fake has no real transcript on disk —

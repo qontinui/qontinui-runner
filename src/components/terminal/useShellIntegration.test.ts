@@ -290,6 +290,55 @@ describe("useShellIntegration handleResumeSession — the click gate", () => {
   });
 });
 
+describe("useShellIntegration — who started the resumed tab", () => {
+  /** The webview forgets a click after a few seconds. */
+  function personActs(isActive: boolean) {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64", userActivation: { isActive } });
+  }
+  const startedByPerson = (newTab: ReturnType<typeof vi.fn>) =>
+    newTab.mock.calls.map(([, , , source]) => source?.startedByPerson);
+
+  it("is the person who clicked, though the read before the resume outlasts the click", async () => {
+    registry([]);
+    const newTab = vi.fn(async () => null);
+    const { hook } = useShellIntegrationWith(newTab);
+    personActs(true);
+    const outcome = hook.handleResumeSession(transcript("maxim"));
+    personActs(false);
+    await outcome;
+    expect(startedByPerson(newTab)).toEqual([true]);
+  });
+
+  it("is the person who answers the dialog, though a script opened it", async () => {
+    registry([holder()]);
+    const newTab = vi.fn(async () => null);
+    const { hook } = useShellIntegrationWith(newTab);
+    personActs(false);
+    const resumed = hook.handleResumeSession(transcript("maxim"));
+    await flush();
+    personActs(true);
+    hook.answerResumeGate("resume-anyway");
+    await resumed;
+    personActs(false);
+    const forked = hook.handleResumeSession(transcript("other", OTHER_ID));
+    await flush();
+    await forked;
+    expect(startedByPerson(newTab)).toEqual([true, false]);
+  });
+
+  it("is the person who asked for many at once, at the last of them too", async () => {
+    registry([]);
+    const newTab = vi.fn(async () => null);
+    const { hook } = useShellIntegrationWith(newTab);
+    personActs(false);
+    await hook.handleResumeSession(transcript("maxim"), {
+      interactive: false,
+      startedByPerson: true,
+    });
+    expect(startedByPerson(newTab)).toEqual([true]);
+  });
+});
+
 describe("useShellIntegration handleResumeSession — two quick clicks (review M3)", () => {
   it("two concurrent clicks on one FREE conversation create exactly one tab", async () => {
     // Both clicks would read the registry as free: the new claude has not

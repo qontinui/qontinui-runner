@@ -449,6 +449,8 @@ export interface ClickResumeOptions {
   interactive?: boolean;
   /** The conversation's name from the caller (the transcript's `--resume` name). */
   conversationName?: string | null;
+  /** From a bulk caller, whose click is long past at this row (`spawnSource.ts`). */
+  startedByPerson?: boolean | null;
 }
 
 /**

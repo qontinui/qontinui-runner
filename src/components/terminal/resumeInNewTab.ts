@@ -23,7 +23,6 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import type { ResourceGuardSource } from "@/lib/resourceGuard";
 import { describeThrown } from "@/lib/utils";
 import { loadDefaultConfigHome, resolveAccountDir, typedConfigDir } from "./defaultConfigHome";
 import { rememberSessionId } from "./lastKnownSessionIds";
@@ -44,6 +43,7 @@ import {
   type OpenRecordTab,
   type SessionOpenArgs,
 } from "./sessionRecordArgs";
+import type { SpawnSource } from "./spawnSource";
 import { buildResumeCmd, decideColdResume, runVerifiedResume } from "./useTerminalInitialization";
 import type { PastSession } from "./usePastSessions";
 import type { TerminalRefsMap } from "./writeWhenReady";
@@ -125,7 +125,7 @@ export interface ResumeInNewTabDeps {
     title?: string,
     workingDir?: string,
     tenantId?: string,
-    spawnSource?: ResourceGuardSource,
+    spawnSource?: SpawnSource,
   ) => Promise<string | null>;
   updateTab: (
     id: string,
@@ -234,7 +234,7 @@ async function resumeAccountDirs(
 export async function resumeInNewTab(
   deps: ResumeInNewTabDeps,
   target: ResumeTarget,
-  spawnSource?: ResourceGuardSource,
+  spawnSource?: SpawnSource,
   options: ResumeInNewTabOptions = {},
 ): Promise<ResumeAttempt> {
   const { claudeSessionId } = target;
@@ -390,7 +390,7 @@ export async function forkInNewTab(
   deps: ResumeInNewTabDeps,
   target: ResumeTarget,
   forkTitle: string,
-  spawnSource?: ResourceGuardSource,
+  spawnSource?: SpawnSource,
 ): Promise<ResumeAttempt> {
   const { claudeSessionId } = target;
   if (!SESSION_ID_RE.test(claudeSessionId)) {

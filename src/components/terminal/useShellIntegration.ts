@@ -3,7 +3,6 @@ import type { ShellIntegrationEvent, ShellPromptMark } from "./shellIntegrationE
 import type { TerminalInstanceHandle } from "./TerminalInstance";
 import type { TranscriptSession } from "./useTranscriptSessions";
 import type { SessionState } from "./useZoneLayout";
-import type { ResourceGuardSource } from "@/lib/resourceGuard";
 import {
   fetchLiveClaudeHolders,
   liveSessionIdSet,
@@ -28,6 +27,7 @@ import {
   type ResumeOutcome,
   type StartResumeMode,
 } from "./resumeGate";
+import { personActsNow, personBehind, type SpawnSource } from "./spawnSource";
 
 /**
  * The prompt-state half of a pane's OSC 633 shell integration
@@ -110,7 +110,7 @@ interface UseShellIntegrationParams {
     title?: string,
     workingDir?: string,
     tenantId?: string,
-    spawnSource?: ResourceGuardSource,
+    spawnSource?: SpawnSource,
   ) => Promise<string | null>;
   setSessionStates: React.Dispatch<React.SetStateAction<Record<string, SessionState>>>;
   terminalRefs: React.MutableRefObject<Map<string, React.RefObject<TerminalInstanceHandle | null>>>;
@@ -163,6 +163,8 @@ export interface ResumeSessionOptions {
    * `skipped-unknown`, and failures are left to the caller's summary.
    */
   interactive?: boolean;
+  /** From a bulk caller, whose click is long past at this row (`spawnSource.ts`). */
+  startedByPerson?: boolean | null;
 }
 
 export interface UseShellIntegrationResult {
@@ -185,7 +187,7 @@ export interface UseShellIntegrationResult {
    * the same in-flight claim as a click (`runClaimedResume`): an id a click or
    * an earlier item is still resuming is refused as `in-flight`.
    */
-  resumeTarget: (target: ResumeTarget, spawnSource?: ResourceGuardSource) => Promise<ResumeAttempt>;
+  resumeTarget: (target: ResumeTarget, spawnSource?: SpawnSource) => Promise<ResumeAttempt>;
   /** The open resume-live dialog, or `null`. Rendered by `ResumeGateHost`. */
   resumeGatePrompt: ResumeGatePrompt | null;
   /** Open the resume-live dialog and resolve with the operator's choice. */
@@ -351,7 +353,7 @@ export function useShellIntegration({
   );
 
   const resumeTarget = useCallback(
-    (target: ResumeTarget, spawnSource?: ResourceGuardSource): Promise<ResumeAttempt> =>
+    (target: ResumeTarget, spawnSource?: SpawnSource): Promise<ResumeAttempt> =>
       runClaimedResume(target, () => resumeInNewTab(newTabDeps(), target, spawnSource)),
     [newTabDeps],
   );
@@ -362,14 +364,19 @@ export function useShellIntegration({
    * "Resume anyway"), or a fork into a new conversation.
    */
   const startResume = useCallback(
-    (target: ResumeTarget, mode: StartResumeMode): Promise<ResumeAttempt> =>
+    (
+      target: ResumeTarget,
+      mode: StartResumeMode,
+      spawnSource: SpawnSource,
+    ): Promise<ResumeAttempt> =>
       mode.fork
         ? forkInNewTab(
             newTabDeps(),
             target,
             mode.forkTitle ?? forkTabTitle(null, target.claudeSessionId),
+            spawnSource,
           )
-        : resumeInNewTab(newTabDeps(), target, undefined, { allowLive: mode.allowLive }),
+        : resumeInNewTab(newTabDeps(), target, spawnSource, { allowLive: mode.allowLive }),
     [newTabDeps],
   );
 
@@ -417,6 +424,7 @@ export function useShellIntegration({
       opts: ClickResumeOptions = {},
       beforeStart?: () => void,
     ): Promise<ResumeOutcome> => {
+      const asked = personBehind(opts);
       // A non-interactive (bulk) caller reports failures in its own summary.
       const say = opts.interactive === false ? undefined : notify;
       return runClickResume(
@@ -424,7 +432,8 @@ export function useShellIntegration({
           readLive: readLiveSessions ?? fetchLiveClaudeHolders,
           start: (t, mode) => {
             beforeStart?.();
-            return startResume(t, mode);
+            // Or somebody has just answered the dialog in between.
+            return startResume(t, mode, { startedByPerson: asked || personActsNow() });
           },
           ask: askResumeGate,
           onFailed: (attempt, t) => {
@@ -470,7 +479,7 @@ export function useShellIntegration({
           // The transcript was found under `config_dir`, so that IS the account.
           configDir: session.config_dir || undefined,
         },
-        { interactive: opts.interactive, conversationName: session.resume_name },
+        { ...opts, conversationName: session.resume_name },
         () => {
           // Close the transcript panel so the new terminal is visible — only
           // once a tab is actually being opened, so a cancelled dialog leaves

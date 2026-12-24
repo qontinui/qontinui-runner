@@ -16,6 +16,7 @@ import type { TerminalTab } from "./useTerminalManager";
 import { instanceStorage } from "@/lib/instance-storage";
 import { useTerminalSession, useZoneMetadata, useUIStateCx } from "./contexts";
 import { useHotField } from "./useTerminalHotStore";
+import { personActsNow } from "./spawnSource";
 import { SpawnTenantPicker } from "./SpawnTenantPicker";
 import { tabsForIds } from "./useZoneLayout";
 import { readAutoTrimEnabled, writeAutoTrimEnabled } from "./zoneAutoTrim";
@@ -776,6 +777,7 @@ export const ZoneControlPanel = React.memo(function ZoneControlPanel({
   );
   const onLoadWorkspace = useCallback(
     async (workspace: SavedWorkspace) => {
+      const startedByPerson = personActsNow();
       if (workspace.layoutId !== zoneLayout.layoutId) {
         zoneLayout.setLayoutId(workspace.layoutId, { source: "operator" });
       }
@@ -785,6 +787,7 @@ export const ZoneControlPanel = React.memo(function ZoneControlPanel({
         const spawnSource = {
           label: "workspace load",
           queued: workspace.sessions.length - index,
+          startedByPerson,
         };
         if (session.zoneIndex < 0) {
           await createTerminal(session.title, session.workingDir, undefined, spawnSource);

@@ -27,7 +27,8 @@
 import { useCallback, useEffect } from "react";
 
 import { useTerminalSession } from "./contexts/TerminalSessionContext";
-import { loadProfilesFromDb, saveActiveProfileToDb, type ZoneProfile } from "./zoneProfileStorage";
+import type { ApplyZoneProfile } from "./useApplyZoneProfile";
+import { loadProfilesFromDb, saveActiveProfileToDb } from "./zoneProfileStorage";
 
 /** Window event a non-terminal surface dispatches to request a restore. */
 export const RESTORE_ZONE_PROFILE_EVENT = "terminal-restore-zone-profile";
@@ -96,9 +97,7 @@ export function cancelZoneProfileRestore(): void {
  * has since deleted, and that must degrade to "nothing to restore", not to a
  * failed activation — the same tolerance the dangling-page-id path has.
  */
-export function useZoneProfileRestore(
-  applyProfile: (profile: ZoneProfile) => Promise<void>,
-): RestoreProfileByName {
+export function useZoneProfileRestore(applyProfile: ApplyZoneProfile): RestoreProfileByName {
   const { pageId } = useTerminalSession();
 
   const restoreProfileByName = useCallback<RestoreProfileByName>(
@@ -109,7 +108,8 @@ export function useZoneProfileRestore(
       const profiles = await loadProfilesFromDb(targetPage);
       const profile = profiles[name];
       if (!profile) return false;
-      await applyProfile(profile);
+      // Somebody activated a project, maybe in another window and a while ago.
+      await applyProfile(profile, null);
       // Mirror the picker: a loaded profile becomes the page's active one, so
       // a later boot auto-applies it and the picker's chip shows the name.
       await saveActiveProfileToDb(name, targetPage);
