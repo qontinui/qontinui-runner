@@ -130,6 +130,12 @@ vi.mock("@tauri-apps/api/window", () => ({
 import { ToastProvider } from "@/contexts/ToastContext";
 import { useTerminalInitialization } from "./useTerminalInitialization";
 import { useTerminalManager } from "./useTerminalManager";
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { setCliProfiles, type ServedCliProfile } from "./providerAdapter";
+
+// The runner's served CLI profiles, primed as the restore path primes them: with
+// none loaded every record restores terminal-only and nothing is relaunched.
+setCliProfiles(served as ServedCliProfile[]);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
