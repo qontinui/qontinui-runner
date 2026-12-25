@@ -97,6 +97,14 @@ test("(f) depth-2 type arguments: liveRelayRead<Array<T>>", () => {
   assert.deepEqual(wrapperActions(src), ["getX"]);
 });
 
+test("relayCommandNamingTab is read like relayCommand, plain or with type arguments", () => {
+  const src = [
+    "return relayCommandNamingTab('summarizeDiff', request, ctxOpts(context));",
+    "return relayCommandNamingTab<Foo<Bar>>('getSemanticDiff', {}, ctxOpts(context));",
+  ].join("\n");
+  assert.deepEqual([...extractWrapperActions(src)].sort(), ["getSemanticDiff", "summarizeDiff"]);
+});
+
 test("(f) depth-3 type arguments: relayCommand<Record<string, Foo<Bar>>>", () => {
   const src = "return relayCommand<Record<string, Foo<Bar>>>('getY');";
   assert.deepEqual(wrapperActions(src), ["getY"]);

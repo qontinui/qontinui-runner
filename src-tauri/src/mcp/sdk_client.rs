@@ -5232,6 +5232,50 @@ async fn handle_design_tokens_drift(
     }
 }
 
+/// POST /ui-bridge/sdk/design/compare — Compare a target page with a reference, per dimension
+async fn handle_design_compare(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "compareDesigns",
+        ws_payload,
+        Method::POST,
+        "/design/compare",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
+/// POST /ui-bridge/sdk/design/style-fingerprint — Per-component style vector, and distance with `against`
+async fn handle_design_style_fingerprint(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "styleFingerprint",
+        ws_payload,
+        Method::POST,
+        "/design/style-fingerprint",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
 /// POST /ui-bridge/sdk/design/style-guide/load — Load a style guide
 async fn handle_design_load_style_guide(
     State(state): State<Arc<ApiState>>,
@@ -8034,6 +8078,26 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route(
             "/ui-bridge/sdk/design/tokens/drift",
             post(handle_design_tokens_drift),
+        )
+        .route(
+            "/ui-bridge/sdk/design/compare",
+            post(handle_design_compare)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::mcp::ui_bridge::vision_routes::limit_untrusted_vision_body,
+                )),
+        )
+        .route(
+            "/ui-bridge/sdk/design/style-fingerprint",
+            post(handle_design_style_fingerprint)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::mcp::ui_bridge::vision_routes::limit_untrusted_vision_body,
+                )),
         )
         .route(
             "/ui-bridge/sdk/design/style-guide/load",
