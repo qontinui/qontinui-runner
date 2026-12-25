@@ -453,7 +453,7 @@ pub fn facts_for_session(
 }
 
 // ---------------------------------------------------------------------------
-// The unbalanced enqueue (lifecycle plan Phase 81)
+// Queued input (lifecycle plan Phase 81)
 // ---------------------------------------------------------------------------
 
 /// Is input QUEUED for the session and not yet taken? Plan
@@ -462,35 +462,25 @@ pub fn facts_for_session(
 /// on the next turn boundary, so a paste on top of it is a second, racing
 /// prompt.
 ///
-/// **A stricter, unbalanced subset of the lifecycle kernel's rule**, kept
-/// separate until the kernel's transcript distiller lands:
-/// `session_lifecycle::evaluate::transcript` (`RecordKind::Queue { id,
-/// dequeue }`) reads a queued notice as an `enqueue` at or after the live
-/// process's start that no dequeue OF THE SAME ID has balanced. This reader
-/// sees no id on the raw line and balances nothing: an enqueue since the start
-/// is a queued notice, and any other queue operation is UNKNOWN. The kernel
-/// takes distilled records and has no reader of the raw transcript line, which
-/// is why this one exists.
+/// **Balanced by count, not by id.** The lifecycle kernel's rule
+/// (`session_lifecycle::evaluate::transcript`, `RecordKind::Queue`) pairs a
+/// notice with the dequeue OF THE SAME ID. The raw line carries no id on an
+/// `enqueue` or a `dequeue`, so this reader counts: input is queued when the
+/// records at or after `since_ms` hold more enqueues than takes.
 ///
-/// **Accepted liveness cost.** Nothing returns this to `Ok(false)` within the
-/// process's life: once anything is enqueued after the start, the answer is
-/// `Ok(true)` (the CLI wrote nothing when it took the input) or `Err` (it
-/// wrote some other operation), so a single queued prompt shuts the paste arm
-/// for that pane until `claude` restarts. That is the fail-closed direction —
-/// the message stays pending and surfaced — and it lasts only until a fixture
-/// measures the balancing operation.
+/// **What is measured** (E-PT1, Claude Code 2.1.332 on Linux and 2.1.357 on
+/// Windows). Every record is one `enqueue`, one `dequeue` (the input became the
+/// next turn) or one `remove` (it was absorbed into the running turn), and one
+/// record moves one input. So, over the records at or after `since_ms`:
+/// - more enqueues than takes is a queued notice — `Ok(true)`;
+/// - as many takes as enqueues, or no record, is `Ok(false)`;
+/// - a take with nothing queued before it is UNKNOWN — `Err`: some enqueue was
+///   not seen;
+/// - any other operation (`popAll`, or one the CLI adds later) is UNKNOWN —
+///   `Err`: how many inputs it takes is not measured.
 ///
-/// **What is measured, and what is not.** The only `queue-operation` shape in
-/// any fixture in this repo is `{"type":"queue-operation","operation":
-/// "enqueue","timestamp":…,"sessionId":…,"content":…}` (the limit-stop
-/// fixtures under `terminal/fixtures/limit_stop/`). It carries no id. So:
-/// - an `enqueue` at or after `since_ms` with no other queue record after the
-///   start is a queued notice — `Ok(true)`;
-/// - ANY other queue operation at or after `since_ms` (a dequeue, or whatever
-///   the CLI writes to take input off the queue) is unmeasured: how it
-///   balances an id-less enqueue is not known, so it is UNKNOWN — `Err`;
-/// - no queue record at or after `since_ms` is `Ok(false)`. A record older
-///   than the start belongs to an earlier process (the kernel's rule too).
+/// A record older than the start belongs to an earlier process (the kernel's
+/// rule too).
 ///
 /// `Err` is UNKNOWN, and the caller must refuse on it — also when a line of
 /// the tail is not a dated record ([`unread_lines`]), so a queue record
@@ -512,7 +502,8 @@ pub fn queued_input_outstanding(
         ));
     }
     let mut floor: Option<i64> = None;
-    let mut enqueued = false;
+    // Enqueues minus takes.
+    let mut queued = 0i64;
     for line in tail.lines() {
         // Only a blank line or a window's partial first line fails to parse
         // here: `unread_lines` refused every other one.
@@ -532,13 +523,23 @@ pub fn queued_input_outstanding(
             continue;
         }
         match e.get("operation").and_then(Value::as_str) {
-            Some("enqueue") => enqueued = true,
+            Some("enqueue") => queued += 1,
+            Some("dequeue" | "remove") => queued -= 1,
             other => {
                 return Err(format!(
                     "a queue-operation record since the process start carries an operation no \
                      fixture measures ({other:?}), so whether input is still queued is unknown"
                 ))
             }
+        }
+        // Checked at every record: a take whose enqueue was not seen, then a
+        // new enqueue, would otherwise net to "nothing queued".
+        if queued < 0 {
+            return Err(
+                "a queue-operation record since the process start takes input that no enqueue \
+                 since then queued, so an enqueue was not seen"
+                    .to_string(),
+            );
         }
     }
     if !whole_file && floor.is_none_or(|f| f > since_ms) {
@@ -548,7 +549,7 @@ pub fn queued_input_outstanding(
                 .to_string(),
         );
     }
-    Ok(enqueued)
+    Ok(queued > 0)
 }
 
 /// [`queued_input_outstanding`] over the transcript at `path`: the last
@@ -1017,7 +1018,7 @@ mod tests {
         assert!(newest_copy(only).unwrap().is_some());
     }
 
-    // ---- the unbalanced enqueue (Phase 81) ----------------------------------
+    // ---- queued input (Phase 81) --------------------------------------------
 
     fn queue_op(op: &str, sec: i64) -> String {
         serde_json::json!({"type": "queue-operation", "operation": op, "timestamp": at(sec)})
@@ -1049,11 +1050,51 @@ mod tests {
         );
     }
 
-    /// No fixture measures how input leaves the queue, so any other queue
-    /// operation since the start is UNKNOWN — never read as balancing.
+    /// The two measured takes each balance ONE enqueue, in the shapes Claude
+    /// Code writes them (E-PT1 on Windows, content dropped).
+    #[test]
+    fn a_dequeue_or_a_remove_takes_one_queued_input() {
+        let dequeue = queue_op("dequeue", 30);
+        let remove = serde_json::json!({
+            "type": "queue-operation", "operation": "remove", "timestamp": at(30),
+            "sessionId": "s", "content": "x", "reason": "absorbed_mid_turn",
+            "commandUuid": "c", "deliveryId": "d",
+        })
+        .to_string();
+        let answer = |lines: &[String]| queued_input_outstanding(&lines.join("\n"), true, t(10));
+        for take in [&dequeue, &remove] {
+            let taken = [queue_op("enqueue", 20), take.clone()];
+            assert_eq!(answer(&taken), Ok(false), "{take}");
+            // Two queued, one taken: one is still waiting.
+            let one_left = [
+                queue_op("enqueue", 20),
+                queue_op("enqueue", 21),
+                take.clone(),
+            ];
+            assert_eq!(answer(&one_left), Ok(true), "{take}");
+            // Taken, then queued again.
+            let again = [
+                queue_op("enqueue", 20),
+                take.clone(),
+                queue_op("enqueue", 40),
+            ];
+            assert_eq!(answer(&again), Ok(true), "{take}");
+            // A take with no enqueue: something was not seen.
+            assert!(answer(std::slice::from_ref(take)).is_err(), "{take}");
+            // ... which a later enqueue does not hide.
+            let hidden = [take.clone(), queue_op("enqueue", 40)];
+            assert!(answer(&hidden).is_err(), "{take}");
+            // An earlier process's enqueue does not balance this one's take.
+            let earlier = [queue_op("enqueue", 5), take.clone()];
+            assert!(answer(&earlier).is_err(), "{take}");
+        }
+    }
+
+    /// How many inputs any other operation takes is not measured, so one since
+    /// the start is UNKNOWN — never read as balancing.
     #[test]
     fn an_unmeasured_queue_operation_since_the_start_is_unknown() {
-        for op in ["dequeue", "remove", "popAll", "splice"] {
+        for op in ["popAll", "splice"] {
             let lines = [queue_op("enqueue", 20), queue_op(op, 30)];
             assert!(
                 queued_input_outstanding(&lines.join("\n"), true, t(10)).is_err(),

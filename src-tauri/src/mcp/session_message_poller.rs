@@ -1107,9 +1107,8 @@ enum GateMiss {
     /// Countdown: the session's transcript could not be found or read where
     /// the decision is made. Counted as `pty_never_idle`.
     CountdownUnknown,
-    /// Queued notice: a `queue-operation` `enqueue` at or after the process
-    /// start, with no other queue record since — Claude Code will submit that
-    /// input itself (the lifecycle kernel's rule; see
+    /// Queued notice: more `queue-operation` enqueues than takes at or after
+    /// the process start — Claude Code will submit that input itself (see
     /// `transcript_facts::queued_input_outstanding`). Counted as
     /// `pty_never_idle`.
     QueuedNotice,
