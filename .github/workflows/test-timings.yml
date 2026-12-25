@@ -5,8 +5,9 @@
 #
 # WHAT IT IS: a `workflow_dispatch`-only measurement. It builds the test
 # binaries the way ci.yml's `test` job build half does (same toolchain, same
-# siblings, same packages, same system deps, same env, the same restored
-# cache), then runs them under `cargo nextest run --profile timings`
+# siblings, same packages, same system deps, the same restored cache, and the
+# same env except ci.yml's hosted windows job count and codegen units; see
+# `Build Rust tests` below), then runs them under `cargo nextest run --profile timings`
 # (.config/nextest.toml), which writes a JUnit report with one wall time per
 # test. It uploads the JUnit and prints the top 50 tests by wall time, with
 # which of them live in files that call `env_lock(` (src-tauri/src/ambient.rs).
