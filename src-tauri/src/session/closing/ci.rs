@@ -6,8 +6,8 @@
 //! result yet, and every pull request whose head could not be read. The tab
 //! waits for those, for two hours at most, and one that comes back red takes the
 //! finish back. Coord may hear of a push a little after the session finished, so
-//! for five minutes more are added. A head that was red already is not noted: the session finished
-//! knowing it.
+//! for five minutes more are added, also one that is red by then. A red one the
+//! session was told of when it finished does not count: it finished knowing it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -22,8 +22,7 @@ use crate::auth::TenantScope;
 /// Coord builds this answer from many reads and gives itself 25 seconds.
 const LIMIT: Duration = Duration::from_secs(30);
 const AGAIN: Ms = 90 * SECOND;
-/// A first look later than this may find a head red that was not when the
-/// session finished.
+/// After this, coord has heard of every push made before the finish.
 const LATE: Ms = 5 * MINUTE;
 
 /// Coord's list of the pull requests of a session, or why there is none.
@@ -101,7 +100,8 @@ fn judge(
     late: bool,
 ) -> (FirstResult, Option<Vec<Head>>) {
     let open = now.iter().filter(|p| p.open);
-    // Whether a head that is red at its first look was so at the finish already.
+    // Red, nobody carries the repair, and the session was not told so when it
+    // finished.
     let came_since = |p: &PullRequest| {
         let named = format!("{} ", p.name);
         p.owed.contains(&Owed::Repair) && !open_then.iter().any(|open| open.contains(&named))
@@ -111,8 +111,15 @@ fn judge(
         for p in open {
             match p.checks {
                 Checks::Running | Checks::Unread => still.push(noted(p)),
-                Checks::Red if late && came_since(p) => red.push(noted(p)),
-                Checks::Red | Checks::Passed => {}
+                Checks::Red if !came_since(p) => {}
+                Checks::Red if late => red.push(noted(p)),
+                // What was open when somebody else marked it finished may not
+                // be known yet. The next look decides.
+                Checks::Red => still.push(Head {
+                    pull_request: p.name.clone(),
+                    sha: String::new(),
+                }),
+                Checks::Passed => {}
             }
         }
         return outcome(still, red);
@@ -133,10 +140,15 @@ fn judge(
         }
     }
     if !late {
-        let is_noted = |p: &PullRequest| still.iter().any(|head| head.pull_request == p.name);
-        let new = open.filter(|p| matches!(p.checks, Checks::Running | Checks::Unread));
-        let new: Vec<Head> = new.filter(|p| !is_noted(p)).map(noted).collect();
-        still.extend(new);
+        let is_in =
+            |heads: &[Head], p: &PullRequest| heads.iter().any(|h| h.pull_request == p.name);
+        for p in open {
+            match p.checks {
+                Checks::Running | Checks::Unread if !is_in(&still, p) => still.push(noted(p)),
+                Checks::Red if came_since(p) && !is_in(&red, p) => red.push(noted(p)),
+                _ => {}
+            }
+        }
     }
     outcome(still, red)
 }
@@ -356,22 +368,26 @@ mod tests {
     }
 
     #[test]
-    fn red_at_a_late_first_look_is_compared_with_what_was_open() {
+    fn red_at_the_first_look_is_compared_with_what_was_open() {
         let nothing = (FirstResult::Nothing, Some(vec![]));
         let red = (FirstResult::Red, Some(vec![head("o/a#1", "aa")]));
         let now = [to_repair("o/a#1", "aa")];
-        let first = |open: &[&str], late| {
+        let first = |open: &[&str]| {
             let open: Vec<String> = open.iter().map(|o| o.to_string()).collect();
-            super::judge(None, &now, &open, late)
+            // In time, the look after the first one says it.
+            let (_, noted) = super::judge(None, &now, &open, false);
+            let in_time = super::judge(noted.as_deref(), &now, &open, false);
+            assert_eq!(in_time, super::judge(None, &now, &open, true));
+            in_time
         };
         let said = "your pull request o/a#1 has failed a check";
         let of_another = "your pull request o/a#12 has failed a check";
-        assert_eq!(first(&[], false), nothing);
-        assert_eq!(first(&[], true), red);
-        assert_eq!(first(&[of_another], true), red);
+        assert_eq!(first(&[]), red);
+        assert_eq!(judge(None, &now).0, FirstResult::Waiting);
+        assert_eq!(first(&[of_another]), red);
         // The session finished knowing it. So a red result that took a finish
         // back does not do so again after the next one.
-        assert_eq!(first(&[said], true), nothing);
+        assert_eq!(first(&[said]), nothing);
         // A gate carries the repair.
         let carried = [pr("o/a#1", "aa", Checks::Red)];
         assert_eq!(super::judge(None, &carried, &[], true), nothing);
@@ -416,6 +432,22 @@ mod tests {
         let late = |waits_for: &[Head]| super::judge(Some(waits_for), &new, &[], true);
         assert_eq!(late(&[]), (FirstResult::Nothing, Some(vec![])));
         assert_eq!(late(&noted), waits);
+    }
+
+    #[test]
+    fn what_coord_first_shows_red_within_five_minutes_counts_as_well() {
+        let new = [to_repair("o/a#1", "bb")];
+        let red = (FirstResult::Red, Some(vec![head("o/a#1", "bb")]));
+        assert_eq!(judge(Some(&[]), &new), red);
+        // Coord knew only the head before the last push.
+        assert_eq!(judge(Some(&[head("o/a#1", "aa")]), &new), red);
+        // It is not named twice.
+        assert_eq!(judge(Some(&[head("o/a#1", "bb")]), &new), red);
+        // One the session finished knowing does not count, nor a later one.
+        let nothing = (FirstResult::Nothing, Some(vec![]));
+        let said = ["your pull request o/a#1 has failed a check".to_string()];
+        assert_eq!(super::judge(Some(&[]), &new, &said, false), nothing);
+        assert_eq!(super::judge(Some(&[]), &new, &[], true), nothing);
     }
 
     #[test]
