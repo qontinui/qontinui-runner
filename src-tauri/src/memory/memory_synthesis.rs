@@ -281,13 +281,13 @@ pub enum PollOutcome {
 }
 
 /// The tenants to poll for. Production reads the device's recorded bindings.
-type TenantsProvider = Box<dyn Fn() -> Vec<Uuid> + Send + Sync>;
+type TenantsProvider = Arc<dyn Fn() -> Vec<Uuid> + Send + Sync>;
 /// One tenant's consent gate (`None` = the default scope), with the reason when
 /// it is closed.
-type TenantGate = Box<dyn Fn(Option<Uuid>) -> TranscriptGate + Send + Sync>;
+type TenantGate = Arc<dyn Fn(Option<Uuid>) -> TranscriptGate + Send + Sync>;
 /// One tenant's device JWT (`None` = the default slot). `None` back means there
 /// is no credential for THAT tenant; it never answers with another's.
-type TenantBearer = Box<dyn Fn(Option<&Uuid>) -> Option<String> + Send + Sync>;
+type TenantBearer = Arc<dyn Fn(Option<&Uuid>) -> Option<String> + Send + Sync>;
 
 /// How a tick ended for one tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +408,9 @@ pub struct MemoryJobPoller {
     /// forever — three temp runners were diagnosed for hours on exactly that
     /// silence.
     warned: Mutex<HashSet<(Option<Uuid>, u8)>>,
+    /// How many closed-gate warnings were logged.
+    #[cfg(test)]
+    warnings: std::sync::atomic::AtomicUsize,
     /// Where each tick is recorded for `/health`.
     health: Arc<PollerState>,
 }
@@ -440,9 +443,9 @@ impl MemoryJobPoller {
     /// the local embedding service.
     pub fn new() -> Self {
         let mut poller = Self::for_tenants(
-            Box::new(bound_tenants),
-            Box::new(crate::egress::transcript_sync_gate_for),
-            Box::new(crate::auth::device_bearer_for),
+            Arc::new(bound_tenants),
+            Arc::new(crate::egress::transcript_sync_gate_for),
+            Arc::new(crate::auth::device_bearer_for),
             Arc::new(warm_synthesize),
         );
         poller.health = Arc::clone(&POLLER_STATE);
@@ -464,6 +467,8 @@ impl MemoryJobPoller {
             synthesizer,
             embedder: EmbeddingClient::new(),
             warned: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            warnings: std::sync::atomic::AtomicUsize::new(0),
             health: Arc::new(PollerState::default()),
         }
     }
@@ -476,23 +481,23 @@ impl MemoryJobPoller {
         synthesizer: Synthesizer,
     ) -> Self {
         Self::for_tenants(
-            Box::new(Vec::new),
-            Box::new(move |_| {
+            Arc::new(Vec::new),
+            Arc::new(move |_| {
                 if gate() {
                     TranscriptGate::Open
                 } else {
                     TranscriptGate::UserConsentOff
                 }
             }),
-            Box::new(move |_| bearer()),
+            Arc::new(move |_| bearer()),
             synthesizer,
         )
     }
 
-    /// How many (tenant, gate) pairs have warned.
+    /// How many closed-gate warnings were logged.
     #[cfg(test)]
     fn warnings(&self) -> usize {
-        self.warned.lock().unwrap().len()
+        self.warnings.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Point the poller at a specific embedding service (tests aim this at a
@@ -505,8 +510,16 @@ impl MemoryJobPoller {
 
     /// Who this tick polls for: each bound tenant, or the default scope when no
     /// binding is recorded.
-    fn scopes(&self) -> Vec<Option<Uuid>> {
-        let tenants = (self.tenants)();
+    ///
+    /// The bindings are read from disk, so this runs on the blocking pool.
+    async fn scopes(&self) -> Vec<Option<Uuid>> {
+        let read = Arc::clone(&self.tenants);
+        let tenants = spawn_blocking_tracked(move || read())
+            .await
+            .unwrap_or_else(|e| {
+                warn!("memory_jobs: reading this device's bound tenants failed: {e}");
+                Vec::new()
+            });
         if tenants.is_empty() {
             vec![None]
         } else {
@@ -517,14 +530,32 @@ impl MemoryJobPoller {
     /// Read the consent gates without polling: is any tenant's open? The
     /// startup log line uses this so `job poller started` can say whether the
     /// poller can act at all — `started` on its own is not evidence it works.
-    pub(crate) fn consent_open(&self) -> bool {
-        self.scopes().into_iter().any(|t| (self.gate)(t).is_open())
+    pub(crate) async fn consent_open(&self) -> bool {
+        let scopes = self.scopes().await;
+        let gate = Arc::clone(&self.gate);
+        spawn_blocking_tracked(move || scopes.into_iter().any(|t| gate(t).is_open()))
+            .await
+            .unwrap_or(false)
     }
 
     /// The bearer to claim with for `tenant`, or the closed gate that stops us.
-    fn admit(&self, tenant: Option<Uuid>) -> Result<String, PollOutcome> {
-        let bearer = (self.bearer)(tenant.as_ref());
-        let closed = match ((self.gate)(tenant), bearer) {
+    ///
+    /// The gate reads settings and the bearer reads secure storage, so both run
+    /// on the blocking pool.
+    async fn admit(&self, tenant: Option<Uuid>) -> Result<String, PollOutcome> {
+        let (gate, bearer) = (Arc::clone(&self.gate), Arc::clone(&self.bearer));
+        let read = spawn_blocking_tracked(move || (gate(tenant), bearer(tenant.as_ref()))).await;
+        let read = match read {
+            Ok(read) => read,
+            Err(e) => {
+                warn!(
+                    ?tenant,
+                    "memory_jobs: reading this tenant's gate and credential failed: {e}"
+                );
+                return Err(PollOutcome::Retry(format!("credential_read: {e}")));
+            }
+        };
+        let closed = match read {
             (TranscriptGate::Open, Some(bearer)) => return Ok(bearer),
             (TranscriptGate::UserConsentOff, _) => PollOutcome::ConsentOff,
             // Without a credential coord is never asked for this tenant's
@@ -539,6 +570,9 @@ impl MemoryJobPoller {
             .unwrap_or_else(PoisonError::into_inner)
             .insert((tenant, outcome_code(&closed)));
         if first_time {
+            #[cfg(test)]
+            self.warnings
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tenant = tenant.map_or_else(|| "default".to_string(), |t| t.to_string());
             match closed {
                 PollOutcome::ConsentOff => warn!(
@@ -586,17 +620,16 @@ impl MemoryJobPoller {
     }
 
     async fn run_tick(&self, client: &reqwest::Client, base: &str) -> TickReport {
-        let mut lanes: Vec<Lane> = self
-            .scopes()
-            .into_iter()
-            .map(|tenant| Lane {
+        let mut lanes: Vec<Lane> = Vec::new();
+        for tenant in self.scopes().await {
+            lanes.push(Lane {
                 tenant,
                 processed: 0,
                 left_synthesis: false,
                 unembedded: None,
-                ended: self.admit(tenant).err(),
-            })
-            .collect();
+                ended: self.admit(tenant).await.err(),
+            });
+        }
 
         // Claiming takes a lease, so prove this machine can embed first: a job
         // claimed here and then dropped waits out the lease before a machine
@@ -619,7 +652,7 @@ impl MemoryJobPoller {
                 }
                 // Read again before every claim: a long drain must notice that
                 // consent was withdrawn, and pick up a refreshed JWT.
-                let bearer = match self.admit(lane.tenant) {
+                let bearer = match self.admit(lane.tenant).await {
                     Ok(bearer) => bearer,
                     Err(closed) => {
                         lane.ended = Some(closed);
@@ -1282,7 +1315,7 @@ async fn run_poll_loop(poller: Arc<MemoryJobPoller>) {
     // Say whether the poller can ACT, not just that it exists. `job poller
     // started` on its own is actively misleading when the consent gate is
     // closed.
-    let consent_open = poller.consent_open();
+    let consent_open = poller.consent_open().await;
     info!(
         kinds = ?CLAIM_KINDS,
         consent = consent_open,
@@ -1505,8 +1538,7 @@ mod tests {
 
     /// Plan `2026-07-22-memory-job-poller-consent-gate-is-silent`, Acceptance
     /// bullet 4: the consent branch must WARN, and warn exactly once across N
-    /// calls — the silence, not the default, was the bug. The warning is behind
-    /// the insert into `warned`, so one entry is one warning.
+    /// calls — the silence, not the default, was the bug.
     #[tokio::test(flavor = "multi_thread")]
     async fn consent_gate_off_warns_exactly_once_across_many_polls() {
         let (base, rec) = spawn_fake_jobs_web(vec![synth_job("j1", &["a"])]).await;
@@ -1625,15 +1657,16 @@ mod tests {
     async fn poller_health_names_the_tenant_switch_when_it_closed_the_gate() {
         use crate::egress::{test_support::pin, Flow, Level};
         let _pin = pin(Flow::TranscriptSync, Level::Off);
+        // Read here: the pin holds on this thread, and a tick reads its gates on
+        // the blocking pool.
+        let gate = crate::egress::transcript_gate_with(
+            crate::egress::permit_for(Flow::TranscriptSync, None).allowed,
+            || true,
+        );
         let p = MemoryJobPoller::for_tenants(
-            Box::new(Vec::new),
-            Box::new(|tenant| {
-                crate::egress::transcript_gate_with(
-                    crate::egress::permit_for(Flow::TranscriptSync, tenant).allowed,
-                    || true,
-                )
-            }),
-            Box::new(|_| Some("test.jwt".to_string())),
+            Arc::new(Vec::new),
+            Arc::new(move |_| gate),
+            Arc::new(|_| Some("test.jwt".to_string())),
             ok_synth(),
         );
         p.poll_once(&reqwest::Client::new(), "http://127.0.0.1:9")
@@ -2193,9 +2226,9 @@ mod tests {
         async fn bound_poller(tenants: &[Uuid], synth: Synthesizer) -> MemoryJobPoller {
             let tenants = tenants.to_vec();
             MemoryJobPoller::for_tenants(
-                Box::new(move || tenants.clone()),
-                Box::new(|_| TranscriptGate::Open),
-                Box::new(|tenant| Some(jwt(tenant.expect("a bound tenant is always named")))),
+                Arc::new(move || tenants.clone()),
+                Arc::new(|_| TranscriptGate::Open),
+                Arc::new(|tenant| Some(jwt(tenant.expect("a bound tenant is always named")))),
                 synth,
             )
             .with_embedder(EmbeddingClient::with_url(&spawn_fake_embedder().await))
@@ -2240,10 +2273,10 @@ mod tests {
             )
             .await;
             let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
-            p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_B).map(jwt));
+            p.bearer = Arc::new(|tenant| tenant.filter(|t| **t != TENANT_B).map(jwt));
             // What production answers for a tenant whose switch coord could not be
             // asked about.
-            p.gate = Box::new(|tenant| {
+            p.gate = Arc::new(|tenant| {
                 if tenant == Some(TENANT_B) {
                     TranscriptGate::TenantSwitchOff
                 } else {
@@ -2272,7 +2305,7 @@ mod tests {
             )
             .await;
             let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
-            p.gate = Box::new(|tenant| {
+            p.gate = Arc::new(|tenant| {
                 if tenant == Some(TENANT_B) {
                     TranscriptGate::TenantSwitchOff
                 } else {
@@ -2311,7 +2344,7 @@ mod tests {
         async fn no_recorded_binding_polls_once_with_the_default_credential() {
             let (base, web) = spawn_tenant_web(TenantWeb::default()).await;
             let mut p = bound_poller(&[], ok_synth()).await;
-            p.bearer = Box::new(|tenant| tenant.is_none().then(|| "default.jwt".to_string()));
+            p.bearer = Arc::new(|tenant| tenant.is_none().then(|| "default.jwt".to_string()));
             let report = p.poll_once(&reqwest::Client::new(), &base).await;
 
             assert_eq!(report.outcome, PollOutcome::Idle);
@@ -2341,7 +2374,7 @@ mod tests {
             web.broken.insert(jwt(&TENANT_B));
             let (base, _web) = spawn_tenant_web(web).await;
             let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
-            p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
+            p.bearer = Arc::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
             let report = p.poll_once(&reqwest::Client::new(), &base).await;
 
             let health = p.health.render();
@@ -2382,7 +2415,7 @@ mod tests {
             web.broken.insert(jwt(&TENANT_B));
             let (base, web) = spawn_tenant_web(web).await;
             let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
-            p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
+            p.bearer = Arc::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
             let client = reqwest::Client::new();
 
             let report = p.poll_once(&client, &base).await;

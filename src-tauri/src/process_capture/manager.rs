@@ -688,16 +688,10 @@ impl ProcessCaptureManager {
                 entries.len()
             );
 
-            let mut health_ports: Vec<u16> = Vec::new();
-
-            for (id, health_port) in &entries {
-                if let Err(e) = self.start_process(id).await {
-                    error!("Failed to auto-start process '{}': {}", id, e);
-                }
-                if let Some(port) = health_port {
-                    health_ports.push(*port);
-                }
-            }
+            let health_ports = start_group(&entries, health::is_port_in_use, |id| async move {
+                self.start_process(&id).await
+            })
+            .await;
 
             // Wait for health ports before starting next group (skip for last group)
             if group_idx + 1 < total_groups && !health_ports.is_empty() {
@@ -2367,6 +2361,41 @@ pub(crate) fn should_adopt_instead_of_kill(port_in_use: bool, adoption_enabled: 
     port_in_use && adoption_enabled
 }
 
+/// Start one auto-start group's services in order, and return the health ports
+/// to wait for. A service whose port owner is left alone is skipped.
+async fn start_group<F>(
+    entries: &[(String, Option<u16>)],
+    in_use: impl Fn(u16) -> bool,
+    start: impl Fn(String) -> F,
+) -> Vec<u16>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let mut health_ports = Vec::new();
+    for (id, health_port) in entries {
+        if leaves_port_owner_alone(*health_port, &in_use) {
+            info!("Not auto-starting '{id}': its port already has an embedding service");
+            continue;
+        }
+        if let Err(e) = start(id.clone()).await {
+            error!("Failed to auto-start process '{id}': {e}");
+        }
+        health_ports.extend(*health_port);
+    }
+    health_ports
+}
+
+/// Whether a boot leaves the owner of a service's port running and skips its
+/// own copy.
+///
+/// Only for the embedding port. `start_process` frees a busy port by killing
+/// its owner outside dev mode. An embedding server someone else started serves
+/// this runner just as well, and its replacement may fail to start, which would
+/// leave the machine with none.
+fn leaves_port_owner_alone(health_port: Option<u16>, in_use: impl Fn(u16) -> bool) -> bool {
+    health_port.is_some_and(|port| port == crate::dev_services::EMBEDDING_PORT && in_use(port))
+}
+
 // ============================================================================
 // Health-based auto-restart: pure decision helper
 // (plan `2026-07-23-runner-managed-process-health-restart`)
@@ -3284,9 +3313,49 @@ mod adoption_settings_tests {
     //! guards. This mirrors the B1 pattern: extract the decision, test it
     //! exhaustively, then thin-layer-test the command guards.
 
-    use super::should_adopt_instead_of_kill;
+    use super::{should_adopt_instead_of_kill, start_group};
     use crate::process_capture::manager::ProcessCaptureManager;
     use crate::process_capture::types::ProcessState;
+
+    /// Which of two embedding entries and a backend a boot starts, when `busy`
+    /// ports already answer. A started service answers on its port at once.
+    async fn auto_started(busy: &[u16]) -> Vec<String> {
+        const EMBEDDING: u16 = crate::dev_services::EMBEDDING_PORT;
+        let entries = [
+            ("backend", 8000),
+            ("embedding", EMBEDDING),
+            ("another embedding", EMBEDDING),
+        ]
+        .map(|(id, port)| (id.to_string(), Some(port)));
+        let answering = std::cell::RefCell::new(busy.to_vec());
+        let started = std::cell::RefCell::new(Vec::new());
+        start_group(
+            &entries,
+            |port| answering.borrow().contains(&port),
+            |id| {
+                let port = if id == "backend" { 8000 } else { EMBEDDING };
+                answering.borrow_mut().push(port);
+                started.borrow_mut().push(id);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
+        started.into_inner()
+    }
+
+    #[tokio::test]
+    async fn a_boot_leaves_a_busy_embedding_port_to_its_owner() {
+        assert_eq!(
+            auto_started(&[]).await,
+            ["backend", "embedding"],
+            "the second entry finds the first one serving"
+        );
+        assert_eq!(
+            auto_started(&[8000, crate::dev_services::EMBEDDING_PORT]).await,
+            ["backend"],
+            "only the embedding port is left to its owner"
+        );
+    }
 
     // ── should_adopt_instead_of_kill exhaustive table ────────────────────────
 

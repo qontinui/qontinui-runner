@@ -1101,33 +1101,39 @@ pub async fn kill_port_process(port: u16) -> bool {
 
 #[cfg(not(windows))]
 pub async fn kill_port_process(port: u16) -> bool {
+    for pid in port_listeners(port) {
+        if pid > 0 && pid != std::process::id() {
+            let mut kill_cmd = crate::process_helpers::no_window("kill");
+            kill_cmd.args(["-9", &pid.to_string()]);
+            // `run_probe_quiet`: `kill -9` exits 1 for a pid that exited
+            // between the `lsof` read and here — the same benign race.
+            let _ = run_probe_quiet(kill_cmd, KILL_TIMEOUT, "process_capture::health: kill -9");
+            return true;
+        }
+    }
+
+    false
+}
+
+/// The processes listening on `port`. A bare `lsof -i :<port>` also lists the
+/// port's clients, and this runner is a client of the services it manages.
+#[cfg(not(windows))]
+fn port_listeners(port: u16) -> Vec<u32> {
     let mut lsof_cmd = crate::process_helpers::no_window("lsof");
-    lsof_cmd.args(["-ti", &format!(":{}", port)]);
-    // `run_probe_quiet`: same as the probe above — `lsof -ti :<port>` exits 1
-    // when nothing owns the port, i.e. when there is nothing to kill.
+    lsof_cmd.args(["-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]);
+    // `run_probe_quiet`: same as the probe above — `lsof` exits 1 when nothing
+    // listens on the port, i.e. when there is nothing to kill.
     let ProbeOutcome::Captured(raw) = run_probe_quiet(
         lsof_cmd,
         TABLE_READ_TIMEOUT,
         "process_capture::health: kill_port_process lsof",
     ) else {
-        return false;
+        return Vec::new();
     };
-
-    let stdout = String::from_utf8_lossy(&raw);
-    for line in stdout.lines() {
-        if let Ok(pid) = line.trim().parse::<u32>() {
-            if pid > 0 {
-                let mut kill_cmd = crate::process_helpers::no_window("kill");
-                kill_cmd.args(["-9", &pid.to_string()]);
-                // `run_probe_quiet`: `kill -9` exits 1 for a pid that exited
-                // between the `lsof` read and here — the same benign race.
-                let _ = run_probe_quiet(kill_cmd, KILL_TIMEOUT, "process_capture::health: kill -9");
-                return true;
-            }
-        }
-    }
-
-    false
+    String::from_utf8_lossy(&raw)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1152,6 +1158,48 @@ mod port_owner_tests {
             assert!(pid > 0, "pid must be positive if returned");
         }
         // Either outcome is acceptable — the function must not panic.
+    }
+
+    /// Killing a port's owner spares this process and the port's clients. The
+    /// client is a child, so a kill that picked it would end the child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_port_process_spares_this_process_and_the_ports_clients() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = crate::process_helpers::no_window("bash")
+            .args([
+                "-c",
+                &format!("exec 3<>/dev/tcp/127.0.0.1/{port}; read -t 30 -u 3"),
+            ])
+            .spawn()
+            .unwrap();
+        let _connected = listener.accept().unwrap();
+
+        // Without `lsof` nothing is ever killed, so there is nothing to prove.
+        let mut version = crate::process_helpers::no_window("lsof");
+        version.arg("-v");
+        if !matches!(
+            run_probe_quiet(version, TABLE_READ_TIMEOUT, "test: lsof -v"),
+            ProbeOutcome::Captured(_)
+        ) {
+            eprintln!("skipped: no lsof on this machine");
+            client.kill().unwrap();
+            client.wait().unwrap();
+            return;
+        }
+        assert_eq!(
+            port_listeners(port),
+            [std::process::id()],
+            "the listener, and not its client"
+        );
+        assert!(!kill_port_process(port).await);
+        assert!(
+            client.try_wait().unwrap().is_none(),
+            "the client was killed"
+        );
+        client.kill().unwrap();
+        client.wait().unwrap();
     }
 
     /// The Windows arm answers from the in-process listener table: a socket
