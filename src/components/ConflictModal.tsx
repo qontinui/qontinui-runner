@@ -28,10 +28,9 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { describeThrown } from "@/lib/utils";
+import { openWebApp } from "@/lib/webApp";
 
 /** Snake-case ClaimKind discriminator on the wire (matches coord). */
 type ClaimKind =
@@ -70,35 +69,11 @@ interface ConflictEvent {
   sessionMetadata?: SessionMetadata | null;
 }
 
-/**
- * Production dashboard origin, used only when the runner cannot resolve one.
- *
- * The real origin comes from the runner's `get_web_frontend_origin` command
- * (`$QONTINUI_WEB_FRONTEND_BASE`, then the Web Integration "web frontend"
- * setting, then derived from the API base), so a dev or staging runner opens
- * its own dashboard rather than production's.
- */
-const FALLBACK_DASHBOARD_BASE_URL = "https://qontinui.io";
-
-async function resolveDashboardBase(): Promise<string> {
-  try {
-    const origin = await invoke<string>("get_web_frontend_origin");
-    const trimmed = origin.trim().replace(/\/+$/, "");
-    return trimmed || FALLBACK_DASHBOARD_BASE_URL;
-  } catch (e) {
-    console.error("ConflictModal: get_web_frontend_origin failed; using production", e);
-    return FALLBACK_DASHBOARD_BASE_URL;
-  }
-}
-
-function dashboardUrlFor(base: string, conflict: ConflictEvent): string {
+function dashboardPathFor(conflict: ConflictEvent): `/${string}` {
   // If we know the session id, open the session-detail panel directly;
   // otherwise drop to the list and let the operator find it.
   const sessionId = conflict.sessionMetadata?.session_id;
-  if (sessionId) {
-    return `${base}/sessions/${encodeURIComponent(sessionId)}`;
-  }
-  return `${base}/sessions`;
+  return sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : "/sessions";
 }
 
 export function ConflictModal() {
@@ -135,7 +110,7 @@ export function ConflictModal() {
     setOpening(true);
     setOpenError(null);
     try {
-      await openUrl(dashboardUrlFor(await resolveDashboardBase(), conflict));
+      await openWebApp(dashboardPathFor(conflict));
       // Auto-dismiss once we hand off to the dashboard.
       setConflict(null);
     } catch (e) {
