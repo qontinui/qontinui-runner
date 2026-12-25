@@ -140,21 +140,30 @@ pub struct Grid {
     shell_command: ShellCommand,
     /// `P;CommandMarks=1` was read and its prompt (`A`) has not come yet.
     shell_marks_announced: bool,
+    /// The command line (`E`) whose start (`C`) has not come yet.
+    shell_command_line: Option<String>,
 }
 
 /// What a pane's shell says about itself with the OSC 633 marks of the runner's
 /// shell integration: is it waiting for the command it was given, or reading the
 /// console at its own prompt?
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ShellCommand {
     /// No prompt that promises a mark for every command was seen: the pane runs
     /// no such shell, or its integration is off.
     #[default]
     Unknown,
-    /// The shell drew its prompt (`A`) and has started no command since.
+    /// The shell drew its prompt (`A`), or reads its next command line (`B`),
+    /// and has started no command since.
     AtPrompt,
-    /// The shell started a typed command (`C`) and has not come back.
-    Running,
+    /// The shell started a typed command (`C`) and has not come back, as far as
+    /// its marks say.
+    Running {
+        /// The command line as typed (`E`); empty when the shell sent none.
+        line: String,
+        /// When the start was read, epoch millis.
+        started_ms: i64,
+    },
 }
 
 // ---- OSC 9999 agent-status sideband --------------------------------------
@@ -259,6 +268,7 @@ impl Grid {
             agent_status_sideband_seq: 0,
             session_start_sideband: None,
             shell_command: ShellCommand::Unknown,
+            shell_command_line: None,
             shell_marks_announced: false,
         }
     }
@@ -349,7 +359,7 @@ impl Grid {
 
     /// Is the pane's shell waiting for a command, by its own marks?
     pub fn shell_command(&self) -> ShellCommand {
-        self.shell_command
+        self.shell_command.clone()
     }
 
     /// One OSC 633 payload. Only a prompt that announced its marks says
@@ -365,8 +375,26 @@ impl Grid {
                     ShellCommand::Unknown
                 };
             }
-            [b"C", ..] if self.shell_command == ShellCommand::AtPrompt => {
-                self.shell_command = ShellCommand::Running;
+            // The runner's PowerShell hook sends `B` before it reads each line,
+            // so a prompt function somebody replaced still ends a command.
+            [b"B", ..] if matches!(self.shell_command, ShellCommand::Running { .. }) => {
+                self.shell_command = ShellCommand::AtPrompt;
+            }
+            [b"E", line] => {
+                self.shell_command_line = Some(
+                    String::from_utf8_lossy(line)
+                        .replace("\\x3b", ";")
+                        .replace("\\x0a", "\n"),
+                );
+            }
+            [b"C", ..] => {
+                let line = self.shell_command_line.take().unwrap_or_default();
+                if self.shell_command == ShellCommand::AtPrompt {
+                    self.shell_command = ShellCommand::Running {
+                        line,
+                        started_ms: chrono::Utc::now().timestamp_millis(),
+                    };
+                }
             }
             _ => {}
         }
@@ -1837,13 +1865,28 @@ mod tests {
         assert_eq!(grid.shell_command(), ShellCommand::Unknown);
         feed(&mut grid, prompt);
         assert_eq!(grid.shell_command(), ShellCommand::AtPrompt);
-        feed(&mut grid, b"\x1b]633;E;claude\x07\x1b]633;C\x1b\\");
-        assert_eq!(grid.shell_command(), ShellCommand::Running);
+        feed(
+            &mut grid,
+            b"\x1b]633;E;cd x\\x3b\\x0aclaude\x07\x1b]633;C\x1b\\",
+        );
+        let running = grid.shell_command();
+        assert!(
+            matches!(&running, ShellCommand::Running { line, started_ms }
+                if line == "cd x;\nclaude" && *started_ms > 0),
+            "{running:?}"
+        );
         // Output, a title and a screen switch say nothing about the shell.
         feed(&mut grid, b"\x1b]0;Claude Code\x07\x1b[?1049h\x1b[2Jhi");
-        assert_eq!(grid.shell_command(), ShellCommand::Running);
+        assert_eq!(grid.shell_command(), running);
         // `Start-Process -NoNewWindow claude`: the prompt is back.
         feed(&mut grid, prompt);
+        assert_eq!(grid.shell_command(), ShellCommand::AtPrompt);
+        // Somebody replaced the prompt function: only the read mark is left.
+        feed(&mut grid, b"\x1b]633;C\x07PS> ");
+        assert!(
+            matches!(grid.shell_command(), ShellCommand::Running { line, .. } if line.is_empty())
+        );
+        feed(&mut grid, b"\x1b]633;B\x07");
         assert_eq!(grid.shell_command(), ShellCommand::AtPrompt);
         // A prompt that no longer promises marks: its commands are unmarked.
         feed(&mut grid, b"\x1b]633;C\x07\x1b]633;A\x07PS> \x1b]633;C\x07");

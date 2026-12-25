@@ -482,9 +482,9 @@ pub fn facts_for_session(
 /// The last two hold until `claude` restarts, because the record stays in the
 /// file: nothing is delivered to that pane by paste meanwhile. So does an
 /// enqueue whose take Claude Code never wrote, about 1 in 85 of the operator's
-/// transcripts that hold queue records (2026-12-25). It is not told apart from
-/// real queued input by age: 106 takes in the same files came more than 30 s
-/// after a finished turn, one nearly four hours after.
+/// transcripts that hold queue records (2026-12-25, `queue_corpus.out` beside
+/// the E-PT1 Windows record). It is not told apart from real queued input by
+/// age: takes in the same files came more than 30 s after a finished turn.
 ///
 /// A record older than the start belongs to an earlier process (the kernel's
 /// rule too).

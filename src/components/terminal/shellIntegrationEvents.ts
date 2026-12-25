@@ -74,7 +74,10 @@ export function parseOsc633(data: string): ShellIntegrationEvent | null {
     return { type: "command_done", exitCode: isNaN(code) ? 0 : code };
   }
   if (data.startsWith("E;")) {
-    return { type: "command_line", command: data.slice(2).replace(/\\x3b/g, ";") };
+    return {
+      type: "command_line",
+      command: data.slice(2).replace(/\\x3b/g, ";").replace(/\\x0a/g, "\n"),
+    };
   }
   if (data.startsWith("P;Cwd=")) return { type: "cwd", path: data.slice(6) };
   if (data === COMMAND_MARKS_CAPABILITY) return { type: "command_marks" };

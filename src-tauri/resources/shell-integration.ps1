@@ -200,6 +200,10 @@ if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
     $global:__qontinui_command_marks = $true
 
     function global:PSConsoleHostReadLine {
+        # B again, although our prompt already ended with it: a prompt function
+        # that replaced ours (. $PROFILE with starship or oh-my-posh) sends no
+        # mark, and the pane would read as still running the last command.
+        Write-Osc633 "B"
         $line = if ($__qontinui_original_readline) {
             & $__qontinui_original_readline
         } else {
@@ -207,8 +211,8 @@ if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
                 $host.Runspace, $ExecutionContext)
         }
         if ($null -ne $line) {
-            # E;<command> — command text (escape semicolons)
-            $escaped = $line -replace ';', '\x3b'
+            # E;<command> — command text (escape semicolons and newlines)
+            $escaped = $line -replace ';', '\x3b' -replace '\r?\n', '\x0a'
             Write-Osc633 "E;$escaped"
             # C — command executing
             Write-Osc633 "C"

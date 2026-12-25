@@ -1132,16 +1132,18 @@ fn shares_the_pane_console(
 /// `Start-Process -NoNewWindow claude` gives the second one's process tree and
 /// draws the same input box, but PowerShell is back at its prompt and reads the
 /// same console: E-PT1 saw a paste split between the two. Only the shell can
-/// tell them apart, so it must say by its own marks that it is waiting for a
-/// command. A shell that marks nothing, a nested one, Git Bash and `cmd` say
-/// nothing about that, and stay unmeasured.
+/// tell them apart, so it must say by its own marks that it is running a
+/// command, and that command must be this launch: its line ends in a `claude`
+/// ([`launch_of`]), the launched process started with it, and the shell has no
+/// other child that could read the console too. A shell that marks nothing, a
+/// nested one, Git Bash and `cmd` say nothing about that, and stay unmeasured.
 fn shell_waits_for_claude(
     pid: u32,
     root: u32,
     snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
-    shell: ShellCommand,
+    shell: &ShellCommand,
 ) -> Result<(), GateMiss> {
-    use crate::process_capture::process_tree::image_stem;
+    use crate::process_capture::process_tree::{image_stem, PID_REUSE_SKEW_MS};
     let path = path_to_root(pid, root, snapshot).ok_or(GateMiss::PlatformUnmeasured)?;
     let mut images = path
         .iter()
@@ -1151,11 +1153,117 @@ fn shell_waits_for_claude(
     if !images.all(|image| image.as_deref() == Some("claude")) {
         return Err(GateMiss::PlatformUnmeasured);
     }
-    match (pane.as_deref(), shell) {
-        (Some("claude"), _) | (Some("powershell" | "pwsh"), ShellCommand::Running) => Ok(()),
-        (Some("powershell" | "pwsh"), ShellCommand::AtPrompt) => Err(GateMiss::ClaudeNotLive),
-        _ => Err(GateMiss::PlatformUnmeasured),
+    let (line, command_ms) = match (pane.as_deref(), shell) {
+        (Some("claude"), _) => return Ok(()),
+        (Some("powershell" | "pwsh"), ShellCommand::Running { line, started_ms }) => {
+            (line, *started_ms)
+        }
+        (Some("powershell" | "pwsh"), ShellCommand::AtPrompt) => {
+            return Err(GateMiss::ClaudeNotLive)
+        }
+        _ => return Err(GateMiss::PlatformUnmeasured),
+    };
+    // The shell's own child on the way to this `claude`.
+    let &launched = path
+        .iter()
+        .rev()
+        .nth(1)
+        .ok_or(GateMiss::PlatformUnmeasured)?;
+    let after_ms = snapshot
+        .creation_times
+        .get(&launched)
+        .map(|s| s * 1000 - command_ms)
+        .ok_or(GateMiss::PlatformUnmeasured)?;
+    let of_this_command = after_ms >= -PID_REUSE_SKEW_MS
+        && match launch_of(line) {
+            Some(Launch::Claude) => true,
+            Some(Launch::Named) => after_ms <= NAMED_LAUNCH_MS,
+            None => false,
+        };
+    let only_child = snapshot
+        .parent_map
+        .get(&root)
+        .into_iter()
+        .flatten()
+        .all(|kid| {
+            *kid == launched
+                || snapshot.names.get(kid).is_some_and(|name| {
+                    matches!(image_stem(name).as_str(), "conhost" | "openconsole")
+                })
+        });
+    if of_this_command && only_child {
+        Ok(())
+    } else {
+        debug!(
+            "session_message_poller: claude {pid} is not what the pane's shell runs: its command \
+             launched it: {of_this_command} (it started {after_ms} ms after), no other child: \
+             {only_child}"
+        );
+        Err(GateMiss::PlatformUnmeasured)
     }
+}
+
+/// How soon after its command line a `claude` must have started to count as
+/// what a command of another name (an account shortcut) launched.
+const NAMED_LAUNCH_MS: i64 = 30_000;
+
+/// What a PowerShell command line ends by running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    /// `claude` itself, by name or by path.
+    Claude,
+    /// One command of a plain name, which may be a function that runs
+    /// `claude` (`clg`, `claude-work`). PowerShell's own Verb-Noun commands
+    /// are not.
+    Named,
+}
+
+/// The last statement of a PowerShell command line, when the shell runs it in
+/// the foreground with the console as its input. `None` for anything this does
+/// not read for certain: a pipe, a background `&`, a block, an open quote, a
+/// statement that begins by starting a process beside the shell.
+fn launch_of(line: &str) -> Option<Launch> {
+    use crate::process_capture::process_tree::image_stem;
+    // What stands inside quotes separates nothing.
+    let mut quote = None;
+    let mut plain = String::with_capacity(line.len());
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) if c.is_whitespace() || ";|&{}()<`#".contains(c) => plain.push('_'),
+            Some(_) => plain.push(c),
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None => plain.push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let mut last = "";
+    for statement in plain.split([';', '\n']) {
+        let statement = statement.trim();
+        let statement = statement.strip_prefix('&').unwrap_or(statement).trim();
+        let word = statement.split_whitespace().next().unwrap_or("");
+        if ["start", "saps", "start-process"].contains(&word.to_ascii_lowercase().as_str()) {
+            return None;
+        }
+        if !statement.is_empty() {
+            last = statement;
+        }
+    }
+    if last.contains(['|', '&', '{', '}', '(', ')', '<', '`', '#']) {
+        return None;
+    }
+    let word = last.split_whitespace().next()?;
+    if image_stem(word) == "claude" {
+        return Some(Launch::Claude);
+    }
+    let plain_name = word.starts_with(|c: char| c.is_ascii_alphabetic())
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let own_command = word.contains('-') && !word.to_ascii_lowercase().contains("claude");
+    (plain_name && !own_command).then_some(Launch::Named)
 }
 
 /// Parse a `/proc/<pid>/stat` line: `true` when the state is not stopped
@@ -1272,8 +1380,8 @@ impl GateMiss {
             GateMiss::Gone => "terminal gone from TerminalManager",
             GateMiss::PlatformUnmeasured => {
                 "the paste arm is DISABLED on Windows for this pane: E-PT1 passed only for a claude \
-                 that this runner hosts itself, as the pane's own process or typed into its \
-                 PowerShell; the message waits for a pull"
+                 that this runner hosts itself, as the pane's own process or as the only program \
+                 its PowerShell says it is running; the message waits for a pull"
             }
             GateMiss::DraftInComposer => "funnel: the composer holds an unsubmitted draft",
             GateMiss::DraftUnknown => "funnel: whether the composer holds a draft is unknown",
@@ -1640,7 +1748,7 @@ async fn paste_gate(
     terminal_manager: Option<&Arc<crate::terminal::TerminalManager>>,
     terminal_id: &str,
     claude_session_id: &str,
-) -> Result<Arc<crate::terminal::session::TerminalSession>, GateMiss> {
+) -> Result<(Arc<crate::terminal::session::TerminalSession>, ShellCommand), GateMiss> {
     let tm = terminal_manager.ok_or(GateMiss::NoManager)?;
     let term = tm.get(terminal_id).ok_or(GateMiss::Gone)?;
 
@@ -1656,6 +1764,9 @@ async fn paste_gate(
     let Some(root) = term.child_pid() else {
         return Err(GateMiss::ClaudeNotLive);
     };
+    // Before the process table: a command that ends in between is then seen by
+    // the last look, which compares.
+    let shell = term.shell_command();
     let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&[root]).await;
     let probe = look.probe(root, &[]);
     claude_live(&probe, |pid| {
@@ -1668,7 +1779,7 @@ async fn paste_gate(
         return Err(GateMiss::ClaudeNotLive);
     };
     if cfg!(windows) {
-        shell_waits_for_claude(top.pid, root, look.snapshot(), term.shell_command())?;
+        shell_waits_for_claude(top.pid, root, look.snapshot(), &shell)?;
     }
 
     // The file reads. The transcript is keyed on the session the live
@@ -1715,15 +1826,15 @@ async fn paste_gate(
         composer_ready,
         registry_at_paste,
     })?;
-    Ok(term)
+    Ok((term, shell))
 }
 
 /// The gate's last look again, directly before the paste: nothing typed, an
-/// empty input box, and (on Windows) a shell that has not come back to its
-/// prompt. No await may stand between this and the write.
-fn still_ready(term: &crate::terminal::session::TerminalSession) -> bool {
+/// empty input box, and (on Windows) a shell that still says what the gate
+/// admitted. No await may stand between this and the write.
+fn still_ready(term: &crate::terminal::session::TerminalSession, admitted: &ShellCommand) -> bool {
     funnel_admits(DraftRead::of(&term.draft_state())).is_ok()
-        && !(cfg!(windows) && term.shell_command() == ShellCommand::AtPrompt)
+        && (!cfg!(windows) || term.shell_command() == *admitted)
         && typed_prompt_ready(&term.grid_screen()).is_ok()
 }
 
@@ -2663,7 +2774,8 @@ async fn poller_loop(api_state: Arc<ApiState>, mut shutdown_rx: watch::Receiver<
 /// as `target_not_live`.
 enum Inject {
     Sdk(String),
-    Terminal(Arc<crate::terminal::session::TerminalSession>),
+    /// The terminal, and what its shell said when the gate admitted it.
+    Terminal(Arc<crate::terminal::session::TerminalSession>, ShellCommand),
 }
 
 /// Report one idle-gate miss for `msg`: the substrate case (`NoManager`) is
@@ -2948,7 +3060,7 @@ async fn deliver_once(
                 claude_session_id,
             } => {
                 match paste_gate(terminal_manager.as_ref(), terminal_id, claude_session_id).await {
-                    Ok(term) => Inject::Terminal(term),
+                    Ok((term, shell)) => Inject::Terminal(term, shell),
                     Err(miss) => {
                         report_gate_miss(
                             &ctx,
@@ -3012,8 +3124,8 @@ async fn deliver_once(
             continue;
         }
         // Nor may anything have been typed since the gate read the screen.
-        if let Inject::Terminal(term) = &inject {
-            if !still_ready(term) {
+        if let Inject::Terminal(term, shell) = &inject {
+            if !still_ready(term, shell) {
                 continue;
             }
         }
@@ -3027,7 +3139,7 @@ async fn deliver_once(
                 .await
                 .map(|()| DeliveredArm::Sdk)
             }
-            Inject::Terminal(term) => term
+            Inject::Terminal(term, _) => term
                 .submit_prompt(
                     &framed,
                     crate::terminal::session::PtyWriteCaller::SessionMessagePoller,
@@ -5004,6 +5116,7 @@ mod tests {
             for &(pid, parent, name) in rows {
                 snap.parent_map.entry(parent).or_default().push(pid);
                 snap.names.insert(pid, name.to_string());
+                snap.creation_times.insert(pid, 1_000);
             }
             snap
         };
@@ -5059,18 +5172,54 @@ mod tests {
         // while the shell itself says it waits.
         use ShellCommand::{AtPrompt, Running, Unknown};
         let waits = |rows: &[(u32, u32, &str)], pid, shell| {
-            shell_waits_for_claude(pid, 10, &table(rows), shell)
+            shell_waits_for_claude(pid, 10, &table(rows), &shell)
         };
+        let ran = |line: &str, started_ms| Running {
+            line: line.to_string(),
+            started_ms,
+        };
+        let running = || ran("claude", 1_000_000);
         for (rows, pid, shell, want) in [
-            (&typed[..], 30, Running, Ok(())),
+            (&typed[..], 30, running(), Ok(())),
             // `Start-Process -NoNewWindow claude`: the same tree.
             (&typed, 30, AtPrompt, Err(GateMiss::ClaudeNotLive)),
             (&typed, 30, Unknown, Err(GateMiss::PlatformUnmeasured)),
             // No shell, so no marks.
             (&spawned, 10, Unknown, Ok(())),
         ] {
-            assert_eq!(waits(rows, pid, shell), want, "{pid} {shell:?}");
+            assert_eq!(waits(rows, pid, shell.clone()), want, "{pid} {shell:?}");
         }
+        // The shell says "running" and its command is not this launch: another
+        // command, a `claude` older than it, a shortcut's too young for it.
+        let unmeasured = Err(GateMiss::PlatformUnmeasured);
+        for (line, started_ms, want) in [
+            ("clg --resume x", 1_000_000, Ok(())),
+            ("clg", 1_000_000 - NAMED_LAUNCH_MS, Ok(())),
+            ("clg", 999_999 - NAMED_LAUNCH_MS, unmeasured),
+            ("npm i; claude", 0, Ok(())),
+            ("claude", 1_005_000, Ok(())),
+            ("claude", 1_005_001, unmeasured),
+            (". $PROFILE", 1_000_000, unmeasured),
+            ("", 1_000_000, unmeasured),
+        ] {
+            assert_eq!(
+                waits(&typed, 30, ran(line, started_ms)),
+                want,
+                "{line} {started_ms}"
+            );
+        }
+        // Something else under the shell may read the console too.
+        for (name, want) in [("python.exe", unmeasured), ("conhost.exe", Ok(()))] {
+            let mut beside = typed.to_vec();
+            beside.push((40, 10, name));
+            assert_eq!(waits(&beside, 30, running()), want, "{name}");
+        }
+        let mut undated = table(&typed);
+        undated.creation_times.clear();
+        assert_eq!(
+            shell_waits_for_claude(30, 10, &undated, &running()),
+            unmeasured
+        );
         for shell in ["bash.exe", "cmd.exe", "wsl.exe", "powershell.exe"] {
             // A shell between the pane's PowerShell and the `claude`: the marks
             // are the outer one's.
@@ -5080,7 +5229,7 @@ mod tests {
                 (30, 15, "claude.exe"),
             ];
             assert_eq!(
-                waits(&between, 30, Running),
+                waits(&between, 30, running()),
                 Err(GateMiss::PlatformUnmeasured),
                 "{shell} between"
             );
@@ -5088,16 +5237,59 @@ mod tests {
                 let mut other = typed;
                 other[0].2 = shell;
                 assert_eq!(
-                    waits(&other, 30, Running),
+                    waits(&other, 30, running()),
                     Err(GateMiss::PlatformUnmeasured),
                     "{shell}"
                 );
             }
         }
         assert_eq!(
-            shell_waits_for_claude(30, 99, &table(&typed), Running),
+            shell_waits_for_claude(30, 99, &table(&typed), &running()),
             Err(GateMiss::PlatformUnmeasured)
         );
+    }
+
+    #[test]
+    fn launch_of_reads_what_a_command_line_ends_by_running() {
+        for line in [
+            "claude",
+            "Claude --resume 1",
+            "claude.exe 'fix a; b | c & (d)'",
+            r#"$env:CLAUDE_CONFIG_DIR="C:\my cfg"; claude --resume 1"#,
+            r#"& "C:\Program Files\x\claude.exe" -c"#,
+            "cd x;\nclaude;\n",
+        ] {
+            assert_eq!(launch_of(line), Some(Launch::Claude), "{line}");
+        }
+        for line in [
+            "clg",
+            "cd D:/x; clg --tenant y",
+            "git status",
+            "Claude-Work -c",
+        ] {
+            assert_eq!(launch_of(line), Some(Launch::Named), "{line}");
+        }
+        for line in [
+            "",
+            " ; ",
+            ". $PROFILE",
+            "Start-Process -NoNewWindow claude",
+            "start -NoNewWindow claude",
+            "SAPS claude",
+            "claude &",
+            "Start-Process -NoNewWindow claude; cmd",
+            "start -NoNewWindow claude\npause",
+            "gc p.txt | claude",
+            "if ($x) { claude }",
+            "claude \"open",
+            "claude `",
+            "Import-Module PSReadLine -Force",
+            "./go.ps1",
+        ] {
+            assert_eq!(launch_of(line), None, "{line}");
+        }
+        // The last statement decides, so what follows `claude` does.
+        assert_eq!(launch_of("claude; pause"), Some(Launch::Named));
     }
 
     #[test]
@@ -5519,7 +5711,8 @@ mod tests {
         for call in [
             "paste_arm_measured(cfg!(windows), term.holder_state())",
             "pid_reads_its_terminal(pid, root, look.snapshot())",
-            "if cfg!(windows) { shell_waits_for_claude(top.pid, root, look.snapshot(), term.shell_command())?; }",
+            "let shell = term.shell_command();",
+            "if cfg!(windows) { shell_waits_for_claude(top.pid, root, look.snapshot(), &shell)?; }",
         ] {
             assert_eq!(gate.matches(call).count(), 1, "{call}");
         }
@@ -5528,7 +5721,7 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once("}"))
             .map_or(src, |(last, _)| last);
         assert_eq!(
-            last.matches("term.shell_command() == ShellCommand::AtPrompt")
+            last.matches("(!cfg!(windows) || term.shell_command() == *admitted)")
                 .count(),
             1
         );

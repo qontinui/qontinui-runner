@@ -151,9 +151,15 @@ fn rules_active() -> bool {
 /// [`scheduler::STATE`]). Outer key: terminal id; inner: rule id -> matching.
 static GRID_EDGE: Mutex<Option<HashMap<String, HashMap<String, bool>>>> = Mutex::new(None);
 
-/// Did rule `rid` match terminal `tid`'s screen at the newest scan? A
-/// rule reload forgets the flag, and the next scan fires a match that is there.
+/// Did rule `rid` match terminal `tid`'s screen at the newest scan, and is it
+/// still loaded? The flag of a rule that was deleted keeps its last value.
 fn still_matching(tid: &str, rid: &str) -> bool {
+    let loaded = COMPILED_RULES
+        .read()
+        .is_ok_and(|rules| rules.iter().any(|rule| rule.id == rid));
+    if !loaded {
+        return false;
+    }
     let edge = GRID_EDGE.lock().unwrap_or_else(|e| e.into_inner());
     edge.as_ref()
         .and_then(|map| map.get(tid)?.get(rid).copied())
@@ -530,8 +536,8 @@ mod scheduler {
     ///
     /// The match fires once, so while the device's wake budget is spent this
     /// waits, and asks again before it types. When the rule stopped matching the
-    /// screen meanwhile, nothing is typed: the pane has moved on, and a match
-    /// that comes back fires again.
+    /// screen meanwhile, or anybody wrote into the pane, nothing is typed: the
+    /// pane has moved on, and a match that comes back fires again.
     ///
     /// Returns `true` only when the prompt was actually submitted into a live
     /// session (so the caller can gate audit reporting on a real injection).
@@ -544,7 +550,8 @@ mod scheduler {
         let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() else {
             return false;
         };
-        let mut waited = false;
+        // Since when it waits.
+        let mut waited: Option<Instant> = None;
         let (session, turn) = loop {
             let Some(session) = tm.get(tid) else {
                 info!(
@@ -572,18 +579,26 @@ mod scheduler {
                 return false;
             }
             let turn = crate::wake_budget::draw().await;
-            if waited && !super::still_matching(tid, rid) {
-                info!(
-                    terminal_id = %tid,
-                    rule_id = %rid,
-                    "auto_response: the rule stopped matching while the wake budget was spent — skipping"
-                );
-                return false;
+            if let Some(since) = waited {
+                let input = session.last_input();
+                let written = [&input.last_write, &input.last_submit, &input.last_insert]
+                    .into_iter()
+                    .flatten()
+                    .any(|w| w.at >= since);
+                if written || !super::still_matching(tid, rid) {
+                    info!(
+                        terminal_id = %tid,
+                        rule_id = %rid,
+                        written,
+                        "auto_response: the pane moved on while the wake budget was spent — skipping"
+                    );
+                    return false;
+                }
             }
             if let Some(turn) = turn {
                 break (session, turn);
             }
-            waited = true;
+            waited.get_or_insert_with(Instant::now);
             drop(session);
             tokio::time::sleep(BUDGET_RETRY).await;
         };
@@ -1088,7 +1103,10 @@ mod tests {
         assert!(still_matching(tid, "held"));
         assert_eq!(scan("answered by hand"), 0);
         assert!(!still_matching(tid, "held"));
+        // The rule is deleted while its answer waits.
+        assert_eq!(scan("limit reached"), 1);
         reload_rules(vec![]);
+        assert!(!still_matching(tid, "held"));
     }
 
     #[test]

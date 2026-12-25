@@ -258,6 +258,6 @@ mod tests {
             .expect("poller");
         let (_, drawn) = poller.split_once("wake_budget::draw()").expect("draw");
         let (between, _) = drawn.split_once(".submit_prompt(").expect("paste");
-        assert!(between.contains("if !still_ready(term)"));
+        assert!(between.contains("if !still_ready(term, shell)"));
     }
 }
