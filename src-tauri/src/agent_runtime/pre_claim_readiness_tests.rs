@@ -514,7 +514,10 @@ async fn claim_send_classifies_connect_refused_vs_answered() {
     };
     // `no_proxy`: an ambient HTTP(S)_PROXY would carry the "refused" request
     // to the proxy, which answers — and that is `Unknown`, not this test.
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = qontinui_runner_lib::outbound_net::client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let refused = send_continuation_claim(
         client
             .post(format!("http://127.0.0.1:{port}/claim"))

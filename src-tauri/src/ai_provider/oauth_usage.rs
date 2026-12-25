@@ -259,7 +259,7 @@ pub async fn fetch(token: &str) -> Result<OauthUsageSnapshot, UsageFetchError> {
             crate::model_gateway::SUBSCRIPTION_OFF_REASON.to_string(),
         ));
     }
-    let client = reqwest::Client::builder()
+    let client = qontinui_runner_lib::outbound_net::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| UsageFetchError::transport(format!("client build failed: {e}")))?;

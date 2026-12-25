@@ -742,7 +742,7 @@ pub fn set_active_tenant(tenant_id: String) -> Result<CommandResponse, String> {
 pub async fn get_tenant_slugs() -> Result<CommandResponse, String> {
     let (base, _src) = qontinui_runner_lib::profiles::coord_base_with_source();
     let url = format!("{}/mcp", base.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = qontinui_runner_lib::outbound_net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| format!("tenant slugs: build http client: {e}"))?;

@@ -509,7 +509,7 @@ fn the_decision_targets_bs_own_scope_and_bs_rules_are_cached_under_base_b_only()
 fn the_rules_get_for_tenant_b_presents_bs_credential_not_the_defaults() {
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let _runner = crate::mcp::policy_tenant::test_support::two_tenant_runner(a, b);
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     for (scope, tenant) in [
         (crate::auth::TenantScope::Owned(b), b),
         (crate::auth::TenantScope::Device, a),
@@ -543,8 +543,12 @@ fn no_rules_request_is_built_for_a_tenant_with_no_usable_credential() {
         scope: crate::auth::TenantScope::Owned(t),
         tenant: Some(t),
     };
-    let refused = build_rules_get(&reqwest::Client::new(), "https://coord.example.com", target)
-        .expect_err("an unauthenticated rules read for tenant t must never be built");
+    let refused = build_rules_get(
+        &qontinui_runner_lib::outbound_net::client(),
+        "https://coord.example.com",
+        target,
+    )
+    .expect_err("an unauthenticated rules read for tenant t must never be built");
     assert!(
         refused.contains(&format!("no usable credential claiming tenant {t}")),
         "{refused}"

@@ -4439,7 +4439,7 @@ async fn relay_http_to_base(base: &str, data: &Value) -> Value {
         ),
     );
 
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(120))
         .build()
     {
@@ -8524,7 +8524,13 @@ mod tests {
         );
 
         let url = format!("{base}/ui-bridge/control/components");
-        let local = tokio::spawn(async move { reqwest::get(url).await?.json::<Value>().await });
+        let local = tokio::spawn(async move {
+            let response = qontinui_runner_lib::outbound_net::client()
+                .get(url)
+                .send()
+                .await?;
+            response.json::<Value>().await
+        });
         let command = tokio::time::timeout(Duration::from_secs(5), wrapper_rx.recv())
             .await
             .expect("a local read asks the live wrapper")

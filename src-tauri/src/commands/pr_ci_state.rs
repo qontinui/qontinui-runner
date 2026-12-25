@@ -522,7 +522,7 @@ mod tests {
                 held.push(sock); // accept, never respond
             }
         });
-        let client = reqwest::Client::new();
+        let client = qontinui_runner_lib::outbound_net::client();
         let started = Instant::now();
         let read = fetch_card_within(
             &client,
