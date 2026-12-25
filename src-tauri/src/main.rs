@@ -3897,6 +3897,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
             commands::terminal::terminal_in_front,
+            commands::folder_is_gone::folder_is_gone,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
             commands::terminal_analysis::analyze_change_impact,

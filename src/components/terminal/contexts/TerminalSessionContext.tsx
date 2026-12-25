@@ -102,6 +102,8 @@ import { useTranscriptSessions } from "../useTranscriptSessions";
 import { useSessionManager } from "../useSessionManager";
 import { deriveSyntheticTabs } from "../syntheticTabs";
 import { revealTabInLayout } from "../tabReveal";
+import { goToHolderPane } from "../resumeGate";
+import { openTerminalPage } from "../openTerminalPage";
 import { rightPanelModeAfterRowSelect, visibleTabIdsForLayout } from "../sessionManagerLiveRows";
 import { useHotField } from "../useTerminalHotStore";
 import { useZoneLabelsAndTags } from "../useZoneLabelsAndTags";
@@ -852,6 +854,7 @@ const PageSessionScope = memo(function PageSessionScope({
   // Feeds the `Waiting on lock` activity.
   const tabLockStates = useHotField(pageId, "lockStates");
 
+  const getPageSession = usePageSessionGetter();
   const sessionManager = useSessionManager({
     // Synthetic tabs included so `tabSessionMap` correlation places tab-backed
     // injected fakes (idle / error / completed) in the right StatusStrip
@@ -888,6 +891,17 @@ const PageSessionScope = memo(function PageSessionScope({
       // keep painting the previous session's messages under it, so close it.
       rightPanelModeSetterRef.current((mode) => rightPanelModeAfterRowSelect(source, mode));
     },
+    onGoToPane: (pane) =>
+      goToHolderPane(
+        {
+          currentPageId: pageId,
+          getPage: getPageSession,
+          openPage: openTerminalPage,
+          // The effects live below this provider; the revealed tab has the keyboard.
+          flash: () => {},
+        },
+        pane,
+      ),
     onCloseSessionTab: terminalManager.closeTerminalReporting,
     visibleTabIds,
     tabLockStates,

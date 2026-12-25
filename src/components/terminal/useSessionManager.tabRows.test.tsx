@@ -82,6 +82,7 @@ describe("useSessionManager — live tabs with no transcript", () => {
         onResumeTarget: async () => "resumed" as const,
         onSelectSession,
         onFocusSessionTab,
+        onGoToPane: () => "not-found",
         visibleTabIds: new Set<string>(),
       });
       return null;
@@ -123,6 +124,7 @@ describe("useSessionManager — live tabs with no transcript", () => {
         onResumeTarget: async () => "resumed" as const,
         onSelectSession: () => {},
         onFocusSessionTab: () => {},
+        onGoToPane: () => "not-found",
         visibleTabIds: new Set<string>(),
       });
       return null;
@@ -153,6 +155,7 @@ describe("useSessionManager — closing a session from its row", () => {
         onResumeTarget: async () => "resumed" as const,
         onSelectSession: () => {},
         onFocusSessionTab: () => {},
+        onGoToPane: () => "not-found",
         onCloseSessionTab,
         visibleTabIds: new Set<string>(),
       });

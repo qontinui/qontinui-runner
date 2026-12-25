@@ -3,8 +3,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const exists = vi.hoisted(() => vi.fn<(path: string) => Promise<boolean>>());
-vi.mock("@tauri-apps/plugin-fs", () => ({ exists }));
+const invoke = vi.hoisted(() => vi.fn<(command: string, args: unknown) => Promise<unknown>>());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import { anEmptyWindow, type Shown } from "./closing/dom.testkit";
 import type { ReopenRow } from "./sessionReopen";
@@ -31,12 +31,14 @@ const row = (sessionKey: string, source: Row["source"] = "transcript"): Row => (
   sessionKey,
   source,
   status: { location: source === "tab" ? "hidden-here" : "not-running" },
+  zoneTabId: source === "tab" ? `tab-${sessionKey}` : null,
 });
 
 const readClosed = vi.fn<(most: number) => Promise<readonly ClosedSession[]>>();
 const resume = vi.fn<UseRecentlyClosedDeps<Row>["resume"]>();
 const resumeTarget = vi.fn<UseRecentlyClosedDeps<Row>["resumeTarget"]>();
 const focus = vi.fn<UseRecentlyClosedDeps<Row>["focus"]>();
+const goToTab = vi.fn<UseRecentlyClosedDeps<Row>["goToTab"]>();
 let page: Shown;
 let result: UseRecentlyClosedResult;
 
@@ -44,9 +46,13 @@ async function over(
   recentlyClosed: ClosedSession[],
   total: number,
   rows = [row("new"), row("old")],
+  view: SessionOrgView = {
+    phase: "known",
+    org: { recentlyClosed, recentlyClosedTotal: total } as SessionOrg,
+    pending: 0,
+    lastError: null,
+  },
 ) {
-  const org = { recentlyClosed, recentlyClosedTotal: total } as SessionOrg;
-  const view: SessionOrgView = { phase: "known", org, pending: 0, lastError: null };
   function Surface() {
     result = useRecentlyClosed({
       org: view,
@@ -57,7 +63,9 @@ async function over(
       applyOrg: vi.fn(),
       resume,
       resumeTarget,
+      folderOf: ({ sessionKey }) => `D:/wt/${sessionKey}`,
       focus,
+      goToTab,
     });
     return null;
   }
@@ -72,7 +80,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   resume.mockResolvedValue("resumed");
   resumeTarget.mockResolvedValue("resumed");
-  exists.mockResolvedValue(true);
+  invoke.mockResolvedValue(false);
   aPersonActs(true);
   page = anEmptyWindow();
 });
@@ -116,6 +124,15 @@ describe("the reopen shortcut", () => {
     expect(readClosed).not.toHaveBeenCalled();
   });
 
+  it("does not say that there is none when the store is not known", async () => {
+    const reason = "the file could not be read";
+    await over([], 0, [], { phase: "unknown", reason } as SessionOrgView);
+    expect(await result.reopenLastClosed()).toEqual({
+      state: "unknown",
+      detail: "Not reopened: the file could not be read",
+    });
+  });
+
   it("passes over a session that is open again in a tab", async () => {
     const rows = [row("again"), row("new"), row("again", "tab")];
     await over([closed("again"), closed("new")], 2, rows);
@@ -135,9 +152,9 @@ describe("a session whose transcript this window does not list", () => {
   };
 
   it("opens again in the folder its entry names, for the person who pressed Resume", async () => {
-    exists.mockImplementation(async () => {
+    invoke.mockImplementation(async () => {
       aPersonActs(false);
-      return true;
+      return false;
     });
     await over([inAWorktree], 1);
     expect(await result.reopenClosed(inAWorktree)).toEqual({ state: "done", detail: "Reopened" });
@@ -148,7 +165,7 @@ describe("a session whose transcript this window does not list", () => {
   });
 
   it("opens nothing when that folder is gone", async () => {
-    exists.mockResolvedValue(false);
+    invoke.mockResolvedValue(true);
     await over([inAWorktree], 1);
     expect(await result.reopenClosed(inAWorktree)).toEqual({
       state: "not-done",
@@ -158,11 +175,26 @@ describe("a session whose transcript this window does not list", () => {
   });
 
   it("is tried when nobody can tell whether the folder is there", async () => {
-    exists.mockRejectedValue(new Error("forbidden path"));
+    invoke.mockRejectedValue(new Error("no such command"));
     await over([inAWorktree], 1);
     expect(await result.reopenClosed(inAWorktree)).toMatchObject({ state: "done" });
-    expect(exists).toHaveBeenCalledWith("D:/wt/deep");
+    expect(invoke.mock.calls).toEqual([["folder_is_gone", { path: "D:/wt/deep" }]]);
   });
+});
+
+it("opens nothing for a listed conversation either when its folder is gone", async () => {
+  invoke.mockResolvedValue(true);
+  await over([closed("new")], 1);
+  expect(await result.reopenClosed(closed("new"))).toMatchObject({
+    detail: "not reopened: the folder it ran in is gone: D:/wt/new",
+  });
+  expect(resume).not.toHaveBeenCalled();
+});
+
+it("says which of them runs again in this runner", async () => {
+  await over([closed("again"), closed("new")], 2, [row("again", "tab"), row("new")]);
+  const { entries, isOpenAgain } = result.recentlyClosed;
+  expect(entries?.map(isOpenAgain)).toEqual([true, false]);
 });
 
 it("says how many there are, and whether more could be read", async () => {

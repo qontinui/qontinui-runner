@@ -12,6 +12,7 @@ import { clockTime } from "./closing/pageWords";
 import { useMinuteClock } from "./closing/useMinuteClock";
 import { sessionOrgControlAttrs } from "./sessionOrgControls";
 import type { ClosedBy, ClosedSession } from "./sessionOrgTypes";
+import { NO_WAY_RECORDED } from "./sessionReopen";
 import type { RecentlyClosedView, ReopenResult } from "./useRecentlyClosed";
 
 /** The store keeps up to two thousand of them, and most visits are about the last few. */
@@ -23,7 +24,8 @@ const SHORT_MESSAGE = 80;
 
 const WHAT_CLOSED_IT: Readonly<Record<ClosedBy, string>> = {
   runner: "Closed by itself: finished, and nothing was left in it",
-  person: "Closed by you",
+  // The runner has one door for a click, a command and the page in the browser.
+  person: "Closed by hand or by a command",
   restart: "The runner was restarted",
   exited: "Claude Code left by itself",
 };
@@ -73,13 +75,13 @@ export function RecentlyClosedSection({ view, onReopen }: RecentlyClosedSectionP
       className="border-b border-[#2a2d3d]"
     >
       <div className="flex items-center gap-2 px-3 pt-2 pb-1">
-        <span
+        <h3
           className="text-[10px] font-medium text-[#565f89]"
           title="A closed session stays here for 14 days"
         >
           Recently closed
           {total !== null && <span className="ml-1 text-[#414868]">({total})</span>}
-        </span>
+        </h3>
         <div className="flex-1 h-px bg-[#2a2d3d]" />
       </div>
       {entries === null ? (
@@ -93,6 +95,7 @@ export function RecentlyClosedSection({ view, onReopen }: RecentlyClosedSectionP
               key={`${entry.sessionKey}:${entry.closedAt}`}
               entry={entry}
               now={now}
+              openAgain={view.isOpenAgain(entry)}
               onReopen={onReopen}
             />
           ))}
@@ -125,57 +128,74 @@ export function RecentlyClosedSection({ view, onReopen }: RecentlyClosedSectionP
 function ClosedEntry({
   entry,
   now,
+  openAgain,
   onReopen,
 }: {
   entry: ClosedSession;
   now: number;
+  /** It runs again in this runner. */
+  openAgain: boolean;
   onReopen: RecentlyClosedSectionProps["onReopen"];
 }) {
   const [result, setResult] = useState<ReopenResult | "pending" | null>(null);
   const title = entry.title || entry.sessionKey;
   const whatClosedIt = entry.closedBy ? WHAT_CLOSED_IT[entry.closedBy] : undefined;
+  const caption = openAgain ? "It is open again" : whatClosedIt;
+  const busy = result === "pending";
+  const noWay = !openAgain && entry.resumeCmd === null;
   return (
     <li data-session-key={entry.sessionKey} className="px-3 py-1 text-[11px]">
       <div className="flex items-center gap-2 min-w-0">
         <span className="truncate flex-1 text-[#a9b1d6]" title={title}>
           {title}
         </span>
-        <span
-          className="shrink-0 text-[10px] text-[#565f89]"
-          title={clockTime(entry.closedAt, now) ?? undefined}
-        >
-          {ago(entry.closedAt, now)}
-        </span>
+        {!openAgain && (
+          <span
+            className="shrink-0 text-[10px] text-[#565f89]"
+            title={clockTime(entry.closedAt, now) ?? undefined}
+          >
+            {ago(entry.closedAt, now)}
+          </span>
+        )}
         <button
           type="button"
           {...sessionOrgControlAttrs("recentlyClosedResume", entry.sessionKey)}
-          disabled={entry.resumeCmd === null || result === "pending"}
+          disabled={noWay}
+          // Not `disabled` while it runs: that would take the focus away.
+          aria-disabled={busy || undefined}
+          aria-label={openAgain ? `Go to the tab of “${title}”` : `Resume “${title}”`}
           title={
-            entry.resumeCmd === null
-              ? "Closed with no resumable transcript"
-              : "Resume it in a new tab, back in its group"
+            openAgain
+              ? "It runs in this runner"
+              : noWay
+                ? `Not possible: ${NO_WAY_RECORDED}`
+                : "Resume it in a new tab, back in its group"
           }
           onClick={() => {
+            if (busy) return;
             setResult("pending");
             void onReopen(entry).then(setResult);
           }}
-          className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-[#9ece6a] hover:bg-[#9ece6a]/15 disabled:opacity-40"
+          className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-[#9ece6a] hover:bg-[#9ece6a]/15 disabled:opacity-40 aria-disabled:opacity-40"
         >
-          <RotateCcw className="w-3 h-3" />
-          {result === "pending" ? "Resuming…" : "Resume"}
+          {!openAgain && <RotateCcw className="w-3 h-3" aria-hidden />}
+          {openAgain ? "Go to its tab" : busy ? "Resuming…" : "Resume"}
         </button>
       </div>
-      {whatClosedIt !== undefined && <p className="text-[10px] text-[#565f89]">{whatClosedIt}</p>}
+      {caption !== undefined && <p className="text-[10px] text-[#565f89]">{caption}</p>}
       {entry.lastMessage && <LastMessage sessionKey={entry.sessionKey} text={entry.lastMessage} />}
-      {result !== null && result !== "pending" && (
-        <span
-          className="block text-[10px] [overflow-wrap:anywhere]"
-          data-reopen-state={result.state}
-          style={{ color: RESULT_COLOR[result.state] }}
-        >
-          {result.detail}
-        </span>
-      )}
+      {/* There before the result is, or a screen reader would not say it. */}
+      <div role="status">
+        {result !== null && result !== "pending" && (
+          <span
+            className="block text-[10px] [overflow-wrap:anywhere]"
+            data-reopen-state={result.state}
+            style={{ color: RESULT_COLOR[result.state] }}
+          >
+            {result.detail}
+          </span>
+        )}
+      </div>
     </li>
   );
 }

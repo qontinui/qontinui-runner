@@ -392,8 +392,10 @@ function reopenEffects(over: Partial<ReopenEffects<ReopenRow>>): ReopenEffects<R
   return {
     resume: vi.fn(async () => "resumed" as const),
     resumeRecorded: vi.fn(),
+    folderOf: vi.fn(() => null),
     folderIsGone: vi.fn(),
     focus: vi.fn(),
+    goToTab: vi.fn(),
     applyOrg: vi.fn(),
     ...over,
   };

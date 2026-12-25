@@ -81,6 +81,7 @@ import {
   type CloseItemResult,
   type TerminalCloseOutcome,
 } from "./sessionClose";
+import { fetchLiveClaudeHolders, type LiveClaudeSession } from "./liveClaudeSessions";
 import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
 import type { ResumeTarget } from "./resumeInNewTab";
 import type { ResumeSessionOptions } from "./useShellIntegration";
@@ -374,6 +375,8 @@ export interface UseSessionManagerParams {
    * rather than to a read-only transcript of it.
    */
   onFocusSessionTab: (sessionId: string, tabId: string, source: UnifiedSession["source"]) => void;
+  /** Bring a tab into view that may be on another page of this window. */
+  onGoToPane: (pane: Pick<LiveClaudeSession, "terminalId" | "pageId">) => "revealed" | "not-found";
   /**
    * Close a session's terminal tab — the page's own close path
    * (`useTerminalManager().closeTerminalReporting`, which records the durable
@@ -630,6 +633,9 @@ export function routeOpenSession(
   return session.source === "transcript" ? { kind: "transcript" } : { kind: "none" };
 }
 
+/** Where a resume of the row would open its terminal. */
+const folderOfTranscript = (row: UnifiedSession) => row._transcript?.project_path ?? null;
+
 export function useSessionManager(params: UseSessionManagerParams): UseSessionManagerReturn {
   const {
     tabs,
@@ -643,6 +649,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     onResumeTarget,
     onSelectSession,
     onFocusSessionTab,
+    onGoToPane,
     onCloseSessionTab,
     visibleTabIds,
     tabLockStates,
@@ -1270,6 +1277,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     onResumeTarget,
     onSelectSession,
     onFocusSessionTab,
+    onGoToPane,
     onCloseSessionTab,
   });
   useLayoutEffect(() => {
@@ -1282,6 +1290,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
       onResumeTarget,
       onSelectSession,
       onFocusSessionTab,
+      onGoToPane,
       onCloseSessionTab,
     };
   });
@@ -1453,6 +1462,12 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     [registryForId, externalScan.state],
   );
 
+  const goToTabOf = useCallback(async (sessionKey: string): Promise<boolean> => {
+    const live = await fetchLiveClaudeHolders();
+    const holder = live?.find((s) => s.sessionId === sessionKey && s.terminalId);
+    return holder !== undefined && latest.current.onGoToPane(holder) === "revealed";
+  }, []);
+
   const { recentlyClosed, reopenClosed, reopenLastClosed } = useRecentlyClosed({
     org,
     readClosed,
@@ -1462,7 +1477,9 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     applyOrg: applyOrgRaw,
     resume: resumeSession,
     resumeTarget,
+    folderOf: folderOfTranscript,
     focus: openSession,
+    goToTab: goToTabOf,
   });
 
   return {

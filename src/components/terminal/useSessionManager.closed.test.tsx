@@ -9,7 +9,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
-vi.mock("@tauri-apps/plugin-fs", () => ({ exists: async () => true }));
 
 import { anEmptyWindow, settle, type Shown } from "./closing/dom.testkit";
 import type { ClosedSession, SessionOrg } from "./sessionOrgTypes";
@@ -56,11 +55,14 @@ const running = {
   updatedAt: 1,
   resumeCommand: LINE,
   runnerManaged: true,
+  terminalId: "t-far",
+  pageId: "p-far",
 };
 
 const onResumeSession = vi.fn(async () => "resumed" as const);
 const onResumeTarget = vi.fn(async () => "resumed" as const);
 const onFocusSessionTab = vi.fn();
+const onGoToPane = vi.fn((_pane: object): "revealed" | "not-found" => "revealed");
 let page: Shown;
 let manager: UseSessionManagerReturn;
 
@@ -100,6 +102,7 @@ async function over(window: {
       onResumeTarget,
       onSelectSession: () => {},
       onFocusSessionTab,
+      onGoToPane,
       onCloseSessionTab: async () => ({ kind: "killed" }),
       visibleTabIds: new Set<string>(),
     });
@@ -156,12 +159,18 @@ it("shows the tab of one that is open again, also when it closed only a moment a
   expect(onResumeTarget).not.toHaveBeenCalled();
 });
 
-it("starts no second one of a session that runs without a tab on this page", async () => {
+it("goes to the tab of a session that runs on another page, and starts no second one", async () => {
   await over({ closed: entry(), live: [running] });
-  expect(await reopen(entry())).toMatchObject({
-    state: "not-done",
-    detail: "not reopened: it is open on another page of this runner",
+  expect(manager.recentlyClosed.isOpenAgain(entry())).toBe(true);
+  expect(await reopen(entry())).toEqual({
+    state: "done",
+    detail: "Already open — went to its tab",
   });
+  expect(onGoToPane).toHaveBeenCalledWith(
+    expect.objectContaining({ terminalId: "t-far", pageId: "p-far" }),
+  );
+  onGoToPane.mockReturnValueOnce("not-found");
+  expect(await reopen(entry())).toMatchObject({ state: "not-done" });
   expect(onResumeTarget).not.toHaveBeenCalled();
 });
 
@@ -170,7 +179,7 @@ it("reopens one that closed a moment ago, although the last look still saw it ru
   expect(await reopen(entry({ closedAt: Date.now() + 1 }))).toMatchObject({ detail: "Reopened" });
   expect(onResumeSession).toHaveBeenCalledTimes(1);
   // Of one that closed before that look, it still counts.
-  expect(await reopen(entry())).toMatchObject({ detail: "Already open — focused it" });
+  expect(await reopen(entry())).toMatchObject({ detail: "Already open — went to its tab" });
   expect(onResumeSession).toHaveBeenCalledTimes(1);
 });
 

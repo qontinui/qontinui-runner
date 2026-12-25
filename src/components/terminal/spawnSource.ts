@@ -20,7 +20,8 @@ export interface SpawnSource extends Partial<ResourceGuardSource> {
 /**
  * Is a person acting in this window right now? True for a few seconds after a
  * real click or key press, never after a synthetic one. `null`: this webview
- * cannot tell.
+ * cannot tell. It goes by the whole window, so a terminal that a script starts
+ * while somebody types elsewhere counts as a person's: its tab only stays longer.
  *
  * Read it first, before any `await`: an answer that arrives late reads `false`.
  */

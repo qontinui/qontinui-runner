@@ -9,13 +9,14 @@
  */
 
 import { useCallback, useMemo } from "react";
-import { exists } from "@tauri-apps/plugin-fs";
+import { invoke } from "@tauri-apps/api/core";
 
 import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
 import type { ResumeTarget } from "./resumeInNewTab";
 import {
   lastReopenable,
   reopenClosedSession,
+  runsHere,
   type ReopenResult,
   type ReopenRow,
   type Whereabouts,
@@ -35,6 +36,8 @@ export interface RecentlyClosedView {
   total: number | null;
   /** Why `entries` is null. */
   unknownReason: string | null;
+  /** Whether it runs again in this runner. Then its tab is shown, and nothing resumed. */
+  isOpenAgain: (entry: ClosedSession) => boolean;
   /** Reads the newest `most` into `entries`. False when that failed. */
   readMore: (most: number) => Promise<boolean>;
 }
@@ -54,7 +57,10 @@ export interface UseRecentlyClosedDeps<R extends ReopenRow> {
   ) => Promise<ResumeOutcome | null>;
   /** The same for a session whose transcript this window does not list. */
   resumeTarget: (target: ResumeTarget, opts: ClickResumeOptions) => Promise<ResumeOutcome>;
+  folderOf: (row: R) => string | null;
   focus: (row: R) => void;
+  /** Shows the tab that has this session, on whichever page. False: no such tab was found. */
+  goToTab: (sessionKey: string) => Promise<boolean>;
 }
 
 export interface UseRecentlyClosedResult {
@@ -66,10 +72,7 @@ export interface UseRecentlyClosedResult {
 
 /** A question that fails says nothing about the folder. */
 const folderIsGone = (folder: string) =>
-  exists(folder).then(
-    (there) => !there,
-    () => false,
-  );
+  invoke<boolean>("folder_is_gone", { path: folder }).catch(() => false);
 
 export function useRecentlyClosed<R extends ReopenRow>({
   org,
@@ -80,7 +83,9 @@ export function useRecentlyClosed<R extends ReopenRow>({
   applyOrg,
   resume,
   resumeTarget,
+  folderOf,
   focus,
+  goToTab,
 }: UseRecentlyClosedDeps<R>): UseRecentlyClosedResult {
   const known = org.phase === "known" ? org.org : null;
 
@@ -93,24 +98,8 @@ export function useRecentlyClosed<R extends ReopenRow>({
     [readClosed],
   );
 
-  const recentlyClosed = useMemo<RecentlyClosedView>(
-    () =>
-      known
-        ? {
-            entries: known.recentlyClosed,
-            total: known.recentlyClosedTotal,
-            unknownReason: null,
-            readMore,
-          }
-        : {
-            entries: null,
-            total: null,
-            unknownReason:
-              org.phase === "unknown" ? org.reason : "the organization store is still loading",
-            readMore,
-          },
-    [known, org, readMore],
-  );
+  const unknownReason =
+    org.phase === "unknown" ? org.reason : "the organization store is still loading";
 
   /** Answers where any closed session is now; the rows are gone through once for all of them. */
   const whereabouts = useCallback(() => {
@@ -122,22 +111,35 @@ export function useRecentlyClosed<R extends ReopenRow>({
     };
   }, [rows, keyOf, locationOf]);
 
+  const recentlyClosed = useMemo<RecentlyClosedView>(() => {
+    const whereIs = whereabouts();
+    return {
+      entries: known?.recentlyClosed ?? null,
+      total: known?.recentlyClosedTotal ?? null,
+      unknownReason: known ? null : unknownReason,
+      isOpenAgain: (entry) => runsHere(whereIs(entry)),
+      readMore,
+    };
+  }, [known, unknownReason, whereabouts, readMore]);
+
   const run = useCallback(
     (entry: ClosedSession, startedByPerson = personActsNow()): Promise<ReopenResult> =>
       reopenClosedSession(entry, whereabouts()(entry), known, {
         resume: (row) => resume(row, { startedByPerson }),
         resumeRecorded: (target) =>
           resumeTarget(target, { startedByPerson, conversationName: target.displayName }),
+        folderOf,
         folderIsGone,
         focus,
+        goToTab,
         applyOrg,
       }),
-    [whereabouts, known, applyOrg, resume, resumeTarget, focus],
+    [whereabouts, known, applyOrg, resume, resumeTarget, folderOf, focus, goToTab],
   );
 
   const reopenLastClosed = useCallback(async (): Promise<ReopenResult | null> => {
     const startedByPerson = personActsNow();
-    if (!known) return null;
+    if (!known) return { state: "unknown", detail: `Not reopened: ${unknownReason}` };
     const { recentlyClosed: newest, recentlyClosedTotal: total } = known;
     let next = lastReopenable(newest, whereabouts(), known);
     if (next === null && newest.length < total) {
@@ -149,7 +151,7 @@ export function useRecentlyClosed<R extends ReopenRow>({
       next = lastReopenable(all, whereabouts(), known);
     }
     return next ? run(next, startedByPerson) : null;
-  }, [known, readClosed, whereabouts, run]);
+  }, [known, unknownReason, readClosed, whereabouts, run]);
 
   return { recentlyClosed, reopenClosed: run, reopenLastClosed };
 }

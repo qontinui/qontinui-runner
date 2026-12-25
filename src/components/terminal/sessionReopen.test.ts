@@ -73,6 +73,12 @@ const listed = (
   source: ReopenRow["source"] = "transcript",
 ): Whereabouts<ReopenRow> => ({ row: { source, status: { location } }, location });
 
+/** One with its tab on this page. */
+const inATab = (location: SessionLocation = "on-screen"): Whereabouts<ReopenRow> => ({
+  row: { source: "tab", status: { location }, zoneTabId: "t1" },
+  location,
+});
+
 /** A session this window lists neither a tab nor a transcript of. */
 const unlisted = (location: SessionLocation): Whereabouts<ReopenRow> => ({ row: null, location });
 
@@ -108,9 +114,10 @@ describe("planReopen", () => {
   });
 
   it("focuses one that is already live here — never forks it", () => {
-    expect(planReopen(closed("a"), listed("on-screen"), org({})).kind).toBe("focus");
-    expect(planReopen(closed("a"), listed("hidden-here"), org({})).kind).toBe("focus");
-    expect(planReopen(recorded("a"), listed("hidden-here", "tab"), org({})).kind).toBe("focus");
+    expect(planReopen(closed("a"), inATab(), org({})).kind).toBe("focus");
+    expect(planReopen(recorded("a"), inATab("hidden-here"), org({})).kind).toBe("focus");
+    // Also one that nothing could resume.
+    expect(planReopen(closed("a", { resumeCmd: null }), inATab(), org({})).kind).toBe("focus");
   });
 
   it.each([listed, unlisted])(
@@ -140,10 +147,16 @@ describe("planReopen", () => {
     });
   });
 
-  it("does not start a second one of a session that runs on another page", () => {
-    expect(planReopen(recorded("a"), unlisted("hidden-here"), org({}))).toEqual({
+  it.each([listed, unlisted])("goes to the tab of one that runs on another page", (where) => {
+    const plan = planReopen(recorded("a"), where("hidden-here"), org({}));
+    expect(plan).toEqual({ kind: "go-to-tab" });
+  });
+
+  it("says of one without a line only that there is no way to resume it", () => {
+    const without = closed("a", { resumeCmd: null });
+    expect(planReopen(without, listed("not-running"), org({}))).toEqual({
       kind: "refused",
-      reason: "it is open on another page of this runner",
+      reason: "the runner recorded no way to resume it",
     });
   });
 
@@ -177,7 +190,7 @@ describe("planReopen", () => {
 
 describe("lastReopenable (Ctrl+Shift+Backspace)", () => {
   const where: Record<string, Whereabouts<ReopenRow>> = {
-    open: listed("on-screen"),
+    open: inATab(),
     refused: listed("not-running"),
     unlisted: unlisted("not-running"),
     b: listed("not-running"),
@@ -204,8 +217,10 @@ describe("reopenClosedSession", () => {
     ({
       resume: vi.fn(async () => outcome),
       resumeRecorded: vi.fn(async () => outcome),
+      folderOf: vi.fn((): string | null => FOLDER),
       folderIsGone: vi.fn(async () => false),
       focus: vi.fn(),
+      goToTab: vi.fn(async () => true),
       applyOrg: vi.fn(async () => ({
         results: [{ ok: true, error: null, groupId: null }],
         snapshot: {
@@ -236,6 +251,7 @@ describe("reopenClosedSession", () => {
 
     it.each([
       ["skipped-live", "not reopened: it is already running"],
+      ["in-flight", "not reopened: it is being opened already"],
       [
         "skipped-unknown",
         "not reopened: whether it is already running is unknown — a resume could fork it",
@@ -249,6 +265,30 @@ describe("reopenClosedSession", () => {
       expect(fx.applyOrg).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["forked", "Opened a copy of it, not the session itself"],
+      ["went-to-pane", "Already open — you chose its tab"],
+    ] as const)(
+      "after %s that is said, and the session stays where it was",
+      async (outcome, detail) => {
+        const fx = effects(outcome);
+        const result = await reopenClosedSession(recorded("a"), where, store, fx);
+        expect(result).toEqual({ state: "done", detail });
+        expect(fx.applyOrg).not.toHaveBeenCalled();
+      },
+    );
+
+    it("opens no tab when the folder is gone, and names it", async () => {
+      const fx = { ...effects("resumed"), folderIsGone: vi.fn(async () => true) };
+      expect(await reopenClosedSession(recorded("a"), where, store, fx)).toEqual({
+        state: "not-done",
+        detail: `not reopened: the folder it ran in is gone: ${FOLDER}`,
+      });
+      expect(fx.folderIsGone).toHaveBeenCalledWith(FOLDER);
+      expect(fx.resume).not.toHaveBeenCalled();
+      expect(fx.resumeRecorded).not.toHaveBeenCalled();
+    });
+
     it("goes in its group with a tab in which it is not back yet, and is not called reopened", async () => {
       const fx = effects("failed");
       expect(await reopenClosedSession(recorded("a"), where, store, fx)).toEqual({
@@ -260,13 +300,16 @@ describe("reopenClosedSession", () => {
     });
   });
 
-  it("opens no tab when the folder is gone, and names it", async () => {
-    const fx = { ...effects("resumed"), folderIsGone: vi.fn(async () => true) };
-    expect(await reopenClosedSession(recorded("a"), unlisted("not-running"), store, fx)).toEqual({
+  it("goes to the tab of one that runs, and says so when it finds none", async () => {
+    const fx = effects("resumed");
+    const reopen = () => reopenClosedSession(recorded("a"), unlisted("hidden-here"), store, fx);
+    expect(await reopen()).toEqual({ state: "done", detail: "Already open — went to its tab" });
+    expect(fx.goToTab).toHaveBeenCalledWith("a");
+    fx.goToTab.mockResolvedValue(false);
+    expect(await reopen()).toEqual({
       state: "not-done",
-      detail: `not reopened: the folder it ran in is gone: ${FOLDER}`,
+      detail: "not reopened: it runs in this runner, but its tab was not found",
     });
-    expect(fx.folderIsGone).toHaveBeenCalledWith(FOLDER);
     expect(fx.resumeRecorded).not.toHaveBeenCalled();
   });
 });

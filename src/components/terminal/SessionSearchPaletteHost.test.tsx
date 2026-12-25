@@ -50,6 +50,7 @@ function Window({ here }: { here: number }) {
       entries: all.slice(0, most),
       total: all.length,
       unknownReason: null,
+      isOpenAgain: () => false,
       readMore: readOlder,
     },
     reopenClosed,

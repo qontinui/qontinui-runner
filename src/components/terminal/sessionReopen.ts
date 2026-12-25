@@ -7,9 +7,9 @@
  * A reopen RESUMES the session in a new tab and puts it back in the group it
  * was closed from (the store recorded that group with the close). It never
  * resumes a session that may still be running — a second `claude --resume` of a
- * live conversation forks it — so one that is live here is focused instead, and
- * one running elsewhere, or whose placement is unknown, is refused with the
- * reason.
+ * live conversation forks it — so of one that is live in this runner the tab is
+ * shown instead, and one running elsewhere, or whose placement is unknown, is
+ * refused with the reason.
  *
  * Pure: no React, no Tauri.
  */
@@ -30,6 +30,8 @@ import type { SessionLocation } from "./sessionStatusModel";
 export interface ReopenRow {
   source: "transcript" | "tab";
   status: { location: SessionLocation };
+  /** Its tab on this page, if it has one. */
+  zoneTabId?: string | null;
 }
 
 /** Where a closed session is now. */
@@ -50,14 +52,24 @@ export type ReopenPlan<R extends ReopenRow> =
   | ({ kind: "resume"; row: R } & GroupRestore)
   /** The same for a session whose transcript this window does not list. */
   | ({ kind: "resume-recorded"; target: ResumeTarget } & GroupRestore)
-  /** Already live in this window: focus it, do not fork it. */
+  /** Already live on this page: focus it, do not fork it. */
   | { kind: "focus"; row: R }
+  /** Already live in this runner, on another page. */
+  | { kind: "go-to-tab" }
   | { kind: "refused"; reason: string };
 
 const LIVE_HERE: ReadonlySet<SessionLocation> = new Set<SessionLocation>([
   "on-screen",
   "hidden-here",
 ]);
+
+/** Whether a closed session runs again in this runner. */
+export function runsHere({ location }: Pick<Whereabouts<ReopenRow>, "location">): boolean {
+  return LIVE_HERE.has(location);
+}
+
+/** Of a session without a resume line. Whether it has a transcript is another question. */
+export const NO_WAY_RECORDED = "the runner recorded no way to resume it";
 
 /**
  * The line the runner writes with a closed session (`resume_command_for` in
@@ -108,14 +120,9 @@ export function planReopen<R extends ReopenRow>(
   { row, location }: Whereabouts<R>,
   org: SessionOrg | null,
 ): ReopenPlan<R> {
-  if (entry.resumeCmd === null) {
-    return { kind: "refused", reason: "it closed with no resumable transcript" };
-  }
-  if (LIVE_HERE.has(location)) {
-    return row
-      ? { kind: "focus", row }
-      : { kind: "refused", reason: "it is open on another page of this runner" };
-  }
+  if (runsHere({ location }))
+    return row?.zoneTabId ? { kind: "focus", row } : { kind: "go-to-tab" };
+  if (entry.resumeCmd === null) return { kind: "refused", reason: NO_WAY_RECORDED };
   if (location === "unknown") {
     return {
       kind: "refused",
@@ -164,14 +171,19 @@ export interface ReopenEffects<R> {
   resume: (row: R) => Promise<ResumeOutcome | null>;
   /** Resumes one that is not listed. */
   resumeRecorded: (target: ResumeTarget) => Promise<ResumeOutcome>;
+  /** The folder a listed session is resumed in. */
+  folderOf: (row: R) => string | null;
   /** Only when that is certain. */
   folderIsGone: (folder: string) => Promise<boolean>;
   focus: (row: R) => void;
+  /** Shows the tab that has this session, on whichever page. False: no such tab was found. */
+  goToTab: (sessionKey: string) => Promise<boolean>;
   applyOrg: (ops: SessionOrgOp[]) => Promise<SessionOrgApplyResponse>;
 }
 
 /** Why the session is not back. The resume itself has shown the details. */
-const NOT_BACK: Record<Exclude<ResumeOutcome, "resumed">, string> = {
+const NOT_BACK: Record<Exclude<ResumeOutcome, "resumed" | "forked" | "went-to-pane">, string> = {
+  "in-flight": "it is being opened already",
   "skipped-live": "it is already running",
   "skipped-unknown": "whether it is already running is unknown — a resume could fork it",
   cancelled: "it was cancelled",
@@ -201,20 +213,32 @@ export async function reopenClosedSession<R extends ReopenRow>(
       effects.focus(plan.row);
       return { state: "done", detail: "Already open — focused it" };
     }
-    if (plan.kind === "resume") {
-      outcome = await effects.resume(plan.row);
-    } else {
-      const { workingDir } = plan.target;
-      // The terminal would open in the home folder, where Claude Code does not find it.
-      if (await effects.folderIsGone(workingDir)) {
-        return notReopened(`the folder it ran in is gone: ${workingDir}`);
-      }
-      outcome = await effects.resumeRecorded(plan.target);
+    if (plan.kind === "go-to-tab") {
+      return (await effects.goToTab(entry.sessionKey))
+        ? { state: "done", detail: "Already open — went to its tab" }
+        : notReopened("it runs in this runner, but its tab was not found");
     }
+    const folder = plan.kind === "resume" ? effects.folderOf(plan.row) : plan.target.workingDir;
+    // The terminal would open in the home folder, where Claude Code does not find it.
+    if (folder && (await effects.folderIsGone(folder))) {
+      return notReopened(`the folder it ran in is gone: ${folder}`);
+    }
+    outcome =
+      plan.kind === "resume"
+        ? await effects.resume(plan.row)
+        : await effects.resumeRecorded(plan.target);
   } catch (e) {
     return notReopened(describeThrown(e, "resume failed"));
   }
   if (outcome === "resumed") return backInItsGroup(entry, plan, effects.applyOrg);
+  // What was chosen in the question that the resume asked. The session itself is
+  // where it was, and so is its place in a group.
+  if (outcome === "forked") {
+    return { state: "done", detail: "Opened a copy of it, not the session itself" };
+  }
+  if (outcome === "went-to-pane") {
+    return { state: "done", detail: "Already open — you chose its tab" };
+  }
   // That left a tab, and a second try there can still bring the session back.
   if (outcome === "failed") await backInItsGroup(entry, plan, effects.applyOrg);
   return notReopened(outcome === null ? "there is nothing to resume" : NOT_BACK[outcome]);

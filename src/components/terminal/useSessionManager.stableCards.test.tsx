@@ -150,6 +150,7 @@ function params(
     onResumeTarget: async () => "resumed" as const,
     onSelectSession: () => {},
     onFocusSessionTab: () => {},
+    onGoToPane: () => "not-found",
     onCloseSessionTab: () => {},
     ...spies,
   };

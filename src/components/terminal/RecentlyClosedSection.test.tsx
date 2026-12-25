@@ -20,11 +20,13 @@ const closed = (over: Partial<ClosedSession> = {}): ClosedSession => ({
 const reopened: ReopenResult = { state: "done", detail: "Reopened in its group" };
 const onReopen = vi.fn(async (_entry: ClosedSession) => reopened);
 const readMore = vi.fn<(most: number) => Promise<boolean>>();
+const isOpenAgain = vi.fn<(entry: ClosedSession) => boolean>();
 let page: Shown;
 
 beforeEach(() => {
   onReopen.mockClear();
   readMore.mockReset();
+  isOpenAgain.mockReset().mockReturnValue(false);
   page = anEmptyWindow();
 });
 afterEach(() => page.leave());
@@ -37,6 +39,7 @@ const show = (entries: ClosedSession[] | null, total = entries?.length ?? null) 
         entries,
         total,
         unknownReason: entries === null ? "the file could not be read" : null,
+        isOpenAgain,
         readMore,
       }}
       onReopen={onReopen}
@@ -46,7 +49,7 @@ const show = (entries: ClosedSession[] | null, total = entries?.length ?? null) 
 describe("what closed it", () => {
   it.each([
     ["runner", "Closed by itself: finished, and nothing was left in it"],
-    ["person", "Closed by you"],
+    ["person", "Closed by hand or by a command"],
     ["restart", "The runner was restarted"],
     ["exited", "Claude Code left by itself"],
   ] as const)("%s", async (closedBy, words) => {
@@ -161,4 +164,39 @@ it("Resume reopens that session and says what came of it", async () => {
   await page.press("recentlyClosedResume", "c1");
   expect(onReopen.mock.calls).toEqual([[entry]]);
   expect(page.text()).toContain("Reopened in its group");
+});
+
+it("somebody who works without seeing it hears what is resumed and what came of it", async () => {
+  let answer: (result: ReopenResult) => void = () => {};
+  onReopen.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  await show([closed()]);
+  expect(document.querySelector("h3")?.textContent).toBe("Recently closed(1)");
+  const resume = page.control("recentlyClosedResume", "c1")!;
+  expect(resume.getAttribute("aria-label")).toBe("Resume “Runner fixes”");
+  const said = document.querySelector('[role="status"]')!;
+  resume.focus();
+  await page.press("recentlyClosedResume", "c1");
+  await page.press("recentlyClosedResume", "c1");
+  expect(onReopen).toHaveBeenCalledTimes(1);
+  // A browser takes the keyboard from a button that becomes `disabled`; this one here does not.
+  expect((resume as HTMLButtonElement).disabled).toBe(false);
+  expect(resume.getAttribute("aria-disabled")).toBe("true");
+  await settle(() => answer(reopened));
+  expect(said.textContent).toBe("Reopened in its group");
+});
+
+it("a session that runs again does not read as closed, and leads to its tab", async () => {
+  const entry = closed({ closedBy: "runner", resumeCmd: null });
+  isOpenAgain.mockReturnValue(true);
+  await show([entry]);
+  expect(page.text()).toBe("Recently closed(1)Runner fixesGo to its tabIt is open again");
+  await page.press("recentlyClosedResume", "c1");
+  expect(onReopen.mock.calls).toEqual([[entry]]);
+});
+
+it("one without a way back says so, not that its conversation is lost", async () => {
+  await show([closed({ resumeCmd: null })]);
+  const resume = page.control("recentlyClosedResume", "c1") as HTMLButtonElement;
+  expect(resume.disabled).toBe(true);
+  expect(resume.title).toBe("Not possible: the runner recorded no way to resume it");
 });

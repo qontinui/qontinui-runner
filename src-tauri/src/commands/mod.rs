@@ -157,6 +157,7 @@ pub mod file_browser; // Safe read-only filesystem browsing for mobile
 pub mod findings;
 pub mod fleet_sessions; // Plan 2026-08-31-remote-session-tabs-in-runner-terminal Phase 2 — read-only discovery of which sessions exist on which fleet device
 pub mod flow; // Flow designer commands
+pub mod folder_is_gone;
 pub mod global_log_sources; // Global log source management
 pub mod helper_tasks; // Helper Task Queue settings + collected answers (plan 2026-06-29)
 pub mod hooks;

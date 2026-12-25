@@ -1,9 +1,8 @@
 import { useCallback } from "react";
 
 import { usePageSessionGetter, useTerminalSession, useTransitionEffects } from "./contexts";
-import { TERMINAL_OPEN_PAGE_EVENT } from "./commands/orchestrateCommand";
 import type { LiveClaudeSession } from "./liveClaudeSessions";
-import { id8 } from "./paneLabel";
+import { openTerminalPage } from "./openTerminalPage";
 import { goToHolderPane } from "./resumeGate";
 
 /**
@@ -24,12 +23,7 @@ export function useGoToPane(): (
         {
           currentPageId: pageId,
           getPage: (id) => getPageSession(id),
-          openPage: (id) =>
-            window.dispatchEvent(
-              new CustomEvent(TERMINAL_OPEN_PAGE_EVENT, {
-                detail: { pageId: id, name: `Page ${id8(id)}` },
-              }),
-            ),
+          openPage: openTerminalPage,
           flash: flashTab,
         },
         pane,

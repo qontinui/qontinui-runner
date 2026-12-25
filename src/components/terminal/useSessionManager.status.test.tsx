@@ -207,6 +207,7 @@ async function mount(
       onResumeTarget: async () => "resumed",
       onSelectSession: () => {},
       onFocusSessionTab: () => {},
+      onGoToPane: () => "not-found",
       visibleTabIds: visible,
       onCloseSessionTab: opts.onCloseSessionTab as never,
     });

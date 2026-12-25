@@ -222,14 +222,14 @@ describe("useShellIntegration handleResumeSession — the click gate", () => {
     expect(recordOpens()).toBe(0);
   });
 
-  it("'Go to the existing pane' resumes nothing and reports skipped-live", async () => {
+  it("'Go to the existing pane' resumes nothing and reports went-to-pane", async () => {
     registry([holder()]);
     const newTab = vi.fn(async () => "t-new");
     const { hook } = useShellIntegrationWith(newTab);
     const outcome = hook.handleResumeSession(transcript("maxim"));
     await flush();
     hook.answerResumeGate("go-to-pane");
-    await expect(outcome).resolves.toBe("skipped-live");
+    await expect(outcome).resolves.toBe("went-to-pane");
     expect(newTab).not.toHaveBeenCalled();
   });
 
@@ -265,7 +265,7 @@ describe("useShellIntegration handleResumeSession — the click gate", () => {
     const { hook, notify } = useShellIntegrationWith(newTab);
     const first = hook.handleResumeSession(transcript("maxim"));
     await flush();
-    await expect(hook.handleResumeSession(transcript("maxim"))).resolves.toBe("skipped-live");
+    await expect(hook.handleResumeSession(transcript("maxim"))).resolves.toBe("in-flight");
     expect(notify.mock.calls.at(-1)![0]).toMatch(/"maxim" is already being resumed/);
     // The first click's dialog is still the one open, and still answerable.
     hook.answerResumeGate("cancel");
@@ -351,14 +351,14 @@ describe("useShellIntegration handleResumeSession — two quick clicks (review M
       hook.handleResumeSession(transcript("maxim")),
       hook.handleResumeSession(transcript("maxim")),
     ]);
-    expect([...outcomes].sort()).toEqual(["resumed", "skipped-live"]);
+    expect([...outcomes].sort()).toEqual(["in-flight", "resumed"]);
     expect(newTab).toHaveBeenCalledTimes(1);
     expect(recordOpens()).toBe(1);
     expect(notify.mock.calls.some(([m]) => /already being resumed/.test(m as string))).toBe(true);
 
     // Inside the grace after a resume that opened a tab, a third click is
     // still refused: the registry may not show the new holder yet.
-    await expect(hook.handleResumeSession(transcript("maxim"))).resolves.toBe("skipped-live");
+    await expect(hook.handleResumeSession(transcript("maxim"))).resolves.toBe("in-flight");
     expect(newTab).toHaveBeenCalledTimes(1);
   });
 
