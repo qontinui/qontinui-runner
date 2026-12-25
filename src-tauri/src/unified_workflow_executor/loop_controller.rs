@@ -1562,6 +1562,13 @@ impl LoopController {
                     if let AgenticOutcome::BudgetExceeded { reason } = &outcome {
                         warn!("Stopping run due to budget exceeded");
                         cost_stop = Some(format!("Stage {}: {}", stage_num, reason));
+                        // No verification loop ran, so without this the run
+                        // would have no result: a plain error alert, criteria
+                        // left pending, and a learning record of 0 iterations.
+                        last_loop_result = Some(LoopResult::stopped_for_cost(
+                            agentic_iteration,
+                            reason.clone(),
+                        ));
                         break;
                     }
 
@@ -2346,19 +2353,22 @@ impl LoopController {
                 }
             });
 
-            // LLM-as-judge and RAG judge (fire-and-forget via PG)
-            crate::orchestrator::learning_recorder::spawn_llm_judge_if_eligible(
-                self.app_state.pg_db.clone(),
-                judge_task_run_id.clone(),
-                judge_iterations,
-                judge_verification_passed,
-                judge_was_stopped,
-            );
+            // LLM-as-judge and RAG judge (fire-and-forget via PG). Both call an
+            // LLM, so a run stopped for cost skips them.
+            if cost_stop.is_none() {
+                crate::orchestrator::learning_recorder::spawn_llm_judge_if_eligible(
+                    self.app_state.pg_db.clone(),
+                    judge_task_run_id.clone(),
+                    judge_iterations,
+                    judge_verification_passed,
+                    judge_was_stopped,
+                );
 
-            crate::orchestrator::learning_recorder::spawn_rag_judge_if_eligible(
-                self.app_state.pg_db.clone(),
-                judge_task_run_id,
-            );
+                crate::orchestrator::learning_recorder::spawn_rag_judge_if_eligible(
+                    self.app_state.pg_db.clone(),
+                    judge_task_run_id,
+                );
+            }
 
             // ── Online Learning: non-blocking post-run update ──
             {

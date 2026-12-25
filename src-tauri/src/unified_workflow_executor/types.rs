@@ -172,9 +172,11 @@ pub struct LoopResult {
     /// finalizer skip it.
     #[serde(default)]
     pub no_verification_steps: bool,
-    /// Why the loop stopped for cost (`CompletionReason::CostLimitReached`), or
-    /// `None`. A cost stop comes before the fix is re-verified, so it refutes
-    /// nothing: the compensation rollback and the worktree finalizer skip it.
+    /// Why the stage stopped for cost, or `None`: set by the loop
+    /// (`CompletionReason::CostLimitReached`) or, when the agentic-first phase
+    /// stopped before the loop, by `stopped_for_cost`. A cost stop comes before
+    /// the fix is re-verified, so it refutes nothing: the compensation rollback
+    /// and the worktree finalizer skip it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_stop_reason: Option<String>,
     /// All unique file paths modified across all iterations (from resource tracker).
@@ -194,6 +196,30 @@ pub struct LoopResult {
 }
 
 impl LoopResult {
+    /// The result of a stage whose agentic-first phase stopped for cost, before
+    /// its verification loop ran. Nothing was verified, and the stop carries no
+    /// spend, so tokens and cost are unknown (`None`), not zero.
+    pub fn stopped_for_cost(iterations_run: u32, reason: String) -> Self {
+        Self {
+            iterations_run,
+            verification_passed: false,
+            max_iterations_reached: false,
+            critical_failure: false,
+            was_stopped: false,
+            unfixable_errors: false,
+            iteration_results: Vec::new(),
+            total_tokens: None,
+            total_cost_usd: None,
+            fix_attempts_exhausted: false,
+            no_verification_steps: false,
+            cost_stop_reason: Some(reason),
+            files_modified: Vec::new(),
+            fix_attempts: 0,
+            ci_auto_resumes: 0,
+            node_rollups: Vec::new(),
+        }
+    }
+
     /// Check if the workflow should proceed to completion phase.
     /// Proceeds if:
     /// - Verification passed (normal success path)
