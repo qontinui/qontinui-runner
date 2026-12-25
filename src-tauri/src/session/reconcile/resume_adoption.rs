@@ -180,6 +180,18 @@ pub fn adopt_running_ids(
     argv: &AnchorArgvIds,
     live: &[LivePty],
 ) -> Vec<RunningIdAdoption> {
+    // Run ledger: a pane whose row AGREES needs no adoption, but its record's
+    // run may have ended (a typed resume moved it here) with the hook that
+    // starts the next one lost.
+    for (terminal_id, session_id, _) in rows.valid() {
+        if snapshot
+            .ranked_by_terminal
+            .get(terminal_id)
+            .is_some_and(|ranked| ranked == session_id)
+        {
+            store.resume_ended_run(session_id, terminal_id);
+        }
+    }
     let planned = plan_adoptions(snapshot, rows);
     if planned.is_empty() {
         return Vec::new();
@@ -403,6 +415,29 @@ mod tests {
             .latest_open_on_terminal(terminal_id, "")
             .map(|r| r.claude_session_id)
             .unwrap_or_default()
+    }
+
+    /// A row whose run ended (a typed resume moved it, or a terminal-only
+    /// restore) and whose SessionStart hook never arrived: the pane's own row
+    /// starts the next run, once; a row naming another pane starts nothing.
+    /// Mutation check: without `resume_ended_run` the run stays ended.
+    #[test]
+    fn a_running_session_whose_hook_was_lost_still_gets_its_next_run() {
+        let (_d, store) = store();
+        open_pane_row(&store, "resume-x", "term-1");
+        store.end_run_for_test("resume-x");
+        let run = || store.get("resume-x").unwrap().run;
+        let first = run().seq;
+
+        assert!(!store.resume_ended_run("resume-x", "term-2"));
+        assert!(run().ended);
+
+        let rows = ProviderRows::from_pairs([valid("term-1", "resume-x", ROOT_A)]);
+        for _ in 0..2 {
+            let adopted = tick(&store, &rows, &AnchorArgvIds::none(), &["term-1"]);
+            assert!(adopted.is_empty());
+            assert_eq!((run().seq, run().ended), (first + 1, false));
+        }
     }
 
     /// The pass in isolation. In the tick a single confirmed record is the

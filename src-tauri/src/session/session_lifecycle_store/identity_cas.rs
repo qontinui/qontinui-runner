@@ -319,7 +319,7 @@ impl SessionLifecycleStore {
             return SuccessorOutcome::Stale;
         }
         let now = Utc::now().timestamp_millis();
-        let (merged, superseded) = {
+        let (merged, superseded, runs) = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
                 Err(e) => {
@@ -341,7 +341,7 @@ impl SessionLifecycleStore {
             }
             let successor_id = successor.claude_session_id.clone();
             let boot_ms = self.boot_ms.load(Ordering::Relaxed);
-            let evicted = match m.get(&successor_id) {
+            let mut evicted = match m.get(&successor_id) {
                 Some(occupant) if occupant.state == "open" => {
                     let bound = self.bound_by_this_process(&successor_id);
                     if !evictable_dead_occupant(occupant, evict_dead, bound) {
@@ -351,6 +351,10 @@ impl SessionLifecycleStore {
                 }
                 _ => None,
             };
+            // Run ledger: the evicted record's run ended with its pane.
+            let evicted_run = evicted
+                .as_mut()
+                .and_then(|o| end_evicted_run(o, process_boot_ms()));
             let mut successor = successor;
             if let Some(occupant) = &evicted {
                 inherit_session_fields(&mut successor, occupant, boot_ms);
@@ -364,7 +368,10 @@ impl SessionLifecycleStore {
             } else {
                 PaneInherit::FromPane
             };
-            let (mut merged, superseded) = Self::open_locked(&mut m, successor, now, inherit);
+            let bound = self.bound_by_this_process(&successor_id);
+            let (mut merged, superseded, mut runs) =
+                Self::open_locked(&mut m, successor, now, inherit, bound);
+            runs.ends.extend(evicted_run);
             if let Some(occupant) = &evicted {
                 // `open_locked` stamps a brand-new record's `opened_at` with
                 // `now`; the session first opened when its evicted record did.
@@ -381,10 +388,10 @@ impl SessionLifecycleStore {
             }
             self.note_bound(&successor_id, &terminal_id);
             self.persist(m, &open_deltas(&merged, &superseded));
-            (merged, superseded)
+            (merged, superseded, runs)
         };
         let written = merged.clone();
-        self.finish_open(merged, superseded);
+        self.finish_open(merged, superseded, runs);
         SuccessorOutcome::Opened(Box::new(written))
     }
 }
@@ -449,6 +456,8 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
         }
     }

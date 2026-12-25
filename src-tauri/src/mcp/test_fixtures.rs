@@ -2058,6 +2058,8 @@ fn record_from_seed(
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at: None,
     })
 }
