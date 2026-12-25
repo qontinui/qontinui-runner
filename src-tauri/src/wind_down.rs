@@ -74,6 +74,7 @@
 use std::time::Duration;
 
 use serde::Serialize;
+use serde_json::Value;
 
 /// Default grace period: how long every condition must hold, continuously,
 /// before a session becomes eligible. Plan open question resolved at vet.
@@ -855,8 +856,17 @@ pub struct CustodyView {
     pub reason: Option<&'static str>,
     /// What was found, naming the worktree.
     pub detail: Option<String>,
-    /// When the arm judged it (unix millis).
+    /// When the pass that judged it started, before any of its reads (unix
+    /// millis): anything the session did after this is not covered.
     pub judged_at: i64,
+    /// `true` exactly on a `clean` verdict of a build whose [`custody_gate`]
+    /// admits `clean` only after the session's whole transcript was read for
+    /// the trees it names (rules 5 and 6). An older build serves `clean`
+    /// without this key, whether or not it had that rule, so a reader that closes on the verdict alone
+    /// (`close-finished-sessions.py`, for a session started in no repository)
+    /// can tell a proven `clean` from an unproven one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recorded_trees_read: bool,
     /// How each coord ledger path was resolved: the roots tried and the paths
     /// that exist. Omitted when the pass resolved no ledger path.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -870,6 +880,7 @@ impl CustodyView {
             reason: verdict.reason(),
             detail: verdict.detail(),
             judged_at: judged_at_ms,
+            recorded_trees_read: verdict.is_clean(),
             worktrees: Vec::new(),
         }
     }
@@ -891,6 +902,33 @@ impl CustodyView {
 /// `scripts/session-closeable.sh` passes `retired` as well, so the two agree
 /// on that word.
 pub const WATCHED_OBLIGATION_VERDICTS: [&str; 3] = ["landed", "watched", "retired"];
+
+/// The `owed.state` words that let a `gates` item coord reads `not_watched`
+/// pass. Coord serves every gate with a typed `owed: {state, reasons}`, its
+/// answer to "is this gate's OWN watcher alive?", which its `finished`
+/// precondition also asks. That is narrower than the proof verdict: a live
+/// open gate with no continuation, or one whose armed continuation runs a
+/// skill coord does not count as landing work, reads `not_watched` beside
+/// `owed.state: watched`, and nothing about it lives only in the session.
+/// `scripts/session-closeable.sh` (`OWED_STATE_NOT_DEFINITE`) passes the same
+/// two words on the same source. `unwatched`, `dead`, `unknown` and any other
+/// word do not pass, nor does an absent `owed` (an older coord). An
+/// `uncertain` gate needs [`one_of_several_sessions_gates`] as well.
+pub const OWED_STATES_OWING_NOTHING: [&str; 2] = ["watched", "resolved"];
+
+/// Is this `uncertain` item one of several sessions' (`attribution_candidates`
+/// an integer above 1), with nothing tying it to this one? The script's
+/// `uncertain_is_unattributed`, except for the gates a session's own transcript
+/// declares, which the runner does not read. The script passes such an item on
+/// this alone; [`obligations_gate`] also asks for a watched gate, so a gate
+/// that is this session's after all still has a live watcher.
+fn one_of_several_sessions_gates(entry: &Value) -> bool {
+    entry
+        .get("attribution_candidates")
+        .and_then(Value::as_i64)
+        .is_some_and(|n| n > 1)
+        && entry.get("attribution_basis").and_then(Value::as_str) != Some("anchor_corroborated")
+}
 
 /// The source blocks of coord's obligations read whose items ALL carry a
 /// verdict. Each must be present, read, and free of a verdict-less item: a body
@@ -1066,9 +1104,11 @@ impl ObligationsVerdict {
 /// Pure over the decoded body of `coord_session_obligations` (or its HTTP twin
 /// `GET /coord/overlord/session-obligations/:id`). It accepts the same passing
 /// words as `scripts/session-closeable.sh`'s coord judge. The two differ on one
-/// case: a non-passing item whose `attribution` is `uncertain` is Unknown here,
-/// while the script notes some such items without letting them move its
-/// verdict. This gate is the stricter of the two.
+/// case: a non-passing item whose `attribution` is `uncertain` is Unknown here
+/// unless rule 6 passes it, while the script notes any that
+/// [`one_of_several_sessions_gates`] describes without letting them move its
+/// verdict, watched or not. This gate is the stricter of the two there; the
+/// script alone also refuses a gate the session's transcript declares.
 ///
 /// Evaluated in this order:
 ///
@@ -1087,8 +1127,13 @@ impl ObligationsVerdict {
 ///    `all_tracked_sources_read`) says nothing and is skipped. Anything else is
 ///    `Unknown`. Items with no `verdict` (worktrees, work units, findings carry
 ///    none) are not judged here; the worktree half is the custody gate's.
-/// 6. **An item whose verdict is `not_watched` → `Unwatched`**, unless coord
-///    marks its attribution `uncertain` (then `Unknown`: it may be a peer's).
+/// 6. **An item whose verdict is `not_watched` → `Unwatched`**, unless it is a
+///    `gates` item whose `owed.state` is in [`OWED_STATES_OWING_NOTHING`] (its
+///    own watcher is alive, or nothing is left of it: it passes, when its
+///    attribution is not `uncertain` or it is
+///    [`one_of_several_sessions_gates`]), or
+///    coord marks its attribution `uncertain` (then `Unknown`: it may be a
+///    peer's).
 ///    Any other non-watched word, including `unknown`, is `Unknown`.
 ///    `Unwatched` outranks `Unknown`, as `Dirty` outranks `Unknown` in
 ///    [`custody_gate`]; neither closes.
@@ -1098,7 +1143,6 @@ impl ObligationsVerdict {
 /// 8. **No source block read at all → `Unknown`**: an answer with nothing in it
 ///    is not evidence of an empty session.
 pub fn obligations_gate(read: &Result<serde_json::Value, String>) -> ObligationsVerdict {
-    use serde_json::Value;
     let doc = match read {
         Ok(doc) => doc,
         Err(detail) => return ObligationsVerdict::unreadable(detail.clone()),
@@ -1172,10 +1216,21 @@ pub fn obligations_gate(read: &Result<serde_json::Value, String>) -> Obligations
             if word.is_some_and(|w| WATCHED_OBLIGATION_VERDICTS.contains(&w)) {
                 continue;
             }
+            let owed_state = entry
+                .get("owed")
+                .and_then(|o| o.get("state"))
+                .and_then(Value::as_str);
+            let uncertain = entry.get("attribution").and_then(Value::as_str) == Some("uncertain");
+            if source == "gates"
+                && word == Some("not_watched")
+                && (!uncertain || one_of_several_sessions_gates(entry))
+                && owed_state.is_some_and(|s| OWED_STATES_OWING_NOTHING.contains(&s))
+            {
+                continue;
+            }
             let item = entry
                 .get("item")
                 .map_or_else(|| "-".to_string(), Value::to_string);
-            let uncertain = entry.get("attribution").and_then(Value::as_str) == Some("uncertain");
             if word == Some("not_watched") && !uncertain {
                 let reasons = match entry.get("reasons") {
                     Some(Value::Array(rs)) => rs
@@ -1247,7 +1302,8 @@ pub struct ObligationsView {
     pub detail: Option<String>,
     /// How many verdict-carrying items a `watched` verdict rests on.
     pub items_judged: Option<usize>,
-    /// When the arm judged it (unix millis).
+    /// When the pass that judged it started, before any of its reads (unix
+    /// millis): anything the session did after this is not covered.
     pub judged_at: i64,
 }
 
@@ -2307,6 +2363,117 @@ mod tests {
         ));
         assert_eq!(v.reason(), Some("item_unknown"));
         assert!(v.detail().unwrap().contains("attribution uncertain"));
+    }
+
+    /// A `gates` item coord reads `not_watched` passes when its typed
+    /// `owed.state` says its own watcher is alive or nothing is left of it.
+    #[test]
+    fn a_not_watched_gate_whose_own_watcher_is_alive_passes() {
+        for state in ["watched", "resolved"] {
+            let mut item = gate_item("not_watched");
+            item["owed"] = serde_json::json!({"state": state, "reasons": ["open and live"]});
+            assert_eq!(
+                judge(obligations(
+                    serde_json::json!([]),
+                    serde_json::json!([item.clone()])
+                )),
+                ObligationsVerdict::Watched { judged: 1 },
+                "{state}"
+            );
+            // It passes that one item and hides none after it.
+            let v = judge(obligations(
+                serde_json::json!([]),
+                serde_json::json!([item, gate_item("not_watched")]),
+            ));
+            assert_eq!(v.as_str(), "unwatched", "{state}");
+        }
+    }
+
+    /// An `uncertain` gate with a live watcher passes only as one of several
+    /// sessions' with nothing tying it to this one, the only shape
+    /// `session-closeable.sh` passes; else it stays UNKNOWN.
+    #[test]
+    fn an_uncertain_watched_gate_passes_only_when_several_sessions_could_own_it() {
+        let gate = |state: &str, candidates: serde_json::Value, basis: &str| {
+            let mut item = gate_item("not_watched");
+            item["attribution"] = serde_json::json!("uncertain");
+            item["attribution_candidates"] = candidates;
+            item["attribution_basis"] = serde_json::json!(basis);
+            item["owed"] = serde_json::json!({"state": state});
+            judge(obligations(
+                serde_json::json!([]),
+                serde_json::json!([item]),
+            ))
+        };
+        let many = serde_json::json!(134);
+        assert!(gate("watched", many.clone(), "device_window").is_watched());
+        for (state, candidates, basis) in [
+            ("watched", many.clone(), "anchor_corroborated"),
+            ("watched", serde_json::json!(1), "device_window"),
+            ("watched", serde_json::json!("134"), "device_window"),
+            ("watched", serde_json::Value::Null, "device_window"),
+            ("unwatched", many.clone(), "device_window"),
+            ("dead", many, "device_window"),
+        ] {
+            assert_eq!(
+                gate(state, candidates.clone(), basis).reason(),
+                Some("item_unknown"),
+                "{state} {candidates} {basis}"
+            );
+        }
+    }
+
+    /// Every other `owed` keeps the refusal, and so does the same block on a
+    /// `prs` item or beside a verdict that is not `not_watched`.
+    #[test]
+    fn owed_state_passes_nothing_else() {
+        for owed in [
+            serde_json::json!({"state": "unwatched"}),
+            serde_json::json!({"state": "dead"}),
+            serde_json::json!({"state": "unknown"}),
+            serde_json::json!({"state": "WATCHED"}),
+            serde_json::json!({"state": 1}),
+            serde_json::json!("watched"),
+            serde_json::Value::Null,
+        ] {
+            let mut item = gate_item("not_watched");
+            item["owed"] = owed.clone();
+            let v = judge(obligations(
+                serde_json::json!([]),
+                serde_json::json!([item]),
+            ));
+            assert_eq!(v.as_str(), "unwatched", "{owed}");
+        }
+        let mut pr = gate_item("not_watched");
+        pr["owed"] = serde_json::json!({"state": "watched"});
+        let v = judge(obligations(serde_json::json!([pr]), serde_json::json!([])));
+        assert_eq!(v.as_str(), "unwatched");
+        let mut unknown = gate_item("unknown");
+        unknown["owed"] = serde_json::json!({"state": "watched"});
+        let v = judge(obligations(
+            serde_json::json!([]),
+            serde_json::json!([unknown]),
+        ));
+        assert_eq!(v.reason(), Some("item_unknown"));
+    }
+
+    /// Only a `clean` view says the recorded trees were read; any other
+    /// omits the key, as a build older than the rule does.
+    #[test]
+    fn only_a_clean_custody_view_says_the_recorded_trees_were_read() {
+        let clean =
+            serde_json::to_value(CustodyView::from_verdict(&CustodyVerdict::Clean, 9)).unwrap();
+        assert_eq!(clean["verdict"], "clean");
+        assert_eq!(clean["recordedTreesRead"], true);
+        for verdict in [
+            CustodyVerdict::Unknown(CustodyUnknown::NoSessionDir),
+            CustodyVerdict::Dirty(CustodyDirty::SharedCheckout {
+                path: "/w/repo".to_string(),
+            }),
+        ] {
+            let view = serde_json::to_value(CustodyView::from_verdict(&verdict, 9)).unwrap();
+            assert!(view.get("recordedTreesRead").is_none(), "{view}");
+        }
     }
 
     /// (c) An unreadable read is UNKNOWN — a timeout, a 503, a decode failure
