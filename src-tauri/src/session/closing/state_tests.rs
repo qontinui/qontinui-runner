@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::super::standing::Status as Word;
 use super::*;
 
-const NOW: Ms = 1_000 * HOUR;
+pub const NOW: Ms = 1_000 * HOUR;
 const FINISHED: Ms = NOW - HOUR;
 
 const MARK: Option<Mark> = Some(Mark {
@@ -30,7 +30,7 @@ fn says(status: Word, since: Ms) -> Read<Option<CoordRow>> {
 }
 
 /// Nothing holds it, except what `own_work` says.
-fn facts(finish: Finish, own_work: OwnWork) -> Facts {
+pub fn facts(finish: Finish, own_work: OwnWork) -> Facts {
     Facts {
         now: NOW,
         finish,
@@ -56,10 +56,29 @@ fn facts(finish: Finish, own_work: OwnWork) -> Facts {
     }
 }
 
-const STANDING: Finish = Finish::Standing { at: FINISHED };
+pub const STANDING: Finish = Finish::Standing { at: FINISHED };
+
+pub fn leaving<'a>(decision: &'a Decision, facts: &'a Facts, was: Before, at: Ms) -> Leaving<'a> {
+    Leaving {
+        decision,
+        facts,
+        was,
+        on_request: false,
+        at,
+    }
+}
+
+/// What coord is to hear, each with its action.
+pub fn said(s: &State) -> Vec<String> {
+    let words = s.memory.unsent.iter().map(|waiting| {
+        let word = |key: &str| waiting.body[key].as_str().unwrap_or("-").to_string();
+        format!("{} {}", word("phase"), word("action"))
+    });
+    words.collect()
+}
 
 /// A state in which session `s` has finished and is known to coord.
-fn finished() -> State {
+pub fn finished() -> State {
     let mut s = State::default();
     s.settle("s", MARK, Read::Unread, about(), true, NOW);
     s
@@ -248,18 +267,24 @@ fn a_close_is_told_and_waits_for_its_two_looks() {
     let (decision, near) = s.judge("s", &facts, None, true).unwrap();
     assert_eq!(decision.step, Step::Close);
     assert_eq!(near.unwrap().phase.word(), "close_eligible");
-    let trees: Vec<PathBuf> = vec!["D:/w".into()];
-    let (whose, events) = s.closed("s", &decision, &facts, trees.clone(), Some(7), NOW + 5);
-    assert_eq!(whose, about());
-    let words: Vec<_> = events.iter().map(|e| e.phase.word()).collect();
-    assert_eq!(words, ["closed"]);
+    let was = Before {
+        process_started: Some(7),
+        trees: vec!["D:/w".into()],
+        trees_incomplete: true,
+    };
+    s.left("s", leaving(&decision, &facts, was.clone(), NOW + 5));
+    // Coord hears of it when the tab is gone.
+    assert_eq!(said(&s), [""; 0]);
+    let closed = s.left_tab_is_gone("s");
+    assert_eq!(closed, Some((ClosedBy::Runner, NOW + 5)));
+    assert_eq!(said(&s), ["closed runner"]);
+    assert_eq!(s.memory.unsent[0].about, about().unwrap());
     assert!(s.memory.sessions.is_empty());
     let close = Closed {
         claude_session_id: "s".into(),
         coord: about(),
         at: NOW + 5,
-        process_started: Some(7),
-        trees,
+        was,
         ..Closed::default()
     };
     assert_eq!(s.memory.closes, [close]);
@@ -273,15 +298,69 @@ fn what_a_person_ordered_is_not_a_close_of_the_closer() {
     let facts = facts(STANDING, OwnWork::Saved);
     // The closer had decided already when the order came.
     let (decision, _) = s.judge("s", &facts, None, true).unwrap();
-    let (whose, event) = s.ended_by_order("s", NOW).unwrap();
-    assert_eq!(Some(whose), about());
-    assert_eq!((event.phase.word(), event.action), ("gone", Some("person")));
-    let (_, events) = s.closed("s", &decision, &facts, vec![], None, NOW + 1);
-    assert_eq!(events, []);
+    let order = |s: &mut State, id| s.ended_by_order(id, String::new(), NOW);
+    assert_eq!(order(&mut s, "s"), ClosedBy::Person);
+    s.left("s", leaving(&decision, &facts, Before::default(), NOW + 1));
+    assert_eq!(s.left_tab_is_gone("s"), None);
     // So nobody looks at it again, and nothing is said twice.
     assert_eq!(s.memory.closes, []);
-    assert_eq!(s.ended_by_order("s", NOW + 1), None);
-    assert_eq!(s.ended_by_order("never finished", NOW), None);
+    assert_eq!(order(&mut s, "s"), ClosedBy::Person);
+    assert_eq!(order(&mut s, "never finished"), ClosedBy::Person);
+    assert_eq!(said(&s), ["gone person"]);
+}
+
+#[test]
+fn an_order_about_the_tab_the_closer_has_emptied_does_not_hide_the_close() {
+    let mut s = finished();
+    let facts = facts(STANDING, OwnWork::Saved);
+    let (decision, _) = s.judge("s", &facts, None, true).unwrap();
+    s.left("s", leaving(&decision, &facts, Before::default(), NOW));
+    let by = s.ended_by_order("s", String::new(), NOW + 1);
+    assert_eq!(by, ClosedBy::Runner);
+    assert_eq!(said(&s), ["closed runner"]);
+    assert_eq!(s.memory.closes.len(), 1);
+}
+
+/// It may be another one, so its end is not the closer's.
+#[test]
+fn a_session_that_runs_again_in_the_tab_has_not_left() {
+    let mut s = finished();
+    let facts = facts(STANDING, OwnWork::Saved);
+    let (decision, _) = s.judge("s", &facts, None, true).unwrap();
+    s.left("s", leaving(&decision, &facts, Before::default(), NOW));
+    // Remembered over a restart, and also when its finish no longer counts.
+    s.memory.let_go("s");
+    s.forget(|_| false);
+    assert!(s.has_left("s"));
+    s.runs_again("s");
+    assert_eq!(s.left_tab_is_gone("s"), None);
+    assert_eq!(s.memory.closes, []);
+}
+
+#[test]
+fn what_coord_has_to_hear_is_kept_with_what_it_was_told() {
+    let mut s = finished();
+    let message = |n: usize| Message {
+        about: about(),
+        event: tell::gone(Ended::Exited),
+        inputs: String::new(),
+        at: NOW + n as Ms,
+    };
+    s.say([message(0)]);
+    let id = s.memory.unsent[0].journal_id;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("finished-sessions.json");
+    write(&path, &s.memory, false, NOW).unwrap();
+    // The same message once more, which coord knows by its id.
+    assert_eq!(load(&path, NOW).memory.unsent[0].journal_id, id);
+
+    s.say((0..UNSENT).map(message));
+    assert_eq!(s.memory.unsent.len(), UNSENT);
+    assert!(s
+        .memory
+        .unsent
+        .iter()
+        .all(|waiting| waiting.journal_id != id));
 }
 
 #[test]
@@ -368,12 +447,50 @@ fn a_restart_does_not_forget_what_a_session_has_to_hear() {
 fn the_memory_is_the_same_after_its_file() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("deeper").join("finished-sessions.json");
-    assert_eq!(load(&path), Memory::default());
+    let none = load(&path, NOW);
+    assert_eq!((&none.memory, none.unread), (&Memory::default(), false));
     let memory = held().memory;
-    write(&path, &memory).unwrap();
-    assert_eq!(load(&path), memory);
+    write(&path, &memory, false, NOW).unwrap();
+    let again = load(&path, NOW);
+    assert_eq!((&again.memory, &again.saved), (&memory, &memory));
+    assert!(!again.unread);
+}
+
+/// Closing may have been paused, and nobody would look at the closes.
+#[test]
+fn a_memory_that_cannot_be_read_pauses_closing_and_is_kept() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("finished-sessions.json");
     std::fs::write(&path, b"{ half a file").unwrap();
-    assert_eq!(load(&path), Memory::default());
+    let state = load(&path, NOW);
+    let pause = Pause {
+        since: NOW,
+        closes: vec![],
+        memory_unreadable: true,
+    };
+    assert_eq!(state.memory.pause, Some(pause));
+    // To be written, and the old file goes out of the way for it.
+    assert_ne!(state.memory, state.saved);
+    assert!(state.unread);
+    write(&path, &state.memory, state.unread, NOW).unwrap();
+    assert_eq!(load(&path, NOW + 1).memory, state.memory);
+    let aside = path.with_file_name(format!("finished-sessions.unread-{NOW}.json"));
+    assert_eq!(std::fs::read(aside).unwrap(), b"{ half a file");
+}
+
+/// A folder in its place cannot be read as a file either.
+#[test]
+fn a_memory_that_cannot_be_moved_is_not_written_over() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("finished-sessions.json");
+    std::fs::create_dir(&path).unwrap();
+    let state = load(&path, NOW);
+    assert!(state.unread && state.memory.pause.is_some());
+    // What was set aside from it once is there already, and is not empty.
+    let aside = path.with_file_name(format!("finished-sessions.unread-{NOW}.json"));
+    std::fs::create_dir_all(aside.join("full")).unwrap();
+    assert!(write(&path, &state.memory, true, NOW).is_err());
+    assert!(path.is_dir());
 }
 
 #[test]

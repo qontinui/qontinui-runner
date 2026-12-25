@@ -12,16 +12,25 @@ use session_lifecycle::closing::tell::{self, Ended, Event};
 use session_lifecycle::closing::{Decision, ExitFailed, Facts, Ms, Read, Why, HOUR};
 use tracing::warn;
 
-use super::memory::{Closed, Head, Memory, Subject, ToSay};
+use super::events::{to_send, Message};
+use super::memory::{Before, Closed, Head, Left, Memory, Pause, Subject, ToSay, Unsent};
 use super::reports::Reports;
 use super::standing::{standing, Mark, Row as CoordRow, Said, Standing};
 use super::view;
+use crate::session::closed_sessions::ClosedBy;
+use crate::session::set_aside::{drop_old, set_aside};
+
+/// How many messages wait for the outbox at most. The oldest go first.
+const UNSENT: usize = 1_000;
 
 #[derive(Default)]
 pub(super) struct State {
     pub memory: Memory,
     /// The memory as its file has it.
     saved: Memory,
+    /// The file could not be read and is still in its place. Nothing is written
+    /// over it.
+    unread: bool,
     /// Closes that failed, by Claude session id, each with the finish it was
     /// about. Not kept over a restart: a session whose tab outlives one gets its
     /// tries anew.
@@ -48,6 +57,16 @@ pub(super) struct State {
 /// How long a session without a tab is remembered that was taken back or that a
 /// person used. After a restart its tab comes back only after some minutes.
 const WITHOUT_A_TAB: Ms = 24 * HOUR;
+
+/// A session that was ended for being finished, as it was right before.
+pub(super) struct Leaving<'a> {
+    pub decision: &'a Decision,
+    pub facts: &'a Facts,
+    pub was: Before,
+    /// A person or a command had asked for it.
+    pub on_request: bool,
+    pub at: Ms,
+}
 
 /// What a look at a session's finish asks for.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -205,33 +224,95 @@ impl State {
         self.failed.insert(id.to_string(), (finish, failed));
     }
 
-    /// The closer ended the session at `at`. It is looked at twice more. Nothing
-    /// comes of it when an order was faster ([`Self::ended_by_order`]).
-    pub fn closed(
-        &mut self,
-        id: &str,
-        decision: &Decision,
-        facts: &Facts,
-        trees: Vec<PathBuf>,
-        process_started: Option<Ms>,
-        at: Ms,
-    ) -> (Option<Subject>, Vec<Event>) {
-        let Some(kept) = self.memory.sessions.remove(id) else {
-            return (None, Vec::new());
+    /// Coord has to hear this. It is kept with the memory until the outbox has it
+    /// ([`super::events::deliver`]).
+    pub fn say(&mut self, messages: impl IntoIterator<Item = Message>) {
+        let messages = messages.into_iter().filter_map(|m| to_send(&m));
+        self.say_later(messages.collect());
+    }
+
+    fn say_later(&mut self, messages: Vec<Unsent>) {
+        let unsent = &mut self.memory.unsent;
+        unsent.extend(messages);
+        let over = unsent.len().saturating_sub(UNSENT);
+        if over > 0 {
+            warn!(
+                over,
+                "closing: too many messages wait for coord, so the oldest are dropped"
+            );
+            unsent.drain(..over);
+        }
+    }
+
+    /// Claude Code left on an `/exit` that was typed for its session being
+    /// finished. The tab goes with it, or later ([`Self::left_tab_is_gone`]).
+    pub fn left(&mut self, id: &str, leaving: Leaving) {
+        let Some(kept) = self.memory.sessions.get_mut(id) else {
+            // An order was faster (`ended_by_order`).
+            return;
         };
+        let Leaving {
+            decision,
+            facts,
+            was,
+            on_request,
+            at,
+        } = leaving;
+        let events = match on_request {
+            false => tell::closed(&mut kept.was_told(), decision, facts),
+            true if kept.ended => Vec::new(),
+            true => vec![tell::gone(Ended::ByAPerson)],
+        };
+        let news = events.into_iter().filter_map(|event| {
+            to_send(&Message {
+                about: kept.coord,
+                event,
+                inputs: format!("{facts:?}"),
+                at,
+            })
+        });
+        kept.left = Some(Left {
+            at,
+            on_request,
+            was,
+            news: news.collect(),
+        });
+    }
+
+    /// Did it leave like that, and is its tab still to be seen gone?
+    pub fn has_left(&self, id: &str) -> bool {
+        let kept = self.memory.sessions.get(id);
+        kept.is_some_and(|kept| kept.left.is_some())
+    }
+
+    /// The tab is gone of a session that had [`Self::left`]: it is closed now.
+    /// Answers by whom and when. What the closer ended itself is looked at twice
+    /// more. `None`: it had not left like that.
+    pub fn left_tab_is_gone(&mut self, id: &str) -> Option<(ClosedBy, Ms)> {
+        let kept = self.memory.sessions.get_mut(id)?;
+        let (coord, left) = (kept.coord, kept.left.take()?);
+        self.memory.sessions.remove(id);
         self.drop_the_rest(id);
+        self.say_later(left.news);
+        if left.on_request {
+            return Some((ClosedBy::Person, left.at));
+        }
         self.memory.closes.push(Closed {
             claude_session_id: id.to_string(),
-            coord: kept.coord,
-            at,
-            process_started,
-            trees,
+            coord,
+            at: left.at,
+            was: left.was,
             ..Closed::default()
         });
-        (
-            kept.coord,
-            tell::closed(&mut kept.was_told(), decision, facts),
-        )
+        Some((ClosedBy::Runner, left.at))
+    }
+
+    /// A `claude` runs in the tab again after the session had [`Self::left`]:
+    /// whatever ends the tab now, it is not that close.
+    pub fn runs_again(&mut self, id: &str) {
+        if let Some(kept) = self.memory.sessions.get_mut(id) {
+            kept.left = None;
+        }
     }
 
     /// The session ended some other way. Said once.
@@ -248,12 +329,23 @@ impl State {
     }
 
     /// A person ordered the end of the session, and it came. Nothing is left to
-    /// decide about it, nor for a close of the closer that was under way.
-    pub fn ended_by_order(&mut self, id: &str, now: Ms) -> Option<(Subject, Event)> {
+    /// decide about it, nor for a close of the closer that was under way. Answers
+    /// who ended the session: where the closer had, only the tab was left over.
+    /// `inputs`: as in [`Message`].
+    pub fn ended_by_order(&mut self, id: &str, inputs: String, now: Ms) -> ClosedBy {
+        if let Some((by, _)) = self.left_tab_is_gone(id) {
+            return by;
+        }
         let said = self.ended(id, Ended::ByAPerson, now);
+        self.say(said.map(|(about, event)| Message {
+            about: Some(about),
+            event,
+            inputs,
+            at: now,
+        }));
         self.memory.sessions.remove(id);
         self.drop_the_rest(id);
-        said
+        ClosedBy::Person
     }
 
     /// `tabs` are there now.
@@ -272,6 +364,7 @@ impl State {
         let lately = |at: Option<Ms>| at.is_some_and(|at| now - at < WITHOUT_A_TAB);
         self.memory.sessions.retain(|id, kept| {
             has_a_tab(id)
+                || kept.left.is_some()
                 || (kept.has_a_finish() && !kept.ended)
                 || lately(kept.taken_back)
                 || lately(kept.person)
@@ -293,22 +386,48 @@ fn path() -> PathBuf {
         .join("finished-sessions.json")
 }
 
-/// The memory a file holds. Without a readable one the closer starts anew:
-/// every finish is on the session's own record, so only the times of the holds,
-/// the looks after a close and a pause are lost.
-fn load(path: &Path) -> Memory {
+/// The state a runner starts with, from the memory in its file. When there is one
+/// that cannot be read, closing is paused: it may have been, and which closes
+/// still have to be looked at is not known either. Every finish is on the
+/// session's own record, so besides that only the times of the holds are lost.
+fn load(path: &Path, now: Ms) -> State {
+    drop_old(path, now);
     let read = match std::fs::read(path) {
-        Ok(body) => serde_json::from_slice(&body).map_err(|e| e.to_string()),
+        Ok(body) => serde_json::from_slice::<Memory>(&body).map_err(|e| e.to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Memory::default()),
         Err(e) => Err(e.to_string()),
     };
-    read.unwrap_or_else(|why| {
-        warn!(path = %path.display(), %why, "closing: the memory could not be read and starts anew");
-        Memory::default()
-    })
+    match read {
+        Ok(memory) => State {
+            saved: memory.clone(),
+            memory,
+            ..State::default()
+        },
+        Err(why) => {
+            warn!(path = %path.display(), %why, "closing: the memory could not be read, so closing is paused on this computer");
+            State {
+                memory: Memory {
+                    pause: Some(Pause {
+                        since: now,
+                        memory_unreadable: true,
+                        ..Pause::default()
+                    }),
+                    ..Memory::default()
+                },
+                unread: true,
+                ..State::default()
+            }
+        }
+    }
 }
 
-fn write(path: &Path, memory: &Memory) -> Result<(), String> {
+/// Write `memory` to its file. `unread`: the one that is there could not be read,
+/// and has to be out of the way first.
+fn write(path: &Path, memory: &Memory, unread: bool, now: Ms) -> Result<(), String> {
+    if unread && path.exists() {
+        let aside = set_aside(path, now).map_err(|e| format!("the unread file stays: {e}"))?;
+        warn!(aside = %aside.display(), "closing: the unreadable memory is kept aside");
+    }
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }
@@ -318,14 +437,8 @@ fn write(path: &Path, memory: &Memory) -> Result<(), String> {
 
 /// Do something with the one state. Reads its file on the first use.
 pub(super) fn with<R>(act: impl FnOnce(&mut State) -> R) -> R {
-    static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
-        let memory = load(&path());
-        Mutex::new(State {
-            saved: memory.clone(),
-            memory,
-            ..State::default()
-        })
-    });
+    static STATE: LazyLock<Mutex<State>> =
+        LazyLock::new(|| Mutex::new(load(&path(), super::now())));
     act(&mut STATE.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
@@ -334,16 +447,19 @@ pub(super) fn with<R>(act: impl FnOnce(&mut State) -> R) -> R {
 pub(super) fn save() {
     static WRITING: Mutex<()> = Mutex::new(());
     let _in_turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    let changed = with(|s| (s.memory != s.saved).then(|| s.memory.clone()));
-    let Some(memory) = changed else {
+    let changed = with(|s| (s.memory != s.saved).then(|| (s.memory.clone(), s.unread)));
+    let Some((memory, unread)) = changed else {
         return;
     };
-    match write(&path(), &memory) {
-        Ok(()) => with(|s| s.saved = memory),
+    match write(&path(), &memory, unread, super::now()) {
+        Ok(()) => with(|s| {
+            s.saved = memory;
+            s.unread = false;
+        }),
         Err(why) => warn!(%why, "closing: the memory could not be written"),
     }
 }
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
-mod tests;
+pub(super) mod tests;

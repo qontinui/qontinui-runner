@@ -17,12 +17,11 @@ use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::events::{self, Message};
+use super::events;
 use super::recently_closed::{self, Gone};
 use super::{pass, state, tabs, Here};
 use crate::commands::terminal::record_close_for;
 use crate::mcp::remote_terminal::end_slots;
-use crate::session::closed_sessions::ClosedBy;
 use crate::session::in_flight::SessionInFlight;
 use crate::session::session_lifecycle_store::{
     CloseOutcome, SessionLifecycleStore, TerminalSessionRecord, CLOSE_REASON_EXPLICIT,
@@ -370,16 +369,11 @@ async fn say_so(
         return;
     };
     let at = super::now();
-    let said = state::with(|s| s.ended_by_order(&record.claude_session_id, at));
-    let messages = said.into_iter().map(|(about, event)| Message {
-        about: Some(about),
-        event,
-        inputs: format!("{answer:?}"),
-        at,
-    });
-    events::send(here, messages.collect()).await;
-    pass::save().await;
-    let by = Some(ClosedBy::Person);
+    let inputs = format!("{answer:?}");
+    let by = Some(state::with(|s| {
+        s.ended_by_order(&record.claude_session_id, inputs, at)
+    }));
+    events::deliver(here).await;
     recently_closed::add(here, vec![Gone { record, by, at }]).await;
 }
 

@@ -31,6 +31,7 @@ use uuid::Uuid;
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
 use crate::session::closing::finish_check::{check, FinishCheck, NotChecked};
 use crate::session::closing::on_request::{close_anyway, close_now, CloseNowReply, CloseNowResult};
+use crate::session::closing::pause::Pause;
 use crate::session::closing::{overview, pause, view::Overview};
 use crate::terminal::TerminalManager;
 
@@ -75,16 +76,23 @@ struct Unpause {
     finding_id: Option<String>,
 }
 
-/// `POST /sessions/closing/unpause` with `{"finding_id": "<uuid>"}`.
+/// `POST /sessions/closing/unpause` with `{"finding_id": "<uuid>"}`. The finding
+/// may speak of one close only, so the answer names all that had paused it.
 async fn unpause(body: Option<Json<Unpause>>) -> Result<Json<ApiResponse<Value>>, HandlerError> {
     let finding = body
         .and_then(|Json(body)| finding_of(&body))
         .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "finding_id_required"))?;
-    let was_paused = pause::end(finding).await;
-    Ok(Json(ApiResponse::success(json!({
+    let was = pause::end(finding).await;
+    Ok(Json(ApiResponse::success(unpaused(was.as_ref()))))
+}
+
+fn unpaused(was: Option<&Pause>) -> Value {
+    json!({
         "paused": false,
-        "wasPaused": was_paused,
-    }))))
+        "wasPaused": was.is_some(),
+        "falseCloses": was.map(|pause| pause.closes.as_slice()).unwrap_or_default(),
+        "memoryUnreadable": was.is_some_and(|pause| pause.memory_unreadable),
+    })
 }
 
 fn finding_of(body: &Unpause) -> Option<Uuid> {
@@ -250,5 +258,23 @@ mod tests {
         assert_eq!(finding_of(&given(&finding.to_string())), Some(finding));
         assert_eq!(finding_of(&given("because")), None);
         assert_eq!(finding_of(&Unpause::default()), None);
+    }
+
+    #[test]
+    fn the_end_of_a_pause_names_every_close_that_made_it() {
+        let named = json!([
+            {"claudeSessionId": "s", "reasons": ["dialog_open"]},
+            {"claudeSessionId": "t", "reasons": ["dialog_open"]},
+        ]);
+        let pause = json!({"since": 7, "closes": named, "memoryUnreadable": true});
+        let pause: Pause = serde_json::from_value(pause).unwrap();
+        assert_eq!(
+            unpaused(Some(&pause)),
+            json!({"paused": false, "wasPaused": true, "falseCloses": named, "memoryUnreadable": true})
+        );
+        assert_eq!(
+            unpaused(None),
+            json!({"paused": false, "wasPaused": false, "falseCloses": [], "memoryUnreadable": false})
+        );
     }
 }

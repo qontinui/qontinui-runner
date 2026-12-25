@@ -21,7 +21,7 @@ use super::coord::{self, SessionRow};
 use super::events::{self, Message};
 use super::memory::{Closed, Memory};
 use super::trees::{self, Own};
-use super::{activity, as_it_was, pass, state, Here};
+use super::{activity, as_it_was, state, Here};
 use crate::agent_worktree::custody::TranscriptCopy;
 
 /// How many closes one round looks at.
@@ -36,7 +36,13 @@ pub(super) fn look_again(here: &Here) {
     let Ok(round) = ROUND.try_lock() else {
         return;
     };
-    let due = state::with(|s| s.memory.looks_due(super::now(), A_ROUND));
+    let now = super::now();
+    let old = state::with(|s| s.memory.forget_old_closes(now));
+    for close in old {
+        let why = close.not_looked.as_deref().unwrap_or("nobody tried");
+        warn!(session = %close.claude_session_id, %why, "closing: nobody will find out whether this close ended something");
+    }
+    let due = state::with(|s| s.memory.looks_due(now, A_ROUND));
     if due.is_empty() {
         return;
     }
@@ -79,16 +85,21 @@ async fn look_at_all(here: &Here, due: Vec<(Closed, Look)>) {
             Ok(found) => found,
             Err(why) => {
                 info!(session = %id, look = look.word(), %why, "closing: a closed session could not be looked at yet");
+                state::with(|s| s.memory.not_looked(&close, why));
                 continue;
             }
         };
         let now = super::now();
-        let message = state::with(|s| keep(&mut s.memory, &close, look, &found, now));
-        if message.event.false_close {
-            warn!(session = %id, reasons = ?message.event.reasons, "closing: this close ended something, so closing is paused on this computer until the cause is recorded");
+        let event = state::with(|s| {
+            let message = keep(&mut s.memory, &close, look, &found, now);
+            let event = message.event.clone();
+            s.say([message]);
+            event
+        });
+        if event.false_close {
+            warn!(session = %id, reasons = ?event.reasons, "closing: this close ended something, so closing is paused on this computer until the cause is recorded");
         }
-        events::send(here, vec![message]).await;
-        pass::save().await;
+        events::deliver(here).await;
     }
 }
 
@@ -102,16 +113,16 @@ async fn look_at(
     let Some(Read::Known(question_asked)) = row.map(coord::question_asked) else {
         return Err("coord did not say whether a question of it is open".into());
     };
-    let (closed_at, started) = (close.at, close.process_started);
+    let (closed_at, started) = (close.at, close.was.process_started);
     let then = spawn_blocking_tracked(move || as_it_was::read(copies, started, closed_at));
     let Ok(then) = timeout(LIMIT, then).await else {
         return Err("its transcript took too long to read".into());
     };
     let then = then.map_err(|e| e.to_string())??;
-    let only_here_since = if close.trees.is_empty() {
+    let only_here_since = if close.was.trees.is_empty() {
         None
     } else {
-        only_here_since(closed_at, &trees::look_at(close.trees.clone()).await)?
+        only_here_since(closed_at, &trees::look_at(close.was.trees.clone()).await)?
     };
     Ok(Found {
         closed_at,

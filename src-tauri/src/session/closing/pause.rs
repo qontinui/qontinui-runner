@@ -3,15 +3,14 @@
 
 use uuid::Uuid;
 
+pub(crate) use super::memory::Pause;
 use super::state;
 
-/// Closing may go on: `finding` names the cause of the pause. Answers whether it
-/// was paused.
-pub(crate) async fn end(finding: Uuid) -> bool {
-    let was = state::with(|s| s.memory.pause.take());
-    if let Some(pause) = &was {
-        tracing::info!(%finding, session = %pause.claude_session_id, "closing: no longer paused");
-        super::pass::save().await;
-    }
-    was.is_some()
+/// Closing may go on: `finding` names the cause of the pause. Answers what had
+/// paused it: a finding may speak of one of several closes only.
+pub(crate) async fn end(finding: Uuid) -> Option<Pause> {
+    let was = state::with(|s| s.memory.pause.take())?;
+    tracing::info!(%finding, ?was, "closing: no longer paused");
+    super::pass::save().await;
+    Some(was)
 }

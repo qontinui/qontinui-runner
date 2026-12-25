@@ -2,7 +2,7 @@ use session_lifecycle::closing::{OwnWork, HOUR, MINUTE};
 use uuid::Uuid;
 
 use super::super::as_it_was::tests::{answer, prompt, wake_up, Session, BEGAN, CLOSED};
-use super::super::memory::Subject;
+use super::super::memory::{Before, Subject};
 use super::super::trees::Tree;
 use super::*;
 use crate::mcp::session_work_status::{ObservedRow, OperatorQuestion};
@@ -15,7 +15,10 @@ fn close() -> Closed {
             tenant_id: None,
         }),
         at: CLOSED,
-        process_started: Some(BEGAN),
+        was: Before {
+            process_started: Some(BEGAN),
+            ..Before::default()
+        },
         ..Closed::default()
     }
 }
@@ -59,8 +62,9 @@ async fn a_wake_up_pending_at_the_close_makes_it_a_false_one_and_pauses_closing(
     assert_eq!(message.event.action, Some("look_1h"));
     assert_eq!(message.about, close().coord);
     let pause = memory.pause.unwrap();
-    assert_eq!(pause.claude_session_id, "s");
-    assert_eq!(pause.reasons, ["wake_up_pending"]);
+    assert_eq!(pause.closes.len(), 1);
+    assert_eq!(pause.closes[0].claude_session_id, "s");
+    assert_eq!(pause.closes[0].reasons, ["wake_up_pending"]);
 }
 
 #[tokio::test]

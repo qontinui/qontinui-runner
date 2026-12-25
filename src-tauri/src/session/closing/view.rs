@@ -10,7 +10,7 @@ use session_lifecycle::closing::{
 };
 use uuid::Uuid;
 
-use super::memory::{Kept, Pause, Subject};
+use super::memory::{FalseClose, Kept, Pause, Subject};
 use super::trees::Tree;
 use crate::terminal::layout::RegisteredPage;
 
@@ -183,39 +183,38 @@ impl Counts {
 pub(crate) struct Closing {
     /// `on`, `shadow`, `off` or `paused`.
     pub state: &'static str,
-    /// What switched it off. `None` when it is on.
+    /// What switched it off, or paused it. `None` when it is on.
     pub source: Option<&'static str>,
     pub since: Option<Ms>,
-    pub paused_by: Option<PausedBy>,
-}
-
-/// The close that stopped it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PausedBy {
-    pub claude_session_id: String,
-    pub reasons: Vec<String>,
+    /// The close that paused it. `None` when only `memory_unreadable` is why.
+    pub paused_by: Option<FalseClose>,
+    /// Every close that ended something since then, that one first. All of them
+    /// are to be looked into before the pause is lifted.
+    pub false_closes: Vec<FalseClose>,
 }
 
 impl Closing {
     pub fn of(switch: Switch, pause: Option<&Pause>) -> Self {
+        // The closes are named beside it, so this word hides none of them.
+        let paused_by = match pause {
+            Some(pause) if pause.memory_unreadable => "memory_unreadable",
+            _ => "false_close",
+        };
         let (state, source) = match switch {
             Switch::On => ("on", None),
             Switch::Shadow => ("shadow", Some("setting")),
             Switch::Off(OffBy::Setting) => ("off", Some("setting")),
             Switch::Off(OffBy::MachineSwitch) => ("off", Some("machine_switch")),
             Switch::Off(OffBy::SettingsUnreadable) => ("off", Some("settings_unreadable")),
-            Switch::Paused => ("paused", Some("false_close")),
+            Switch::Paused => ("paused", Some(paused_by)),
         };
         let pause = pause.filter(|_| switch == Switch::Paused);
         Closing {
             state,
             source,
             since: pause.map(|p| p.since),
-            paused_by: pause.map(|p| PausedBy {
-                claude_session_id: p.claude_session_id.clone(),
-                reasons: p.reasons.clone(),
-            }),
+            paused_by: pause.and_then(|p| p.closes.first().cloned()),
+            false_closes: pause.map(|p| p.closes.clone()).unwrap_or_default(),
         }
     }
 }
@@ -374,16 +373,31 @@ mod tests {
 
     #[test]
     fn a_pause_is_named_only_while_it_is_what_stops_the_closing() {
-        let pause = Pause {
-            since: 7,
-            claude_session_id: "s".into(),
-            reasons: vec!["wake_up_pending".into()],
+        let close = |id: &str, reason: &str| FalseClose {
+            claude_session_id: id.into(),
+            reasons: vec![reason.into()],
         };
-        let paused = serde_json::to_value(Closing::of(Switch::Paused, Some(&pause))).unwrap();
+        let mut pause = Pause {
+            since: 7,
+            closes: vec![close("s", "wake_up_pending"), close("t", "dialog_open")],
+            memory_unreadable: false,
+        };
+        let paused = |pause: &Pause| serde_json::to_value(Closing::of(Switch::Paused, Some(pause)));
         assert_eq!(
-            paused,
+            paused(&pause).unwrap(),
             json!({"state": "paused", "source": "false_close", "since": 7,
-                   "pausedBy": {"claudeSessionId": "s", "reasons": ["wake_up_pending"]}})
+            "pausedBy": {"claudeSessionId": "s", "reasons": ["wake_up_pending"]},
+            "falseCloses": [
+                {"claudeSessionId": "s", "reasons": ["wake_up_pending"]},
+                {"claudeSessionId": "t", "reasons": ["dialog_open"]},
+            ]})
+        );
+        pause.memory_unreadable = true;
+        pause.closes.clear();
+        assert_eq!(
+            paused(&pause).unwrap(),
+            json!({"state": "paused", "source": "memory_unreadable", "since": 7,
+                   "pausedBy": null, "falseCloses": []})
         );
         let off = Closing::of(Switch::Off(OffBy::Setting), Some(&pause));
         assert_eq!(

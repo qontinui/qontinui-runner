@@ -16,10 +16,10 @@ use super::closer::{self, Ending};
 use super::coord::{self, SessionRow};
 use super::events::{self, Message};
 use super::facts::{Look, Round};
-use super::memory::Kept;
+use super::memory::{Before, Kept};
 use super::recently_closed::Gone;
 use super::standing::Mark;
-use super::state::{self, ToRecord};
+use super::state::{self, Leaving, State, ToRecord};
 use super::tabs::{is_open, see, Seen, Tab};
 use super::view::{Row, Whose};
 use super::{audit, ci, finish_check, recently_closed, remind, trees, Here};
@@ -87,7 +87,6 @@ pub(super) async fn rows_of(tabs: &[Tab]) -> HashMap<String, SessionRow> {
 /// stands.
 pub(super) async fn settle(here: &Here, tabs: &[Tab], rows: &HashMap<String, SessionRow>) {
     let now = super::now();
-    let mut messages = Vec::new();
     let mut changes = Vec::new();
     state::with(|s| {
         for tab in tabs {
@@ -104,7 +103,7 @@ pub(super) async fn settle(here: &Here, tabs: &[Tab], rows: &HashMap<String, Ses
                 Some(Read::Unread) | None => Read::Unread,
             };
             let settled = s.settle(id, mark, row, tab.home.subject, tab.is_open(), now);
-            messages.extend(settled.event.map(|event| Message {
+            s.say(settled.event.map(|event| Message {
                 about: tab.home.subject,
                 event,
                 inputs: format!("{mark:?} {row:?}"),
@@ -116,7 +115,7 @@ pub(super) async fn settle(here: &Here, tabs: &[Tab], rows: &HashMap<String, Ses
     if !changes.is_empty() {
         write_records(here, changes).await;
     }
-    events::send(here, messages).await;
+    events::deliver(here).await;
 }
 
 async fn write_records(here: &Here, changes: Vec<(Tab, ToRecord)>) {
@@ -149,38 +148,61 @@ async fn write_records(here: &Here, changes: Vec<(Tab, ToRecord)>) {
     }
 }
 
-/// Tell coord which remembered sessions ended some other way, and forget those
-/// about which nothing is left to do.
+/// Tell coord which remembered sessions have ended, and forget those about which
+/// nothing is left to do.
 async fn say_what_ended(here: &Here, seen: &Seen) {
     let (now, last_stop) = (super::now(), last_stop());
-    let mut messages = Vec::new();
     let has_a_tab = |id: &str| seen.tabs.iter().any(|tab| tab.claude_session_id() == id);
-    state::with(|s| {
-        for (id, record) in &seen.remembered {
-            let Some(record) = record.as_ref().filter(|record| !is_open(record)) else {
-                continue;
-            };
-            let how = how_it_ended(record, s.has_seen(&record.terminal_id), last_stop);
-            let Some((about, event)) = s.ended(id, how, now) else {
-                continue;
-            };
-            messages.push(Message {
-                about: Some(about),
-                event,
-                inputs: format!("{:?}", record.close_reason),
-                at: now,
-            });
-        }
-        for (id, record) in &seen.remembered {
-            if record.is_none() {
-                s.memory.sessions.remove(id);
-            }
-        }
+    let closed = state::with(|s| {
+        let closed = note_what_ended(s, &seen.remembered, has_a_tab, last_stop, now);
         s.forget(now, has_a_tab);
+        closed
     });
     trees::retain(has_a_tab);
     ci::READINGS.retain(has_a_tab);
-    events::send(here, messages).await;
+    events::deliver(here).await;
+    recently_closed::add(here, closed).await;
+}
+
+/// Answers the sessions that an `/exit` from here had ended and whose tab is gone
+/// by now, whatever took it.
+fn note_what_ended(
+    s: &mut State,
+    remembered: &[(String, Option<TerminalSessionRecord>)],
+    has_a_tab: impl Fn(&str) -> bool,
+    last_stop: Option<Ms>,
+    now: Ms,
+) -> Vec<Gone> {
+    let mut closed = Vec::new();
+    for (id, record) in remembered {
+        if record.as_ref().is_some_and(is_open) {
+            continue;
+        }
+        if s.has_left(id) {
+            if !has_a_tab(id) {
+                let ended = s.left_tab_is_gone(id).zip(record.clone());
+                closed.extend(ended.map(|((by, at), record)| Gone {
+                    record,
+                    by: Some(by),
+                    at,
+                }));
+            }
+            continue;
+        }
+        let Some(record) = record else {
+            s.memory.sessions.remove(id);
+            continue;
+        };
+        let how = how_it_ended(record, s.has_seen(&record.terminal_id), last_stop);
+        let said = s.ended(id, how, now);
+        s.say(said.map(|(about, event)| Message {
+            about: Some(about),
+            event,
+            inputs: format!("{:?}", record.close_reason),
+            at: now,
+        }));
+    }
+    closed
 }
 
 /// When the runner before this one began to stop. `None`: nobody knows.
@@ -256,7 +278,7 @@ async fn decide_and_close(
     if !judged.take_back.is_empty() {
         take_back(here, judged.take_back).await;
     }
-    events::send(here, judged.messages).await;
+    events::deliver(here).await;
     if !clock_ok {
         return Some(Vec::new());
     }
@@ -281,7 +303,6 @@ async fn decide_and_close(
 /// What the decisions of one pass ask for.
 #[derive(Default)]
 struct Judged {
-    messages: Vec<Message>,
     take_back: Vec<(Tab, Ms, Why)>,
     /// They wait to hear that their finish was taken back.
     tell: Vec<Tab>,
@@ -295,11 +316,14 @@ fn judge<'a>(looks: impl Iterator<Item = (&'a Tab, Look)>) -> Judged {
         let mut list = std::collections::BTreeMap::new();
         for (tab, look) in looks {
             let id = tab.claude_session_id();
+            if look.process_started.is_some() {
+                s.runs_again(id);
+            }
             let Some((decision, event)) = s.judge(id, &look.facts, look.waits_for, tab.is_open())
             else {
                 continue;
             };
-            judged.messages.extend(event.map(|event| Message {
+            s.say(event.map(|event| Message {
                 about: tab.home.subject,
                 event,
                 inputs: format!("{:?}", look.facts),
@@ -361,6 +385,9 @@ fn whose(tab: &Tab) -> Whose {
 async fn take_back(here: &Here, sessions: Vec<(Tab, Ms, Why)>) {
     let here = here.clone();
     let done = spawn_blocking_tracked(move || {
+        // Before coord and the record hear of it. A finish that comes back after a
+        // stop in between is looked at once more.
+        state::save();
         for (tab, at, why) in sessions {
             let id = tab.claude_session_id();
             let told = here.store.take_finish_back(id, at, |record| {
@@ -369,7 +396,6 @@ async fn take_back(here: &Here, sessions: Vec<(Tab, Ms, Why)>) {
             });
             info!(session = %id, at, ?why, ?told, "closing: the finish was taken back");
         }
-        state::save();
     });
     if let Err(e) = done.await {
         warn!(error = %e, "closing: a finish was not taken back");
@@ -386,14 +412,32 @@ pub(super) enum By {
     ARequest,
 }
 
-/// How the list of closed sessions says that this one ended. `None`: something
-/// of it is still there.
-fn closed_by(ending: Ending, by: By) -> Option<ClosedBy> {
-    match (ending, by) {
-        (Ending::Closed, By::TheRunner) => Some(ClosedBy::Runner),
-        (Ending::Closed, By::ARequest) => Some(ClosedBy::Person),
-        (Ending::Removed, _) => Some(ClosedBy::Exited),
-        (Ending::Emptied | Ending::Failed { .. } | Ending::LeftAlone, _) => None,
+/// Note what came of a close. Answers how the list of closed sessions says that
+/// this one ended, and when. `None`: something of it is still there.
+fn note_the_ending(
+    s: &mut State,
+    id: &str,
+    ending: Ending,
+    leaving: Leaving,
+) -> Option<(ClosedBy, Ms)> {
+    let now = leaving.at;
+    match ending {
+        Ending::Closed => {
+            s.left(id, leaving);
+            // Nothing is remembered of it when a person's order was faster.
+            Some(s.left_tab_is_gone(id).unwrap_or((ClosedBy::Person, now)))
+        }
+        Ending::Emptied => {
+            s.left(id, leaving);
+            None
+        }
+        // Who removes what is left of a tab has not ended its session.
+        Ending::Removed => Some(s.left_tab_is_gone(id).unwrap_or((ClosedBy::Exited, now))),
+        Ending::Failed { stuck } => {
+            s.close_failed(id, stuck, now);
+            None
+        }
+        Ending::LeftAlone => None,
     }
 }
 
@@ -474,40 +518,26 @@ pub(super) async fn close(here: &Here, tab: &Tab, by: By) -> Came {
     }
 
     let ending = closer::end(here, tab, &decision, &facts).await;
-    let now = super::now();
-    let (about, events) = state::with(|s| match (ending, by) {
-        (Ending::Closed, By::TheRunner) => {
-            s.closed(id, &decision, &facts, details.trees, process_started, now)
-        }
-        (Ending::Closed, By::ARequest) => match s.ended(id, Ended::ByAPerson, now) {
-            Some((about, event)) => (Some(about), vec![event]),
-            None => (None, Vec::new()),
+    let leaving = Leaving {
+        decision: &decision,
+        facts: &facts,
+        was: Before {
+            process_started,
+            trees: details.trees,
+            trees_incomplete: false,
         },
-        (Ending::Failed { stuck }, _) => {
-            s.close_failed(id, stuck, now);
-            (None, Vec::new())
-        }
-        (Ending::Removed | Ending::Emptied | Ending::LeftAlone, _) => (None, Vec::new()),
-    });
+        on_request: by == By::ARequest,
+        at: super::now(),
+    };
+    let ended = state::with(|s| note_the_ending(s, id, ending, leaving));
     info!(session = %id, tab = %tab.id, ?ending, ?by, "closing: tried to close a finished tab");
-    let inputs = format!("{facts:?}");
-    let messages = events.into_iter().map(|event| Message {
-        about,
-        event,
-        inputs: inputs.clone(),
-        at: now,
+    events::deliver(here).await;
+    let gone = ended.map(|(by, at)| Gone {
+        record: tab.record.clone(),
+        by: Some(by),
+        at,
     });
-    events::send(here, messages.collect()).await;
-    save().await;
-    if let Some(by) = closed_by(ending, by) {
-        let record = tab.record.clone();
-        let gone = vec![Gone {
-            record,
-            by: Some(by),
-            at: now,
-        }];
-        recently_closed::add(here, gone).await;
-    }
+    recently_closed::add(here, gone.into_iter().collect()).await;
     Came {
         decision: Ok(decision),
         ending: Some(ending),
@@ -576,17 +606,8 @@ mod tests {
         });
         assert!(still_finished(used, None).is_err());
     }
-
-    #[test]
-    fn a_tab_is_listed_with_who_ended_it() {
-        for by in [By::TheRunner, By::ARequest] {
-            assert_eq!(closed_by(Ending::Removed, by), Some(ClosedBy::Exited));
-            assert_eq!(closed_by(Ending::Emptied, by), None);
-            assert_eq!(closed_by(Ending::LeftAlone, by), None);
-            assert_eq!(closed_by(Ending::Failed { stuck: true }, by), None);
-        }
-        let closed = |by| closed_by(Ending::Closed, by);
-        assert_eq!(closed(By::TheRunner), Some(ClosedBy::Runner));
-        assert_eq!(closed(By::ARequest), Some(ClosedBy::Person));
-    }
 }
+
+#[cfg(test)]
+#[path = "pass_ending_tests.rs"]
+mod endings;
