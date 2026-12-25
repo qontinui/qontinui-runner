@@ -1982,7 +1982,19 @@ where
             IdleStep::StandDown => return IdleWatchEnd::Busy,
             IdleStep::LimitShown => return IdleWatchEnd::LimitShown,
             IdleStep::Submit => match draw().await {
-                Some(turn) => return IdleWatchEnd::Ready(turn),
+                // The draw can take seconds: the prompt must still be there.
+                Some(turn) => match read() {
+                    Some(now)
+                        if now.exited.is_none()
+                            && matches!(probe_idle_prompt(&now.screen), IdlePromptProbe::Ready) =>
+                    {
+                        return IdleWatchEnd::Ready(turn)
+                    }
+                    _ => {
+                        debounce.reset();
+                        Some("the prompt changed while a turn was drawn".to_string())
+                    }
+                },
                 None => None,
             },
             IdleStep::Wait(why) => Some(why),
@@ -2126,7 +2138,10 @@ pub(crate) async fn prompt_when_idle_outcome(
 /// `initial_prompt` through it.
 pub(crate) fn spawn_prompt_when_idle(terminal_id: String, prompt: String, label: &'static str) {
     tauri::async_runtime::spawn(async move {
-        prompt_when_idle(&terminal_id, &prompt, label, IdleWait::NUDGE).await;
+        // A spent wake budget makes the prompt late, never lost.
+        while prompt_when_idle(&terminal_id, &prompt, label, IdleWait::NUDGE).await
+            == IdlePromptOutcome::BudgetSpent
+        {}
     });
 }
 
@@ -4059,9 +4074,31 @@ mod tests {
         );
         assert_eq!(
             reads.get(),
-            2,
-            "Ready is debounced over two identical reads"
+            3,
+            "Ready is debounced over two identical reads, and read again after the draw"
         );
+        // A prompt that went while the turn was drawn (a slow headroom read) is
+        // not submitted into; it is when it is back.
+        let reads = std::cell::Cell::new(0u32);
+        assert_eq!(
+            watch_for_idle_prompt(
+                || {
+                    reads.set(reads.get() + 1);
+                    let screen = if reads.get() == 3 {
+                        v2_screen(&["$ claude --resume abc", ""], 1, 0)
+                    } else {
+                        idle_bypass_screen()
+                    };
+                    Some(reading(None, screen))
+                },
+                poll,
+                wait,
+                drawn
+            )
+            .await,
+            IdleWatchEnd::Ready(())
+        );
+        assert_eq!(reads.get(), 6);
         let started = tokio::time::Instant::now();
         let end = watch_for_idle_prompt(
             || {

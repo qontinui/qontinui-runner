@@ -166,7 +166,8 @@ pub enum GridIdle {
 /// Has the session's user taken it away from the overlord ("Hands off", plan
 /// `2026-12-25-per-session-overlord-exemption-and-device-wake-budget`)? Only
 /// [`ExemptionRead::NotExempt`] lets the product type into a session, nudge it
-/// or close its window.
+/// or close its window. The continues of a session's own work (an account move,
+/// a usage-limit reset, a looping agent's next cycle) do not ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExemptionRead {
     NotExempt,

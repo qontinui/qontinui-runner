@@ -2163,6 +2163,10 @@ pub(crate) trait CloseEffects {
         session_id: &str,
         finished_at_ms: Option<i64>,
     ) -> Result<TranscriptFacts, String>;
+    /// (g) `finished_close` only: may the overlord still act on this session?
+    /// Asked last, because a person may press "Hands off" during the guard's
+    /// reads.
+    async fn still_not_exempt(&self, session_id: &str) -> bool;
     /// `finished_close` only: publish the batch's close-guard verdicts.
     fn publish_close_guards(&self, views: &[(String, wind_down::CloseGuardView)]);
     /// `finished_close` in `shadow`: log that this candidate WOULD be closed,
@@ -2359,6 +2363,15 @@ pub(crate) async fn close_batch<E: CloseEffects + Sync>(
                 outcomes.push(CandidateOutcome::ArmWithdrawn);
                 effects.publish_close_guards(&guard_views);
                 return outcomes;
+            }
+            if !effects.still_not_exempt(&session_id).await {
+                info!(
+                    session_id = %session_id,
+                    terminal_id = %terminal_id,
+                    "wind_down_executor: exempt from the overlord since the guard's reads, or that cannot be read — not closed"
+                );
+                outcomes.push(CandidateOutcome::NoLongerEligible);
+                continue;
             }
         }
         if admission == Admission::Shadow {
@@ -2676,6 +2689,12 @@ pub fn ownership_reusable(read_at: Instant, now: Instant) -> bool {
 
 #[async_trait::async_trait]
 impl CloseEffects for LiveCloseEffects<'_> {
+    async fn still_not_exempt(&self, session_id: &str) -> bool {
+        crate::session::session_org_store::read_exemptions(self.app)
+            .await
+            .read(Some(session_id))
+            == wind_down::ExemptionRead::NotExempt
+    }
     fn arm_still_admitted(&self, arm: CloseArm) -> Admission {
         match arm {
             CloseArm::Drain => {
@@ -3666,6 +3685,8 @@ mod tests {
         /// What `transcript_facts` answers, by terminal id. Absent =
         /// [`quiet_facts`], nothing after the finish.
         transcripts: HashMap<String, Result<TranscriptFacts, String>>,
+        /// The sessions pressed "Hands off" while the guard was reading.
+        pressed: Vec<String>,
         /// Every set of close-guard verdicts published, in order.
         guards: std::sync::Mutex<Vec<Vec<(String, wind_down::CloseGuardView)>>>,
         /// Whether `publish_close_guards` keeps what it is handed: the
@@ -3700,6 +3721,7 @@ mod tests {
                 stewards: HashMap::new(),
                 messages: HashMap::new(),
                 transcripts: HashMap::new(),
+                pressed: Vec::new(),
                 guards: std::sync::Mutex::new(Vec::new()),
                 publish_guards: std::sync::atomic::AtomicBool::new(true),
                 tokens: std::sync::Mutex::new(Vec::new()),
@@ -4122,6 +4144,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CloseEffects for RecordingEffects {
+        async fn still_not_exempt(&self, session_id: &str) -> bool {
+            !self.pressed.iter().any(|s| s == session_id)
+        }
         fn arm_still_admitted(&self, arm: CloseArm) -> Admission {
             self.log(format!("admitted?:{}", arm.word()));
             let n = self
@@ -4537,6 +4562,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CloseEffects for ManagerEffects {
+        async fn still_not_exempt(&self, _session_id: &str) -> bool {
+            true
+        }
         fn arm_still_admitted(&self, _arm: CloseArm) -> Admission {
             Admission::Close
         }
@@ -5753,6 +5781,21 @@ mod tests {
         assert_eq!(outcomes, vec![CandidateOutcome::ArmWithdrawn]);
         assert!(!effects.calls().contains(&"exit:t1".to_string()));
         assert!(!effects.calls().iter().any(|c| c.ends_with(":t2")));
+    }
+
+    /// "Hands off" pressed during the guard's reads stops that close and only
+    /// that one. Mutation: drop the read after the guard.
+    #[tokio::test]
+    async fn a_press_during_the_guards_reads_stops_that_close() {
+        let ids = batch(&["t1", "t2"]);
+        let mut effects = RecordingEffects::new().eligible("t1").eligible("t2");
+        effects.pressed = vec![ids[0].0.clone()];
+        let outcomes = close_batch(CloseArm::FinishedClose, ids, &effects).await;
+        assert_eq!(
+            outcomes,
+            vec![CandidateOutcome::NoLongerEligible, ATTEMPTED_CLOSED]
+        );
+        assert!(!effects.calls().contains(&"exit:t1".to_string()));
     }
 
     /// Each arm's batch is capped at `MAX_CLOSES_PER_TICK`; a tick takes one

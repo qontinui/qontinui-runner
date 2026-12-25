@@ -110,7 +110,7 @@ describe("what the button shows", () => {
     const b = render()!;
     expect(b.dataset.exemptionState).toBe("unreadable");
     expect(b.hasAttribute("aria-pressed")).toBe(false);
-    expect(b.disabled).toBe(true);
+    expect(b.getAttribute("aria-disabled")).toBe("true");
     expect(b.textContent).toBe("?");
     expect(b.title).toContain(reason);
   });
@@ -187,9 +187,9 @@ describe("a press", () => {
     expect(door.sent).toEqual([[{ op: "setOverlordExempt", claudeSessionId: SID, exempt: true }]]);
     expect(b.dataset.exemptionState).toBe("off");
     expect(b.title).toBe("Saving");
-    expect(b.disabled).toBe(true);
+    expect(b.getAttribute("aria-disabled")).toBe("true");
     await door.ok();
-    expect(b.disabled).toBe(false);
+    expect(b.getAttribute("aria-disabled")).toBe("false");
   });
 
   it("turns an exempt session's off", () => {

@@ -60,7 +60,7 @@ export function exemptionText(state: ExemptionState, save: ExemptionSave = IDLE)
         state.changedBy ? ` Turned off by ${state.changedBy}` : ""
       }`;
     case "exempt":
-      return `${notSaved}Hands off since ${new Date(state.since).toLocaleString()}: the fleet types nothing in, and does not nudge, finish or close it. Stays on until you press again. After an account move or a usage-limit reset, its own work still continues.${
+      return `${notSaved}Hands off since ${new Date(state.since).toLocaleString()}: the fleet types nothing in, and does not nudge, finish or close it. Stays on until you press again. Its own work still continues after an account move or a usage-limit reset, and a looping agent still gets its next cycle.${
         state.changedBy ? ` Set by ${state.changedBy}` : ""
       }`;
   }

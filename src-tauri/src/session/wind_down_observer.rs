@@ -2260,7 +2260,7 @@ mod tests {
         assert_eq!(view(&exempt("s"), None), unreadable);
         assert_eq!(
             view(&no_exemptions(), None),
-            ("unknown", Some("work_status_unknown"))
+            ("unknown", Some("sideband_unreadable"))
         );
     }
 

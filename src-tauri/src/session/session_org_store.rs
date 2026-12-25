@@ -513,6 +513,9 @@ enum Loaded {
         /// ([`SessionOrgStore::retry_failed_read`]). Bad bytes and a newer
         /// version stay Unknown until someone starts the file over.
         read_failed: bool,
+        /// Session ids that changed meanwhile, `(from, to)`: their exemptions
+        /// are carried when the file reads ([`SessionOrgStore::carry_exemption`]).
+        carries: Vec<(String, String)>,
     },
 }
 
@@ -576,18 +579,40 @@ impl SessionOrgStore {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if !matches!(
-            &*state,
-            Loaded::Unknown {
-                read_failed: true,
-                ..
-            }
-        ) {
+        let Loaded::Unknown {
+            read_failed: true,
+            carries,
+            ..
+        } = &mut *state
+        else {
+            return;
+        };
+        // A file that has gone since the failed read held exemptions this
+        // process never saw: that is not an empty org.
+        if matches!(self.path.try_exists(), Ok(false)) {
             return;
         }
-        *state = load(&self.path);
-        if !matches!(&*state, Loaded::Known(_)) {
-            return;
+        let owed = std::mem::take(carries);
+        match load(&self.path) {
+            Loaded::Known(mut org) => {
+                let mut carried = false;
+                for (from, to) in &owed {
+                    carried |= carry_in(&mut org, from, to);
+                }
+                *state = Loaded::Known(org.clone());
+                if carried {
+                    if let Err(e) = self.commit(&mut state, org) {
+                        warn!("session_org: exemptions carried in memory only: {e}");
+                    }
+                }
+            }
+            mut unknown @ Loaded::Unknown { .. } => {
+                if let Loaded::Unknown { carries, .. } = &mut unknown {
+                    *carries = owed;
+                }
+                *state = unknown;
+                return;
+            }
         }
         info!("session_org: the file reads again");
         let snapshot = snapshot_of(&state);
@@ -613,37 +638,25 @@ impl SessionOrgStore {
         }
     }
 
-    /// Claude Code's `/clear` gave the session on a window a new id: give the
-    /// new id its predecessor's exemption record. A record of the new id's own
-    /// wins. An unreadable store has nothing to carry and stays unreadable.
+    /// The session on a window has a new id (Claude Code's `/clear`, or a
+    /// record re-keyed to the id its pane really runs): give the new id its
+    /// predecessor's exemption record. A record of the new id's own wins. While
+    /// the store is unreadable the carry is owed, and made when it reads.
     pub fn carry_exemption(&self, from: &str, to: &str) -> Result<(), String> {
         let mut state = self
             .state
             .lock()
             .map_err(|e| format!("session_org: store lock poisoned: {e}"))?;
-        let Loaded::Known(current) = &*state else {
+        let mut org = match &mut *state {
+            Loaded::Known(org) => org.clone(),
+            Loaded::Unknown { carries, .. } => {
+                carries.push((from.to_string(), to.to_string()));
+                return Ok(());
+            }
+        };
+        if !carry_in(&mut org, from, to) {
             return Ok(());
-        };
-        let record = |key: &str| {
-            current
-                .members
-                .get(key)
-                .and_then(|m| m.overlord_exemption.clone())
-        };
-        let (Some(carried), None) = (record(from), record(to)) else {
-            return Ok(());
-        };
-        info!(
-            from,
-            to,
-            exempt = carried.exempt,
-            "session_org: exemption carried over /clear"
-        );
-        let mut org = current.clone();
-        org.members
-            .entry(to.to_string())
-            .or_default()
-            .overlord_exemption = Some(carried);
+        }
         self.commit(&mut state, org)?;
         let snapshot = snapshot_of(&state);
         drop(state);
@@ -754,8 +767,15 @@ impl SessionOrgStore {
                         // if the persist below fails the org stays Unknown,
                         // and its `preservedAt` must name where the bytes
                         // ARE, not the path they just left.
-                        if let Loaded::Unknown { preserved_at, .. } = &mut *state {
+                        // Nor is a retried read to find no file there.
+                        if let Loaded::Unknown {
+                            preserved_at,
+                            read_failed,
+                            ..
+                        } = &mut *state
+                        {
                             *preserved_at = Some(aside);
+                            *read_failed = false;
                         }
                     }
                     working = Some(SessionOrg::default());
@@ -802,6 +822,53 @@ pub async fn read_exemptions(app: &tauri::AppHandle) -> Exemptions {
         .unwrap_or_else(|e| Exemptions::Unreadable(format!("exemption read failed: {e}")))
 }
 
+/// [`SessionOrgStore::carry_exemption`] for the synchronous writers that move a
+/// pane to another session id. `false`: an exemption could not be saved under
+/// the new id, so the pane must stay on the old one until it is.
+pub fn carry_exemption_here(from: &str, to: &str) -> bool {
+    use tauri::Manager;
+    let store = crate::tauri_app_handle::current().and_then(|app| {
+        app.try_state::<std::sync::Arc<SessionOrgStore>>()
+            .map(|s| s.inner().clone())
+    });
+    // No store: every reader answers Unreadable, and there is nothing to carry.
+    let Some(store) = store else { return true };
+    match store.carry_exemption(from, to) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(
+                from,
+                to, "session_org: exemption not carried to the new id: {e}"
+            );
+            false
+        }
+    }
+}
+
+/// Give `to` the exemption record of `from`, unless it has one of its own.
+/// `true` when `org` changed.
+fn carry_in(org: &mut SessionOrg, from: &str, to: &str) -> bool {
+    let record = |key: &str| {
+        org.members
+            .get(key)
+            .and_then(|m| m.overlord_exemption.clone())
+    };
+    let (Some(carried), None) = (record(from), record(to)) else {
+        return false;
+    };
+    info!(
+        from,
+        to,
+        exempt = carried.exempt,
+        "session_org: exemption carried to the session's new id"
+    );
+    org.members
+        .entry(to.to_string())
+        .or_default()
+        .overlord_exemption = Some(carried);
+    true
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -843,6 +910,7 @@ fn load(path: &Path) -> Loaded {
                 reason: format!("read failed: {e}"),
                 preserved_at: Some(path.to_path_buf()),
                 read_failed: true,
+                carries: Vec::new(),
             };
         }
     };
@@ -858,6 +926,7 @@ fn load(path: &Path) -> Loaded {
                 ),
                 preserved_at: Some(path.to_path_buf()),
                 read_failed: false,
+                carries: Vec::new(),
             }
         }
         Ok(org) => Loaded::Known(org),
@@ -866,6 +935,7 @@ fn load(path: &Path) -> Loaded {
                 reason: format!("unreadable file: {e}"),
                 preserved_at: Some(path.to_path_buf()),
                 read_failed: false,
+                carries: Vec::new(),
             }
         }
     }
@@ -1436,10 +1506,13 @@ mod tests {
                 std::thread::spawn(move || {
                     for i in 0..25 {
                         store
-                            .apply(&[SessionOrgOp::SetPinned {
-                                session_keys: vec![format!("w{w}-{i}")],
-                                pinned: true,
-                            }])
+                            .apply(
+                                &[SessionOrgOp::SetPinned {
+                                    session_keys: vec![format!("w{w}-{i}")],
+                                    pinned: true,
+                                }],
+                                ApplyDoor::Http,
+                            )
                             .unwrap();
                     }
                 })
@@ -2129,6 +2202,71 @@ mod tests {
         let torn = store_in(dir.path());
         std::fs::write(&path, &good).unwrap();
         assert_eq!(torn.exemptions().read(Some(SID)), ExemptionRead::Unreadable);
+
+        let newer = String::from_utf8(good.clone()).unwrap().replace(
+            &format!("\"version\": {SCHEMA_VERSION}"),
+            &format!("\"version\": {}", SCHEMA_VERSION + 1),
+        );
+        std::fs::write(&path, newer).unwrap();
+        let newer = store_in(dir.path());
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(
+            newer.exemptions().read(Some(SID)),
+            ExemptionRead::Unreadable
+        );
+    }
+
+    /// Both writers that move a pane to another session id carry the exemption
+    /// before the new id has a record.
+    #[test]
+    fn session_org_every_id_change_carries_the_exemption_first() {
+        for (src, from, write) in [
+            (
+                include_str!("reconcile/provider_rung.rs"),
+                "pub fn apply_registry_rebinds(",
+                ".open_successor_if_unchanged(",
+            ),
+            (
+                include_str!("reconcile/identity_repair.rs"),
+                "} in rekeys",
+                "store.rekey_identity_if_unchanged(",
+            ),
+        ] {
+            let (_, body) = src.split_once(from).expect(from);
+            let (before, _) = body.split_once(write).expect(write);
+            assert!(before.contains("carry_exemption_here("), "{from}");
+        }
+    }
+
+    /// While the read keeps failing, a file that is gone is not an empty org,
+    /// and a session that changed its id is still exempt once the file reads.
+    /// Mutations: load a missing file on the retry; drop the owed carry.
+    #[test]
+    fn session_org_a_failed_read_loses_no_exemption() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE_NAME);
+        store_in(dir.path())
+            .apply_at(&[exempt(SID, true)], T0)
+            .unwrap();
+        let good = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let store = store_in(dir.path());
+        store.carry_exemption(SID, "after-clear").unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            store.exemptions().read(Some("anyone")),
+            ExemptionRead::Unreadable
+        );
+        std::fs::write(&path, &good).unwrap();
+        for id in [SID, "after-clear"] {
+            assert_eq!(store.exemptions().read(Some(id)), ExemptionRead::Exempt);
+        }
+        // And on disk, for the next start.
+        assert_eq!(
+            store_in(dir.path()).exemptions().read(Some("after-clear")),
+            ExemptionRead::Exempt
+        );
     }
 
     /// The file says version 2 exactly while it holds an exemption record, so a

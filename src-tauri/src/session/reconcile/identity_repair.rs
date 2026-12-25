@@ -596,6 +596,11 @@ pub fn repair_identities(
             );
             continue; // the argv guard
         }
+        // A person who pressed "Hands off" on this window meant the session in
+        // it, which never ran under the old id.
+        if !crate::session::session_org_store::carry_exemption_here(old_id, new_id) {
+            continue;
+        }
         let account = account_from_config_dir(Some(to));
         let update = SessionIdentityUpdate {
             config_dir: Some(to.to_string()),

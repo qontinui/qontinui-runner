@@ -23,7 +23,7 @@ import { ZONE_HOVER_FULL_ONLY_CLASS } from "./zone-grid/headerReserve";
 const WORDS = { off: "Automatic", exempt: "Hands off until you press" } as const;
 
 const CHIP_CLASS =
-  "relative flex items-center gap-0.5 min-w-[18px] overflow-hidden text-[8px] px-1 py-0 rounded font-mono transition-colors";
+  "relative flex items-center gap-0.5 min-w-[18px] min-h-[14px] overflow-hidden text-[8px] px-1 py-0 rounded font-mono transition-colors";
 
 function chipTone(state: ExemptionState, save: ExemptionSave): string {
   if (save.error !== null) return "text-[#f7768e] bg-[#f7768e]/15";
@@ -69,7 +69,9 @@ export function OverlordExemptionButton({
       aria-pressed={unreadable ? undefined : state.kind === "exempt"}
       aria-label={text}
       title={text}
-      disabled={unreadable || save.saving}
+      // Not `disabled`: that drops the keyboard focus on every press, and hides
+      // the reason for `?` from the keyboard. `toggle` ignores such a press.
+      aria-disabled={unreadable || save.saving}
       onMouseDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onClick={(e) => {
@@ -99,6 +101,7 @@ export function OverlordExemptionMarker({ claudeSessionId }: { claudeSessionId: 
     <span
       data-testid={`session-exemption-${claudeSessionId}`}
       data-exemption-state={state.kind}
+      role="img"
       title={text}
       aria-label={text}
       className={`${CHIP_CLASS} shrink-0 ${chipTone(state, save)}`}

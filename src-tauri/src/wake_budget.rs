@@ -252,5 +252,12 @@ mod tests {
             let (before, _) = body.split_once(write).expect(lane);
             assert!(before.contains("wake_budget::draw"), "{lane}");
         }
+        // The poller's draw can take seconds, so the pane is looked at again.
+        let (_, poller) = include_str!("mcp/session_message_poller.rs")
+            .split_once("async fn deliver_once(")
+            .expect("poller");
+        let (_, drawn) = poller.split_once("wake_budget::draw()").expect("draw");
+        let (between, _) = drawn.split_once(".submit_prompt(").expect("paste");
+        assert!(between.contains("if !still_ready(term)"));
     }
 }

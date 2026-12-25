@@ -476,18 +476,6 @@ mod tests {
         assert!(!pb.contains("not listed here"));
     }
 
-    /// "This device" is the host (lane item #06 part b): every runner on it,
-    /// whatever coord device identity each carries. So step 3 keeps this
-    /// device identity's fleet rows (a census-only one only when this
-    /// runner's own screen lists its session), takes the cycle's list of
-    /// runners and screens every runner's tabs, not only this runner's: a
-    /// refused port with no listening socket is journaled absent, and a
-    /// session a peer runner hosts counts only when the tenant holds a coord
-    /// row for it, its tenant UNKNOWN otherwise. The looping-agent exclusion
-    /// matches the path in a tab's transcript `cwd`, in either separator;
-    /// step 8 names the title of every input it could not read and files
-    /// those about no one session at most once a day and once a cycle,
-    /// and step 9 journals the three new words.
     /// The user's "Hands off": the two words the close verdict writes, the store
     /// read for a session with no tab, and that who started it does not matter.
     #[test]
@@ -515,6 +503,18 @@ mod tests {
         assert!(OVERLORD_PLAYBOOK.contains("`exempt` / `exemption_unread`"));
     }
 
+    /// "This device" is the host (lane item #06 part b): every runner on it,
+    /// whatever coord device identity each carries. So step 3 keeps this
+    /// device identity's fleet rows (a census-only one only when this
+    /// runner's own screen lists its session), takes the cycle's list of
+    /// runners and screens every runner's tabs, not only this runner's: a
+    /// refused port with no listening socket is journaled absent, and a
+    /// session a peer runner hosts counts only when the tenant holds a coord
+    /// row for it, its tenant UNKNOWN otherwise. The looping-agent exclusion
+    /// matches the path in a tab's transcript `cwd`, in either separator;
+    /// step 8 names the title of every input it could not read and files
+    /// those about no one session at most once a day and once a cycle,
+    /// and step 9 journals the three new words.
     #[test]
     fn the_overlord_playbook_screens_every_runner_on_this_device() {
         let pb = OVERLORD_PLAYBOOK;
@@ -818,8 +818,10 @@ mod tests {
         assert!(!pb.contains("(the fleet read, the runner's tab list,"));
         let (_, step9) = pb.split_once("9. **Journal the cycle**").expect("step 9");
         let (step9, _) = step9.split_once("\n## ").expect("a section follows step 9");
-        assert!(step9
-            .contains("`out_of_scope` / `tenant_unread` / `bridged` / `not_stopped` / `failed` /"));
+        assert!(
+            step9.contains("`out_of_scope` / `exempt` / `exemption_unread` / `tenant_unread` /")
+        );
+        assert!(step9.contains("`tenant_unread` / `bridged` / `not_stopped` / `failed` /"));
         assert!(step9.contains("and session, each `gap_posted` with its title (and port), each"));
         assert!(step9.contains("`runner_absent` with its port, and each Phase 4 entry"));
     }

@@ -213,18 +213,34 @@ fn seam_delivered(message_id: &str) {
 #[cfg(not(any(debug_assertions, feature = "test-fixtures")))]
 fn seam_delivered(_message_id: &str) {}
 
-/// Who goes first when the wake budget cannot carry everyone: `blocking`, then
-/// the freshest. A message with no readable time goes last in its class.
+/// Who goes first when the wake budget cannot carry everyone: the session with
+/// a `blocking` message, then the one with the freshest. One session's own
+/// messages stay in the order they were sent, `blocking` before the rest. A
+/// message with no readable time goes last in its class.
 fn in_delivery_order(mut messages: Vec<PendingMessage>) -> Vec<PendingMessage> {
-    messages.sort_by_key(|m| {
-        let created_ms = m
-            .created_at
+    let created_ms = |m: &PendingMessage| {
+        m.created_at
             .as_deref()
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.timestamp_millis());
-        (
+            .map(|t| t.timestamp_millis())
+    };
+    let mut first = std::collections::HashMap::new();
+    for m in &messages {
+        let rank = (
             m.priority != "blocking",
-            std::cmp::Reverse(created_ms.unwrap_or(i64::MIN)),
+            std::cmp::Reverse(created_ms(m).unwrap_or(i64::MIN)),
+        );
+        first
+            .entry(m.to_session.clone())
+            .and_modify(|best| *best = rank.min(*best))
+            .or_insert(rank);
+    }
+    messages.sort_by_cached_key(|m| {
+        (
+            first.get(&m.to_session).copied(),
+            m.to_session.clone(),
+            m.priority != "blocking",
+            created_ms(m).unwrap_or(i64::MAX),
         )
     });
     messages
@@ -1559,6 +1575,13 @@ async fn paste_gate(
     Ok(term)
 }
 
+/// The gate's last look again, directly before the paste: nothing typed, and an
+/// empty input box. No await may stand between this and the write.
+fn still_ready(term: &crate::terminal::session::TerminalSession) -> bool {
+    funnel_admits(DraftRead::of(&term.draft_state())).is_ok()
+        && typed_prompt_ready(&term.grid_screen()).is_ok()
+}
+
 // ===========================================================================
 // Session resolution
 // ===========================================================================
@@ -2842,6 +2865,12 @@ async fn deliver_once(
             crate::session::session_org_store::read_exemptions(&api_state.app_handle).await;
         if exemption_hold(&exemptions, &target).is_some() {
             continue;
+        }
+        // Nor may anything have been typed since the gate read the screen.
+        if let Inject::Terminal(term) = &inject {
+            if !still_ready(term) {
+                continue;
+            }
         }
         let injected: Result<DeliveredArm, String> = match inject {
             Inject::Sdk(task_run_id) => {
@@ -4242,6 +4271,7 @@ mod tests {
     fn blocking_messages_go_first_then_the_freshest() {
         let msg = |id: &str, priority: &str, created_at: Option<&str>| PendingMessage {
             message_id: id.to_string(),
+            to_session: Some(format!("s-{id}")),
             priority: priority.to_string(),
             created_at: created_at.map(str::to_string),
             ..phase6_msg()
@@ -4262,6 +4292,28 @@ mod tests {
         // A deferred message keeps its place on the next tick.
         sorted.reverse();
         assert_eq!(ids(&in_delivery_order(sorted)), order);
+    }
+
+    /// "Do X", then "stop, do Y": the sessions are ranked, one session's own
+    /// messages keep their order. Mutation: sort every message freshest first.
+    #[test]
+    fn one_sessions_messages_keep_the_order_they_were_sent_in() {
+        let msg = |id: &str, to: &str, priority: &str, minute: u32| PendingMessage {
+            message_id: id.to_string(),
+            to_session: Some(to.to_string()),
+            priority: priority.to_string(),
+            created_at: Some(format!("2026-12-25T01:{minute:02}:00Z")),
+            ..phase6_msg()
+        };
+        let sorted = in_delivery_order(vec![
+            msg("b", "s1", "normal", 20),
+            msg("c", "s2", "normal", 30),
+            msg("a", "s1", "normal", 10),
+            msg("e", "s3", "blocking", 5),
+            msg("d", "s3", "normal", 1),
+        ]);
+        let ids: Vec<&str> = sorted.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["e", "d", "c", "a", "b"]);
     }
 
     #[test]

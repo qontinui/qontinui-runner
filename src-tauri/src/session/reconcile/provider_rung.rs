@@ -459,6 +459,17 @@ pub fn apply_registry_rebinds(
             }
             continue;
         }
+        // The user's "Hands off" goes to the new id before that id has a
+        // record. An id with a record already is a `/resume` into a session of
+        // its own, which keeps its own answer.
+        if store.get(&rb.to_session_id).is_none()
+            && !crate::session::session_org_store::carry_exemption_here(
+                &rb.from_session_id,
+                &rb.to_session_id,
+            )
+        {
+            continue;
+        }
         let successor = bind_record(
             &pty,
             &rb.to_session_id,

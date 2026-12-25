@@ -232,13 +232,18 @@ async fn run(p: PostMigration, gate: SyncGate) {
             Some(TailDelivery::SkippedAutoContinueOff)
         }
         CatchUpPlan::Deliver(message) => {
-            let outcome = prompt_when_idle(
-                &p.new_terminal_id,
-                &message,
-                "migration-tail-catch-up",
-                CATCH_UP_WAIT,
-            )
-            .await;
+            let outcome = loop {
+                let outcome = prompt_when_idle(
+                    &p.new_terminal_id,
+                    &message,
+                    "migration-tail-catch-up",
+                    CATCH_UP_WAIT,
+                )
+                .await;
+                if outcome != IdlePromptOutcome::BudgetSpent {
+                    break outcome;
+                }
+            };
             if outcome != IdlePromptOutcome::Submitted {
                 warn!(
                     terminal_id = %p.new_terminal_id,

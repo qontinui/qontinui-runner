@@ -151,6 +151,15 @@ fn rules_active() -> bool {
 /// [`scheduler::STATE`]). Outer key: terminal id; inner: rule id -> matching.
 static GRID_EDGE: Mutex<Option<HashMap<String, HashMap<String, bool>>>> = Mutex::new(None);
 
+/// Did rule `rid` match terminal `tid`'s screen at the newest scan? A
+/// rule reload forgets the flag, and the next scan fires a match that is there.
+fn still_matching(tid: &str, rid: &str) -> bool {
+    let edge = GRID_EDGE.lock().unwrap_or_else(|e| e.into_inner());
+    edge.as_ref()
+        .and_then(|map| map.get(tid)?.get(rid).copied())
+        .unwrap_or(false)
+}
+
 /// Per-terminal output-byte watermarks so a tick skips sessions whose rendered
 /// screen cannot have changed since the previous pass (see
 /// [`super::scan_gate`]). Option-wrapped for const initialization, exactly like
@@ -520,7 +529,9 @@ mod scheduler {
     /// scheduler state is reaped lazily by the next reload / process anyway.
     ///
     /// The match fires once, so while the device's wake budget is spent this
-    /// waits, and asks everything again before it types.
+    /// waits, and asks again before it types. When the rule stopped matching the
+    /// screen meanwhile, nothing is typed: the pane has moved on, and a match
+    /// that comes back fires again.
     ///
     /// Returns `true` only when the prompt was actually submitted into a live
     /// session (so the caller can gate audit reporting on a real injection).
@@ -533,6 +544,7 @@ mod scheduler {
         let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() else {
             return false;
         };
+        let mut waited = false;
         let (session, turn) = loop {
             let Some(session) = tm.get(tid) else {
                 info!(
@@ -551,16 +563,27 @@ mod scheduler {
                 .await
                 .read(claude_session_id.as_deref());
             if exemption != qontinui_runner_lib::wind_down::ExemptionRead::NotExempt {
-                info!(
+                warn!(
                     terminal_id = %tid,
+                    session = claude_session_id.as_deref().unwrap_or("unknown"),
                     ?exemption,
                     "auto_response: the session is exempt from the overlord, or that cannot be read — skipping"
                 );
                 return false;
             }
-            if let Some(turn) = crate::wake_budget::draw().await {
+            let turn = crate::wake_budget::draw().await;
+            if waited && !super::still_matching(tid, rid) {
+                info!(
+                    terminal_id = %tid,
+                    rule_id = %rid,
+                    "auto_response: the rule stopped matching while the wake budget was spent — skipping"
+                );
+                return false;
+            }
+            if let Some(turn) = turn {
                 break (session, turn);
             }
+            waited = true;
             drop(session);
             tokio::time::sleep(BUDGET_RETRY).await;
         };
@@ -1041,6 +1064,31 @@ mod tests {
                 text: "please continue".to_string(),
             },
         }
+    }
+
+    /// What a response held for the wake budget asks before it is typed: a
+    /// changed footer keeps it, an answered stop drops it.
+    #[test]
+    fn a_held_response_asks_whether_its_rule_still_matches() {
+        let _guard = RULES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reload_rules(vec![rule("held", "limit reached")]);
+        let tid = "held-response-test";
+        let scan = |screen: &str| {
+            let rules = COMPILED_RULES.read().unwrap();
+            let mut edge = GRID_EDGE.lock().unwrap_or_else(|e| e.into_inner());
+            let flags = edge
+                .get_or_insert_with(HashMap::new)
+                .entry(tid.to_string())
+                .or_default();
+            collect_rising_edges(screen, &rules, flags).len()
+        };
+        assert!(!still_matching(tid, "held"));
+        assert_eq!(scan("limit reached 12:01"), 1);
+        assert_eq!(scan("limit reached 12:02"), 0);
+        assert!(still_matching(tid, "held"));
+        assert_eq!(scan("answered by hand"), 0);
+        assert!(!still_matching(tid, "held"));
+        reload_rules(vec![]);
     }
 
     #[test]

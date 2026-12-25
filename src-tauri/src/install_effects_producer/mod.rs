@@ -373,9 +373,9 @@ fn session_open_rejection(req: &SessionOpenRequest) -> Option<String> {
 
 /// `/clear` gave the session on this terminal a new id: the user's exemption
 /// ("Hands off") follows it, from the same predecessor [`record_session_open`]
-/// marks. Called before the new id's record is opened, so no tick sees that id
-/// without it. A write that fails is logged; the button then shows the session
-/// as not exempt.
+/// marks. Called before the new id's record is opened. When this hook does not
+/// arrive, the session binder's re-bind carries it instead. A write that fails
+/// is logged; the button then shows the session as not exempt.
 async fn carry_exemption_over_clear(
     org: Option<Arc<crate::session::session_org_store::SessionOrgStore>>,
     store: &crate::session::session_lifecycle_store::SessionLifecycleStore,

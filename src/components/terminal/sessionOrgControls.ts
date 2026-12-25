@@ -62,7 +62,6 @@ export const SESSION_ORG_CONTROLS = {
   sessionMenuRemoveFromGroup: control("session-menu.remove-from-group", "write"),
   sessionMenuPin: control("session-menu.pin", "write"),
   sessionMenuMoveToPage: control("session-menu.move-to-page", "write"),
-  sessionRowOverlordExempt: control("session-row.overlord-exempt", "write"),
   sessionMenuOverlordExempt: control("session-menu.overlord-exempt", "write"),
   sessionMenuMute: control("session-menu.mute", "write"),
   sessionMenuSnooze: control("session-menu.snooze", "write"),
