@@ -4,27 +4,99 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use session_lifecycle::closing::{schedule, Ms, Transcript, CLOCK_BAND};
+use tokio::sync::Semaphore;
 
-use super::ledger::{self, Ledger};
+use super::ledger::{self, Call, Ledger};
+use super::within::within;
 use crate::agent_worktree::custody::TranscriptCopy;
 use crate::mcp::continuation_verdict::background;
 use crate::session::transcript_facts::{newest_copy, read_facts, TranscriptFacts, TAIL_DEEP};
 use crate::session::transcript_last_turn::{FileStamp, TAIL_WIDE};
+use crate::terminal::transcript::find_claude_config_dirs;
 
-/// Every transcript of the sessions asked for.
-pub(super) type Found = HashMap<String, Vec<TranscriptCopy>>;
+/// How long the walk over all accounts may take. It takes two or three seconds
+/// here.
+const WALK: Duration = Duration::from_secs(20);
+/// How long the places a walk found the transcripts at are used again.
+const SAME_PLACES: Duration = Duration::from_secs(60);
+
+/// The transcripts of the sessions asked for.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Found {
+    copies: HashMap<String, Vec<TranscriptCopy>>,
+    /// Why a folder could not be listed.
+    unlisted: Option<String>,
+}
+
+impl Found {
+    /// Nothing could be looked at.
+    pub fn unread(why: String) -> Self {
+        Found {
+            unlisted: Some(why),
+            ..Found::default()
+        }
+    }
+
+    /// Every copy of the transcript of `id`; none when there is no file. An error
+    /// when none was found and a folder could not be listed: it may be there. One
+    /// that was found counts, so that one bad folder does not keep every tab of
+    /// the computer open.
+    pub fn of(&self, id: &str) -> Result<Vec<TranscriptCopy>, String> {
+        match (self.copies.get(id), &self.unlisted) {
+            (Some(copies), _) => Ok(copies.clone()),
+            (None, Some(why)) => Err(why.clone()),
+            (None, None) => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Where the transcripts were found lately, by session.
+#[derive(Debug, Default)]
+struct Places(HashMap<String, (Instant, Vec<TranscriptCopy>)>);
+
+impl Places {
+    fn note(&mut self, found: &Found, at: Instant) {
+        self.0.retain(|_, (at, _)| at.elapsed() < SAME_PLACES);
+        let copies = found.copies.iter();
+        let copies = copies.map(|(id, copies)| (id.clone(), (at, copies.clone())));
+        self.0.extend(copies);
+    }
+
+    /// The files of `wanted` as they are now, when all are known and still there.
+    fn again(&self, wanted: &HashSet<String>) -> Option<Found> {
+        let mut again = Found::default();
+        for id in wanted {
+            let (_, copies) = self
+                .0
+                .get(id)
+                .filter(|(at, _)| at.elapsed() < SAME_PLACES)?;
+            let copies = copies.iter().map(|copy| {
+                let meta = std::fs::metadata(&copy.path).ok()?;
+                Some(TranscriptCopy {
+                    stamp: Some(FileStamp::of(&meta)),
+                    ..copy.clone()
+                })
+            });
+            let copies = copies.collect::<Option<_>>()?;
+            again.copies.insert(id.clone(), copies);
+        }
+        Some(again)
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Activity {
     pub transcript: Transcript,
     /// What still runs in the background.
     pub running: Vec<Running>,
-    /// Agents of which nobody can tell whether they still run, and why.
+    /// What may still run although nobody can tell, and why.
     pub unread: Vec<String>,
+    /// Agents the session waits for in its turn.
+    pub agents_in_turn: Vec<Call>,
     pub ledger: Arc<Ledger>,
     /// The file all of this was read from.
     pub path: PathBuf,
@@ -51,7 +123,7 @@ impl Activity {
     /// Is an agent of the session at work, in its turn or beside it?
     pub fn has_an_agent(&self) -> bool {
         let beside = || self.running.iter().any(|r| r.kind == Kind::Agent);
-        !self.ledger.agents_in_turn().is_empty() || beside()
+        !self.agents_in_turn.is_empty() || beside()
     }
 
     /// What still runs, and what might, in words.
@@ -64,17 +136,35 @@ impl Activity {
     }
 }
 
+/// The transcripts of `wanted`, under all accounts of this computer. `soon`: for
+/// one tab right after a pass has looked for all of them. Then they are asked for
+/// where they were a moment ago, without another walk.
+pub(super) async fn look_up(wanted: HashSet<String>, soon: bool) -> Found {
+    // Two walks may hang before nobody looks any more.
+    static LINE: Semaphore = Semaphore::const_new(2);
+    static PLACES: LazyLock<Mutex<Places>> = LazyLock::new(Mutex::default);
+    let places = || PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = within(WALK, &LINE, move || {
+        let again = soon.then(|| places().again(&wanted)).flatten();
+        again.unwrap_or_else(|| {
+            let began = Instant::now();
+            let found = find(&find_claude_config_dirs(), &wanted);
+            places().note(&found, began);
+            found
+        })
+    });
+    let unread = |why| Found::unread(format!("the folders with the transcripts: {why}"));
+    found.await.unwrap_or_else(unread)
+}
+
 /// Every copy of the transcripts of `wanted`, in one walk over all accounts: a
 /// session that moved to another account has one under each, and only the
 /// newest is right. Reads the disk: not on the async executor.
-///
-/// A folder that cannot be listed could hide the newest copy, so it is an error
-/// for all of them.
-pub(super) fn find(accounts: &[PathBuf], wanted: &HashSet<String>) -> Result<Found, String> {
-    let mut found = Found::new();
+pub(super) fn find(accounts: &[PathBuf], wanted: &HashSet<String>) -> Found {
+    let mut found = Found::default();
     for account in accounts {
-        for project in listed(&account.join("projects"))? {
-            for file in listed(&project)? {
+        for project in found.list(&account.join("projects")) {
+            for file in found.list(&project) {
                 let name = file
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -91,6 +181,7 @@ pub(super) fn find(accounts: &[PathBuf], wanted: &HashSet<String>) -> Result<Fou
                     continue;
                 };
                 found
+                    .copies
                     .entry(id.to_string())
                     .or_default()
                     .push(TranscriptCopy {
@@ -101,7 +192,16 @@ pub(super) fn find(accounts: &[PathBuf], wanted: &HashSet<String>) -> Result<Fou
             }
         }
     }
-    Ok(found)
+    found
+}
+
+impl Found {
+    fn list(&mut self, folder: &PathBuf) -> Vec<PathBuf> {
+        listed(folder).unwrap_or_else(|why| {
+            self.unlisted.get_or_insert(why);
+            Vec::new()
+        })
+    }
 }
 
 /// What is in `folder`; nothing when it is not a folder.
@@ -178,7 +278,13 @@ pub(super) fn read(
             });
         }
     }
+    match ledger.damaged(process_started) {
+        0 => {}
+        1 => unread.push("a line of its transcript is damaged".into()),
+        n => unread.push(format!("{n} lines of its transcript are damaged")),
+    }
     Ok(Activity {
+        agents_in_turn: ledger.agents_in_turn(process_started),
         transcript: Transcript {
             last_turn_opened: facts.last_turn_open_ms,
             last_work: facts.last_asst_ms,
@@ -226,8 +332,8 @@ mod tests {
     }
 
     fn read_one(account: &Path, started: Option<Ms>) -> Activity {
-        let found = find(&[account.into()], &wanted(&["s"])).unwrap();
-        read(found["s"].clone(), Some(FINISHED), started, FINISHED + HOUR).unwrap()
+        let copies = find(&[account.into()], &wanted(&["s"])).of("s").unwrap();
+        read(copies, Some(FINISHED), started, FINISHED + HOUR).unwrap()
     }
 
     #[test]
@@ -240,9 +346,65 @@ mod tests {
         // Beside the project folders, and an account without any.
         std::fs::write(two.join("projects").join("note.txt"), "x").unwrap();
         let accounts = [one, two, root.path().join("none")];
-        let found = find(&accounts, &wanted(&["s", "not_there"])).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found["s"].len(), 2);
+        let found = find(&accounts, &wanted(&["s", "not_there"]));
+        assert_eq!(found.of("s").unwrap().len(), 2);
+        assert_eq!(found.of("not_there"), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_matters_only_to_those_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "p", "s", &[PROMPT]);
+        let mut found = find(&[root.path().into()], &wanted(&["s", "t"]));
+        found.unlisted = Some("one could not be listed".into());
+        assert_eq!(found.of("s").unwrap().len(), 1);
+        assert_eq!(found.of("t"), Err("one could not be listed".into()));
+        assert!(Found::unread("too slow".into()).of("s").is_err());
+    }
+
+    #[test]
+    fn a_file_is_asked_again_where_it_was() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(root.path(), "p", "s", &[PROMPT]);
+        let found = find(&[root.path().into()], &wanted(&["s"]));
+        write(root.path(), "p", "s", &[PROMPT, ANSWER]);
+        let mut places = Places::default();
+        places.note(&found, Instant::now());
+        let again = places.again(&wanted(&["s"])).unwrap();
+        // As it is now, not as it was.
+        assert_eq!(
+            again.of("s"),
+            find(&[root.path().into()], &wanted(&["s"])).of("s")
+        );
+        assert_ne!(again.of("s"), found.of("s"));
+        // One nobody looked for, and one that has gone, need a walk.
+        assert!(places.again(&wanted(&["s", "t"])).is_none());
+        std::fs::remove_file(path).unwrap();
+        assert!(places.again(&wanted(&["s"])).is_none());
+    }
+
+    /// A session that is compacted, or opened again, says nothing new by that: its
+    /// finish stands.
+    #[test]
+    fn a_compacted_or_restored_session_keeps_its_finish() {
+        const SUMMARY: &str = r#"{"type":"user","timestamp":"2026-12-24T10:30:00.000Z","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation."}}"#;
+        const BOUNDARY: &str = r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-12-24T10:30:00.000Z"}"#;
+        const CARRIED: &str = r#"{"type":"attachment","timestamp":"2026-12-24T10:30:00.000Z","attachment":{"type":"session_cron_carry","tasks":[],"wakeup":null}}"#;
+        const GO_ON: &str = r#"{"type":"user","timestamp":"2026-12-24T10:30:00.000Z","message":{"role":"user","content":"go on"}}"#;
+        for (later, stands) in [
+            (&[BOUNDARY, SUMMARY][..], true),
+            (&[CARRIED], true),
+            (&[GO_ON], false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let lines = [&[PROMPT, ANSWER, ENDED], later].concat();
+            write(root.path(), "p", "s", &lines);
+            let read = read_one(root.path(), None).transcript;
+            let turn_after = read.last_turn_opened.unwrap() > FINISHED;
+            assert_eq!(!turn_after, stands, "{later:?}");
+            assert_eq!(read.turn_ended, stands, "{later:?}");
+            assert!(read.last_work.unwrap() < FINISHED);
+        }
     }
 
     #[test]
@@ -273,7 +435,7 @@ mod tests {
         std::fs::write(agents.join("agent-a1.meta.json"), meta).unwrap();
         let activity = read_one(root.path(), None);
         assert!(activity.transcript.background_open);
-        assert_eq!(words(&activity), ["npm run dev", "agent:a1"]);
+        assert_eq!(words(&activity), ["npm", "agent:a1"]);
         let kinds: Vec<Kind> = activity.running.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, [Kind::Command, Kind::Agent]);
         assert!(activity.has_an_agent());

@@ -1,11 +1,13 @@
 //! The finish reports of the sessions here (D2): which were refused, for what,
 //! and what was open when one was taken.
 //!
-//! In memory only: a restart ends every session anyway.
+//! In memory only. A restart ends most sessions. One whose tab outlives it goes
+//! on without its refused report: whether its turn ended meanwhile, and how, is
+//! not known well enough to finish it. It is told on its next report.
 
 use std::collections::HashMap;
 
-use session_lifecycle::closing::finish::{Answer, Refusals};
+use session_lifecycle::closing::finish::{Answer, Refusals, Turn};
 use session_lifecycle::closing::{Ms, Read, CLOCK_BAND, LIST_AFTER, MINUTE};
 
 use super::open_things::{positively_open, to_keep, Thing};
@@ -37,56 +39,84 @@ pub(super) struct Refused {
 pub(super) struct Report<'a> {
     pub at: Ms,
     pub reason: Option<&'a str>,
-    pub in_a_turn: Read<bool>,
+    pub turn: Turn,
     pub things: &'a [Thing],
-    /// An agent of the session is at work. It has the identity of the session,
-    /// so this may be its report.
-    pub perhaps_an_agents: bool,
+    /// Whether a refused report is kept: only when it is the session's own, as
+    /// far as anybody can know. An agent of the session has its identity, and
+    /// another session may report for it.
+    pub keep: bool,
+    /// The finish that stands.
+    pub finish: Option<Ms>,
+    /// When the closer last took one back.
+    pub taken_back: Option<Ms>,
+}
+
+impl Report<'_> {
+    /// Was a report of this very turn, made at `at`, taken and not taken back?
+    fn repeats(&self, at: Ms) -> bool {
+        self.turn.opened.is_some_and(|opened| at >= opened)
+            && self.taken_back.is_none_or(|back| back < at)
+    }
 }
 
 impl Reports {
     /// What a report would get now. Counts nothing.
-    pub fn would(&self, id: &str, in_a_turn: Read<bool>, things: &[Thing], now: Ms) -> Answer {
+    pub fn would(&self, id: &str, turn: Turn, things: &[Thing], now: Ms) -> Answer {
         let open = positively_open(things);
         match self.0.get(id) {
-            Some(session) => session.refusals.would(in_a_turn, &open, now),
-            None => Refusals::default().would(in_a_turn, &open, now),
+            Some(session) => session.refusals.would(turn, &open, now),
+            None => Refusals::default().would(turn, &open, now),
         }
     }
 
-    /// The answer to a report.
+    /// The answer to a report. A report that is refused stays on the list until
+    /// one that counts has reached coord ([`Self::over`]) or its turn is over: on
+    /// its way there a report can still fail.
     pub fn answer(&mut self, id: &str, report: &Report<'_>) -> Answer {
         let session = self.0.entry(id.to_string()).or_default();
+        // The commands may go on to the next door after one that took the report.
+        // Nothing new is asked of a session that has heard "finished".
+        let taken = session.taken.as_ref().map(|(at, _)| *at);
+        let before = [report.finish, taken];
+        if before.into_iter().flatten().any(|at| report.repeats(at)) {
+            return Answer::Taken;
+        }
         let open = positively_open(report.things);
-        let answer = session.refusals.answer(report.in_a_turn, &open, report.at);
+        let answer = session.refusals.answer(report.turn, &open, report.at);
         match answer {
-            Answer::Refused if report.perhaps_an_agents => {}
+            Answer::Refused if !report.keep => {}
             Answer::Refused => {
                 session.refused = Some(Refused {
                     at: report.at,
                     reason: report.reason.map(str::to_string),
                 });
             }
-            Answer::WaitingHuman => session.refused = None,
-            Answer::Taken => {
-                session.refused = None;
-                session.taken = Some((report.at, to_keep(report.things)));
-            }
+            Answer::WaitingHuman => {}
+            Answer::Taken => session.taken = Some((report.at, to_keep(report.things))),
         }
         answer
     }
 
-    /// A refused report is taken after all.
+    /// What was open at a finish that was not judged: a refused report that is
+    /// taken after all, or one that came through another door.
     pub fn took(&mut self, id: &str, at: Ms, things: &[Thing]) {
         let session = self.0.entry(id.to_string()).or_default();
         session.taken = Some((at, to_keep(things)));
     }
 
-    /// The session has reported something else, so its refused report is over.
+    /// Another report of the session counts, so its refused one is over. `id` is
+    /// what the caller wrote, in upper or lower case.
     pub fn over(&mut self, id: &str) {
-        if let Some(session) = self.0.get_mut(id) {
+        let all = self.0.iter_mut();
+        for (_, session) in all.filter(|(its, _)| its.eq_ignore_ascii_case(id)) {
             session.refused = None;
         }
+    }
+
+    /// Is this refused report still the one that is there?
+    pub fn is_there(&self, id: &str, report: &Refused) -> bool {
+        let session = self.0.get(id);
+        session.is_some_and(|session| session.refused.as_ref() == Some(report))
     }
 
     /// The reports that are refused now, by session.
@@ -154,7 +184,9 @@ impl Refused {
         let after = |at: Ms| at > self.at + CLOCK_BAND;
         // A finish that was taken back since has changed coord's row too.
         let own_doing = since.taken_back.is_some_and(|back| back >= self.at);
-        let row_changed = since.row.and_then(|row| row.since).is_some_and(after);
+        // By coord's clock, which may be ahead of this computer's.
+        let long_after = |at: Ms| at > self.at + MINUTE;
+        let row_changed = since.row.and_then(|row| row.since).is_some_and(long_after);
         let finished = since.finish.is_some_and(|at| at + CLOCK_BAND >= self.at);
         if finished || (row_changed && !own_doing) {
             return Next::Over;

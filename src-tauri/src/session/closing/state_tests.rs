@@ -38,6 +38,7 @@ fn facts(finish: Finish, own_work: OwnWork) -> Facts {
         exempt: Read::Known(false),
         opened_at: Some(0),
         question_open: Read::Known(false),
+        coord_reads_finished: Read::Known(true),
         first_result: FirstResult::Nothing,
         claude: Claude::Says(Status::Idle),
         transcript: Read::Known(Transcript {
@@ -101,6 +102,30 @@ fn a_later_report_drops_the_mark_and_ends_the_hold_at_coord() {
     // Said and done once.
     let again = s.settle("s", None, row, about(), true, NOW + HOUR);
     assert_eq!(again, Settled::default());
+}
+
+#[test]
+fn a_tool_call_after_the_finish_takes_it_back_and_is_told() {
+    let mut s = held();
+    let row = says(Word::Other, FINISHED + 60_000);
+    let settled = s.settle("s", MARK, row, about(), true, NOW);
+    assert_eq!(settled.record, Some(ToRecord::Drop(FINISHED)));
+    let kept = &s.memory.sessions["s"];
+    assert_eq!(kept.the_finish(), Some(Finish::TakenBack { at: NOW }));
+    assert_eq!(kept.to_say, Some(ToSay::WorkedOn));
+    // The next pass, when the mark is gone, leaves it so.
+    let again = s.settle("s", None, row, about(), true, NOW + 1);
+    assert_eq!(again, Settled::default());
+    assert_eq!(s.memory.sessions["s"].taken_back, Some(NOW));
+}
+
+#[test]
+fn those_that_have_to_hear_something_take_turns() {
+    let mut s = State::default();
+    let ids = || ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+    assert_eq!(s.next_to_tell(ids(), 2, NOW), ["a", "b"]);
+    assert_eq!(s.next_to_tell(ids(), 2, NOW + 1), ["c", "d"]);
+    assert_eq!(s.next_to_tell(ids(), 2, NOW + 2), ["e", "a"]);
 }
 
 #[test]
@@ -170,7 +195,7 @@ fn a_refused_report_after_which_the_session_worked_on_is_like_a_finish_taken_bac
 
 #[test]
 fn what_was_open_at_the_report_is_kept_with_the_finish() {
-    use session_lifecycle::closing::finish::Kind;
+    use session_lifecycle::closing::finish::{Kind, Turn};
 
     use super::super::open_things::Thing;
     use super::super::reports::Report;
@@ -179,9 +204,14 @@ fn what_was_open_at_the_report_is_kept_with_the_finish() {
     let report = Report {
         at: FINISHED - 2_000,
         reason: None,
-        in_a_turn: Read::Known(false),
+        turn: Turn {
+            running: Read::Known(false),
+            opened: None,
+        },
         things: &things,
-        perhaps_an_agents: false,
+        keep: true,
+        finish: None,
+        taken_back: None,
     };
     s.reports.answer("s", &report);
     s.settle("s", MARK, Read::Unread, about(), true, NOW);
@@ -265,10 +295,22 @@ fn a_tab_that_ended_some_other_way_is_told_once() {
     // forgotten yet.
     let still = facts(STANDING, OwnWork::OnlyHere);
     assert_eq!(s.judge("s", &still, None, false).unwrap().1, None);
-    s.forget(|_| true);
+    s.forget(NOW, |_| true);
     assert!(s.memory.sessions.contains_key("s"));
-    s.forget(|_| false);
+    s.forget(NOW, |_| false);
     assert!(s.memory.sessions.is_empty());
+}
+
+#[test]
+fn a_session_taken_back_that_opens_again_can_end_again() {
+    let mut s = held();
+    s.memory.taken_back("s", NOW);
+    assert!(s.ended("s", Ended::Exited, NOW).is_some());
+    let row = says(Word::Other, NOW);
+    s.settle("s", None, row, about(), false, NOW);
+    assert!(s.memory.sessions["s"].ended);
+    s.settle("s", None, row, about(), true, NOW);
+    assert!(!s.memory.sessions["s"].ended);
 }
 
 #[test]
@@ -297,14 +339,29 @@ fn a_hold_after_a_finish_that_was_taken_back_ends_as_well() {
 fn what_never_finished_is_forgotten_with_its_tab() {
     let mut s = State::default();
     s.memory.person_used("typed-in", NOW);
-    s.forget(|_| true);
+    let tomorrow = NOW + 24 * HOUR;
+    s.forget(tomorrow, |_| true);
     assert!(s.memory.sessions.contains_key("typed-in"));
-    s.forget(|_| false);
+    s.forget(tomorrow, |_| false);
     assert!(s.memory.sessions.is_empty());
     // A finished one stays until its end was told.
     let mut s = finished();
-    s.forget(|_| false);
+    s.forget(tomorrow, |_| false);
     assert!(s.memory.sessions.contains_key("s"));
+}
+
+/// Its record reads closed until the restart has brought its tab back.
+#[test]
+fn a_restart_does_not_forget_what_a_session_has_to_hear() {
+    let mut s = State::default();
+    s.worked_on("s", about(), NOW);
+    s.memory.person_used("typed-in", NOW);
+    s.ended("s", Ended::ByARestart, NOW);
+    s.forget(NOW + HOUR, |_| false);
+    assert_eq!(s.memory.sessions.len(), 2);
+    assert_eq!(s.to_say("s"), Some(ToSay::WorkedOn));
+    s.forget(NOW + 24 * HOUR, |_| false);
+    assert!(s.memory.sessions.is_empty());
 }
 
 #[test]

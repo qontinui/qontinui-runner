@@ -16,7 +16,8 @@ pub enum Reason {
     UnsentText,
     /// A wake-up is ahead.
     WakeUpPending,
-    /// A person used the tab less than an hour ago.
+    /// The tab is a person's, and less than an hour ago somebody was at it or
+    /// its session worked.
     PersonPresent,
     /// A repeating job is armed.
     RepeatingSchedule,
@@ -38,6 +39,9 @@ pub enum Reason {
     ExitStuck,
     /// Coord cannot be read, or is too old to say what the closer must know.
     CoordUnreadable,
+    /// Coord's row of the session does not read `finished`: coord refused the
+    /// finish, or has not heard of it.
+    CoordNotFinished,
     /// Closing is switched off on this computer.
     ClosingOff(OffBy),
     /// Closing is paused after a close with work left.
@@ -85,6 +89,7 @@ impl Reason {
             Reason::ExitRefused => "exit_refused",
             Reason::ExitStuck => "exit_stuck",
             Reason::CoordUnreadable => "coord_unreadable",
+            Reason::CoordNotFinished => "coord_not_finished",
             Reason::ClosingOff(OffBy::Setting) => "closing_off:setting",
             Reason::ClosingOff(OffBy::MachineSwitch) => "closing_off:machine_switch",
             Reason::ClosingOff(OffBy::SettingsUnreadable) => "closing_off:settings_unreadable",
@@ -114,7 +119,7 @@ impl Reason {
 
 /// Every reason. `OwnWorkUnread` comes after the reason whose word it shares, so
 /// `own_unsaved_work` reads as work that is really there.
-const ALL: [Reason; 20] = [
+const ALL: [Reason; 21] = [
     Reason::Exempt,
     Reason::ExemptionUnread,
     Reason::BackgroundWork,
@@ -131,6 +136,7 @@ const ALL: [Reason; 20] = [
     Reason::ExitRefused,
     Reason::ExitStuck,
     Reason::CoordUnreadable,
+    Reason::CoordNotFinished,
     Reason::ClosingOff(OffBy::Setting),
     Reason::ClosingOff(OffBy::MachineSwitch),
     Reason::ClosingOff(OffBy::SettingsUnreadable),

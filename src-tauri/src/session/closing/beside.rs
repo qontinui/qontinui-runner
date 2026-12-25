@@ -12,9 +12,35 @@ use std::time::Duration;
 use session_lifecycle::closing::Ms;
 
 struct Slot<T> {
-    /// The latest answer, and when its reading began.
-    latest: Option<(Ms, T)>,
+    latest: Option<Latest<T>>,
     running: bool,
+    /// How many readings have begun.
+    begun: u64,
+}
+
+struct Latest<T> {
+    /// When its reading began, and which one it was. The clock may be set back,
+    /// so the time alone does not say which answer is the newer one.
+    at: Ms,
+    turn: u64,
+    answer: T,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Slot {
+            latest: None,
+            running: false,
+            begun: 0,
+        }
+    }
+}
+
+impl<T> Slot<T> {
+    fn begin(&mut self) -> u64 {
+        self.begun += 1;
+        self.begun
+    }
 }
 
 pub(super) struct Beside<T>(Arc<Mutex<HashMap<String, Slot<T>>>>);
@@ -28,7 +54,8 @@ impl<T> Default for Beside<T> {
 impl<T: Clone + Send + 'static> Beside<T> {
     /// The latest answer for `key` whose reading began at `valid_from` or later.
     /// The next reading starts when there is none, or when it is older than
-    /// `again`. Call it on the async runtime.
+    /// `again`. One from the future was made before the clock was set back, and
+    /// counts as none. Call it on the async runtime.
     pub fn answer<F>(
         &self,
         key: &str,
@@ -41,20 +68,19 @@ impl<T: Clone + Send + 'static> Beside<T> {
         F: Future<Output = T> + Send + 'static,
     {
         let mut slots = slots(&self.0);
-        let slot = slots.entry(key.to_string()).or_insert(Slot {
-            latest: None,
-            running: false,
-        });
-        let valid = slot.latest.as_ref().filter(|(at, _)| *at >= valid_from);
-        let due = valid.is_none_or(|(at, _)| now - at >= again);
-        let answer = valid.map(|(_, answer)| answer.clone());
+        let slot = slots.entry(key.to_string()).or_default();
+        let latest = slot.latest.as_ref();
+        let valid = latest.filter(|latest| (valid_from..=now).contains(&latest.at));
+        let due = valid.is_none_or(|latest| now - latest.at >= again);
+        let answer = valid.map(|latest| latest.answer.clone());
         if due && !slot.running {
             slot.running = true;
+            let turn = slot.begin();
             let running = Running(self.0.clone(), key.to_string());
             let reading = ask();
             tokio::spawn(async move {
                 let answer = reading.await;
-                running.answered(now, answer);
+                running.answered(now, turn, answer);
             });
         }
         answer
@@ -68,8 +94,9 @@ impl<T: Clone + Send + 'static> Beside<T> {
         limit: Duration,
         reading: impl Future<Output = T>,
     ) -> Option<T> {
+        let turn = slots(&self.0).entry(key.to_string()).or_default().begin();
         let answer = tokio::time::timeout(limit, reading).await.ok()?;
-        keep(&self.0, key, now, answer.clone());
+        keep(&self.0, key, now, turn, answer.clone());
         Some(answer)
     }
 
@@ -84,8 +111,8 @@ impl<T: Clone + Send + 'static> Beside<T> {
 struct Running<T>(Arc<Mutex<HashMap<String, Slot<T>>>>, String);
 
 impl<T> Running<T> {
-    fn answered(self, began: Ms, answer: T) {
-        keep(&self.0, &self.1, began, answer);
+    fn answered(self, began: Ms, turn: u64, answer: T) {
+        keep(&self.0, &self.1, began, turn, answer);
     }
 }
 
@@ -97,14 +124,11 @@ impl<T> Drop for Running<T> {
     }
 }
 
-fn keep<T>(all: &Mutex<HashMap<String, Slot<T>>>, key: &str, began: Ms, answer: T) {
+fn keep<T>(all: &Mutex<HashMap<String, Slot<T>>>, key: &str, at: Ms, turn: u64, answer: T) {
     let mut slots = slots(all);
-    let slot = slots.entry(key.to_string()).or_insert(Slot {
-        latest: None,
-        running: false,
-    });
-    if slot.latest.as_ref().is_none_or(|(at, _)| began >= *at) {
-        slot.latest = Some((began, answer));
+    let slot = slots.entry(key.to_string()).or_default();
+    if slot.latest.as_ref().is_none_or(|kept| turn >= kept.turn) {
+        slot.latest = Some(Latest { at, turn, answer });
     }
 }
 
@@ -136,6 +160,41 @@ mod tests {
         assert_eq!(read.answer("s", 100, 90, 191, || async { 4 }), Some(3));
         // From before what it is asked about: no answer.
         assert_eq!(read.answer("s", 195, 90, 195, || async { 5 }), None);
+    }
+
+    #[tokio::test]
+    async fn after_the_clock_went_back_nothing_from_before_is_used() {
+        let read = Beside::default();
+        read.answer("s", 0, 90, 5_000, || async { "saved" });
+        settle().await;
+        assert_eq!(
+            read.answer("s", 0, 90, 5_001, || async { "?" }),
+            Some("saved")
+        );
+        // An hour back, so to say: that answer is from the future.
+        assert_eq!(
+            read.answer("s", 0, 90, 1_000, || async { "only here" }),
+            None
+        );
+        settle().await;
+        assert_eq!(
+            read.answer("s", 0, 90, 1_001, || async { "?" }),
+            Some("only here")
+        );
+        // The older reading comes back last, and does not replace the newer one.
+        let limit = Duration::from_secs(1);
+        let slow = async {
+            assert_eq!(
+                read.ask_now("s", 1_003, limit, async { "new" }).await,
+                Some("new")
+            );
+            "old"
+        };
+        assert_eq!(read.ask_now("s", 9_000, limit, slow).await, Some("old"));
+        assert_eq!(
+            read.answer("s", 0, 90, 1_004, || async { "?" }),
+            Some("new")
+        );
     }
 
     #[tokio::test]

@@ -9116,12 +9116,13 @@ async fn coord_mcp_proxy_handler(
 
     // A session of this runner that reports finished is judged before coord
     // hears of it (plan 2026-12-23-finished-sessions-close-themselves, Phase 5):
-    // what is still open is said while the session can act on it. `instead` is
-    // the answer to a report that goes on as something else.
+    // what is still open is said while the session can act on it. `reported`
+    // hears coord's answer to a report that goes on.
     use crate::mcp::finish_report;
-    let (body, instead) = match finish_report::judge(&state.app_handle, body).await {
+    let judged = finish_report::judge(&state.app_handle, nonce.as_deref(), body);
+    let (body, reported) = match judged.await {
         finish_report::Passed::On(body) => (body, None),
-        finish_report::Passed::OnAs { body, answer } => (body, Some(answer)),
+        finish_report::Passed::Report(body, reported) => (body, Some(reported)),
         finish_report::Passed::Answered(answer) => {
             return (axum::http::StatusCode::OK, Json(answer)).into_response();
         }
@@ -10000,9 +10001,9 @@ async fn coord_mcp_proxy_handler(
     } else {
         bytes
     };
-    let bytes = match &instead {
-        Some(answer) if (200..300).contains(&status) => finish_report::once_taken(bytes, answer),
-        _ => bytes,
+    let bytes = match &reported {
+        Some(reported) => reported.answered(status, bytes),
+        None => bytes,
     };
 
     // The reverse direction, measured on the UNFILTERED upstream answer: names

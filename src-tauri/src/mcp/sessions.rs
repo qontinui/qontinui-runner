@@ -868,21 +868,43 @@ async fn finish_session(
     body: Option<Json<FinishSessionRequest>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let asked = Instant::now();
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    if let Some(open) = still_open(&state, &id, &req).await {
-        return open.into_response();
+    // In a task of its own: a caller that hangs up drops this future, and the
+    // session would stay between its nets and its mark.
+    let work = tauri::async_runtime::spawn(async move {
+        let asked = Instant::now();
+        if let Some(open) = still_open(&state, &id, &req).await {
+            return open.into_response();
+        }
+        let left = NETS_UNTIL.saturating_sub(asked.elapsed());
+        let nets = left.min(crate::session::finish_net_retire::DOOR_BUDGET);
+        let answer = finish_or_unmark(&state, &id, req, nets).await;
+        if answer.is_ok() {
+            crate::session::closing::finish_check::on_another_report(&id);
+        }
+        answer.into_response()
+    });
+    match tokio::time::timeout(FINISH_CALL_LIMIT, work).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the report failed: {e}"),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "the runner is still working on this report: read GET /sessions/{id} for what came \
+             of it",
+        )
+            .into_response(),
     }
-    let left = FINISH_CALL_LIMIT.saturating_sub(asked.elapsed());
-    let nets = left.min(crate::session::finish_net_retire::DOOR_BUDGET);
-    finish_or_unmark(&state, &id, req, nets)
-        .await
-        .into_response()
 }
 
-/// How long the whole call may take: its callers wait 15 seconds, and what the
-/// look at the session has used is missing for its nets.
+/// How long the whole call may take: its callers wait 15 seconds.
 const FINISH_CALL_LIMIT: Duration = Duration::from_secs(14);
+/// Until when the session's nets may be retired. What the look at the session has
+/// used is missing for them, and the mark is written after them.
+const NETS_UNTIL: Duration = Duration::from_secs(13);
 
 /// The answer when the session has something open or waits for the operator.
 /// `None`: the call goes on.
@@ -891,13 +913,8 @@ async fn still_open(
     id: &str,
     req: &FinishSessionRequest,
 ) -> Option<(StatusCode, Json<serde_json::Value>)> {
-    use crate::session::closing::finish_check::{
-        on_another_report, on_report, record_waiting, Answered,
-    };
+    use crate::session::closing::finish_check::{on_report, record_waiting, Answered, Caller};
     let finished = req.finished.unwrap_or(true);
-    if !finished {
-        on_another_report(id);
-    }
     let reason = req.reason.as_deref();
     let store = state
         .app_handle
@@ -905,13 +922,10 @@ async fn still_open(
     if !crate::session::finish_net_retire::writes_a_mark(&store, id, finished, reason) {
         return None;
     }
-    let told = match on_report(&state.app_handle, id, reason).await {
+    let told = match on_report(&state.app_handle, id, reason, &Caller::Anybody).await {
         Answered::NotJudged | Answered::Taken => return None,
         Answered::Refused(told) => told,
-        Answered::WaitsForTheOperator(told) => {
-            record_waiting(&state.app_handle, id).await;
-            told
-        }
+        Answered::WaitsForTheOperator(told) => record_waiting(&state.app_handle, id, told).await,
     };
     let answer = serde_json::json!({
         "success": false,

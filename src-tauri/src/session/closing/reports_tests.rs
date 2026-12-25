@@ -6,6 +6,11 @@ use super::*;
 
 const AT: Ms = 1_800_000_000_000;
 
+const IN_TURN: Turn = Turn {
+    running: Read::Known(true),
+    opened: Some(AT - 2 * MINUTE),
+};
+
 fn running() -> Vec<Thing> {
     vec![Thing::open(
         Kind::BackgroundWork,
@@ -19,9 +24,11 @@ fn report(at: Ms, things: &[Thing]) -> Report<'_> {
     Report {
         at,
         reason: Some("2 PRs open"),
-        in_a_turn: Read::Known(true),
+        turn: IN_TURN,
         things,
-        perhaps_an_agents: false,
+        keep: true,
+        finish: None,
+        taken_back: None,
     }
 }
 
@@ -53,19 +60,52 @@ fn a_refused_report_waits_until_something_else_is_reported() {
     reports.over("s");
     assert_eq!(reports.refused(), []);
 
+    // One that counts ends it only when coord has it: until then it can fail.
     let mut reports = Reports::default();
-    reports.answer("s", &report(AT, &things));
-    assert_eq!(reports.answer("s", &report(later, &[])), Answer::Taken);
+    reports.answer("An-Id", &report(AT, &things));
+    assert_eq!(reports.answer("An-Id", &report(later, &[])), Answer::Taken);
+    assert!(reports.is_there("An-Id", &refused(AT)));
+    // The caller may write the id another way.
+    reports.over("an-iD");
+    assert!(!reports.is_there("An-Id", &refused(AT)));
     assert_eq!(reports.refused(), []);
 }
 
 #[test]
-fn a_report_that_may_be_an_agents_is_refused_and_not_taken_later() {
+fn nothing_new_is_asked_in_the_turn_of_a_report_that_was_taken() {
+    let things = running();
+    let mut reports = Reports::default();
+    assert_eq!(reports.answer("s", &report(AT, &[])), Answer::Taken);
+    // A message has arrived since, and the command tries the next door.
+    let again = report(AT + 5 * SECOND, &things);
+    assert_eq!(reports.answer("s", &again), Answer::Taken);
+    assert_eq!(reports.open_at("s", AT), Some(vec![]));
+    // The finish stands, whichever door it came through.
+    let stands = Report {
+        finish: Some(AT),
+        ..report(AT + 5 * SECOND, &things)
+    };
+    assert_eq!(reports.answer("s", &stands), Answer::Taken);
+    let taken_back = Report {
+        taken_back: Some(AT + SECOND),
+        ..stands
+    };
+    assert_eq!(reports.answer("s", &taken_back), Answer::Refused);
+    // One of an earlier turn answers nothing.
+    let earlier = Report {
+        finish: Some(AT - 3 * MINUTE),
+        ..report(AT + 5 * SECOND, &things)
+    };
+    assert_eq!(Reports::default().answer("s", &earlier), Answer::Refused);
+}
+
+#[test]
+fn a_report_that_may_be_somebody_elses_is_refused_and_not_taken_later() {
     let mut reports = Reports::default();
     let things = running();
     let own = report(AT, &things);
     let agents = Report {
-        perhaps_an_agents: true,
+        keep: false,
         ..report(AT + MINUTE, &things)
     };
     assert_eq!(reports.answer("s", &agents), Answer::Refused);
@@ -81,7 +121,7 @@ fn what_was_open_goes_with_the_finish_it_belongs_to() {
     let mut reports = Reports::default();
     let things = running();
     let mut last = report(AT, &things);
-    last.in_a_turn = Read::Known(false);
+    last.turn.running = Read::Known(false);
     assert_eq!(reports.answer("s", &last), Answer::Taken);
     assert_eq!(reports.open_at("s", AT + 10 * MINUTE), None);
     assert_eq!(
@@ -97,7 +137,7 @@ fn what_was_open_goes_with_the_finish_it_belongs_to() {
 fn asking_what_a_report_would_get_leaves_nothing_behind() {
     let mut reports = Reports::default();
     let things = running();
-    let would = |reports: &Reports, now| reports.would("s", Read::Known(true), &things, now);
+    let would = |reports: &Reports, now| reports.would("s", IN_TURN, &things, now);
     assert_eq!(would(&reports, AT), Answer::Refused);
     assert_eq!(reports.refused(), []);
     reports.answer("s", &report(AT, &things));
@@ -141,15 +181,21 @@ fn it_is_over_once_the_session_has_reported_again() {
     let row = |status| {
         Some(Row {
             status,
-            since: Some(AT + 30 * SECOND),
+            since: Some(AT + 90 * SECOND),
         })
     };
+    // Coord's clock is ahead: that was the status before the report.
+    let just_before = |s: &mut Since| {
+        s.row = row(Status::Other);
+        s.row.as_mut().unwrap().since = Some(AT + 30 * SECOND);
+    };
+    assert_eq!(next(just_before), Next::Take);
     assert_eq!(next(|s| s.row = row(Status::Other)), Next::Over);
     assert_eq!(next(|s| s.row = row(Status::WaitingHuman)), Next::Over);
     // The closer itself has just told coord that an earlier finish is gone.
     let by_the_closer = |s: &mut Since| {
         s.row = row(Status::Other);
-        s.taken_back = Some(AT + 29 * SECOND);
+        s.taken_back = Some(AT + 89 * SECOND);
     };
     assert_eq!(next(by_the_closer), Next::Take);
 }

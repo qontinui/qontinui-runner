@@ -130,7 +130,8 @@ impl Told {
 }
 
 /// What coord has to hear about this decision. Called on every pass; most of
-/// them say nothing.
+/// them say nothing. A session that has reported finished again begins anew at
+/// coord, so what was told about its finish before is told once more.
 pub fn news(told: &mut Told, decision: &Decision, f: &Facts) -> Option<Event> {
     let near = match decision.step {
         // `/exit` failed before: said together with `closed` when it works, so
@@ -155,11 +156,17 @@ pub fn news(told: &mut Told, decision: &Decision, f: &Facts) -> Option<Event> {
         Phase::Waiting
     };
     let event = Event::of(phase, decision);
-    let is_news = match phase {
-        Phase::CloseEligible => told.phase() != Some(phase),
-        Phase::Held => told.phase() != Some(phase) || told.reasons != event.reasons,
-        _ => told.awaits_an_end(),
-    };
+    let finished_again = !its_user_keeps_it
+        && matches!(
+            (f.finish, told.last),
+            (Finish::Standing { at }, Some((_, told_at))) if told_at < at && at <= f.now
+        );
+    let is_news = finished_again
+        || match phase {
+            Phase::CloseEligible => told.phase() != Some(phase),
+            Phase::Held => told.phase() != Some(phase) || told.reasons != event.reasons,
+            _ => told.awaits_an_end(),
+        };
     let too_soon = told.last.is_some_and(|(_, at)| f.now - at < AGAIN);
     if !is_news || (too_soon && phase != Phase::CloseEligible) {
         return None;
@@ -350,6 +357,50 @@ mod tests {
             said(&mut told, &[at(finished(), NOW + 4 * HOUR)]),
             ["close_eligible"]
         );
+    }
+
+    /// The session as it is `after` its next finish, which came at `NOW + HOUR`.
+    fn finished_again(mut f: Facts, after: Ms) -> Facts {
+        f.finish = Finish::Standing { at: NOW + HOUR };
+        at(f, NOW + HOUR + after)
+    }
+
+    #[test]
+    fn a_hold_is_said_again_for_the_next_finish_and_then_not_any_more() {
+        let mut own_work = finished();
+        own_work.own_work = OwnWork::OnlyHere;
+        let mut told = Told::default();
+        let passes: Vec<Facts> = std::iter::once(own_work.clone())
+            .chain((1..60).map(|minute| finished_again(own_work.clone(), minute * MINUTE)))
+            .collect();
+        assert_eq!(said(&mut told, &passes), ["held", "held"]);
+    }
+
+    #[test]
+    fn the_other_states_are_said_again_for_the_next_finish_too() {
+        for phase in [Phase::CloseEligible, Phase::Waiting, Phase::Gone] {
+            let mut told = Told::of(phase, NOW, vec![]);
+            let quiet = |after| finished_again(finished(), after);
+            let passes = [quiet(MINUTE), quiet(2 * MINUTE)];
+            assert_eq!(said(&mut told, &passes), ["close_eligible"], "{phase:?}");
+        }
+        let mut told = Told::of(Phase::Waiting, NOW, vec![]);
+        let busy = |after| running(finished_again(finished(), after));
+        let passes = [busy(MINUTE), busy(20 * MINUTE)];
+        assert_eq!(said(&mut told, &passes), ["waiting"]);
+        // A finish of a clock that is ahead is said when its time has come.
+        let mut told = Told::of(Phase::Waiting, NOW, vec![]);
+        assert!(said(&mut told, &[busy(-MINUTE)]).is_empty());
+        assert_eq!(said(&mut told, &[busy(0)]), ["waiting"]);
+    }
+
+    #[test]
+    fn a_session_its_user_keeps_is_not_said_again_for_the_next_finish() {
+        let mut kept = finished();
+        kept.exempt = Read::Known(true);
+        let mut told = Told::default();
+        let next = finished_again(kept.clone(), HOUR);
+        assert_eq!(said(&mut told, &[kept, next]), ["held"]);
     }
 
     #[test]

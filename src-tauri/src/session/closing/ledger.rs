@@ -58,6 +58,8 @@ pub struct Task {
 pub struct Call {
     pub id: String,
     pub what: String,
+    /// When it was made. `None` when its record holds no time.
+    pub at: Option<Ms>,
 }
 
 /// Everything read from one transcript up to now.
@@ -71,24 +73,44 @@ pub struct Ledger {
     /// The files its own edit tools wrote, with the time of the last edit.
     edits: BTreeMap<String, Ms>,
     calls: VecDeque<Call>,
+    /// The time of the last record that was read.
+    last: Option<Ms>,
+    /// Damaged lines that would have said something here: their time, or else
+    /// that of the record before.
+    damaged: Vec<Option<Ms>>,
+}
+
+/// Of the `claude` that runs now, as far as anybody can tell. What an earlier one
+/// started has died with it.
+fn of_this_process(at: Option<Ms>, process_started: Option<Ms>) -> bool {
+    !matches!((at, process_started), (Some(at), Some(start)) if at < start)
 }
 
 impl Ledger {
     /// What runs in the background now. What an earlier `claude` of this session
     /// started has died with it, and a monitor past its time is over.
     pub fn running(&self, process_started: Option<Ms>, now: Ms) -> Vec<&Task> {
-        let of_this_process =
-            |t: &Task| !matches!((t.at, process_started), (Some(at), Some(start)) if at < start);
         let in_time = |t: &Task| t.until.is_none_or(|until| now < until + MINUTE);
         self.tasks
             .iter()
-            .filter(|t| of_this_process(t) && in_time(t))
+            .filter(|t| of_this_process(t.at, process_started) && in_time(t))
             .collect()
     }
 
-    /// Agents the session waits for in its turn.
-    pub fn agents_in_turn(&self) -> &[Call] {
-        &self.agent_calls
+    /// Agents the session waits for in its turn. Not those of an earlier
+    /// `claude`: their results never come.
+    pub fn agents_in_turn(&self, process_started: Option<Ms>) -> Vec<Call> {
+        let calls = self.agent_calls.iter();
+        let calls = calls.filter(|call| of_this_process(call.at, process_started));
+        calls.cloned().collect()
+    }
+
+    /// How many lines could not be read that may have started or ended something.
+    pub fn damaged(&self, process_started: Option<Ms>) -> usize {
+        let damaged = self.damaged.iter();
+        damaged
+            .filter(|at| of_this_process(**at, process_started))
+            .count()
     }
 
     /// What was armed and disarmed, in order.
@@ -105,15 +127,17 @@ impl Ledger {
         if !WORDS.is_match(line) && !self.agent_calls.iter().any(waits) {
             return;
         }
-        // A line that is not JSON is one Claude Code was still writing when it
-        // was stopped.
+        // Mostly one that Claude Code was still writing when it was stopped. That
+        // belongs to an earlier process and is left out by its time.
         let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            self.damaged.push(time_in(line).or(self.last));
             return;
         };
         if record["isSidechain"] == true {
             return;
         }
         let at = time_of(&record);
+        self.last = at.or(self.last);
         match record["type"].as_str() {
             Some("assistant") => self.calls_in(&record, at),
             Some("user") => {
@@ -138,15 +162,15 @@ impl Ledger {
             let id = block["id"].as_str().unwrap_or_default().to_string();
             match block["name"].as_str().unwrap_or_default() {
                 "Bash" | "PowerShell" | "Monitor" => {
-                    let what = shortened(&input["description"], &input["command"]);
+                    let what = what_for(input);
                     if self.calls.len() == CALLS {
                         self.calls.pop_front();
                     }
-                    self.calls.push_back(Call { id, what });
+                    self.calls.push_back(Call { id, what, at });
                 }
                 "Agent" | "Task" => {
-                    let what = shortened(&input["description"], &input["prompt"]);
-                    self.agent_calls.push(Call { id, what });
+                    let what = what_for(input);
+                    self.agent_calls.push(Call { id, what, at });
                 }
                 // Deleting a job that is not there fails and changes nothing, so
                 // the call says as much as its result.
@@ -225,7 +249,8 @@ impl Ledger {
     }
 
     /// The list of armed jobs Claude Code writes when it takes a session up
-    /// again. A job in it carries no time of its next run.
+    /// again. A job in it carries no time of its next run; that of one that runs
+    /// once is known from when it was armed.
     fn written_down(&mut self, list: &Value, at: Option<Ms>) {
         let Some(at) = at else { return };
         self.seen.push(Seen::Anew);
@@ -234,15 +259,24 @@ impl Ledger {
         }
         for job in list["tasks"].as_array().into_iter().flatten() {
             if let Some(id) = job["id"].as_str() {
+                let repeating = job["recurring"] != false;
+                let due = self.time_of_job(id).filter(|_| !repeating);
                 self.seen.push(Seen::Job {
                     at,
                     id: id.into(),
-                    repeating: job["recurring"] != false,
+                    repeating,
                     durable: false,
-                    due: None,
+                    due,
                 });
             }
         }
+    }
+
+    fn time_of_job(&self, job: &str) -> Option<Ms> {
+        self.seen.iter().rev().find_map(|seen| match seen {
+            Seen::Job { id, due, .. } if id == job => *due,
+            _ => None,
+        })
     }
 
     fn started(&mut self, task: Task) {
@@ -339,6 +373,15 @@ fn time_of(record: &Value) -> Option<Ms> {
     super::in_ms(record["timestamp"].as_str()?)
 }
 
+/// The time in a line that is not JSON.
+fn time_in(line: &[u8]) -> Option<Ms> {
+    static TIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""timestamp":"([0-9TZ:.+-]{10,40})""#).expect("a constant pattern")
+    });
+    let last = TIME.captures_iter(line).last()?;
+    super::in_ms(std::str::from_utf8(last.get(1)?.as_bytes()).ok()?)
+}
+
 /// The time of a record, without reading the rest of it into memory.
 fn written_at(line: &[u8]) -> Option<Ms> {
     #[derive(serde::Deserialize)]
@@ -356,15 +399,16 @@ fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(value.trim()).filter(|v| !v.is_empty())
 }
 
-/// The description, or else the first line of the command.
-fn shortened(description: &Value, command: &Value) -> String {
-    let text = [description, command]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .find(|t| !t.trim().is_empty())
-        .unwrap_or_default();
-    let line = text.trim().lines().next().unwrap_or_default();
-    line.chars().take(WHAT).collect()
+/// What a call is for: its description, or else the program its command begins
+/// with. Never more of a command, and nothing of a prompt: a password may stand
+/// there, and this goes into the runner's log and files.
+fn what_for(input: &Value) -> String {
+    let described = input["description"].as_str().unwrap_or_default().trim();
+    let command = input["command"].as_str().unwrap_or_default();
+    let program = command.split_whitespace().next();
+    let program = program.filter(|word| !word.contains('='));
+    let text = described.lines().next().or(program).unwrap_or_default();
+    text.chars().take(WHAT).collect()
 }
 
 fn memmem(text: &[u8], word: &[u8]) -> bool {

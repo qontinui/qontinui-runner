@@ -3,15 +3,16 @@
 //! when it reports finished (D2).
 //!
 //! At the first look after the finish the closer notes every head that has no
-//! result yet. The tab waits for those, for two hours at most, and one that
-//! comes back red takes the finish back. A head that was red already is not
-//! noted: the session finished knowing it.
+//! result yet, and every pull request whose head could not be read. The tab
+//! waits for those, for two hours at most, and one that comes back red takes the
+//! finish back. A head that was red already is not noted: the session finished
+//! knowing it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::Value;
-use session_lifecycle::closing::{FirstResult, Ms, FIRST_RESULT_WAIT, SECOND};
+use session_lifecycle::closing::{FirstResult, Ms, FIRST_RESULT_WAIT, MINUTE, SECOND};
 
 use super::beside::Beside;
 use super::memory::Head;
@@ -20,6 +21,9 @@ use crate::auth::TenantScope;
 /// Coord builds this answer from many reads and gives itself 25 seconds.
 const LIMIT: Duration = Duration::from_secs(30);
 const AGAIN: Ms = 90 * SECOND;
+/// A first look later than this may find a head red that was not when the
+/// session finished.
+const LATE: Ms = 5 * MINUTE;
 
 /// Coord's list of the pull requests of a session, or why there is none.
 pub(super) type Reading = Result<Vec<PullRequest>, String>;
@@ -55,7 +59,7 @@ pub(super) enum Owed {
 pub(super) enum Checks {
     /// At least one failed.
     Red,
-    /// All have ended, none failed.
+    /// None failed, and all that are required have passed.
     Passed,
     /// No result yet.
     Running,
@@ -65,11 +69,12 @@ pub(super) enum Checks {
 
 /// The first result as of now. The second answer is what the finish waits for
 /// from here on, or what came back red; `None` when the first look could not be
-/// made yet.
+/// made yet. `open_then`: what was open at the finish, in words.
 pub(super) fn first_result(
     claude_session_id: &str,
     tenant: TenantScope,
     finished_at: Ms,
+    open_then: &[String],
     waits_for: Option<&[Head]>,
     now: Ms,
 ) -> (FirstResult, Option<Vec<Head>>) {
@@ -81,37 +86,68 @@ pub(super) fn first_result(
     let ask = || async move { read(&id, tenant).await };
     let reading = READINGS.answer(claude_session_id, finished_at, AGAIN, now, ask);
     match reading {
-        Some(Ok(pull_requests)) => judge(waits_for, &pull_requests),
+        Some(Ok(pull_requests)) => {
+            let late = now - finished_at > LATE;
+            judge(waits_for, &pull_requests, open_then, late)
+        }
         Some(Err(_)) | None => (FirstResult::Waiting, before),
     }
 }
 
-fn judge(waits_for: Option<&[Head]>, now: &[PullRequest]) -> (FirstResult, Option<Vec<Head>>) {
-    let Some(waits_for) = waits_for else {
-        let open = || now.iter().filter(|p| p.open);
-        // A picture that is old may show the head before the last push.
-        if open().any(|p| p.checks == Checks::Unread) {
-            return (FirstResult::Waiting, None);
-        }
-        let noted = open().filter(|p| p.checks == Checks::Running);
-        let noted: Vec<Head> = noted
-            .map(|p| Head {
-                pull_request: p.name.clone(),
-                sha: p.head.clone(),
-            })
-            .collect();
-        return (waiting(&noted), Some(noted));
+fn judge(
+    waits_for: Option<&[Head]>,
+    now: &[PullRequest],
+    open_then: &[String],
+    late: bool,
+) -> (FirstResult, Option<Vec<Head>>) {
+    let open = now.iter().filter(|p| p.open);
+    // Whether a head that is red at its first look was so at the finish already.
+    let came_since = |p: &PullRequest| {
+        let named = format!("{} ", p.name);
+        p.owed.contains(&Owed::Repair) && !open_then.iter().any(|open| open.contains(&named))
     };
     let (mut still, mut red) = (Vec::new(), Vec::new());
+    let Some(waits_for) = waits_for else {
+        for p in open {
+            match p.checks {
+                Checks::Running | Checks::Unread => still.push(noted(p)),
+                Checks::Red if late && came_since(p) => red.push(noted(p)),
+                Checks::Red | Checks::Passed => {}
+            }
+        }
+        return outcome(still, red);
+    };
     for head in waits_for {
-        // Gone, closed, landed, or pushed again: that is not this result.
-        let same = |p: &&PullRequest| p.open && p.name == head.pull_request && p.head == head.sha;
-        match now.iter().find(same).map(|p| p.checks) {
-            Some(Checks::Red) => red.push(head.clone()),
-            Some(Checks::Running | Checks::Unread) => still.push(head.clone()),
-            Some(Checks::Passed) | None => {}
+        // Gone, closed or landed: there is nothing to wait for.
+        let Some(p) = open.clone().find(|p| p.name == head.pull_request) else {
+            continue;
+        };
+        match p.checks {
+            Checks::Unread => still.push(head.clone()),
+            // Pushed again: that is not this result.
+            _ if !head.sha.is_empty() && head.sha != p.head => {}
+            Checks::Running => still.push(noted(p)),
+            Checks::Red if !head.sha.is_empty() || came_since(p) => red.push(noted(p)),
+            Checks::Red if !p.known => still.push(head.clone()),
+            Checks::Red | Checks::Passed => {}
         }
     }
+    outcome(still, red)
+}
+
+/// The head of an old picture may be the one before the last push, so it is not
+/// written down.
+fn noted(p: &PullRequest) -> Head {
+    Head {
+        pull_request: p.name.clone(),
+        sha: match p.checks {
+            Checks::Unread => String::new(),
+            _ => p.head.clone(),
+        },
+    }
+}
+
+fn outcome(still: Vec<Head>, red: Vec<Head>) -> (FirstResult, Option<Vec<Head>>) {
     if red.is_empty() {
         (waiting(&still), Some(still))
     } else {
@@ -163,7 +199,7 @@ fn pull_request(item: &Value) -> Option<PullRequest> {
     let head = facts["head_sha"].as_str().unwrap_or_default().trim();
     let recent = is(&facts["confidence"], "fresh") && !head.is_empty();
     let checks = match facts["checks"].as_array() {
-        Some(checks) if recent => result_of(checks),
+        Some(checks) if recent => result_of(checks, facts["required_checks_satisfied"] == true),
         _ => Checks::Unread,
     };
     let carried = repair_is_carried(&facts["repair_lane"]);
@@ -210,25 +246,25 @@ fn repair_is_carried(lane: &Value) -> Option<bool> {
     }
 }
 
-/// Coord's own gates stand in the same list and are no CI result.
-fn result_of(checks: &[Value]) -> Checks {
+/// Coord's own gates stand in the same list and are no CI result. `all_required`:
+/// coord says that every required check has passed. While one of them is not even
+/// in the list, the others say nothing about it.
+fn result_of(checks: &[Value], all_required: bool) -> Checks {
     let word = |value: &Value| value.as_str().map(str::to_ascii_lowercase);
     let mut all_ended = true;
     let mut any = false;
     let mut unread = false;
     for check in checks.iter().filter(|c| c["coord_gate"] != true) {
         any = true;
-        if word(&check["status"]).as_deref() != Some("completed") {
-            all_ended = false;
-            continue;
-        }
+        // The status of a check may lag behind its conclusion.
         match word(&check["conclusion"]).as_deref() {
             Some("success" | "skipped" | "neutral") => {}
-            Some(_) => return Checks::Red,
-            None => unread = true,
+            Some(conclusion) if !conclusion.is_empty() => return Checks::Red,
+            _ if word(&check["status"]).as_deref() == Some("completed") => unread = true,
+            _ => all_ended = false,
         }
     }
-    match (unread, any && all_ended) {
+    match (unread, any && all_ended && all_required) {
         (true, _) => Checks::Unread,
         (false, true) => Checks::Passed,
         (false, false) => Checks::Running,
@@ -258,6 +294,18 @@ mod tests {
         }
     }
 
+    /// A look in time, at a session that finished with nothing open.
+    fn judge(waits_for: Option<&[Head]>, now: &[PullRequest]) -> (FirstResult, Option<Vec<Head>>) {
+        super::judge(waits_for, now, &[], false)
+    }
+
+    fn to_repair(name: &str, head: &str) -> PullRequest {
+        PullRequest {
+            owed: vec![Owed::Repair],
+            ..pr(name, head, Checks::Red)
+        }
+    }
+
     #[test]
     fn the_first_look_notes_what_has_no_result_yet() {
         let now = [
@@ -274,15 +322,57 @@ mod tests {
     }
 
     #[test]
-    fn an_old_picture_is_no_first_look() {
+    fn an_old_picture_keeps_nobody_from_looking_at_the_others() {
         let mut now = [
             pr("o/a#1", "aa", Checks::Running),
-            pr("o/a#2", "bb", Checks::Unread),
+            pr("o/a#2", "old", Checks::Unread),
         ];
-        assert_eq!(judge(None, &now), (FirstResult::Waiting, None));
+        let first = vec![head("o/a#1", "aa"), head("o/a#2", "")];
+        assert_eq!(
+            judge(None, &now),
+            (FirstResult::Waiting, Some(first.clone()))
+        );
+        // The first one fails while the other is still unread.
+        now[0] = pr("o/a#1", "aa", Checks::Red);
+        let red = (FirstResult::Red, Some(vec![head("o/a#1", "aa")]));
+        assert_eq!(judge(Some(&first), &now), red);
+        // The other gets its head with the first recent picture of it.
+        now[0].checks = Checks::Passed;
+        now[1] = pr("o/a#2", "bb", Checks::Running);
+        let later = vec![head("o/a#2", "bb")];
+        assert_eq!(
+            judge(Some(&first), &now),
+            (FirstResult::Waiting, Some(later))
+        );
         // One that is over does not matter.
         now[1].open = false;
-        assert_eq!(judge(None, &now).1, Some(vec![head("o/a#1", "aa")]));
+        assert_eq!(judge(Some(&first), &now).0, FirstResult::Nothing);
+    }
+
+    #[test]
+    fn red_at_a_late_first_look_is_compared_with_what_was_open() {
+        let nothing = (FirstResult::Nothing, Some(vec![]));
+        let red = (FirstResult::Red, Some(vec![head("o/a#1", "aa")]));
+        let now = [to_repair("o/a#1", "aa")];
+        let first = |open: &[&str], late| {
+            let open: Vec<String> = open.iter().map(|o| o.to_string()).collect();
+            super::judge(None, &now, &open, late)
+        };
+        let said = "your pull request o/a#1 has failed a check";
+        let of_another = "your pull request o/a#12 has failed a check";
+        assert_eq!(first(&[], false), nothing);
+        assert_eq!(first(&[], true), red);
+        assert_eq!(first(&[of_another], true), red);
+        // The session finished knowing it. So a red result that took a finish
+        // back does not do so again after the next one.
+        assert_eq!(first(&[said], true), nothing);
+        // A gate carries the repair.
+        let carried = [pr("o/a#1", "aa", Checks::Red)];
+        assert_eq!(super::judge(None, &carried, &[], true), nothing);
+        // The same for one that was unread at the first look.
+        let unread = [head("o/a#1", "")];
+        assert_eq!(judge(Some(&unread), &now), red);
+        assert_eq!(judge(Some(&unread), &carried), nothing);
     }
 
     #[test]
@@ -323,9 +413,10 @@ mod tests {
     #[test]
     fn after_two_hours_nothing_is_waited_for() {
         let noted = [head("o/a#1", "aa")];
-        let late = first_result("s", TenantScope::Device, 0, Some(&noted), FIRST_RESULT_WAIT);
+        let at = |waits_for, now| first_result("s", TenantScope::Device, 0, &[], waits_for, now);
+        let late = at(Some(&noted), FIRST_RESULT_WAIT);
         assert_eq!(late, (FirstResult::Nothing, Some(noted.to_vec())));
-        let none = first_result("s", TenantScope::Device, 0, Some(&[]), 5);
+        let none = at(Some(&[]), 5);
         assert_eq!(none, (FirstResult::Nothing, Some(vec![])));
     }
 
@@ -345,7 +436,8 @@ mod tests {
             "item": { "pr_number": 12, "repo": "o/a" },
             "verdict": "watched",
             "facts": {
-                "pr_state": "open", "head_sha": "aa", "confidence": "fresh", "checks": checks
+                "pr_state": "open", "head_sha": "aa", "confidence": "fresh", "checks": checks,
+                "required_checks_satisfied": true
             }
         })
     }
@@ -364,6 +456,18 @@ mod tests {
         assert_eq!(checks(json!([passed, of_coord])), Checks::Passed);
         let unknown = check("completed", Value::Null, false);
         assert_eq!(checks(json!([passed, unknown])), Checks::Unread);
+        // Its status lags behind.
+        let ended = |conclusion: &str| check("in_progress", json!(conclusion), false);
+        assert_eq!(checks(json!([ended("failure")])), Checks::Red);
+        assert_eq!(checks(json!([ended("success")])), Checks::Passed);
+
+        // Lint has passed, and the tests are not registered yet.
+        for required in [json!(false), Value::Null] {
+            let mut waits = item(json!([passed]));
+            waits["facts"]["required_checks_satisfied"] = required;
+            let read = pull_requests(&answer(waits)).unwrap();
+            assert_eq!(read[0].checks, Checks::Running);
+        }
 
         let read = pull_requests(&answer(item(json!([passed])))).unwrap();
         assert_eq!(read, [pr("o/a#12", "aa", Checks::Passed)]);
@@ -419,6 +523,12 @@ mod tests {
         landed["verdict"] = json!("landed");
         landed["facts"] = Value::Null;
         assert!(!pull_requests(&answer(landed)).unwrap()[0].open);
+
+        // One of another organisation: coord names it and says no more.
+        let mut foreign = item(json!([]));
+        foreign["facts"] = json!({ "repo_scope": "outside_caller_tenant" });
+        let read = pull_requests(&answer(foreign)).unwrap();
+        assert_eq!((read[0].open, read[0].checks), (true, Checks::Unread));
 
         let branch = json!({ "item": { "pr_number": null, "repo": "o/a", "branch": "b" } });
         assert_eq!(pull_requests(&answer(branch)), Ok(vec![]));

@@ -52,6 +52,8 @@ pub struct Kept {
     pub finish: Option<Ms>,
     /// It was taken back at this time, and no new one came.
     pub taken_back: Option<Ms>,
+    /// The time of the finish that was taken back then.
+    pub taken_back_finish: Option<Ms>,
     /// What held the tab at the last look, each with the time since when.
     pub held: Vec<(String, Ms)>,
     /// What coord was told last.
@@ -90,7 +92,8 @@ impl ToSay {
             ToSay::RedResult(pull_requests) => format!(
                 "The runner: a check failed on {}, the first result of what you pushed. So your \
                  finish report no longer counts and your session stays open. Repair it, or \
-                 register a gate that carries the repair, then report finished again.",
+                 register a gate that carries the repair, then report finished again. If it failed \
+                 without your doing, nothing is to be repaired: report finished again and say so.",
                 pull_requests.join(" and ")
             ),
         }
@@ -168,7 +171,7 @@ impl Memory {
             .sessions
             .entry(claude_session_id.to_string())
             .or_default();
-        kept.finish = None;
+        kept.taken_back_finish = kept.finish.take().or(kept.taken_back_finish);
         kept.taken_back = Some(at);
         kept.held.clear();
         kept.waits_for = None;
@@ -347,6 +350,7 @@ mod tests {
             exempt: Read::Known(false),
             opened_at: Some(finished - HOUR),
             question_open: Read::Known(false),
+            coord_reads_finished: Read::Known(true),
             first_result: FirstResult::Nothing,
             claude: Claude::Says(Status::Idle),
             transcript: Read::Known(Transcript {
@@ -404,6 +408,7 @@ mod tests {
         assert!(kept.has_a_finish());
         assert_eq!(kept.finish, None);
         assert_eq!(kept.taken_back, Some(NOW + 9));
+        assert_eq!(kept.taken_back_finish, Some(NOW));
         assert!(kept.held.is_empty());
 
         let kept = m.finished("s", NOW + 10);

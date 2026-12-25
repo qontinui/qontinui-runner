@@ -16,18 +16,20 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use qontinui_runner_lib::looping_agent::turn_ending::UnreadReason;
-use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use session_lifecycle::closing::tell::Ended;
 use session_lifecycle::closing::{Ms, MINUTE};
 use tauri::Manager;
+use tokio::sync::Semaphore;
 use tracing::warn;
 
-use super::activity::{self, Found};
+use super::activity;
 use super::pass::{how_it_ended, last_stop};
 use super::state::{self, State};
 use super::tabs::{is_open, Seen};
+use super::within::within;
 use super::Here;
 use crate::agent_worktree::custody::TranscriptCopy;
 use crate::session::closed_sessions::{ClosedBy, ClosedSessions};
@@ -41,6 +43,9 @@ use crate::turn_ending_shadow::{read_turn_final_text_at, DEFAULT_READ_CAP_BYTES}
 
 /// How many go on the list in one pass: the last message of each is looked up.
 const PER_PASS: usize = 50;
+/// How long a pass waits for that, and for the comparison before it.
+const LIMIT: Duration = Duration::from_secs(20);
+static LINE: Semaphore = Semaphore::const_new(2);
 
 /// A session that is no longer there.
 #[derive(Debug, Clone)]
@@ -68,7 +73,7 @@ pub(super) async fn fill_up(here: &Here, seen: &Seen) {
     let records = here.store.clone();
     let tabs = seen.tabs.iter();
     let tabs: HashSet<String> = tabs.map(|tab| tab.claude_session_id().into()).collect();
-    let missing = spawn_blocking_tracked(move || {
+    let missing = within(LIMIT, &LINE, move || {
         // A list that cannot be read takes nothing either.
         let listed = list.closed_sessions()?;
         let ended = ended(&records, &tabs);
@@ -77,7 +82,7 @@ pub(super) async fn fill_up(here: &Here, seen: &Seen) {
     });
     match missing.await {
         Ok(missing) => add(here, missing.unwrap_or_default()).await,
-        Err(e) => warn!(error = %e, "closing: the closed sessions were not compared with the list"),
+        Err(why) => warn!(%why, "closing: the closed sessions were not compared with the list"),
     }
 }
 
@@ -153,8 +158,10 @@ pub(super) async fn add(here: &Here, gone: Vec<Gone>) {
     let Some(list) = the_list(here) else {
         return;
     };
-    let told = spawn_blocking_tracked(move || tell(&list, &find_claude_config_dirs(), gone));
-    match told.await.map_err(|e| e.to_string()).and_then(|told| told) {
+    let told = within(LIMIT, &LINE, move || {
+        tell(&list, &find_claude_config_dirs(), gone)
+    });
+    match told.await.and_then(|told| told) {
         Ok(closes) => state::with(|s| s.told_the_list.extend(closes)),
         Err(why) => warn!(%why, "closing: a closed session is not on the list yet"),
     }
@@ -182,14 +189,14 @@ fn lines(accounts: &[PathBuf], gone: Vec<Gone>) -> Vec<SessionOrgOp> {
         .iter()
         .map(|gone| gone.record.claude_session_id.clone());
     let found = activity::find(accounts, &ids.collect());
-    let unread = found.is_err();
-    let mut found = found.unwrap_or_else(|why| {
-        warn!(%why, "closing: closed sessions are listed without their last message");
-        Found::new()
-    });
     let line = |Gone { record, by, at }: Gone| {
         let id = &record.claude_session_id;
-        let copies = found.remove(id);
+        let copies = found.of(id);
+        if let Err(why) = &copies {
+            warn!(session = %id, %why, "closing: a closed session is listed without its last message");
+        }
+        let unread = copies.is_err();
+        let copies = copies.ok().filter(|copies| !copies.is_empty());
         let seen = record.confirmed_at.is_some() || record.finished_at.is_some();
         let started = seen || copies.is_some() || unread;
         let name = || {

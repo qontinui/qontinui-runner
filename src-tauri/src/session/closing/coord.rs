@@ -148,6 +148,14 @@ pub(super) fn says(row: &ObservedRow) -> Row {
     }
 }
 
+/// Does the row read finished now? Without a row there is nothing to read.
+pub(super) fn reads_finished(row: &SessionRow) -> Read<bool> {
+    match row {
+        Read::Known(Some(row)) => Read::Known(says(row).status == Status::Finished),
+        Read::Known(None) | Read::Unread => Read::Unread,
+    }
+}
+
 /// Is a question of this session to the operator open? A session coord has no
 /// row for cannot be asked about, so that is `Unread` too: such a session is put
 /// on the list and never closed.
@@ -245,6 +253,20 @@ mod tests {
             assert_eq!((read.status, read.since), (status, Some(7)), "{word}");
         }
         assert_eq!(says(&ObservedRow::default()).status, Status::Other);
+    }
+
+    #[test]
+    fn a_session_is_finished_at_coord_only_when_its_row_says_so() {
+        let known = |word| Read::Known(Some(row(word, OperatorQuestion::None)));
+        for (word, finished) in [("finished", true), ("working", false), ("blocked", false)] {
+            assert_eq!(
+                reads_finished(&known(word)),
+                Read::Known(finished),
+                "{word}"
+            );
+        }
+        assert_eq!(reads_finished(&Read::Known(None)), Read::Unread);
+        assert_eq!(reads_finished(&Read::Unread), Read::Unread);
     }
 
     #[test]

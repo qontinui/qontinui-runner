@@ -10,6 +10,7 @@ use session_lifecycle::closing::{Ms, Read};
 
 use super::activity::{self, Activity};
 use super::ci::{Owed, PullRequest};
+use super::gates::Gates;
 use super::trees::{Elsewhere, Own};
 
 /// How many names one line of an answer lists.
@@ -59,6 +60,7 @@ pub(super) struct Readings<'a> {
     pub own: &'a Own,
     pub elsewhere: Result<&'a [Elsewhere], &'a str>,
     pub pull_requests: Result<&'a [PullRequest], &'a str>,
+    pub gates: Result<&'a Gates, &'a str>,
     /// The open question to the operator, by its id.
     pub question: Read<Option<&'a str>>,
     /// How many messages wait for the session, and the id of the oldest.
@@ -157,6 +159,13 @@ pub(super) fn of(r: &Readings<'_>) -> Vec<Thing> {
             format!("its pull requests: {why}"),
         )),
     }
+    match r.gates {
+        Ok(gates) => unwatched(gates, &mut things),
+        Err(why) => things.push(Thing::unread(
+            Kind::UnwatchedGate,
+            format!("its gates: {why}"),
+        )),
+    }
     match r.question {
         Read::Known(None) => {}
         Read::Known(Some(id)) => things.push(Thing {
@@ -194,7 +203,7 @@ pub(super) fn of(r: &Readings<'_>) -> Vec<Thing> {
 }
 
 fn still_running(activity: &Activity, things: &mut Vec<Thing>) {
-    for call in activity.ledger.agents_in_turn() {
+    for call in &activity.agents_in_turn {
         things.push(Thing::open(
             Kind::BackgroundWork,
             &call.id,
@@ -260,17 +269,33 @@ fn still_modified(checkout: &Elsewhere) -> Thing {
     }
 }
 
+fn unwatched(gates: &Gates, things: &mut Vec<Thing>) {
+    for one in &gates.unwatched {
+        let what = format!("nobody watches your gate {}", one.gate);
+        things.push(Thing::open(
+            Kind::UnwatchedGate,
+            &one.gate,
+            named(&what, &one.why),
+            "Withdraw it (coord_withdraw_gate), or register it again so that its follow-up runs. \
+             Coord takes no finish before that.",
+        ));
+    }
+    if gates.partly {
+        let why = "coord could not read all of its gates".into();
+        things.push(Thing::unread(Kind::UnwatchedGate, why));
+    }
+}
+
 fn still_owed(one: &PullRequest, things: &mut Vec<Thing>) {
     for owed in &one.owed {
         let (what, to_do) = match owed {
             Owed::Repair => (
                 "has failed a check",
-                "Repair it, or register a gate that carries the repair.",
+                "Repair it, or register a gate that carries the repair. If it failed without your \
+                 doing (a job that never started, or a failure that is on the default branch too), \
+                 nothing is to be repaired: report finished again and say so.",
             ),
-            Owed::Rebase => (
-                "is in conflict with its base",
-                "Resolve that, or register a gate that carries it.",
-            ),
+            Owed::Rebase => ("is in conflict with its base", "Resolve that."),
             Owed::Gate => (
                 "has no gate on its landing",
                 "Register one (predicate pr_merged) whose follow-up does what is left to do then.",
@@ -323,25 +348,45 @@ pub(super) fn to_keep(things: &[Thing]) -> Vec<String> {
     words.collect()
 }
 
-/// The answer to a report that is refused. `kept`: it is taken when the turn
+/// The answer to a report that is refused. `kept`: it is acted on when the turn
 /// ends without another one.
 pub(super) fn refusal(things: &[Thing], kept: bool) -> String {
-    let end = match kept {
-        true => {
+    let asks = things
+        .iter()
+        .any(|t| t.kind == Kind::OperatorQuestion && t.state == State::Open);
+    let end = match (kept, asks) {
+        (true, false) => {
             "Do this now, then report finished again. If you cannot, say in your last message what \
              is left: when your turn ends without another report, the runner takes this one and \
              notes what is still open."
         }
-        false => "Report finished again when that is done.",
+        (true, true) => {
+            "Do this now, then report finished again. When your turn ends without another report, \
+             the runner records you as waiting for the operator, because of your question, and \
+             not as finished."
+        }
+        (false, _) => "Report finished again when that is done.",
     };
     format!(
         "refused:finish_work_open: something of this session is still open, so it is not finished \
-         yet.\n{}{end} Files that shell commands wrote in a shared checkout are not seen here.",
+         yet.\n{}{end} Nothing else this report said was recorded either: say it again with the \
+         next one. Files that shell commands wrote in a shared checkout are not seen here.",
         lines(things)
     )
 }
 
-/// The answer to a report of a session that waits for the operator.
+/// The answer to a report of a session that waits for the operator, when coord
+/// could not be told so.
+pub(super) fn waiting_unrecorded(things: &[Thing]) -> String {
+    format!(
+        "refused:waiting_human_not_recorded: this session is not finished: only it could act on \
+         the answer to its question to the operator. Coord could not be told that it waits, so \
+         its status there is as before.\n{}Then report finished again.",
+        lines(things)
+    )
+}
+
+/// The same, when coord knows.
 pub(super) fn waiting(things: &[Thing]) -> String {
     format!(
         "recorded:waiting_human: this session is recorded as waiting for the operator, not as \

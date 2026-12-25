@@ -6,16 +6,20 @@
 
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use qontinui_runner_lib::wind_down::SessionKind;
-use session_lifecycle::closing::{Claude, Decision, Facts, Read};
+use session_lifecycle::closing::{Claude, Decision, Facts, Ms, Read};
 use tracing::warn;
 
 use super::tabs::Tab;
 use super::Here;
 use crate::session::finished_close_guard::GuardClose;
+use crate::session::in_flight::SessionInFlight;
 use crate::session::wind_down_executor::{
     claude_was_observed, outcome_word, wind_down_exit, CloseArm,
 };
-use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome};
+use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome, PaneHolds, PaneLook};
+
+/// Whoever wants to move the session meanwhile hears that this holds it.
+const HOLDER: &str = "finished-close";
 
 /// What came of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +33,9 @@ pub(super) enum Ending {
     Emptied,
     /// It is still there. `stuck`: `/exit` was typed and nothing came of it.
     Failed { stuck: bool },
+    /// Nothing was tried: somebody came to the tab, moves its session or ends it
+    /// already. That is no failure of the tab.
+    LeftAlone,
 }
 
 /// End the tab. `decision` is the rule's answer about `facts`, which were read a
@@ -38,16 +45,27 @@ pub(super) async fn end(here: &Here, tab: &Tab, decision: &Decision, facts: &Fac
     // looked at.
     let slots = crate::mcp::remote_terminal::end_slots();
     let Some(_ending) = slots.try_acquire(&tab.id) else {
-        return Ending::Failed { stuck: false };
+        return Ending::LeftAlone;
     };
     if here.manager.get(&tab.id).is_none() {
-        return Ending::Failed { stuck: false };
+        return Ending::LeftAlone;
     }
+    // Held to the end, so that nobody begins to move the session meanwhile.
+    let Ok(_held) = SessionInFlight::claim(tab.claude_session_id(), HOLDER) else {
+        return Ending::LeftAlone;
+    };
     let Some(token) = GuardClose::decided(decision, tab.claude_session_id(), &tab.id) else {
         return Ending::Failed { stuck: false };
     };
     if facts.claude == Claude::Gone {
+        // Somebody may have started a program in the shell that is left there.
+        if !holds_nothing(tab).await || somebody_came(tab, facts) {
+            return Ending::LeftAlone;
+        }
         return remove_left_over_tab(here, tab).await;
+    }
+    if somebody_came(tab, facts) {
+        return Ending::LeftAlone;
     }
     // The programs under an idle Claude Code are its own helpers: a command it
     // had started would show in its record, and the transcript says the same.
@@ -75,6 +93,41 @@ pub(super) async fn end(here: &Here, tab: &Tab, decision: &Decision, facts: &Fac
             Ending::Failed { stuck: false }
         }
     }
+}
+
+/// Did a person type in the tab, or have it in front, since `facts` were read?
+fn somebody_came(tab: &Tab, facts: &Facts) -> bool {
+    let use_now = Use {
+        last_input: tab.session.last_input_at_ms(),
+        last_in_front: tab.session.persons_use().last_in_front(),
+    };
+    use_now.is_newer_than(Use {
+        last_input: facts.last_input,
+        last_in_front: facts.last_in_front,
+    })
+}
+
+/// A person at a tab.
+#[derive(Debug, Clone, Copy)]
+struct Use {
+    last_input: Option<Ms>,
+    last_in_front: Option<Ms>,
+}
+
+impl Use {
+    fn is_newer_than(self, before: Use) -> bool {
+        self.last_input > before.last_input || self.last_in_front > before.last_in_front
+    }
+}
+
+/// Does nothing run in the tab now? What cannot be read may be something.
+async fn holds_nothing(tab: &Tab) -> bool {
+    let Some(root) = tab.root() else {
+        return true;
+    };
+    let mut panes = PaneLook::take_fresh(&[root]).await.panes(&[root]).await;
+    let holds = panes.remove(&root);
+    matches!(holds, Some(Ok(PaneHolds::NoClaude { program: None }))) || tab.root().is_none()
 }
 
 fn what_came_of(outcome: &GracefulExitOutcome, tab_is_gone: bool) -> Ending {
@@ -108,7 +161,7 @@ fn note(here: &Here, tab: &Tab, outcome: &GracefulExitOutcome) {
 }
 
 /// Its session has left, and nothing runs in the shell that may be left of the
-/// tab: that was read a moment ago.
+/// tab.
 async fn remove_left_over_tab(here: &Here, tab: &Tab) -> Ending {
     let (manager, id) = (here.manager.clone(), tab.id.clone());
     let closed = spawn_blocking_tracked(move || manager.close(&id)).await;
@@ -124,6 +177,26 @@ async fn remove_left_over_tab(here: &Here, tab: &Tab) -> Ending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whoever_comes_after_the_look_is_seen() {
+        let used = |last_input, last_in_front| Use {
+            last_input,
+            last_in_front,
+        };
+        let before = used(Some(5), None);
+        for (now, came) in [
+            (used(Some(5), None), false),
+            // Never typed in: the facts then hold when the tab was opened.
+            (used(None, None), false),
+            (used(Some(6), None), true),
+            (used(Some(5), Some(1)), true),
+        ] {
+            assert_eq!(now.is_newer_than(before), came, "{now:?}");
+        }
+        let in_front = used(Some(5), Some(1));
+        assert!(!in_front.is_newer_than(in_front));
+    }
 
     #[test]
     fn only_a_session_that_is_still_there_counts_as_a_failure() {

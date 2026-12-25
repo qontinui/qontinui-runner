@@ -6,13 +6,13 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use session_lifecycle::closing::{Decision, Ms, Read, Reason, Step};
+use session_lifecycle::closing::{Decision, Ms, Reason, Step};
 use tauri::AppHandle;
 use tracing::info;
 
 use super::anyway::{self, end_by_order, Answer, Named, Order, Refusal};
 use super::closer::Ending;
-use super::pass::{close, rows_of, seen, settle, By, Came};
+use super::pass::{close, rows_of, seen, settle, By, Came, Undecided};
 use super::Here;
 use crate::session::wind_down_executor::acquire_close_pass;
 
@@ -30,10 +30,10 @@ pub(crate) enum CloseNowResult {
     NotClosed,
     /// The tab has no session that reported finished.
     NotACandidate,
-    /// The runner has not started completely yet.
+    /// The runner has not started completely yet, or could not read its records.
     Skipped,
-    /// A pass was under way all the time, or somebody else was ending the tab.
-    /// Nothing was looked at.
+    /// A pass was under way all the time, or somebody else uses the tab, moves its
+    /// session or ends it. Nothing was done.
     Busy,
 }
 
@@ -77,15 +77,23 @@ impl CloseNowReply {
     }
 
     fn of(terminal_id: &str, claude_session_id: &str, came: &Came) -> Self {
-        let Some(decision) = &came.decision else {
-            return Self {
-                claude_session_id: Some(claude_session_id.to_string()),
-                ..Self::bare(
-                    terminal_id,
-                    CloseNowResult::NotACandidate,
-                    Some("not_finished"),
-                )
-            };
+        let of_the_session = |result, reason| Self {
+            claude_session_id: Some(claude_session_id.to_string()),
+            ..Self::bare(terminal_id, result, reason)
+        };
+        use CloseNowResult::{Busy, NotACandidate, Skipped};
+        let decision = match (&came.decision, came.ending) {
+            (Ok(_), Some(Ending::LeftAlone)) => return of_the_session(Busy, None),
+            (Ok(decision), _) => decision,
+            (Err(why), _) => {
+                return match why {
+                    Undecided::NotFinished => of_the_session(NotACandidate, Some("not_finished")),
+                    Undecided::RecordsUnreadable => {
+                        of_the_session(Skipped, Some("records_unreadable"))
+                    }
+                    Undecided::Starting => of_the_session(Skipped, Some("starting")),
+                };
+            }
         };
         let (result, failed) = match came.ending {
             Some(Ending::Closed | Ending::Removed) => (CloseNowResult::Closed, None),
@@ -95,7 +103,7 @@ impl CloseNowReply {
             Some(Ending::Failed { stuck: false }) => {
                 (CloseNowResult::NotClosed, Some(Reason::ExitRefused))
             }
-            Some(Ending::Emptied) | None => (CloseNowResult::NotClosed, None),
+            Some(Ending::Emptied | Ending::LeftAlone) | None => (CloseNowResult::NotClosed, None),
         };
         let reasons: Vec<Reason> = match failed {
             Some(failed) => vec![failed],
@@ -121,7 +129,7 @@ impl CloseNowReply {
                 Ending::Closed | Ending::Removed => "closed",
                 Ending::Emptied => "close_refused",
                 Ending::Failed { stuck: true } => "exit_stuck",
-                Ending::Failed { stuck: false } => "not_attempted",
+                Ending::Failed { stuck: false } | Ending::LeftAlone => "not_attempted",
             }),
             processes: Vec::new(),
         }
@@ -215,10 +223,9 @@ async fn judge_and_close(app: &AppHandle, terminal_id: &str) -> CloseNowReply {
     if tab.mirror {
         return bare(CloseNowResult::NotACandidate, Some("other_computer"));
     }
-    let mut rows = rows_of(&seen.tabs).await;
+    let rows = rows_of(&seen.tabs).await;
     settle(&here, &seen.tabs, &rows).await;
-    let row = rows.remove(tab.claude_session_id()).unwrap_or(Read::Unread);
-    let came = close(&here, tab, row, By::ARequest).await;
+    let came = close(&here, tab, By::ARequest).await;
     CloseNowReply::of(terminal_id, tab.claude_session_id(), &came)
 }
 
@@ -230,7 +237,7 @@ mod tests {
 
     fn came(step: Step, reasons: Vec<Reason>, ending: Option<Ending>) -> Came {
         Came {
-            decision: Some(Decision {
+            decision: Ok(Decision {
                 step,
                 row: 7,
                 reason: reasons.first().copied(),
@@ -328,13 +335,23 @@ mod tests {
 
     #[test]
     fn a_session_that_did_not_finish_is_no_candidate() {
-        let none = Came {
-            decision: None,
-            ending: None,
-        };
-        let reply = CloseNowReply::of("t", "s", &none);
-        assert_eq!(reply.result, CloseNowResult::NotACandidate);
-        assert_eq!(reply.reason, Some("not_finished"));
+        use CloseNowResult::{Busy, NotACandidate, Skipped};
+        for (why, result, word) in [
+            (Undecided::NotFinished, NotACandidate, "not_finished"),
+            (Undecided::RecordsUnreadable, Skipped, "records_unreadable"),
+            (Undecided::Starting, Skipped, "starting"),
+        ] {
+            let none = Came {
+                decision: Err(why),
+                ending: None,
+            };
+            let reply = CloseNowReply::of("t", "s", &none);
+            assert_eq!((reply.result, reply.reason), (result, Some(word)));
+        }
+        // Somebody came to the tab in the last moment. Nothing failed.
+        let left_alone = came(Step::Close, vec![], Some(Ending::LeftAlone));
+        let reply = CloseNowReply::of("t", "s", &left_alone);
+        assert_eq!((reply.result, reply.reason), (Busy, None));
         let elsewhere = CloseNowReply::of("t", "s", &came(Step::Elsewhere, vec![], None));
         assert_eq!(elsewhere.reason, Some("elsewhere"));
         assert_eq!(elsewhere.custody, None);

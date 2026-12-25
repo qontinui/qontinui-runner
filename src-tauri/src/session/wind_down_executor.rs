@@ -720,7 +720,8 @@ async fn tick_once(state: &mut ExecutorState) {
     // Finished sessions are looked after on every tick, whatever the drain state
     // says, and before the drain arm: a list of what is still open must be right
     // on a computer that closes nothing, too.
-    let tried = crate::session::closing::pass(&app).await;
+    let clock_ok = matches!(clock, ClockVerdict::Trustworthy);
+    let tried = crate::session::closing::pass(&app, clock_ok).await;
     let passes = match enabled() {
         true => tick_passes(action),
         false => TickPasses::default(),
@@ -6016,7 +6017,7 @@ mod tests {
         // anything the drain state decides.
         let executor = executable_lines(include_str!("wind_down_executor.rs"));
         let finished = executor
-            .find("let tried = crate::session::closing::pass(&app).await;")
+            .find("let tried = crate::session::closing::pass(&app, clock_ok).await;")
             .expect("tick_once looks after the finished sessions");
         let after = executor.get(finished..).expect("a char boundary");
         let dispatch = after

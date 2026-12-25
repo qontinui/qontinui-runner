@@ -16,7 +16,7 @@ use session_lifecycle::closing::{
     Status, Switch,
 };
 
-use super::activity::{self, Activity, Found};
+use super::activity::{self, look_up, Activity, Found};
 use super::coord::{self, SessionRow};
 use super::exempt::Exemptions;
 use super::memory::{Head, Kept};
@@ -41,7 +41,7 @@ pub(super) struct Round {
     exemptions: Exemptions,
     rows: HashMap<String, SessionRow>,
     panes: BTreeMap<u32, Result<PaneHolds, String>>,
-    transcripts: Result<Found, String>,
+    transcripts: Found,
 }
 
 /// One tab, looked at.
@@ -66,7 +66,7 @@ pub(super) struct AtWork {
 impl Round {
     /// Read what `tabs` share. `rows`: what coord says about them. `fresh`: the
     /// list of processes must be read after this call, because a tab closes on
-    /// what is not in it.
+    /// what is not in it. Then `tabs` is one of those a pass has just looked at.
     ///
     /// `None` until the runner has started completely: before that nobody can
     /// say which tabs it keeps running itself.
@@ -92,13 +92,7 @@ impl Round {
             };
             look.panes(&roots).await
         };
-        let transcripts = spawn_blocking_tracked(move || {
-            activity::find(
-                &crate::terminal::transcript::find_claude_config_dirs(),
-                &wanted,
-            )
-        });
-        let (panes, transcripts) = tokio::join!(panes, transcripts);
+        let (panes, transcripts) = tokio::join!(panes, look_up(wanted, fresh));
         Some(Round {
             now: super::now(),
             switch: switch(paused),
@@ -106,7 +100,7 @@ impl Round {
             exemptions: Exemptions::read(here).await,
             rows,
             panes,
-            transcripts: transcripts.unwrap_or_else(|e| Err(e.to_string())),
+            transcripts,
         })
     }
 
@@ -142,6 +136,7 @@ impl Round {
         if facts.claude != Claude::Gone {
             facts.prompt = prompt_of(&tab.session.grid_screen(), details);
         }
+        facts.coord_reads_finished = coord::reads_finished(self.row(tab));
         match coord::question(self.row(tab)) {
             Read::Known(question) => {
                 details.question = question.map(str::to_string);
@@ -167,6 +162,7 @@ impl Round {
                 tab.claude_session_id(),
                 tab.home.scope,
                 at,
+                &kept.open_at_finish,
                 kept.waits_for.as_deref(),
                 self.now,
             );
@@ -209,6 +205,7 @@ impl Round {
             exempt: self.exemptions.of(tab.claude_session_id()),
             opened_at: Some(tab.record.opened_at),
             question_open: Read::Unread,
+            coord_reads_finished: Read::Unread,
             first_result: FirstResult::Waiting,
             claude: Claude::Unread,
             transcript: Read::Unread,
@@ -266,12 +263,9 @@ impl Round {
         finished: Option<Ms>,
         started: Option<Ms>,
     ) -> Result<Activity, String> {
-        let found = self.transcripts.as_ref().map_err(Clone::clone)?;
-        let copies = found.get(tab.claude_session_id()).cloned();
+        let copies = self.transcripts.of(tab.claude_session_id())?;
         let now = self.now;
-        let read = spawn_blocking_tracked(move || {
-            activity::read(copies.unwrap_or_default(), finished, started, now)
-        });
+        let read = spawn_blocking_tracked(move || activity::read(copies, finished, started, now));
         match tokio::time::timeout(TRANSCRIPT_LIMIT, read).await {
             Ok(Ok(read)) => read,
             Ok(Err(e)) => Err(format!("its transcript: {e}")),

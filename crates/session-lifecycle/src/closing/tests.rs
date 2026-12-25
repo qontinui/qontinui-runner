@@ -18,6 +18,7 @@ pub(super) fn finished() -> Facts {
         elsewhere: None,
         exempt: Read::Known(false),
         opened_at: Some(at - 5 * HOUR),
+        coord_reads_finished: Read::Known(true),
         question_open: Read::Known(false),
         first_result: FirstResult::Nothing,
         claude: Claude::Says(Status::Idle),
@@ -176,6 +177,17 @@ fn row_2_leaves_a_finish_alone_that_its_own_turn_outlived_by_a_little() {
 }
 
 #[test]
+fn row_2_a_red_result_takes_the_finish_back_whatever_else_holds_the_tab() {
+    for n in 3..9 {
+        let red = with(|f| {
+            row(n)(f);
+            f.first_result = FirstResult::Red;
+        });
+        assert_eq!(first(&red).take_back, Some(Why::RedResult), "row {n}");
+    }
+}
+
+#[test]
 fn row_2_a_red_result_counts_for_two_hours() {
     let red = with(|f| f.first_result = FirstResult::Red);
     let late = at(red, NOW - AGO + FIRST_RESULT_WAIT);
@@ -250,6 +262,55 @@ fn a_taken_back_finish_is_spoken_of_only_to_a_session_that_waits_for_nothing() {
         let facts = taken_back(change);
         assert!(!may_be_told(&facts), "{facts:?}");
     }
+}
+
+/// Coord refuses a finish while a gate of the session is watched by nobody, and
+/// a message to coord can be stuck.
+#[test]
+fn row_2_a_finish_coord_does_not_have_closes_nothing() {
+    let refused = with(|f| f.coord_reads_finished = Read::Known(false));
+    let word = Some("coord_not_finished");
+    assert_eq!(says(&first(&refused)), (Step::Wait, 2, word));
+    assert_eq!(first(&refused).closes_at, None);
+    assert_eq!(first(&refused).take_back, None);
+    assert_eq!(after(&refused, LIST_AFTER - 1).step, Step::Wait);
+    assert_eq!(says(&after(&refused, LIST_AFTER)), (Step::List, 2, word));
+    // Also where Claude Code has left the tab.
+    let mut gone = refused;
+    gone.claude = Claude::Gone;
+    assert_eq!(first(&gone).step, Step::Wait);
+    let unread = with(|f| f.coord_reads_finished = Read::Unread);
+    let unreadable = (Step::Wait, 2, Some("coord_unreadable"));
+    assert_eq!(says(&first(&unread)), unreadable);
+}
+
+#[test]
+fn what_holds_a_tab_goes_on_counting_while_somebody_else_decides_about_it() {
+    let running = with(|f| f.claude = Claude::Says(Status::Shell));
+    let mut moving = at(running.clone(), NOW + HOUR);
+    moving.elsewhere = Some(Elsewhere::AccountMoving);
+    let between = decide(&moving, &first(&running).holds);
+    assert_eq!(says(&between), (Step::Elsewhere, 1, None));
+    let then = decide(&at(running, NOW + LIST_AFTER), &between.holds);
+    assert_eq!((then.step, then.since), (Step::List, Some(NOW)));
+}
+
+/// The table "The numbers" of the plan, written out.
+#[test]
+fn the_numbers() {
+    let minute = 60_000;
+    assert_eq!(CLOSES_PER_PASS, 4);
+    assert_eq!(QUIET, 10 * minute);
+    assert_eq!(QUIET_AFTER_A_PERSON, 60 * minute);
+    assert_eq!(LIST_AFTER, 120 * minute);
+    assert_eq!(FIRST_RESULT_WAIT, 120 * minute);
+    assert_eq!(AFTER_A_WAKE_UP, 10 * minute);
+    assert_eq!(SAME_TURN, 10 * minute);
+    assert_eq!(CLOCK_BAND, 1_000);
+    assert_eq!(EXIT_TRIES, 2);
+    assert_eq!(EXIT_AGAIN, 60 * minute);
+    assert_eq!(LEFT_OPEN, 180 * minute);
+    assert_eq!(OVER_A_DAY, 24 * 60 * minute);
 }
 
 #[test]
@@ -374,7 +435,7 @@ fn row_7_a_tree_that_cannot_be_read_holds_for_two_hours() {
 #[test]
 fn row_7_a_tree_that_stays_unread_does_not_hold_anew() {
     let f = with(|f| f.own_work = OwnWork::Unread);
-    let later = |pass: Ms| NOW + LIST_AFTER + pass * PASS_EVERY;
+    let later = |pass: Ms| NOW + LIST_AFTER + pass * 30 * SECOND;
     let mut holds = first(&f).holds;
     for pass in 0..5 {
         let d = decide(&at(f.clone(), later(pass)), &holds);
@@ -539,14 +600,6 @@ fn a_helper_process_holds_nothing() {
     }
 }
 
-/// Compacting an idle session, and restoring one after a restart, renew the
-/// time its process and its latest start carry, not the time it was opened.
-#[test]
-fn a_restored_session_keeps_its_finish() {
-    let f = with(|f| f.opened_at = Some(NOW - 30 * HOUR));
-    assert_eq!(first(&f).step, Step::Close);
-}
-
 /// Claude Code has left the tab. Nothing runs, waits or is typed there; its work
 /// and the wait for the first result go on counting.
 #[test]
@@ -577,6 +630,8 @@ fn a_stored_reason_reads_back() {
         Some(Reason::OwnUnsavedWork)
     );
     assert_eq!(Reason::from_word("a_word_of_a_later_build"), None);
+    let coords = Reason::from_word("coord_not_finished");
+    assert_eq!(coords, Some(Reason::CoordNotFinished));
 }
 
 #[test]

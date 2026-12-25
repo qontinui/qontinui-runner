@@ -32,7 +32,10 @@ const AT_ONCE: usize = 4;
 
 /// Look at every finished session and close what nothing holds. Answers the
 /// Claude session ids of the tabs it tried to close.
-pub(super) async fn over_all_tabs(here: &Here) -> Vec<String> {
+///
+/// `clock_ok`: the clock has not jumped lately. While it has, no quiet time can
+/// be measured, so tabs are listed and none is closed or typed in.
+pub(super) async fn over_all_tabs(here: &Here, clock_ok: bool) -> Vec<String> {
     let Some(mut seen) = seen(here).await else {
         return Vec::new();
     };
@@ -43,11 +46,14 @@ pub(super) async fn over_all_tabs(here: &Here) -> Vec<String> {
     finish_check::take_refused_reports(here, &seen.tabs, &rows).await;
     say_what_ended(here, &seen).await;
     recently_closed::fill_up(here, &seen).await;
-    let tried = decide_and_close(here, seen.tabs, rows).await;
+    let tried = decide_and_close(here, seen.tabs, rows, clock_ok).await;
     audit::look_again(here);
-    state::with(|s| s.last_pass = Some(super::now()));
+    // A pass that could not look is none: the list is as old as it says.
+    if tried.is_some() {
+        state::with(|s| s.last_pass = Some(super::now()));
+    }
     save().await;
-    tried
+    tried.unwrap_or_default()
 }
 
 pub(super) async fn seen(here: &Here) -> Option<Seen> {
@@ -170,7 +176,7 @@ async fn say_what_ended(here: &Here, seen: &Seen) {
                 s.memory.sessions.remove(id);
             }
         }
-        s.forget(has_a_tab);
+        s.forget(now, has_a_tab);
     });
     trees::retain(has_a_tab);
     ci::READINGS.retain(has_a_tab);
@@ -206,11 +212,13 @@ pub(super) fn how_it_ended(
     }
 }
 
+/// `None` when nothing could be looked at.
 async fn decide_and_close(
     here: &Here,
     tabs: Vec<Tab>,
     rows: HashMap<String, SessionRow>,
-) -> Vec<String> {
+    clock_ok: bool,
+) -> Option<Vec<String>> {
     let (finished, paused) = state::with(|s| {
         let finished: Vec<(Tab, Kept, Option<ExitFailed>)> = tabs
             .into_iter()
@@ -227,11 +235,12 @@ async fn decide_and_close(
     });
     if finished.is_empty() {
         state::with(|s| s.rows.clear());
-        return Vec::new();
+        return Some(Vec::new());
     }
     let tabs: Vec<Tab> = finished.iter().map(|(tab, ..)| tab.clone()).collect();
     let Some(round) = Round::take(here, &tabs, rows, false, paused).await else {
-        return Vec::new();
+        warn!("closing: the runner has not started completely, so nothing was looked at");
+        return None;
     };
     // Made into a list first: rustc cannot tell that a stream which borrows
     // through a closure may move between threads.
@@ -248,22 +257,25 @@ async fn decide_and_close(
         take_back(here, judged.take_back).await;
     }
     events::send(here, judged.messages).await;
-    for tab in judged.tell.iter().take(remind::PER_PASS) {
+    if !clock_ok {
+        return Some(Vec::new());
+    }
+    let ids = judged.tell.iter().map(|tab| tab.claude_session_id());
+    let ids = ids.map(str::to_string).collect();
+    let next = state::with(|s| s.next_to_tell(ids, remind::PER_PASS, super::now()));
+    let is_next = |tab: &&Tab| next.iter().any(|id| id == tab.claude_session_id());
+    for tab in judged.tell.iter().filter(is_next) {
         remind::tell(here, tab, round.row(tab).clone()).await;
     }
 
     let mut to_close = judged.close;
     to_close.sort_by_key(|(finished_at, _)| *finished_at);
     to_close.truncate(CLOSES_PER_PASS);
-    join_all(to_close.iter().map(|(_, tab)| {
-        let row = round.row(tab).clone();
-        close(here, tab, row, By::TheRunner)
-    }))
-    .await;
-    to_close
-        .iter()
-        .map(|(_, tab)| tab.claude_session_id().to_string())
-        .collect()
+    let closes = to_close.iter();
+    join_all(closes.map(|(_, tab)| close(here, tab, By::TheRunner))).await;
+    let tried = to_close.iter();
+    let tried = tried.map(|(_, tab)| tab.claude_session_id().to_string());
+    Some(tried.collect())
 }
 
 /// What the decisions of one pass ask for.
@@ -381,29 +393,47 @@ fn closed_by(ending: Ending, by: By) -> Option<ClosedBy> {
         (Ending::Closed, By::TheRunner) => Some(ClosedBy::Runner),
         (Ending::Closed, By::ARequest) => Some(ClosedBy::Person),
         (Ending::Removed, _) => Some(ClosedBy::Exited),
-        (Ending::Emptied | Ending::Failed { .. }, _) => None,
+        (Ending::Emptied | Ending::Failed { .. } | Ending::LeftAlone, _) => None,
     }
 }
 
 /// What came of closing one tab.
 pub(super) struct Came {
-    /// `None` when its finish was gone before it was looked at.
-    pub decision: Option<Decision>,
+    pub decision: Result<Decision, Undecided>,
     pub ending: Option<Ending>,
+}
+
+/// Why nothing was decided about a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Undecided {
+    /// It never finished, or its finish was gone before it was looked at.
+    NotFinished,
+    RecordsUnreadable,
+    /// The runner has not started completely.
+    Starting,
+}
+
+/// The finish of `kept` when it is still the one on the session's record.
+fn still_finished(kept: Option<Kept>, finished_at: Option<Ms>) -> Result<Kept, Undecided> {
+    kept.filter(|kept| kept.has_a_finish() && kept.finish == finished_at)
+        .ok_or(Undecided::NotFinished)
 }
 
 /// Look at the tab once more, end it when the rule still says so, and note and
 /// tell what came of it. Between the pass and this moment somebody may have
-/// typed there.
-pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Came {
-    let nothing = Came {
-        decision: None,
+/// typed there, and coord may have heard something else.
+pub(super) async fn close(here: &Here, tab: &Tab, by: By) -> Came {
+    let nothing = |why| Came {
+        decision: Err(why),
         ending: None,
     };
     let id = tab.claude_session_id();
+    let rows = coord::rows(&[(id.to_string(), tab.home.scope)]).await;
     // The record as it is now: the session may have reported something else.
-    let Ok(Some(record)) = here.store.get_checked(id) else {
-        return nothing;
+    let record = match here.store.get_checked(id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return nothing(Undecided::NotFinished),
+        Err(_) => return nothing(Undecided::RecordsUnreadable),
     };
     let tab = &Tab {
         record,
@@ -414,13 +444,13 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
         let finish = kept.as_ref().and_then(|kept| kept.finish);
         (kept, s.exit_failed(id, finish), s.memory.pause.is_some())
     });
-    let Some(kept) = kept.filter(|kept| kept.finish == tab.record.finished_at) else {
-        return nothing;
+    let kept = match still_finished(kept, tab.record.finished_at) {
+        Ok(kept) => kept,
+        Err(why) => return nothing(why),
     };
-    let rows = HashMap::from([(id.to_string(), row)]);
     let round = Round::take(here, std::slice::from_ref(tab), rows, true, paused).await;
     let Some(round) = round else {
-        return nothing;
+        return nothing(Undecided::Starting);
     };
     let Some(Look {
         mut facts,
@@ -429,7 +459,7 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
         ..
     }) = round.look(tab, &kept, failed).await
     else {
-        return nothing;
+        return nothing(Undecided::NotFinished);
     };
     if by == By::ARequest {
         facts.switch = Switch::On;
@@ -438,7 +468,7 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
     let decision = decide(&facts, &kept.holds());
     if decision.step != Step::Close {
         return Came {
-            decision: Some(decision),
+            decision: Ok(decision),
             ending: None,
         };
     }
@@ -457,7 +487,7 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
             s.close_failed(id, stuck, now);
             (None, Vec::new())
         }
-        (Ending::Removed | Ending::Emptied, _) => (None, Vec::new()),
+        (Ending::Removed | Ending::Emptied | Ending::LeftAlone, _) => (None, Vec::new()),
     });
     info!(session = %id, tab = %tab.id, ?ending, ?by, "closing: tried to close a finished tab");
     let inputs = format!("{facts:?}");
@@ -479,7 +509,7 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
         recently_closed::add(here, gone).await;
     }
     Came {
-        decision: Some(decision),
+        decision: Ok(decision),
         ending: Some(ending),
     }
 }
@@ -527,10 +557,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_finish_on_the_record_closes_a_tab() {
+        let mut memory = super::super::memory::Memory::default();
+        let kept = memory.finished("s", 5).clone();
+        assert!(still_finished(Some(kept.clone()), Some(5)).is_ok());
+        for (kept, record) in [
+            (Some(kept.clone()), Some(6)),
+            (Some(kept), None),
+            (None, None),
+        ] {
+            let answer = still_finished(kept, record);
+            assert_eq!(answer.err(), Some(Undecided::NotFinished));
+        }
+        // It was never finished, on either side.
+        let used = memory.sessions.remove("s").map(|kept| Kept {
+            finish: None,
+            ..kept
+        });
+        assert!(still_finished(used, None).is_err());
+    }
+
+    #[test]
     fn a_tab_is_listed_with_who_ended_it() {
         for by in [By::TheRunner, By::ARequest] {
             assert_eq!(closed_by(Ending::Removed, by), Some(ClosedBy::Exited));
             assert_eq!(closed_by(Ending::Emptied, by), None);
+            assert_eq!(closed_by(Ending::LeftAlone, by), None);
             assert_eq!(closed_by(Ending::Failed { stuck: true }, by), None);
         }
         let closed = |by| closed_by(Ending::Closed, by);

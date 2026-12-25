@@ -702,24 +702,29 @@ fn mark_one(
             claude_session_id,
             "continuation_finish_relay: hold — the session finished itself during this tick"
         ),
-        Ok(outcome) => match outcome.coord {
-            FinishSync::Queued { coord_session_id } => info!(
-                terminal_id,
-                gate_id = %gate_id,
-                claude_session_id,
-                coord_session_id = %coord_session_id,
-                reason = %reason,
-                "continuation_finish_relay: RELAYED the session's own gate outcome as session_status finished (coord write queued)"
-            ),
-            FinishSync::LocalOnly(why) => warn!(
-                terminal_id,
-                gate_id = %gate_id,
-                claude_session_id,
-                coord_reason = why.as_str(),
-                reason = %reason,
-                "continuation_finish_relay: UNRELAYED — marked finished locally but no coord write was queued"
-            ),
-        },
+        Ok(outcome) => {
+            if let Some(app) = crate::tauri_app_handle::current() {
+                super::closing::finish_check::look_after_a_finish(&app, claude_session_id);
+            }
+            match outcome.coord {
+                FinishSync::Queued { coord_session_id } => info!(
+                    terminal_id,
+                    gate_id = %gate_id,
+                    claude_session_id,
+                    coord_session_id = %coord_session_id,
+                    reason = %reason,
+                    "continuation_finish_relay: RELAYED the session's own gate outcome as session_status finished (coord write queued)"
+                ),
+                FinishSync::LocalOnly(why) => warn!(
+                    terminal_id,
+                    gate_id = %gate_id,
+                    claude_session_id,
+                    coord_reason = why.as_str(),
+                    reason = %reason,
+                    "continuation_finish_relay: UNRELAYED — marked finished locally but no coord write was queued"
+                ),
+            }
+        }
         Err(e) => warn!(
             terminal_id,
             gate_id = %gate_id,

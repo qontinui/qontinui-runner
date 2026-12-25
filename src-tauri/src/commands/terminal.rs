@@ -2355,20 +2355,25 @@ pub(crate) fn record_close_for(
 /// (`nets.rearm`). Async, so the coord calls leave the main thread.
 #[tauri::command]
 pub async fn terminal_session_set_finished(
+    app: tauri::AppHandle,
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
     claude_session_id: String,
     finished: bool,
     reason: Option<String>,
 ) -> Result<CommandResponse, String> {
     let store = store.inner().clone();
-    set_finished_command(
+    let answer = set_finished_command(
         &store,
         &crate::session::finish_net_retire::CoordNetRetirer,
         &claude_session_id,
         finished,
         reason,
     )
-    .await
+    .await;
+    if finished && answer.as_ref().is_ok_and(|answer| answer.success) {
+        crate::session::closing::finish_check::look_after_a_finish(&app, &claude_session_id);
+    }
+    answer
 }
 
 /// [`terminal_session_set_finished`]'s body, over an injected retirer so the

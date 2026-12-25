@@ -1,15 +1,15 @@
 //! What the closer knows between two passes: its memory with the file it is kept
 //! in, the closes that failed, and the list a person can look at.
 //!
-//! One per process. Nothing here waits for anything, so the lock is only ever
-//! held for a moment.
+//! One per process, behind one lock: hold it for a moment only. Whoever reads or
+//! writes a file does that without it, except for the first reading of the memory.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use session_lifecycle::closing::tell::{self, Ended, Event};
-use session_lifecycle::closing::{Decision, ExitFailed, Facts, Ms, Read, Why};
+use session_lifecycle::closing::{Decision, ExitFailed, Facts, Ms, Read, Why, HOUR};
 use tracing::warn;
 
 use super::memory::{Closed, Head, Memory, Subject, ToSay};
@@ -23,7 +23,8 @@ pub(super) struct State {
     /// The memory as its file has it.
     saved: Memory,
     /// Closes that failed, by Claude session id, each with the finish it was
-    /// about. Not kept over a restart: that ends every session anyway.
+    /// about. Not kept over a restart: a session whose tab outlives one gets its
+    /// tries anew.
     failed: HashMap<String, (Ms, ExitFailed)>,
     /// What the sessions reported, and what was answered.
     pub reports: Reports,
@@ -32,6 +33,8 @@ pub(super) struct State {
     /// Every tab this process has had. A tab that is missing here was ended by
     /// the restart before it.
     seen_tabs: HashSet<String>,
+    /// When a session was last tried that has to hear something.
+    tried_to_tell: HashMap<String, Ms>,
     /// When the last pass ended.
     pub last_pass: Option<Ms>,
     /// Could coord be read on the last pass?
@@ -41,6 +44,10 @@ pub(super) struct State {
     /// the runner has a record of the session.
     pub told_the_list: HashMap<String, Ms>,
 }
+
+/// How long a session without a tab is remembered that was taken back or that a
+/// person used. After a restart its tab comes back only after some minutes.
+const WITHOUT_A_TAB: Ms = 24 * HOUR;
 
 /// What a look at a session's finish asks for.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -75,12 +82,26 @@ impl State {
             mark,
             coord,
             taken_back: kept.and_then(|kept| kept.taken_back),
+            which: kept.and_then(|kept| kept.taken_back_finish),
             now,
         });
         let (at, record) = match standing {
             Standing::Mark(at) => (at, None),
             Standing::FromCoord(at) => (at, Some(ToRecord::Adopt(at))),
-            Standing::TakenBack(_) => return Settled::default(),
+            Standing::TakenBack(_) => {
+                // Opened again, it can end again.
+                if let Some(kept) = self.memory.sessions.get_mut(id) {
+                    kept.ended &= !open;
+                }
+                return Settled::default();
+            }
+            Standing::WorkedOn(_) => {
+                self.worked_on(id, about, now);
+                return Settled {
+                    record: mark.map(|mark| ToRecord::Drop(mark.at)),
+                    event: None,
+                };
+            }
             Standing::Superseded(_) | Standing::None => {
                 let superseded = matches!(standing, Standing::Superseded(_));
                 return Settled {
@@ -145,6 +166,17 @@ impl State {
         let kept = self.memory.taken_back(id, now);
         kept.coord = about.or(kept.coord);
         kept.to_say = Some(ToSay::WorkedOn);
+    }
+
+    /// The next `most` of `ids` to be told something. Those that were tried
+    /// longest ago come first, so that one that cannot be told keeps nobody else
+    /// from hearing it.
+    pub fn next_to_tell(&mut self, mut ids: Vec<String>, most: usize, now: Ms) -> Vec<String> {
+        ids.sort_by_key(|id| self.tried_to_tell.get(id).copied());
+        ids.truncate(most);
+        let tried = ids.iter().map(|id| (id.clone(), now));
+        self.tried_to_tell.extend(tried);
+        ids
     }
 
     /// What the session is to be told, if anything. Given out once.
@@ -236,12 +268,17 @@ impl State {
 
     /// Drop the sessions about which nothing is left to say or to decide: they
     /// have ended, or never finished, and have no tab any more.
-    pub fn forget(&mut self, has_a_tab: impl Fn(&str) -> bool) {
-        self.memory
-            .sessions
-            .retain(|id, kept| has_a_tab(id) || (kept.has_a_finish() && !kept.ended));
+    pub fn forget(&mut self, now: Ms, has_a_tab: impl Fn(&str) -> bool) {
+        let lately = |at: Option<Ms>| at.is_some_and(|at| now - at < WITHOUT_A_TAB);
+        self.memory.sessions.retain(|id, kept| {
+            has_a_tab(id)
+                || (kept.has_a_finish() && !kept.ended)
+                || lately(kept.taken_back)
+                || lately(kept.person)
+        });
         self.rows.retain(|id, _| has_a_tab(id));
         self.failed.retain(|id, _| has_a_tab(id));
+        self.tried_to_tell.retain(|id, _| has_a_tab(id));
         self.reports.forget(has_a_tab);
     }
 

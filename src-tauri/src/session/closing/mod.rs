@@ -29,6 +29,7 @@ mod events;
 mod exempt;
 mod facts;
 pub(crate) mod finish_check;
+mod gates;
 mod ledger;
 mod memory;
 pub(crate) mod on_request;
@@ -43,6 +44,7 @@ mod state;
 mod tabs;
 mod trees;
 pub(crate) mod view;
+mod within;
 
 use std::sync::Arc;
 
@@ -103,10 +105,11 @@ fn in_ms(text: &str) -> Option<Ms> {
 }
 
 /// One pass over every tab. Answers the Claude session ids of the tabs it tried
-/// to close. The caller holds the lock that keeps two passes apart.
-pub(crate) async fn pass(app: &AppHandle) -> Vec<String> {
+/// to close. The caller holds the lock that keeps two passes apart. `clock_ok`:
+/// the clock has not jumped lately.
+pub(crate) async fn pass(app: &AppHandle, clock_ok: bool) -> Vec<String> {
     match Here::of(app) {
-        Some(here) => pass::over_all_tabs(&here).await,
+        Some(here) => pass::over_all_tabs(&here, clock_ok).await,
         None => Vec::new(),
     }
 }

@@ -10,6 +10,9 @@ use super::schedule::{ahead, Seen};
 use super::tests::finished;
 use super::*;
 
+/// How often the replay looks. The runner's pass runs every 30 seconds.
+const PASS_EVERY: Ms = 30 * SECOND;
+
 fn fixture(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
@@ -120,6 +123,22 @@ impl Did {
         }
     }
 
+    /// Did it go on by itself, or was it spoken to, within ten minutes after
+    /// `closed`?
+    fn went_on_after(&self, closed: Ms) -> bool {
+        let soon = |at: &Ms| closed < *at && *at <= closed + 10 * MINUTE;
+        self.turns.iter().any(soon)
+    }
+
+    /// The last sign of anybody up to `now`.
+    fn last_sign(&self, now: Ms) -> Ms {
+        let spans = self.work.iter().chain(&self.keys);
+        let spans = spans.filter(|(from, _)| *from <= now);
+        let spans = spans.map(|(_, to)| (*to).min(now));
+        let turns = self.turns.iter().copied().filter(|at| *at <= now);
+        spans.chain(turns).max().unwrap_or(0).max(0)
+    }
+
     fn last_event(&self) -> Ms {
         let ends = self.work.iter().chain(&self.keys).map(|(_, to)| *to);
         let tasks = self.tasks.iter().map(|(from, to)| to.unwrap_or(*from));
@@ -199,11 +218,20 @@ fn nineteen_of_twenty_finished_sessions_close_by_themselves_and_the_rest_are_lis
     let corpus = fixture("closing/finished-sessions.json");
     let (mut all, mut listed) = (0, 0);
     let mut closed_after: Vec<Ms> = Vec::new();
+    let (mut too_early, mut went_on) = (0, 0);
     for row in corpus["sessions"].as_array().expect("sessions") {
         let session = Did::read(row);
         all += session.how_many;
         match session.replay() {
-            Ok(after) => closed_after.extend(vec![after; session.how_many]),
+            Ok(after) => {
+                closed_after.extend(vec![after; session.how_many]);
+                if after - session.last_sign(after) < 10 * MINUTE {
+                    too_early += session.how_many;
+                }
+                if session.went_on_after(after) {
+                    went_on += session.how_many;
+                }
+            }
             Err(Step::List) => listed += session.how_many,
             Err(step) => panic!("left in {step:?}: {row}"),
         }
@@ -213,9 +241,13 @@ fn nineteen_of_twenty_finished_sessions_close_by_themselves_and_the_rest_are_lis
     let within = closed_after.iter().filter(|t| **t <= LEFT_OPEN).count();
     let median = closed_after[closed / 2] / MINUTE;
     let slow = closed_after[closed * 9 / 10] / MINUTE;
-    println!("{closed} of {all} closed, {within} within three hours, {listed} listed; median {median} min, 90% within {slow} min");
+    println!("{closed} of {all} closed, {within} within three hours, {listed} listed; median {median} min, 90% within {slow} min; {went_on} had a turn within ten minutes after the close");
     assert_eq!((all, closed + listed), (1889, 1889));
     assert!(closed * 100 >= all * 95);
     assert!(within * 100 >= all * 90);
-    assert!(median <= 11 && slow <= 60);
+    assert!((10..=11).contains(&median) && slow <= 60);
+    assert_eq!(too_early, 0);
+    // They were quiet for ten minutes, and then somebody spoke to them after
+    // all. More of them would mean that the quiet time is too short.
+    assert!(went_on <= 3, "{went_on}");
 }

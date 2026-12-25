@@ -23,7 +23,6 @@ use super::memory::{Closed, Memory};
 use super::trees::{self, Own};
 use super::{activity, as_it_was, pass, state, Here};
 use crate::agent_worktree::custody::TranscriptCopy;
-use crate::terminal::transcript::find_claude_config_dirs;
 
 /// How many closes one round looks at.
 const A_ROUND: usize = 4;
@@ -56,14 +55,14 @@ async fn look_at_all(here: &Here, due: Vec<(Closed, Look)>) {
         (close.claude_session_id.clone(), tenant)
     });
     let homes: Vec<_> = homes.collect();
-    let read = spawn_blocking_tracked(move || {
-        let transcripts = activity::find(&find_claude_config_dirs(), &ids);
+    let asked = spawn_blocking_tracked(move || {
         let asked = homes.into_iter();
         let asked = asked.map(|(id, tenant)| (id, coord::scope_of(tenant)));
-        (transcripts, asked.collect::<Vec<_>>())
+        asked.collect::<Vec<_>>()
     });
-    let (transcripts, asked) = match read.await {
-        Ok(read) => read,
+    let (transcripts, asked) = tokio::join!(activity::look_up(ids, false), asked);
+    let asked = match asked {
+        Ok(asked) => asked,
         Err(e) => {
             warn!(error = %e, "closing: no closed session was looked at");
             return;
@@ -72,12 +71,9 @@ async fn look_at_all(here: &Here, due: Vec<(Closed, Look)>) {
     let rows = coord::rows(&asked).await;
     for (close, look) in due {
         let id = close.claude_session_id.as_str();
-        let found = match &transcripts {
-            Ok(transcripts) => {
-                let copies = transcripts.get(id).cloned().unwrap_or_default();
-                look_at(&close, copies, rows.get(id)).await
-            }
-            Err(why) => Err(why.clone()),
+        let found = match transcripts.of(id) {
+            Ok(copies) => look_at(&close, copies, rows.get(id)).await,
+            Err(why) => Err(why),
         };
         let found = match found {
             Ok(found) => found,

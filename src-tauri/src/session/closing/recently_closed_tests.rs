@@ -423,7 +423,7 @@ fn a_last_message_far_back_is_found() {
         ],
     );
     let found = activity::find(&[r.folder.path().into()], &["s".to_string()].into());
-    let copies = found.unwrap().remove("s").unwrap();
+    let copies = found.of("s").unwrap();
     assert_eq!(last_message(copies).as_deref(), Some("It is done."));
     assert_eq!(last_message(Vec::new()), None);
 }

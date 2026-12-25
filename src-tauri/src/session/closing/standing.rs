@@ -5,7 +5,7 @@
 //! runner is in both; one that went to coord directly is only there, and so is a
 //! later report that the session works again. The later of the two counts.
 
-use session_lifecycle::closing::{Ms, Read, CLOCK_BAND};
+use session_lifecycle::closing::{Ms, Read, CLOCK_BAND, MINUTE, SAME_TURN};
 
 /// The runner's own mark on the session record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +39,8 @@ pub struct Said {
     pub coord: Read<Option<Row>>,
     /// When the closer last took a finish of this session back.
     pub taken_back: Option<Ms>,
+    /// The time of the finish it took back then, where that is known.
+    pub which: Option<Ms>,
     pub now: Ms,
 }
 
@@ -52,6 +54,10 @@ pub enum Standing {
     /// The session itself reported something else after the runner's mark, so
     /// the mark goes. Coord knows already.
     Superseded(Ms),
+    /// The same within the turn of the finish, where a hook may have said it for
+    /// the next tool call. The session believes that it is finished, so this is a
+    /// finish taken back.
+    WorkedOn(Ms),
     /// It was taken back at this time and no new one came.
     TakenBack(Ms),
     /// The session is at work, or waits for the operator.
@@ -68,6 +74,9 @@ pub fn standing(said: &Said) -> Standing {
         (Some(mark), Some(row)) => match (row.status, later_than(mark.at, row.since)) {
             (Status::Finished, Some(since)) => Standing::FromCoord(since),
             // Until coord has confirmed the mark, its row is simply older news.
+            (Status::Other, Some(since)) if mark.synced && since <= mark.at + SAME_TURN => {
+                Standing::WorkedOn(since)
+            }
             (Status::WaitingHuman | Status::Other, Some(since)) if mark.synced => {
                 Standing::Superseded(since)
             }
@@ -77,13 +86,25 @@ pub fn standing(said: &Said) -> Standing {
         (None, Some(Row { status, since })) if status == Status::Finished => {
             let at = since.unwrap_or(said.now);
             match said.taken_back {
-                // Coord has not heard yet that this one was taken back.
-                Some(back) if since.is_none() || back >= at => Standing::TakenBack(back),
+                Some(back) if !is_a_new_one(since, back, said.which) => Standing::TakenBack(back),
                 _ => Standing::FromCoord(at),
             }
         }
         (None, Some(row)) if row.status == Status::WaitingHuman => Standing::None,
         (None, _) => said.taken_back.map_or(Standing::None, Standing::TakenBack),
+    }
+}
+
+/// Coord's row reads finished `since`, and at `back` the closer took the finish
+/// of the time `which` back. Is this another one, or has coord not heard yet?
+///
+/// `since` may be by coord's clock and `back` is by this computer's, so a new
+/// finish can seem to be a little older than it is.
+fn is_a_new_one(since: Option<Ms>, back: Ms, which: Option<Ms>) -> bool {
+    match (since, which) {
+        (None, _) => false,
+        (Some(since), Some(which)) => since > which + CLOCK_BAND && since > back - MINUTE,
+        (Some(since), None) => since > back,
     }
 }
 
@@ -100,6 +121,7 @@ mod tests {
             mark,
             coord,
             taken_back,
+            which: None,
             now: NOW,
         })
     }
@@ -142,11 +164,50 @@ mod tests {
             said(SYNCED, row(Status::Finished, LATER), None),
             Standing::FromCoord(LATER)
         );
+        assert_eq!(
+            said(SYNCED, row(Status::WaitingHuman, LATER), None),
+            Standing::Superseded(LATER)
+        );
+        let next_turn = AT + SAME_TURN + 1;
         for status in [Status::Other, Status::WaitingHuman] {
             assert_eq!(
-                said(SYNCED, row(status, LATER), None),
-                Standing::Superseded(LATER)
+                said(SYNCED, row(status, next_turn), None),
+                Standing::Superseded(next_turn)
             );
+        }
+    }
+
+    #[test]
+    fn working_said_in_the_turn_of_the_finish_takes_it_back_and_is_not_let_go() {
+        for since in [LATER, AT + SAME_TURN] {
+            assert_eq!(
+                said(SYNCED, row(Status::Other, since), None),
+                Standing::WorkedOn(since)
+            );
+        }
+        assert_eq!(
+            said(UNSYNCED, row(Status::Other, LATER), None),
+            Standing::Mark(AT)
+        );
+    }
+
+    #[test]
+    fn a_new_finish_counts_although_coords_clock_is_behind() {
+        let back = AT + 10 * MINUTE;
+        let after = |since| {
+            standing(&Said {
+                mark: None,
+                coord: row(Status::Finished, since),
+                taken_back: Some(back),
+                which: Some(AT),
+                now: NOW,
+            })
+        };
+        let just_after = back - 2_000;
+        assert_eq!(after(just_after), Standing::FromCoord(just_after));
+        // The one that was taken back, and one from long before that.
+        for old in [AT, AT + CLOCK_BAND, back - MINUTE] {
+            assert_eq!(after(old), Standing::TakenBack(back), "{old}");
         }
     }
 

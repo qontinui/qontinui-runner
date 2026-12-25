@@ -41,8 +41,6 @@ pub const SECOND: Ms = 1_000;
 pub const MINUTE: Ms = 60 * SECOND;
 pub const HOUR: Ms = 60 * MINUTE;
 
-/// How often the runner looks at its finished sessions.
-pub const PASS_EVERY: Ms = 30 * SECOND;
 /// How many tabs one pass closes at most.
 pub const CLOSES_PER_PASS: usize = 4;
 /// How long a tab must have been quiet before it closes.
@@ -66,8 +64,6 @@ pub const EXIT_TRIES: u32 = 2;
 pub const EXIT_AGAIN: Ms = HOUR;
 /// A session that finished longer ago than this and is still open is "left open".
 pub const LEFT_OPEN: Ms = 3 * HOUR;
-/// More than this many sessions left open on one computer are too many.
-pub const MANY_LEFT_OPEN: usize = 5;
 /// From this age on the runner window says so.
 pub const OVER_A_DAY: Ms = 24 * HOUR;
 
@@ -89,9 +85,14 @@ pub struct Facts {
     /// the tab is not closed and nothing is typed into it. Neither happens while
     /// this is `Unread`.
     pub exempt: Read<bool>,
-    /// When the session was first opened, never a later resume or compaction:
-    /// those renew other stamps, and a finish must survive them.
+    /// When the runner's record of the session was made. A resume and a
+    /// compaction renew other stamps, and a finish must survive them. The runner
+    /// drops the record a day after the session has ended: one that is taken up
+    /// again after that begins anew, and its old finish does not count.
     pub opened_at: Option<Ms>,
+    /// Coord's row of the session reads `finished`. A finish that coord refused,
+    /// or has not heard of yet, closes no tab.
+    pub coord_reads_finished: Read<bool>,
     /// A question of this session to the operator is unanswered and no gate
     /// would start a session with the answer. `Unread` when coord could not be
     /// read, or does not say.
@@ -407,7 +408,11 @@ impl Rows<'_> {
 /// decides.
 pub fn decide(f: &Facts, before: &Holds) -> Decision {
     if f.elsewhere.is_some() {
-        return Decision::plain(Step::Elsewhere, 1);
+        // Often only for a moment. What held the tab before goes on counting.
+        return Decision {
+            holds: before.clone(),
+            ..Decision::plain(Step::Elsewhere, 1)
+        };
     }
     let at = match f.finish {
         Finish::TakenBack { at } => return after_taking_back(f, at),
@@ -439,8 +444,11 @@ pub fn decide(f: &Facts, before: &Holds) -> Decision {
     }
     // Row 2, the part that could not be read: whether the finish stands is not
     // known, so the tab stays.
-    if f.question_open == Read::Unread {
+    if f.question_open == Read::Unread || f.coord_reads_finished == Read::Unread {
         rows.wait_then_list(2, Reason::CoordUnreadable);
+    }
+    if f.coord_reads_finished == Read::Known(false) {
+        rows.wait_then_list(2, Reason::CoordNotFinished);
     }
     if f.transcript == Read::Unread {
         rows.wait_then_list(2, Reason::ActivityUnreadable);

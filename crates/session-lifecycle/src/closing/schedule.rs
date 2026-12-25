@@ -50,7 +50,9 @@ impl Ahead {
     /// A wake-up counts until ten minutes after its time: by then it has opened
     /// a turn, which takes the finish back, or it was lost.
     pub fn wakes(&self, now: Ms) -> bool {
-        self.wake_up.is_some_and(|due| now < due + AFTER_A_WAKE_UP)
+        // A transcript may name any time at all.
+        let over = |due: Ms| due.saturating_add(AFTER_A_WAKE_UP);
+        self.wake_up.is_some_and(|due| now < over(due))
     }
 }
 
@@ -164,6 +166,33 @@ mod tests {
         );
         // Its time could not be read: nobody can tell when it ends.
         assert!(ahead(&[job(0, "a", false, false, None)], None).repeating);
+    }
+
+    #[test]
+    fn of_several_wake_ups_the_latest_counts() {
+        let two = [
+            job(0, "late", false, false, Some(90)),
+            job(1, "early", false, false, Some(70)),
+        ];
+        assert_eq!(ahead(&two, None).wake_up, Some(90));
+        // One is deleted: the other is still armed.
+        let gone = Seen::JobGone { id: "late".into() };
+        let left = [two[0].clone(), two[1].clone(), gone];
+        assert_eq!(ahead(&left, None).wake_up, Some(70));
+        let beside = [Seen::WakeUp { at: 0, due: 95 }, two[0].clone()];
+        assert_eq!(ahead(&beside, None).wake_up, Some(95));
+    }
+
+    #[test]
+    fn a_time_no_clock_reaches_is_still_ahead() {
+        let ahead = ahead(
+            &[Seen::WakeUp {
+                at: 0,
+                due: Ms::MAX,
+            }],
+            None,
+        );
+        assert!(ahead.wakes(1_800_000_000_000));
     }
 
     #[test]

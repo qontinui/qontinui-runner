@@ -94,7 +94,10 @@ fn a_command_runs_until_its_end_is_reported() {
     let [task] = ledger.running(None, START)[..] else {
         panic!("{ledger:?}");
     };
-    assert_eq!((task.what.as_str(), task.monitor), ("npm run dev", false));
+    // Only the program: what follows may be anybody's password.
+    assert_eq!((task.what.as_str(), task.monitor), ("npm", false));
+    let secret = folded(&command(0, "b1", "TOKEN=abc make"));
+    assert_eq!(secret.running(None, START)[0].what, "");
 
     let texts = notification("b1", Some("failed"));
     let ends = [
@@ -170,12 +173,33 @@ fn an_agent_is_waited_for_until_its_result_comes() {
     )];
     records.push(json!({"type": "assistant", "timestamp": stamp(1), "message": {"content": []}}));
     let ledger = folded(&records);
-    let waits_for = ledger.agents_in_turn();
+    let waits_for = ledger.agents_in_turn(None);
     assert_eq!(waits_for.len(), 1);
     assert_eq!(waits_for[0].what, "look around");
+    // The `claude` that made the call was killed: nobody waits any more.
+    assert_eq!(ledger.agents_in_turn(Some(START)), waits_for);
+    assert_eq!(ledger.agents_in_turn(Some(START + 1)), []);
+    let unnamed = folded(&[call(0, "a", "Agent", json!({"prompt": "the key is 7"}))]);
+    assert_eq!(unnamed.agents_in_turn(None)[0].what, "");
     // Nothing but the id of the call says whose result this is.
     records.push(result(2, "toolu_a", json!("found it")));
-    assert_eq!(folded(&records).agents_in_turn(), []);
+    assert_eq!(folded(&records).agents_in_turn(None), []);
+}
+
+#[test]
+fn a_damaged_line_that_may_have_started_something_is_counted() {
+    let mut ledger = folded(&command(0, "b1", "make"));
+    ledger.line(b"{\"type\":\"user\", half of nothing we look for\n");
+    assert_eq!(ledger.damaged(None), 0);
+    let whole = command(50, "b2", "make test")[1].to_string();
+    ledger.line(whole.replacen("\"type\"", "type", 1).as_bytes());
+    assert_eq!(ledger.damaged(Some(START + 51)), 1);
+    assert_eq!(ledger.damaged(Some(START + 52)), 0);
+    // Broken off before its time: as old as the record before it.
+    let mut ledger = folded(&command(0, "b1", "make"));
+    ledger.line(b"{\"message\":{\"content\":[{\"name\":\"Bash\"\n");
+    assert_eq!(ledger.damaged(Some(START + 1)), 1);
+    assert_eq!(ledger.damaged(Some(START + 2)), 0);
 }
 
 #[test]
@@ -221,6 +245,17 @@ fn wake_ups_and_jobs_are_kept_in_their_order() {
         json!({"type": "attachment", "timestamp": stamp(50),
                "attachment": {"type": "session_cron_carry", "tasks": tasks, "wakeup": wakeup}})
     };
+    // One that runs once keeps the time it was armed for.
+    let once_more = list(json!([{"id": "j2", "recurring": false}]), Value::Null);
+    let mut taken_up = armed.to_vec();
+    taken_up.push(once_more);
+    assert_eq!(
+        ahead_after(&taken_up),
+        Ahead {
+            wake_up: Some(START + 60_001),
+            repeating: false
+        }
+    );
     let nothing = list(json!([]), Value::Null);
     let mut resumed = vec![wake(0, 900), job(1, "j1", true, false), nothing];
     assert_eq!(ahead_after(&resumed), Ahead::default());

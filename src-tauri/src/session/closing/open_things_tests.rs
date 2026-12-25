@@ -4,10 +4,16 @@ use session_lifecycle::closing::{OwnWork, Transcript, HOUR};
 
 use super::super::activity::Running;
 use super::super::ci::Checks;
+use super::super::gates::Unwatched;
 use super::super::trees::Tree;
 use super::*;
 
 const NOW: Ms = 1_798_106_520_000;
+
+static ALL_WATCHED: Gates = Gates {
+    unwatched: Vec::new(),
+    partly: false,
+};
 
 fn saved() -> Own {
     Own {
@@ -26,6 +32,7 @@ fn nothing<'a>(activity: &'a Activity, own: &'a Own) -> Readings<'a> {
         own,
         elsewhere: Ok(&[]),
         pull_requests: Ok(&[]),
+        gates: Ok(&ALL_WATCHED),
         question: Read::Known(None),
         messages: Read::Known(None),
     }
@@ -152,6 +159,60 @@ fn a_pull_request_refuses_only_for_what_is_owed() {
 }
 
 #[test]
+fn a_gate_nobody_watches_refuses_with_what_coord_says() {
+    let (activity, own) = (Activity::default(), saved());
+    let gates = Gates {
+        unwatched: vec![Unwatched {
+            gate: "g-1".into(),
+            why: "it is muted".into(),
+        }],
+        partly: true,
+    };
+    let mut readings = nothing(&activity, &own);
+    readings.gates = Ok(&gates);
+    let things = of(&readings);
+    assert_eq!(kinds(&things), ["unwatched_gate"]);
+    let said = refusal(&things, true);
+    assert!(said.contains("\n- Nobody watches your gate g-1: it is muted. Withdraw it"));
+    assert!(said.contains("Not read, so not counted: coord could not read all of its gates."));
+}
+
+#[test]
+fn a_refusal_says_what_becomes_of_the_report() {
+    let message = Thing::open(
+        Kind::WaitingMessages,
+        "m",
+        "a message waits".into(),
+        "Read it.",
+    );
+    let question = Thing::open(
+        Kind::OperatorQuestion,
+        "q",
+        "no answer".into(),
+        "Withdraw it.",
+    );
+    let taken = "the runner takes this one";
+    let waits = "records you as waiting for the operator";
+    let both = [message.clone(), question.clone()];
+    for (things, kept, says, not) in [
+        (&both[..1], true, taken, waits),
+        (&both, true, waits, taken),
+        (&both, false, "when that is done", waits),
+    ] {
+        let said = refusal(things, kept);
+        assert!(said.contains(says) && !said.contains(not), "{said}");
+        assert!(said.contains("Nothing else this report said was recorded either"));
+    }
+    // A question that could not be read is none.
+    let unread = Thing::unread(Kind::OperatorQuestion, "its question".into());
+    assert!(refusal(&[message, unread], true).contains(taken));
+    let said = waiting_unrecorded(&[question]);
+    assert!(
+        said.starts_with("refused:waiting_human_not_recorded") && !said.contains("recorded as")
+    );
+}
+
+#[test]
 fn an_unanswered_question_is_told_with_its_id_and_the_way_out() {
     let (activity, own) = (Activity::default(), saved());
     let mut readings = nothing(&activity, &own);
@@ -178,11 +239,12 @@ fn what_cannot_be_read_is_named_and_refuses_nothing() {
         own: &own,
         elsewhere: Err("git did not answer"),
         pull_requests: Err("coord did not answer"),
+        gates: Err("coord did not answer"),
         question: Read::Unread,
         messages: Read::Unread,
     });
     assert_eq!(positively_open(&things), []);
-    assert_eq!(things.len(), 6);
+    assert_eq!(things.len(), 7);
     let kept = to_keep(&things);
     assert!(kept.iter().all(|k| k.starts_with("not read: ")), "{kept:?}");
     let said = refusal(&things, false);
