@@ -1905,15 +1905,16 @@ mod tests {
         std::fs::write(web.join("docker-compose.yml"), "services: {}\n").unwrap();
         std::fs::write(bridge.join("embedding_server.py"), "# stub\n").unwrap();
 
-        let stored: Vec<(Option<u16>, bool, bool)> =
-            crate::dev_services::get_default_dev_services(tmp.path())
-                .into_iter()
-                .map(|svc| {
-                    let selected = [svc.id.clone()];
-                    let config = config_from_setup(suggestion(svc), &selected).unwrap();
-                    (config.health_port, config.dev_only, config.auto_start)
-                })
-                .collect();
+        let suggested = crate::dev_services::get_default_dev_services(tmp.path());
+        let selected = suggested.iter().map(|svc| svc.id.clone()).collect();
+
+        let _ambient = crate::test_env::isolated_ambient();
+        save_dev_services_from_setup(suggested.into_iter().map(suggestion).collect(), selected)
+            .unwrap();
+        let stored: Vec<(Option<u16>, bool, bool)> = settings::get_managed_process_configs()
+            .iter()
+            .map(|config| (config.health_port, config.dev_only, config.auto_start))
+            .collect();
         assert_eq!(
             stored,
             [(Some(6379), true, true), (Some(8001), false, true)],
