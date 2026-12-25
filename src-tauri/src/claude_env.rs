@@ -97,9 +97,13 @@ pub fn inherited_markers_detail(markers: &[&str]) -> String {
 /// first: commander takes its FIRST value whatever it looks like, so in
 /// `--add-dir -c` the `-c` is a directory, and the scan skips it. A choice read
 /// out of a short-option cluster counts (`-pc` is `-p -c`); see
-/// [`claude_argv_scanned_tokens`] for the walk. The `.cmd` script shim models
-/// neither the cluster nor the variadic first value (`CMD_GRAMMAR_RESIDUAL_CASES`
-/// pins where it differs).
+/// [`claude_argv_scanned_tokens`] for the walk. The `.cmd` script shim reads
+/// a choice out of a cluster (`-pc`, `-rabc`, and a dash re-read as a long
+/// option, `-p-resume`, `-c-resume`), ends the options at a boolean cluster
+/// that ends in a dash, and skips the word a variadic option, a cluster's
+/// re-read `-n` or a re-read value flag takes; any other cluster is taken
+/// only as possibly taking the next word (`CMD_GRAMMAR_RESIDUAL_CASES` pins
+/// the known rows where it differs).
 ///
 /// The Rust spelling of that set, shared by every Rust reader: the native
 /// identity shim (`bin/qontinui_shim.rs`) decides from it whether to append
@@ -175,16 +179,58 @@ pub const CLAUDE_SESSION_CHOICE_INLINE_PREFIXES: &[&str] = &[
 /// files it as unknown; Claude Code refuses it, or prints help for a re-read
 /// `-h`).
 pub fn claude_argv_scanned_tokens<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    claude_argv_scanned_options(args)
+        .into_iter()
+        .map(|(token, _)| token)
+        .collect()
+}
+
+/// [`claude_argv_scanned_tokens`], each token paired with the value Claude
+/// Code gives it: the NEXT argv entry for a [`CLAUDE_VALUE_FLAGS`] member
+/// (whatever it looks like, `--` included; `None` when the argv ends first),
+/// the rest of the cluster for a value-taking short letter, and `None`
+/// otherwise (a variadic option's values are skipped, not returned). The
+/// identity shim's `keeps_policy_delivered_sha` (`bin/qontinui_shim.rs`) reads
+/// the `--append-system-prompt-file` value from this, so
+/// `--name --append-system-prompt-file <f>` is a session NAMED
+/// `--append-system-prompt-file` that reads no file, and in
+/// `--name -- --append-system-prompt-file <f>` the `--` is the name and the
+/// file IS read.
+pub fn claude_argv_scanned_options<S: AsRef<str>>(args: &[S]) -> Vec<(String, Option<String>)> {
+    scan_claude_argv(args).0
+}
+
+/// The index of the argv entry at which Claude Code's options END: the
+/// terminator commander reads, a bare `--` that is no option's value or a
+/// short cluster that re-reads one (`-p-`), or `args.len()` when there is
+/// none. Everything from that entry on is positional, so the identity shim
+/// inserts its own flags BEFORE it (`identity_argv` in `bin/qontinui_shim.rs`;
+/// the bash twin reads the same walk). The FIRST literal `--` is the wrong
+/// place when it is a value: in `--name -- --append-system-prompt-file <f>`
+/// the `--` is the session's name, and flags inserted there would hand
+/// `--name` our `--settings` and push the file past the real terminator.
+pub fn claude_argv_options_end<S: AsRef<str>>(args: &[S]) -> usize {
+    scan_claude_argv(args).1
+}
+
+/// [`claude_argv_scanned_options`] and [`claude_argv_options_end`] in one
+/// walk.
+fn scan_claude_argv<S: AsRef<str>>(args: &[S]) -> (Vec<(String, Option<String>)>, usize) {
     let mut scanned = Vec::new();
-    let mut tokens = args.iter().map(AsRef::as_ref).peekable();
+    let mut tokens = args.iter().map(AsRef::as_ref).enumerate().peekable();
     // The rest of a short-option cluster, re-read as a token of its own.
     let mut pending: Option<String> = None;
+    // The argv entry being read (a cluster's re-read rest is still its own).
+    let mut current = 0;
     loop {
         let a = match pending.take() {
             Some(rest) => rest,
             None => match tokens.next() {
-                Some(t) => t.to_string(),
-                None => break,
+                Some((i, t)) => {
+                    current = i;
+                    t.to_string()
+                }
+                None => return (scanned, args.len()),
             },
         };
         // `--` ends the options, so nothing after it is scanned. A `--` that
@@ -192,16 +238,16 @@ pub fn claude_argv_scanned_tokens<S: AsRef<str>>(args: &[S]) -> Vec<String> {
         // reaches here: it is consumed below, as commander consumes it, and
         // the scan goes on.
         if a == "--" {
-            break;
+            return (scanned, current);
         }
         // An option's value is never itself an option. Inline `--flag=value`
         // carries its value in the same token, so only the bare spelling
         // consumes what follows.
         if CLAUDE_VALUE_FLAGS.contains(&a.as_str()) {
-            scanned.push(a);
-            tokens.next();
+            let value = tokens.next().map(|(_, v)| v.to_string());
+            scanned.push((a, value));
         } else if CLAUDE_VARIADIC_FLAGS.contains(&a.as_str()) {
-            scanned.push(a);
+            scanned.push((a, None));
             // A variadic option is a required one first: its FIRST value is
             // taken unconditionally (`--betas -h` is a beta named `-h`,
             // `--add-dir -- -h` a directory named `--`). It then takes every
@@ -211,21 +257,22 @@ pub fn claude_argv_scanned_tokens<S: AsRef<str>>(args: &[S]) -> Vec<String> {
             // then read as the terminator.
             tokens.next();
             while tokens
-                .next_if(|v| !(v.len() > 1 && v.starts_with('-')))
+                .next_if(|(_, v)| !(v.len() > 1 && v.starts_with('-')))
                 .is_some()
             {}
         } else if let Some((short, rest)) = short_option_cluster(&a) {
-            scanned.push(short.to_string());
             if CLAUDE_SHORT_FLAGS.contains(&short) {
                 // A boolean letter: commander re-reads the rest as a token.
+                scanned.push((short.to_string(), None));
                 pending = Some(format!("-{rest}"));
+            } else {
+                // A value-taking letter: the rest of the cluster is its value.
+                scanned.push((short.to_string(), Some(rest.to_string())));
             }
-            // A value-taking letter: the rest of the cluster is its value.
         } else {
-            scanned.push(a);
+            scanned.push((a, None));
         }
     }
-    scanned
 }
 
 /// What a launch template beside a pinned session keeps of a short-option
@@ -780,6 +827,13 @@ mod tests {
         (&["-w", "--", "-c"], false),
         (&["-w"], false),
         (&["--name", "--from-pr"], false),
+        // A cluster ending in a dash (review 36 A7): a `c` or `r` before its
+        // first value letter chooses; a value letter takes the rest.
+        (&["-c-"], true),
+        (&["-r-"], true),
+        (&["-pr-", "x"], true),
+        (&["-nc-"], false),
+        (&["-pv-"], false),
         // Lower-case only: the bash `case` matches case-sensitively while the
         // Rust and .cmd scans do not. Claude Code itself refuses `--Resume` as
         // an unknown option (2.1.334), so a mixed-case row has no right answer
@@ -853,12 +907,16 @@ mod tests {
     ];
 
     /// Commander's grammar beyond whole tokens (review r15 A1, A3), which the
-    /// Rust and bash scans model and the .cmd scan does not: a short-option
-    /// cluster is read letter by letter (`-pc` is `-p -c`; the first letter
-    /// that takes a value takes the rest of the cluster, `-rabc` is
-    /// `--resume abc`, or a lone re-read `-n` the next token), and a variadic
-    /// option takes its FIRST value whatever it looks like. The .cmd verdicts
-    /// are [`CMD_GRAMMAR_RESIDUAL_CASES`].
+    /// Rust and bash scans model: a short-option cluster is read letter by
+    /// letter (`-pc` is `-p -c`; the first letter that takes a value takes the
+    /// rest of the cluster, `-rabc` is `--resume abc`,
+    /// or a lone re-read `-n` the next token), and a variadic option takes its
+    /// FIRST value whatever it looks like. The .cmd scan reads the letters of
+    /// a cluster, a dash after the boolean letters as a long option re-read
+    /// (`-p-resume` is `--resume`; review 37 A4, review 38 A1, review 39 A1),
+    /// and the NEXT word a variadic option, a re-read `-n` or a re-read value
+    /// flag takes (review 39 A2); the known rows where it differs are
+    /// [`CMD_GRAMMAR_RESIDUAL_CASES`].
     const GRAMMAR_CASES: &[(&[&str], bool)] = &[
         (&["-pc", "resume"], true),
         (&["-cp", "resume"], true),
@@ -866,34 +924,66 @@ mod tests {
         (&["-pr", "abc", "resume"], true),
         (&["-rabc", "resume"], true),
         (&["-pc"], true),
+        (&["-vc"], true),
+        (&["-cx"], true),
+        (&["-vr", "x"], true),
+        (&["-pxc"], false),
+        (&["-p-c"], false),
+        (&["-p-resume"], true),
+        (&["-p-continue"], true),
+        (&["-p-resume=abc"], true),
+        (&["-v-session-id=abc"], true),
+        (&["-pv-from-pr"], true),
+        (&["-p--resume"], false),
+        (&["-p-name", "-c"], false),
+        (&["-n-"], false),
         (&["-pn", "-c"], false),
+        (&["-pn", "-c-"], false),
         (&["-p-", "-c"], false),
         (&["--add-dir", "-c"], false),
         (&["--betas", "-r", "x"], false),
         (&["--add-dir", "--", "-c"], true),
+        // Review 39 A2: a `--` a value takes ends nothing, after a cluster's
+        // re-read `-n` or a re-read value flag or variadic option too.
+        (&["-pn", "--", "-c"], true),
+        (&["-cpn", "-c"], true),
+        (&["-p-name", "--", "-c"], true),
+        (&["-p-model", "--", "--resume", "x"], true),
+        (&["-p-add-dir", "--", "-c"], true),
+        // Review 39 A1: the re-read starts past the whole boolean run.
+        (&["-c-resume"], true),
+        (&["-pc-resume=abc"], true),
+        // A `!` in a cluster: `--res!ume` is no option Claude Code knows.
+        (&["-p-res!ume"], false),
+        // Review 40 A1: a `!` after the `n` makes it take the rest of the
+        // cluster, so the next word is free.
+        (&["-n!x!", "-c"], true),
+        (&["-pn!", "-c"], true),
+        // Review 40 A4: only boolean letters before the last dash re-read
+        // the terminator.
+        (&["-C-", "-c"], true),
+        (&["-p--", "-c"], true),
+        (&["-p-c-", "-c"], true),
     ];
 
-    /// [`GRAMMAR_CASES`] as the .cmd scan reads them today, every row the
-    /// opposite verdict. A MISSED choice (cmd 0: the clusters and the
-    /// `--add-dir -- -c` row) is the harmful direction (the shim pins beside a
-    /// real choice and Claude Code refuses the pair); a false choice (cmd 1)
-    /// only leaves the pane unpinned. Both are as on main before the Rust and
-    /// bash scans learned the grammar: the .cmd fallback is used only when
-    /// `qontinui-shim.exe` could not be placed.
+    /// The rows of [`GRAMMAR_CASES`] the .cmd scan reads the other way, each
+    /// with its .cmd verdict; every other row it reads as the table does.
+    /// Since review 39 (A2) the .cmd scan gives a variadic option, a
+    /// cluster's re-read `-n` and a re-read value flag the next word as
+    /// their value, and ends the options at a boolean cluster ending in a
+    /// dash, which closed every row once listed here (`-pn -c`, `-p- -c`,
+    /// `--add-dir -c`, `--betas -r x`, and the harmful `--add-dir -- -c`,
+    /// where cmd pinned beside a real choice). What is left is a `!` in a
+    /// cluster, which the cluster walk's FOR /F copies (TC, TQ) expand
+    /// again. Only the choice letter and the dash re-read are read from
+    /// those copies, so the re-read changes TC and TLONG only for a token
+    /// Claude Code refuses, here as a false choice (cmd 1), which only
+    /// leaves the pane unpinned. The two cluster rules, a last dash and a
+    /// last `n`, read the token itself (review 40 A1); a re-read value flag
+    /// reads TLONG, as the choice flags do, so a `!` changes it only in a
+    /// name Claude Code refuses.
     #[cfg(windows)]
-    const CMD_GRAMMAR_RESIDUAL_CASES: &[(&[&str], bool)] = &[
-        (&["-pc", "resume"], false),
-        (&["-cp", "resume"], false),
-        (&["resume", "-pc"], false),
-        (&["-pr", "abc", "resume"], false),
-        (&["-rabc", "resume"], false),
-        (&["-pc"], false),
-        (&["-pn", "-c"], true),
-        (&["-p-", "-c"], true),
-        (&["--add-dir", "-c"], true),
-        (&["--betas", "-r", "x"], true),
-        (&["--add-dir", "--", "-c"], false),
-    ];
+    const CMD_GRAMMAR_RESIDUAL_CASES: &[(&[&str], bool)] = &[(&["-p-res!ume"], true)];
 
     #[test]
     fn the_rust_scan_matches_the_shared_table() {
@@ -1024,9 +1114,17 @@ mod tests {
             + start
             + LABEL.len();
         let body = CMD.get(start..end).expect("scan slice");
+        // The scan CALLs its capture subroutine, which sits at the end of the
+        // template: carry it over, behind an exit so it runs only when called.
+        let capture = CMD
+            .find("\n:scan_argv_capture")
+            .and_then(|at| CMD.get(at..))
+            .expect("cmd shim has the capture subroutine");
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
         format!(
-            "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{}\r\necho {echo_vars}\r\n",
-            body.replace("\r\n", "\n").replace('\n', "\r\n")
+            "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{}\r\necho {echo_vars}\r\nexit /b 0\r\n{}",
+            crlf(body),
+            crlf(capture)
         )
     }
 
@@ -1040,21 +1138,26 @@ mod tests {
     /// The .cmd scan's known divergences stay exactly as pinned: each row
     /// gives the pinned verdict under cmd, and the Rust scan still disagrees
     /// with it (else the row has stopped being a residual and belongs in
-    /// [`SCAN_CASES`]).
+    /// [`SCAN_CASES`]). Every [`GRAMMAR_CASES`] row that is not a residual
+    /// gives the table's verdict under cmd.
     #[cfg(windows)]
     #[test]
     fn the_cmd_shim_scan_residual_is_pinned() {
-        assert_eq!(
-            CMD_GRAMMAR_RESIDUAL_CASES
-                .iter()
-                .map(|(argv, _)| *argv)
-                .collect::<Vec<_>>(),
-            GRAMMAR_CASES
-                .iter()
-                .map(|(argv, _)| *argv)
-                .collect::<Vec<_>>(),
-            "the cmd grammar residual covers exactly GRAMMAR_CASES"
-        );
+        let residual: Vec<&[&str]> = CMD_GRAMMAR_RESIDUAL_CASES
+            .iter()
+            .map(|(argv, _)| *argv)
+            .collect();
+        for argv in &residual {
+            assert!(
+                GRAMMAR_CASES.iter().any(|(g, _)| g == argv),
+                "{argv:?}: a cmd grammar residual row that is not in GRAMMAR_CASES"
+            );
+        }
+        let cmd_agrees: Vec<(&[&str], bool)> = GRAMMAR_CASES
+            .iter()
+            .filter(|(argv, _)| !residual.contains(argv))
+            .copied()
+            .collect();
         for (argv, cmd_verdict) in CMD_SPLIT_RESIDUAL_CASES
             .iter()
             .chain(CMD_GRAMMAR_RESIDUAL_CASES)
@@ -1080,6 +1183,7 @@ mod tests {
             &script,
             CMD_GRAMMAR_RESIDUAL_CASES,
         );
+        assert_script_scan_matches("cmd.exe", &["/d", "/c"], "scan.cmd", &script, &cmd_agrees);
     }
 
     /// A failed .cmd capture leaves the scan flags failed OPEN (session
@@ -1192,27 +1296,216 @@ mod tests {
     /// other file does not, and a replacement prompt in either spelling is
     /// seen. With `=` no longer split by cmd, the inline spelling needs its
     /// own check (`.bash` does the same with `${a#--append-system-prompt-file=}`).
+    /// A delivered path holding `=` never matches (review 31 A2): the sha is
+    /// dropped, the safe direction, a pinned residual.
     #[cfg(windows)]
     #[test]
     fn the_cmd_shim_scan_keeps_the_policy_sha_only_for_the_delivered_file() {
         const FILE: &str = r"C:\policy\delivered.md";
         let inline = format!("--append-system-prompt-file={FILE}");
+        let mixed_case = format!("--Append-system-prompt-file={FILE}");
+        let fe66 = format!("--append-system-prompt-file\u{fe66}{FILE}");
+        let backslash_quote = format!("a\" --append-system-prompt-file {FILE} \"b");
         let cases: &[(&[&str], &str)] = &[
-            (&["--append-system-prompt-file", FILE], "1 0"),
-            (&[inline.as_str()], "1 0"),
-            (&["--append-system-prompt-file", "other.md"], "0 0"),
-            (&["--append-system-prompt-file=other.md"], "0 0"),
-            (&["--name", "x"], "0 0"),
-            (&["--system-prompt=x"], "0 1"),
-            (&["--system-prompt", "x"], "0 1"),
-            (&["--system-prompt-file=x"], "0 1"),
-            (&["--system-prompt-file", "x"], "0 1"),
+            (&["--append-system-prompt-file", FILE], "1 0 0"),
+            (&[inline.as_str()], "1 0 0"),
+            (&["--append-system-prompt-file", "other.md"], "0 0 0"),
+            (&["--append-system-prompt-file=other.md"], "0 0 0"),
+            // Review 30 A1: exact, case aside; a lookalike path keeps no sha.
+            (
+                &["--append-system-prompt-file", r"C:\POLICY\Delivered.MD"],
+                "1 0 0",
+            ),
+            (
+                &[
+                    "--append-system-prompt-file",
+                    "C:\\policy\\deliv\u{feff}ered.md",
+                ],
+                "0 0 0",
+            ),
+            (
+                &["--append-system-prompt-file=C:\\policy\\deliv\u{ad}ered.md"],
+                "0 0 0",
+            ),
+            // Review 31 A1: the flag is matched exactly, and not past `--`.
+            (&["\u{feff}--append-system-prompt-file", FILE], "0 0 0"),
+            (&["\u{2060}--append-system-prompt-file", FILE], "0 0 0"),
+            (&["--append-system-prompt\u{ad}-file", FILE], "0 0 0"),
+            (&["--", "--append-system-prompt-file", FILE], "0 0 0"),
+            // Review 32 A3: past `--`, as a value flag's value, in another
+            // case, or with a lookalike `=`, the flag is not read.
+            (&["--", inline.as_str()], "0 0 0"),
+            (&["--name", "--append-system-prompt-file", FILE], "0 0 0"),
+            (&["-n", inline.as_str()], "0 0 0"),
+            // Review 34 finding 4: a `--` that is `--name`'s value ends
+            // nothing, so the flag after it is read (the exe and bash shims
+            // carry the same two argvs, and the one above).
+            (
+                &["--name", "--", "--append-system-prompt-file", FILE],
+                "1 0 0",
+            ),
+            (&["-n", "--", inline.as_str()], "1 0 0"),
+            // Review 35 A8: a short cluster's value letter or a variadic
+            // option's first value takes the flag, so no file is read. The
+            // walk models neither, so a flag right after any cluster or
+            // variadic option is not counted. After `-pd` Claude Code does
+            // read the file (`-d` takes an optional value, never an
+            // option-looking one), and the exe and bash shims keep the
+            // marker: cmd drops it, the safe direction (review 36). After
+            // `-pv` it reads none (`-v` prints the version and exits).
+            (&["-pn", "--append-system-prompt-file", FILE, "hi"], "0 0 0"),
+            (&["--add-dir", "--append-system-prompt-file", FILE], "0 0 0"),
+            (
+                &["--betas", "--append-system-prompt-file", FILE, "hi"],
+                "0 0 0",
+            ),
+            (&["-pv", "--append-system-prompt-file", FILE], "0 0 0"),
+            (&["-pd", "--append-system-prompt-file", FILE], "0 0 0"),
+            (
+                &["--add-dir", "d1", "--append-system-prompt-file", FILE],
+                "1 0 0",
+            ),
+            (
+                &["--name", "-pn", "--append-system-prompt-file", FILE],
+                "1 0 0",
+            ),
+            // A cluster ending in a dash may end the options (`-p-`), or
+            // give its value letter `-` (`-n-`): dropped either way.
+            (&["-p-", "--append-system-prompt-file", FILE], "0 0 0"),
+            (&["-n-", "--append-system-prompt-file", FILE], "0 0 0"),
+            // Review 36 A1: a backslash before a quote. The CRT reads this
+            // argv as ONE prompt argument (`\"` a literal quote), where the
+            // walk reads three words and the flag among them.
+            (&[backslash_quote.as_str()], "0 0 0"),
+            (
+                &["--model", "--", "--", "--append-system-prompt-file", FILE],
+                "0 0 0",
+            ),
+            // Review 35 A7: the option is not variadic, so its LAST value is
+            // the one read.
+            (
+                &[
+                    "--append-system-prompt-file",
+                    FILE,
+                    "--append-system-prompt-file",
+                    "./eval.md",
+                ],
+                "0 0 0",
+            ),
+            (
+                &[
+                    "--append-system-prompt-file",
+                    "./eval.md",
+                    "--append-system-prompt-file",
+                    FILE,
+                ],
+                "1 0 0",
+            ),
+            (
+                &[inline.as_str(), "--append-system-prompt-file=./eval.md"],
+                "0 0 0",
+            ),
+            (
+                &[
+                    "--append-system-prompt-file",
+                    FILE,
+                    "--append-system-prompt-file",
+                ],
+                "0 0 0",
+            ),
+            (
+                &[
+                    "--append-system-prompt-file",
+                    FILE,
+                    "--name",
+                    "--append-system-prompt-file",
+                    "./eval.md",
+                ],
+                "1 0 0",
+            ),
+            // Replacement prompts are read ahead of the terminator only, as
+            // the exe and bash shims read them: past a `--` that ends the
+            // options the word is prompt text, past one that is a value it
+            // is an option.
+            (
+                &["--append-system-prompt-file", FILE, "--", "--system-prompt"],
+                "1 0 0",
+            ),
+            (
+                &[
+                    "--name",
+                    "--",
+                    "--system-prompt",
+                    "x",
+                    "--append-system-prompt-file",
+                    FILE,
+                ],
+                "1 1 0",
+            ),
+            (&["--APPEND-SYSTEM-PROMPT-FILE", FILE], "0 0 0"),
+            (&[mixed_case.as_str()], "0 0 0"),
+            (&[fe66.as_str()], "0 0 0"),
+            (&["--name", "x"], "0 0 0"),
+            (&["--system-prompt=x"], "0 1 0"),
+            (&["--system-prompt", "x"], "0 1 0"),
+            (&["--system-prompt-file=x"], "0 1 0"),
+            (&["--system-prompt-file", "x"], "0 1 0"),
+            // Review 38 A2: a cluster's dash re-read is a long option, and a
+            // replacement prompt there withholds the sha as the exe and bash
+            // shims withhold it (KEEP_POLICY_SHA may read 1 here: the
+            // dispatch drops it for REPLACEMENT_PROMPT, as in the `--name --`
+            // row above). Any re-read drops the sha where it stands
+            // (the safe direction for `-p-append-system-prompt-file x`); a
+            // later delivered flag counts again unless a cluster took it.
+            (
+                &["-p-system-prompt", "x", "--append-system-prompt-file", FILE],
+                "1 1 0",
+            ),
+            (&["-v-system-prompt-file=x", inline.as_str()], "0 1 0"),
+            (
+                &[
+                    "--append-system-prompt-file",
+                    FILE,
+                    "-p-append-system-prompt-file",
+                    "./eval.md",
+                ],
+                "0 0 0",
+            ),
+            (&["-p-resume", inline.as_str()], "0 0 0"),
+            // Review 40 A1: `-n!` takes `!` as its value, so the `--` ends
+            // the options and the flag after it is prompt text.
+            (&["-n!", "--", "--append-system-prompt-file", FILE], "0 0 0"),
+            (
+                &["-cpn!!", "--", "--append-system-prompt-file", FILE],
+                "0 0 0",
+            ),
+            // Review 39 A1: the re-read starts past the whole boolean run, a
+            // `c` included.
+            (
+                &[
+                    "--append-system-prompt-file",
+                    FILE,
+                    "-c-append-system-prompt-file=./eval.md",
+                ],
+                "0 0 0",
+            ),
+            (
+                &["--append-system-prompt-file", FILE, "-pc-system-prompt=x"],
+                "0 1 0",
+            ),
+            (
+                &["-c-system-prompt", "x", "--append-system-prompt-file", FILE],
+                "1 1 0",
+            ),
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.cmd");
+        // Every row echoes the capture's own verdict too (review 34 finding
+        // 7): a refused capture keeps no sha and would pass a "0 0" row
+        // while testing nothing; one can even echo `1 0 6`.
         std::fs::write(
             &path,
-            cmd_scan_script("!KEEP_POLICY_SHA! !REPLACEMENT_PROMPT!"),
+            cmd_scan_script("!KEEP_POLICY_SHA! !REPLACEMENT_PROMPT! !QSHIM_OPS!"),
         )
         .unwrap();
         let mut wrong = Vec::new();
@@ -1227,8 +1520,134 @@ mod tests {
             let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if got != *want {
                 wrong.push(format!(
-                    "{argv:?}: want {want:?} (KEEP_POLICY_SHA REPLACEMENT_PROMPT), got {got:?}, stderr {:?}",
+                    "{argv:?}: want {want:?} (KEEP_POLICY_SHA REPLACEMENT_PROMPT QSHIM_OPS), got {got:?}, stderr {:?}",
                     String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+        // Review 35 A1: the dispatch puts the hook, the MCP config and the
+        // pin BEFORE the arguments (QSHIM_BARE=1) when a `--` ends the
+        // options, or a cluster of boolean letters ending in a dash does; a
+        // `--` that is an option's value ends nothing, so they are appended
+        // after it, and so is a cluster whose value letter takes the dash
+        // (`-n-`, `-r-`), where a --settings of the user's own still wins
+        // (review 36).
+        let bare_path = dir.path().join("policy_bare.cmd");
+        std::fs::write(&bare_path, cmd_scan_script("!QSHIM_BARE! !QSHIM_OPS!")).unwrap();
+        for (argv, want) in [
+            (&["--", "x"][..], "1 0"),
+            (&["--name", "--", "x"][..], "0 0"),
+            (&["--name", "--", "x", "--", "y"][..], "1 0"),
+            (&["-p-", "x"][..], "1 0"),
+            (&["-pv", "x"][..], "0 0"),
+            (&["--name", "-p-", "x"][..], "0 0"),
+            (&["-pv-", "x"][..], "1 0"),
+            (&["-c-", "x"][..], "1 0"),
+            // Review 40: a `!` after the `n` leaves the `--` free (A1); a
+            // re-read `-n` or value flag past a `c` takes it (A3); a dash
+            // after anything but boolean letters ends nothing (A4).
+            (&["-n!", "--", "x"][..], "1 0"),
+            (&["-cpn!!", "--", "x"][..], "1 0"),
+            (&["-cpn", "--", "x"][..], "0 0"),
+            (&["-c-name", "--", "x"][..], "0 0"),
+            (&["-pc-model", "--", "x"][..], "0 0"),
+            (&["-C-", "x"][..], "0 0"),
+            (&["-p--", "x"][..], "0 0"),
+            (&["-p-c-", "x"][..], "0 0"),
+            (&["-n-", "x"][..], "0 0"),
+            (&["-r-", "x"][..], "0 0"),
+            (&["-pn-", "x"][..], "0 0"),
+        ] {
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args(["/d", "/c"]).arg(&bare_path).args(argv.iter());
+            own_console(&mut cmd);
+            let out = cmd.output().expect("cmd.exe starts");
+            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if got != want {
+                wrong.push(format!(
+                    "{argv:?}: want {want:?} (QSHIM_BARE QSHIM_OPS), got {got:?}"
+                ));
+            }
+        }
+        // Review 36 A6: a literal `--` anywhere, an option's value included,
+        // is where a tool other than claude splits (QSHIM_DD; the dispatch
+        // reads it for such a tool in place of QSHIM_BARE).
+        let dd_path = dir.path().join("policy_dd.cmd");
+        std::fs::write(&dd_path, cmd_scan_script("!QSHIM_DD! !QSHIM_OPS!")).unwrap();
+        for (argv, want) in [
+            (&["--name", "--", "x"][..], "1 0"),
+            (&["x", "--", "y"][..], "1 0"),
+            (&["-p-", "x"][..], "0 0"),
+            (&["x", "---"][..], "0 0"),
+            (&["x"][..], "0 0"),
+        ] {
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args(["/d", "/c"]).arg(&dd_path).args(argv.iter());
+            own_console(&mut cmd);
+            let out = cmd.output().expect("cmd.exe starts");
+            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if got != want {
+                wrong.push(format!(
+                    "{argv:?}: want {want:?} (QSHIM_DD QSHIM_OPS), got {got:?}"
+                ));
+            }
+        }
+        // Review 31 A2: a delivered path holding `=` is never matched (the
+        // substitution ends its search text at the first `=`): no sha.
+        const EQ_FILE: &str = r"C:\policy\a=b.md";
+        let inline_eq = format!("--append-system-prompt-file={EQ_FILE}");
+        for argv in [
+            &["--append-system-prompt-file", EQ_FILE][..],
+            &[inline_eq.as_str()][..],
+        ] {
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args(["/d", "/c"])
+                .arg(&path)
+                .args(argv.iter())
+                .env("QONTINUI_POLICY_DELIVERED_FILE", EQ_FILE);
+            own_console(&mut cmd);
+            let out = cmd.output().expect("cmd.exe starts");
+            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if got != "0 0 0" {
+                wrong.push(format!(
+                    "{argv:?} (delivered {EQ_FILE}): want \"0 0 0\", got {got:?}"
+                ));
+            }
+        }
+        // Review 32 A1: with no console the capture is not read in UTF-8
+        // (CP_OK=0), where a best-fitted lookalike (U+FF0D U+FF0D, U+FF1D
+        // for `=`) may read as the flag: no sha there, even for the exact
+        // spelling. The capture's own verdict is echoed too (review 33 A3):
+        // a failed capture also keeps no sha, and must not pass for this.
+        let ops_path = dir.path().join("policy_ops.cmd");
+        std::fs::write(
+            &ops_path,
+            cmd_scan_script("!KEEP_POLICY_SHA! !REPLACEMENT_PROMPT! !QSHIM_OPS!"),
+        )
+        .unwrap();
+        let fullwidth_dashes = "\u{ff0d}\u{ff0d}append-system-prompt-file";
+        let fullwidth_eq = format!("--append-system-prompt-file\u{ff1d}{FILE}");
+        for argv in [
+            &["--append-system-prompt-file", FILE][..],
+            &[inline.as_str()][..],
+            &[fullwidth_dashes, FILE][..],
+            &[fullwidth_eq.as_str()][..],
+        ] {
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args(["/d", "/c"])
+                .arg(&ops_path)
+                .args(argv.iter())
+                .env("QONTINUI_POLICY_DELIVERED_FILE", FILE);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS: no console
+            }
+            let out = cmd.output().expect("cmd.exe starts");
+            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if got != "0 0 0" {
+                wrong.push(format!(
+                    "{argv:?} (no console): want \"0 0 0\" (KEEP_POLICY_SHA REPLACEMENT_PROMPT QSHIM_OPS), got {got:?}"
                 ));
             }
         }
@@ -1311,6 +1730,11 @@ mod tests {
                 "bash variadic",
             ),
             (cmd_list("VALUE_FLAGS"), CLAUDE_VALUE_FLAGS, "cmd value"),
+            (
+                cmd_list("VARIADIC_FLAGS"),
+                CLAUDE_VARIADIC_FLAGS,
+                "cmd variadic",
+            ),
             (bash_choices, CLAUDE_SESSION_CHOICE_FLAGS, "bash choice"),
             (
                 cmd_list("CHOICE_FLAGS"),
@@ -1334,12 +1758,18 @@ mod tests {
         }
     }
 
-    /// The bash shim carries its own copy of the short-option letters the
-    /// cluster walk reads (review r15 A3), in its two cluster `case` arms. The
-    /// .cmd scan has no cluster walk (`CMD_GRAMMAR_RESIDUAL_CASES`).
+    /// The script shims carry their own copies of the short-option letters
+    /// (review r15 A3). bash has them in its two cluster `case` arms. The
+    /// .cmd scan has three sets (review 37 A5): the boolean letters it strips
+    /// to tell a cluster of them alone (`c p v`, the BARE rule), the boolean
+    /// letters that do not choose, which its choice search skips (`p v`), and
+    /// the letters that choose a session (`c r`). Any other first letter
+    /// after the skipped ones ends the search without a choice, as the Rust
+    /// walk stops at a value letter or an unknown one.
     #[test]
     fn script_shims_carry_the_same_short_option_letters() {
         const BASH: &str = include_str!("../resources/intercept/identity_shim.bash");
+        const CMD: &str = include_str!("../resources/intercept/identity_shim.cmd");
         let letters = |list: &[&str]| -> String {
             list.iter()
                 .map(|s| s.strip_prefix('-').expect("a short option"))
@@ -1365,11 +1795,64 @@ mod tests {
         // whose value is REQUIRED (it alone is in CLAUDE_VALUE_FLAGS), so a
         // last `n` takes the next token.
         assert!(CLAUDE_SHORT_VALUE_OPTIONS.contains(&"-r"));
+        // cmd: the FOR /F that tells whether everything between the leading
+        // dash and the last character is boolean letters (review 40 A1, A4),
+        // then the FOR /F delims of the choice search: the boolean letters
+        // that do not choose (skipped, and the first of them as `eol`, which
+        // a delimiter can never start), then the choosing letters.
+        let booleans = letters(CLAUDE_SHORT_FLAGS);
+        let mut want_lines = vec![format!(
+            "for /f \"eol={} delims={booleans}\" %%A in (\"!TOK:~1,-1!\") do set \"TMB=1\"",
+            booleans.get(..1).unwrap_or_default()
+        )];
+        let all_short = || CLAUDE_SHORT_FLAGS.iter().chain(CLAUDE_SHORT_VALUE_OPTIONS);
+        let choosing: String = all_short()
+            .filter(|s| CLAUDE_SESSION_CHOICE_FLAGS.contains(s))
+            .filter_map(|s| s.get(1..))
+            .collect();
+        let skipped: String = CLAUDE_SHORT_FLAGS
+            .iter()
+            .filter(|s| !CLAUDE_SESSION_CHOICE_FLAGS.contains(s))
+            .filter_map(|s| s.get(1..))
+            .collect();
+        assert_eq!(choosing, "cr", "the choosing letters");
+        let eol = skipped.get(..1).unwrap_or_default();
+        let cmd_lines: Vec<&str> = CMD.lines().map(str::trim).collect();
+        want_lines.push(format!(
+            "for /f \"tokens=* eol={eol} delims={skipped}\" %%A in (\"!TOK:~1!\") do set \"TC=%%A\""
+        ));
+        want_lines.push(format!(
+            "if defined TC for /f \"tokens=2 delims={choosing}\" %%A in (\"x!TC:~0,1!y\") \
+             do set \"TR=%%A\""
+        ));
+        // The re-read: past the whole boolean run (review 39 A1).
+        want_lines.push(format!(
+            "for /f \"tokens=* eol={} delims={booleans}\" %%A in (\"!TOK:~1!\") \
+             do set \"TQ=%%A\"",
+            booleans.get(..1).unwrap_or_default()
+        ));
+        for want in &want_lines {
+            assert!(
+                cmd_lines.contains(&want.as_str()),
+                "identity_shim.cmd lacks the cluster line `{want}`"
+            );
+        }
         let required: Vec<&str> = CLAUDE_SHORT_VALUE_OPTIONS
             .iter()
             .copied()
             .filter(|s| CLAUDE_VALUE_FLAGS.contains(s))
             .collect();
         assert_eq!(required, ["-n"]);
+        // A last required value letter after boolean letters alone takes
+        // the next word, read from the token itself (review 40 A1).
+        let want = format!(
+            "if not defined TMB for /f \"tokens=2 delims={}\" %%A in (\"x!TOK:~-1!y\") \
+             do set \"SKIP_VALUE=1\"",
+            required[0].trim_start_matches('-')
+        );
+        assert!(
+            cmd_lines.contains(&want.as_str()),
+            "identity_shim.cmd lacks the cluster line `{want}`"
+        );
     }
 }
