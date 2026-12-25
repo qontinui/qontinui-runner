@@ -1798,7 +1798,7 @@ fn main() {
     // `mallopt` returns 1 and changes nothing. Logs nothing (logging does not
     // exist yet); `run_app` reports the attempt. A no-op off linux-gnu. Plan
     // `2026-11-11-runner-glibc-arena-retention-and-whole-log-tail` Phase 1;
-    // `tests/arena_cap_is_mains_first_statement.rs` keeps it first.
+    // `tests/repo_lints/arena_cap_is_mains_first_statement.rs` keeps it first.
     qontinui_runner_lib::malloc_tuning::apply_arena_cap_at_startup();
 
     // Anchor the process clock (`health_monitor::MONOTONIC_EPOCH`) as early as

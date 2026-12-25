@@ -16,7 +16,7 @@
 //! scanned code line outside the list names the tokens; the printed counts and
 //! the floors below distinguish "scanned nothing" from "found nothing".
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

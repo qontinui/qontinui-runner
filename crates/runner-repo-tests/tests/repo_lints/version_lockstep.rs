@@ -41,7 +41,7 @@
 //! independent versions and are intentionally out of scope — only the shipped
 //! app's version is in lockstep.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

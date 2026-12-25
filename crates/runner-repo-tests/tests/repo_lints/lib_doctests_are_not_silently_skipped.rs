@@ -38,7 +38,7 @@
 //! attribute — forms it does not read fences from — fails the test instead of
 //! being skipped, because a skipped file is exactly how a doctest would hide.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

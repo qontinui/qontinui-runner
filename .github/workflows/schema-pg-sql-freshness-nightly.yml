@@ -81,7 +81,7 @@ name: schema.pg.sql.generated nightly freshness
 # freshness check: `schema-fresh` already verifies this exact artifact at PR
 # time, so a second PR-time freshness check would add no information and would
 # double-red the same PR. Because that arm carries a `paths:` filter, this file
-# IS in `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs`'s scope, and lists
+# IS in `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs`'s scope, and lists
 # its own path.
 #
 # ---------------------------------------------------------------------------
@@ -146,7 +146,7 @@ on:
     # verifies this artifact at PR time.
     paths:
       # Self-inclusion is mandatory and machine-enforced by
-      # crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs: a paths-filtered gate
+      # crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs: a paths-filtered gate
       # that omits its own path does not run on the PR that edits it.
       - ".github/workflows/schema-pg-sql-freshness-nightly.yml"
       - "scripts/tests/test_schema_pr_step_guards.sh"

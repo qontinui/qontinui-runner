@@ -50,7 +50,7 @@
 //! arena count, which the health monitor logs and `/health` serves. The same
 //! fact is why `apply_arena_cap_at_startup` is `main()`'s first statement: that
 //! is the one point at which the process is certainly single-threaded
-//! (`tests/arena_cap_is_mains_first_statement.rs` keeps it there).
+//! (`tests/repo_lints/arena_cap_is_mains_first_statement.rs` keeps it there).
 //!
 //! # The hourly trim
 //!

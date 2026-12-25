@@ -199,7 +199,7 @@ every released version through tao 0.37.2 / tauri 2.12.5. tauri PR #14805
 (shipped in 2.12) moved the `unsafe impl` up to `Context` but does **not**
 remove this `Rc` clone race.
 
-`crates/runner-repo-tests/tests/tao_arc_patch_active.rs` fails the build if this patch ever
+`crates/runner-repo-tests/tests/repo_lints/tao_arc_patch_active.rs` fails the build if this patch ever
 stops applying, if tao resolves to any version other than this one, or if the
 vendored source loses any of the three changes. On a tauri upgrade, re-vendor
 the new tao version with the same changes rather than deleting that test.

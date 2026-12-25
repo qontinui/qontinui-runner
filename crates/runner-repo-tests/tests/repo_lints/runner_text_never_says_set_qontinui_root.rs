@@ -47,7 +47,7 @@
 //!   standalone CLIs that run outside a runner, where the variable is the only
 //!   door they have, and they are fixed at their source rather than here.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

@@ -378,7 +378,7 @@ jobs:
   # The router reads this repo's queued jobs carrying exactly the pool label set
   # (all three legs count); `--title` only names the summary row. The label set
   # is spelled here and in the forced arm of every Windows leg's `runs-on`;
-  # crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs pins them equal.
+  # crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs pins them equal.
   route-windows:
     if: ${{ github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'auto' }}
     # Light self-hosted lane with the ubuntu-latest fallback, exactly as `route`
@@ -864,7 +864,7 @@ jobs:
           # The runner's integration tests and source-scanning guards, moved
           # out of the runner package (plan
           # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
-          # Phase 4). Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+          # Phase 4). Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
           cargo fmt -p runner-repo-tests -- --check
 
       # SELF-HOSTED ONLY. Three things a hosted VM hands every job and a
@@ -1302,7 +1302,7 @@ jobs:
         # src-tauri), and `-D warnings`, so its own [lints] table's warn tiers
         # are fatal. The interim host CLI `qontinui-lifecycle` (same plan,
         # Phase 40; crates/session-lifecycle-cli) is linted the same way, for
-        # the same reasons. Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+        # the same reasons. Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
           cargo clippy
@@ -1843,7 +1843,7 @@ jobs:
       #     slower, not a hang. That is main red with no code at fault.
       # 30 minutes is ~1.75x the slowest complete run above. It is still a
       # TEST clock — strictly below the 90-minute build bound, as
-      # `crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs` pins — and the job cap
+      # `crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs` pins — and the job cap
       # was raised to 200 with it (derivation at the job's `timeout-minutes`).
       # The next resize should look at that large-tree case first: shrinking
       # or isolating it is cheaper than another bound increase (coord finding
@@ -1893,7 +1893,7 @@ jobs:
       # stale inside a single PR. It will not stay true by itself:
       # recovering doctests needs a second cargo invocation, which is precisely
       # what pays the rebuild above. The day it stops being true is caught by
-      # `crates/runner-repo-tests/tests/lib_doctests_are_not_silently_skipped.rs`, which fails
+      # `crates/runner-repo-tests/tests/repo_lints/lib_doctests_are_not_silently_skipped.rs`, which fails
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
@@ -1925,7 +1925,7 @@ jobs:
           # contract that a test binary runs with its cwd set to the package
           # manifest directory. Delete it and any test reading a fixture by
           # relative path fails in a way that reads as a test bug rather than a
-          # workflow one. Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+          # workflow one. Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
           #
           # The cwd is `src-tauri` for EVERY recovered binary, including
           # `runner-repo-tests`' — not that package's own manifest dir
@@ -1933,7 +1933,7 @@ jobs:
           # `cargo test -p runner-repo-tests` runs them. Those tests therefore
           # root every path at `CARGO_MANIFEST_DIR` through
           # crates/runner-repo-tests/tests/common/mod.rs and never at the cwd;
-          # crates/runner-repo-tests/tests/repo_tests_layout.rs pins that.
+          # crates/runner-repo-tests/tests/repo_lints/repo_tests_layout.rs pins that.
           cd src-tauri
           # `set -o pipefail` — see the build step. It carries the runner's exit
           # status out of the `| tee` below, so a failing binary reds this step.
@@ -2945,7 +2945,7 @@ jobs:
         # Phase 4). `cd src-tauri && cargo clippy --all-targets` reaches only the
         # `qontinui-runner` package, so without it this per-PR pass over test
         # code would silently stop linting them. One invocation, both packages.
-        # Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+        # Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
           cargo clippy --all-targets -p qontinui-runner -p runner-repo-tests

@@ -298,7 +298,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // registered in main.rs's `generate_handler!`, so every call threw
       // "Command sign_out_full not found" and the wipe silently never ran,
       // while this branch still reported a clean sign-out. A registration
-      // guard now prevents that class (crates/runner-repo-tests/tests/tauri_commands_are_registered.rs).
+      // guard now prevents that class (crates/runner-repo-tests/tests/repo_lints/tauri_commands_are_registered.rs).
       setAuthStatus({
         authenticated: false,
         user: null,

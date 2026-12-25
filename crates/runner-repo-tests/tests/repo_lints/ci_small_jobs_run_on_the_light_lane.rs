@@ -32,9 +32,7 @@
 //!   runner that is not positively GitHub-hosted and names the runner when cargo is missing, so lost
 //!   coverage on a light host is a red rather than a green.
 
-mod common;
-
-use common::repo_root;
+use crate::common::repo_root;
 
 fn workflow(stem: &str) -> serde_yaml::Value {
     let path = repo_root()

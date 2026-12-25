@@ -69,7 +69,7 @@
 //!   routing names with `stringify!` on the fn ident, which equals the name
 //!   Tauri registers only when there is no `rename`.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::fs;

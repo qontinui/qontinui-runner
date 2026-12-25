@@ -33,7 +33,7 @@
 //
 // The captured body is committed at
 // `crates/runner-repo-tests/tests/fixtures/control-components-effect.json` and deserialized by
-// `crates/runner-repo-tests/tests/component_effect_fixture.rs` into
+// `crates/runner-repo-tests/tests/repo_lints/component_effect_fixture.rs` into
 // `Vec<qontinui_types::ui_bridge::UIBridgeComponent>`. So the pair spans the
 // whole seam: SDK annotation -> runner serializer -> Rust type.
 //
@@ -93,7 +93,7 @@ const FIXTURE_SOURCES = [
  *
  * These are deliberately NOT asserted here. The layering is: this script
  * CAPTURES faithfully and reports drift; `crates/runner-repo-tests/tests/
- * component_effect_fixture.rs` ASSERTS. Asserting in both places would mean a
+ * repo_lints/component_effect_fixture.rs` ASSERTS. Asserting in both places would mean a
  * deleted annotation could never be carried through to the Rust test at all —
  * the capture would refuse to regenerate — and a check whose failure mode
  * cannot be reached is a check nobody can mutation-test.
@@ -248,7 +248,7 @@ function readFixtureRegistration({ componentId: FIXTURE_COMPONENT_ID, file: SOUR
       `no \`useUIComponent({ id: "${FIXTURE_COMPONENT_ID}", ... })\` call found in ` +
         `${path.relative(REPO_ROOT, SOURCE_FILE)}. The effect boundary fixture is gone — ` +
         `re-point FIXTURE_SOURCES at components that are still registered, and update ` +
-        `scripts/contract-smoke.ps1 Probe 2b + crates/runner-repo-tests/tests/component_effect_fixture.rs to match.`,
+        `scripts/contract-smoke.ps1 Probe 2b + crates/runner-repo-tests/tests/repo_lints/component_effect_fixture.rs to match.`,
     );
   }
 
