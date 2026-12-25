@@ -2,7 +2,7 @@
  * useBrowserErrors Hook
  *
  * Fetches browser-side error data from the UI Bridge SDK proxy endpoints.
- * Combines health status, browser events, and error snapshots into a
+ * Combines health status and browser events into a
  * single report that auto-refreshes on an interval.
  *
  * Endpoints used (via the runner backend proxy):
@@ -33,7 +33,7 @@ interface UseBrowserErrorsOptions {
 }
 
 interface UseBrowserErrorsReturn {
-  /** Composite report (health + events + snapshots) */
+  /** Composite report (health + events) */
   report: BrowserErrorReport | null;
   /** Health report only */
   health: BrowserHealthReport | null;
@@ -112,7 +112,6 @@ export function useBrowserErrors(options: UseBrowserErrorsOptions = {}): UseBrow
       const compositeReport: BrowserErrorReport = {
         health: healthData,
         recentErrors: eventsData.events ?? [],
-        snapshots: [],
       };
 
       setReport(compositeReport);
