@@ -1517,6 +1517,8 @@ impl TerminalManager {
 
         if let Some(session) = session {
             session.close();
+            // Again: an exit already settling may have held the pane meanwhile.
+            super::holder_relaunch::cancel_for_terminal(id);
             // A terminal closed: its session leaves the census early (D7d).
             crate::session_placement::request_census_post();
             Ok(())
@@ -1661,6 +1663,8 @@ impl TerminalManager {
     /// — reachable only from [`Self::graceful_exit`]'s gone arm. (The looping-agent
     /// supervisor closes an already-exited tab with plain [`Self::close`].)
     fn close_after_graceful_exit(&self, id: &str) -> Result<(), String> {
+        // Before and after, as in [`Self::close`].
+        super::holder_relaunch::cancel_for_terminal(id);
         let session = {
             let mut sessions = self
                 .sessions
@@ -1683,6 +1687,7 @@ impl TerminalManager {
         match session {
             Some(session) => {
                 session.close_after_graceful_exit();
+                super::holder_relaunch::cancel_for_terminal(id);
                 crate::session_placement::request_census_post();
                 Ok(())
             }
@@ -3655,6 +3660,36 @@ mod handoff_tests {
         s.set_id_for_test(id);
         s.set_io_for_test(io);
         tm.insert_for_test(id, Arc::new(s));
+    }
+
+    /// A holder loss settling while its pane is closed may hold the pane after
+    /// the close's first cancel. Neither close leaves that hold behind.
+    #[test]
+    fn closing_a_pane_cancels_a_hold_registered_during_the_close() {
+        type Close = fn(&TerminalManager, &str) -> Result<(), String>;
+        let closes: [(&str, Close); 2] = [
+            ("held-close", TerminalManager::close),
+            ("held-graceful", TerminalManager::close_after_graceful_exit),
+        ];
+        for (id, close) in closes {
+            let tm = TerminalManager::new();
+            let mut io = FakeHolderIo::holder();
+            io.on_kill = Some(Box::new(move || {
+                crate::terminal::holder_relaunch::hold_for_test(id)
+            }));
+            let io = Arc::new(io);
+            pane(&tm, io.clone(), id);
+
+            close(&tm, id).expect("the pane closes");
+
+            assert_eq!(io.kill_count(), 1, "{id}: the hold was registered");
+            assert!(
+                crate::terminal::holder_relaunch::held_panes(|_| None)
+                    .iter()
+                    .all(|p| p.terminal_id != id),
+                "{id}: no hold outlives its pane"
+            );
+        }
     }
 
     #[test]

@@ -15,7 +15,12 @@ import {
   type TypeAndVerifyOptions,
 } from "./resumeVerification";
 import { loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
-import type { RelaunchWithheldReason, TerminalTab } from "./useTerminalManager";
+import type {
+  HeldRelaunches,
+  ReconnectResult,
+  RelaunchWithheldReason,
+  TerminalTab,
+} from "./useTerminalManager";
 import type { TerminalInstanceHandle } from "./TerminalInstance";
 import type { CommandResponse, TerminalSessionRecord } from "./types";
 import type { SaveSessionLayoutParams } from "./useSessionPersistence";
@@ -327,20 +332,20 @@ export async function releaseAndRelaunch(
 
 /**
  * After a restore re-run that completed (not aborted, not deferred): every
- * session it was asked to relaunch (`recheckOnly`) that still has a remembered
+ * session it was to relaunch (`asked`) that still has a remembered
  * dead pane and got NO replacement tab (`created`) was declined — skipped as
  * live, past its restorable window, refused by the resource guard. Banner its
  * dead pane instead of leaving it silently (review r2, N3), and forget it.
  * Pure + exported for tests.
  */
 export function declineLeftoverDeadPanes(
-  recheckOnly: ReadonlySet<string>,
+  asked: ReadonlySet<string>,
   created: ReadonlySet<string>,
   deadPaneFor: Map<string, string>,
   pageId: string,
   markWithheld: (w: HolderRelaunchWithheld) => void,
 ): void {
-  for (const sessionId of recheckOnly) {
+  for (const sessionId of asked) {
     const terminalId = deadPaneFor.get(sessionId);
     if (terminalId === undefined || created.has(sessionId)) continue;
     deadPaneFor.delete(sessionId);
@@ -1179,8 +1184,8 @@ export function claimInitForPage(
  *
  * The reconnect returns `null` ONLY when the live-terminal list could not be
  * read (invoke failed / unsuccessful / malformed response) — an INDETERMINATE
- * outcome, distinct from `[]` ("definitely nothing to reconnect", the normal
- * cold start). The old call site coerced `null` to `[]`, which sent EVERY
+ * outcome, distinct from an EMPTY result ("definitely nothing to reconnect",
+ * the normal cold start). The old call site coerced `null` to `[]`, which sent EVERY
  * open record down the cold `claude --resume` respawn path while its previous
  * terminal generation was still alive — each restore pass orphaned another
  * generation (measured: one page leaked ~330 orphan PTYs across ~7 passes).
@@ -1192,16 +1197,43 @@ export function claimInitForPage(
  * Pure + exported so the null → abort branch is directly unit-testable
  * without booting React.
  */
-export type ReconnectDecision =
-  | { kind: "abort-restore" }
-  | { kind: "proceed"; reconnectedTabIds: readonly string[] };
+export type ReconnectDecision = { kind: "abort-restore" } | ({ kind: "proceed" } & ReconnectResult);
 
-export function decideReconnectOutcome(
-  reconnectedTabIds: readonly string[] | null,
-): ReconnectDecision {
-  return reconnectedTabIds === null
-    ? { kind: "abort-restore" }
-    : { kind: "proceed", reconnectedTabIds };
+export function decideReconnectOutcome(result: ReconnectResult | null): ReconnectDecision {
+  return result === null ? { kind: "abort-restore" } : { kind: "proceed", ...result };
+}
+
+/**
+ * What a restore run does with the page's held lost-holder panes.
+ *
+ * - `replace`: session → the dead pane this run's new tab replaces. A re-run
+ *   for named sessions (`recheckOnly`) replaces theirs. A full run replaces
+ *   every `released` one — it IS that restore when the event that said so went
+ *   unheard (a webview reload) — and a `withheld` one the operator already
+ *   resumed (`deadPaneFor` names its pane): the run that Resume scheduled was
+ *   deferred by a drain, which drops its ids for the full run that follows.
+ * - `skip`: every other held session. The relaunch path owns them — it
+ *   releases the session, or the operator resumes it from the banner — so a
+ *   full run restoring the record too would open a second pane.
+ *
+ * Pure + exported for tests.
+ */
+export function splitHeldRelaunches(
+  held: HeldRelaunches,
+  recheckOnly: ReadonlySet<string> | undefined,
+  deadPaneFor: ReadonlyMap<string, string>,
+): { skip: ReadonlySet<string>; replace: ReadonlyMap<string, string> } {
+  const skip = new Set<string>();
+  const replace = new Map<string, string>();
+  for (const [terminalId, h] of Object.entries(held)) {
+    const mine = recheckOnly
+      ? recheckOnly.has(h.sessionId)
+      : h.state === "released" ||
+        (h.state === "withheld" && deadPaneFor.get(h.sessionId) === terminalId);
+    if (mine) replace.set(h.sessionId, terminalId);
+    else skip.add(h.sessionId);
+  }
+  return { skip, replace };
 }
 
 /**
@@ -1806,7 +1838,7 @@ interface UseTerminalInitializationParams {
   authenticated?: boolean;
   tabs: TerminalTab[];
   terminalRefs: React.MutableRefObject<Map<string, React.RefObject<TerminalInstanceHandle | null>>>;
-  reconnectToExistingSessions: () => Promise<string[] | null>;
+  reconnectToExistingSessions: () => Promise<ReconnectResult | null>;
   /**
    * The cold-restore loop passes a `ResourceGuardSource` ("session restore",
    * with the records still ahead of it), so a resource-guard refusal mid-restore
@@ -2103,7 +2135,7 @@ export function useTerminalInitialization({
   // L1/M3). The pane's PTY is gone either way — only its tab remains.
   const closeDeadPane = useCallback(
     (terminalId: string) => {
-      updateTab(terminalId, { relaunchWithheld: undefined });
+      updateTab(terminalId, { relaunchWithheld: null });
       invoke("terminal_close", { terminalId }).catch(() => {
         // A holder the boot sweep found dead never had a tab: nothing to close.
       });
@@ -2181,7 +2213,7 @@ export function useTerminalInitialization({
       const tab = liveTabsRef.current.find((t) => t.id === tabId);
       const w = tab?.relaunchWithheld;
       if (!w) return;
-      updateTab(tabId, { relaunchWithheld: undefined });
+      updateTab(tabId, { relaunchWithheld: null });
       void relaunchReleased(
         { sessionId: w.sessionId, terminalId: tabId, pageId: w.pageId },
         w.reason,
@@ -2266,6 +2298,9 @@ export function useTerminalInitialization({
     const coldClaims: string[] = [];
     // Sessions this run created a replacement tab for (review r2, N3).
     const createdThisRun = new Set<string>();
+    // Sessions with a dead pane this run was to replace: the ones it re-runs
+    // for, or — in a full run — those `splitHeldRelaunches` gives it.
+    let toRelaunch: ReadonlySet<string> = recheckOnly ?? new Set<string>();
     // The drain withheld the restore set: this run restored nothing.
     let restoreDeferred = false;
     // Sessions THIS run refuses as live while the sweep is unsettled, and
@@ -2364,6 +2399,21 @@ export function useTerminalInitialization({
         }
         const { reconnectedTabIds } = reconnectDecision;
         const reconnectedSet = new Set(reconnectedTabIds);
+        const heldRelaunches = splitHeldRelaunches(
+          reconnectDecision.held,
+          recheckOnly,
+          deadPaneFor.current,
+        );
+        for (const [sessionId, terminalId] of heldRelaunches.replace) {
+          deadPaneFor.current.set(sessionId, terminalId);
+        }
+        if (!recheckOnly) toRelaunch = new Set(heldRelaunches.replace.keys());
+        // Dead panes that neither show their session nor keep their zone. The
+        // run's own are added here because `releasedTerminalIds` is pruned
+        // against the ACTIVE page's tabs, so a pane released on another page
+        // is gone from it by the time that page re-runs.
+        const replacedPanes = () =>
+          new Set([...releasedTerminalIds.current, ...heldRelaunches.replace.values()]);
 
         // 2) The durable backend session registry is the SOURCE OF TRUTH for
         //    which Claude sessions exist and their zones. The localStorage
@@ -2486,6 +2536,9 @@ export function useTerminalInitialization({
           // Its holder pane is still being adopted: it comes back as that
           // tab, or through the re-run once the sweep settles.
           if (heldBackIds.has(rec.terminalId)) continue;
+          // Its pane lost its holder and the runner has not handed the session
+          // back (yet): not this run's to restore.
+          if (!recheckOnly && heldRelaunches.skip.has(rec.claudeSessionId)) continue;
           // A Conductor worker (Phase 2b): no PTY exists or should exist for
           // it. Adopt the record as a `sessionBacked` tab and let
           // `reconcileAssignments` place it — every worker record is written
@@ -2516,7 +2569,7 @@ export function useTerminalInitialization({
                 isDrainRerun,
                 rec.zoneIndex,
                 tabId,
-                withoutReleasedHolders(runGridView().assignments, releasedTerminalIds.current),
+                withoutReleasedHolders(runGridView().assignments, replacedPanes()),
                 gridZoneCount(),
               )
             ) {
@@ -2582,13 +2635,13 @@ export function useTerminalInitialization({
           }
 
           // A drain re-run never duplicates a session a live tab already shows.
+          // Not asked of a session whose lost pane this run replaces: that pane
+          // still being held means it has no other, so a live tab showing its
+          // id is a shell it was once run in.
           if (
             isDrainRerun &&
-            liveTabShowsSession(
-              liveTabsRef.current,
-              rec.claudeSessionId,
-              releasedTerminalIds.current,
-            )
+            !heldRelaunches.replace.has(rec.claudeSessionId) &&
+            liveTabShowsSession(liveTabsRef.current, rec.claudeSessionId, replacedPanes())
           ) {
             continue;
           }
@@ -2632,7 +2685,7 @@ export function useTerminalInitialization({
               isDrainRerun,
               rec.zoneIndex,
               tabId,
-              withoutReleasedHolders(runGridView().assignments, releasedTerminalIds.current),
+              withoutReleasedHolders(runGridView().assignments, replacedPanes()),
               gridZoneCount(),
             )
           ) {
@@ -2965,9 +3018,9 @@ export function useTerminalInitialization({
         setInitialized(true);
         // A completed re-run that declined a released session: banner its
         // dead pane rather than leave it silently (review r2, N3).
-        if (recheckOnly && !restoreAborted && !restoreDeferred) {
+        if (!restoreAborted && !restoreDeferred) {
           declineLeftoverDeadPanes(
-            recheckOnly,
+            toRelaunch,
             createdThisRun,
             deadPaneFor.current,
             initPageId,
