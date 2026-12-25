@@ -97,6 +97,17 @@ fn what_was_left_over_of_another_end_was_not_closed_by_the_closer() {
     assert_eq!((said(&s).len(), s.memory.closes.len()), (0, 0));
 }
 
+/// Somebody came to it, moves it or ends it already.
+#[test]
+fn a_tab_that_was_left_alone_is_as_it_was() {
+    let mut s = finished();
+    assert_eq!(ends(&mut s, Ending::LeftAlone, false, NOW), None);
+    assert_eq!(said(&s), [""; 0]);
+    let kept = &s.memory.sessions["s"];
+    assert!(kept.left.is_none() && !kept.ended);
+    assert!(s.exit_failed("s", kept.finish).is_none());
+}
+
 #[test]
 fn a_close_that_failed_is_remembered() {
     let mut s = finished();

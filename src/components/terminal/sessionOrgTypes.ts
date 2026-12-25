@@ -67,6 +67,9 @@ export interface ClosedSession {
   closedBy?: ClosedBy | null;
   /** The last thing the session said, at most 500 characters. */
   lastMessage?: string | null;
+  /** Where it ran, and under which account. */
+  workingDir?: string | null;
+  configDir?: string | null;
 }
 
 export interface SavedView {

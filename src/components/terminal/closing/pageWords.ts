@@ -146,6 +146,13 @@ const REASONS: Readonly<Record<string, HeldReason>> = {
   },
   exit_refused: NO_EXIT,
   exit_stuck: NO_EXIT,
+  coord_not_finished: {
+    says: "Its finish was not taken",
+    endedBy: HOURLY_JOB,
+    counted: "whose finish was not taken",
+    needsPerson: false,
+    endsWithTab: null,
+  },
   coord_unreadable: {
     says: "Its runner has lost contact",
     endedBy: HOURLY_JOB,

@@ -12,7 +12,7 @@ import { clockTime } from "./closing/pageWords";
 import { useMinuteClock } from "./closing/useMinuteClock";
 import { sessionOrgControlAttrs } from "./sessionOrgControls";
 import type { ClosedBy, ClosedSession } from "./sessionOrgTypes";
-import { NO_WAY_RECORDED } from "./sessionReopen";
+import { hasNoWayBack, NO_WAY_RECORDED } from "./sessionReopen";
 import type { RecentlyClosedView, ReopenResult } from "./useRecentlyClosed";
 
 /** The store keeps up to two thousand of them, and most visits are about the last few. */
@@ -142,7 +142,7 @@ function ClosedEntry({
   const whatClosedIt = entry.closedBy ? WHAT_CLOSED_IT[entry.closedBy] : undefined;
   const caption = openAgain ? "It is open again" : whatClosedIt;
   const busy = result === "pending";
-  const noWay = !openAgain && entry.resumeCmd === null;
+  const noWay = !openAgain && hasNoWayBack(entry);
   return (
     <li data-session-key={entry.sessionKey} className="px-3 py-1 text-[11px]">
       <div className="flex items-center gap-2 min-w-0">

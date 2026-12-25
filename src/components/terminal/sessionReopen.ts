@@ -71,6 +71,11 @@ export function runsHere({ location }: Pick<Whereabouts<ReopenRow>, "location">)
 /** Of a session without a resume line. Whether it has a transcript is another question. */
 export const NO_WAY_RECORDED = "the runner recorded no way to resume it";
 
+/** Neither a resume line nor a folder was recorded. */
+export function hasNoWayBack({ resumeCmd, workingDir }: ClosedSession): boolean {
+  return resumeCmd === null && !workingDir;
+}
+
 /**
  * The line the runner writes with a closed session (`resume_command_for` in
  * `session_ledger.rs`). It names the folder and the account; without an account
@@ -83,9 +88,15 @@ const RESUME_LINE = /^cd "([^"]+)" && (?:CLAUDE_CONFIG_DIR="([^"]+)" )?claude --
  * the workspace folder and the folders right in it, and a session in a worktree
  * runs deeper.
  */
-function recordedTarget({ sessionKey, title, resumeCmd }: ClosedSession): ResumeTarget | null {
-  const [, workingDir, configDir, id] = resumeCmd?.match(RESUME_LINE) ?? [];
-  if (workingDir === undefined || id !== sessionKey) return null;
+function recordedTarget(entry: ClosedSession): ResumeTarget | null {
+  const { sessionKey, title } = entry;
+  const [, folder, account, id] = entry.resumeCmd?.match(RESUME_LINE) ?? [];
+  // Of a folder that no command line can name, only its name was recorded.
+  const recorded = { workingDir: entry.workingDir, configDir: entry.configDir ?? undefined };
+  const { workingDir, configDir } = entry.workingDir
+    ? recorded
+    : { workingDir: id === sessionKey ? folder : undefined, configDir: account };
+  if (!workingDir) return null;
   const displayName = title || `claude ${sessionKey.slice(0, 8)}`;
   return { claudeSessionId: sessionKey, displayName, workingDir, configDir };
 }
@@ -122,7 +133,7 @@ export function planReopen<R extends ReopenRow>(
 ): ReopenPlan<R> {
   if (runsHere({ location }))
     return row?.zoneTabId ? { kind: "focus", row } : { kind: "go-to-tab" };
-  if (entry.resumeCmd === null) return { kind: "refused", reason: NO_WAY_RECORDED };
+  if (hasNoWayBack(entry)) return { kind: "refused", reason: NO_WAY_RECORDED };
   if (location === "unknown") {
     return {
       kind: "refused",

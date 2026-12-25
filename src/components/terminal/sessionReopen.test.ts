@@ -160,6 +160,19 @@ describe("planReopen", () => {
     });
   });
 
+  it("opens one whose folder goes into no command line by what was recorded", () => {
+    const workingDir = "C:/50%";
+    const entry = closed("a", { resumeCmd: null, workingDir, configDir: ACCOUNT });
+    expect(planReopen(entry, unlisted("not-running"), org({}))).toMatchObject({
+      kind: "resume-recorded",
+      target: { claudeSessionId: "a", workingDir, configDir: ACCOUNT },
+    });
+    const withoutAccount = { ...entry, configDir: null };
+    const plan = planReopen(withoutAccount, unlisted("not-running"), org({}));
+    expect(plan).toMatchObject({ target: { workingDir, configDir: undefined } });
+    expect(planReopen(entry, listed("not-running"), org({})).kind).toBe("resume");
+  });
+
   it("does not guess the folder, and takes no line of another session", () => {
     const refused = { kind: "refused", reason: "the folder it ran in is not known" };
     expect(planReopen(closed("a"), unlisted("not-running"), org({}))).toEqual(refused);
