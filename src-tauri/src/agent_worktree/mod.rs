@@ -71,6 +71,7 @@ pub mod disk_survey;
 pub mod edit_effect_loop;
 pub mod edit_sibling;
 pub mod fs_backstop;
+pub(crate) mod fs_capacity;
 pub mod fs_observer;
 pub mod isolated_edit;
 pub mod maintenance_executor;
@@ -84,6 +85,7 @@ pub(crate) mod retire_abandoned;
 pub mod session_env;
 pub(crate) mod shared_branch_restore;
 pub(crate) mod sibling_store;
+pub(crate) mod temp_volumes;
 
 /// Env var that controls the worktree-per-session spawn path. **Default ON**
 /// (Phase 2b); set to a falsy value (`0`/`false`/`no`) to opt a machine out.

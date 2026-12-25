@@ -990,17 +990,22 @@ async fn get_sessions_restore_health(
 /// | Branch | `reason` |
 /// |---|---|
 /// | lifecycle store absent from Tauri state | `lifecycle_store_unavailable` |
+/// | the shared discovery task (config dirs, registry, transcripts) failed | `discovery_failed` |
 ///
 /// A degraded PR ledger does NOT degrade the listing — identity is answerable
 /// without it — it degrades each session's `prs.status` with its own reason.
 ///
-/// Read-only: it stats the disk and touches no registry state, so probing it is
-/// always safe.
+/// Also carries `branches` — one bounded, cached `git rev-parse` per distinct
+/// working dir (see `commands::session_info_list`).
+///
+/// Writes no state, but it is NOT free: a call walks the Claude config dirs and
+/// the transcript index, runs a blocking-pool read and a PR-ledger query per
+/// session (8 at a time), and FORKS `git rev-parse` — up to 4 at once, 3 s
+/// each, for up to 64 distinct working dirs whose branch is not cached (20 s
+/// TTL). Probe it at a polling cadence, not in a tight loop.
 async fn get_sessions_info(
     State(state): State<Arc<ApiState>>,
-) -> Json<ApiResponse<crate::commands::session_info::SessionsInfoResponse>> {
-    use crate::commands::session_info::{build_session_info, SessionsInfoResponse, STATUS_OK};
-    use crate::session::reconcile::DiskTranscriptIndex;
+) -> Json<ApiResponse<crate::commands::session_info_list::SessionsInfoListResponse>> {
     use crate::session::session_lifecycle_store::SessionLifecycleStore;
     use tauri::Manager;
 
@@ -1008,33 +1013,11 @@ async fn get_sessions_info(
         .app_handle
         .try_state::<Arc<SessionLifecycleStore>>()
         .map(|s| s.inner().clone());
-    let Some(store) = store else {
-        warn!(
-            "control/sessions/info: lifecycle store not in Tauri state — \
-             reporting unavailable WITH a reason (never a bare empty list)"
-        );
-        return Json(ApiResponse::success(SessionsInfoResponse::unavailable(
-            "lifecycle_store_unavailable",
-        )));
-    };
-    // Discovered ONCE for the whole listing, not per session.
-    let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
-    let probe = DiskTranscriptIndex::discover();
-    let mut records = store.open_records();
-    records.sort_by(|a, b| {
-        a.terminal_id
-            .cmp(&b.terminal_id)
-            .then_with(|| a.claude_session_id.cmp(&b.claude_session_id))
-    });
-    let mut sessions = Vec::with_capacity(records.len());
-    for rec in &records {
-        sessions.push(build_session_info(rec, &config_dirs, &probe).await);
-    }
-    Json(ApiResponse::success(SessionsInfoResponse {
-        status: STATUS_OK.to_string(),
-        reason: None,
-        sessions,
-    }))
+    // The SAME body the `session_info_list` Tauri command runs, so the raw and
+    // rendered read paths cannot drift (D5).
+    Json(ApiResponse::success(
+        crate::commands::session_info_list::list_sessions_info(store, None).await,
+    ))
 }
 
 /// `GET /control/sessions/restore-census`. The pre-restart census (latched at
@@ -1475,9 +1458,10 @@ pub(crate) fn record_session_open(
     // The record is the one the spawn path writes (authoritative, unconfirmed,
     // account stamped from `config_dir`). Opening it, confirming it and
     // stamping it as the process now running in the terminal are ONE store
-    // write: this route is hit ONLY by a provider's SessionStart hook (or, for
-    // the tick, backed by the provider's own pid file), which is the observable
-    // proof a REAL provider session runs in this terminal — so the record is
+    // write: this route's intended sender is a provider's SessionStart hook
+    // (or, for the tick, backed by the provider's own pid file) — the route
+    // takes no credential — which is the observable report that a REAL
+    // provider session runs in this terminal — so the record is
     // confirmed, and a plain shell that never ran a provider (never hooked,
     // never read) stays provisional and is not `--resume`d as a phantom. The
     // stamp is the order `latest_open_on_terminal` ranks by.
@@ -1504,6 +1488,23 @@ pub(crate) fn record_session_open(
     // boot-restore rebind makes, so no row on the pane names a stale page.
     if let Some(live_page) = live_page {
         store.update_page_by_terminal(&req.terminal_id, live_page);
+    }
+    // A frontend resume of an EXISTING session into a tab it CREATED for that
+    // session (the boot restore's cold `claude --resume`, Resume-in-new-tab)
+    // noted the tab before typing. This route's intended sender is the
+    // session's own SessionStart hook, reporting the tab its process runs in
+    // — the route takes no credential — and on the tab noted as created for
+    // the session, that report makes it the donor. A resume typed into any other tab stays unmarked
+    // (review r12 A1, r13 A1, r15 A4, r16 A5, r10 A2). The reconcile tick's
+    // resume adoption shares this writer (`guard` is `Some`) but is not a
+    // marker: only the hook and the verified re-assert mark (review r14 A1).
+    if guard.is_none() {
+        crate::commands::terminal::mark_created_pane_native(
+            store,
+            &req.session_id,
+            &req.terminal_id,
+            "POST /control/session-open (created pane)",
+        );
     }
 
     // ADOPTION marker. `source: "clear"` is the provider reporting that
@@ -2715,6 +2716,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }
@@ -3133,6 +3135,219 @@ mod tests {
     // /control/session-open store-write (session-restore-redesign Phase 1)
     // -------------------------------------------------------------------
 
+    /// Review r12 A1, r13 A1: the frontend's cold `claude --resume` restore
+    /// and Resume-in-new-tab TYPE the resume into a tab they created for the
+    /// session, and note that tab first (`note_pane_created_for`). The hook's
+    /// open of the session on THAT tab makes it the tab's donor, so a `/clear`
+    /// there inherits the session's tenant and spawn default; so does the
+    /// verified-resume re-assert when it lands first, including for a record
+    /// that was CLOSED before the resume. No other tab is marked, fresh
+    /// restore marker or not:
+    ///
+    /// - (a) a zone-profile resume stamps the marker and types into the tab
+    ///   its zone already holds, which it did not create: nothing noted;
+    /// - (b) after a restore whose verification failed (marker still fresh),
+    ///   a resume typed into another tab;
+    /// - (c) a capture bind / zone backstop re-open of the session on another
+    ///   tab through `terminal_session_record_open`;
+    /// - a resume typed into a shell of the operator's own (review r10 A2).
+    ///
+    /// Review r14 A1, r17 A4: on the noted tab the session is marked only when
+    /// it is reported running there by its SessionStart hook (the intended
+    /// sender of a route that takes no credential) or by the verified-resume
+    /// re-assert; an unverified re-open of the record there (the zone backstop) does not,
+    /// and the first mark consumes the note.
+    ///
+    /// Mutation checks: dropping the hook route's mark leaves X's successor
+    /// with `(None, None)` and R unmarked; dropping the re-assert's mark
+    /// leaves W unmarked; ignoring `verified_resume` marks R on its
+    /// unverified re-open; not consuming the note fails R's last assertion;
+    /// marking on a fresh restore marker instead of the noted pane marks V and
+    /// U; marking regardless of the terminal marks U and S.
+    #[test]
+    fn a_session_donates_to_a_clear_only_on_the_tab_created_to_resume_it() {
+        let _amb = crate::test_env::isolated_ambient();
+        use crate::session::session_lifecycle_store::{SessionLifecycleStore, SpawnDeviceDefault};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap(),
+        );
+        let cfg_dir = cfg.path().to_string_lossy().to_string();
+        let hook = |terminal: &str, sid: &str, source: &str| {
+            let req = SessionOpenRequest {
+                source: Some(source.to_string()),
+                config_dir: Some(cfg_dir.clone()),
+                ..session_open_req(terminal, sid)
+            };
+            record_session_open_into(&store, &req, "claude", None);
+        };
+        let reassert = |sid: &str, terminal: &str, verified_resume: bool| {
+            crate::commands::terminal::record_session_open(
+                &store,
+                crate::commands::terminal::SessionRecordOpenArgs {
+                    claude_session_id: sid.to_string(),
+                    config_dir: None,
+                    working_dir: None,
+                    page_id: None,
+                    zone_index: 0,
+                    title: None,
+                    terminal_id: terminal.to_string(),
+                    origin: None,
+                    provider: None,
+                    verified_resume,
+                },
+            )
+            .unwrap();
+        };
+        // A tab's seam pin: a brand-new authoritative row with no facts.
+        let seam_pin = |sid: &str, terminal: &str| {
+            crate::commands::terminal::record_pinned_session_open(
+                &store,
+                sid.to_string(),
+                terminal.to_string(),
+                None,
+                "C:/work".to_string(),
+                "shell".to_string(),
+                "default".to_string(),
+                0,
+                crate::session::session_lifecycle_store::DEFAULT_PROVIDER.to_string(),
+                None,
+            );
+        };
+        let existing = |sid: &str, terminal: &str, tenant: &str| {
+            let mut rec: crate::session::session_lifecycle_store::TerminalSessionRecord =
+                serde_json::from_value(serde_json::json!({
+                    "claudeSessionId": sid,
+                    "pageId": "default",
+                    "zoneIndex": 0,
+                    "terminalId": terminal,
+                    "openedAt": 0,
+                    "lastSeenAt": 0,
+                    "state": "open",
+                    "origin": "authoritative",
+                }))
+                .unwrap();
+            rec.tenant_id = Some(tenant.to_string());
+            rec.spawn_device_default = Some(SpawnDeviceDefault {
+                tenant_id: Some(format!("default-of-{tenant}")),
+                unresolvable: false,
+            });
+            store.record_open(rec);
+        };
+        let facts = |sid: &str| {
+            let r = store.get(sid).unwrap();
+            (
+                r.tenant_id,
+                r.spawn_device_default.and_then(|d| d.tenant_id),
+            )
+        };
+        let mark_of = |sid: &str| store.get(sid).unwrap().pane_native_terminal;
+
+        // The boot restore: X's record names the dead pre-restart tab; the
+        // restore creates a tab (its seam pin), notes it, stamps the marker,
+        // types `claude --resume X`, and the hook reports X there.
+        existing("x-sid", "term-before-restart", "tenant-c");
+        seam_pin("pin-restored", "term-restored");
+        store.note_pane_created_for("x-sid", "term-restored");
+        store.mark_restore_pending("x-sid", true);
+        hook("term-restored", "x-sid", "resume");
+        assert_eq!(
+            mark_of("x-sid").as_deref(),
+            Some("term-restored"),
+            "the restored session is its new tab's donor"
+        );
+        hook("term-restored", "x-successor", HOOK_SOURCE_CLEAR);
+        assert_eq!(
+            facts("x-successor"),
+            (
+                Some("tenant-c".to_string()),
+                Some("default-of-tenant-c".to_string())
+            ),
+            "a /clear on the restored tab inherits the session's facts"
+        );
+
+        // Resume-in-new-tab of a CLOSED record: no marker at all; the
+        // verified re-assert lands before the hook.
+        existing("w-sid", "term-w-before", "tenant-w");
+        store.record_close("w-sid", "exited");
+        store.note_pane_created_for("w-sid", "term-w");
+        reassert("w-sid", "term-w", true);
+        assert_eq!(
+            mark_of("w-sid").as_deref(),
+            Some("term-w"),
+            "the re-assert marks the tab created for it"
+        );
+
+        // Review r14 A1: a re-open of the session on the noted tab that is not
+        // a verified resume (the zone backstop re-emitting the record before
+        // `claude --resume R` has even started) proves nothing about what
+        // runs there: unmarked, and the note survives. The hook — the report
+        // R's SessionStart hook sends for this tab — marks it and consumes
+        // the note.
+        existing("r-sid", "term-r-before", "tenant-r");
+        store.note_pane_created_for("r-sid", "term-r");
+        reassert("r-sid", "term-r", false);
+        assert_eq!(
+            mark_of("r-sid"),
+            None,
+            "an unverified re-open on the noted tab"
+        );
+        assert!(
+            store.pane_created_for("r-sid", "term-r"),
+            "the note survives it"
+        );
+        hook("term-r", "r-sid", "resume");
+        assert_eq!(
+            mark_of("r-sid").as_deref(),
+            Some("term-r"),
+            "the hook marks"
+        );
+        assert!(
+            !store.pane_created_for("r-sid", "term-r"),
+            "the mark consumes the note"
+        );
+
+        // (a) A zone-profile resume: fresh marker, typed into the zone's tab.
+        existing("v-sid", "term-v-before", "tenant-v");
+        seam_pin("pin-zone", "term-zone");
+        store.mark_restore_pending("v-sid", false);
+        hook("term-zone", "v-sid", "resume");
+        assert_eq!(mark_of("v-sid"), None, "(a) a reused zone tab");
+        hook("term-zone", "v-successor", HOOK_SOURCE_CLEAR);
+        assert_eq!(
+            facts("v-successor"),
+            (None, None),
+            "(a) its /clear inherits nothing from V"
+        );
+
+        // (b) A restore whose verification failed (fresh marker, a noted tab
+        // the resume never reached), then a resume typed into another tab.
+        existing("u-sid", "term-u-before", "tenant-u");
+        store.note_pane_created_for("u-sid", "term-u-restore");
+        store.mark_restore_pending("u-sid", true);
+        hook("term-u-other", "u-sid", "resume");
+        assert_eq!(mark_of("u-sid"), None, "(b) a tab not created for it");
+
+        // (c) A capture bind re-opening S on another tab.
+        existing("s-sid", "term-s-before", "tenant-s");
+        store.note_pane_created_for("s-sid", "term-s-restore");
+        reassert("s-sid", "term-s-other", true);
+        assert_eq!(mark_of("s-sid"), None, "(c) a re-open on another tab");
+
+        // An operator's typed `claude --resume Y` in a shell of their own.
+        existing("y-sid", "term-y-before", "tenant-e");
+        seam_pin("pin-shell", "term-shell");
+        hook("term-shell", "y-sid", "resume");
+        assert_eq!(mark_of("y-sid"), None);
+        hook("term-shell", "y-successor", HOOK_SOURCE_CLEAR);
+        assert_eq!(
+            facts("y-successor"),
+            (None, None),
+            "a typed resume donates nothing"
+        );
+    }
+
     #[test]
     fn session_open_records_authoritatively_into_store() {
         use crate::session::session_lifecycle_store::{
@@ -3386,6 +3601,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         });
 
@@ -3601,6 +3817,7 @@ mod tests {
                     gate_id: None,
                     gate_consuming_device_id: None,
                     gate_bound_boot_ms: None,
+                    pane_native_terminal: None,
                     gate_dispatched_at: None,
                 });
             };
@@ -3707,6 +3924,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         });
 
@@ -3804,6 +4022,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         });
 

@@ -9,11 +9,13 @@ import {
   DERIVED_NAME_SOURCE,
   extractLiveSessions,
   extractLiveSessionsStrict,
+  extractLiveSessionsWithCompleteness,
   fetchLiveClaudeHolders,
   fetchLiveClaudeSessionIds,
   fetchVisibleLiveClaudeSessionIds,
   fetchLiveClaudeSessions,
   isOperatorNamed,
+  liveRegistryBySessionId,
   liveSessionIdSet,
   registryNamesBySessionId,
   liveReadGaps,
@@ -33,6 +35,7 @@ function mk(over: Partial<LiveClaudeSession> = {}): LiveClaudeSession {
     startedAt: 1784712055852,
     updatedAt: 1784770342016,
     resumeCommand: "cd 'D:/qontinui-root' && clp --resume b770ae37-1ffa-4888-a5d1-89d058307adf",
+    runnerManaged: true,
     ...over,
   };
 }
@@ -405,6 +408,32 @@ describe("fetchLiveClaudeSessionIds (P1 restore-idempotence liveness source)", (
   });
 });
 
+describe("liveRegistryBySessionId", () => {
+  it("keys each live session id to its pid, status and runnerManaged", () => {
+    const byId = liveRegistryBySessionId([
+      mk({ sessionId: "a", pid: 1, status: "busy", runnerManaged: false }),
+      mk({ sessionId: "b", pid: 2, status: "waiting", runnerManaged: true }),
+    ]);
+    expect(byId!.get("a")).toEqual({ pid: 1, status: "busy", runnerManaged: false });
+    expect(byId!.get("b")).toEqual({ pid: 2, status: "waiting", runnerManaged: true });
+  });
+
+  it("takes the most recently updated process when several share an id", () => {
+    const byId = liveRegistryBySessionId([
+      mk({ sessionId: "a", pid: 1, status: "idle", updatedAt: 10 }),
+      mk({ sessionId: "a", pid: 2, status: "busy", updatedAt: 20 }),
+    ]);
+    expect(byId!.get("a")?.pid).toBe(2);
+    expect(byId!.get("a")?.status).toBe("busy");
+  });
+
+  it("is null — liveness UNKNOWN — when a row lacks runnerManaged", () => {
+    const row = mk({ sessionId: "a" });
+    delete (row as { runnerManaged?: unknown }).runnerManaged;
+    expect(liveRegistryBySessionId([row])).toBeNull();
+  });
+});
+
 /**
  * A read that succeeded but could not see everything: a `sessions/` dir that
  * exists and cannot be listed (`unlistable`), or a live pid's record that
@@ -547,5 +576,26 @@ describe("fetchLiveClaudeSessions (the rows the click gate reads)", () => {
     const ids = await fetchLiveClaudeSessionIds();
     expect([...ids!].sort()).toEqual([...fromRows].sort());
     expect([...fromRows].sort()).toEqual(["a", "b"]);
+  });
+});
+
+describe("extractLiveSessionsWithCompleteness", () => {
+  const row = { sessionId: "s-1", pid: 7, runnerManaged: false };
+  it("keeps the rows a partial read saw and says it was partial", () => {
+    const got = extractLiveSessionsWithCompleteness({
+      sessions: [row],
+      unlistable: [],
+      unreadableRecords: ["/h/.claude/sessions/9.json (does not parse)"],
+    });
+    expect(got?.partial).toBe(true);
+    expect(got?.rows.map((r) => r.sessionId)).toEqual(["s-1"]);
+    // The strict verdict on the same payload is indeterminate.
+    expect(
+      extractLiveSessionsStrict({ sessions: [row], unreadableRecords: ["x (y)"] }),
+    ).toBeNull();
+  });
+  it("is complete when nothing was missed, and null for a shape it does not know", () => {
+    expect(extractLiveSessionsWithCompleteness({ sessions: [row] })?.partial).toBe(false);
+    expect(extractLiveSessionsWithCompleteness({ rows: [] })).toBeNull();
   });
 });

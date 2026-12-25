@@ -198,7 +198,7 @@ export function Settings({ defaultTab, onLog, onDebugModeChange }: SettingsProps
         // the PROBE FIXTURE for the effect boundary: `scripts/capture-component-
         // effect-fixture.cjs` reads these two annotations out of this file,
         // pushes them through the real `serializeComponent`, and pins the result
-        // in `src-tauri/tests/fixtures/control-components-effect.json`, which a
+        // in `crates/runner-repo-tests/tests/fixtures/control-components-effect.json`, which a
         // Rust test deserializes. Deleting either annotation turns those checks
         // red — that is deliberate (plan 2026-09-04-effect-calculus-joins-the-
         // component-action-registry, Phase 1).

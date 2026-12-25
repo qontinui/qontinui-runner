@@ -3043,6 +3043,7 @@ mod tests {
             volumes: Vec::new(),
             worktrees: rows,
             cargo_locks: None,
+            temp_volumes: None,
         }
     }
 
@@ -3154,6 +3155,7 @@ mod tests {
                     free_bytes: 400,
                     removable: false,
                     read_only: false,
+                    inodes: Default::default(),
                 },
                 census::VolumeReport {
                     volume: "D:".to_string(),
@@ -3162,6 +3164,7 @@ mod tests {
                     free_bytes: 93,
                     removable: false,
                     read_only: false,
+                    inodes: Default::default(),
                 },
             ],
             taken_at: now - age,

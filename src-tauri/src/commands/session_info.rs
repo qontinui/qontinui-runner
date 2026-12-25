@@ -27,7 +27,8 @@
 //! ([`project_session_info`], [`project_prs`], [`prs_unavailable`]), so the
 //! projection unit-tests without a Tauri handle, a live disk or PG — the idiom
 //! [`crate::install_effects_producer::project_restore_health`] established. The
-//! Tauri command and the HTTP twin (`GET /control/sessions/info`) are both thin
+//! Tauri commands and the HTTP twin (`GET /control/sessions/info`, via
+//! `super::session_info_list`) are all thin
 //! shells over the same functions, so the rendered and raw read paths cannot
 //! drift (D5).
 
@@ -274,6 +275,16 @@ pub struct SessionLifecycleInfo {
     pub restore_status: String,
     /// `None` ⇒ never reported (unknown), not `false`.
     pub bypass_permissions: Option<bool>,
+    /// The WORK-axis finished marker (`/finish-session`), Unix millis; `None`
+    /// = not marked finished. Orthogonal to `state`: an `open` session can be
+    /// finished and a `closed` one usually is not. The Session Manager's
+    /// `Finished` activity and `is:finished` / `is:closable` read it from here
+    /// (plan
+    /// `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`,
+    /// Phases 1 and 4).
+    pub finished_at: Option<i64>,
+    /// Free text recorded with [`Self::finished_at`].
+    pub finish_reason: Option<String>,
 }
 
 /// One PR this session authored (attributed by the `Session-Id:` git trailer).
@@ -394,6 +405,16 @@ impl From<crate::coord_mcp::SpawnDefaultSample> for SpawnDefaultRead {
 }
 
 impl SpawnDefaultRead {
+    /// The tenant this read contributes to [`expected_tenant`]: only a
+    /// RECORDED default naming a tenant. `NotRecorded` (absent, `unresolvable`
+    /// at spawn, unparseable) and "recorded, no default" contribute nothing.
+    pub(crate) fn compared_tenant(&self) -> Option<uuid::Uuid> {
+        match self {
+            SpawnDefaultRead::Recorded(t) => *t,
+            SpawnDefaultRead::NotRecorded(_) => None,
+        }
+    }
+
     /// Read the persisted value off a lifecycle record.
     pub(crate) fn from_record(rec: &TerminalSessionRecord) -> Self {
         match &rec.spawn_device_default {
@@ -941,33 +962,24 @@ fn refusal_reason(refusal: &crate::coord_mcp::ProxyRefusal) -> String {
     }
 }
 
-/// Project the three tenancy reads into [`SessionTenancy`]. Pure.
-///
-/// - `row_tenant` — the lifecycle record's stamped tenant.
-/// - `data_plane` — the registry session's scope, `None` when the terminal has
-///   no registry session to ask.
-/// - `credential` — what the session's coord-mcp nonce resolves to.
-/// - `default_binding` — the device's default binding, which is the tenant
-///   behind the legacy default slot. An `Unknown` or `Unbound` read makes every
-///   default-slot answer UNKNOWN rather than a tenant-less "resolved".
-/// - `spawn_default` — the machine's default tenant as recorded when the session
-///   was spawned (compared); `current_default` — the default now (reported,
-///   never compared — see [`TenancyRow`]).
-/// - `posture` — the runner's published credential posture.
-pub(crate) fn project_tenancy(
-    row_tenant: Option<&str>,
-    data_plane: Option<crate::auth::TenantScope>,
-    credential: &crate::coord_mcp::CredentialTenantRead,
-    default_binding: crate::auth::BindingTenantRead,
-    spawn_default: SpawnDefaultRead,
-    current_default: Option<uuid::Uuid>,
-    posture: Option<&crate::mcp::device_jwt_refresher::CoordCredentialStatus>,
-) -> SessionTenancy {
-    use crate::auth::{BindingTenantRead, TenantScope};
-    use crate::coord_mcp::CredentialTenantRead;
+/// The row leg: the lifecycle record's stamped tenant, trimmed, blank = none.
+/// One of the three legs [`expected_tenant`] orders; shared with
+/// [`crate::session::duplicate_hosts::session_owner`] so the two readers
+/// cannot disagree about what the row says.
+pub(crate) fn row_tenant_leg(row_tenant: Option<&str>) -> Option<&str> {
+    row_tenant.map(str::trim).filter(|t| !t.is_empty())
+}
 
-    let row_tenant = row_tenant.map(str::trim).filter(|t| !t.is_empty());
-    let data_plane = match data_plane {
+/// The data-plane leg: the registry session's scope, read as the tenancy
+/// report reads it. `Device` acts as the default binding's tenant, `Unbacked`
+/// names its (unpresentable) owner, `Unresolved` and `None` name none.
+/// Shared with [`crate::session::duplicate_hosts::session_owner`].
+pub(crate) fn data_plane_leg(
+    data_plane: Option<crate::auth::TenantScope>,
+    default_binding: crate::auth::BindingTenantRead,
+) -> TenancyDataPlane {
+    use crate::auth::{BindingTenantRead, TenantScope};
+    match data_plane {
         Some(TenantScope::Owned(t)) => TenancyDataPlane {
             status: "owned".to_string(),
             tenant_id: Some(t.to_string()),
@@ -1017,7 +1029,73 @@ pub(crate) fn project_tenancy(
             tenant_id: None,
             reason: Some("no_coord_session".to_string()),
         },
-    };
+    }
+}
+
+/// The registry session's scope for the coord row of the terminal hosting a
+/// session (`TerminalSession::coord_session_id`, read ONCE by the caller) —
+/// `None` when the terminal has no coord session to ask. The data plane
+/// [`read_session_tenancy`] and
+/// [`crate::session::duplicate_hosts::read_session_owner`] both read.
+pub(crate) fn data_plane_scope_of_row(
+    terminal_row: Option<uuid::Uuid>,
+) -> Option<crate::auth::TenantScope> {
+    data_plane_scope_of_row_with(terminal_row, |id| {
+        crate::session::session_tenant_scope(Some(id))
+    })
+}
+
+/// [`data_plane_scope_of_row`] with the registry's scope read injected, so a
+/// test drives the same composition over a fixture registry.
+pub(crate) fn data_plane_scope_of_row_with(
+    terminal_row: Option<uuid::Uuid>,
+    scope_of: impl FnOnce(uuid::Uuid) -> crate::auth::TenantScope,
+) -> Option<crate::auth::TenantScope> {
+    terminal_row.map(scope_of)
+}
+
+/// THE expected-tenant order: the row's stamp, else the data plane's tenant,
+/// else the spawn-time default — and the spawn default only as
+/// [`SpawnDefaultRead::compared_tenant`] gives it (recorded, resolvable, a
+/// uuid). [`SessionTenancy::fold_divergence`] compares against it and
+/// [`crate::session::duplicate_hosts::session_owner`] files a session's
+/// finding under it, so the report and the finding cannot name different
+/// owners for one session.
+pub(crate) fn expected_tenant<'a>(
+    row: Option<&'a str>,
+    data_plane: Option<&'a str>,
+    spawn_default: Option<&'a str>,
+) -> Option<&'a str> {
+    row.or(data_plane).or(spawn_default)
+}
+
+/// Project the three tenancy reads into [`SessionTenancy`]. Pure.
+///
+/// - `row_tenant` — the lifecycle record's stamped tenant.
+/// - `data_plane` — the registry session's scope, `None` when the terminal has
+///   no registry session to ask.
+/// - `credential` — what the session's coord-mcp nonce resolves to.
+/// - `default_binding` — the device's default binding, which is the tenant
+///   behind the legacy default slot. An `Unknown` or `Unbound` read makes every
+///   default-slot answer UNKNOWN rather than a tenant-less "resolved".
+/// - `spawn_default` — the machine's default tenant as recorded when the session
+///   was spawned (compared); `current_default` — the default now (reported,
+///   never compared — see [`TenancyRow`]).
+/// - `posture` — the runner's published credential posture.
+pub(crate) fn project_tenancy(
+    row_tenant: Option<&str>,
+    data_plane: Option<crate::auth::TenantScope>,
+    credential: &crate::coord_mcp::CredentialTenantRead,
+    default_binding: crate::auth::BindingTenantRead,
+    spawn_default: SpawnDefaultRead,
+    current_default: Option<uuid::Uuid>,
+    posture: Option<&crate::mcp::device_jwt_refresher::CoordCredentialStatus>,
+) -> SessionTenancy {
+    use crate::auth::BindingTenantRead;
+    use crate::coord_mcp::CredentialTenantRead;
+
+    let row_tenant = row_tenant_leg(row_tenant);
+    let data_plane = data_plane_leg(data_plane, default_binding);
 
     // (the tenant the credential selects, the session tenant the posture gate
     // compares against) — the second is `None` for the default slot, which is
@@ -1142,10 +1220,12 @@ impl SessionTenancy {
     /// `diverged` / `divergence` over every leg that is known.
     fn fold_divergence(&mut self) {
         let row_tenant = self.row.tenant_id.as_deref();
-        let expected = row_tenant
-            .map(String::from)
-            .or_else(|| self.data_plane.tenant_id.clone())
-            .or_else(|| self.row.spawn_device_default_tenant_id.clone());
+        let expected = expected_tenant(
+            row_tenant,
+            self.data_plane.tenant_id.as_deref(),
+            self.row.spawn_device_default_tenant_id.as_deref(),
+        )
+        .map(String::from);
         let mut known: Vec<String> = Vec::with_capacity(5);
         known.extend(expected.as_deref().map(str::to_ascii_lowercase));
         known.extend(row_tenant.map(str::to_ascii_lowercase));
@@ -1223,7 +1303,7 @@ pub(crate) fn read_session_tenancy(rec: &TerminalSessionRecord) -> SessionTenanc
             .and_then(|tm| tm.get(&rec.terminal_id))
     });
     let terminal_row = terminal.as_ref().and_then(|t| t.coord_session_id());
-    let data_plane = terminal_row.map(|id| crate::session::session_tenant_scope(Some(id)));
+    let data_plane = data_plane_scope_of_row(terminal_row);
     // What the registry knows about the terminal row's OWN tenant: authored
     // here (a fresh registration), named by coord's resume-probe answer, or
     // only re-stamped on a resume.
@@ -1405,6 +1485,13 @@ pub struct SessionInfoEnvelope {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Wire `claudeSessionId`: set ONLY on a degraded row of a LISTING
+    /// ([`Self::unavailable_for`]), which has no `body` and so no
+    /// `identity.claudeSessionId` — without it the client cannot attach the
+    /// row's real `reason` to the session it belongs to. Absent everywhere
+    /// else (an available envelope carries the id in `identity`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_session_id: Option<String>,
     #[serde(flatten)]
     pub body: Option<SessionInfoBody>,
 }
@@ -1415,38 +1502,23 @@ impl SessionInfoEnvelope {
         Self {
             available: false,
             reason: Some(reason.to_string()),
+            claude_session_id: None,
             body: None,
         }
     }
-}
 
-/// Response body of `GET /control/sessions/info` — every OPEN session's
-/// projection.
-///
-/// Carries its own `status`/`reason` so a runner that cannot reach its
-/// lifecycle store says so, instead of returning `sessions: []` (which reads
-/// identically to "this runner has zero sessions" — the silent empty this whole
-/// plan exists to remove).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionsInfoResponse {
-    /// [`STATUS_OK`] | [`STATUS_UNAVAILABLE`].
-    pub status: String,
-    /// REQUIRED whenever `status != "ok"`.
-    pub reason: Option<String>,
-    pub sessions: Vec<SessionInfoEnvelope>,
-}
-
-impl SessionsInfoResponse {
-    /// Degraded listing — empty WITH a reason, never a bare empty.
-    pub fn unavailable(reason: &str) -> Self {
+    /// The degraded envelope for ONE row of a listing: the reason AND the
+    /// session it is about, so the client indexes it to its row.
+    pub fn unavailable_for(reason: &str, claude_session_id: &str) -> Self {
         Self {
-            status: STATUS_UNAVAILABLE.to_string(),
-            reason: Some(reason.to_string()),
-            sessions: Vec::new(),
+            claude_session_id: Some(claude_session_id.to_string()),
+            ..Self::unavailable(reason)
         }
     }
 }
+
+// The batched listing (`GET /control/sessions/info` and the `session_info_list`
+// Tauri twin) lives in `super::session_info_list`, over [`build_session_info`].
 
 /// Normalize a stored/live `name_source` into the wire vocabulary.
 ///
@@ -1621,6 +1693,7 @@ pub fn project_session_info(
     SessionInfoEnvelope {
         available: true,
         reason: None,
+        claude_session_id: None,
         body: Some(SessionInfoBody {
             identity: SessionIdentity {
                 claude_session_id: rec.claude_session_id.clone(),
@@ -1671,6 +1744,8 @@ pub fn project_session_info(
                 restore_tier: rec.restore_tier.clone(),
                 restore_pending_at: rec.restore_pending_at,
                 bypass_permissions: rec.bypass_permissions,
+                finished_at: rec.finished_at,
+                finish_reason: non_empty(rec.finish_reason.as_ref()),
             },
             prs,
             tenancy,
@@ -1731,6 +1806,45 @@ pub async fn build_session_info(
     let prs = load_prs(&rec.claude_session_id).await;
     let tenancy = read_session_tenancy(rec);
     project_session_info(rec, live.as_ref(), transcript_exists, prs, tenancy)
+}
+
+/// [`build_session_info`] for the batched listing: the live-registry row is
+/// already resolved by the caller (ONE registry walk for the whole listing),
+/// and the remaining blocking reads — the transcript probe and the tenancy
+/// read (`.mcp.json`) — run on the blocking pool via
+/// [`spawn_blocking_tracked`](qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked)
+/// instead of an async worker. A blocking task that panicked degrades THIS
+/// row to `session_read_failed`, never the listing.
+pub async fn build_session_info_owned(
+    rec: TerminalSessionRecord,
+    live: Option<LiveClaudeSession>,
+    probe: Arc<dyn crate::session::snapshot_history::TranscriptProbe>,
+) -> SessionInfoEnvelope {
+    let rec = Arc::new(rec);
+    let blocking_rec = Arc::clone(&rec);
+    let reads = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        let exists = probe.transcript_exists(
+            &blocking_rec.claude_session_id,
+            blocking_rec.working_dir.as_deref(),
+        );
+        (exists, read_session_tenancy(&blocking_rec))
+    })
+    .await;
+    let (transcript_exists, tenancy) = match reads {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                "session_info: blocking reads for {} failed: {e}",
+                rec.claude_session_id
+            );
+            return SessionInfoEnvelope::unavailable_for(
+                "session_read_failed",
+                &rec.claude_session_id,
+            );
+        }
+    };
+    let prs = load_prs(&rec.claude_session_id).await;
+    project_session_info(&rec, live.as_ref(), transcript_exists, prs, tenancy)
 }
 
 /// `session_info_get` — the ONE read the session-info dropdown makes.
@@ -1802,6 +1916,22 @@ mod tests {
         let unresolvable = crate::coord_mcp::tenant_unresolvable_error();
         assert!(refusal_reason(&unresolvable)
             .starts_with("COORD_MCP_PROXY_TENANT_UNRESOLVABLE: this machine"));
+    }
+
+    /// A degraded LISTING row names its session on the wire
+    /// (`claudeSessionId`) beside its reason, so the client can attach the
+    /// real reason to the row; the single-session degraded envelope does not.
+    #[test]
+    fn a_degraded_listing_row_carries_its_session_id_on_the_wire() {
+        let row = super::SessionInfoEnvelope::unavailable_for("session_read_failed", "abc-123");
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["available"], false);
+        assert_eq!(json["reason"], "session_read_failed");
+        assert_eq!(json["claudeSessionId"], "abc-123");
+        assert!(json.get("identity").is_none());
+
+        let bare = serde_json::to_value(super::SessionInfoEnvelope::unavailable("x")).unwrap();
+        assert!(bare.get("claudeSessionId").is_none());
     }
 
     /// The defect this classification exists for: a bare shell must NOT be
@@ -1900,6 +2030,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }
@@ -2761,13 +2892,6 @@ mod tests {
         assert!(!env.available);
         assert_eq!(env.reason.as_deref(), Some("session_not_found"));
         assert!(env.body.is_none());
-        let listing = SessionsInfoResponse::unavailable("lifecycle_store_unavailable");
-        assert_eq!(listing.status, STATUS_UNAVAILABLE);
-        assert_eq!(
-            listing.reason.as_deref(),
-            Some("lifecycle_store_unavailable")
-        );
-        assert!(listing.sessions.is_empty());
     }
 
     #[test]

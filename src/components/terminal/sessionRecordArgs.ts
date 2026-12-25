@@ -61,6 +61,13 @@ export type SessionOpenArgs = {
   origin?: SessionOrigin;
   /** Which provider owns the session. Defaults to `"claude"` backend-side. */
   provider?: string;
+  /**
+   * Set ONLY by the verified-resume re-assert (`runVerifiedResume`): the
+   * resume handshake verified in this tab, so the session is verified
+   * running there. On the tab noted as created for the session it makes the session
+   * that tab's donor (review r14 A1). Every other writer omits it.
+   */
+  verifiedResume?: boolean;
 };
 
 /**

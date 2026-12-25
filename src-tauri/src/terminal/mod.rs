@@ -36,9 +36,12 @@ pub mod interceptor;
 pub mod launch_failure; // The identity shim's launch-failure reports (plan 2026-11-10-migration-holds-for-missing-claude-cli)
 pub mod layout; // The terminal↔confirmed-session join + registered tab labels behind terminal_list, GET /terminal-pages and GET /terminal-layout
 pub(crate) mod limit_hint; // the usage-limit hint's decision path behind an injectable env (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phase 2)
+pub(crate) mod limit_reentry; // re-enter parked usage-limit stops at their reset, and the first-sight transcript check (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phase 3)
 pub(crate) mod limit_reset; // continue-in-place / park a session stopped at a usage limit (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phase 2)
 pub(crate) mod limit_stop; // transcript-read usage-limit stop classifier and the park list (plan 2026-11-05-runner-terminal-pages-collide-crowd-and-overfill-and-limit-stalled-sessions-never-resume, Phases 1-2)
 pub mod manager;
+pub mod migration_handoff; // The migration's recent respawns, read by session::duplicate_hosts (plan 2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions, Phase 5)
+pub mod migration_identity; // Which session a pane PROVABLY runs, from the provider registry — the account migration's identity check (plan 2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions, Phase 3)
 pub mod operator_input; // Operator-input emitter: one event per (terminal, channel, 60s bucket) of human/ambiguous-door PTY input, never the bytes (plan 2026-09-20-agents-sustained-per-operator-hour-needs-an-operator-touch-record, Phase 2)
 pub mod operator_touch_watch; // Trigger 1 (idle_at_prompt, riding the context_watcher grid-scan tick) + the Notification-hook landing pad for triggers 2/3 (permission_prompt) (plan 2026-08-27-operator-touch-observation-runner-emitter, Phase B2)
 pub mod output_scan;

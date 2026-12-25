@@ -2112,6 +2112,7 @@ mod tests {
                 free_bytes: 93,
                 removable: false,
                 read_only: false,
+                inodes: Default::default(),
             }],
             taken_at: chrono::Utc::now(),
         };

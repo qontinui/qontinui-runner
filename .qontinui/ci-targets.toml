@@ -68,9 +68,11 @@
 # verdicts, so they create no sharing. They observe only their own config.
 #
 # MAINTENANCE. Enforced in part by
-# src-tauri/tests/ci_targets_map_covers_every_gating_job.rs: every gating
+# crates/runner-repo-tests/tests/ci_targets_map_covers_every_gating_job.rs: every gating
 # job has a target, every target names a gating job, every literal path
-# exists. Re-scoping is not mechanical. This map must be updated in the
+# exists, and every file a trigger-level `paths:` / `paths-ignore:` filter
+# fires on is observed by that job's target. The rest of re-scoping is not mechanical.
+# This map must be updated in the
 # same PR whenever a CI job is added, removed or re-scoped (a new workflow,
 # a changed `paths:` filter, a new compile-time, import or test-time read
 # outside the compiling package).
@@ -171,7 +173,7 @@ observes = [
 # vite.config.ts, tsconfig.json, tsconfig.node.json, eslint.config.js,
 # scripts/frontend-provenance.mjs (imported by vite.config.ts),
 # scripts/capture-component-effect-fixture.cjs and
-# src-tauri/tests/fixtures/control-components-effect.json (the effect
+# crates/runner-repo-tests/tests/fixtures/control-components-effect.json (the effect
 # fixture), scripts/tui-repaint-generator.{mjs,d.mts}
 # (src/components/terminal/transportCorpus.ts), specs/pages/**
 # (src/specs/specs.compile.test.ts), and the literal-path reads by *.test.ts:
@@ -470,6 +472,21 @@ observes = [
 ]
 
 [[targets]]
+# clean-room-selftest: python3 scripts/tests/test_clean_room.py, stdlib only,
+# plus the qontinui-schemas sibling checked out at the pinned commit.
+name = "clean-room-selftest:selftest"
+observes = [
+  "scripts/clean_room/**",
+  "scripts/tests/test_clean_room.py",
+  "scripts/tests/fixtures/clean_room_fake_runner.py",
+  ".github/workflows/clean-room-selftest.yml",
+  ".github/workflows/published-parity.yml",
+  ".github/sibling-pins.conf",
+  ".github/actions/checkout-sibling/**",
+  ".github/actions/install-published-runner/**",
+]
+
+[[targets]]
 name = "atlas-schema-check"
 observes = ["atlas/**", ".github/workflows/atlas-schema-check.yml"]
 
@@ -543,6 +560,8 @@ name = "flake-escalation:unit-tests"
 observes = [
   "scripts/ci-flake-escalate.mjs",
   "scripts/ci-flake-analyze.mjs",
+  "scripts/ci-test-results-ingest.mjs",
+  "scripts/test-interleave-census.mjs",
   "scripts/__tests__/ci-flake-escalate.test.mjs",
   ".github/workflows/flake-escalation.yml",
 ]

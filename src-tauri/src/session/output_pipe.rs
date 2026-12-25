@@ -148,7 +148,7 @@ async fn run_pipe(
     session_id: Uuid,
     mut rx: broadcast::Receiver<String>,
     redact: bool,
-    tenant: TenantScope,
+    mut tenant: TenantScope,
 ) {
     let http = coord_sync.http_client();
     let base = coord_sync.coord_url().trim_end_matches('/').to_string();
@@ -186,6 +186,7 @@ async fn run_pipe(
                                 };
                                 buffer.extend_from_slice(&processed);
                                 if buffer.len() >= FLUSH_BYTES {
+                                    tenant = rescoped(tenant, || coord_sync.session_tenant(session_id));
                                     flush_or_drop(
                                         &http, &url, session_id, &mut buffer,
                                         &mut next_offset, tenant, &mut backoff,
@@ -200,6 +201,7 @@ async fn run_pipe(
                                         len = buffer.len(),
                                         "session output_pipe: buffer over hard cap — force flush"
                                     );
+                                    tenant = rescoped(tenant, || coord_sync.session_tenant(session_id));
                                     flush_or_drop(
                                         &http, &url, session_id, &mut buffer,
                                         &mut next_offset, tenant, &mut backoff,
@@ -230,6 +232,7 @@ async fn run_pipe(
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         // Terminal closed. Final flush + exit.
+                        tenant = rescoped(tenant, || coord_sync.session_tenant(session_id));
                         flush_or_drop(
                             &http, &url, session_id, &mut buffer, &mut next_offset,
                             tenant, &mut backoff,
@@ -248,6 +251,7 @@ async fn run_pipe(
             // stays low even on a trickle of output.
             _ = ticker.tick() => {
                 if !buffer.is_empty() {
+                    tenant = rescoped(tenant, || coord_sync.session_tenant(session_id));
                     flush_or_drop(
                         &http, &url, session_id, &mut buffer, &mut next_offset,
                         tenant, &mut backoff,
@@ -316,6 +320,19 @@ async fn flush_or_drop(
     if flush(http, url, session_id, buffer, next_offset, tenant).await == FlushOutcome::Refused {
         // Measured after the POST, so a slow 429 does not shorten the window.
         backoff.start(tokio::time::Instant::now());
+    }
+}
+
+/// The scope a flush posts under. A pipe attached to a row whose tenant was
+/// WITHHELD captured [`TenantScope::Unresolved`]; once the terminal create's
+/// re-decision (`coord_wiring::spawn_tenant_redecision`) stamps the record, the
+/// next flush reads the registry again and posts under the decided tenant. A
+/// resolved scope is kept: only the unresolved capture is re-read.
+fn rescoped(captured: TenantScope, current: impl FnOnce() -> TenantScope) -> TenantScope {
+    if matches!(captured, TenantScope::Unresolved) {
+        current()
+    } else {
+        captured
     }
 }
 
@@ -416,7 +433,8 @@ fn refusal_log_reason(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{refusal_log_reason, RefusalBackoff, FLUSH_INTERVAL, REFUSAL_BACKOFF};
+    use super::{refusal_log_reason, rescoped, RefusalBackoff, FLUSH_INTERVAL, REFUSAL_BACKOFF};
+    use crate::auth::TenantScope;
     use std::time::Duration;
 
     #[test]
@@ -437,6 +455,28 @@ mod tests {
             "a sub-second tick posts most TUI repaints as their own chunk"
         );
         assert!(REFUSAL_BACKOFF > FLUSH_INTERVAL);
+    }
+
+    /// A pipe that captured no tenant (a withheld row) re-reads the registry
+    /// at each flush and takes the re-decided tenant; a resolved capture is
+    /// never re-read.
+    #[test]
+    fn an_unresolved_capture_is_re_read_and_a_resolved_one_is_kept() {
+        let t = uuid::Uuid::parse_str("66666666-6666-4666-8666-666666666666").unwrap();
+        assert_eq!(
+            rescoped(TenantScope::Unresolved, || TenantScope::Owned(t)),
+            TenantScope::Owned(t)
+        );
+        assert_eq!(
+            rescoped(TenantScope::Unresolved, || TenantScope::Unresolved),
+            TenantScope::Unresolved
+        );
+        assert_eq!(
+            rescoped(TenantScope::Owned(t), || panic!(
+                "a resolved scope is not re-read"
+            )),
+            TenantScope::Owned(t)
+        );
     }
 
     #[test]

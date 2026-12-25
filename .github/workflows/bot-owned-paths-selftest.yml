@@ -24,7 +24,7 @@ name: bot-owned-paths selftest
 # and this file, which is exactly the suite's reads (sparse-checkout of
 # scripts/ci; the suite builds its fixtures under a temp dir) and the ci-targets
 # `observes` for `bot-owned-paths-selftest`. The workflow's own file is listed so
-# an edit to it re-runs it (src-tauri/tests/workflow_paths_self_inclusion.rs).
+# an edit to it re-runs it (crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs).
 # This check is not required, so a path-skipped PR run publishes no row.
 # `push` is deliberately NOT filtered: coord scores main from every workflow's
 # last push run, and on a self-hosted lane a host-caused red (a wedged runner, a

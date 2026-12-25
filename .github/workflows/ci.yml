@@ -378,7 +378,7 @@ jobs:
   # The router reads this repo's queued jobs carrying exactly the pool label set
   # (all three legs count); `--title` only names the summary row. The label set
   # is spelled here and in the forced arm of every Windows leg's `runs-on`;
-  # src-tauri/tests/ci_rust_test_steps_split.rs pins them equal.
+  # crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs pins them equal.
   route-windows:
     if: ${{ github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'auto' }}
     # Light self-hosted lane with the ubuntu-latest fallback, exactly as `route`
@@ -772,7 +772,7 @@ jobs:
       # predate this step and have not been verified against this job's exact
       # environment; wiring them in is a separate, separately-verified change.
       - name: Run CI-tooling unit tests (ci-flake-analyze, ci-test-results-ingest, ci-expiry-phase-summary, export-test-coverage, uibridge-session-info-lib, test-interleave-census)
-        run: node --test scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs scripts/__tests__/uibridge-session-info-lib.test.mjs scripts/__tests__/test-interleave-census.test.mjs
+        run: node --test scripts/__tests__/cargo-test-executables.test.mjs scripts/__tests__/ci-flake-analyze.test.mjs scripts/__tests__/ci-test-results-ingest.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/export-test-coverage.test.mjs scripts/__tests__/uibridge-session-info-lib.test.mjs scripts/__tests__/test-interleave-census.test.mjs
 
       # `frontend-provenance.mjs` is what start-temp-runner hands a built
       # binary's embedded hashes to; a silent no-op there (its CLI guard once
@@ -861,6 +861,11 @@ jobs:
           # interim host CLI built on it (lifecycle plan Phase 40).
           cargo fmt -p session-lifecycle -- --check
           cargo fmt -p session-lifecycle-cli -- --check
+          # The runner's integration tests and source-scanning guards, moved
+          # out of the runner package (plan
+          # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+          # Phase 4). Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+          cargo fmt -p runner-repo-tests -- --check
 
       # SELF-HOSTED ONLY. Three things a hosted VM hands every job and a
       # persistent host has to be told:
@@ -1215,7 +1220,7 @@ jobs:
       # 2026-09-04-effect-calculus-joins-the-component-action-registry, Phase 1).
       # Re-derives the /control/components body by running the REAL
       # serializeComponent over the REAL Settings.tsx registration, and fails
-      # when it drifts from src-tauri/tests/fixtures/control-components-effect.json
+      # when it drifts from crates/runner-repo-tests/tests/fixtures/control-components-effect.json
       # -- the fixture the Rust test `component_effect_fixture` reads. Node-only
       # and sub-second, so it runs before the expensive steps.
       - name: Verify component-action effect fixture
@@ -1274,7 +1279,7 @@ jobs:
         # diff-scoped/advisory, not a substitute.
         if: matrix.platform == 'ubuntu-22.04'
         # Plain `cargo clippy` (no `-D warnings`): lint levels come solely from
-        # src-tauri/Cargo.toml [lints.clippy]. T1 correctness/suspicious groups
+        # the root Cargo.toml [workspace.lints.clippy]. T1 correctness/suspicious groups
         # are `deny` there, so a correctness lint still exits non-zero and fails
         # this required check; T3 style/complexity/perf stay `warn` (emitted,
         # non-blocking). See plan 2026-07-05-lint-tiers-and-diff-scoped-gates.
@@ -1297,7 +1302,7 @@ jobs:
         # src-tauri), and `-D warnings`, so its own [lints] table's warn tiers
         # are fatal. The interim host CLI `qontinui-lifecycle` (same plan,
         # Phase 40; crates/session-lifecycle-cli) is linted the same way, for
-        # the same reasons. Pinned by src-tauri/tests/ci_rust_test_steps_split.rs.
+        # the same reasons. Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
           cargo clippy
@@ -1676,23 +1681,56 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             cargo build -p qontinui-pty-holder
           fi
-          # `-p session-lifecycle`: the session-lifecycle kernel crate (plan
-          # 2026-10-28-one-session-lifecycle-authority, Phase 37; first slice
-          # plan 2026-11-04-runner-finished-close-closes-nothing-on-any-box,
-          # Phase 2a) builds its tests HERE, so its binaries are among the
-          # `Executable` lines the run half executes and reach the test-results
-          # ingest. Its fixtures are embedded at compile time, so the run half's
-          # `src-tauri` cwd does not matter to it. `-p session-lifecycle-cli`:
-          # the interim host CLI on that kernel (same plan, Phase 40), built
-          # here for the same reason, on both legs, so it compiles on Windows
-          # too; its fixtures are embedded the same way. `-p qontinui-spec-check`:
-          # the spec-check crate (plan
+          # ONE cargo invocation builds every test binary AND the three runner
+          # bins `runner-repo-tests` executes (`mock_claude_cli`, `qontinui-pr`,
+          # `qontinui_specs`).
+          #
+          # Why `cargo build --tests` and not `cargo test --no-run`: the runner's
+          # integration tests left the runner package (plan
+          # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+          # Phase 4) so that building them no longer compiles and links the
+          # runner's plain non-test bin. `CARGO_BIN_EXE_*` is set only for a
+          # test's OWN package, so the bins those tests run must be built by
+          # name — and `cargo test --no-run --bin X` builds X's TEST HARNESS,
+          # not X. A second `cargo build --bin ...` would resolve features
+          # without the dev-dependencies (src-tauri's dev-dep tokio adds
+          # `test-util`), compiling the runner lib twice under two hashes, and
+          # tauri-codegen makes any later invocation see the package Dirty (see
+          # `Run Rust tests`). `cargo build --tests` selects the same test
+          # targets `cargo test --no-run` does, and the `--bin`s ride in the
+          # same feature resolution. The plain `qontinui-runner` bin is NOT
+          # selected: no `--bins`, and no package here has an integration test
+          # that would pull it in.
+          #
+          # `cargo build` prints no `Executable` lines, so its JSON goes
+          # through scripts/ci/cargo-test-executables.mjs, which prints
+          # `  Executable \`<path>\`` — cargo's own `--verbose` shape — for
+          # every test-profile artifact (fresh ones included) and passes every
+          # human line through. The run half, `Provisioning env e2e` (it
+          # recovers the qontinui_runner test binary), the expiry summariser
+          # and the OOM annotator read this log unchanged.
+          #
+          # Packages: `-p session-lifecycle` (the kernel crate, plan
+          # 2026-10-28-one-session-lifecycle-authority, Phase 37) and
+          # `-p session-lifecycle-cli` (Phase 40) build their tests HERE so
+          # their binaries reach the run half and the ingest; their fixtures
+          # are embedded at compile time, so the run half's `src-tauri` cwd
+          # does not matter to them. `-p runner-repo-tests`: the runner's
+          # integration tests and source-scanning guards,
+          # `coord_schema_authorship` among them; they find the three bins
+          # through `QONTINUI_TEST_BIN_DIR`
+          # (crates/runner-repo-tests/tests/common/mod.rs FAILS, never skips,
+          # when one is missing or not a build of this tree's current source,
+          # read from the dep-info cargo writes beside it).
+          # `-p qontinui-spec-check`: the spec-check crate (plan
           # 2026-11-06-no-verification-instrument-reads-an-absence-as-a-pass,
           # Phase 1c) is a separate workspace member too, so its verdict and
           # D4 policy tests ran in no CI job until it was named here. Its
           # fixtures are `include_str!`ed, so the `src-tauri` cwd is fine.
-          # Pinned by the shape test.
-          cargo test --no-run --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p qontinui-spec-check 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
+          # CARGO_TARGET_DIR is unset in this job, so the workspace's `target/`
+          # is where cargo puts them. Pinned by the shape test.
+          cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
+          echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
         shell: bash
 
       # Plan 2026-10-27-coord-routes-ci-jobs-by-runner-capability, Phase 1:
@@ -1773,9 +1811,11 @@ jobs:
       # above, not for this.)
       #
       # So the run half executes the binaries the build half ALREADY produced.
-      # cargo prints one `Executable \`<path>\`` line per test target under
-      # `--no-run`; this step recovers those paths from the build log and runs
-      # them. No cargo, no freshness check, no rebuild — ever. That is also what
+      # The build half logs one `Executable \`<path>\`` line per test target
+      # (cargo's own `--verbose` shape, rebuilt from its JSON artifact records
+      # by scripts/ci/cargo-test-executables.mjs); this step recovers those
+      # paths from the build log and runs them. No cargo, no freshness check,
+      # no rebuild — ever. That is also what
       # finally makes the bound below mean what it says.
       #
       # THE BOUND WAS SIZED at 20 against run 35043646051 **attempt 2** — the
@@ -1803,7 +1843,7 @@ jobs:
       #     slower, not a hang. That is main red with no code at fault.
       # 30 minutes is ~1.75x the slowest complete run above. It is still a
       # TEST clock — strictly below the 90-minute build bound, as
-      # `src-tauri/tests/ci_rust_test_steps_split.rs` pins — and the job cap
+      # `crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs` pins — and the job cap
       # was raised to 200 with it (derivation at the job's `timeout-minutes`).
       # The next resize should look at that large-tree case first: shrinking
       # or isolating it is cheaper than another bound increase (coord finding
@@ -1839,7 +1879,7 @@ jobs:
       # would be cargo-cult.
       #
       # ⚠️ DOCTESTS ARE NOT RUN BY THIS STEP, and the cost is measured, not
-      # assumed. `cargo test --no-run` does not build them, so they have no
+      # assumed. The build half (`cargo build --tests`) does not build them, so they have no
       # `Executable` line to recover. On the last complete run the entire
       # doctest target was: `Doc-tests qontinui_runner_lib` → `running 1 test` →
       # `... ignored`. ONE doctest, and it does not execute — so today this
@@ -1853,7 +1893,7 @@ jobs:
       # stale inside a single PR. It will not stay true by itself:
       # recovering doctests needs a second cargo invocation, which is precisely
       # what pays the rebuild above. The day it stops being true is caught by
-      # `src-tauri/tests/lib_doctests_are_not_silently_skipped.rs`, which fails
+      # `crates/runner-repo-tests/tests/lib_doctests_are_not_silently_skipped.rs`, which fails
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
@@ -1885,7 +1925,15 @@ jobs:
           # contract that a test binary runs with its cwd set to the package
           # manifest directory. Delete it and any test reading a fixture by
           # relative path fails in a way that reads as a test bug rather than a
-          # workflow one. Pinned by src-tauri/tests/ci_rust_test_steps_split.rs.
+          # workflow one. Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+          #
+          # The cwd is `src-tauri` for EVERY recovered binary, including
+          # `runner-repo-tests`' — not that package's own manifest dir
+          # (`crates/runner-repo-tests`), which is where a local
+          # `cargo test -p runner-repo-tests` runs them. Those tests therefore
+          # root every path at `CARGO_MANIFEST_DIR` through
+          # crates/runner-repo-tests/tests/common/mod.rs and never at the cwd;
+          # crates/runner-repo-tests/tests/repo_tests_layout.rs pins that.
           cd src-tauri
           # `set -o pipefail` — see the build step. It carries the runner's exit
           # status out of the `| tee` below, so a failing binary reds this step.
@@ -2879,7 +2927,8 @@ jobs:
 
       - name: Clippy check
         id: clippy
-        # Lint levels come from src-tauri/Cargo.toml [lints.clippy]; T1 groups
+        # Lint levels come from the root Cargo.toml [workspace.lints.clippy],
+        # which src-tauri and crates/runner-repo-tests both opt into; T1 groups
         # are `deny` so a correctness lint fails this check. Unlike the `test`
         # job's ubuntu clippy, this one runs `--all-targets`: it is the per-PR
         # pass over #[cfg(test)] code, so a deny-tier lint in a test fails the
@@ -2889,9 +2938,17 @@ jobs:
         # parallel and off the critical path, with a 32 GB pagefile; see the
         # ubuntu step's note. The local pre-push hook
         # (.pre-commit-hooks/cargo-prepush.sh) runs the default target only.
+        #
+        # `-p runner-repo-tests`: the runner's integration tests moved into that
+        # package (plan
+        # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
+        # Phase 4). `cd src-tauri && cargo clippy --all-targets` reaches only the
+        # `qontinui-runner` package, so without it this per-PR pass over test
+        # code would silently stop linting them. One invocation, both packages.
+        # Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
-          cargo clippy --all-targets
+          cargo clippy --all-targets -p qontinui-runner -p runner-repo-tests
 
       # ci.yml's only release-profile compile, windows half, moved here off
       # `test (windows-latest)`'s critical path: see the comment on the `test`
@@ -3284,14 +3341,14 @@ jobs:
   #
   #   step      p50    p90    p99    max    bound = max x 1.5, rounded up
   #   install    6 s    9 s   18 s   23 s   5 min (floor, see below)
-  #   lint      96 s  134 s  199 s  256 s   7 min
+  #   lint      96 s  134 s  199 s  256 s   11 min (from 413 s, see below)
   #   fixture    1 s    1 s    2 s    2 s   1 min
-  #   build     58 s   77 s  108 s  117 s   3 min
+  #   build     58 s   77 s  108 s  117 s   6 min (from > 193 s, see below)
   #   vitest    69 s   86 s  117 s  138 s   12 min (from 471 s, see below)
   #   overhead  17 s   21 s   27 s   49 s   (job minus those five steps)
   #   job      249 s  327 s  446 s  524 s
   #
-  # Two bounds depart from the rule, both upward. Install's is a floor rather
+  # Four bounds depart from the rule, all upward. Install's is a floor rather
   # than the 1 min the rule gives: it is the one network-bound step, and a
   # 1-minute bound on registry fetches flakes on jitter alone (the reasoning
   # of `seam-gate`'s cap). Vitest's is sized from the longest SUCCESSFUL
@@ -3301,10 +3358,21 @@ jobs:
   # this job reddens, and a bound under that tail would turn a slow pass
   # into a red. 471 x 1.5 = 706.5 s, rounded up to 12 min.
   #
-  # Job cap = every step bound (5 + 7 + 1 + 3 + 12 = 28, + 1 for the
-  # CPU-notice self-test = 29) + measured overhead (49 s, rounded up to 1) + 1
+  # Lint and build were 7 and 3 min by the rule until 2026-12-22, when the
+  # loaded pool outgrew that window: of the 38 jobs of this name that started
+  # 00:11Z..10:09Z that day, six were stopped by the 3 min build bound
+  # and one by the 7 min lint bound, on both nawa and nilan runners and on main,
+  # candidate and PR branches (e.g. main job 157550766470). Successful steps reached
+  # 413 s (lint) and 177 s (build), so both bounds sat on the passing range.
+  # Lint: 413 x 1.5 = 619.5 s, rounded up to 11 min. Build: the stopped steps
+  # had run 192-193 s without finishing, so 177 s understates the tail;
+  # 193 x 1.5 = 289.5 s would give 5 min, and one more is added because the
+  # real length of those six is unknown.
+  #
+  # Job cap = every step bound (5 + 11 + 1 + 6 + 12 = 35, + 1 for the
+  # CPU-notice self-test = 36) + measured overhead (49 s, rounded up to 1) + 1
   # min for the two CPU-notice steps (each read is bounded at 2 s by `timeout`
-  # inside the step) = 31, + 10 % = 34.1, rounded up to 35 — the rule
+  # inside the step) = 38, + 10 % = 41.8, rounded up to 45 — the rule
   # `test`'s cap states: the outer cap contains the inner bounds, so an
   # overrun fails naming its step instead of cancelling the job, which
   # coord's pass set reads as red with no step named.
@@ -3326,7 +3394,7 @@ jobs:
     # carries ram-2g..ram-40g (60 GiB units).
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-16g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-16g"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       # vitest defaults to nproc - 1 workers: 3 on the hosted 4-core VM, 127 on
       # a nawa runner. Pin the hosted value so the suite's concurrency regime is
@@ -3366,7 +3434,7 @@ jobs:
       # on, and so what lets the ubuntu leg drop them.
       # `ci_rust_test_steps_split.rs` `frontend_checks_are_owned_by_frontend_tests`.
       - name: Lint frontend code
-        timeout-minutes: 7
+        timeout-minutes: 11
         run: pnpm run lint
 
       - name: Verify component-action effect fixture
@@ -3374,7 +3442,7 @@ jobs:
         run: pnpm run effect:fixture:check
 
       - name: Build frontend
-        timeout-minutes: 3
+        timeout-minutes: 6
         run: pnpm run build
 
       # CPU evidence around vitest (D4): one `::notice title=frontend-tests-cpu::{json}`

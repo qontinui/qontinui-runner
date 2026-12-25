@@ -1722,6 +1722,7 @@ pub fn terminal_session_record_open(
     terminal_id: String,
     origin: Option<String>,
     provider: Option<String>,
+    verified_resume: Option<bool>,
 ) -> Result<CommandResponse, String> {
     record_session_open(
         &store,
@@ -1735,6 +1736,7 @@ pub fn terminal_session_record_open(
             terminal_id,
             origin,
             provider,
+            verified_resume: verified_resume.unwrap_or(false),
         },
     )
 }
@@ -1762,6 +1764,13 @@ pub(crate) struct SessionRecordOpenArgs {
     pub origin: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
+    /// `true` only from the verified-resume re-assert: the resume handshake
+    /// verified in this tab, so the frontend reports the session running
+    /// there (it is not authenticated: only the HTTP proxy refuses it), and on
+    /// the tab noted as created for it the session becomes its donor
+    /// ([`mark_created_pane_native`]). Every other writer omits it.
+    #[serde(default)]
+    pub verified_resume: bool,
 }
 
 /// [`terminal_session_record_open`]'s body, callable without `tauri::State` —
@@ -1781,6 +1790,7 @@ pub(crate) fn record_session_open(
         terminal_id,
         origin,
         provider,
+        verified_resume,
     } = args;
     // Blank identity fields are refused before anything is written — the same
     // guard the seed-lifecycle fixture door applies. See the helper for why,
@@ -1838,13 +1848,27 @@ pub(crate) fn record_session_open(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        pane_native_terminal: None,
         gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
+    let record_terminal = record.terminal_id.clone();
     store.record_open(record);
     // The verified-resume re-assert of a boot restore lands here: adopt a
     // resumed gate continuation into this generation (plan 2026-10-03 D3).
     adopt_restored_continuation(store, &session_id);
+    // ...and, for a VERIFIED resume on the pane the frontend created to run
+    // it, make the session that pane's donor (review r12 A1, r13 A1, r14 A1;
+    // see the helper). Any other re-open (the zone backstop, a capture bind)
+    // proves nothing about what runs on the tab.
+    if verified_resume {
+        mark_created_pane_native(
+            store,
+            &session_id,
+            &record_terminal,
+            "terminal_session_record_open (verified resume)",
+        );
+    }
     Ok(CommandResponse {
         success: true,
         message: None,
@@ -1980,6 +2004,14 @@ pub(crate) fn rebind_and_sync_page(
     terminal_id: &str,
     zone_index: i32,
 ) -> Result<CommandResponse, String> {
+    // Deliberately NOT marked the pane's donor (review r12 A1), unlike every
+    // runner spawn that RUNS a session in a pane created for it: a
+    // terminal-only restore resumes no conversation, so no process of this
+    // session runs here. The pane hosts a shell whose own seam pin is the
+    // pane's donor, and a `claude` started in it runs under that pin, so a
+    // `/clear` there must inherit the pin's facts — a second donor carrying
+    // this dead session's facts could only veto them by disagreeing.
+    // `rebind_terminal` clears any mark the record carried to another pane.
     store.rebind_terminal(claude_session_id, terminal_id, zone_index);
     // The page follows the pane: `rebind_terminal` moves only terminal + zone,
     // so otherwise `/sessions/history` names a page `/terminals` does not place
@@ -2054,6 +2086,49 @@ pub fn terminal_session_mark_restore_pending(
         message: None,
         data: None,
     })
+}
+
+/// Note that `terminal_id` is the tab the frontend just CREATED to run
+/// `claude_session_id` — the boot restore's and Resume-in-new-tab's new tab —
+/// before the resume is typed into it. Once the session is reported running
+/// there by its SessionStart hook (the intended sender of a route that takes
+/// no credential) or by the verified-resume re-assert, it becomes the tab's
+/// donor ([`mark_created_pane_native`]); a tab the caller did
+/// not create for the session (a zone-profile resume into the tab its zone
+/// holds) must not be noted. Works whether the session's record is open,
+/// closed or absent.
+///
+/// Each note also drops the notes whose tab has closed: the note of a tab
+/// that closed before its session's open landed is dropped by the next note
+/// (review r14 A1, r15 A7, r16 A6).
+#[tauri::command]
+pub fn terminal_session_note_created_pane(
+    store: tauri::State<'_, Arc<SessionLifecycleStore>>,
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    claude_session_id: String,
+    terminal_id: String,
+) -> Result<CommandResponse, String> {
+    note_created_pane(&store, &terminal_manager, &claude_session_id, &terminal_id)?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: None,
+    })
+}
+
+/// [`terminal_session_note_created_pane`]'s body, testable without
+/// `tauri::State`: refuse blank ids, drop the notes whose tab the manager no
+/// longer holds, then note this one.
+fn note_created_pane(
+    store: &SessionLifecycleStore,
+    terminal_manager: &TerminalManager,
+    claude_session_id: &str,
+    terminal_id: &str,
+) -> Result<(), String> {
+    validate_record_open_identity(claude_session_id, terminal_id)?;
+    store.retain_created_panes(|t| terminal_manager.get(t).is_some());
+    store.note_pane_created_for(claude_session_id, terminal_id);
+    Ok(())
 }
 
 /// Note that a restore left `claude_session_id` UNRESUMED because its
@@ -2825,6 +2900,14 @@ pub fn terminal_report_bridge_registration_failure(
 /// same `sessionId` (22 of 80 did), each with its own name; collapsing that is
 /// the caller's decision.
 ///
+/// Each row also carries `runnerManaged`: whether this runner owns the process
+/// (see [`runner_managed_pids`]). The Session Manager reads a live row with
+/// `runnerManaged: false` and no tab in the window as `Outside runner` — a
+/// per-session match that replaced a guess from the COUNT of unmanaged
+/// `claude` processes (plan
+/// `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`,
+/// Phase 1). It is computed from the SAME process-table snapshot the liveness
+/// re-check already takes, so it adds no third snapshot per poll.
 /// `data` is `{ sessions, unlistable, unreadableRecords }`. The two trailing
 /// lists name what the read could NOT see: `sessions/` dirs that exist and
 /// cannot be listed, and unreadable or unparseable records named for live pids
@@ -2856,9 +2939,15 @@ pub fn terminal_report_bridge_registration_failure(
 /// poller and the restore paths need liveness alone and omit the argument.
 #[tauri::command]
 pub async fn terminal_claude_session_list_live(
+    execution: tauri::State<'_, crate::commands::compartments::ExecutionCompartment>,
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     with_holders: Option<bool>,
 ) -> Result<CommandResponse, String> {
+    let ai_pids = execution
+        .ai_pid_tracker()
+        .lock()
+        .map_err(|e| format!("Failed to lock ai_pid_tracker: {e}"))?
+        .clone();
     let config_dirs = crate::terminal::transcript::find_claude_config_dirs();
     let terminal_manager: Arc<TerminalManager> = terminal_manager.inner().clone();
     // The holder census BEFORE the snapshot (as `tracking_health::compute`
@@ -2887,6 +2976,7 @@ pub async fn terminal_claude_session_list_live(
         &live_pids,
         &crate::session::claude_session_registry::may_host_claude(&snapshot),
     );
+    let managed = runner_managed_pids(&snapshot, std::process::id(), &ai_pids);
     let crate::session::claude_session_registry::LiveSessions {
         sessions,
         unlistable,
@@ -2921,9 +3011,10 @@ pub async fn terminal_claude_session_list_live(
         success: true,
         message: None,
         data: Some(live_sessions_payload(
-            &sessions,
+            sessions,
             &unlistable,
             &unreadable_records,
+            &managed,
         )),
     })
 }
@@ -2932,18 +3023,60 @@ pub async fn terminal_claude_session_list_live(
 /// its holding pane when one was attributed), plus what the read could not
 /// see (see that command's docs for why both travel).
 fn live_sessions_payload(
-    sessions: &[crate::session::live_holders::LiveSessionRow],
+    sessions: Vec<crate::session::live_holders::LiveSessionRow>,
     unlistable: &[crate::session::claude_activity::UnlistableSessionsDir],
     unreadable_records: &[crate::session::claude_session_registry::UnreadableRecord],
+    managed: &std::collections::HashSet<u32>,
 ) -> serde_json::Value {
+    let rows: Vec<LiveClaudeSessionRow> = sessions
+        .into_iter()
+        .map(|row| LiveClaudeSessionRow {
+            runner_managed: managed.contains(&row.session.pid),
+            row,
+        })
+        .collect();
     let unlistable: Vec<String> = unlistable.iter().map(ToString::to_string).collect();
     let unreadable_records: Vec<String> =
         unreadable_records.iter().map(ToString::to_string).collect();
     serde_json::json!({
-        "sessions": sessions,
+        "sessions": rows,
         "unlistable": unlistable,
         "unreadableRecords": unreadable_records,
     })
+}
+
+/// One `terminal_claude_session_list_live` row: the registry entry, flattened,
+/// plus whether this runner owns its process.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveClaudeSessionRow {
+    #[serde(flatten)]
+    row: crate::session::live_holders::LiveSessionRow,
+    runner_managed: bool,
+}
+
+/// The pids this runner owns: everything in its own process subtree (every PTY
+/// tab's shell and the `claude` it runs) plus the pids `ai_pid_tracker`
+/// records for headless AI sessions — the same set
+/// `transcript_find_external_processes` excludes as "managed".
+///
+/// The subtree comes from `snapshot`, so a process that outlived a crashed
+/// parent and was re-parented away from the runner reads as NOT managed, which
+/// is what it is.
+fn runner_managed_pids(
+    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+    runner_pid: u32,
+    ai_pids: &[u32],
+) -> std::collections::HashSet<u32> {
+    let mut managed: std::collections::HashSet<u32> =
+        crate::process_capture::process_tree::collect_descendants_from_snapshot(
+            runner_pid, snapshot,
+        )
+        .into_iter()
+        .map(|p| p.pid)
+        .collect();
+    managed.extend(ai_pids.iter().copied());
+    managed
 }
 
 /// Manually migrate a Claude terminal session to a different configured
@@ -3028,8 +3161,10 @@ pub(crate) struct SessionMigrationPlan {
 /// The refusals a migration answers before it touches anything: an unknown
 /// session, an unknown current account, a target that is not a configured
 /// `claude_config_dir`, no usable auto-picked target, or a target equal to the
-/// source. Side-effect free — the handoff is recorded by
-/// [`run_session_migration`].
+/// source. An auto-pick records its handoff as it picks
+/// (`pick_migration_target`); a refusal here withdraws it, and
+/// [`run_session_migration`] withdraws it on its own refusals. An explicit
+/// target is recorded only by [`run_session_migration`].
 pub(crate) fn plan_session_migration(
     store: &SessionLifecycleStore,
     claude_session_id: &str,
@@ -3038,6 +3173,10 @@ pub(crate) fn plan_session_migration(
     let record = store
         .get(claude_session_id)
         .ok_or_else(|| format!("unknown session: {claude_session_id}"))?;
+    // The record's own account. Which session the pane PROVABLY runs, and
+    // under which account, is resolved from the provider's live registry by
+    // [`run_session_migration`] (async — it takes a process look), which may
+    // correct both before anything is lifted or spawned.
     let src = record
         .config_dir
         .clone()
@@ -3056,7 +3195,14 @@ pub(crate) fn plan_session_migration(
             "no usable target account (every other account exhausted/cooled/unauthenticated)",
         )?,
     };
-    if dst == src {
+    if crate::terminal::account_migration::target_is_current_account(&dst, &src) {
+        // An auto-pick excludes `src` as a path (`pick_migration_target`), so
+        // this arm is reached by an explicit target; an auto-pick here would
+        // be a picker defect, and its recorded handoff is withdrawn all the
+        // same.
+        if !explicit_target {
+            crate::ai_provider::unrecord_handoff(&dst);
+        }
         return Err("target account equals the session's current account".to_string());
     }
     Ok(SessionMigrationPlan {
@@ -3091,11 +3237,86 @@ pub(crate) async fn run_session_migration(
 ) -> Result<CommandResponse, String> {
     let SessionMigrationPlan {
         record,
-        src,
+        src: planned_src,
         dst,
         explicit_target,
     } = plan;
-    let claude_session_id = record.claude_session_id.clone();
+    // Which session does the pane PROVABLY run, under which account? Resolved
+    // from the provider's live registry before anything is lifted or spawned
+    // (plan 2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions,
+    // Phase 3). The click NAMES a session id, so a pane provably running a
+    // different id is refused (naming both), and so is a session live — or
+    // possibly live — in another process; an identity that merely could not
+    // be established falls back to the record, since the click is the
+    // operator's own confirmation, and the response says so. Here rather than
+    // in [`plan_session_migration`] so both doors (the webview command and the
+    // invoke proxy) run it, and because it is async (a process look).
+    //
+    // An auto-picked `dst` is already in the handoff ledger
+    // (`pick_migration_target` records it): every refusal before the
+    // migration starts takes it back out, or the alternation would count a
+    // hop that never happened for `HANDOFF_WINDOW` (3 h).
+    let release_picked = |d: &str| {
+        if !explicit_target {
+            crate::ai_provider::unrecord_handoff(d);
+        }
+    };
+    let resolved = async {
+        let store = app
+            .try_state::<Arc<SessionLifecycleStore>>()
+            .ok_or("SessionLifecycleStore not managed")?
+            .inner()
+            .clone();
+        let subject = crate::terminal::account_migration::resolve_migration_subject(
+            app,
+            &store,
+            &record,
+            crate::terminal::migration_identity::MigrationTrigger::OperatorCommand,
+        )
+        .await
+        .map_err(|reason| format!("migration refused: {reason}"))?;
+        Ok::<_, String>((store, subject))
+    }
+    .await;
+    let (store, subject) = match resolved {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            release_picked(&dst);
+            return Err(e);
+        }
+    };
+    // The click is the confirmation: a `Rebound` correction is written now,
+    // before the migration re-reads the record by its id.
+    subject.commit_correction(&store);
+    let crate::terminal::account_migration::MigrationSubject {
+        record,
+        src_config_dir: src,
+        identity_note,
+        old_writer,
+        ..
+    } = subject;
+    // `dst` was planned against the record's account; the subject may name
+    // another one, so the same-account refusal is re-asked of the resolved
+    // `src` before anything is recorded.
+    if !crate::terminal::account_migration::target_is_current_account(&planned_src, &src) {
+        info!(
+            claude_session = %record.claude_session_id,
+            planned_src = %planned_src,
+            resolved_src = %src,
+            "migration: the provider registry names a different source account than the record"
+        );
+    }
+    // An auto-picked target that turns out to BE the resolved source (picked
+    // excluding the record's account, which the registry corrected) is
+    // re-picked excluding the resolved one; an explicit one is refused.
+    let dst = settle_migration_target(
+        dst,
+        explicit_target,
+        &src,
+        crate::terminal::account_migration::target_is_current_account,
+        crate::ai_provider::pick_migration_target,
+        crate::ai_provider::unrecord_handoff,
+    )?;
     // A picked target is already in the handoff ledger; an explicit one is not.
     if explicit_target {
         crate::ai_provider::record_handoff(&dst);
@@ -3107,7 +3328,7 @@ pub(crate) async fn run_session_migration(
     // (the new pane closed), unless the old pane is read to host no CLI — then
     // the new pane keeps the session.
     let outcome = crate::terminal::account_migration::migrate_session_off_runtime(
-        app, &record, &src, &dst, origin,
+        app, &record, &src, &dst, origin, old_writer,
     )
     .await
     .map_err(|e| {
@@ -3123,15 +3344,57 @@ pub(crate) async fn run_session_migration(
     Ok(CommandResponse {
         success: true,
         message: Some(format!(
-            "migrated session {claude_session_id} to {}",
-            outcome.to_config_dir
+            "migrated session {} to {} (identity {identity_note})",
+            record.claude_session_id, outcome.to_config_dir
         )),
         data: Some(serde_json::json!({
             "newTerminalId": outcome.new_terminal_id,
             "fromConfigDir": outcome.from_config_dir,
             "toConfigDir": outcome.to_config_dir,
+            "identity": identity_note,
         })),
     })
+}
+
+/// The migration's target once the source is RESOLVED (`src`, from the
+/// provider's registry), which may differ from the record's account the
+/// target was planned against ([`plan_session_migration`]).
+///
+/// A target that is not the resolved source stands. One that is: an explicit
+/// target is refused (the operator named the account the session already runs
+/// under); an auto-picked one — picked excluding the RECORD's account, and
+/// already in the handoff ledger — is withdrawn from the ledger (`unrecord`)
+/// and re-picked excluding the resolved source (`repick`, which records its
+/// own pick). A re-pick that finds nothing, or the resolved source again, is
+/// refused with its own pick withdrawn. On `Err` nothing of this call's is
+/// left in the ledger. Pure over its seams, for the test.
+fn settle_migration_target(
+    dst: String,
+    explicit_target: bool,
+    src: &str,
+    same_account: impl Fn(&str, &str) -> bool,
+    repick: impl FnOnce(&str) -> Option<String>,
+    mut unrecord: impl FnMut(&str),
+) -> Result<String, String> {
+    const SAME: &str = "target account equals the session's current account";
+    if !same_account(&dst, src) {
+        return Ok(dst);
+    }
+    if explicit_target {
+        return Err(SAME.to_string());
+    }
+    unrecord(&dst);
+    match repick(src) {
+        Some(d) if !same_account(&d, src) => Ok(d),
+        Some(d) => {
+            unrecord(&d);
+            Err(SAME.to_string())
+        }
+        None => Err(
+            "no usable target account (every other account exhausted/cooled/unauthenticated)"
+                .to_string(),
+        ),
+    }
 }
 
 /// Optional hint asking [`create_terminal_session_backend`] to durably record
@@ -3691,6 +3954,17 @@ pub(crate) fn create_terminal_session_backend(
                     .map(|s| s.inner().clone()),
                 "create_terminal_session_backend",
             );
+            // A transient `Undetermined` withheld this fresh row: re-read the
+            // tenant in the background and post the row once it decides, so the
+            // pane is not 404'd for its whole life (spaceship 2026-12-20).
+            if tenant.decided == Some(crate::session::NewSessionTenant::Undetermined) {
+                coord_wiring::spawn_tenant_redecision(
+                    session_registry,
+                    coord_id,
+                    Some(working_dir.clone()),
+                    "create_terminal_session_backend",
+                );
+            }
             info!(
                 terminal_id = %info.id,
                 coord_session = %coord_id,
@@ -3947,6 +4221,7 @@ async fn poll_and_record_session<F>(
                 gate_id: gate_id.clone(),
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
+                pane_native_terminal: None,
                 gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
@@ -4054,6 +4329,7 @@ pub(crate) fn pinned_session_record(
         gate_id,
         gate_consuming_device_id,
         gate_bound_boot_ms,
+        pane_native_terminal: None,
         gate_dispatched_at,
     }
 }
@@ -4096,6 +4372,69 @@ pub(crate) fn record_pinned_session_open(
     if gate.is_none() {
         adopt_restored_continuation(store, &claude_session_id);
     }
+}
+
+/// Mark `claude_session_id` the donor of `terminal_id` (`pane_native_terminal`)
+/// because the runner created that pane FOR it: the pane was spawned for this
+/// session, so the session's own spawn facts stand as the pane's. A `/clear`
+/// on the pane then inherits them, as it did when every record on a pane
+/// donated (review r12 A1).
+///
+/// `door` names the spawn path in the log. A refusal — the session's record is
+/// not open on that pane, e.g. a hook re-bound it elsewhere first — is logged,
+/// because it leaves a `/clear` there inheriting nothing from this session.
+pub(crate) fn mark_spawned_pane_native(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    terminal_id: &str,
+    door: &'static str,
+) -> bool {
+    let marked = store.mark_pane_native(claude_session_id, terminal_id);
+    if !marked {
+        warn!(
+            door,
+            claude_session = %claude_session_id,
+            terminal_id = %terminal_id,
+            "pane donor mark refused: the session's record is not open on the pane \
+             spawned for it, so a /clear there inherits nothing from it"
+        );
+    }
+    marked
+}
+
+/// The frontend's resume of an EXISTING session into a pane it created for
+/// that session: the boot restore's cold `claude --resume` and the
+/// Resume-in-new-tab action. Both TYPE the resume into a fresh shell, so no
+/// spawn argv names the id; each notes the new tab as created for the session
+/// before it types ([`terminal_session_note_created_pane`],
+/// [`SessionLifecycleStore::note_pane_created_for`]).
+///
+/// The note alone is not enough (review r14 A1): it says the tab was made for
+/// the session, not that the session runs there, and the resume can still
+/// fail. So this is called only where the session is reported running
+/// there by its SessionStart hook (the intended sender of a route that takes
+/// no credential: `POST /control/session-open`) or by the verified-resume
+/// re-assert (`terminal_session_record_open` with `verifiedResume: true`,
+/// which the webview sends only after the resume handshake verified; review
+/// r17 A4). Every other open of the session on
+/// the tab — the zone backstop, a capture bind — marks nothing, and nor does
+/// any open on another tab: a zone-profile resume into the tab its zone
+/// holds, a resume typed after a failed restore, a shell of the operator's own.
+///
+/// The note is consumed by the first mark it vouches for, and only while it
+/// still names the tab that mark was on.
+pub(crate) fn mark_created_pane_native(
+    store: &SessionLifecycleStore,
+    claude_session_id: &str,
+    terminal_id: &str,
+    door: &'static str,
+) -> bool {
+    let marked = store.pane_created_for(claude_session_id, terminal_id)
+        && mark_spawned_pane_native(store, claude_session_id, terminal_id, door);
+    if marked {
+        store.forget_pane_created_for(claude_session_id, terminal_id);
+    }
+    marked
 }
 
 /// The durable gate fields for a record written by THIS process (plan
@@ -4250,6 +4589,7 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
             terminal_session_list_open,
             terminal_session_list_history,
             terminal_session_mark_restore_pending,
+            terminal_session_note_created_pane,
             terminal_session_clear_restore_pending,
             terminal_session_rebind_terminal,
             terminal_session_sync_zone,
@@ -4619,6 +4959,94 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    /// A4 — the operator migration's target against the RESOLVED source. An
+    /// auto-picked target equal to it (the record said A, the registry says
+    /// B, and B was picked excluding A) is withdrawn from the handoff ledger
+    /// and re-picked excluding B; an explicit one is refused and nothing is
+    /// withdrawn (it was never recorded); a failed re-pick leaves nothing of
+    /// this call's in the ledger.
+    ///
+    /// Mutation checks: refusing instead of re-picking fails the first case;
+    /// dropping the `unrecord(&dst)` fails its ledger assertion; re-picking
+    /// excluding the original `dst` rather than `src` fails the `excluded`
+    /// assertion; skipping the second `unrecord` fails the last case.
+    #[test]
+    fn an_auto_picked_target_equal_to_the_resolved_source_is_re_picked() {
+        let same = |a: &str, b: &str| a == b;
+        // Not the source: stands, untouched.
+        let mut withdrawn = Vec::new();
+        assert_eq!(
+            settle_migration_target(
+                "C:/c".into(),
+                false,
+                "C:/b",
+                same,
+                |_| panic!("no re-pick"),
+                |d: &str| withdrawn.push(d.to_string()),
+            ),
+            Ok("C:/c".to_string())
+        );
+        assert!(withdrawn.is_empty());
+
+        // Auto-picked B == resolved B: withdrawn, re-picked excluding B.
+        let mut withdrawn = Vec::new();
+        let mut excluded = None;
+        assert_eq!(
+            settle_migration_target(
+                "C:/b".into(),
+                false,
+                "C:/b",
+                same,
+                |src: &str| {
+                    excluded = Some(src.to_string());
+                    Some("C:/c".to_string())
+                },
+                |d: &str| withdrawn.push(d.to_string()),
+            ),
+            Ok("C:/c".to_string())
+        );
+        assert_eq!(withdrawn, vec!["C:/b".to_string()]);
+        assert_eq!(excluded.as_deref(), Some("C:/b"));
+
+        // Explicit B == resolved B: refused, nothing withdrawn.
+        let mut withdrawn = Vec::new();
+        assert!(settle_migration_target(
+            "C:/b".into(),
+            true,
+            "C:/b",
+            same,
+            |_| panic!("no re-pick"),
+            |d: &str| withdrawn.push(d.to_string()),
+        )
+        .is_err());
+        assert!(withdrawn.is_empty());
+
+        // The re-pick finds nothing, or the source again: refused, and every
+        // pick of this call withdrawn.
+        let mut withdrawn = Vec::new();
+        assert!(settle_migration_target(
+            "C:/b".into(),
+            false,
+            "C:/b",
+            same,
+            |_| None,
+            |d: &str| withdrawn.push(d.to_string()),
+        )
+        .is_err());
+        assert_eq!(withdrawn, vec!["C:/b".to_string()]);
+        let mut withdrawn = Vec::new();
+        assert!(settle_migration_target(
+            "C:/b".into(),
+            false,
+            "C:/b",
+            same,
+            |_| Some("C:/b".to_string()),
+            |d: &str| withdrawn.push(d.to_string()),
+        )
+        .is_err());
+        assert_eq!(withdrawn, vec!["C:/b".to_string(), "C:/b".to_string()]);
+    }
+
     /// The live-session payload carries what the read could not see beside
     /// the rows — the keys `fetchLiveClaudeSessionRead`
     /// (`src/components/terminal/liveClaudeSessions.ts`) reads to tell a
@@ -4631,7 +5059,7 @@ mod tests {
         use crate::session::claude_session_registry::LiveClaudeSession;
         use crate::session::past_sessions::PastSessionAccount;
 
-        let complete = live_sessions_payload(&[], &[], &[]);
+        let complete = live_sessions_payload(Vec::new(), &[], &[], &Default::default());
         assert_eq!(
             complete,
             serde_json::json!({ "sessions": [], "unlistable": [], "unreadableRecords": [] })
@@ -4659,7 +5087,7 @@ mod tests {
         };
         let rows = crate::session::live_holders::without_holding_panes(vec![row]);
         let partial = live_sessions_payload(
-            &rows,
+            rows,
             &[UnlistableSessionsDir {
                 sessions_dir: std::path::PathBuf::from("/h/.claude-a/sessions"),
                 error: "Permission denied".to_string(),
@@ -4668,8 +5096,10 @@ mod tests {
                 path: std::path::PathBuf::from("/h/.claude/sessions/7.json"),
                 error: "does not parse".to_string(),
             }],
+            &Default::default(),
         );
         assert_eq!(partial["sessions"][0]["sessionId"], "9b40e22d");
+        assert_eq!(partial["sessions"][0]["runnerManaged"], false);
         assert_eq!(
             partial["unlistable"],
             serde_json::json!(["/h/.claude-a/sessions (Permission denied)"])
@@ -5005,6 +5435,42 @@ mod tests {
         assert!(gone.awaiting_account_since.is_some());
     }
 
+    /// Review r15 A2: each created-pane note first drops the notes whose tab
+    /// the manager no longer holds. Noting (a, live-1), (b, gone-1), then
+    /// (c, live-2) leaves a's and c's notes and drops b's.
+    ///
+    /// Mutation checks: flipping the predicate to `is_none()` drops a's and
+    /// keeps b's; deleting the retain keeps b's.
+    #[test]
+    fn a_created_pane_note_drops_the_notes_whose_tab_has_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let tm = TerminalManager::new();
+        // The fixtures are DEAD on purpose (`make_test_session` builds them
+        // dead): the retain asks only whether the manager still HOLDS the tab,
+        // and a dead fixture's drop closes nothing.
+        for id in ["live-1", "live-2"] {
+            tm.insert_for_test(
+                id,
+                Arc::new(crate::terminal::session::tests::make_test_session(
+                    Arc::new(std::sync::Mutex::new(Vec::new())),
+                )),
+            );
+        }
+
+        note_created_pane(&store, &tm, "a", "live-1").unwrap();
+        note_created_pane(&store, &tm, "b", "gone-1").unwrap();
+        note_created_pane(&store, &tm, "c", "live-2").unwrap();
+
+        assert!(store.pane_created_for("a", "live-1"));
+        assert!(!store.pane_created_for("b", "gone-1"), "its tab closed");
+        assert!(store.pane_created_for("c", "live-2"));
+        assert!(
+            note_created_pane(&store, &tm, " ", "live-1").is_err(),
+            "a blank id is refused"
+        );
+    }
+
     /// Phase 6 of plan `2026-10-28-force-exited-runner-restore-set-follow-ups`,
     /// at the command layer: the close reads the REAL manager's latch. A
     /// `pty-exit` before `close_all` closes its row; once `close_all` has run, a
@@ -5115,6 +5581,7 @@ mod tests {
             gate_id: None,
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
+            pane_native_terminal: None,
             gate_dispatched_at: None,
         }
     }
@@ -5954,6 +6421,90 @@ mod tests {
             None,
             "a whitespace config_dir must normalize to None, not persist as a blank"
         );
+    }
+
+    /// `runnerManaged` is the per-session discriminant the Session Manager's
+    /// `Outside runner` location reads, so both halves of the managed set must
+    /// count: the runner's own process subtree (a PTY tab's shell → `claude`)
+    /// and the headless pids `ai_pid_tracker` records. A process outside both
+    /// — an operator's `claude` in another terminal — is NOT managed.
+    #[test]
+    fn runner_managed_pids_covers_subtree_and_ai_tracker_only() {
+        let mut snapshot = crate::process_capture::process_tree::ProcessSnapshot::default();
+        // runner 100 → shell 200 → claude 300; unrelated shell 900 → claude 901.
+        snapshot.parent_map.insert(100, vec![200]);
+        snapshot.parent_map.insert(200, vec![300]);
+        snapshot.parent_map.insert(900, vec![901]);
+        let managed = super::runner_managed_pids(&snapshot, 100, &[555]);
+        assert!(managed.contains(&200));
+        assert!(
+            managed.contains(&300),
+            "a claude in a PTY tab is runner-managed"
+        );
+        assert!(
+            managed.contains(&555),
+            "an ai_pid_tracker pid is runner-managed"
+        );
+        assert!(
+            !managed.contains(&901),
+            "a claude outside the runner is not managed"
+        );
+        assert!(
+            !managed.contains(&100),
+            "the runner itself is not a session"
+        );
+    }
+
+    /// The row is the registry entry FLATTENED plus `runnerManaged`, so every
+    /// existing consumer of the listing (`sessionId`, `pid`, `status`, …)
+    /// reads the same keys it did before the field was added.
+    #[test]
+    fn live_session_row_serializes_flat_with_runner_managed() {
+        let row = super::LiveClaudeSessionRow {
+            row: crate::session::live_holders::LiveSessionRow {
+                session: crate::session::claude_session_registry::LiveClaudeSession {
+                    session_id: "s-1".to_string(),
+                    name: "n".to_string(),
+                    name_source: None,
+                    pid: 42,
+                    account: crate::session::past_sessions::PastSessionAccount {
+                        label: "gmail".to_string(),
+                        wrapper: "clg".to_string(),
+                    },
+                    working_dir: "/w".to_string(),
+                    status: "busy".to_string(),
+                    kind: "interactive".to_string(),
+                    started_at: 1,
+                    updated_at: 2,
+                    resume_command: Some("cd '/w' && clg --resume s-1".to_string()),
+                    status_updated_at: None,
+                    proc_start: None,
+                    entrypoint: None,
+                    tmux: None,
+                },
+                terminal_id: None,
+                page_id: None,
+            },
+            runner_managed: false,
+        };
+        let v = serde_json::to_value(&row).expect("serialize");
+        assert_eq!(v["sessionId"], "s-1");
+        assert_eq!(v["pid"], 42);
+        assert_eq!(v["status"], "busy");
+        assert_eq!(v["runnerManaged"], false);
+        assert!(v.get("terminalId").is_none(), "an unknown pane is omitted");
+
+        // With a holding pane, its keys sit at the top level beside
+        // `runnerManaged` — the two flattens compose.
+        let mut row = row;
+        row.row.terminal_id = Some("pane-1".to_string());
+        row.row.page_id = Some("page-1".to_string());
+        row.runner_managed = true;
+        let v = serde_json::to_value(&row).expect("serialize");
+        assert_eq!(v["sessionId"], "s-1");
+        assert_eq!(v["terminalId"], "pane-1");
+        assert_eq!(v["pageId"], "page-1");
+        assert_eq!(v["runnerManaged"], true);
     }
 
     // ---------------------------------------------------------------------

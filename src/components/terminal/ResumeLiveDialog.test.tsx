@@ -38,6 +38,7 @@ function row(over: Partial<LiveClaudeSession> = {}): LiveClaudeSession {
     kind: "interactive",
     startedAt: 1,
     updatedAt: 2,
+    runnerManaged: false,
     resumeCommand: null,
     ...over,
   };

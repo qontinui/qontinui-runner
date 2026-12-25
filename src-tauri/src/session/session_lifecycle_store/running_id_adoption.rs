@@ -63,7 +63,6 @@ impl SessionLifecycleStore {
         rec: TerminalSessionRecord,
         guard: Option<&AdoptionGuard>,
     ) -> OpenConfirmed {
-        let rec = normalize_open_record(rec);
         let id = rec.claude_session_id.clone();
         let terminal_id = rec.terminal_id.clone();
         let (merged, superseded) = {
@@ -83,9 +82,28 @@ impl SessionLifecycleStore {
                 if ranked != guard.ranked_open_id || target_terminal != guard.target_open_terminal {
                     return OpenConfirmed::Stale;
                 }
+                // Moving the id's open row off another pane is an eviction of
+                // that pane's record, and a live set can miss a pane: the same
+                // test every other move off a gone pane passes
+                // ([`evictable_dead_occupant`]: never a worker's record, never
+                // one this process bound). A held row (blank terminal) is not
+                // on another pane.
+                if let Some(row) = m.get(&id).filter(|r| {
+                    r.state == "open"
+                        && !r.terminal_id.trim().is_empty()
+                        && r.terminal_id != terminal_id
+                }) {
+                    let bound = self.bound_by_this_process(&id);
+                    if !evictable_dead_occupant(row, Some(row.terminal_id.as_str()), bound) {
+                        return OpenConfirmed::Stale;
+                    }
+                }
             }
             let now = Utc::now().timestamp_millis();
-            let (_, superseded) = record_open_into_map(&mut m, rec);
+            // `open_locked` normalizes `rec`; the bind is the INCOMING
+            // terminal, as in `record_open`.
+            let (_, superseded) = Self::open_locked(&mut m, rec, now, PaneInherit::FromPane);
+            self.note_bound(&id, &terminal_id);
             let merged = match m.get_mut(&id) {
                 Some(entry) => {
                     if entry.confirmed_at.is_none() {
@@ -94,7 +112,7 @@ impl SessionLifecycleStore {
                     entry.last_session_start_at = Some(now);
                     entry.clone()
                 }
-                // record_open_into_map inserts the row it merges.
+                // `open_locked` inserts the row it merges.
                 None => return OpenConfirmed::Unavailable,
             };
             {
@@ -103,11 +121,10 @@ impl SessionLifecycleStore {
                 let seq = hooks.0;
                 hooks.1.insert(id.clone(), seq);
             }
-            self.persist_open(m, &merged, &superseded);
+            self.persist(m, &open_deltas(&merged, &superseded));
             (merged, superseded)
         };
-        self.snapshot_change(std::iter::once(merged.clone()).chain(superseded));
-        self.mirror_restore_record(&merged);
+        self.finish_open(merged.clone(), superseded);
         OpenConfirmed::Written(Box::new(merged))
     }
 
@@ -194,6 +211,7 @@ mod tests {
             gate_bound_boot_ms: None,
             gate_dispatched_at: None,
             resume_flags: None,
+            pane_native_terminal: None,
         }
     }
 
@@ -282,7 +300,7 @@ mod tests {
         let (_d, store) = open_store();
         store.record_open(rec("rk-a", "term-1", true));
         // A second CONFIRMED `record_open` on the terminal would retire rk-a as
-        // a superseded sibling (`record_open_into_map`), so rk-b is recorded
+        // a superseded sibling (`SessionLifecycleStore::open_locked`), so rk-b is recorded
         // unconfirmed and confirmed afterwards, which runs no supersede scan:
         // the shape a typed `claude --resume` produces beside the pane's row.
         store.record_open(rec("rk-b", "term-1", false));

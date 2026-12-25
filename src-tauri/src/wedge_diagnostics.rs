@@ -311,7 +311,7 @@ pub const BLOCKING_POOL_DEFAULT_CAPACITY: usize = 512;
 ///   `spawn_blocking` body is most likely to reach for.
 ///
 /// `clippy::let_underscore_must_use` would catch the second one, but it is a
-/// `restriction`-group lint and this crate's `[lints.clippy]` policy keeps
+/// `restriction`-group lint and the workspace `[workspace.lints.clippy]` policy keeps
 /// `restriction` off; switching it on crate-wide would fire on the hundreds of
 /// deliberate `let _ = tx.send(..)` / `let _ = f.write_all(..)` discards that
 /// have nothing to do with this guard. So the real enforcement is the source

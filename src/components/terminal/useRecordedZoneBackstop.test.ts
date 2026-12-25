@@ -88,6 +88,22 @@ describe("useRecordedZoneBackstop", () => {
     expect(recorded()).toEqual([["sess-b", 1]]);
   });
 
+  it("a re-record never claims a verified resume (review r15 A5)", () => {
+    // `verifiedResume` is the verified-resume re-assert's proof that the
+    // session runs in the tab; the backstop re-records from a placement it
+    // observed and proves nothing about what runs there.
+    const ledger: RecordedZoneLedger = new Map([
+      ["sess-a", 2],
+      ["sess-b", 3],
+    ]);
+    mount(ledger)({ workMode: "grid", assignments: { 0: "a", 1: "b" } });
+    const payloads = invoke.mock.calls
+      .filter((call) => call[0] === "terminal_session_record_open")
+      .map((call) => call[1] as Record<string, unknown>);
+    expect(payloads.length).toBeGreaterThan(0);
+    for (const payload of payloads) expect(payload).not.toHaveProperty("verifiedResume");
+  });
+
   it("tmux mode: nothing is re-recorded, whatever the one viewport holds", () => {
     const ledger: RecordedZoneLedger = new Map([
       ["sess-a", 0],

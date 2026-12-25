@@ -358,6 +358,13 @@ case "$tao_patch_dir" in
     vendor/tao-?*) pass_note "real repo: HEAD's root Cargo.toml patches tao from $tao_patch_dir" ;;
     *) fail_note "real repo: no \`tao = { path = \"vendor/tao-...\" }\` [patch.crates-io] line in HEAD's root Cargo.toml" ;;
 esac
+# The vendored portable-pty directory carries its version too: same treatment.
+pty_patch_dir="$(git -C "$REPO_ROOT" show HEAD:Cargo.toml 2>/dev/null \
+    | sed -n 's|^portable-pty = { path = "\(vendor/portable-pty-[^"]*\)" }.*|\1|p' | head -n 1)"
+case "$pty_patch_dir" in
+    vendor/portable-pty-?*) pass_note "real repo: HEAD's root Cargo.toml patches portable-pty from $pty_patch_dir" ;;
+    *) fail_note "real repo: no \`portable-pty = { path = \"vendor/portable-pty-...\" }\` [patch.crates-io] line in HEAD's root Cargo.toml" ;;
+esac
 for want in \
     examples/demo-workflows/setup_calculator.py \
     specs/pages \
@@ -368,7 +375,10 @@ for want in \
     crates/spec-check \
     crates/runner-stats \
     crates/runner-win32 \
+    crates/pty-holder \
+    crates/session-lifecycle \
     "$tao_patch_dir" \
+    "$pty_patch_dir" \
     src/components/app/tab-types.ts \
     src/components/app/useAppNavigation.ts \
     Cargo.toml \

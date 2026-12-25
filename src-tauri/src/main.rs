@@ -3739,6 +3739,20 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // `useSessionPrs.ts` was deleted when this dropdown subsumed it)
             // and has been deleted rather than deprecated.
             commands::session_info::session_info_get,
+            // Plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search
+            // Phase 4: the Session Manager's query facts — one batched info
+            // listing (the Tauri twin of `GET /control/sessions/info`), the
+            // transcript full-text search behind `text:`, and coord's PR CI
+            // state behind `is:closable`.
+            commands::session_info_list::session_info_list,
+            commands::transcript_search::transcript_search,
+            commands::pr_ci_state::coord_pr_ci_states,
+            // Plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search
+            // Phase 3: the Session Manager's Close (through graceful_exit only).
+            // Move to page is `commands::terminal::terminal_set_page`.
+            commands::session_close::terminal_graceful_close,
+            commands::session_org::session_org_get,
+            commands::session_org::session_org_apply,
             // Plan 2026-05-22-coord-native-session-coordination §D12 / Phase 4 —
             // active tenant resolver for the frontend TenantContext.
             commands::tenant::get_active_tenant,
@@ -3871,6 +3885,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_holder_sweep_settled,
             commands::terminal::terminal_holder_sweep_status,
             commands::terminal::terminal_session_mark_restore_pending,
+            commands::terminal::terminal_session_note_created_pane,
             commands::terminal::terminal_session_mark_awaiting_account,
             commands::terminal::claude_default_config_home,
             commands::terminal::terminal_session_record_close,
@@ -4459,6 +4474,36 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 app.manage(pane_store);
 
+                // Session Manager organization store (plan
+                // 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search,
+                // Phase 2) — scoped beside the pane store. An open failure is
+                // NOT papered over with an empty temp-dir store: an unmanaged
+                // store answers 503 on HTTP and errors in the Tauri command,
+                // which the frontend renders as Unknown.
+                let session_org_path =
+                    instance::scope_path(&qontinui_runner_lib::ambient::runner_dir_or_cwd())
+                        .join(session::session_org_store::STORE_FILE_NAME);
+                match session::session_org_store::SessionOrgStore::open(&session_org_path) {
+                    Ok(store) => {
+                        let emitter = app.handle().clone();
+                        store.set_notifier(Box::new(move |snapshot| {
+                            if let Err(e) = tauri::Emitter::emit(
+                                &emitter,
+                                session::session_org_store::SESSION_ORG_CHANGED_EVENT,
+                                snapshot,
+                            ) {
+                                tracing::warn!(error = %e, "session_org: change event emit failed");
+                            }
+                        }));
+                        app.manage(std::sync::Arc::new(store));
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        path = %session_org_path.display(),
+                        "session_org: store open failed — organization is Unknown this run"
+                    ),
+                }
+
                 // Phase 1 (pop-out terminal windows) — persisted window↔session
                 // ownership + the runner's own window registry. Co-located with
                 // — and scoped identically to — the pane store above, same
@@ -4761,6 +4806,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             Some(r) => r.forward_finish_change(rec),
                             None => FinishSync::LocalOnly(LocalOnlyReason::NoForwarder),
                         };
+                        // A finished continuation releases its anchor slot
+                        // without exiting, so replay what was deferred against
+                        // it. Detached: the store holds `finish_forward` here.
+                        let (terminal_id, finished_at) = (rec.terminal_id.clone(), rec.finished_at);
+                        tauri::async_runtime::spawn(async move {
+                            agent_runtime::notify_continuation_holder_finished(
+                                &terminal_id,
+                                finished_at,
+                            );
+                        });
                         // Unfinished-resume phase 2: a mark for a session no
                         // runner plane has a coord row for used to stay
                         // local-only forever. Bind it through phase 1's binder
@@ -5612,7 +5667,16 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                         poll_lifecycle_store
                                             .clear_restore_pending(&rec.claude_session_id);
                                     }
-                                    poll_lifecycle_store.touch(&rec.claude_session_id);
+                                    // Touches `last_seen_at`; only a match on
+                                    // the record's OWN terminal id also marks
+                                    // it bound by this process, which a
+                                    // dead-pane eviction respects — a
+                                    // `(page_id, title, working_dir)` fallback
+                                    // match is another tab sharing its triple.
+                                    poll_lifecycle_store.note_poll_keep_alive(
+                                        &rec.claude_session_id,
+                                        terminal_match,
+                                    );
                                     // The one liveness writer for the
                                     // `launch-failed` close rule (D3
                                     // condition 3): in memory, beside the
@@ -5747,6 +5811,15 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // store / cmdline / snapshot op inside swallows its own
                         // errors, so a failure degrades to "bound nothing this
                         // tick", never a panic that would break the liveness loop.
+                        // ONE read of every account's `sessions/*.json` per
+                        // tick, on the blocking pool, shared by the bind pass,
+                        // the title / re-bind pass and the duplicate-host
+                        // detector below (plan 2026-10-21-account-migration-…,
+                        // review fix 8). An incomplete read is "no evidence"
+                        // to every consumer, never "no rows". (The coord
+                        // re-key and identity repair read `provider_rows`
+                        // below, their own per-anchor read.)
+                        let tick_registry = session::reconcile::read_registry_off_runtime().await;
                         // The tick's live PTYs, projected once for the bind
                         // pass, the provider-registry read and the title pass.
                         // Each pass resolves the claude anchor from the
@@ -5765,15 +5838,19 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // it stood BEFORE this evidence was read, and writes only
                         // while a record still matches that read.
                         //
-                        // The terminal manager is re-read AFTER the store, so a
-                        // record the snapshot puts on a pane absent from that
-                        // read is on a pane that is really gone: the re-key may
-                        // evict it (a resumed pane over a dead pane's record).
+                        // The live set (open, in-flight and boot-sweep holder
+                        // panes; `None` while the sweep's census is out) is read
+                        // AFTER the store, so a pane live at the store read is
+                        // in it. A record on a pane absent from it MAY be on a
+                        // gone pane: the re-key may evict it (a resumed pane over
+                        // a dead pane's record), and the store admits that only
+                        // for a non-worker record this process never bound or
+                        // matched by id (a prior-boot leftover).
                         let pre_evidence =
                             session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                                 &poll_lifecycle_store,
                             )
-                            .with_live_terminals(poll_tm.list().into_iter().map(|i| i.id));
+                            .with_live_terminal_set(poll_tm.rebind_live_terminal_ids());
                         let provider_rows =
                             session::reconcile::compute_provider_rows(&live_ptys, &look).await;
                         let actions = if needs_reconcile {
@@ -5781,6 +5858,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                 &poll_lifecycle_store,
                                 &live_ptys,
                                 &look,
+                                &tick_registry,
                                 "periodic",
                             )
                             .await;
@@ -5815,16 +5893,43 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // and confirmed — which is exactly the state a session
                         // gets renamed in. Gating this on it would mean it never
                         // ran. Reuses this tick's `snap`; fail-open.
-                        session::reconcile::refresh_titles_pass(
+                        //
+                        // The same unguarded pass re-binds a CONFIRMED record
+                        // whose pane's VALID provider-registry row names a
+                        // different session (in-pane /clear, or a rung-3
+                        // mis-bind) — plan 2026-10-21-account-migration-…
+                        // Phase 4. Its binds reach the tab like the bind pass's.
+                        // It is the ONE owner of a confirmed record whose pane
+                        // runs another id: it opens a fresh record once the new
+                        // id's transcript exists, and the identity repair below
+                        // re-keys only UNCONFIRMED records (a confirmed one in
+                        // `pre_evidence` is skipped, and the store refuses one
+                        // confirmed since), so the two never act on one record.
+                        //
+                        // The same live set lets the re-bind evict a successor
+                        // id's prior-boot record left open on a gone pane (an
+                        // operator `/resume` in a confirmed pane after a
+                        // restart). Read inside the pass, AFTER its store read —
+                        // not `pre_evidence`'s set, which predates it — so a pane
+                        // live at that read is in it. The store's own rule
+                        // (`evictable_dead_occupant`) is what keeps a pane the
+                        // set cannot name from being evicted.
+                        let titles_tm = poll_tm.clone();
+                        let titles_outcome = session::reconcile::refresh_titles_pass(
                             &poll_lifecycle_store,
                             &live_ptys,
                             &look,
-                        );
+                            &tick_registry,
+                            move || titles_tm.rebind_live_terminal_ids(),
+                        )
+                        .await;
+                        emit_session_bound(&poll_app_handle, &titles_outcome.rebinds);
 
                         // Identity repair (plan 2026-11-16-boot-reconcile-
                         // reverts-…, D2): write each open record's config_dir
-                        // from its own pane's valid provider row, and re-key a
-                        // record whose pane's row names another session (plan
+                        // from its own pane's valid provider row, and re-key an
+                        // UNCONFIRMED record whose pane's row names another
+                        // session (plan
                         // 2026-11-27-coord-message-to-cross-account-pane-…). Outside the
                         // `needs_reconcile` guard for the title pass's reason —
                         // a CONFIRMED row is exactly the one the bind pass leaves
@@ -5849,6 +5954,20 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         emit_session_bound_payloads(
                             &poll_app_handle,
                             session::reconcile::identity_repair::repair_bound_payloads(&repairs),
+                        );
+
+                        // Duplicate-host report (same plan, Phase 5): a session
+                        // id held by two VALID interactive processes is a forked
+                        // conversation. Report-only — one warn + one coord
+                        // finding per new occurrence; never closes anything.
+                        // Unguarded for the same reason as the titles pass, and
+                        // reuses this tick's `look` (an unknown table is
+                        // UNKNOWN, never "no duplicates").
+                        session::duplicate_hosts::run_duplicate_hosts_pass(
+                            &poll_lifecycle_store,
+                            &live_ptys,
+                            &look,
+                            &tick_registry,
                         );
 
                         // Resume adoption (plan 2026-11-27-in-tab-resume-leaves-
@@ -5914,7 +6033,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         session::reconcile::identity_repair::PreEvidenceSnapshot::take(
                             &reconcile_lifecycle_store,
                         )
-                        .with_live_terminals(reconcile_tm.list().into_iter().map(|i| i.id));
+                        .with_live_terminal_set(reconcile_tm.rebind_live_terminal_ids());
                     let boot_roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
                     let boot_look =
                         crate::terminal::graceful_exit::PaneLook::take(&boot_roots).await;

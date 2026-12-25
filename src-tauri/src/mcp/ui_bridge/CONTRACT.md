@@ -237,12 +237,12 @@ the `effect` half so it cannot silently regress again:
   `/control/components` body for the fixture components listed in its
   `FIXTURE_SOURCES` by running the real `serializeComponent` over their real
   annotations, and fails when it drifts from
-  `src-tauri/tests/fixtures/control-components-effect.json`
+  `crates/runner-repo-tests/tests/fixtures/control-components-effect.json`
   (`node scripts/capture-component-effect-fixture.cjs --update` regenerates).
   Phase 2 added `zone-profile-picker` beside `settings-panel` so that
   `destructive` — the value the annotation exists for — crosses the seam in a
   committed artifact too; before that, only `read` and `write` ever had.
-- `src-tauri/tests/component_effect_fixture.rs` deserializes that captured
+- `crates/runner-repo-tests/tests/component_effect_fixture.rs` deserializes that captured
   body into `Vec<qontinui_types::ui_bridge::UIBridgeComponent>` and asserts
   every annotated effect survives, that all three `IrEffect` variants are
   represented, and that an action with the `effect` key REMOVED still

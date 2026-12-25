@@ -12,6 +12,8 @@
  */
 
 import { describe, it, expect, vi } from "vitest";
+import { readdirSync, readFileSync, statSync } from "fs";
+import { join, relative } from "path";
 import {
   buildSessionCloseArgs,
   buildSessionOpenArgs,
@@ -591,5 +593,54 @@ describe("describeRecordOpenOutcome (written vs bound)", () => {
       expect(line).not.toContain("PROVISIONAL");
       expect(line).not.toContain("BOUND");
     }
+  });
+});
+
+/**
+ * Review r15 A5, r16 A1: `verifiedResume` is the verified-resume re-assert's
+ * report that the session runs in the tab, so no other invoke site of
+ * `terminal_session_record_open` may send it — not the capture bind
+ * (`TerminalPage`'s `recordSessionOpen`, which spreads its args into the
+ * invoke), not the zone backstop. A profile resume reaches it only through
+ * `runVerifiedResume`, onto a tab it never notes itself, so its send marks
+ * only a tab another path already noted for that session (e.g. a failed
+ * restore's tab that the zone profile reuses) (review r17 A2, r18 A3). Scanned over every non-test source file under `src/`: the
+ * key is declared once, in `sessionRecordArgs.ts`, and sent once, from
+ * `runVerifiedResume`.
+ *
+ * Mutation check: adding `verifiedResume` to any other payload fails it.
+ */
+describe("verifiedResume has exactly one sender", () => {
+  it("only sessionRecordArgs.ts declares it and only runVerifiedResume sends it", () => {
+    const srcRoot = join(__dirname, "..", "..");
+    const hits: Record<string, number> = {};
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) {
+          if (name !== "node_modules") walk(path);
+        } else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name)) {
+          const count = readFileSync(path, "utf8").split("verifiedResume").length - 1;
+          if (count > 0) hits[relative(srcRoot, path).replace(/\\/g, "/")] = count;
+        }
+      }
+    };
+    walk(srcRoot);
+    expect(hits).toEqual({
+      "components/terminal/sessionRecordArgs.ts": 1,
+      "components/terminal/useTerminalInitialization.ts": 1,
+    });
+    const source = readFileSync(
+      join(srcRoot, "components/terminal/useTerminalInitialization.ts"),
+      "utf8",
+    );
+    const sender = source.indexOf("verifiedResume: true");
+    const fn = source.lastIndexOf("export async function runVerifiedResume(", sender);
+    // The window ends at runVerifiedResume's own closing brace (CRLF-tolerant).
+    const rel = source.slice(fn).search(/\n\}\r?\n/);
+    const end = rel < 0 ? source.length : fn + rel;
+    expect(fn).toBeGreaterThan(0);
+    expect(sender).toBeGreaterThan(fn);
+    expect(sender).toBeLessThan(end);
   });
 });

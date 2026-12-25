@@ -72,6 +72,7 @@ pub mod coord_transport_rung; // WHICH transport rung carried a coord call — t
 pub mod create; // Remote-CREATE grants: the `create_request` directive arm + device-bound catch-up poll — the attach twin, so the target verifies a create grant itself instead of trusting the relay (plan 2026-09-11-headless-runner-parity-from-a-headed-runner, Phase 3b)
 #[cfg(test)]
 pub(crate) mod drain_probe; // Loopback coord that fails a test when a response body is left unread (lifecycle plan Phase 85)
+pub mod duplicate_hosts; // Report a session live in two processes from the provider registry, report-only (plan 2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions, Phase 5)
 pub mod handoff;
 pub mod identity_stamp; // Reports every session id this machine can resolve (account root + names, live or ended) to coord's POST /coord/session-identity/:device_id (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
 pub mod in_flight; // The ONE session-scope in-flight registry — migration, resume door and respawn receiver; held by the lifecycle poll (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
@@ -101,6 +102,7 @@ pub mod served_residue; // The served-corpus residue rule the custody probe appl
 pub mod session_id; // The ONE Rust answer to "is this a usable provider session id?" — mirrors the frontend isValidSessionId (plan 2026-08-23-single-source-derived-facts, item 1 step 1)
 pub mod session_ledger; // Rebuild-safe, DISK-persisted open-session ledger — the post-rebuild "what did not come back" report (plan 2026-08-22-wip-custody, Phase 4)
 pub mod session_lifecycle_store;
+pub mod session_org_store; // Operator-defined Session Manager organization (groups, pins, tags, recently closed, saved views) — plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search, Phase 2
 pub mod session_transcript_tailer; // Interactive-pane Claude Code transcript -> coord transcript stream (plan 2026-08-26-claude-code-session-repository-in-qontinui-web, Phase 2)
 pub mod shutdown_marker;
 pub mod snapshot_history;
@@ -885,8 +887,10 @@ pub enum NewSessionTenant {
     /// stamped, never the default — but it is NOT a standing answer, so the AI
     /// registrar does not record it: a later reader (the session's federation
     /// at spawn) asks again. A TERMINAL's registry intent is different: the
-    /// create door stamps it (no tenant) onto the pane's coord row for that
-    /// row's life, and nothing re-decides it later (a resume of the same row
+    /// create door stamps it (no tenant) onto the pane's coord row, and a FRESH
+    /// create's row is then re-decided in the background
+    /// (`commands::terminal::coord_wiring::spawn_tenant_redecision`), which
+    /// posts the withheld row once a tenant reads (a resume of the same row
     /// keeps it tenant-less while the decision stays undetermined).
     Undetermined,
 }
@@ -1716,6 +1720,88 @@ impl SessionRegistry {
             .expect("session registry poisoned")
             .insert(id, record);
         Ok(id)
+    }
+
+    /// Post the coord row a terminal create WITHHELD because its tenant was
+    /// [`NewSessionTenant::Undetermined`], now that a later read decided it.
+    ///
+    /// A create whose tenant decision missed its budget registers locally with
+    /// no tenant and sends a `started` row carrying an explicit null tenant,
+    /// which coord refuses — so the pane has no `coord.sessions` row, and every
+    /// heartbeat, output chunk and close it emits for its life is answered
+    /// `404 session_not_found` (one gate-continuation pane on spaceship,
+    /// 2026-12-20; coord finding
+    /// `fa18d14c-7fdf-440c-be65-cfa2a4b773fa`). This stamps `tenant` on the live
+    /// record and records a fresh `started` row of the shape
+    /// [`Self::write_external_started`] writes, under the SAME id, so the drain
+    /// creates the row coord never had and the pane's later rows land on it.
+    ///
+    /// Returns `Ok(false)`, writing nothing, when the session is unknown,
+    /// closed, or already carries a tenant: a stamped tenant was decided by a
+    /// create or a caller, and only the withheld shape is ever re-posted.
+    pub fn post_withheld_row_with_tenant(
+        &self,
+        id: Uuid,
+        tenant: Uuid,
+    ) -> Result<bool, SessionError> {
+        let payload = {
+            let mut sessions = self.sessions.lock().expect("session registry poisoned");
+            let Some(rec) = sessions.get_mut(&id) else {
+                return Ok(false);
+            };
+            if matches!(rec.state, SessionState::Closed) || rec.intent.tenant_id.is_some() {
+                return Ok(false);
+            }
+            rec.intent.tenant_id = Some(tenant);
+            rec.row_tenant = RowTenant::Authored;
+            json!({
+                "id": id,
+                "kind": rec.intent.kind.as_str(),
+                "intent": rec.intent,
+                "state": rec.state.as_str(),
+                "started_at": rec.started_at,
+                "parent_session_id": rec.parent_session_id,
+                "claude_code_session_id": rec.claude_code_session_id,
+            })
+        };
+        self.coord_sync
+            .outbox()
+            .record(self.machine_id, id, SessionEventKind::Started, payload)
+            .map_err(|e| SessionError::Outbox(e.to_string()))?;
+        // The sessions lock is not held across the record, so a `close_by_id`
+        // can mark the record Closed in that window. It queues its own `closed`
+        // row only after `transport.close` returns, so that row usually lands
+        // AFTER this `started` and this re-check adds a duplicate `closed`
+        // (harmless: coord's close is an idempotent PATCH). Only when it landed
+        // first would coord otherwise create a row nothing ever closes.
+        let closed_at = {
+            let sessions = self.sessions.lock().expect("session registry poisoned");
+            sessions
+                .get(&id)
+                .filter(|rec| matches!(rec.state, SessionState::Closed))
+                .map(|rec| rec.closed_at)
+        };
+        if let Some(closed_at) = closed_at {
+            let payload = json!({
+                "id": id,
+                "state": SessionState::Closed.as_str(),
+                "closed_at": closed_at,
+            });
+            if let Err(e) = self.coord_sync.outbox().record(
+                self.machine_id,
+                id,
+                SessionEventKind::Closed,
+                payload,
+            ) {
+                tracing::warn!(
+                    session = %id,
+                    error = %e,
+                    "re-posted started row: the session closed meanwhile and its closed row could \
+                     not be queued after it"
+                );
+            }
+        }
+        Ok(true)
     }
 
     /// [`SessionRegistry::register_external_with_lineage`], but the id is
@@ -3546,6 +3632,78 @@ mod tests {
             desc.parent_session_id, None,
             "a fresh spawn has no coord parent"
         );
+    }
+
+    /// A create whose tenant was `Undetermined` sent a `started` row coord
+    /// refuses; once a later read decides the tenant, the SAME id gets a fresh
+    /// `started` row carrying it, exactly once, and never for a closed
+    /// session or one that already carries a tenant.
+    #[test]
+    fn post_withheld_row_with_tenant_reposts_started_once_under_the_same_id() {
+        let (reg, _fx) = make_registry();
+        let id = reg
+            .register_external_with_lineage_decided(
+                shell_intent(),
+                None,
+                Some("33333333-3333-4333-8333-333333333333".to_string()),
+                Some(NewSessionTenant::Undetermined),
+            )
+            .unwrap();
+        let started = |reg: &Arc<SessionRegistry>| -> Vec<serde_json::Value> {
+            reg.coord_sync
+                .outbox()
+                .pending()
+                .unwrap()
+                .into_iter()
+                .filter(|r| {
+                    r.event_kind == SessionEventKind::Started.as_str() && r.session_id == id
+                })
+                .map(|r| r.payload)
+                .collect()
+        };
+        let first = started(&reg);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].get("tenant_id"),
+            Some(&serde_json::Value::Null),
+            "the withheld create names no tenant"
+        );
+
+        let tenant = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+        assert!(reg.post_withheld_row_with_tenant(id, tenant).unwrap());
+        let rows = started(&reg);
+        assert_eq!(rows.len(), 2, "one fresh started row");
+        let again = &rows[1];
+        assert_eq!(again["id"], id.to_string());
+        assert_eq!(again["intent"]["tenant_id"], tenant.to_string());
+        assert!(
+            again.get("tenant_id").is_none(),
+            "no explicit null on the re-post"
+        );
+        assert_eq!(
+            again["claude_code_session_id"],
+            "33333333-3333-4333-8333-333333333333"
+        );
+        assert_eq!(reg.describe(id).unwrap().intent.tenant_id, Some(tenant));
+
+        // Already stamped: a second decision writes nothing.
+        assert!(!reg.post_withheld_row_with_tenant(id, tenant).unwrap());
+        assert_eq!(started(&reg).len(), 2);
+
+        // Closed and unknown sessions write nothing either.
+        let other = reg
+            .register_external_with_lineage_decided(
+                shell_intent(),
+                None,
+                None,
+                Some(NewSessionTenant::Undetermined),
+            )
+            .unwrap();
+        reg.close_by_id(other).unwrap();
+        assert!(!reg.post_withheld_row_with_tenant(other, tenant).unwrap());
+        assert!(!reg
+            .post_withheld_row_with_tenant(Uuid::new_v4(), tenant)
+            .unwrap());
     }
 
     /// Phase 2b of plan

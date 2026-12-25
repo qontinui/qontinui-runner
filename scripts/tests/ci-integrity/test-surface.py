@@ -477,13 +477,32 @@ FLOW_PLAIN_MERGE = """
 jobs:
   g: {<<: {runs-on: ubuntu-latest, steps: [{run: bash gate.sh}]}}
 """
+# PyYAML VERSION DRIFT on the two NON-SCALAR keys: 6.0.2 (Debian 13's
+# python3-yaml) merges a `!!merge` sequence or mapping key, while 6.0.5 (what
+# pip installs today) raises `TypeError: unhashable type: 'list'` while
+# constructing it, so surface() returns None. Measured 2026-12-21: this loop
+# crashed on `jobs_of(text)["g"]` on nilan-org-py312-2/3 (PyYAML 6.0.5) and
+# turned three runner merge candidates red as "content". Either outcome is a
+# refusal -- None is the guard's hard parse error, never "unchanged" -- and the
+# !MERGE assertion below is the property that must hold on every version.
+NON_SCALAR_MERGE_KEYS = (SEQ_MERGE_KEY, MAP_MERGE_KEY_FLOW)
 for name, text in [("a !!merge SEQUENCE key", SEQ_MERGE_KEY),
                    ("a !!merge MAPPING key in flow style", MAP_MERGE_KEY_FLOW),
                    ("a %TAG-shorthand merge key", TAG_DIRECTIVE_MERGE),
                    ("a verbatim-tag merge key", VERBATIM_MERGE),
                    ("a plain `<<` flow key", FLOW_PLAIN_MERGE)]:
-    eq(name + " DOES digest like the plain job (hence the refusal)", True,
-       digest(jobs_of(text)["g"]) == digest(jobs_of(PLAIN)["g"]))
+    parsed = jobs_of(text)
+    if parsed is None and text in NON_SCALAR_MERGE_KEYS:
+        # Only a PyYAML newer than 6.0.2 may refuse these: 6.0.2 merges them,
+        # so a parse failure there is a regression, not version drift.
+        eq(name + " is refused at parse only on PyYAML > 6.0.2 (here %s)"
+           % yaml.__version__, True,
+           tuple(int(p) for p in re.findall(r"\d+", yaml.__version__)[:3])
+           > (6, 0, 2))
+    else:
+        eq(name + " DOES digest like the plain job (hence the refusal)", True,
+           parsed is not None
+           and digest(parsed["g"]) == digest(jobs_of(PLAIN)["g"]))
     eq(name + " is refused as !MERGE",
        [("!MERGE", ".github/workflows/x.yml", "-")],
        path_findings(".github/workflows/x.yml", PLAIN, text))

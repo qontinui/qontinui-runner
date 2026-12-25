@@ -88,10 +88,10 @@ export function paneHolderOf(holders: readonly LiveClaudeSession[]): LiveClaudeS
  *   not verify, the fork could not be typed), or it threw.
  *
  * `refused` and `failed` are not in the plan's four-value list: without them
- * a failed attempt would have to be counted as `resumed`, and the bulk summary
- * would claim a resume that did not happen. They are told apart because only
- * a `failed` attempt left a tab behind: bulk waits its spawn spacing after
- * that, never after a refusal. A refusal of the pre-type liveness re-read is
+ * a failed attempt would have to be counted as `resumed`, and the bulk results
+ * (`sessionBulkActions.bulkResumeItems`) would claim a resume that did not
+ * happen. They are told apart because only a `failed` attempt left a tab
+ * behind: bulk waits its spawn spacing after that, never after a refusal. A refusal of the pre-type liveness re-read is
  * not either: it reports `skipped-live` / `skipped-unknown`, like the gate.
  */
 export type ResumeOutcome =
@@ -626,99 +626,6 @@ export async function runGatedRetry(
   } finally {
     claim.release(typed.into ? RESUME_IN_FLIGHT_GRACE_MS : 0);
   }
-}
-
-// ---------------------------------------------------------------------------
-// Bulk "resume selected"
-// ---------------------------------------------------------------------------
-
-export interface BulkResumeTally {
-  resumed: string[];
-  live: string[];
-  unknown: string[];
-  failed: string[];
-  cancelled: string[];
-}
-
-/** The gap between two spawns: lets each new tab initialize before the next. */
-export const BULK_RESUME_SPACING_MS = 500;
-
-/**
- * Resume `items` one at a time through the NON-interactive funnel, and tally
- * what each came to under its label. The funnel's per-item liveness read is
- * the pre-type re-read the spacing needs: an id that went live while an
- * earlier item was resuming is skipped, not forked. The spacing is waited only
- * after an item that opened a tab (`resumed` / `failed`) — never after a skip
- * or a refusal, which left no tab to initialize. A `refused` item is tallied
- * under `failed`: both are resumes that did not happen.
- */
-export async function runBulkResume<T>(
-  items: readonly T[],
-  labelOf: (item: T) => string,
-  resumeOne: (item: T) => Promise<ResumeOutcome>,
-  opts: { spacingMs?: number; sleep?: (ms: number) => Promise<void> } = {},
-): Promise<BulkResumeTally> {
-  const spacingMs = opts.spacingMs ?? BULK_RESUME_SPACING_MS;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const tally: BulkResumeTally = { resumed: [], live: [], unknown: [], failed: [], cancelled: [] };
-  let spawned = false;
-  for (const item of items) {
-    if (spawned && spacingMs > 0) await sleep(spacingMs);
-    let outcome: ResumeOutcome;
-    try {
-      outcome = await resumeOne(item);
-    } catch (err: unknown) {
-      console.warn("[resumeGate] bulk resume item threw:", err);
-      outcome = "failed";
-    }
-    const label = labelOf(item);
-    switch (outcome) {
-      case "resumed":
-        tally.resumed.push(label);
-        break;
-      case "skipped-live":
-        tally.live.push(label);
-        break;
-      case "skipped-unknown":
-        tally.unknown.push(label);
-        break;
-      case "cancelled":
-        tally.cancelled.push(label);
-        break;
-      case "refused":
-      case "failed":
-      default:
-        tally.failed.push(label);
-        break;
-    }
-    // Only an outcome that left a tab behind (a throw counts: it is `failed`).
-    spawned = outcome === "resumed" || outcome === "failed";
-  }
-  return tally;
-}
-
-/**
- * The acknowledged summary of a bulk resume — `N resumed, M already live:
- * <names>, K liveness unknown: <names>, J failed: <names>` — or `null` when
- * nothing was asked. `success` only when every item resumed.
- */
-export function bulkResumeSummary(
-  t: BulkResumeTally,
-): { message: string; type: "success" | "error" } | null {
-  const total =
-    t.resumed.length + t.live.length + t.unknown.length + t.failed.length + t.cancelled.length;
-  if (total === 0) return null;
-  const parts = [`${t.resumed.length} resumed`];
-  if (t.live.length > 0) parts.push(`${t.live.length} already live: ${t.live.join(", ")}`);
-  if (t.unknown.length > 0) {
-    parts.push(`${t.unknown.length} liveness unknown: ${t.unknown.join(", ")}`);
-  }
-  if (t.failed.length > 0) parts.push(`${t.failed.length} failed: ${t.failed.join(", ")}`);
-  if (t.cancelled.length > 0) parts.push(`${t.cancelled.length} cancelled`);
-  return {
-    message: `Resume selected — ${parts.join(", ")}`,
-    type: t.resumed.length === total ? "success" : "error",
-  };
 }
 
 // ---------------------------------------------------------------------------
