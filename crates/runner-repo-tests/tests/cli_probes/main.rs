@@ -5,7 +5,7 @@
 //! Two kinds of test live here:
 //!
 //! * **Fixture tests (run in CI).** Every checked-in frame under
-//!   `tests/fixtures/cli_protocol/<cli>/<version>/*.ndjson` parses as JSON, the
+//!   `src-tauri/tests/fixtures/cli_protocol/<cli>/<version>/*.ndjson` parses as JSON, the
 //!   fixtures are redacted, and the recorded *answers* the plan's decision
 //!   rules hang on still hold in the recorded frames (the accepted
 //!   `can_use_tool` response shape, `is_error` under `subtype: "success"`, the
@@ -18,10 +18,10 @@
 //!   (`claude_protocol/types.rs`: `initialize` control request, then a `user`
 //!   message with `session_id: "default"`). Output is recorded into a temp dir
 //!   and printed; with `CLI_PROBES_RECORD=1` it is redacted and written over
-//!   `tests/fixtures/cli_protocol/claude/<installed version>/` instead.
+//!   `src-tauri/tests/fixtures/cli_protocol/claude/<installed version>/` instead.
 //!
 //! Run the live probes with:
-//! `cargo test --test cli_probes -- --ignored --test-threads=1 --nocapture`
+//! `cargo test -p runner-repo-tests --test cli_probes -- --ignored --test-threads=1 --nocapture`
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -31,14 +31,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+#[path = "../common/mod.rs"]
+mod common;
 mod mock_replay;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The fixtures stay under `src-tauri/`: the runner lib's own dispatcher tests
+/// replay the same files.
 fn fixtures_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli_protocol")
+    common::runner_src_tauri().join("tests/fixtures/cli_protocol")
 }
 
 /// The Claude fixture set these tests pin. A new recording lands in a new
@@ -597,7 +601,7 @@ fn redact(rec: &Recording) -> (String, String) {
 }
 
 /// Writes the recording to a temp dir (default) or, with `CLI_PROBES_RECORD=1`,
-/// over `tests/fixtures/cli_protocol/claude/<installed version>/`.
+/// over `src-tauri/tests/fixtures/cli_protocol/claude/<installed version>/`.
 fn persist(stem: &str, rec: &Recording) -> PathBuf {
     let (stdout, stdin) = redact(rec);
     let dir = if std::env::var("CLI_PROBES_RECORD").as_deref() == Ok("1") {

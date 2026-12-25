@@ -22,8 +22,8 @@ const REPLAYED: &[&str] = &[
     "can_use_tool_sdk_deny",
 ];
 
-fn mock_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_mock_claude_cli")
+fn mock_bin() -> PathBuf {
+    common::runner_bin("mock_claude_cli")
 }
 
 fn manifest_scenario(stem: &str) -> Value {
