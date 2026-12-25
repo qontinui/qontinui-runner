@@ -53,6 +53,9 @@ export interface MemberOrg {
   lastSeenAt: number | null;
 }
 
+/** What ended a closed session's tab. */
+export type ClosedBy = "runner" | "person" | "restart" | "exited";
+
 export interface ClosedSession {
   sessionKey: string;
   title: string;
@@ -60,6 +63,10 @@ export interface ClosedSession {
   resumeCmd: string | null;
   /** The group the session was in when it closed. */
   groupId: string | null;
+  /** Absent when it was not recorded. */
+  closedBy?: ClosedBy | null;
+  /** The last thing the session said, at most 500 characters. */
+  lastMessage?: string | null;
 }
 
 export interface SavedView {
@@ -74,8 +81,9 @@ export interface SessionOrg {
   revision: number;
   groups: SessionGroup[];
   members: Record<string, MemberOrg>;
-  /** Newest first; bounded — `recentlyClosed.length` of `recentlyClosedTotal`. */
+  /** The newest of the closed sessions, newest first, one entry for a session. */
   recentlyClosed: ClosedSession[];
+  /** How many there are. The runner keeps each for 14 days, at most 2,000. */
   recentlyClosedTotal: number;
   savedViews: SavedView[];
   dismissedSuggestions: string[];
@@ -121,6 +129,8 @@ export type SessionOrgOp =
       title: string;
       closedAt: number;
       resumeCmd?: string | null;
+      closedBy?: ClosedBy | null;
+      lastMessage?: string | null;
     }
   | { op: "saveView"; name: string; query: string }
   | { op: "deleteView"; name: string }

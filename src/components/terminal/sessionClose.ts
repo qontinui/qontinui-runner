@@ -119,6 +119,8 @@ export interface CloseItem {
   sessionKey: string;
   /** The resume command recorded with the close; `null` = not resumable. */
   resumeCmd: string | null;
+  /** The last thing the session said; `null` = not known to this window. */
+  lastMessage: string | null;
 }
 
 function seconds(ms: number): string {
@@ -241,6 +243,8 @@ function recordOps(items: readonly CloseItem[], now: number): SessionOrgOp[] {
     title: item.title,
     closedAt: now,
     resumeCmd: item.resumeCmd,
+    closedBy: "person",
+    lastMessage: item.lastMessage,
   }));
 }
 

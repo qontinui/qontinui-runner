@@ -675,7 +675,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   // ── Organization (the runner's session-org store) ────────────────────────
 
-  const { view: org, apply: applyOrgRaw, importLegacyKeys } = useSessionOrg();
+  const { view: org, apply: applyOrgRaw, readClosed, importLegacyKeys } = useSessionOrg();
 
   // The one-time import of the retired `session-manager-pinned` /
   // `session-manager-labels` localStorage keys; the client runs it at most
@@ -1354,6 +1354,9 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
           session.source === "transcript" && !isInjectedSession(session)
             ? `claude --resume ${session.sessionId}`
             : null,
+        // The last message can also be the person's, which says less about it.
+        lastMessage:
+          (session.lastMessageType === "assistant" && session.lastMessagePreview) || null,
       };
     },
     [closableTabId, sessionKeyOf, tabs, tabMayStillRun],
@@ -1417,6 +1420,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   const { recentlyClosed, reopenClosed, reopenLastClosed } = useRecentlyClosed({
     org,
+    readClosed,
     rows: allSessions,
     applyOrg: applyOrgRaw,
     resume: resumeSession,

@@ -69,6 +69,12 @@ const TRANSCRIPT_LIMIT = 50;
 const KEY_SCHEMA = { key: "string" } as const;
 const QUERY_SCHEMA = { query: "string" } as const;
 
+const OLDER_CLOSED_NOTE = {
+  read: null,
+  reading: "Reading older closed sessions…",
+  failed: "Older closed sessions could not be read",
+};
+
 export interface SessionSearchPaletteProps {
   /** Live rows, with their facts. */
   live: readonly SessionFacts[];
@@ -76,6 +82,8 @@ export interface SessionSearchPaletteProps {
   previous: readonly PastSession[];
   /** Recently closed (`org.recentlyClosed`); empty while the org is unknown. */
   closed: readonly ClosedSession[];
+  /** Whether `closed` holds the older ones too. They are read when the palette opens. */
+  olderClosed: keyof typeof OLDER_CLOSED_NOTE;
   /**
    * Act on a picked entry: focus a live one (`entry.rowId`), resume the
    * others (`entry.claudeSessionId` / `entry.resumeCommand`). `newZone` is
@@ -107,7 +115,13 @@ export function SessionSearchPalette(props: SessionSearchPaletteProps) {
   );
 }
 
-function PaletteBody({ live, previous, closed, onActivate }: SessionSearchPaletteProps) {
+function PaletteBody({
+  live,
+  previous,
+  closed,
+  olderClosed,
+  onActivate,
+}: SessionSearchPaletteProps) {
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const [answer, setAnswer] = useState<{ query: string; answer: TranscriptState } | null>(null);
@@ -164,11 +178,14 @@ function PaletteBody({ live, previous, closed, onActivate }: SessionSearchPalett
   const resp = transcript.state === "done" ? transcript.resp : null;
   const matches = useMemo(() => searchPalette(entries, query, resp), [entries, query, resp]);
   const selected = matches.length === 0 ? -1 : Math.min(index, matches.length - 1);
-  const note = transcriptCoverageNote(
+  const transcriptNote = transcriptCoverageNote(
     resp,
     transcript.state,
     transcript.state === "failed" ? transcript.reason : null,
   );
+  const note =
+    [OLDER_CLOSED_NOTE[olderClosed], transcriptNote].filter((part) => part !== null).join(" · ") ||
+    null;
 
   const activate = (m: PaletteMatch | undefined, newZone: boolean) => {
     if (!m) return;
@@ -277,7 +294,9 @@ function PaletteBody({ live, previous, closed, onActivate }: SessionSearchPalett
           <ul role="listbox" className="max-h-[50vh] overflow-y-auto py-1">
             {matches.length === 0 && (
               <li className="px-3 py-2 text-xs text-[#565f89]">
-                {transcript.state === "pending" ? "Searching…" : "No session matches"}
+                {transcript.state === "pending" || olderClosed === "reading"
+                  ? "Searching…"
+                  : "No session matches"}
               </li>
             )}
             {matches.map((m, i) => (

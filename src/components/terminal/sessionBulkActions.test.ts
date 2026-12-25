@@ -124,6 +124,7 @@ function closeItem(id: string, over: Partial<CloseItem> = {}): CloseItem {
     processMayStillRun: false,
     sessionKey: id,
     resumeCmd: `claude --resume ${id}`,
+    lastMessage: null,
     ...over,
   };
 }
@@ -217,6 +218,8 @@ describe("a bulk close with partial failure", () => {
         title: "Session a",
         closedAt: 5_000,
         resumeCmd: "claude --resume a",
+        closedBy: "person",
+        lastMessage: null,
       },
     ]);
   });
