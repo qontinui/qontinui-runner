@@ -1,5 +1,24 @@
-use super::super::testing::{commit, git, soon, World, THEN};
+use super::super::checkout::{at, Checkout};
+use super::super::testing::{commit, git, soon, write, World, THEN};
 use super::*;
+
+/// A remote at `url`, of a repository without settings of its own.
+fn has(url: &str, commit: &str, folder: &Path, until: Instant) -> Result<bool, String> {
+    let remote = Remote {
+        name: "r".into(),
+        reached_by: Ok(way_to("r", url.into(), &Vec::new())),
+    };
+    remote.has(commit, folder, until)
+}
+
+fn of(tree: &Checkout, names: &[&str]) -> Vec<Remote> {
+    let git = Git {
+        tree,
+        until: soon(),
+    };
+    let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    all(&git, &names)
+}
 
 #[test]
 fn the_remote_says_what_it_has() {
@@ -68,7 +87,7 @@ fn no_time_is_no_answer() {
 /// for Windows writes every new address into the settings of the user.
 #[test]
 fn nobody_is_asked_for_a_password() {
-    let question = fetch_into(Path::new("empty"), "url", "commit");
+    let question = fetch_into(Path::new("empty"), &Vec::new(), "commit");
     let set = |name: &str| {
         let mut all = question.get_envs();
         let (_, value) = all.find(|(key, _)| *key == name)?;
@@ -94,4 +113,88 @@ fn a_commit_of_the_newer_kind_is_asked_for_as_one() {
     assert_eq!(has("theirs", &mine, folder.path(), soon()), Ok(true));
     let other = "cd".repeat(32);
     assert_eq!(has("theirs", &other, folder.path(), soon()), Ok(false));
+}
+
+/// Of a repository of its own, git would take all of these by itself.
+#[test]
+fn the_settings_of_the_repository_say_how_a_remote_is_reached() {
+    let world = World::new();
+    let app = at(&world.app()).unwrap().unwrap();
+    let head = git(&app.path, &["rev-parse", "HEAD"]);
+    // The remote is only found by a program that the repository names.
+    let upload_pack = world.path("upload pack.sh");
+    write(
+        &upload_pack,
+        "#!/bin/sh\nshift $(($# - 1))\nexec git-upload-pack \"$1/remote.git\"\n",
+    );
+    let program = format!("sh '{}'", upload_pack.display());
+    let folder = world.path(".").display().to_string();
+    git(&app.path, &["remote", "add", "Odd.Name", &folder]);
+    let odd = || of(&app, &["Odd.Name"]).remove(0);
+    odd().has(&head, &app.path, soon()).unwrap_err();
+    git(
+        &app.path,
+        &["config", "remote.Odd.Name.uploadpack", &program],
+    );
+    assert_eq!(odd().has(&head, &app.path, soon()), Ok(true));
+    git(&app.path, &["config", "protocol.file.allow", "never"]);
+    odd().has(&head, &app.path, soon()).unwrap_err();
+}
+
+#[test]
+fn what_is_secret_is_not_on_the_command_line_and_nothing_counts_twice() {
+    let world = World::new();
+    let app = at(&world.app()).unwrap().unwrap();
+    let url = "https://me:secret@example.org/a.git";
+    git(&app.path, &["remote", "add", "far", url]);
+    let header = "Authorization: secret";
+    git(
+        &app.path,
+        &["config", "http.https://example.org/.extraheader", header],
+    );
+    git(&app.path, &["config", "credential.helper", "mine"]);
+    git(&app.path, &["config", "user.name", "nobody"]);
+    let far = of(&app, &["far"]).remove(0);
+    let question = fetch_into(Path::new("empty"), &far.reached_by.unwrap(), "commit");
+    for part in question.get_args() {
+        assert!(!part.to_string_lossy().contains("secret"), "{part:?}");
+    }
+    let set = |name: String| {
+        let mut all = question.get_envs();
+        let (_, value) = all.find(|(key, _)| *key == name.as_str())?;
+        value.map(|value| value.to_string_lossy().into_owned())
+    };
+    let count: usize = set("GIT_CONFIG_COUNT".into()).unwrap().parse().unwrap();
+    let settings: Vec<(String, String)> = (0..count)
+        .map(|n| {
+            let [key, value] = ["KEY", "VALUE"].map(|what| format!("GIT_CONFIG_{what}_{n}"));
+            (set(key).unwrap(), set(value).unwrap())
+        })
+        .collect();
+    let at_place = |key: &str, value: &str| {
+        let mut all = settings.iter();
+        all.position(|(k, v)| (k.as_str(), v.as_str()) == (key, value))
+    };
+    assert!(at_place("remote.asked.url", url).is_some());
+    assert!(at_place("http.https://example.org/.extraheader", header).is_some());
+    let emptied = at_place("credential.helper", "").unwrap();
+    assert!(emptied < at_place("credential.helper", "mine").unwrap());
+    assert!(at_place(
+        "credential.https://github.com.helper",
+        "!gh auth git-credential"
+    )
+    .is_some());
+    assert!(!settings.iter().any(|(key, _)| key.starts_with("user.")));
+}
+
+#[test]
+fn origin_is_asked_first() {
+    let world = World::new();
+    let app = at(&world.app()).unwrap().unwrap();
+    git(&app.path, &["remote", "add", "fork", "../fork.git"]);
+    let names: Vec<String> = of(&app, &["fork", "origin"])
+        .into_iter()
+        .map(|remote| remote.name)
+        .collect();
+    assert_eq!(names, ["origin", "fork"]);
 }

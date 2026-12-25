@@ -1,9 +1,12 @@
-use super::super::testing::{commit, git, link, soon, unused_drive, write, World, THEN};
+use super::super::testing::{commit, git, link, out_of_reach, soon, write, World, THEN};
 use super::*;
 
 fn modified(files: &[PathBuf], own: &[PathBuf]) -> Vec<(PathBuf, Vec<String>)> {
-    let found = still_modified(files, own, soon()).unwrap();
-    let found = found.into_iter().map(|there| (there.root, there.files));
+    let found = still_modified(files, own, soon());
+    let found = found
+        .still_modified
+        .into_iter()
+        .map(|there| (there.root, there.files));
     found.collect()
 }
 
@@ -54,9 +57,7 @@ fn its_own_worktrees_and_files_outside_of_every_repository_do_not_count() {
 fn a_link_is_followed_to_the_repository_it_leads_to() {
     let world = World::new();
     commit(&world.app(), "notes/a.md", "1", THEN);
-    if !link(&world.path("ws/app/notes"), &world.path("ws/notes")) {
-        return;
-    }
+    link(&world.path("ws/app/notes"), &world.path("ws/notes"));
     write(&world.app().join("notes/a.md"), "2");
     let edited = [world.path("ws/notes/a.md")];
     let name = vec!["notes/a.md".to_string()];
@@ -76,27 +77,34 @@ fn many_files_are_asked_for_in_parts() {
 }
 
 #[test]
-fn what_cannot_be_read_is_no_answer_unless_something_was_found() {
+fn what_cannot_be_read_is_named_also_beside_what_was_found() {
+    let unread = |files: &[PathBuf], until| {
+        let edited = still_modified(files, &[], until);
+        let [why] = &edited.unread[..] else {
+            panic!("{edited:?}");
+        };
+        (edited.still_modified.len(), why.clone())
+    };
     let world = World::new();
     write(&world.path("ws/broken/.git"), "nonsense");
     let broken = world.path("ws/broken/one");
-    let why = still_modified(std::slice::from_ref(&broken), &[], soon()).unwrap_err();
-    assert!(why.ends_with("ws/broken: its .git cannot be read"), "{why}");
+    let expected = "ws/broken: its .git cannot be read";
+    let (found, why) = unread(std::slice::from_ref(&broken), soon());
+    assert!(found == 0 && why.ends_with(expected), "{why}");
 
     let new = world.app().join("new");
     write(&new, "new");
     let both = [broken, new.clone()];
-    assert_eq!(modified(&both, &[]).len(), 1);
+    let (found, why) = unread(&both, soon());
+    assert!(found == 1 && why.ends_with(expected), "{why}");
 
-    let why = still_modified(&[new], &[], Instant::now()).unwrap_err();
+    let (_, why) = unread(&[new], Instant::now());
     assert!(why.contains("ws/app: git status was not asked"), "{why}");
     // git warns about this when it reads a file again to compare it.
     write(&world.app().join(".gitattributes"), &"x".repeat(3000));
     let as_it_was = world.app().join("read.me");
     write(&as_it_was, "one");
-    let why = still_modified(&[as_it_was], &[], soon()).unwrap_err();
+    let (_, why) = unread(&[as_it_was], soon());
     assert!(why.contains("ws/app: git status warned"), "{why}");
-    if let Some(drive) = unused_drive() {
-        still_modified(&[drive.join("app/new")], &[], soon()).unwrap_err();
-    }
+    unread(&[out_of_reach(&world).join("app/new")], soon());
 }

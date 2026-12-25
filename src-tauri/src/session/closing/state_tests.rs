@@ -273,7 +273,6 @@ fn a_close_is_told_and_waits_for_its_two_looks() {
     let was = Before {
         process_started: Some(7),
         trees: vec!["D:/w".into()],
-        trees_incomplete: true,
     };
     s.left("s", leaving(&decision, &facts, was.clone(), NOW + 5));
     // Coord hears of it when the tab is gone.

@@ -1,5 +1,5 @@
 use super::super::checkout::Checkout;
-use super::super::testing::{git, unused_drive, write, World};
+use super::super::testing::{git, link, out_of_reach, write, World};
 use super::*;
 
 fn layout(world: &World) -> Layout {
@@ -19,8 +19,8 @@ fn ended_a_turn(session: &str, git_dir: &Path) {
     write(&record.with_extension("json"), "{}");
 }
 
-fn trees_of(found: &BySession, session: &str) -> Vec<PathBuf> {
-    let trees = found.get(session).cloned().unwrap_or_default();
+fn trees_of(found: &Looked, session: &str) -> Vec<PathBuf> {
+    let trees = found.at(session).trees;
     let real = trees
         .iter()
         .map(|tree| std::fs::canonicalize(tree).unwrap());
@@ -55,7 +55,8 @@ fn the_worktrees_a_session_ended_its_turns_in() {
     let found = look_through(&layout(&world)).unwrap();
     assert_eq!(trees_of(&found, "one"), real(&[&a, &b]));
     assert_eq!(trees_of(&found, "two"), real(&[&b]));
-    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found.by_session.len(), 2, "{found:?}");
+    assert_eq!(found.unread, Vec::<String>::new());
 }
 
 #[test]
@@ -79,17 +80,49 @@ fn worktrees_are_found_wherever_they_and_their_repositories_lie() {
     assert_eq!(trees_of(&found, "one"), real(&[&outside, &nested]));
 }
 
+/// Two people clone a repository of the same name, one of them outside of the
+/// workspace.
 #[test]
-fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+fn repositories_with_the_same_name_are_two_and_one_with_two_names_is_one() {
     let world = World::new();
-    let tree = world.worktree("a");
-    ended_a_turn("one", &tree.git_dir);
-    // Unreadable to everybody: a folder where the file should be.
-    let gitdir = tree.git_dir.join("gitdir");
+    let ours = world.worktree("a");
+    ended_a_turn("one", &ours.git_dir);
+    let theirs = world.clone_to("elsewhere/app");
+    let path = world.path("ws/agent-worktrees/b/app");
+    let to = path.display().to_string();
+    git(&theirs, &["worktree", "add", "-q", "--detach", &to]);
+    let theirs = super::super::checkout::at(&path).unwrap().unwrap();
+    ended_a_turn("one", &theirs.git_dir);
+    link(&world.app(), &world.path("ws/other name"));
+
+    let found = look_through(&layout(&world)).unwrap();
+    assert_eq!(trees_of(&found, "one"), real(&[&ours, &theirs]));
+    assert_eq!(found.at("one").trees.len(), 2);
+}
+
+#[test]
+fn what_cannot_be_read_is_unread_for_those_it_may_be_about() {
+    let world = World::new();
+    let [broken, whole] = ["a", "b"].map(|name| world.worktree(name));
+    ended_a_turn("one", &broken.git_dir);
+    ended_a_turn("two", &whole.git_dir);
+    let gitdir = broken.git_dir.join("gitdir");
     std::fs::remove_file(&gitdir).unwrap();
-    assert_eq!(look_through(&layout(&world)), Ok(BySession::new()));
+    let found = look_through(&layout(&world)).unwrap();
+    assert_eq!(found.at("one"), Recorded::default());
+    // Unreadable to everybody: a folder where the file should be.
     std::fs::create_dir(&gitdir).unwrap();
-    look_through(&layout(&world)).unwrap_err();
+    let mut away = layout(&world);
+    let found = look_through(&away).unwrap();
+    assert_eq!(found.at("one").unread.len(), 1);
+    assert_eq!(found.at("two").unread, Vec::<String>::new());
+
+    // There may be a record of anybody in it.
+    away.roots.push(out_of_reach(&world));
+    let found = look_through(&away).unwrap();
+    assert_eq!(trees_of(&found, "two"), real(&[&whole]));
+    assert_eq!(found.at("two").unread.len(), 1);
+    assert_eq!(found.at("three").unread.len(), 1);
 
     // Nor can anybody read a folder of this name.
     let unreadable = Layout {
@@ -97,9 +130,16 @@ fn a_list_that_cannot_be_read_is_not_an_empty_one() {
         roots: Vec::new(),
     };
     look_through(&unreadable).unwrap_err();
+}
 
-    let Some(drive) = unused_drive() else { return };
-    let mut away = layout(&World::new());
-    away.roots.push(drive.join("trees"));
-    look_through(&away).unwrap_err();
+#[test]
+fn the_others_in_a_worktree() {
+    let world = World::new();
+    let tree = world.worktree("a");
+    let others = || others(&tree.git_dir, "One");
+    assert_eq!(others(), Ok(vec![]));
+    ended_a_turn("one", &tree.git_dir);
+    assert_eq!(others(), Ok(vec![]));
+    ended_a_turn("two", &tree.git_dir);
+    assert_eq!(others(), Ok(vec!["two".to_string()]));
 }

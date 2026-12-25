@@ -259,7 +259,7 @@ async fn look(here: &Here, tab: &Tab, until: Instant) -> Option<Seen> {
         now,
         activity: activity.as_ref().map_err(String::as_str),
         own: &own,
-        elsewhere: elsewhere.as_deref().map_err(String::as_str),
+        elsewhere: &elsewhere,
         pull_requests: pull_requests.as_deref().map_err(String::as_str),
         gates: gates.as_ref().map_err(String::as_str),
         question: coord::question(&row),
@@ -281,17 +281,17 @@ async fn edited_elsewhere(
     activity: &Result<Activity, String>,
     own: &trees::Own,
     until: Instant,
-) -> Result<Vec<trees::Elsewhere>, String> {
+) -> trees::Edited {
     let Ok(activity) = activity else {
-        return Err("its transcript was not read".into());
+        return trees::Edited::unread("its transcript was not read".into());
     };
     let edited = activity.ledger.edits().keys();
     let edited: Vec<PathBuf> = edited.map(PathBuf::from).collect();
     if edited.is_empty() {
-        return Ok(Vec::new());
+        return trees::Edited::default();
     }
-    if !own.unread.is_empty() {
-        return Err("its own worktrees were not all read".into());
+    if !own.all_known {
+        return trees::Edited::unread("which worktrees are its own was not all read".into());
     }
     let left = until.saturating_duration_since(Instant::now());
     trees::edited_elsewhere(edited, own.trees.clone(), left).await

@@ -4,106 +4,171 @@
 //! There are thousands of worktrees, so all of them are looked through at once,
 //! for all sessions.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use session_lifecycle::closing::Ms;
 use tokio::sync::Mutex;
+use tokio::time::timeout_at;
 
 use super::checkout::is_there;
 use super::own::Layout;
 use crate::agent_worktree::custody::{git_dir_for, CUSTODY_SLOT_DIR};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
-/// The worktrees by the session that ended a turn in them.
-type BySession = HashMap<String, Vec<PathBuf>>;
+/// The worktrees a session ended a turn in.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Recorded {
+    pub trees: Vec<PathBuf>,
+    /// What could not be read. There may be more worktrees in it.
+    pub unread: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct Looked {
+    by_session: HashMap<String, Recorded>,
+    /// What may hold a record of any session.
+    unread: Vec<String>,
+}
+
+impl Looked {
+    fn at(&self, session: &str) -> Recorded {
+        let mut recorded = self.by_session.get(session).cloned().unwrap_or_default();
+        recorded.unread.extend(in_short(&self.unread));
+        recorded
+    }
+}
 
 /// The last look through them, and when it began.
-static LATEST: Mutex<Option<(Ms, BySession)>> = Mutex::const_new(None);
+static LATEST: Mutex<Option<(Ms, Looked)>> = Mutex::const_new(None);
 
 /// The worktrees `session` ended a turn in, by a look that began at `from` or
 /// later.
-pub(super) async fn of(session: &str, from: Ms, until: Instant) -> Result<Vec<PathBuf>, String> {
+pub(super) async fn of(session: &str, from: Ms, until: Instant) -> Result<Recorded, String> {
     let session = session.to_ascii_lowercase();
+    let too_long = |_| "looking through the worktrees took too long".to_string();
+    // Whoever gives up waiting here leaves nothing behind.
+    let latest = timeout_at(until.into(), LATEST.lock()).await;
+    let mut latest = latest.map_err(too_long)?;
+    if let Some((_, looked)) = latest.as_ref().filter(|(began, _)| *began >= from) {
+        return Ok(looked.at(&session));
+    }
     // On its own, so that a look nobody waits for any longer is there for the
     // next who asks.
     let look = tokio::spawn(async move {
-        let mut latest = LATEST.lock().await;
-        if let Some((_, trees)) = latest.as_ref().filter(|(began, _)| *began >= from) {
-            return Ok(trees.get(&session).cloned().unwrap_or_default());
-        }
         let began = crate::session::closing::now();
         let look = || match Layout::here()? {
             Some(layout) => look_through(&layout),
-            None => Ok(BySession::new()),
+            None => Ok(Looked::default()),
         };
-        let trees = spawn_blocking_tracked(look).await;
-        let trees = trees.map_err(|e| e.to_string())??;
-        let of_it = trees.get(&session).cloned().unwrap_or_default();
-        *latest = Some((began, trees));
+        let looked = spawn_blocking_tracked(look).await;
+        let looked = looked.map_err(|e| e.to_string())??;
+        let of_it = looked.at(&session);
+        *latest = Some((began, looked));
         Ok(of_it)
     });
-    match tokio::time::timeout_at(until.into(), look).await {
-        Ok(found) => found.map_err(|e| e.to_string())?,
-        Err(_) => Err("looking through the worktrees took too long".into()),
-    }
+    let found = timeout_at(until.into(), look).await.map_err(too_long)?;
+    found.map_err(|e| e.to_string())?
+}
+
+/// The other sessions that ended a turn in the worktree whose place in its
+/// repository is `git_dir`.
+pub(super) fn others(git_dir: &Path, session: &str) -> Result<Vec<String>, String> {
+    let mut sessions = sessions_at(git_dir)?;
+    sessions.retain(|other| !other.eq_ignore_ascii_case(session));
+    Ok(sessions)
+}
+
+/// The first of `unread`, and how many more there are.
+fn in_short(unread: &[String]) -> Option<String> {
+    let first = unread.first()?;
+    Some(match unread.len() - 1 {
+        0 => first.clone(),
+        n => format!("{first} (and {n} more)"),
+    })
+}
+
+fn sessions_at(place: &Path) -> Result<Vec<String>, String> {
+    let records = entries(&place.join(CUSTODY_SLOT_DIR))?;
+    let records = records.iter();
+    let records = records.filter(|record| record.extension().is_some_and(|ext| ext == "json"));
+    let named = |record: &PathBuf| Some(record.file_stem()?.to_str()?.to_ascii_lowercase());
+    Ok(records.filter_map(named).collect())
 }
 
 /// Go through the worktrees of every repository, wherever they lie. Blocks.
 ///
-/// What cannot be read of a repository's own list may be a record of any
-/// session, so it is an error. The folders worktrees are allocated in are full of
-/// leftovers and dead links, and serve only to find more repositories.
-fn look_through(layout: &Layout) -> Result<BySession, String> {
-    let mut found = BySession::new();
-    for list in lists_of_worktrees(layout)?.into_values() {
-        for place in entries(&list)? {
-            let sessions: Vec<String> = entries(&place.join(CUSTODY_SLOT_DIR))?
-                .iter()
-                .filter(|record| record.extension().is_some_and(|ext| ext == "json"))
-                .filter_map(|record| Some(record.file_stem()?.to_str()?.to_ascii_lowercase()))
-                .collect();
+/// What cannot be read of one repository says nothing against the others. The
+/// folders worktrees are allocated in are full of leftovers and dead links, and
+/// serve only to find more repositories.
+fn look_through(layout: &Layout) -> Result<Looked, String> {
+    let mut looked = Looked::default();
+    for list in lists_of_worktrees(layout, &mut looked.unread)? {
+        let places = entries(&list).unwrap_or_else(|why| {
+            looked.unread.push(why);
+            Vec::new()
+        });
+        for place in places {
+            let sessions = sessions_at(&place).unwrap_or_else(|why| {
+                looked.unread.push(why);
+                Vec::new()
+            });
             if sessions.is_empty() {
                 continue;
             }
-            let Some(tree) = tree_at(&place)? else {
-                continue;
-            };
+            let tree = tree_at(&place);
             for session in sessions {
-                found.entry(session).or_default().push(tree.clone());
+                let recorded = looked.by_session.entry(session).or_default();
+                match &tree {
+                    Ok(tree) => recorded.trees.extend(tree.clone()),
+                    Err(why) => recorded.unread.push(why.clone()),
+                }
             }
         }
     }
-    Ok(found)
+    Ok(looked)
 }
 
-/// The folder `.git/worktrees` of every repository that has worktrees, by the
-/// name of the repository. Most repositories lie in the workspace; one that lies
-/// elsewhere is found through the worktrees allocated for it.
-fn lists_of_worktrees(layout: &Layout) -> Result<HashMap<OsString, PathBuf>, String> {
-    let mut lists = HashMap::new();
+/// The folder `.git/worktrees` of every repository that has worktrees, each
+/// once. Most repositories lie in the workspace; one that lies elsewhere is found
+/// through the worktrees allocated for it.
+fn lists_of_worktrees(layout: &Layout, unread: &mut Vec<String>) -> Result<Vec<PathBuf>, String> {
+    let mut lists = Vec::new();
+    let mut named = HashSet::new();
+    let mut real = HashSet::new();
+    let mut take = |list: PathBuf| {
+        // There are thousands of worktrees in one repository.
+        if !named.insert(list.clone()) {
+            return;
+        }
+        if real.insert(std::fs::canonicalize(&list).unwrap_or_else(|_| list.clone())) {
+            lists.push(list);
+        }
+    };
     for repository in entries(&layout.workspace)? {
         let list = repository.join(".git").join("worktrees");
-        if let Some(name) = repository.file_name().filter(|_| list.is_dir()) {
-            lists.insert(name.to_owned(), list);
+        if list.is_dir() {
+            take(list);
         }
     }
     for root in &layout.roots {
-        if !is_there(root)? {
-            continue;
-        }
-        for allocation in entries(root)? {
+        let allocations = match is_there(root) {
+            Ok(true) => entries(root),
+            Ok(false) => continue,
+            Err(why) => Err(why),
+        };
+        let allocations = allocations.unwrap_or_else(|why| {
+            unread.push(why);
+            Vec::new()
+        });
+        for allocation in allocations {
             for tree in entries(&allocation).unwrap_or_default() {
-                let Some(name) = tree.file_name().filter(|name| !lists.contains_key(*name)) else {
-                    continue;
-                };
                 let place = git_dir_for(&tree);
                 let list = place.as_deref().and_then(Path::parent);
                 if let Some(list) = list.filter(|list| list.ends_with("worktrees")) {
-                    lists.insert(name.to_owned(), list.to_path_buf());
+                    take(list.to_path_buf());
                 }
             }
         }

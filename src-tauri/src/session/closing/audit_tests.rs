@@ -38,6 +38,16 @@ fn asked(at: Ms) -> SessionRow {
     })
 }
 
+async fn no_trees() -> Own {
+    Own {
+        answer: OwnWork::Saved,
+        trees: Vec::new(),
+        all_known: true,
+        only_here: Vec::new(),
+        unread: Vec::new(),
+    }
+}
+
 /// The look after one hour, and what the closer remembers afterwards.
 async fn look(session: &Session, row: &SessionRow) -> (Message, Memory) {
     let close = close();
@@ -45,7 +55,9 @@ async fn look(session: &Session, row: &SessionRow) -> (Message, Memory) {
         closes: vec![close.clone()],
         ..Memory::default()
     };
-    let found = look_at(&close, session.copies(), Some(row)).await.unwrap();
+    let found = look_at(&close, session.copies(), Some(row), no_trees())
+        .await
+        .unwrap();
     let now = CLOSED + HOUR;
     let message = keep(&mut memory, &close, Look::AfterOneHour, &found, now);
     (message, memory)
@@ -90,16 +102,22 @@ async fn a_question_from_before_the_close_counts() {
 async fn a_look_that_cannot_read_everything_is_not_made() {
     let session = Session::that_wrote(&[prompt(1), answer(2)]);
     let (close, none) = (close(), row(OperatorQuestion::None));
-    assert!(look_at(&close, session.copies(), Some(&none)).await.is_ok());
+    assert!(look_at(&close, session.copies(), Some(&none), no_trees())
+        .await
+        .is_ok());
 
-    assert!(look_at(&close, Vec::new(), Some(&none)).await.is_err());
+    assert!(look_at(&close, Vec::new(), Some(&none), no_trees())
+        .await
+        .is_err());
     let unread = [
         Read::Unread,
         Read::Known(None),
         row(OperatorQuestion::Unread),
     ];
     for row in unread.iter().map(Some).chain([None]) {
-        assert!(look_at(&close, session.copies(), row).await.is_err());
+        assert!(look_at(&close, session.copies(), row, no_trees())
+            .await
+            .is_err());
     }
 }
 
@@ -115,6 +133,7 @@ fn a_tree_that_cannot_be_read_leaves_the_look_open() {
         let own = Own {
             answer: OwnWork::Unread,
             trees: Vec::new(),
+            all_known: true,
             only_here: since.iter().map(tree).collect(),
             unread: unread.iter().map(|why| (*why).to_string()).collect(),
         };

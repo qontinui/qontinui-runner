@@ -1,6 +1,9 @@
 use std::sync::mpsc::channel;
 
-use super::testing::{write, World};
+use session_lifecycle::closing::SECOND;
+
+use super::super::now;
+use super::testing::{commit, git, soon, write, World, THEN};
 use super::*;
 
 const SOON: Duration = Duration::from_secs(60);
@@ -20,18 +23,20 @@ fn work_that_was_found_outweighs_what_could_not_be_read() {
         let mut looks: Vec<Look> = only_here
             .iter()
             .map(|only_here| Look {
-                only_here: only_here.clone(),
+                only_here: only_here.iter().cloned().collect(),
                 unread: Vec::new(),
             })
             .collect();
         looks.push(Look {
-            only_here: None,
+            only_here: Vec::new(),
             unread: unread.iter().map(|why| why.to_string()).collect(),
         });
         Own::of(Found::default(), looks)
     };
     assert_eq!(answer(&[None], &[]).answer, OwnWork::Saved);
     assert_eq!(answer(&[None], &["b"]).answer, OwnWork::Unread);
+    // What is in one of them says nothing about how many there are.
+    assert!(answer(&[None], &["b"]).all_known);
     let both = answer(&[None, Some(a_tree())], &["b"]);
     assert_eq!(both.answer, OwnWork::OnlyHere);
     assert_eq!(both.only_here, [a_tree()]);
@@ -42,7 +47,8 @@ fn work_that_was_found_outweighs_what_could_not_be_read() {
         trees: Vec::new(),
         unread: vec!["a".into()],
     };
-    assert_eq!(Own::of(found, Vec::new()).answer, OwnWork::Unread);
+    let own = Own::of(found, Vec::new());
+    assert_eq!((own.answer, own.all_known), (OwnWork::Unread, false));
 }
 
 #[tokio::test]
@@ -84,8 +90,47 @@ async fn files_edited_elsewhere_are_named_or_said_to_be_unread() {
         root: world.app(),
         files: vec!["new".into()],
     };
-    assert_eq!(edited(SOON).await, Ok(vec![there]));
-    edited(Duration::ZERO).await.unwrap_err();
+    assert_eq!(edited(SOON).await.still_modified, [there]);
+    assert_eq!(edited(Duration::ZERO).await.unread.len(), 1);
     let none = edited_elsewhere(Vec::new(), Vec::new(), Duration::ZERO);
-    assert_eq!(none.await, Ok(Vec::new()));
+    assert_eq!(none.await, Edited::default());
+}
+
+/// The pass keeps an answer for a while. Whoever asks now does not wait for that.
+#[tokio::test]
+async fn a_push_is_seen_at_once_by_who_asks_and_later_by_the_pass() {
+    let world = World::new();
+    let [a, b] = ["a", "b"].map(|name| world.worktree(name));
+    let look = |tree: &Checkout| {
+        let tree = tree.clone();
+        async move {
+            let look = only_here::look(&tree, None, soon());
+            let found = Found {
+                trees: vec![tree],
+                unread: Vec::new(),
+            };
+            Own::of(found, vec![look])
+        }
+    };
+    let kept = Beside::default();
+    let began = now();
+    for tree in [&a, &b] {
+        commit(&tree.path, "f1", "1", THEN);
+        let name = tree.path.display().to_string();
+        let asked = kept.ask_now(&name, began, SOON, look(tree)).await.unwrap();
+        assert_eq!(asked.answer, OwnWork::OnlyHere);
+        git(&tree.path, &["push", "-q", "origin", "HEAD"]);
+    }
+    let [asks, waits] = [&a, &b].map(|tree| tree.path.display().to_string());
+    let asked = kept.ask_now(&asks, began + SECOND, SOON, look(&a)).await;
+    assert_eq!(asked.unwrap().answer, OwnWork::Saved);
+
+    let pass = |at| kept.answer(&waits, began, AGAIN, at, || look(&b)).unwrap();
+    assert_eq!(pass(began + AGAIN - 1).answer, OwnWork::OnlyHere);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(pass(began + AGAIN - 1).answer, OwnWork::OnlyHere);
+    // Now it asks again, and has the answer the next time.
+    assert_eq!(pass(began + AGAIN).answer, OwnWork::OnlyHere);
+    tokio::task::yield_now().await;
+    assert_eq!(pass(began + AGAIN + 1).answer, OwnWork::Saved);
 }

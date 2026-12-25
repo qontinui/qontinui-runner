@@ -127,8 +127,6 @@ pub struct Before {
     pub process_started: Option<Ms>,
     /// Its own worktrees.
     pub trees: Vec<PathBuf>,
-    /// There may have been more of them: the list could not be read to its end.
-    pub trees_incomplete: bool,
 }
 
 /// Why a finish was taken back, for the session itself: it believes that it is
@@ -585,7 +583,6 @@ mod tests {
             "closes":[{"claudeSessionId":"s","at":5,"looked1h":true,"new":2}],"alsoNew":1}"#;
         let m: Memory = serde_json::from_str(text).unwrap();
         assert!(m.closes[0].looked_1h && !m.closes[0].looked_20h);
-        assert!(!m.closes[0].was.trees_incomplete);
         let kept = &m.sessions["s"];
         assert_eq!(kept.holds().entries(), [(Reason::DialogOpen, 2)]);
         assert_eq!(kept.was_told().reasons(), ["dialog_open"]);

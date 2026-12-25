@@ -19,10 +19,16 @@ fn saved() -> Own {
     Own {
         answer: OwnWork::Saved,
         trees: Vec::new(),
+        all_known: true,
         only_here: Vec::new(),
         unread: Vec::new(),
     }
 }
+
+static NOT_EDITED: Edited = Edited {
+    still_modified: Vec::new(),
+    unread: Vec::new(),
+};
 
 /// Everything read, nothing open.
 fn nothing<'a>(activity: &'a Activity, own: &'a Own) -> Readings<'a> {
@@ -30,7 +36,7 @@ fn nothing<'a>(activity: &'a Activity, own: &'a Own) -> Readings<'a> {
         now: NOW,
         activity: Ok(activity),
         own,
-        elsewhere: Ok(&[]),
+        elsewhere: &NOT_EDITED,
         pull_requests: Ok(&[]),
         gates: Ok(&ALL_WATCHED),
         question: Read::Known(None),
@@ -237,7 +243,7 @@ fn what_cannot_be_read_is_named_and_refuses_nothing() {
         now: NOW,
         activity: Err("its transcript was not found"),
         own: &own,
-        elsewhere: Err("git did not answer"),
+        elsewhere: &Edited::unread("git did not answer".into()),
         pull_requests: Err("coord did not answer"),
         gates: Err("coord did not answer"),
         question: Read::Unread,
@@ -267,11 +273,14 @@ fn an_entry_has_exactly_the_agreed_fields() {
         ..saved()
     };
     let mut readings = nothing(&activity, &own);
-    let edited = [Elsewhere {
-        root: "D:/shared".into(),
-        files: vec!["b.rs".into(), "c.rs".into()],
-    }];
-    readings.elsewhere = Ok(&edited);
+    let edited = Edited {
+        still_modified: vec![Elsewhere {
+            root: "D:/shared".into(),
+            files: vec!["b.rs".into(), "c.rs".into()],
+        }],
+        unread: Vec::new(),
+    };
+    readings.elsewhere = &edited;
     readings.question = Read::Known(Some("q-1"));
     readings.messages = Read::Unread;
     let things = read(&readings);
@@ -300,4 +309,25 @@ fn an_entry_has_exactly_the_agreed_fields() {
             "what": "whether messages wait for it",
         })
     );
+}
+
+#[test]
+fn what_could_not_be_read_of_shared_checkouts_is_named_beside_what_was_found() {
+    let (activity, own) = (Activity::default(), saved());
+    let edited = Edited {
+        still_modified: vec![Elsewhere {
+            root: "D:/shared".into(),
+            files: vec!["b.rs".into()],
+        }],
+        unread: vec!["D:/other: git did not answer".into()],
+    };
+    let things = of(&Readings {
+        elsewhere: &edited,
+        ..nothing(&activity, &own)
+    });
+    assert_eq!(things.len(), 2);
+    assert_eq!(positively_open(&things).len(), 1);
+    assert!(to_keep(&things)
+        .iter()
+        .any(|kept| kept.starts_with("not read: ") && kept.contains("D:/other")));
 }

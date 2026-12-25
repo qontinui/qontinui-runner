@@ -23,6 +23,7 @@ pub(super) fn of(git: &Git, files: &[String]) -> Result<Status, String> {
         "--branch",
         "--no-ahead-behind",
         "--no-renames",
+        "--ignore-submodules=none",
         "--untracked-files=all",
         "-z",
         "--",

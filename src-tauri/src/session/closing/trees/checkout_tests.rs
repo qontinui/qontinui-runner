@@ -1,4 +1,4 @@
-use super::super::testing::{git, link, unused_drive, write, World};
+use super::super::testing::{git, link, out_of_reach, write, World};
 use super::*;
 
 fn kind_at(path: &Path) -> Option<Kind> {
@@ -80,18 +80,19 @@ fn gone_is_not_the_same_as_out_of_reach() {
     assert_eq!(is_there(&world.path("ws/gone/app")), Ok(false));
     assert_eq!(is_there(&world.path("ws/app/read.me/x")), Ok(false));
 
-    if let Some(drive) = unused_drive() {
-        let why = is_there(&drive.join("trees/a")).unwrap_err();
-        assert!(why.ends_with("nothing on the way to it is there"), "{why}");
-    }
+    let why = is_there(&out_of_reach(&world).join("trees/a")).unwrap_err();
+    let expected = match cfg!(windows) {
+        true => "nothing on the way to it is there",
+        false => "disk/trees is not there",
+    };
+    assert!(why.ends_with(expected), "{why}");
     // The folder worktrees are in may be a link to another disk.
     let trees = world.path("ws/linked");
-    if link(&world.path("disk/trees"), &trees) {
-        let why = is_there(&trees.join("a/app")).unwrap_err();
-        assert!(why.ends_with("disk/trees is not there"), "{why}");
-        std::fs::create_dir(world.path("disk")).unwrap();
-        assert_eq!(is_there(&trees.join("a/app")), Ok(false));
-        std::fs::create_dir_all(world.path("disk/trees/a/app")).unwrap();
-        assert_eq!(is_there(&trees.join("a/app")), Ok(true));
-    }
+    link(&world.path("disk/trees"), &trees);
+    let why = is_there(&trees.join("a/app")).unwrap_err();
+    assert!(why.ends_with("disk/trees is not there"), "{why}");
+    std::fs::create_dir(world.path("disk")).unwrap();
+    assert_eq!(is_there(&trees.join("a/app")), Ok(false));
+    std::fs::create_dir_all(world.path("disk/trees/a/app")).unwrap();
+    assert_eq!(is_there(&trees.join("a/app")), Ok(true));
 }

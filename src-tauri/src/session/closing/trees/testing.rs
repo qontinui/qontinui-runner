@@ -101,6 +101,14 @@ impl World {
         std::fs::remove_dir_all(&theirs).unwrap();
     }
 
+    /// The branch goes at the remote, and nobody here hears of it but by
+    /// deleting what is known of it.
+    pub fn remote_deletes_only_there(&self, branch: &str) {
+        git(&self.path("remote.git"), &["branch", "-q", "-D", branch]);
+        let here = self.app().join(".git/refs/remotes/origin").join(branch);
+        std::fs::remove_file(here).unwrap();
+    }
+
     /// The branch goes at the remote, with its commits when `forget`, and here.
     pub fn remote_deletes(&self, branch: &str, forget: bool) {
         let remote = self.path("remote.git");
@@ -112,16 +120,34 @@ impl World {
     }
 }
 
-/// False where only an administrator may make links.
-pub(super) fn link(target: &Path, link: &Path) -> bool {
-    #[cfg(windows)]
-    return std::os::windows::fs::symlink_dir(target, link).is_ok();
+/// Make `link` lead to the folder `target`, which need not be there.
+pub(super) fn link(target: &Path, link: &Path) {
     #[cfg(unix)]
-    return std::os::unix::fs::symlink(target, link).is_ok();
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(target, link).is_err() {
+        // Only an administrator may make those, but everybody may make a junction.
+        let mut cmd = no_window("cmd");
+        cmd.args(["/c", "mklink", "/J"]);
+        cmd.args([link, target].map(|path| path.display().to_string().replace('/', "\\")));
+        let made = output_with_timeout(cmd, Duration::from_secs(60)).unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// A folder on a disk that is away.
+pub(super) fn out_of_reach(world: &World) -> PathBuf {
+    unused_drive().unwrap_or_else(|| {
+        let folder = world.path("away");
+        if folder.symlink_metadata().is_err() {
+            link(&world.path("disk/trees"), &folder);
+        }
+        folder
+    })
 }
 
 /// Only Windows has more than one root.
-pub(super) fn unused_drive() -> Option<PathBuf> {
+fn unused_drive() -> Option<PathBuf> {
     let drives = ('E'..='Z').filter(|_| cfg!(windows));
     let mut roots = drives.map(|letter| PathBuf::from(format!("{letter}:/")));
     roots.find(|root| root.symlink_metadata().is_err())

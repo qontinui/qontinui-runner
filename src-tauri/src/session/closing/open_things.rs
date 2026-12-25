@@ -11,7 +11,7 @@ use session_lifecycle::closing::{Ms, Read};
 use super::activity::{self, Activity};
 use super::ci::{Owed, PullRequest};
 use super::gates::Gates;
-use super::trees::{Elsewhere, Own};
+use super::trees::{Edited, Elsewhere, Own};
 
 /// How many names one line of an answer lists.
 const NAMES: usize = 6;
@@ -58,7 +58,7 @@ pub(super) struct Readings<'a> {
     pub now: Ms,
     pub activity: Result<&'a Activity, &'a str>,
     pub own: &'a Own,
-    pub elsewhere: Result<&'a [Elsewhere], &'a str>,
+    pub elsewhere: &'a Edited,
     pub pull_requests: Result<&'a [PullRequest], &'a str>,
     pub gates: Result<&'a Gates, &'a str>,
     /// The open question to the operator, by its id.
@@ -141,12 +141,12 @@ pub(super) fn of(r: &Readings<'_>) -> Vec<Thing> {
     }
     let unread = r.own.unread.iter();
     things.extend(unread.map(|why| Thing::unread(Kind::OwnUnsavedWork, why.clone())));
-    match r.elsewhere {
-        Ok(checkouts) => things.extend(checkouts.iter().map(still_modified)),
-        Err(why) => things.push(Thing::unread(
+    things.extend(r.elsewhere.still_modified.iter().map(still_modified));
+    if let Some(why) = r.elsewhere.unread.first() {
+        things.push(Thing::unread(
             Kind::SharedCheckoutEdits,
             format!("the files it edited in shared checkouts: {why}"),
-        )),
+        ));
     }
     match r.pull_requests {
         Ok(all) => {

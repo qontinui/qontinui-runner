@@ -39,9 +39,12 @@ fn a_worktree_without_commits_of_its_own_needs_only_the_default_branch() {
     let broken = world.app().join(".git/refs/remotes/origin/broken");
     write(&broken, &format!("{}\n", "1".repeat(40)));
     assert_eq!(look(&tree), Ok(vec![]));
-    commit(&tree.path, "f1", "1", THEN);
-    let why = look(&tree).unwrap_err();
-    assert!(why.starts_with("git rev-list failed: "), "{why}");
+    // git can go through none of them then, but the remote can be asked.
+    let mine = commit(&tree.path, "f1", "1", THEN);
+    assert_eq!(shas(&look(&tree).unwrap()), [mine]);
+    git(&tree.path, &["push", "-q", "origin", "a"]);
+    world.remote_deletes_only_there("a");
+    assert_eq!(look(&tree), Ok(vec![]));
 }
 
 #[test]
@@ -88,7 +91,8 @@ fn what_was_found_elsewhere_once_is_not_looked_for_again() {
     };
     assert_eq!(nowhere_else(&git, &on_a_branch), Ok(vec![]));
     assert_eq!(nowhere_else(&git, &at_the_remote), Ok(vec![]));
-    nowhere_else(&git, &newer).unwrap_err();
+    let unknown = "1".repeat(40);
+    nowhere_else(&git, &unknown).unwrap_err();
 }
 
 /// Several commits become one, so none of them is found on `main` by what it
@@ -123,8 +127,12 @@ fn a_branch_that_landed_rebased_is_elsewhere_by_what_it_changes() {
     });
     world.remote_deletes("a", true);
     let head = git(&tree.path, &["rev-parse", "HEAD"]);
-    let remote = world.path("remote.git").display().to_string();
-    let known = remote::has(&remote, &head, &tree.path, soon());
+    let git_of_it = Git {
+        tree: &tree,
+        until: soon(),
+    };
+    let remotes = remote::all(&git_of_it, &["origin".to_string()]);
+    let known = one_has(&git_of_it, &remotes, &head);
     assert_eq!(known, Ok(false), "so its content must show it");
     remote_is_away(&world);
     assert_eq!(look(&tree), Ok(vec![]));
@@ -176,6 +184,8 @@ fn a_merge_counts_when_it_changes_something_itself() {
         &["commit", "-q", "--allow-empty", "-m", "again"],
     );
     remote_is_away(&world);
+    // The commits do not need it.
+    std::fs::write(tree.git_dir.join("index"), "not an index at all").unwrap();
     assert_eq!(look(&tree), Ok(vec![]));
 }
 
@@ -282,4 +292,135 @@ fn the_newest_known_commit_is_found_with_few_questions() {
     }
     assert_eq!(newest_known(&commits, |_| false), None);
     assert_eq!(newest_known(&commits[..1], |_| true), None);
+}
+
+/// It was only here when the remote was last asked, and nothing has changed since
+/// but that it does not answer.
+#[test]
+fn what_was_only_here_stays_so_while_the_remote_is_silent() {
+    let world = World::new();
+    let tree = world.worktree("a");
+    let first = commit(&tree.path, "f1", "1", THEN);
+    assert_eq!(shas(&look(&tree).unwrap()), [first.as_str()]);
+    remote_is_away(&world);
+    assert_eq!(shas(&look(&tree).unwrap()), [first.as_str()]);
+    // Nobody was asked about this one.
+    commit(&tree.path, "f2", "2", THEN);
+    look(&tree).unwrap_err();
+    // And when it answers again, that counts.
+    std::fs::rename(world.path("away.git"), world.path("remote.git")).unwrap();
+    git(&tree.path, &["push", "-q", "origin", "a"]);
+    assert_eq!(look(&tree), Ok(vec![]));
+}
+
+/// The remote said no, and then the time was over, before the search for older
+/// commits it may have.
+#[test]
+fn a_no_of_the_remote_outlives_the_end_of_the_time() {
+    let world = World::new();
+    let tree = world.worktree("a");
+    let mut mine: Vec<String> = (0..4)
+        .map(|n| commit(&tree.path, &format!("f{n}"), "1", THEN))
+        .collect();
+    mine.reverse();
+    // It answers one question, and no other.
+    let hook = world.path("once.sh");
+    let asked = world.path("asked");
+    write(
+        &hook,
+        &format!(
+            "#!/bin/sh\nmkdir '{}' && exec git-upload-pack \"$@\"\n",
+            asked.display()
+        ),
+    );
+    let program = format!("sh '{}'", hook.display());
+    git(
+        &tree.path,
+        &["config", "remote.origin.uploadpack", &program],
+    );
+    let found = look(&tree).unwrap();
+    assert_eq!(shas(&found), mine);
+    assert!(asked.exists());
+}
+
+#[test]
+fn white_space_may_be_the_work() {
+    let world = World::new();
+    let tree = world.worktree("a");
+    let mine = commit(&tree.path, "f1.py", "if a:\n    b\n    c\n", THEN);
+    let other = commit(&tree.path, "f2", "1", THEN);
+    git(&tree.path, &["push", "-q", "origin", "a"]);
+    world.at_the_remote(|main| {
+        commit(main, "f1.py", "if a:\n    b\nc\n", THEN);
+        git(main, &["cherry-pick", "origin/a"]);
+    });
+    world.remote_deletes("a", true);
+    let cherry = git(&tree.path, &["cherry", "origin/main", "HEAD"]);
+    assert_eq!(
+        cherry.matches('-').count(),
+        2,
+        "git takes them for the same"
+    );
+    let found = look(&tree).unwrap();
+    assert_eq!(shas(&found), [mine.as_str()]);
+    assert_ne!(mine, other);
+}
+
+/// And in a repository that a program wrote, the default branch may be known by
+/// its name alone.
+#[test]
+fn what_landed_at_a_remote_with_another_name_is_elsewhere() {
+    let world = World::new();
+    git(&world.app(), &["remote", "rename", "origin", "upstream"]);
+    git(&world.app(), &["remote", "set-head", "upstream", "-d"]);
+    let to = world.path("ws/trees/a");
+    let name = to.display().to_string();
+    let add = ["worktree", "add", "-q", "--no-track", "-b", "a", &name];
+    git(&world.app(), &[&add[..], &["upstream/main"]].concat());
+    let tree = super::super::checkout::at(&to).unwrap().unwrap();
+    commit(&to, "f1", "1", THEN);
+    git(&to, &["push", "-q", "upstream", "a"]);
+    world.at_the_remote(|main| {
+        commit(main, "other", "3", THEN);
+        git(main, &["cherry-pick", "origin/a"]);
+    });
+    world.remote_deletes("a", true);
+    assert_eq!(look(&tree), Ok(vec![]));
+    let mine = commit(&to, "f2", "2", THEN);
+    assert_eq!(shas(&look(&tree).unwrap()), [mine]);
+}
+
+/// Not that nothing landed.
+#[test]
+fn a_default_branch_that_cannot_be_read_is_no_answer() {
+    let world = World::new();
+    let tree = world.worktree("a");
+    commit(&tree.path, "f1", "1", THEN);
+    let broken = world.app().join(".git/refs/remotes/origin/main");
+    write(&broken, "nonsense\n");
+    look(&tree).unwrap_err();
+}
+
+#[test]
+fn without_a_remote_its_main_checkout_says_what_the_main_branch_is() {
+    let world = World::new();
+    let app = world.app();
+    git(&app, &["remote", "remove", "origin"]);
+    git(&app, &["branch", "-m", "trunk"]);
+    let path = world.path("ws/trees/a");
+    let to = path.display().to_string();
+    git(&app, &["worktree", "add", "-q", "-b", "a", &to, "trunk"]);
+    let tree = super::super::checkout::at(&path).unwrap().unwrap();
+    assert_eq!(look(&tree), Ok(vec![]));
+    let mine = commit(&path, "f1", "1", THEN);
+    assert_eq!(shas(&look(&tree).unwrap()), [mine]);
+    git(&app, &["merge", "-q", "a"]);
+    assert_eq!(look(&tree), Ok(vec![]));
+}
+
+/// A date nobody could have meant.
+#[test]
+fn an_absurd_date_is_read() {
+    let far = super::commit("9223372036854775807 ab");
+    assert_eq!(far.unwrap().at, Ms::MAX);
 }

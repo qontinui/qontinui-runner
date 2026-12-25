@@ -8,6 +8,7 @@
 //! about it, and it comes again.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
 
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -75,10 +76,16 @@ async fn look_at_all(here: &Here, due: Vec<(Closed, Look)>) {
         }
     };
     let rows = coord::rows(&asked).await;
-    for (close, look) in due {
+    let scopes = asked.into_iter().map(|(_, scope)| scope);
+    for ((close, look), scope) in due.into_iter().zip(scopes) {
         let id = close.claude_session_id.as_str();
         let found = match transcripts.of(id) {
-            Ok(copies) => look_at(&close, copies, rows.get(id)).await,
+            Ok(copies) => {
+                // Found again: at the close some may not have been readable.
+                let known = close.was.trees.clone();
+                let trees = trees::look_after_close(id, scope, known, super::now());
+                look_at(&close, copies, rows.get(id), trees).await
+            }
             Err(why) => Err(why),
         };
         let found = match found {
@@ -105,10 +112,14 @@ async fn look_at_all(here: &Here, due: Vec<(Closed, Look)>) {
 
 /// What the session had open when it was closed. An error says what could not be
 /// read.
+///
+/// `trees`: looks at its worktrees. Only asked when the rest could be read,
+/// because it can take minutes.
 async fn look_at(
     close: &Closed,
     copies: Vec<TranscriptCopy>,
     row: Option<&SessionRow>,
+    trees: impl Future<Output = Own>,
 ) -> Result<Found, String> {
     let Some(Read::Known(question_asked)) = row.map(coord::question_asked) else {
         return Err("coord did not say whether a question of it is open".into());
@@ -119,11 +130,7 @@ async fn look_at(
         return Err("its transcript took too long to read".into());
     };
     let then = then.map_err(|e| e.to_string())??;
-    let only_here_since = if close.was.trees.is_empty() {
-        None
-    } else {
-        only_here_since(closed_at, &trees::look_at(close.was.trees.clone()).await)?
-    };
+    let only_here_since = only_here_since(closed_at, &trees.await)?;
     Ok(Found {
         closed_at,
         turn_open: then.turn_open,

@@ -7,20 +7,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use session_lifecycle::closing::Ms;
 
-use super::checkout::Checkout;
+use super::checkout::{at, Checkout};
 use super::commits::{nowhere_else, Commit};
 use super::git::Git;
-use super::{status, Tree};
-use crate::agent_worktree::dirty::is_scaffolding_path;
-use crate::session::served_residue::{self, served_files, ServedFiles, ServedRefs, Verdict};
-
-/// More commits of one worktree are not named.
-const NAMED: usize = 20;
+use super::{index, status, Tree};
+use crate::agent_worktree::dirty::somebodys_work;
+use crate::session::served_residue::{self, served_files, Ignored, ServedRefs};
 
 /// What one worktree holds, and what of it could not be read.
 #[derive(Debug, Default)]
 pub(super) struct Look {
-    pub only_here: Option<Tree>,
+    /// The worktree itself, and submodules in it.
+    pub only_here: Vec<Tree>,
     pub unread: Vec<String>,
 }
 
@@ -28,111 +26,156 @@ pub(super) struct Look {
 /// repositories are that the runner's own files come from. Blocks.
 pub(super) fn look(tree: &Checkout, workspace: Option<&Path>, until: Instant) -> Look {
     let git = Git { tree, until };
-    let mut unread = Vec::new();
+    let mut look = Look::default();
     let status = status::of(&git, &[]);
     let head = match &status {
         Ok(status) => status.head.clone(),
         // The commit may be readable when the index is not.
-        Err(_) => {
-            let head = git.lines(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-            head.ok().and_then(|lines| lines.into_iter().next())
-        }
+        Err(_) => head_of(&git).ok(),
     };
     // Before the files: to tell which of those the runner wrote can take all the
     // time there is, in a worktree that is some months old.
-    let commits = head.map_or(Ok(Vec::new()), |head| nowhere_else(&git, &head));
-    let commits = commits.unwrap_or_else(|why| {
-        unread.push(why);
-        Vec::new()
-    });
+    let commits = commits_of(&git, head, &mut look);
+    if status.is_ok() {
+        look_beneath(&git, &mut look);
+    }
     let files = match status {
         Ok(status) => {
-            unread.extend(status.incomplete);
-            let served = served(&git, workspace);
-            work(status.changed, status.untracked, served, &mut unread)
+            look.take_unread(tree, status.incomplete);
+            let mut files = status.changed;
+            files.extend(new_files(&git, status.untracked, workspace, &mut look));
+            files
         }
         Err(why) => {
-            unread.push(why);
+            look.take_unread(tree, [why]);
             Vec::new()
         }
     };
+    look.take(tree, files, commits);
+    look
+}
 
-    let only_here = (!files.is_empty() || !commits.is_empty()).then(|| Tree {
-        path: tree.path.clone(),
-        since: since(&tree.path, &files, &commits, &mut unread),
-        files,
-        commits: commits
-            .into_iter()
-            .take(NAMED)
-            .map(|commit| commit.sha)
-            .collect(),
-    });
-    let of_the_tree = |why| format!("{}: {why}", tree.path.display());
-    Look {
-        only_here,
-        unread: unread.into_iter().map(of_the_tree).collect(),
+impl Look {
+    fn take_unread(&mut self, tree: &Checkout, unread: impl IntoIterator<Item = String>) {
+        let there = tree.path.display();
+        let unread = unread.into_iter().map(|why| format!("{there}: {why}"));
+        self.unread.extend(unread);
     }
-}
 
-/// The files among the runner's own that git does not keep track of. A `.claude`
-/// that is a link leads out of the worktree.
-fn served(git: &Git, workspace: Option<&Path>) -> ServedFiles {
-    let git_of_the_rule = served_residue::Git::until(git.until);
-    served_files(
-        &git.tree.path,
-        &ServedRefs::under(workspace),
-        &git_of_the_rule,
-        served_residue::Ignored::Judged,
-    )
-}
-
-/// The files that are somebody's work: all but those the runner put there
-/// itself. The removal of worktrees is less strict: whatever is new under
-/// `.claude/` does not stop it.
-fn work(
-    changed: Vec<String>,
-    untracked: Vec<String>,
-    served: ServedFiles,
-    unread: &mut Vec<String>,
-) -> Vec<String> {
-    let mut files = changed;
-    files.extend(
-        untracked
-            .into_iter()
-            .filter(|path| !served.verdicts.contains_key(path) && !is_scaffolding_path(path)),
-    );
-    let mut unsure = Vec::new();
-    for (path, verdict) in served.verdicts {
-        match verdict {
-            Verdict::Uncommitted(_) => files.push(path),
-            Verdict::Unknown(why) => unsure.push((path, why)),
-            Verdict::Residue | Verdict::LeftOut => {}
+    fn take(&mut self, tree: &Checkout, files: Vec<String>, commits: Vec<Commit>) {
+        if files.is_empty() && commits.is_empty() {
+            return;
         }
-    }
-    unread.extend(served.unjudged);
-    if let Some((path, why)) = unsure.first() {
-        let more = match unsure.len() - 1 {
-            0 => String::new(),
-            n => format!(" (and {n} more)"),
+        let mut unread = None;
+        let since = since(&tree.path, &files, &commits, &mut unread);
+        self.take_unread(tree, unread);
+        let holds = Tree {
+            path: tree.path.clone(),
+            since,
+            files,
+            commits: commits.into_iter().map(|commit| commit.sha).collect(),
         };
-        unread.push(format!("whether the runner put {path}{more} there: {why}"));
+        self.only_here.push(holds);
     }
-    files
+}
+
+fn head_of(git: &Git) -> Result<String, String> {
+    let head = git.lines(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    let head = head.into_iter().next();
+    head.ok_or_else(|| "git rev-parse named no commit".to_string())
+}
+
+fn commits_of(git: &Git, head: Option<String>, look: &mut Look) -> Vec<Commit> {
+    let commits = head.map_or(Ok(Vec::new()), |head| nowhere_else(git, &head));
+    commits.unwrap_or_else(|why| {
+        look.take_unread(git.tree, [why]);
+        Vec::new()
+    })
+}
+
+/// What the status of a checkout does not say: which files git was told to
+/// overlook, and that a submodule is at a commit nobody else has. New files in a
+/// submodule are in that status.
+fn look_beneath(git: &Git, look: &mut Look) {
+    let tree = git.tree;
+    let index = match index::of(git) {
+        Ok(index) => index,
+        Err(why) => return look.take_unread(tree, [why]),
+    };
+    match index.changed_unseen(git).as_deref() {
+        Ok([]) => {}
+        Ok([first, more @ ..]) => {
+            let what = format!("git was told to overlook changes in {first}{}", and(more));
+            look.take_unread(tree, [what]);
+        }
+        Err(why) => look.take_unread(tree, [why.clone()]),
+    }
+    for module in &index.modules {
+        let module = match at(&tree.path.join(module)) {
+            Ok(Some(module)) => module,
+            // Not checked out.
+            Ok(None) => continue,
+            Err(why) => {
+                look.unread.push(why);
+                continue;
+            }
+        };
+        let git = Git {
+            tree: &module,
+            until: git.until,
+        };
+        match head_of(&git) {
+            Ok(head) => {
+                let commits = commits_of(&git, Some(head), look);
+                look.take(&module, Vec::new(), commits);
+            }
+            Err(why) => look.take_unread(&module, [why]),
+        }
+        look_beneath(&git, look);
+    }
+}
+
+/// Those of the `untracked` files that are somebody's work, and others that only
+/// the runner has told git to hide.
+fn new_files(
+    git: &Git,
+    untracked: Vec<String>,
+    workspace: Option<&Path>,
+    look: &mut Look,
+) -> Vec<String> {
+    let root = &git.tree.path;
+    let git_of_the_rule = served_residue::Git::until(git.until);
+    let refs = ServedRefs::under(workspace);
+    // What the repository itself ignores is no more work here than elsewhere.
+    let served = served_files(root, &refs, &git_of_the_rule, Ignored::LeftOut);
+    look.take_unread(git.tree, served.unjudged.clone());
+    let found = somebodys_work(root, untracked, served);
+    if let [(path, why), more @ ..] = &found.unsure[..] {
+        let what = format!("whether the runner put {path}{} there: {why}", and(more));
+        look.take_unread(git.tree, [what]);
+    }
+    found.work
+}
+
+/// How many more there are.
+fn and<T>(more: &[T]) -> String {
+    match more.len() {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    }
 }
 
 /// When the oldest of it came to be. A time that cannot be read is left out and
 /// named in `unread`. When there is no other, it is now: that is the only time at
 /// which the work is known to have been there.
-fn since(root: &Path, files: &[String], commits: &[Commit], unread: &mut Vec<String>) -> Ms {
+fn since(root: &Path, files: &[String], commits: &[Commit], unread: &mut Option<String>) -> Ms {
     let mut times: Vec<Ms> = commits.iter().map(|commit| commit.at).collect();
-    let mut without_time = None;
     for file in files {
         match came_to_be(&root.join(file)) {
             Ok(at) => times.push(at),
-            Err(e) => without_time = Some(format!("when {file} was written: {e}")),
+            Err(e) => *unread = Some(format!("when {file} was written: {e}")),
         }
     }
-    unread.extend(without_time);
     let oldest = times.into_iter().min();
     oldest.unwrap_or_else(crate::session::closing::now)
 }

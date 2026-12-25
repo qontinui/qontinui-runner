@@ -528,7 +528,6 @@ pub(super) async fn close(here: &Here, tab: &Tab, by: By) -> Came {
         was: Before {
             process_started,
             trees: details.trees,
-            trees_incomplete: false,
         },
         on_request: by == By::ARequest,
         at: super::now(),

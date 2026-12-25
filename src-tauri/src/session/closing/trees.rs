@@ -9,6 +9,7 @@ mod checkout;
 mod commits;
 mod elsewhere;
 mod git;
+mod index;
 mod only_here;
 mod own;
 mod remote;
@@ -31,6 +32,7 @@ use self::only_here::Look;
 use self::own::{Found, Whose};
 use super::beside::Beside;
 use super::tabs::Tab;
+use crate::auth::TenantScope;
 use crate::process_deadline::KILL_GRACE;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -105,6 +107,9 @@ pub(super) struct Own {
     pub answer: OwnWork,
     /// All of its trees, with or without such work.
     pub trees: Vec<PathBuf>,
+    /// Whether these are all. One that cannot be read, or of which it cannot be
+    /// told whose it is, is not among them.
+    pub all_known: bool,
     pub only_here: Vec<Tree>,
     /// What could not be read, and why.
     pub unread: Vec<String>,
@@ -115,12 +120,14 @@ impl Own {
         Own {
             answer: OwnWork::Unread,
             trees: Vec::new(),
+            all_known: false,
             only_here: Vec::new(),
             unread: vec![why],
         }
     }
 
     fn of(found: Found, looks: Vec<Look>) -> Self {
+        let all_known = found.unread.is_empty();
         let mut only_here = Vec::new();
         let mut unread = found.unread;
         for look in looks {
@@ -134,6 +141,7 @@ impl Own {
                 (true, true) => OwnWork::Saved,
             },
             trees: found.trees.into_iter().map(|tree| tree.path).collect(),
+            all_known,
             only_here,
             unread,
         }
@@ -147,6 +155,23 @@ pub(super) struct Elsewhere {
     pub root: PathBuf,
     /// By their path in the checkout.
     pub files: Vec<String>,
+}
+
+/// What the files that a session edited outside its own trees are now.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Edited {
+    pub still_modified: Vec<Elsewhere>,
+    /// What could not be read, and why.
+    pub unread: Vec<String>,
+}
+
+impl Edited {
+    pub fn unread(why: String) -> Self {
+        Edited {
+            still_modified: Vec::new(),
+            unread: vec![why],
+        }
+    }
 }
 
 /// The newest answer about the trees of the session in `tab`, which last did
@@ -172,11 +197,18 @@ pub(super) async fn own_work_now(tab: &Tab, now: Ms, limit: Duration) -> Own {
         .unwrap_or_else(|| Own::unread(format!("its own worktrees: {}", no_answer(limit))))
 }
 
-/// The same about `trees`, whoever they belong to, for the look after a close.
-pub(super) async fn look_at(trees: Vec<PathBuf>) -> Own {
+/// The same about a session that has no tab any more. `known`: the trees that
+/// were its own when it had one. The others are looked for again, because they
+/// may not have been readable then ([`Own::all_known`]).
+pub(super) async fn look_after_close(
+    session: &str,
+    tenant: TenantScope,
+    known: Vec<PathBuf>,
+    now: Ms,
+) -> Own {
     let until = Instant::now() + LONG;
-    let found = own::still_there(trees, until).await;
-    look_through(found, until, &BESIDE_THE_PASS).await
+    let whose = Whose::closed(session, tenant, known);
+    look_at_its_own(whose, now - LIST_KEPT, until, &BESIDE_THE_PASS).await
 }
 
 /// Which of `files`, that the session edited, are changed or new in a checkout
@@ -185,16 +217,14 @@ pub(super) async fn edited_elsewhere(
     files: Vec<PathBuf>,
     own: Vec<PathBuf>,
     limit: Duration,
-) -> Result<Vec<Elsewhere>, String> {
+) -> Edited {
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Edited::default();
     }
     let until = Instant::now() + limit.saturating_sub(ENDING);
     let look = move || elsewhere::still_modified(&files, &own, until);
-    match in_turn(&ASKED_NOW, until, look).await {
-        Some(found) => found,
-        None => Err(no_answer(limit)),
-    }
+    let edited = in_turn(&ASKED_NOW, until, look).await;
+    edited.unwrap_or_else(|| Edited::unread(no_answer(limit)))
 }
 
 /// Forget the sessions nobody asks about any more.
@@ -208,7 +238,7 @@ async fn look_at_its_own(
     until: Instant,
     line: &'static Semaphore,
 ) -> Own {
-    let found = own::find(whose, list_from, until).await;
+    let found = own::find(whose, list_from, until, line).await;
     look_through(found, until, line).await
 }
 
@@ -240,7 +270,7 @@ fn look(
     });
     async move {
         look.await.unwrap_or_else(|| Look {
-            only_here: None,
+            only_here: Vec::new(),
             unread: vec![format!("{}: there was no time left for it", path.display())],
         })
     }

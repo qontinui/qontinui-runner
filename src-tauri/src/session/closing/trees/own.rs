@@ -1,5 +1,7 @@
 //! Which worktrees are a session's own: those coord allocated to it, those this
-//! runner recorded as its own, and the one it is in.
+//! runner made for it, and those it was in, as long as they are nobody else's.
+//! Of another session's worktree, only the files it edited there itself count, as
+//! in a checkout that all share.
 //!
 //! What coord calls them does not matter. It says "abandoned" of the worktree of
 //! a session it has not heard from for a while, and "merged" when the pull
@@ -7,26 +9,35 @@
 //! transcript only mentions is not the session's own.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use serde_json::Value;
 use session_lifecycle::closing::Ms;
+use tokio::sync::Semaphore;
 
 use super::checkout::{around, at, is_there, readable, Checkout, Kind};
-use super::slots;
-use crate::agent_worktree::canonical_paths::{SCRIPT_WORKTREE_ROOT_DIRNAME, WORKTREE_ROOT_DIRNAME};
+use super::in_turn;
+use super::slots::{self, Recorded};
+use crate::agent_worktree::canonical_paths::{
+    path_is_within, SCRIPT_WORKTREE_ROOT_DIRNAME, WORKTREE_ROOT_DIRNAME,
+};
 use crate::auth::TenantScope;
 use crate::session::closing::coord;
 use crate::session::closing::tabs::Tab;
 use crate::session::transcript_last_turn::TAIL_WIDE;
 use crate::terminal::transcript::{find_claude_config_dirs, session_transcript_in};
 use qontinui_runner_lib::file_tail::read_tail_lossy;
-use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 const COORD_LIMIT: Duration = Duration::from_secs(20);
 
-/// The worktrees that are there, and what could not be read.
+/// Questions to coord at the same time.
+const AT_ONCE: usize = 4;
+
+/// The worktrees that are there, and what could not be read. Then there may be
+/// more of them.
 #[derive(Debug, Default)]
 pub(super) struct Found {
     pub trees: Vec<Checkout>,
@@ -59,12 +70,13 @@ impl Layout {
     }
 }
 
-/// What is asked about a session, taken from its tab at one moment.
+/// What is asked about a session, taken at one moment.
 pub(super) struct Whose {
     session: String,
     tenant: TenantScope,
     folder: Option<String>,
     account: Option<String>,
+    /// Worktrees that are its own beyond doubt.
     isolated: Result<Vec<PathBuf>, String>,
 }
 
@@ -78,112 +90,253 @@ impl Whose {
             isolated: tab.session.isolated_edit_worktree_paths(),
         }
     }
+
+    /// Of a session without a tab, with those that were its own when it had one.
+    pub fn closed(session: &str, tenant: TenantScope, known: Vec<PathBuf>) -> Self {
+        Whose {
+            session: session.to_string(),
+            tenant,
+            folder: None,
+            account: None,
+            isolated: Ok(known),
+        }
+    }
 }
 
 /// The worktrees of one session. `slots_from`: how old the list of the worktrees
 /// it ended a turn in may be.
-pub(super) async fn find(whose: Whose, slots_from: Ms, until: Instant) -> Found {
+pub(super) async fn find(
+    whose: Whose,
+    slots_from: Ms,
+    until: Instant,
+    line: &'static Semaphore,
+) -> Found {
     // A coord that hangs must not use up the time for the worktrees themselves.
     let soon = Instant::now() + until.saturating_duration_since(Instant::now()) / 2;
     let (allocated, recorded) = tokio::join!(
         allocated(&whose, soon),
         slots::of(&whose.session, slots_from, soon),
     );
-    let (session, folder, account) = (whose.session, whose.folder, whose.account);
-    let recorded = [recorded, whose.isolated];
-    on_disk(until, move || {
+    let Whose {
+        session,
+        tenant,
+        folder,
+        account,
+        isolated,
+    } = whose;
+    let id = session.clone();
+    let settled = on_disk(line, until, move || {
         let sources = Sources {
             allocated,
+            isolated,
             recorded,
-            folders: folders(&session, folder, account.as_deref()),
+            folders: folders(&id, folder, account.as_deref()),
         };
-        sources.settle(&Layout::here())
-    })
-    .await
+        sources.settle(&id, &Layout::here())
+    });
+    let settled = settled.await.unwrap_or_else(|why| Settled {
+        found: unread(why),
+        visited: Vec::new(),
+    });
+    let ask = |path: String| async move {
+        let limit = soon.saturating_duration_since(Instant::now());
+        coord::get(&path, tenant, limit.min(COORD_LIMIT)).await
+    };
+    settled.without_those_of_others(&session, ask).await
 }
 
-/// Those of `trees` that are still there.
-pub(super) async fn still_there(trees: Vec<PathBuf>, until: Instant) -> Found {
-    on_disk(until, move || {
-        let mut found = Settling::default();
-        for tree in &trees {
-            found.take([worktree_at(tree)]);
-        }
-        found.done
-    })
-    .await
+fn unread(why: String) -> Found {
+    Found {
+        trees: Vec::new(),
+        unread: vec![why],
+    }
 }
 
 /// Look at the disk, which may be one that does not answer.
-async fn on_disk(until: Instant, look: impl FnOnce() -> Found + Send + 'static) -> Found {
-    let why = match tokio::time::timeout_at(until.into(), spawn_blocking_tracked(look)).await {
-        Ok(Ok(found)) => return found,
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "the disk did not answer in time".to_string(),
-    };
-    Found {
-        trees: Vec::new(),
-        unread: vec![format!("its own worktrees: {why}")],
-    }
+async fn on_disk<T: Send + 'static>(
+    line: &'static Semaphore,
+    until: Instant,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let found = in_turn(line, until, look).await;
+    found.ok_or_else(|| "its own worktrees: the disk did not answer in time".to_string())
 }
 
 /// Everything that names a worktree of the session.
 struct Sources {
     /// As coord writes them.
     allocated: Result<Vec<String>, String>,
-    recorded: [Result<Vec<PathBuf>, String>; 2],
+    /// Made by the runner for the edits of this one session, or its own before.
+    isolated: Result<Vec<PathBuf>, String>,
+    /// Those it ended a turn in.
+    recorded: Result<Recorded, String>,
     /// Folders the session was in, inside of a worktree or not.
     folders: Vec<String>,
 }
 
 impl Sources {
-    fn settle(self, layout: &Result<Option<Layout>, String>) -> Found {
+    fn settle(self, session: &str, layout: &Result<Option<Layout>, String>) -> Settled {
         let mut found = Settling::default();
         match self.allocated {
             Ok(paths) => {
                 for path in &paths {
                     match places(path, layout) {
-                        Ok(places) => found.take(places.iter().map(|place| worktree_at(place))),
+                        Ok(places) => found.own(places.iter().map(|place| worktree_at(place))),
                         Err(why) => found.unread(format!("{path}: {why}")),
                     }
                 }
             }
             Err(why) => found.unread(format!("which worktrees coord gave it: {why}")),
         }
-        for recorded in self.recorded {
-            match recorded {
-                Ok(paths) => paths
-                    .iter()
-                    .for_each(|path| found.take([worktree_at(path)])),
-                Err(why) => found.unread(format!("which worktrees it worked in: {why}")),
-            }
+        let not_read = |why| format!("which worktrees it worked in: {why}");
+        match self.isolated {
+            Ok(paths) => paths.iter().for_each(|path| found.own([worktree_at(path)])),
+            Err(why) => found.unread(not_read(why)),
+        }
+        let recorded = self.recorded.unwrap_or_else(|why| Recorded {
+            trees: Vec::new(),
+            unread: vec![why],
+        });
+        for why in recorded.unread {
+            found.unread(not_read(why));
+        }
+        // After its own, which are not looked at again.
+        let roots = layout.as_ref().ok().and_then(Option::as_ref);
+        let roots = roots.map_or(&[][..], |layout| &layout.roots);
+        for path in &recorded.trees {
+            found.visited(worktree_at(path), session, roots);
         }
         for folder in self.folders.iter().filter(|folder| !folder.is_empty()) {
-            found.take([worktree_around(folder)]);
+            found.visited(worktree_around(folder), session, roots);
         }
         found.done
     }
 }
 
+/// A worktree the session was in, and in which no other ended a turn.
+#[derive(Debug)]
+struct Visited {
+    tree: Checkout,
+    branch: Option<String>,
+    /// It lies where worktrees are allocated.
+    allocated: bool,
+}
+
+#[derive(Debug, Default)]
+struct Settled {
+    found: Found,
+    visited: Vec<Visited>,
+}
+
+impl Settled {
+    /// Of the visited worktrees, only those count that coord allocated to nobody
+    /// else. `ask`: a question to coord.
+    async fn without_those_of_others<F>(self, session: &str, ask: impl Fn(String) -> F) -> Found
+    where
+        F: Future<Output = Result<Value, String>>,
+    {
+        let mut found = self.found;
+        let ask = &ask;
+        let asked = self.visited.into_iter().map(|visited| async move {
+            let of_another = match &visited.branch {
+                Some(branch) => {
+                    let path = format!(
+                        "/coord/sessions/worktrees?branch={}",
+                        urlencoding::encode(branch)
+                    );
+                    let answer = ask(path).await;
+                    answer.and_then(|answer| has_another(&answer, branch, &visited.tree, session))
+                }
+                None if visited.allocated => Err("it is on no branch to ask for".into()),
+                None => Ok(false),
+            };
+            (visited.tree, of_another)
+        });
+        let mut asked = futures::stream::iter(asked).buffered(AT_ONCE);
+        while let Some((tree, of_another)) = asked.next().await {
+            let there = tree.path.display();
+            match of_another {
+                Ok(false) => found.trees.push(tree),
+                Ok(true) => tracing::debug!(tree = %there, "it is another session's"),
+                Err(why) => {
+                    let why = format!("whether {there} is another session's: {why}");
+                    found.unread.push(why);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Does coord's answer about `branch` name another session for `tree`? A
+/// worktree it does not name may be one whose session never registered.
+fn has_another(
+    answer: &Value,
+    branch: &str,
+    tree: &Checkout,
+    session: &str,
+) -> Result<bool, String> {
+    if answer["filtersApplied"]["branch"] != branch || answer["sessionBridgeColumnPresent"] != true
+    {
+        return Err("coord did not answer for its branch".into());
+    }
+    let sessions = answer["sessions"].as_array();
+    let sessions = sessions.ok_or("coord's answer lacks the sessions")?;
+    // Below which folder it lies is known to this computer alone.
+    let same = |path: &str| {
+        let path = path.replace('\\', "/");
+        let mut parts = path.rsplit('/').map(str::to_lowercase);
+        let mut names = tree.path.iter().rev().take(2);
+        let mut name = || Some(names.next()?.to_string_lossy().to_lowercase());
+        let (last, above) = (name(), name());
+        parts.next() == last && above.is_some_and(|above| parts.any(|part| part == above))
+    };
+    for entry in sessions {
+        let id = entry["claudeCodeSessionId"].as_str();
+        if id.is_some_and(|id| id.eq_ignore_ascii_case(session)) {
+            continue;
+        }
+        let rows = entry["worktrees"].as_array().into_iter().flatten();
+        let mut paths = rows.filter_map(|row| row["worktreePath"].as_str());
+        if paths.any(same) {
+            return Ok(true);
+        }
+    }
+    match answer["nextCursor"].is_null() {
+        true => Ok(false),
+        false => Err("coord named only a part of them".into()),
+    }
+}
+
+/// The branch of a worktree, also while a rebase has taken it off.
+fn branch_of(tree: &Checkout) -> Option<String> {
+    let places = ["HEAD", "rebase-merge/head-name", "rebase-apply/head-name"];
+    places.iter().find_map(|place| {
+        let text = std::fs::read_to_string(tree.git_dir.join(place)).ok()?;
+        let name = text.trim();
+        let name = name.strip_prefix("ref: ").unwrap_or(name);
+        Some(name.strip_prefix("refs/heads/")?.to_string())
+    })
+}
+
 /// Every worktree once, whatever name led to it.
 #[derive(Default)]
 struct Settling {
-    done: Found,
+    done: Settled,
     seen: HashSet<PathBuf>,
 }
 
 impl Settling {
     /// `places`: where one and the same worktree may be. One that cannot be read
     /// counts only when it is at none of the others.
-    fn take(&mut self, places: impl IntoIterator<Item = Result<Option<Checkout>, String>>) {
+    fn own(&mut self, places: impl IntoIterator<Item = Result<Option<Checkout>, String>>) {
         let mut unread = None;
         for place in places {
             match place {
                 Ok(None) => {}
                 Ok(Some(tree)) => {
-                    let real = std::fs::canonicalize(&tree.path);
-                    if self.seen.insert(real.unwrap_or_else(|_| tree.path.clone())) {
-                        self.done.trees.push(tree);
+                    if self.is_new(&tree) {
+                        self.done.found.trees.push(tree);
                     }
                     return;
                 }
@@ -193,11 +346,50 @@ impl Settling {
         unread.into_iter().for_each(|why| self.unread(why));
     }
 
-    fn unread(&mut self, what: String) {
-        if !self.done.unread.contains(&what) {
-            self.done.unread.push(what);
+    fn visited(
+        &mut self,
+        tree: Result<Option<Checkout>, String>,
+        session: &str,
+        roots: &[PathBuf],
+    ) {
+        let tree = match tree {
+            Ok(Some(tree)) => tree,
+            Ok(None) => return,
+            Err(why) => return self.unread(why),
+        };
+        if !self.is_new(&tree) {
+            return;
+        }
+        match slots::others(&tree.git_dir, session) {
+            Ok(others) if others.is_empty() => {
+                let within = |root: &PathBuf| path_is_within(&real(root), &real(&tree.path));
+                let visited = Visited {
+                    branch: branch_of(&tree),
+                    allocated: roots.iter().any(within),
+                    tree,
+                };
+                self.done.visited.push(visited);
+            }
+            Ok(_) => tracing::debug!(tree = %tree.path.display(), "others work in it, too"),
+            Err(why) => self.unread(why),
         }
     }
+
+    fn is_new(&mut self, tree: &Checkout) -> bool {
+        self.seen.insert(real(&tree.path))
+    }
+
+    fn unread(&mut self, what: String) {
+        let unread = &mut self.done.found.unread;
+        if !unread.contains(&what) {
+            unread.push(what);
+        }
+    }
+}
+
+/// Without links on the way to it.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The worktree at `folder`. None when the folder is gone, or is something else.
@@ -254,14 +446,17 @@ fn rows(answer: &Value, session: &str) -> Result<Vec<String>, String> {
     }
     // In the second list are those that never registered.
     let lists = ["sessions", "unknown"].map(|list| answer[list].as_array());
-    let mut sessions = lists.into_iter().flatten().flatten();
-    let rows = sessions
-        .find(|entry| is_it(&entry["claudeCodeSessionId"]))
-        .and_then(|entry| entry["worktrees"].as_array())
-        .ok_or("coord's answer lacks this session")?;
-    let paths = rows.iter().map(|row| row["worktreePath"].as_str());
-    let paths: Option<Vec<String>> = paths.map(|path| Some(path?.to_string())).collect();
-    paths.ok_or_else(|| "coord's answer names no place for them".to_string())
+    let sessions = lists.into_iter().flatten().flatten();
+    // It may have registered more than once.
+    let its = sessions.filter(|entry| is_it(&entry["claudeCodeSessionId"]));
+    let rows: Option<Vec<&Vec<Value>>> = its.map(|entry| entry["worktrees"].as_array()).collect();
+    let rows = rows.filter(|rows| !rows.is_empty());
+    let rows = rows.ok_or("coord's answer lacks this session")?;
+    let paths = rows.into_iter().flatten();
+    let paths = paths.map(|row| Some(row["worktreePath"].as_str()?.to_string()));
+    paths
+        .collect::<Option<Vec<String>>>()
+        .ok_or_else(|| "coord's answer names no place for them".to_string())
 }
 
 /// Where a worktree can be that coord calls `path`. Coord counts from a folder it
@@ -271,6 +466,10 @@ fn places(path: &str, layout: &Result<Option<Layout>, String>) -> Result<Vec<Pat
     let path = path.replace('\\', "/");
     if Path::new(&path).is_absolute() {
         return Ok(vec![path.into()]);
+    }
+    let on_a_drive = path.get(1..3) == Some(":/");
+    if on_a_drive || path.starts_with('/') {
+        return Err("a path of another computer".into());
     }
     let Some(layout) = layout.as_ref().map_err(String::clone)? else {
         return Err("this runner has no workspace to look for it in".into());

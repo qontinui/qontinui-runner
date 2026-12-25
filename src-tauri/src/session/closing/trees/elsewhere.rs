@@ -10,23 +10,18 @@ use std::time::Instant;
 
 use super::checkout::{around, readable, Checkout};
 use super::git::Git;
-use super::{status, Elsewhere};
+use super::{status, Edited, Elsewhere};
 use crate::agent_worktree::canonical_paths::path_is_within;
 use crate::util::existing_ancestor::resolve_through_existing_path;
 
 /// Windows takes no more than 32,000 characters for one command.
 const AT_ONCE: usize = 50;
 
-/// Those of `files` that are changed or new where they are. `Err` when there is
-/// none and some could not be read. Blocks.
-pub(super) fn still_modified(
-    files: &[PathBuf],
-    own: &[PathBuf],
-    until: Instant,
-) -> Result<Vec<Elsewhere>, String> {
+/// Those of `files` that are changed or new where they are. Blocks.
+pub(super) fn still_modified(files: &[PathBuf], own: &[PathBuf], until: Instant) -> Edited {
     let real = |tree: &PathBuf| std::fs::canonicalize(tree).unwrap_or_else(|_| tree.clone());
     let own: Vec<PathBuf> = own.iter().map(real).collect();
-    let mut unread = None;
+    let mut edited = Edited::default();
     let mut by_checkout: BTreeMap<PathBuf, (Checkout, Vec<String>)> = BTreeMap::new();
     for file in files {
         match place_of(file, &own) {
@@ -35,11 +30,10 @@ pub(super) fn still_modified(
                 let known = by_checkout.entry(checkout.path.clone());
                 known.or_insert((checkout, Vec::new())).1.push(name);
             }
-            Err(why) => unread = Some(why),
+            Err(why) => edited.unread.push(why),
         }
     }
 
-    let mut found = Vec::new();
     for (checkout, names) in by_checkout.into_values() {
         let git = Git {
             tree: &checkout,
@@ -56,19 +50,18 @@ pub(super) fn still_modified(
                 Err(why) => Some(why),
             };
             let there = checkout.path.display();
-            unread = why.map(|why| format!("{there}: {why}")).or(unread);
+            edited
+                .unread
+                .extend(why.map(|why| format!("{there}: {why}")));
         }
         if !modified.is_empty() {
-            found.push(Elsewhere {
+            edited.still_modified.push(Elsewhere {
                 root: checkout.path,
                 files: modified,
             });
         }
     }
-    match unread {
-        Some(why) if found.is_empty() => Err(why),
-        _ => Ok(found),
-    }
+    edited
 }
 
 /// The checkout `file` lies in, and what the file is called there. None for a
