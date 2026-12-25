@@ -867,6 +867,21 @@ mod outcome_alert_tests {
         assert_eq!(alert["severity"], "warning");
     }
 
+    /// A stage stopped for cost before its verification loop ran has a result
+    /// of its own: not a pass, no completion phase, and an alert naming the cost.
+    #[test]
+    fn a_stage_stopped_for_cost_before_verifying_is_announced_as_such() {
+        let result = LoopResult::stopped_for_cost(3, "over budget".to_string());
+        assert!(!result.verification_passed);
+        assert!(!result.should_run_completion());
+        let alert = build_outcome_alert(&result, std::time::Duration::from_secs(5), 0);
+        assert_eq!(
+            alert["message"],
+            "STOPPED FOR COST after 3 iteration(s) - over budget"
+        );
+        assert_eq!(alert["severity"], "warning");
+    }
+
     /// The control: a run that failed its checks still says so.
     #[test]
     fn a_failed_exit_is_still_announced_as_failed() {
