@@ -2001,8 +2001,7 @@ mod tests {
     }
 
     /// A finished session's last message can sit hundreds of KB from the end,
-    /// behind attachment records (262-664 KB measured on 89 of 186 idle
-    /// sessions on one box). Missing it reads `transcript_age_unknown`, which
+    /// behind attachment records. Missing it reads `transcript_age_unknown`, which
     /// never closes.
     #[test]
     fn a_last_message_behind_hundreds_of_kb_of_attachments_is_found() {

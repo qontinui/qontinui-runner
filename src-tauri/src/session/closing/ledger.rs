@@ -5,8 +5,7 @@
 //! say nothing here; a search for a few words picks out the rest before any of
 //! them is parsed.
 //!
-//! **How a background command ends in a transcript** (measured on 3,520 of
-//! them): with a `<task-notification>` that carries a `<status>`, or with the
+//! **How a background command ends in a transcript**: with a `<task-notification>` that carries a `<status>`, or with the
 //! result of the `TaskStop` that ended it, which writes no notification. A
 //! monitor's notification without a status is one of its events, not its end.
 
