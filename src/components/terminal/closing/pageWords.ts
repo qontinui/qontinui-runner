@@ -314,8 +314,10 @@ function whyPaused(source: string | null): string {
       return NO_MEMORY;
     case FALSE_CLOSE:
       return "a tab was closed there with work left";
+    case null:
+      return "of something that is not known here";
     default:
-      return "of something its runner has not named";
+      return `of “${source}”`;
   }
 }
 
