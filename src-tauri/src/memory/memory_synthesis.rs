@@ -78,7 +78,7 @@
 //!    - **Local embedding service unavailable** — the embed call errors, and so
 //!      does a second try with the preflight text. Every kind needs a vector, so
 //!      the tick ENDS for every tenant. When the second try works, only that one
-//!      job is left behind.
+//!      job is left behind; two such jobs in a row end the tick all the same.
 //!    - **Local embedding service off-spec** — it ANSWERS, but with a vector
 //!      that is not [`EMBEDDING_DIM`] wide, so it is not in the space
 //!      [`EMBEDDING_MODEL_TAG`] names. Posting it would tag a foreign space as
@@ -266,7 +266,7 @@ pub enum PollOutcome {
     /// Nothing this tick could serve was waiting. Once a tick has shown that
     /// this machine has no LLM credentials it stops asking about synthesis, so
     /// a tenant read after that may still have synthesis jobs; the tick itself
-    /// then ranks as `Disabled`.
+    /// then normally ranks as `Disabled`.
     Idle,
     /// This runner can't do the work right now (no LLM credentials, or the
     /// local embedding service is down). Jobs it had claimed and could not do
@@ -356,6 +356,8 @@ struct Lane {
     processed: usize,
     /// A synthesis job was left behind for lack of LLM credentials.
     left_synthesis: bool,
+    /// A job was left behind because it could not be embedded, and why.
+    unembedded: Option<&'static str>,
     /// Set once the tick is finished with this tenant.
     ended: Option<PollOutcome>,
 }
@@ -367,6 +369,8 @@ impl Lane {
             PollOutcome::Disabled(DISABLED_NO_LLM)
         } else if self.processed > 0 {
             PollOutcome::Processed(self.processed)
+        } else if let Some(reason) = self.unembedded {
+            PollOutcome::Disabled(reason)
         } else {
             PollOutcome::Idle
         }
@@ -379,6 +383,7 @@ enum Batch {
     Served {
         processed: usize,
         left_synthesis: bool,
+        unembedded: Option<&'static str>,
     },
     /// The claim itself failed.
     Retry(String),
@@ -433,7 +438,7 @@ impl MemoryJobPoller {
     /// and with its own device-JWT slot, synthesizer = warm Claude, embedder =
     /// the local embedding service.
     pub fn new() -> Self {
-        let mut poller = Self::with_probes(
+        let mut poller = Self::for_tenants(
             Box::new(bound_tenants),
             Box::new(crate::egress::transcript_sync_gate_for),
             Box::new(crate::auth::device_bearer_for),
@@ -443,9 +448,9 @@ impl MemoryJobPoller {
         poller
     }
 
-    /// Injectable constructor for tests. Records its ticks in a state of its
-    /// own, not the process-wide one.
-    fn with_probes(
+    /// Injectable constructor. Records its ticks in a state of its own, not the
+    /// process-wide one.
+    fn for_tenants(
         tenants: TenantsProvider,
         gate: TenantGate,
         bearer: TenantBearer,
@@ -460,6 +465,33 @@ impl MemoryJobPoller {
             warned: Mutex::new(HashSet::new()),
             health: Arc::new(PollerState::default()),
         }
+    }
+
+    /// A poller with no recorded binding: one scope, the default credential's.
+    #[cfg(test)]
+    fn with_probes(
+        gate: Box<dyn Fn() -> bool + Send + Sync>,
+        bearer: Box<dyn Fn() -> Option<String> + Send + Sync>,
+        synthesizer: Synthesizer,
+    ) -> Self {
+        Self::for_tenants(
+            Box::new(Vec::new),
+            Box::new(move |_| {
+                if gate() {
+                    TranscriptGate::Open
+                } else {
+                    TranscriptGate::UserConsentOff
+                }
+            }),
+            Box::new(move |_| bearer()),
+            synthesizer,
+        )
+    }
+
+    /// How many (tenant, gate) pairs have warned.
+    #[cfg(test)]
+    fn warnings(&self) -> usize {
+        self.warned.lock().unwrap().len()
     }
 
     /// Point the poller at a specific embedding service (tests aim this at a
@@ -560,6 +592,7 @@ impl MemoryJobPoller {
                 tenant,
                 processed: 0,
                 left_synthesis: false,
+                unembedded: None,
                 ended: self.admit(tenant).err(),
             })
             .collect();
@@ -575,6 +608,7 @@ impl MemoryJobPoller {
         }
 
         let mut kinds = CLAIM_KINDS;
+        let mut last_embed_failed = false;
         loop {
             let mut served_any = false;
             for i in 0..lanes.len() {
@@ -591,14 +625,19 @@ impl MemoryJobPoller {
                         continue;
                     }
                 };
-                match self.serve_batch(client, base, &bearer, kinds).await {
+                match self
+                    .serve_batch(client, base, &bearer, kinds, &mut last_embed_failed)
+                    .await
+                {
                     Batch::Empty => lane.ended = Some(lane.drained()),
                     Batch::Served {
                         processed,
                         left_synthesis,
+                        unembedded,
                     } => {
                         served_any = true;
                         lane.processed += processed;
+                        lane.unembedded = lane.unembedded.or(unembedded);
                         if left_synthesis {
                             lane.left_synthesis = true;
                             kinds = CLAIM_KINDS_NO_LLM;
@@ -651,12 +690,16 @@ impl MemoryJobPoller {
 
     /// Claim one batch with `bearer` and process it. Results are posted with the
     /// same bearer: the backend applies a result to the tenant that presents it.
+    ///
+    /// `last_embed_failed` spans the tick: one job that cannot be embedded is
+    /// left behind, two in a row mean this machine cannot embed real jobs.
     async fn serve_batch(
         &self,
         client: &reqwest::Client,
         base: &str,
         bearer: &str,
         kinds: &[&str],
+        last_embed_failed: &mut bool,
     ) -> Batch {
         let claim_url = format!("{base}/api/v1/memory/jobs/claim");
         // coord-auth-exempt(not-coord): `qontinui-web` `/api/v1/memory/jobs/claim`.
@@ -678,6 +721,7 @@ impl MemoryJobPoller {
 
         let mut processed = 0usize;
         let mut left_synthesis = false;
+        let mut unembedded = None;
         for job in jobs {
             // Dispatch on the job's kind. Each arm yields either a result body
             // to post, or a halt that leaves this job for the backend reaper.
@@ -714,24 +758,31 @@ impl MemoryJobPoller {
                 }
                 Err(JobHalt::NoEmbedder(reason)) => {
                     // The embedding service answers a text it cannot handle the
-                    // way it answers when it is broken. Ask it again: one bad
-                    // job must not cost every tenant its tick.
-                    let embedder_works = self.preflight().await.is_ok();
+                    // way it answers when it is broken, so one bad job must not
+                    // cost every tenant its tick. A second failure in a row is
+                    // the machine: the preflight text is short, and real jobs
+                    // can fail while it still works.
+                    let leave_only_this = !*last_embed_failed && self.preflight().await.is_ok();
+                    *last_embed_failed = true;
                     warn!(
                         job_id = %job.job_id,
                         kind,
                         %reason,
-                        embedder_works,
+                        ends_tick = !leave_only_this,
                         "memory_jobs: could not embed this job — leaving it un-resulted for \
                          the backend reaper"
                     );
-                    if embedder_works {
+                    if leave_only_this {
+                        unembedded = Some(reason);
                         continue;
                     }
                     return Batch::NoEmbedder(reason);
                 }
             };
 
+            if !matches!(body, ResultBody::Failure(_)) {
+                *last_embed_failed = false;
+            }
             self.post_result(client, base, bearer, &job.job_id, body)
                 .await;
             processed += 1;
@@ -740,6 +791,7 @@ impl MemoryJobPoller {
         Batch::Served {
             processed,
             left_synthesis,
+            unembedded,
         }
     }
 
@@ -962,8 +1014,9 @@ enum JobHalt {
     /// `failure` POST — that would burn the job's `attempt` for a condition the
     /// job did not cause.
     NoLlm,
-    /// The local embedder is down or off-spec, and every kind needs a vector.
-    /// End the tick; leave the claimed jobs un-resulted, for the same reason.
+    /// The local embedder gave no usable vector for this job. Leave it
+    /// un-resulted, for the same reason; [`MemoryJobPoller::serve_batch`]
+    /// decides whether the tick goes on.
     NoEmbedder(&'static str),
     /// Skip just this job (e.g. a panicking synthesizer closure) and continue
     /// the batch. Also leaves the job for the reaper.
@@ -1083,7 +1136,8 @@ const OUTCOME_EGRESS_OFF: u8 = 8;
 struct PollerState {
     /// Set once the poll loop task has been spawned.
     spawned: AtomicBool,
-    /// The most recent tick; `None` = no tick yet.
+    /// The most recent tick, or the running one as of its last round; `None` =
+    /// nothing recorded yet.
     last_tick: Mutex<Option<RecordedTick>>,
 }
 
@@ -1163,8 +1217,8 @@ fn describe_outcome(code: u8) -> (Option<&'static str>, Option<bool>, Option<&'s
         ),
         OUTCOME_PROCESSED => (Some("processed"), Some(true), None),
         OUTCOME_RETRY => (Some("retry"), Some(true), Some("transient_transport")),
-        // No tick has completed yet (the loop waits `INITIAL_DELAY` before
-        // its first poll). UNKNOWN — deliberately not rendered as "fine".
+        // Nothing recorded yet (the loop waits `INITIAL_DELAY` before its first
+        // poll). UNKNOWN — deliberately not rendered as "fine".
         _ => (None, None, None),
     }
 }
@@ -1203,9 +1257,10 @@ fn render_poller_health(spawned: bool, tick: Option<&RecordedTick>) -> JsonValue
 
 /// The memory job poller's effective state, for `/health`.
 ///
-/// `lastOutcome` / `gatesOpen` / `blockedBy` are `null` until the first tick
-/// completes — that is UNKNOWN, never "healthy". `tenants` has one entry per
-/// bound tenant the last tick looked at; the top-level fields rank them (see
+/// `lastOutcome` / `gatesOpen` / `blockedBy` are `null` until the first round
+/// of the first tick is done — that is UNKNOWN, never "healthy". A tick is
+/// recorded after each of its rounds and at its end. `tenants` has one entry
+/// per bound tenant that tick looked at; the top-level fields rank them (see
 /// [`TickReport::new`]).
 pub fn poller_health() -> JsonValue {
     POLLER_STATE.render()
@@ -1389,19 +1444,6 @@ mod tests {
         format!("http://{addr}/api/embeddings/compute-text")
     }
 
-    fn user_gate(open: bool) -> TranscriptGate {
-        if open {
-            TranscriptGate::Open
-        } else {
-            TranscriptGate::UserConsentOff
-        }
-    }
-
-    /// How many (tenant, gate) pairs have warned.
-    fn warnings(p: &MemoryJobPoller) -> usize {
-        p.warned.lock().unwrap().len()
-    }
-
     /// A poller whose embedder is up (points at a local fake).
     async fn poller(
         gate_open: bool,
@@ -1419,9 +1461,8 @@ mod tests {
         embed_url: &str,
     ) -> MemoryJobPoller {
         MemoryJobPoller::with_probes(
-            Box::new(Vec::new),
-            Box::new(move |_| user_gate(gate_open)),
-            Box::new(move |_| bearer.map(str::to_string)),
+            Box::new(move || gate_open),
+            Box::new(move || bearer.map(str::to_string)),
             synth,
         )
         .with_embedder(EmbeddingClient::with_url(embed_url))
@@ -1467,7 +1508,7 @@ mod tests {
     async fn consent_gate_off_warns_exactly_once_across_many_polls() {
         let (base, rec) = spawn_fake_jobs_web(vec![synth_job("j1", &["a"])]).await;
         let p = poller(false, Some("test.jwt"), ok_synth()).await;
-        assert_eq!(warnings(&p), 0, "nothing warned before the first tick");
+        assert_eq!(p.warnings(), 0, "nothing warned before the first tick");
         let client = reqwest::Client::new();
         for _ in 0..5 {
             assert_eq!(
@@ -1477,7 +1518,7 @@ mod tests {
             );
         }
         assert_eq!(
-            warnings(&p),
+            p.warnings(),
             1,
             "consent warn fires ONCE across N ticks, not once per 600s tick"
         );
@@ -1495,9 +1536,8 @@ mod tests {
         let gate_flag = Arc::clone(&open);
         let embed_url = spawn_fake_embedder().await;
         let p = MemoryJobPoller::with_probes(
-            Box::new(Vec::new),
-            Box::new(move |_| user_gate(gate_flag.load(Ordering::Relaxed))),
-            Box::new(|_| Some("test.jwt".to_string())),
+            Box::new(move || gate_flag.load(Ordering::Relaxed)),
+            Box::new(|| Some("test.jwt".to_string())),
             ok_synth(),
         )
         .with_embedder(EmbeddingClient::with_url(&embed_url));
@@ -1522,7 +1562,7 @@ mod tests {
             "a claim attempt on the next tick, no restart"
         );
         assert_eq!(
-            warnings(&p),
+            p.warnings(),
             1,
             "the one warn was from the closed tick; the open tick adds none"
         );
@@ -1537,7 +1577,7 @@ mod tests {
             p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Idle
         );
-        assert_eq!(warnings(&p), 0);
+        assert_eq!(p.warnings(), 0);
     }
 
     // -----------------------------------------------------------------------
@@ -1582,7 +1622,7 @@ mod tests {
     async fn poller_health_names_the_tenant_switch_when_it_closed_the_gate() {
         use crate::egress::{test_support::pin, Flow, Level};
         let _pin = pin(Flow::TranscriptSync, Level::Off);
-        let p = MemoryJobPoller::with_probes(
+        let p = MemoryJobPoller::for_tenants(
             Box::new(Vec::new),
             Box::new(|tenant| {
                 crate::egress::transcript_gate_with(
@@ -1590,7 +1630,7 @@ mod tests {
                     || true,
                 )
             }),
-            Box::new(|_| None),
+            Box::new(|_| Some("test.jwt".to_string())),
             ok_synth(),
         );
         p.poll_once(&reqwest::Client::new(), "http://127.0.0.1:9")
@@ -2033,491 +2073,559 @@ mod tests {
         assert!(msg.trim_end().ends_with("Mental model:"));
     }
 
-    // -----------------------------------------------------------------------
-    // One tick serves every bound tenant (plan
-    // `2026-12-25-devops-the-runner-embeds-memories-for-its-default-tenant-only`)
-    // -----------------------------------------------------------------------
-
-    const TENANT_A: Uuid = Uuid::from_u128(0xa);
-    const TENANT_B: Uuid = Uuid::from_u128(0xb);
-    const TENANT_C: Uuid = Uuid::from_u128(0xc);
-
-    fn jwt(tenant: &Uuid) -> String {
-        format!("jwt-{tenant}")
+    /// A claim takes a lease, so a machine that cannot embed takes none. Says it
+    /// through [`MemoryJobPoller::poll_once`] and the requests alone, so it also
+    /// runs against a poller that has no preflight.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_that_cannot_embed_claims_nothing() {
+        let (base, rec) = spawn_fake_jobs_web(vec![embed_job("e1", &["a"])]).await;
+        let p = poller_with_embed_url(true, Some("test.jwt"), ok_synth(), EMBEDDER_DOWN_URL);
+        p.poll_once(&reqwest::Client::new(), &base).await;
+        assert_eq!(rec.lock().await.claim_calls, 0);
     }
 
-    /// A jobs backend that, like the real one, answers each bearer with its own
-    /// tenant's jobs.
-    #[derive(Default)]
-    struct TenantWeb {
-        /// Batches still to hand out, by bearer.
-        batches: std::collections::HashMap<String, std::collections::VecDeque<Vec<JsonValue>>>,
-        /// Bearers whose claims fail with a 503.
-        broken: HashSet<String>,
-        /// (bearer, kinds) of each claim.
-        claims: Vec<(String, JsonValue)>,
-        /// (bearer, job_id, body) of each result.
-        results: Vec<(String, String, JsonValue)>,
-    }
+    /// One tick serves every bound tenant (plan
+    /// `2026-12-25-devops-the-runner-embeds-memories-for-its-default-tenant-only`).
+    mod bound_tenants {
+        use super::*;
 
-    impl TenantWeb {
-        fn queue(mut self, tenant: &Uuid, batches: Vec<Vec<JsonValue>>) -> Self {
-            self.batches.insert(jwt(tenant), batches.into());
-            self
+        const TENANT_A: Uuid = Uuid::from_u128(0xa);
+        const TENANT_B: Uuid = Uuid::from_u128(0xb);
+        const TENANT_C: Uuid = Uuid::from_u128(0xc);
+
+        fn jwt(tenant: &Uuid) -> String {
+            format!("jwt-{tenant}")
         }
 
-        fn claimed_by(&self, tenant: &Uuid) -> usize {
-            let bearer = jwt(tenant);
-            self.claims.iter().filter(|(b, _)| *b == bearer).count()
+        /// A jobs backend that, like the real one, answers each bearer with its own
+        /// tenant's jobs.
+        #[derive(Default)]
+        struct TenantWeb {
+            /// Batches still to hand out, by bearer.
+            batches: std::collections::HashMap<String, std::collections::VecDeque<Vec<JsonValue>>>,
+            /// Bearers whose claims fail with a 503.
+            broken: HashSet<String>,
+            /// (bearer, kinds) of each claim.
+            claims: Vec<(String, JsonValue)>,
+            /// (bearer, job_id, body) of each result.
+            results: Vec<(String, String, JsonValue)>,
         }
 
-        /// (bearer, job_id) of each result, in the order they arrived.
-        fn posted(&self) -> Vec<(String, &str)> {
-            self.results
+        impl TenantWeb {
+            fn queue(mut self, tenant: &Uuid, batches: Vec<Vec<JsonValue>>) -> Self {
+                self.batches.insert(jwt(tenant), batches.into());
+                self
+            }
+
+            fn claimed_by(&self, tenant: &Uuid) -> usize {
+                let bearer = jwt(tenant);
+                self.claims.iter().filter(|(b, _)| *b == bearer).count()
+            }
+
+            /// (bearer, job_id) of each result, in the order they arrived.
+            fn posted(&self) -> Vec<(String, &str)> {
+                self.results
+                    .iter()
+                    .map(|(b, id, _)| (b.clone(), id.as_str()))
+                    .collect()
+            }
+        }
+
+        fn bearer_of(headers: &axum::http::HeaderMap) -> String {
+            headers["authorization"]
+                .to_str()
+                .unwrap()
+                .trim_start_matches("Bearer ")
+                .to_string()
+        }
+
+        async fn spawn_tenant_web(web: TenantWeb) -> (String, Arc<TokMutex<TenantWeb>>) {
+            type Web = AxumState<Arc<TokMutex<TenantWeb>>>;
+            let state = Arc::new(TokMutex::new(web));
+            let app: Router = Router::new()
+                .route(
+                    "/api/v1/memory/jobs/claim",
+                    post(
+                        |AxumState(web): Web,
+                         headers: axum::http::HeaderMap,
+                         Json(body): Json<JsonValue>| async move {
+                            let bearer = bearer_of(&headers);
+                            let mut web = web.lock().await;
+                            web.claims.push((bearer.clone(), body["kinds"].clone()));
+                            if web.broken.contains(&bearer) {
+                                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                            }
+                            let jobs = web
+                                .batches
+                                .get_mut(&bearer)
+                                .and_then(|b| b.pop_front())
+                                .unwrap_or_default();
+                            Ok(Json(json!({ "jobs": jobs })))
+                        },
+                    ),
+                )
+                .route(
+                    "/api/v1/memory/jobs/{job_id}/result",
+                    post(
+                        |AxumState(web): Web,
+                         Path(job_id): Path<String>,
+                         headers: axum::http::HeaderMap,
+                         Json(body): Json<JsonValue>| async move {
+                            let bearer = bearer_of(&headers);
+                            web.lock().await.results.push((bearer, job_id, body));
+                            Json(json!({ "status": "applied" }))
+                        },
+                    ),
+                )
+                .with_state(state.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), state)
+        }
+
+        /// A poller bound to `tenants`, every gate open and every credential held.
+        async fn bound_poller(tenants: &[Uuid], synth: Synthesizer) -> MemoryJobPoller {
+            let tenants = tenants.to_vec();
+            MemoryJobPoller::for_tenants(
+                Box::new(move || tenants.clone()),
+                Box::new(|_| TranscriptGate::Open),
+                Box::new(|tenant| Some(jwt(tenant.expect("a bound tenant is always named")))),
+                synth,
+            )
+            .with_embedder(EmbeddingClient::with_url(&spawn_fake_embedder().await))
+        }
+
+        fn outcome_of(report: &TickReport, tenant: Uuid) -> &PollOutcome {
+            &report
+                .tenants
                 .iter()
-                .map(|(b, id, _)| (b.clone(), id.as_str()))
-                .collect()
+                .find(|t| t.tenant == Some(tenant))
+                .expect("the report names every bound tenant")
+                .outcome
         }
-    }
 
-    fn bearer_of(headers: &axum::http::HeaderMap) -> String {
-        headers["authorization"]
-            .to_str()
-            .unwrap()
-            .trim_start_matches("Bearer ")
-            .to_string()
-    }
-
-    async fn spawn_tenant_web(web: TenantWeb) -> (String, Arc<TokMutex<TenantWeb>>) {
-        type Web = AxumState<Arc<TokMutex<TenantWeb>>>;
-        let state = Arc::new(TokMutex::new(web));
-        let app: Router = Router::new()
-            .route(
-                "/api/v1/memory/jobs/claim",
-                post(
-                    |AxumState(web): Web,
-                     headers: axum::http::HeaderMap,
-                     Json(body): Json<JsonValue>| async move {
-                        let bearer = bearer_of(&headers);
-                        let mut web = web.lock().await;
-                        web.claims.push((bearer.clone(), body["kinds"].clone()));
-                        if web.broken.contains(&bearer) {
-                            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-                        }
-                        let jobs = web
-                            .batches
-                            .get_mut(&bearer)
-                            .and_then(|b| b.pop_front())
-                            .unwrap_or_default();
-                        Ok(Json(json!({ "jobs": jobs })))
-                    },
-                ),
-            )
-            .route(
-                "/api/v1/memory/jobs/{job_id}/result",
-                post(
-                    |AxumState(web): Web,
-                     Path(job_id): Path<String>,
-                     headers: axum::http::HeaderMap,
-                     Json(body): Json<JsonValue>| async move {
-                        let bearer = bearer_of(&headers);
-                        web.lock().await.results.push((bearer, job_id, body));
-                        Json(json!({ "status": "applied" }))
-                    },
-                ),
-            )
-            .with_state(state.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        (format!("http://{addr}"), state)
-    }
-
-    /// A poller bound to `tenants`, every gate open and every credential held.
-    async fn bound_poller(tenants: &[Uuid], synth: Synthesizer) -> MemoryJobPoller {
-        let tenants = tenants.to_vec();
-        MemoryJobPoller::with_probes(
-            Box::new(move || tenants.clone()),
-            Box::new(|_| TranscriptGate::Open),
-            Box::new(|tenant| Some(jwt(tenant.expect("a bound tenant is always named")))),
-            synth,
-        )
-        .with_embedder(EmbeddingClient::with_url(&spawn_fake_embedder().await))
-    }
-
-    fn outcome_of(report: &TickReport, tenant: Uuid) -> &PollOutcome {
-        &report
-            .tenants
-            .iter()
-            .find(|t| t.tenant == Some(tenant))
-            .expect("the report names every bound tenant")
-            .outcome
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn every_bound_tenant_is_served_with_its_own_credential() {
-        let (base, web) = spawn_tenant_web(
-            TenantWeb::default()
-                .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
-                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
-        )
-        .await;
-        let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth()).await;
-        let report = p.poll_once(&reqwest::Client::new(), &base).await;
-
-        assert_eq!(report.outcome, PollOutcome::Processed(2));
-        assert_eq!(
-            web.lock().await.posted(),
-            [(jwt(&TENANT_A), "a1"), (jwt(&TENANT_B), "b1")],
-            "each result goes back under the credential that claimed it"
-        );
-    }
-
-    /// A slot miss skips that tenant. It must not be claimed for with anyone
-    /// else's credential, and the others go on.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_tenant_without_a_credential_is_skipped_and_said_so() {
-        let (base, web) = spawn_tenant_web(
-            TenantWeb::default()
-                .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
-                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
-        )
-        .await;
-        let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
-        p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_B).map(jwt));
-        // What production answers for a tenant whose switch coord could not be
-        // asked about.
-        p.gate = Box::new(|tenant| {
-            if tenant == Some(TENANT_B) {
-                TranscriptGate::TenantSwitchOff
-            } else {
-                TranscriptGate::Open
-            }
-        });
-        let report = p.poll_once(&reqwest::Client::new(), &base).await;
-
-        assert_eq!(
-            *outcome_of(&report, TENANT_B),
-            PollOutcome::NoAuth,
-            "the missing credential is the cause to name, not the unread switch"
-        );
-        assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(1));
-        let web = web.lock().await;
-        assert!(web.claims.iter().all(|(b, _)| *b == jwt(&TENANT_A)));
-        assert_eq!(web.posted(), [(jwt(&TENANT_A), "a1")]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_tenant_whose_egress_switch_is_off_gets_no_request() {
-        let (base, web) = spawn_tenant_web(
-            TenantWeb::default()
-                .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
-                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
-        )
-        .await;
-        let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
-        p.gate = Box::new(|tenant| {
-            if tenant == Some(TENANT_B) {
-                TranscriptGate::TenantSwitchOff
-            } else {
-                TranscriptGate::Open
-            }
-        });
-        let report = p.poll_once(&reqwest::Client::new(), &base).await;
-
-        assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::EgressOff);
-        assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(1));
-        assert_eq!(web.lock().await.claimed_by(&TENANT_B), 0);
-    }
-
-    /// Tenants take turns, one batch each, so a long backlog delays the others
-    /// by a batch and not by its whole length.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_long_backlog_does_not_starve_the_next_tenant() {
-        let backlog = ["a1", "a2", "a3"].map(|id| vec![embed_job(id, &["x"])]);
-        let (base, web) = spawn_tenant_web(
-            TenantWeb::default()
-                .queue(&TENANT_A, backlog.to_vec())
-                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
-        )
-        .await;
-        let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth()).await;
-        let report = p.poll_once(&reqwest::Client::new(), &base).await;
-
-        assert_eq!(report.outcome, PollOutcome::Processed(4));
-        let web = web.lock().await;
-        let order: Vec<&str> = web.posted().into_iter().map(|(_, id)| id).collect();
-        assert_eq!(order, ["a1", "b1", "a2", "a3"]);
-    }
-
-    /// A device with no recorded binding keeps polling the default scope.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn no_recorded_binding_polls_once_with_the_default_credential() {
-        let (base, web) = spawn_tenant_web(TenantWeb::default()).await;
-        let mut p = bound_poller(&[], ok_synth()).await;
-        p.bearer = Box::new(|tenant| tenant.is_none().then(|| "default.jwt".to_string()));
-        let report = p.poll_once(&reqwest::Client::new(), &base).await;
-
-        assert_eq!(report.outcome, PollOutcome::Idle);
-        let web = web.lock().await;
-        assert_eq!(web.claims.len(), 1);
-        assert_eq!(web.claims[0].0, "default.jwt");
-        assert_eq!(p.health.render()["tenants"], json!([]));
-    }
-
-    #[test]
-    fn the_default_binding_is_polled_first() {
-        assert_eq!(
-            default_first(vec![TENANT_A, TENANT_B, TENANT_C], Some(TENANT_C)),
-            [TENANT_C, TENANT_A, TENANT_B]
-        );
-        assert_eq!(
-            default_first(vec![TENANT_B, TENANT_A], None),
-            [TENANT_B, TENANT_A]
-        );
-    }
-
-    /// `/health` has a line per bound tenant, and its top level does not call
-    /// the tick idle while one of them failed.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn health_names_every_bound_tenant_and_ranks_a_failure_first() {
-        let mut web = TenantWeb::default();
-        web.broken.insert(jwt(&TENANT_B));
-        let (base, _web) = spawn_tenant_web(web).await;
-        let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
-        p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
-        let report = p.poll_once(&reqwest::Client::new(), &base).await;
-
-        let health = p.health.render();
-        assert_eq!(health["lastOutcome"], json!("retry"));
-        let tenants = health["tenants"].as_array().unwrap();
-        let lines: Vec<_> = tenants
-            .iter()
-            .map(|t| (&t["tenant_id"], &t["lastOutcome"], &t["blockedBy"]))
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                (&json!(TENANT_A), &json!("idle"), &JsonValue::Null),
-                (
-                    &json!(TENANT_B),
-                    &json!("retry"),
-                    &json!("transient_transport")
-                ),
-                (&json!(TENANT_C), &json!("no_auth"), &json!("device_jwt")),
-            ]
-        );
-        assert!(tenants.iter().all(|t| t["lastTickUnixMs"].is_u64()));
-        assert_eq!(
-            report.backoff_reason(),
-            None,
-            "A answered, so the loop keeps its normal interval"
-        );
-    }
-
-    /// A failed claim drops that tenant for the tick; the loop backs off only
-    /// when every tenant it could claim for failed.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_loop_backs_off_only_when_every_claim_failed() {
-        let mut web = TenantWeb::default().queue(
-            &TENANT_A,
-            vec![vec![embed_job("a1", &["x"])], vec![embed_job("a2", &["x"])]],
-        );
-        web.broken.insert(jwt(&TENANT_B));
-        let (base, web) = spawn_tenant_web(web).await;
-        let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
-        p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
-        let client = reqwest::Client::new();
-
-        let report = p.poll_once(&client, &base).await;
-        assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(2));
-        assert_eq!(web.lock().await.claimed_by(&TENANT_B), 1);
-        assert_eq!(report.backoff_reason(), None);
-
-        web.lock().await.broken.insert(jwt(&TENANT_A));
-        let report = p.poll_once(&client, &base).await;
-        assert!(
-            report.backoff_reason().is_some(),
-            "C has no credential, so A and B are every claim there was"
-        );
-    }
-
-    /// Serves vectors until `works_for` single-text calls have been answered,
-    /// then fails. The batch route fails from the start, which sends the client
-    /// down its one-text-at-a-time fallback.
-    async fn spawn_dying_embedder(works_for: usize) -> String {
-        use axum::http::StatusCode;
-        let left = Arc::new(std::sync::atomic::AtomicUsize::new(works_for));
-        let app: Router = Router::new().route(
-            "/api/embeddings/compute-text",
-            post(move || {
-                let alive = left
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                    .is_ok();
-                async move {
-                    if alive {
-                        Ok(Json(json!({ "embedding": vec![0.5f32; 384] })))
-                    } else {
-                        Err(StatusCode::INTERNAL_SERVER_ERROR)
-                    }
-                }
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}/api/embeddings/compute-text")
-    }
-
-    /// The preflight passed and then the embedder died: the claimed batch is
-    /// left for the reaper, all of it, and nobody else's jobs are claimed.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_embedder_that_dies_mid_tick_ends_it_for_every_tenant() {
-        for batch in [
-            vec![embed_job("a1", &["x"]), embed_job("a2", &["x"])],
-            // The LLM answers, and then there is no vector to post with it.
-            vec![synth_job("a1", &["x"]), synth_job("a2", &["x"])],
-        ] {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn every_bound_tenant_is_served_with_its_own_credential() {
             let (base, web) = spawn_tenant_web(
                 TenantWeb::default()
-                    .queue(&TENANT_A, vec![batch])
+                    .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
                     .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
             )
             .await;
-            let url = spawn_dying_embedder(1).await;
+            let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth()).await;
+            let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+            assert_eq!(report.outcome, PollOutcome::Processed(2));
+            assert_eq!(
+                web.lock().await.posted(),
+                [(jwt(&TENANT_A), "a1"), (jwt(&TENANT_B), "b1")],
+                "each result goes back under the credential that claimed it"
+            );
+        }
+
+        /// A slot miss skips that tenant. It must not be claimed for with anyone
+        /// else's credential, and the others go on.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_tenant_without_a_credential_is_skipped_and_said_so() {
+            let (base, web) = spawn_tenant_web(
+                TenantWeb::default()
+                    .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
+                    .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+            )
+            .await;
+            let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
+            p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_B).map(jwt));
+            // What production answers for a tenant whose switch coord could not be
+            // asked about.
+            p.gate = Box::new(|tenant| {
+                if tenant == Some(TENANT_B) {
+                    TranscriptGate::TenantSwitchOff
+                } else {
+                    TranscriptGate::Open
+                }
+            });
+            let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+            assert_eq!(
+                *outcome_of(&report, TENANT_B),
+                PollOutcome::NoAuth,
+                "the missing credential is the cause to name, not the unread switch"
+            );
+            assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(1));
+            let web = web.lock().await;
+            assert!(web.claims.iter().all(|(b, _)| *b == jwt(&TENANT_A)));
+            assert_eq!(web.posted(), [(jwt(&TENANT_A), "a1")]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_tenant_whose_egress_switch_is_off_gets_no_request() {
+            let (base, web) = spawn_tenant_web(
+                TenantWeb::default()
+                    .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
+                    .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+            )
+            .await;
+            let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
+            p.gate = Box::new(|tenant| {
+                if tenant == Some(TENANT_B) {
+                    TranscriptGate::TenantSwitchOff
+                } else {
+                    TranscriptGate::Open
+                }
+            });
+            let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+            assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::EgressOff);
+            assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(1));
+            assert_eq!(web.lock().await.claimed_by(&TENANT_B), 0);
+        }
+
+        /// Tenants take turns, one batch each, so a long backlog delays the others
+        /// by a batch and not by its whole length.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_long_backlog_does_not_starve_the_next_tenant() {
+            let backlog = ["a1", "a2", "a3"].map(|id| vec![embed_job(id, &["x"])]);
+            let (base, web) = spawn_tenant_web(
+                TenantWeb::default()
+                    .queue(&TENANT_A, backlog.to_vec())
+                    .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+            )
+            .await;
+            let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth()).await;
+            let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+            assert_eq!(report.outcome, PollOutcome::Processed(4));
+            let web = web.lock().await;
+            let order: Vec<&str> = web.posted().into_iter().map(|(_, id)| id).collect();
+            assert_eq!(order, ["a1", "b1", "a2", "a3"]);
+        }
+
+        /// A device with no recorded binding keeps polling the default scope.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn no_recorded_binding_polls_once_with_the_default_credential() {
+            let (base, web) = spawn_tenant_web(TenantWeb::default()).await;
+            let mut p = bound_poller(&[], ok_synth()).await;
+            p.bearer = Box::new(|tenant| tenant.is_none().then(|| "default.jwt".to_string()));
+            let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+            assert_eq!(report.outcome, PollOutcome::Idle);
+            let web = web.lock().await;
+            assert_eq!(web.claims.len(), 1);
+            assert_eq!(web.claims[0].0, "default.jwt");
+            assert_eq!(p.health.render()["tenants"], json!([]));
+        }
+
+        #[test]
+        fn the_default_binding_is_polled_first() {
+            assert_eq!(
+                default_first(vec![TENANT_A, TENANT_B, TENANT_C], Some(TENANT_C)),
+                [TENANT_C, TENANT_A, TENANT_B]
+            );
+            assert_eq!(
+                default_first(vec![TENANT_B, TENANT_A], None),
+                [TENANT_B, TENANT_A]
+            );
+        }
+
+        /// `/health` has a line per bound tenant, and its top level does not call
+        /// the tick idle while one of them failed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn health_names_every_bound_tenant_and_ranks_a_failure_first() {
+            let mut web = TenantWeb::default();
+            web.broken.insert(jwt(&TENANT_B));
+            let (base, _web) = spawn_tenant_web(web).await;
+            let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
+            p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
+            let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+            let health = p.health.render();
+            assert_eq!(health["lastOutcome"], json!("retry"));
+            let tenants = health["tenants"].as_array().unwrap();
+            let lines: Vec<_> = tenants
+                .iter()
+                .map(|t| (&t["tenant_id"], &t["lastOutcome"], &t["blockedBy"]))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    (&json!(TENANT_A), &json!("idle"), &JsonValue::Null),
+                    (
+                        &json!(TENANT_B),
+                        &json!("retry"),
+                        &json!("transient_transport")
+                    ),
+                    (&json!(TENANT_C), &json!("no_auth"), &json!("device_jwt")),
+                ]
+            );
+            assert!(tenants.iter().all(|t| t["lastTickUnixMs"].is_u64()));
+            assert_eq!(
+                report.backoff_reason(),
+                None,
+                "A answered, so the loop keeps its normal interval"
+            );
+        }
+
+        /// A failed claim drops that tenant for the tick; the loop backs off only
+        /// when every tenant it could claim for failed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_loop_backs_off_only_when_every_claim_failed() {
+            let mut web = TenantWeb::default().queue(
+                &TENANT_A,
+                vec![vec![embed_job("a1", &["x"])], vec![embed_job("a2", &["x"])]],
+            );
+            web.broken.insert(jwt(&TENANT_B));
+            let (base, web) = spawn_tenant_web(web).await;
+            let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
+            p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
+            let client = reqwest::Client::new();
+
+            let report = p.poll_once(&client, &base).await;
+            assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(2));
+            assert_eq!(web.lock().await.claimed_by(&TENANT_B), 1);
+            assert_eq!(report.backoff_reason(), None);
+
+            web.lock().await.broken.insert(jwt(&TENANT_A));
+            let report = p.poll_once(&client, &base).await;
+            assert!(
+                report.backoff_reason().is_some(),
+                "C has no credential, so A and B are every claim there was"
+            );
+        }
+
+        /// Serves vectors until `works_for` single-text calls have been answered,
+        /// then fails. The batch route fails from the start, which sends the client
+        /// down its one-text-at-a-time fallback.
+        async fn spawn_dying_embedder(works_for: usize) -> String {
+            use axum::http::StatusCode;
+            let left = Arc::new(std::sync::atomic::AtomicUsize::new(works_for));
+            let app: Router = Router::new().route(
+                "/api/embeddings/compute-text",
+                post(move || {
+                    let alive = left
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                        .is_ok();
+                    async move {
+                        if alive {
+                            Ok(Json(json!({ "embedding": vec![0.5f32; 384] })))
+                        } else {
+                            Err(StatusCode::INTERNAL_SERVER_ERROR)
+                        }
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}/api/embeddings/compute-text")
+        }
+
+        /// The preflight passed and then the embedder died: the claimed batch is
+        /// left for the reaper, all of it, and nobody else's jobs are claimed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_embedder_that_dies_mid_tick_ends_it_for_every_tenant() {
+            for batch in [
+                vec![embed_job("a1", &["x"]), embed_job("a2", &["x"])],
+                // The LLM answers, and then there is no vector to post with it.
+                vec![synth_job("a1", &["x"]), synth_job("a2", &["x"])],
+            ] {
+                let (base, web) = spawn_tenant_web(
+                    TenantWeb::default()
+                        .queue(&TENANT_A, vec![batch])
+                        .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+                )
+                .await;
+                let url = spawn_dying_embedder(1).await;
+                let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth())
+                    .await
+                    .with_embedder(EmbeddingClient::with_url(&url));
+                let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+                for tenant in [TENANT_A, TENANT_B] {
+                    assert_eq!(
+                        *outcome_of(&report, tenant),
+                        PollOutcome::Disabled(DISABLED_NO_EMBEDDER)
+                    );
+                }
+                let web = web.lock().await;
+                assert_eq!(web.claimed_by(&TENANT_A), 1, "the preflight had passed");
+                assert_eq!(web.claimed_by(&TENANT_B), 0);
+                assert!(web.results.is_empty(), "no failure POST either");
+            }
+        }
+
+        /// One text the embedder cannot handle costs that job, not the tick.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn one_job_that_cannot_be_embedded_does_not_end_the_tick() {
+            let app: Router = Router::new().route(
+                "/api/embeddings/compute-text",
+                post(|Json(body): Json<JsonValue>| async move {
+                    if body["text"] == "poison" {
+                        return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    Ok(Json(json!({ "embedding": vec![0.5f32; 384] })))
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/api/embeddings/compute-text",
+                listener.local_addr().unwrap()
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let (base, web) = spawn_tenant_web(
+                TenantWeb::default()
+                    .queue(
+                        &TENANT_A,
+                        vec![vec![embed_job("a1", &["poison"]), embed_job("a2", &["x"])]],
+                    )
+                    .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+            )
+            .await;
             let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth())
                 .await
                 .with_embedder(EmbeddingClient::with_url(&url));
             let report = p.poll_once(&reqwest::Client::new(), &base).await;
 
-            for tenant in [TENANT_A, TENANT_B] {
-                assert_eq!(
-                    *outcome_of(&report, tenant),
-                    PollOutcome::Disabled(DISABLED_NO_EMBEDDER)
-                );
-            }
-            let web = web.lock().await;
-            assert_eq!(web.claimed_by(&TENANT_A), 1, "the preflight had passed");
-            assert_eq!(web.claimed_by(&TENANT_B), 0);
-            assert!(web.results.is_empty(), "no failure POST either");
+            assert_eq!(report.outcome, PollOutcome::Processed(2));
+            assert_eq!(
+                web.lock().await.posted(),
+                [(jwt(&TENANT_A), "a2"), (jwt(&TENANT_B), "b1")]
+            );
         }
-    }
 
-    /// One text the embedder cannot handle costs that job, not the tick.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn one_job_that_cannot_be_embedded_does_not_end_the_tick() {
-        let app: Router = Router::new().route(
-            "/api/embeddings/compute-text",
-            post(|Json(body): Json<JsonValue>| async move {
-                if body["text"] == "poison" {
-                    return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-                }
-                Ok(Json(json!({ "embedding": vec![0.5f32; 384] })))
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/api/embeddings/compute-text",
-            listener.local_addr().unwrap()
-        );
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let (base, web) = spawn_tenant_web(
-            TenantWeb::default()
-                .queue(
-                    &TENANT_A,
-                    vec![vec![embed_job("a1", &["poison"]), embed_job("a2", &["x"])]],
+        /// The short preflight text embeds and real jobs do not, as when the batch
+        /// route fails on its own. Two in a row end the tick, so a machine in that
+        /// state does not lease every tenant's queue.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn real_jobs_that_keep_failing_end_the_tick_though_the_preflight_works() {
+            let app: Router = Router::new()
+                .route(
+                    "/api/embeddings/compute-text",
+                    post(|| async { Json(json!({ "embedding": vec![0.5f32; 384] })) }),
                 )
-                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
-        )
-        .await;
-        let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth())
-            .await
-            .with_embedder(EmbeddingClient::with_url(&url));
-        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+                .route(
+                    "/api/embeddings/compute-batch",
+                    post(|| async { Json(json!({ "embeddings": [], "success": false })) }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/api/embeddings/compute-text",
+                listener.local_addr().unwrap()
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let one = |id: &str| vec![embed_job(id, &["x"])];
+            let (base, web) = spawn_tenant_web(
+                TenantWeb::default()
+                    .queue(&TENANT_A, vec![one("a1"), one("a2"), one("a3")])
+                    .queue(&TENANT_B, vec![one("b1"), one("b2")]),
+            )
+            .await;
+            let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth())
+                .await
+                .with_embedder(EmbeddingClient::with_url(&url));
+            let report = p.poll_once(&reqwest::Client::new(), &base).await;
 
-        assert_eq!(report.outcome, PollOutcome::Processed(2));
-        assert_eq!(
-            web.lock().await.posted(),
-            [(jwt(&TENANT_A), "a2"), (jwt(&TENANT_B), "b1")]
-        );
-    }
+            assert_eq!(report.outcome, PollOutcome::Disabled(DISABLED_NO_EMBEDDER));
+            let web = web.lock().await;
+            assert_eq!(web.claimed_by(&TENANT_A), 1);
+            assert_eq!(web.claimed_by(&TENANT_B), 1);
+            assert!(web.results.is_empty());
+        }
 
-    /// A poller working through a backlog shows it, instead of the state it was
-    /// in before the tick.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_long_drain_is_visible_in_health_while_it_runs() {
-        let (base, _web) = spawn_tenant_web(TenantWeb::default().queue(
-            &TENANT_A,
-            vec![vec![synth_job("a1", &["x"])], vec![synth_job("a2", &["x"])]],
-        ))
-        .await;
-        let state: Arc<std::sync::OnceLock<Arc<PollerState>>> = Arc::default();
-        let seen: Arc<Mutex<Vec<JsonValue>>> = Arc::default();
-        let (state_in, seen_in) = (Arc::clone(&state), Arc::clone(&seen));
-        let p = bound_poller(
-            &[TENANT_A],
-            Arc::new(move |texts| {
-                let health = state_in.get().unwrap().render();
-                seen_in.lock().unwrap().push(health["lastOutcome"].clone());
-                ok_synth()(texts)
-            }),
-        )
-        .await;
-        state.set(Arc::clone(&p.health)).unwrap();
-        p.poll_once(&reqwest::Client::new(), &base).await;
+        /// The only job there was could not be embedded: that is not `idle`.
+        #[test]
+        fn a_tenant_whose_only_job_could_not_be_embedded_is_not_idle() {
+            let mut lane = Lane {
+                tenant: Some(TENANT_A),
+                processed: 0,
+                left_synthesis: false,
+                unembedded: Some(DISABLED_NO_EMBEDDER),
+                ended: None,
+            };
+            assert_eq!(lane.drained(), PollOutcome::Disabled(DISABLED_NO_EMBEDDER));
+            lane.processed = 1;
+            assert_eq!(lane.drained(), PollOutcome::Processed(1));
+        }
 
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [JsonValue::Null, json!("processed")],
-            "nothing before the first round, its work after it"
-        );
-    }
+        /// A poller working through a backlog shows it, instead of the state it was
+        /// in before the tick.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_long_drain_is_visible_in_health_while_it_runs() {
+            let (base, _web) = spawn_tenant_web(TenantWeb::default().queue(
+                &TENANT_A,
+                vec![vec![synth_job("a1", &["x"])], vec![synth_job("a2", &["x"])]],
+            ))
+            .await;
+            let state: Arc<std::sync::OnceLock<Arc<PollerState>>> = Arc::default();
+            let seen: Arc<Mutex<Vec<JsonValue>>> = Arc::default();
+            let (state_in, seen_in) = (Arc::clone(&state), Arc::clone(&seen));
+            let p = bound_poller(
+                &[TENANT_A],
+                Arc::new(move |texts| {
+                    let health = state_in.get().unwrap().render();
+                    seen_in.lock().unwrap().push(health["lastOutcome"].clone());
+                    ok_synth()(texts)
+                }),
+            )
+            .await;
+            state.set(Arc::clone(&p.health)).unwrap();
+            p.poll_once(&reqwest::Client::new(), &base).await;
 
-    /// Only synthesis needs an LLM. A tenant's synthesis job on a machine
-    /// without one must not cost anyone their embeddings.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn missing_llm_credentials_do_not_stop_embedding_for_anyone() {
-        let (base, web) = spawn_tenant_web(
-            TenantWeb::default()
-                .queue(
-                    &TENANT_A,
-                    vec![vec![synth_job("a-synth", &["x"]), embed_job("a1", &["x"])]],
-                )
-                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
-        )
-        .await;
-        let p = bound_poller(&[TENANT_A, TENANT_B], Arc::new(|_| SynthOutcome::Disabled)).await;
-        let client = reqwest::Client::new();
-        let report = p.poll_once(&client, &base).await;
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [JsonValue::Null, json!("processed")],
+                "nothing before the first round, its work after it"
+            );
+        }
 
-        assert_eq!(
-            *outcome_of(&report, TENANT_A),
-            PollOutcome::Disabled(DISABLED_NO_LLM)
-        );
-        assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::Processed(1));
-        assert_eq!(
-            web.lock().await.posted(),
-            [(jwt(&TENANT_A), "a1"), (jwt(&TENANT_B), "b1")]
-        );
-        assert!(
-            web.lock().await.claims[1..]
-                .iter()
-                .all(|(_, kinds)| *kinds == json!(["embedding"])),
-            "no more synthesis is claimed this tick, for any tenant"
-        );
+        /// Only synthesis needs an LLM. A tenant's synthesis job on a machine
+        /// without one must not cost anyone their embeddings.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn missing_llm_credentials_do_not_stop_embedding_for_anyone() {
+            let (base, web) = spawn_tenant_web(
+                TenantWeb::default()
+                    .queue(
+                        &TENANT_A,
+                        vec![vec![synth_job("a-synth", &["x"]), embed_job("a1", &["x"])]],
+                    )
+                    .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+            )
+            .await;
+            let p = bound_poller(&[TENANT_A, TENANT_B], Arc::new(|_| SynthOutcome::Disabled)).await;
+            let client = reqwest::Client::new();
+            let report = p.poll_once(&client, &base).await;
 
-        web.lock().await.claims.clear();
-        p.poll_once(&client, &base).await;
-        assert_eq!(
-            web.lock().await.claims[0].1,
-            json!(["synthesis", "embedding"]),
-            "the next tick tries both kinds again"
-        );
+            assert_eq!(
+                *outcome_of(&report, TENANT_A),
+                PollOutcome::Disabled(DISABLED_NO_LLM)
+            );
+            assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::Processed(1));
+            assert_eq!(
+                web.lock().await.posted(),
+                [(jwt(&TENANT_A), "a1"), (jwt(&TENANT_B), "b1")]
+            );
+            assert!(
+                web.lock().await.claims[1..]
+                    .iter()
+                    .all(|(_, kinds)| *kinds == json!(["embedding"])),
+                "no more synthesis is claimed this tick, for any tenant"
+            );
+
+            web.lock().await.claims.clear();
+            p.poll_once(&client, &base).await;
+            assert_eq!(
+                web.lock().await.claims[0].1,
+                json!(["synthesis", "embedding"]),
+                "the next tick tries both kinds again"
+            );
+        }
     }
 }
