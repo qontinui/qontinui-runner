@@ -94,8 +94,10 @@ pub const PROMPT_MARKER: char = '❯';
 /// 1. NO processing-indicator text anywhere on screen
 ///    ([`PROCESSING_INDICATORS`]).
 /// 2. NO spinner glyph on screen ([`SPINNER_GLYPHS`], `·` excepted), save on
-///    the static completed-turn line ([`is_completed_turn_line`]) and the
-///    static `/loop` fire marker ([`is_scheduled_task_line`]).
+///    the static completed-turn line ([`is_completed_turn_line`]), the
+///    static `/loop` fire marker ([`is_scheduled_task_line`]) and a
+///    background-agent wait line that a later finished turn superseded
+///    ([`is_background_wait_line`]).
 /// 3. A prompt row containing [`PROMPT_MARKER`] (`❯`) is visible; the
 ///    bottom-most such row is the input box.
 /// 4. The cursor sits AT OR BELOW the prompt row (in the input area), not up
@@ -107,7 +109,9 @@ pub fn snapshot_looks_idle(lines: &[String], cursor_row: u16) -> bool {
 /// Which of [`snapshot_looks_idle`]'s checks vetoes idle on this snapshot, as
 /// a short human-readable reason; `None` exactly when the snapshot looks idle.
 /// The same checks in the same order — the diagnostic for a pane that keeps
-/// reading busy (restart-prep's told-but-busy log line, #2569, reads it).
+/// reading busy: `TerminalSession::idle_quiescence_probe` hands it to the
+/// looping-agent supervisor, whose overdue warning logs it. A quoted row is cut
+/// to [`VETO_ROW_CHARS`], since it can be session text on its way to a log.
 pub fn idle_veto(lines: &[String], cursor_row: u16) -> Option<String> {
     // (1) any processing-indicator text ⇒ busy.
     for (row, line) in lines.iter().enumerate() {
@@ -121,19 +125,37 @@ pub fn idle_veto(lines: &[String], cursor_row: u16) -> Option<String> {
     }
 
     // (2) spinner glyphs (excluding bare `·`) ⇒ busy — except on the static
-    // completed-turn line Claude Code leaves under a finished turn.
+    // completed-turn line Claude Code leaves under a finished turn, the
+    // `/loop` fire marker, and a wait line ABOVE a finished turn's line. A
+    // wait line with no finished turn below it is live and still vetoes; so
+    // does every wait line while the transcript is scrolled up, because the
+    // newest turn end is then out of view.
+    let scrolled_up = lines.iter().position(|l| SCROLLED_UP.is_match(l));
+    let last_finished = match scrolled_up {
+        Some(_) => None,
+        None => last_painted_turn_end(lines),
+    };
     for (row, line) in lines.iter().enumerate() {
         if is_completed_turn_line(line) || is_scheduled_task_line(line) {
+            continue;
+        }
+        if last_finished.is_some_and(|end| row < end) && is_background_wait_line(line) {
             continue;
         }
         if let Some(ch) = line
             .chars()
             .find(|ch| *ch != '·' && SPINNER_GLYPHS.contains(ch))
         {
-            return Some(format!(
-                "spinner glyph `{ch}` on row {row}: {}",
-                line.trim()
-            ));
+            let shown: String = line.trim().chars().take(VETO_ROW_CHARS).collect();
+            // Without this the log would blame the wait line for a stall that
+            // the scrolled-up check caused.
+            let why = match scrolled_up {
+                Some(pill) if is_background_wait_line(line) => {
+                    format!(" (row {pill} reads as a scrolled-up transcript)")
+                }
+                _ => String::new(),
+            };
+            return Some(format!("spinner glyph `{ch}` on row {row}: {shown}{why}"));
         }
     }
 
@@ -288,6 +310,65 @@ static SCHEDULED_TASK_LINE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("SCHEDULED_TASK_LINE is a valid regex")
 });
+
+/// The line Claude Code prints when a turn ends while background agents still
+/// run: `✻ Waiting for 1 background agent to finish`.
+///
+/// Unlike the two shapes above, these words alone do not say whether the
+/// session is busy. Claude Code closes every turn with ONE line: this one when
+/// agents are pending, the completed-turn line when none are. So as the newest
+/// such line it is LIVE (the agent is running and its result will start a
+/// turn), and once a later turn has closed with a completed-turn line it is
+/// transcript. It stays painted either way, and [`idle_veto`] read a stale one
+/// as busy for as long as nothing scrolled it off: the overlord got no cycle
+/// for nine hours (plan `2026-12-25-a-stale-background-agent-wait-line-reads-
+/// as-busy-so-the-overlord-is-never-prompted`).
+///
+/// This matches the shape only; [`idle_veto`] decides staleness by position.
+/// Any other wording does not match, so it keeps vetoing.
+pub fn is_background_wait_line(line: &str) -> bool {
+    BACKGROUND_WAIT_LINE.is_match(line.trim())
+}
+
+/// `<glyph> Waiting for <n> background agent[s] to finish`, anchored at both
+/// ends.
+static BACKGROUND_WAIT_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[✻✶✳✽✢∗]\s*Waiting for \d+ background agents? to finish$")
+        .expect("BACKGROUND_WAIT_LINE is a valid regex")
+});
+
+/// How much of a vetoing row [`idle_veto`] quotes.
+const VETO_ROW_CHARS: usize = 80;
+
+/// The pill Claude Code paints over the transcript while it is scrolled up:
+/// `Jump to bottom (ctrl+end) ↓`, seen in captured panes. The input box stays
+/// on screen then, but a newer wait line can be below the view, so the last
+/// turn end on screen proves nothing. A missed pill would read idle, so this
+/// also takes the two other labels it may carry (not captured), a row ending
+/// in the pill's arrow, and rows that lost their blanks. A wrong match only
+/// keeps the pane busy.
+static SCROLLED_UP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)jump\s*to\s*bottom|waiting\s*for\s*your\s*answer|\d+\s*new\s*messages?\s*(?:\(|↓|$)|↓\s*$",
+    )
+    .expect("SCROLLED_UP is a valid regex")
+});
+
+/// The newest completed-turn line that Claude Code itself painted, in column 0.
+/// This is the evidence that clears a wait line above it, so it is stricter than
+/// [`is_completed_turn_line`]: assistant text and tool output are indented, and
+/// a quoted `✻ Cooked for 9s · done 9:26 PM` must not clear a live wait. `None`
+/// also when the row under the newest one starts with `·`: a narrow pane wrapped
+/// its `· 1 shell still running` tail there, and an older turn end proves nothing.
+fn last_painted_turn_end(lines: &[String]) -> Option<usize> {
+    let end = lines
+        .iter()
+        .rposition(|l| l.starts_with(SPINNER_GLYPHS) && is_completed_turn_line(l))?;
+    let wrapped_tail = lines
+        .get(end + 1)
+        .is_some_and(|next| next.trim_start().starts_with('·'));
+    (!wrapped_tail).then_some(end)
+}
 
 /// `9m`, `42s`, `1h`, `1d`, or several glued together (`2m39s`).
 fn is_duration_token(w: &str) -> bool {
@@ -634,6 +715,162 @@ mod tests {
             "❯ ",
         ]);
         assert!(!snapshot_looks_idle(&grid, 2));
+    }
+
+    /// The overlord's tab on 2026-12-25 (310x65), its prose shortened: an
+    /// older turn closed on the wait line, the agent finished, and a later
+    /// turn closed on a completed-turn line. Nothing runs, so it is idle.
+    #[test]
+    fn a_wait_line_above_a_finished_turn_reads_idle() {
+        let grid = lines(&[
+            "",
+            "✻ Waiting for 1 background agent to finish",
+            "",
+            "● Agent \"next-move 254558bc\" finished · 18m 7s",
+            "",
+            "● Agent(next-move 5cecf0e1)",
+            "  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)",
+            "",
+            "● Agent \"next-move 5cecf0e1\" finished · 58m 54s",
+            "",
+            "● Cycle 2 is done and journaled.",
+            "",
+            "✻ Brewed for 1h 20m 41s · done 1:35 AM",
+            "",
+            "──────────────────────────────────────────",
+            "❯ Run your next cycle now.",
+            "──────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ]);
+        assert_eq!(idle_veto(&grid, 15), None);
+
+        for wait in [
+            "✻ Waiting for 1 background agent to finish",
+            "✻ Waiting for 12 background agents to finish",
+            "✶Waiting for 2 background agents to finish",
+        ] {
+            assert!(is_background_wait_line(wait), "{wait:?}");
+            let grid = lines(&[wait, "✻ Cooked for 16s · done 10:30 AM", "❯ "]);
+            assert_eq!(idle_veto(&grid, 2), None, "{wait:?}");
+        }
+        // Several stale waits, the finished turn last.
+        let grid = lines(&[
+            "✻ Waiting for 2 background agents to finish",
+            "✻ Waiting for 1 background agent to finish",
+            "✻ Cooked for 16s",
+            "❯ ",
+        ]);
+        assert_eq!(idle_veto(&grid, 3), None);
+        // The LAST finished turn decides, not one above the wait.
+        let grid = lines(&[
+            "✻ Cooked for 9s · done 10:12 AM",
+            "✻ Waiting for 1 background agent to finish",
+            "✻ Cooked for 16s · done 10:30 AM",
+            "❯ ",
+        ]);
+        assert_eq!(idle_veto(&grid, 3), None);
+    }
+
+    /// The reason quotes at most [`VETO_ROW_CHARS`] of the row, cut on a
+    /// character boundary.
+    #[test]
+    fn a_veto_quotes_only_the_start_of_a_long_row() {
+        let row = format!("✻ {}", "é".repeat(300));
+        assert_eq!(
+            idle_veto(&lines(&[&row, "❯ "]), 1),
+            Some(format!(
+                "spinner glyph `✻` on row 0: ✻ {}",
+                "é".repeat(VETO_ROW_CHARS - 2)
+            ))
+        );
+    }
+
+    /// The wait line as the newest turn end is a session whose agent is still
+    /// running. The first screen is a real one (101x20, 2026-12-25), prose
+    /// shortened.
+    #[test]
+    fn a_live_wait_line_still_vetoes_idle() {
+        let wait = "✻ Waiting for 1 background agent to finish";
+        let done = "✻ Cooked for 16s · done 10:30 AM";
+        let live = lines(&[
+            "  An agent is working on it now.",
+            "",
+            wait,
+            "                                         5% until auto-compact",
+            "─────────────────────────────────────────────────── overlord ─",
+            "❯ ",
+            "──────────────────────────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on · 3 background tasks · ↓ to manage",
+            "",
+            "  ● main",
+            "  ◯ general-purpose  Writing a script          4m 39s · ↓ 225.3k tokens",
+        ]);
+        assert!(idle_veto(&live, 5)
+            .unwrap()
+            .starts_with("spinner glyph `✻` on row 2"));
+
+        for (why, rows) in [
+            ("the finished turn is the OLDER one", vec![done, wait, "❯ "]),
+            (
+                "a newer wait below the finished turn",
+                vec![wait, done, wait, "❯ "],
+            ),
+            (
+                "a finished turn quoted in indented assistant text",
+                vec![wait, "  ✻ Cooked for 16s · done 10:30 AM", "❯ "],
+            ),
+            (
+                "the later turn's shell tail wrapped onto the next row",
+                vec![wait, done, "· 1 shell still running", "❯ "],
+            ),
+            (
+                "that wrapped tail, with an older finished turn above it",
+                vec![wait, done, done, "· 1 shell still running", "❯ "],
+            ),
+            (
+                "the later turn left a shell running",
+                vec![
+                    wait,
+                    "✻ Cooked for 16s · done 10:30 AM · 1 shell still running",
+                    "❯ ",
+                ],
+            ),
+            (
+                "a new turn is running below both",
+                vec![wait, done, "✶ Pondering… (3s)", "❯ "],
+            ),
+        ] {
+            let cursor = (rows.len() - 1) as u16;
+            assert!(idle_veto(&lines(&rows), cursor).is_some(), "{why}");
+        }
+        assert_eq!(idle_veto(&lines(&[wait, done, "", "❯ "]), 3), None);
+        // Scrolled up, a newer wait line can be below the view.
+        for pill in [
+            "                 Jump to bottom (ctrl+end) ↓",
+            "old text         Jump tobottom (ctrl+end) ↓ more old text",
+            "                 3 new messages (ctrl+end) ↓",
+            "                 3 new messages",
+            "                 Waiting for your answer",
+            "                 Some later label (ctrl+end) ↓",
+        ] {
+            let grid = lines(&[wait, done, "  some text", pill, "❯ "]);
+            let veto = idle_veto(&grid, 4).expect(pill);
+            assert!(veto.contains("(row 3 reads as a scrolled-up"), "{veto}");
+        }
+        // Wording that was never seen is not taken for the wait line.
+        for other in [
+            "✻ Waiting for 1 background agent to finish (esc to interrupt)",
+            "✻ Waiting for 1 background agent to finish · 1 shell still running",
+            "✻ Waiting for 1 workflow to finish",
+            "✻ Waiting for background agents to finish",
+            "✻ Waiting for 1 background agent",
+            "✻ Waiting…",
+            "· Waiting for 1 background agent to finish ✻",
+        ] {
+            assert!(!is_background_wait_line(other), "{other:?}");
+            let grid = lines(&[other, done, "❯ "]);
+            assert!(idle_veto(&grid, 2).is_some(), "{other:?}");
+        }
     }
 
     /// A `❯ <message>` echo in scrollback is not the input box: with the

@@ -1059,7 +1059,8 @@ async fn supervise_one(
     } else {
         None
     };
-    let (lane, idle_past_grace) = closed_lane_fields(&drain, early_probe, spawn_grace_elapsed);
+    let (lane, idle_past_grace) =
+        closed_lane_fields(&drain, early_probe.as_ref(), spawn_grace_elapsed);
 
     // -- Slot lease reconciliation (claim-first — D3 / the #1025 lesson). --
     //
@@ -1094,6 +1095,7 @@ async fn supervise_one(
         idle,
         context_low,
         quiescent,
+        veto,
     } = match early_probe {
         Some(p) => p,
         None => probe_tab(&rec.def, &live).await,
@@ -1170,6 +1172,7 @@ async fn supervise_one(
         ),
         rec.def.cadence_secs,
         now_ms,
+        veto.as_deref(),
     );
 
     // See [`spawn_streak_clears`]: the streak clears only once a spawn has
@@ -1517,7 +1520,7 @@ fn drain_rewrite(action: Action, drain: &crate::coord_drain_state::DrainGate) ->
 }
 
 /// One tick's reading of the live grid.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct GridProbe {
     /// Turn complete AND no dialog on screen ([`nudge_safe_idle`]): every
     /// action this unlocks types into the tab, and Enter on a dialog answers
@@ -1529,14 +1532,15 @@ struct GridProbe {
     /// displacement retire, the D5 hand-over), so a tab stuck on a dialog can
     /// still be retired.
     quiescent: bool,
+    /// Why `idle` is false on a probed tab: the predicate's reason, the
+    /// debounce's, or the dialog's marker. `None` when idle, or with no live
+    /// tab. Diagnostic only ([`log_tick_state`]); nothing decides on it.
+    veto: Option<String>,
 }
 
 /// Observe idle/context-low on the live grid, through the ONE quiescence
 /// debounce (`TerminalSession::idle_quiescence_probe`) — never nudge into a
-/// frame that is still streaming. A `None` probe (the first read was not idle)
-/// computes neither signal: this used to be a byte-for-byte copy of that
-/// debounce, the last one left after the predicate itself was consolidated
-/// into `looping_agent::idle`. All `false` when there is no live tab.
+/// frame that is still streaming. All `false` when there is no live tab.
 async fn probe_tab(
     def: &LoopingAgentDef,
     live: &Option<(String, Arc<crate::terminal::session::TerminalSession>)>,
@@ -1544,22 +1548,46 @@ async fn probe_tab(
     let Some((tid, session)) = live else {
         return GridProbe::default();
     };
-    let Some(probe) = session
+    let probe = session
         .idle_quiescence_probe(IDLE_QUIESCENCE_DEBOUNCE)
-        .await
-    else {
-        return GridProbe::default();
-    };
-    let (safe, dialog) = nudge_safe_idle(probe.idle, &probe.lines);
-    log_dialog_transition(&def.id, tid, dialog);
-    GridProbe {
-        idle: safe,
-        context_low: snapshot_context_low(
-            &probe.lines,
-            def.lifecycle_policy.context_low_threshold_pct,
-        ),
-        quiescent: probe.idle,
+        .await;
+    let settled = probe.is_ok();
+    let (grid, dialog) = read_probe(probe, def.lifecycle_policy.context_low_threshold_pct);
+    // A tab busy on the first read says nothing about a dialog.
+    if settled {
+        log_dialog_transition(&def.id, tid, dialog);
     }
+    grid
+}
+
+/// PURE: the tick's reading of one quiescence probe, and the dialog marker
+/// that vetoed it, if one did. An `Err` probe (the first read was not idle)
+/// computes neither signal and keeps only the reason.
+fn read_probe(
+    probe: Result<crate::terminal::session::IdleQuiescence, String>,
+    context_low_threshold_pct: u32,
+) -> (GridProbe, Option<&'static str>) {
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(veto) => {
+            let busy = GridProbe {
+                veto: Some(veto),
+                ..GridProbe::default()
+            };
+            return (busy, None);
+        }
+    };
+    let quiescent = probe.veto.is_none();
+    let (idle, dialog) = nudge_safe_idle(quiescent, &probe.lines);
+    let grid = GridProbe {
+        idle,
+        context_low: snapshot_context_low(&probe.lines, context_low_threshold_pct),
+        quiescent,
+        veto: probe
+            .veto
+            .or_else(|| dialog.map(|marker| format!("dialog on screen: {marker}"))),
+    };
+    (grid, dialog)
 }
 
 /// PURE: fold the tick's drain read into the lease layer's lane observation
@@ -1590,7 +1618,7 @@ fn lane_obs(drain: &crate::coord_drain_state::DrainGate) -> lease::LaneObs {
 /// on every other lane this is `false`.
 fn closed_lane_fields(
     drain: &crate::coord_drain_state::DrainGate,
-    early_probe: Option<GridProbe>,
+    early_probe: Option<&GridProbe>,
     spawn_grace_elapsed: bool,
 ) -> (lease::LaneObs, bool) {
     let lane = lane_obs(drain);
@@ -1976,7 +2004,9 @@ async fn reconcile_slot_lease(
 /// Edge-triggered at info on any change of
 /// `(running, tab_alive, idle, cadence_elapsed)` ([`tick_state_changed`]), plus a rate-limited warn
 /// ([`stuck_idle_warn_due`]) once a probed tab has been held back by the idle
-/// gate alone for a long time.
+/// gate alone for a long time. The warn names `veto`, the check that held it:
+/// without that, a stale line read as busy and a turn that really is running
+/// log the same words.
 fn log_tick_state(
     agent_id: &str,
     input: &TickInput,
@@ -1984,6 +2014,7 @@ fn log_tick_state(
     overdue_ms: Option<i64>,
     cadence_secs: u64,
     now_ms: i64,
+    veto: Option<&str>,
 ) {
     if let Some((running, tab_alive, idle, cadence_elapsed)) =
         tick_state_changed(&LAST_TICK_STATE, agent_id, input)
@@ -2009,8 +2040,8 @@ fn log_tick_state(
             agent = %agent_id,
             cadence_secs,
             overdue_secs = overdue_ms.map(|ms| ms / 1000),
-            "looping_agent_supervisor: next cycle is overdue but the tab has not looked idle \
-             (processing text / spinner on screen, no input prompt row, or a dialog) — \
+            veto = veto.unwrap_or("unknown"),
+            "looping_agent_supervisor: next cycle is overdue but the tab has not looked idle — \
              not nudging"
         );
     }
@@ -3074,6 +3105,42 @@ mod nudge_and_exit_tests {
         }
     }
 
+    /// Every arm of one probe: the reason reaches the warning, a busy first
+    /// read computes nothing else, and a dialog leaves the raw verdict idle.
+    #[test]
+    fn read_probe_carries_the_check_that_held_the_nudge() {
+        use crate::terminal::session::IdleQuiescence;
+        let settled = |rows: &[&str], veto: Option<&str>| {
+            Ok(IdleQuiescence {
+                veto: veto.map(str::to_string),
+                lines: lines(rows),
+            })
+        };
+
+        let (busy, dialog) = read_probe(Err("spinner".into()), 10);
+        assert_eq!(busy.veto.as_deref(), Some("spinner"));
+        assert!(!busy.idle && !busy.quiescent && !busy.context_low);
+        assert_eq!(dialog, None);
+
+        let (idle, dialog) = read_probe(settled(&["all done", "❯ "], None), 10);
+        assert!(idle.idle && idle.quiescent);
+        assert_eq!((idle.veto, dialog), (None, None));
+
+        let (moved, _) = read_probe(settled(&["Context low", "❯ "], Some("changed")), 10);
+        assert!(!moved.idle && !moved.quiescent && moved.context_low);
+        assert_eq!(moved.veto.as_deref(), Some("changed"));
+
+        let trust = [
+            " Yes, I trust this folder",
+            " ❯ No, exit",
+            " Enter to confirm · Esc to cancel",
+        ];
+        let (held, dialog) = read_probe(settled(&trust, None), 10);
+        assert!(!held.idle && held.quiescent);
+        let marker = dialog.expect("a dialog is on screen");
+        assert_eq!(held.veto, Some(format!("dialog on screen: {marker}")));
+    }
+
     /// The "overdue but not idle" warning fires only on the branch where the
     /// idle gate alone withholds the nudge, for a probed tab that is long
     /// overdue, and then at most once per interval per agent.
@@ -3522,6 +3589,7 @@ mod drain_rewrite_tests {
             idle: false,
             context_low: false,
             quiescent,
+            veto: None,
         }
     }
 
@@ -3531,7 +3599,7 @@ mod drain_rewrite_tests {
         liveness: qontinui_runner_lib::looping_agent::policy::Liveness,
         probe: super::GridProbe,
     ) -> qontinui_runner_lib::looping_agent::lease::LeaseTickObs {
-        let (lane, idle_past_grace) = super::closed_lane_fields(drain, Some(probe), true);
+        let (lane, idle_past_grace) = super::closed_lane_fields(drain, Some(&probe), true);
         qontinui_runner_lib::looping_agent::lease::LeaseTickObs {
             now_ms: 1_000_000,
             liveness,
@@ -3551,17 +3619,17 @@ mod drain_rewrite_tests {
         use qontinui_runner_lib::looping_agent::lease::LaneObs;
         // `grid` has `idle: false` (a dialog): quiescent alone decides.
         assert_eq!(
-            super::closed_lane_fields(&closed(DeferClass::Drained), Some(grid(true)), true),
+            super::closed_lane_fields(&closed(DeferClass::Drained), Some(&grid(true)), true),
             (LaneObs::Closed, true)
         );
         assert_eq!(
-            super::closed_lane_fields(&closed(DeferClass::Drained), Some(grid(true)), false),
+            super::closed_lane_fields(&closed(DeferClass::Drained), Some(&grid(true)), false),
             (LaneObs::Closed, false),
             "never inside the spawn grace"
         );
         // Off a closed lane the field is false whatever the probe said.
         for drain in [DrainGate::Allow, closed(DeferClass::Unknown)] {
-            assert!(!super::closed_lane_fields(&drain, Some(grid(true)), true).1);
+            assert!(!super::closed_lane_fields(&drain, Some(&grid(true)), true).1);
         }
     }
 

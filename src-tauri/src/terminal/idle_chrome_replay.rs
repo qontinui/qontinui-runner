@@ -250,6 +250,37 @@ fn live_work_painted_over_a_finished_pane_still_reads_busy() {
     }
 }
 
+/// Claude Code prints a background-agent wait line when a turn ends with an
+/// agent still running, and leaves it painted. Bytes through the real grid:
+/// alone it is live; once a later turn has ended below it, it is transcript.
+/// This is the overlord's screen of 2026-12-25, whose row 1 read busy for
+/// nine hours, with its prose replaced.
+#[test]
+fn a_wait_line_is_live_until_a_later_turn_finishes_below_it() {
+    let (cols, rows) = (100u16, 24u16);
+    let rule = "\u{2500}".repeat(cols as usize);
+    let input = format!("\r\n{rule}\r\n\x1b[39m❯\u{a0}\r\n{rule}\x1b[1A\x1b[3G");
+    let wait = "\x1b[2m✻ Waiting for 1 background agent to finish\x1b[22m\r\n\r\n";
+    let done = "● All done.\r\n\r\n\x1b[2m✻ Brewed for 1h 20m 41s · done 1:35 AM\x1b[22m\r\n";
+
+    let live = replay(format!("{wait}{input}").as_bytes(), cols, rows);
+    assert_eq!(
+        verdict(&live),
+        Err(
+            "not idle: spinner glyph `✻` on row 0: ✻ Waiting for 1 background agent to finish"
+                .to_string()
+        )
+    );
+
+    let stale = replay(format!("{wait}{done}{input}").as_bytes(), cols, rows);
+    assert!(text(&stale).contains("✻ Waiting for 1 background agent to finish"));
+    assert_eq!(verdict(&stale), Ok(()), "screen:\n{}", text(&stale));
+
+    // The other way round, the wait belongs to the newest turn.
+    let newest = replay(format!("{done}{wait}{input}").as_bytes(), cols, rows);
+    assert!(verdict(&newest).is_err(), "screen:\n{}", text(&newest));
+}
+
 /// Replay every `*.json` pane buffer in `QONTINUI_IDLE_REPLAY_DIR` (the shape
 /// `GET /terminals/{id}/buffer` returns: `terminal.{cols,rows}` and
 /// base64 `buffer.data`) and print one row per pane plus a per-class table.

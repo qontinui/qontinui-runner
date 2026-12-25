@@ -2063,9 +2063,11 @@ pub struct TerminalSession {
 /// by construction the one that might still have been streaming.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdleQuiescence {
-    /// The screen still looked idle after the debounce AND rendered
-    /// identically to the first read.
-    pub idle: bool,
+    /// Why the settled screen is NOT idle: the predicate's own reason
+    /// (`idle_veto`), or that the screen changed during the debounce. `None`
+    /// exactly when it still looked idle AND rendered identically to the first
+    /// read.
+    pub veto: Option<String>,
     /// The settled screen's rendered lines. Deliberately the only screen field
     /// here: the cursor row is carried by nothing that reads this, and an
     /// unread field is the defect class this change exists to remove.
@@ -5613,7 +5615,7 @@ impl TerminalSession {
     pub async fn looks_idle_quiescent(&self, debounce: std::time::Duration) -> bool {
         matches!(
             self.idle_quiescence_probe(debounce).await,
-            Some(probe) if probe.idle
+            Ok(probe) if probe.veto.is_none()
         )
     }
 
@@ -5621,9 +5623,10 @@ impl TerminalSession {
     /// that needs the settled screen as well as the verdict — the looping-agent
     /// supervisor reads `snapshot_context_low` off it.
     ///
-    /// `None` when the FIRST read was not idle: nothing was slept on and there
-    /// is no second read, which is the supervisor's existing behaviour (it
-    /// computes neither `idle` nor `context_low` in that case). `Some` carries
+    /// `Err` when the FIRST read was not idle, naming what vetoed it: nothing
+    /// was slept on and there is no second read, which is the supervisor's
+    /// existing behaviour (it computes neither `idle` nor `context_low` in that
+    /// case). `Ok` carries
     /// the quiescence verdict beside the settled lines, so a caller that wants
     /// the screen does not have to re-derive the debounce — this is the ONE
     /// implementation of it, as `looping_agent::idle`'s module docs claim for
@@ -5631,19 +5634,21 @@ impl TerminalSession {
     pub async fn idle_quiescence_probe(
         &self,
         debounce: std::time::Duration,
-    ) -> Option<IdleQuiescence> {
-        use qontinui_runner_lib::looping_agent::idle::snapshot_looks_idle;
+    ) -> Result<IdleQuiescence, String> {
+        use qontinui_runner_lib::looping_agent::idle::idle_veto;
 
         let (lines_a, cursor_a) = self.grid_text();
-        if !snapshot_looks_idle(&lines_a, cursor_a) {
-            return None;
+        if let Some(veto) = idle_veto(&lines_a, cursor_a) {
+            return Err(veto);
         }
         tokio::time::sleep(debounce).await;
         let (lines_b, cursor_b) = self.grid_text();
-        Some(IdleQuiescence {
-            idle: snapshot_looks_idle(&lines_b, cursor_b)
-                && lines_a == lines_b
-                && cursor_a == cursor_b,
+        let veto = idle_veto(&lines_b, cursor_b).or_else(|| {
+            (lines_a != lines_b || cursor_a != cursor_b)
+                .then(|| "the screen changed during the idle debounce".to_string())
+        });
+        Ok(IdleQuiescence {
+            veto,
             lines: lines_b,
         })
     }
@@ -7992,13 +7997,13 @@ pub(crate) mod tests {
     /// `idle_quiescence_probe` is the ONE debounce, and it hands back the
     /// SETTLED screen so a caller does not re-derive it.
     ///
-    /// `None` is reserved for "the first read was not idle" — the arm where
+    /// `Err` is reserved for "the first read was not idle" — the arm where
     /// nothing is slept on and there is no second read. The looping-agent
     /// supervisor depends on that distinction: it computes `context_low` off
     /// the settled lines whenever the first read was idle, INCLUDING when the
     /// debounce then says the screen moved, and skips both signals otherwise.
     #[tokio::test]
-    async fn idle_quiescence_probe_returns_the_settled_screen_or_none() {
+    async fn idle_quiescence_probe_returns_the_settled_screen_or_the_veto() {
         fn pane(screen: &str) -> TerminalSession {
             let mut s = make_test_session(Arc::new(Mutex::new(Vec::new())));
             s.grid = Arc::new(Mutex::new(Grid::new(200, 50)));
@@ -8012,7 +8017,7 @@ pub(crate) mod tests {
             .idle_quiescence_probe(Duration::from_millis(1))
             .await
             .expect("an idle first read yields a probe");
-        assert!(probe.idle, "a static idle screen settles idle");
+        assert_eq!(probe.veto, None, "a static idle screen settles idle");
         assert!(
             probe.lines.iter().any(|l| l.contains('\u{276f}')),
             "the settled screen is handed back, not discarded: {:?}",
@@ -8023,13 +8028,29 @@ pub(crate) mod tests {
             "the bool gate agrees with the probe it now delegates to"
         );
 
+        // Output painted during the debounce: idle on both reads, yet moved.
+        let moved = pane(&format!("done\r\n{}\r\n\u{276f} ", "\u{2500}".repeat(190)));
+        let grid = Arc::clone(&moved.grid);
+        let (probe, ()) = tokio::join!(
+            moved.idle_quiescence_probe(Duration::from_millis(20)),
+            async move {
+                let mut parser = vte::Parser::new();
+                grid.lock()
+                    .unwrap()
+                    .feed(&mut parser, b"\x1b[1;1Hmore\x1b[3;3H");
+            }
+        );
+        assert_eq!(
+            probe.expect("the first read was idle").veto.as_deref(),
+            Some("the screen changed during the idle debounce")
+        );
+
         // Mid-turn: the first read is not idle, so there is no second read.
         let busy = pane("\u{273b} Thinking… (esc to interrupt)\r\n\u{276f} ");
-        assert!(
-            busy.idle_quiescence_probe(Duration::from_millis(1))
-                .await
-                .is_none(),
-            "a non-idle first read never sleeps and never returns a screen"
+        assert_eq!(
+            busy.idle_quiescence_probe(Duration::from_millis(1)).await,
+            Err("processing indicator `esc to interrupt` on row 0".to_string()),
+            "a non-idle first read returns what vetoed it, never a screen"
         );
         assert!(!busy.looks_idle_quiescent(Duration::from_millis(1)).await);
     }
