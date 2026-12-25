@@ -7,7 +7,7 @@
 //! the session's own work that exists only on this computer, and for two hours a
 //! first CI result still to come. Uncertainty about files protects the files,
 //! never the tab; uncertainty about what runs in the tab keeps the tab and lists
-//! it.
+//! it. And a session whose user pressed "Hands off" is left alone altogether.
 //!
 //! [`decide`] is the only place that says whether a finished tab closes. It is
 //! pure: the runner reads the facts (`src-tauri/src/session/closing/`) and acts
@@ -85,6 +85,10 @@ pub struct Facts {
     pub finish: Finish,
     /// Row 1.
     pub elsewhere: Option<Elsewhere>,
+    /// Row 1 too: its user keeps the session from the product ("Hands off"), so
+    /// the tab is not closed and nothing is typed into it. Neither happens while
+    /// this is `Unread`.
+    pub exempt: Read<bool>,
     /// When the session was first opened, never a later resume or compaction:
     /// those renew other stamps, and a finish must survive them.
     pub opened_at: Option<Ms>,
@@ -224,7 +228,7 @@ pub struct ExitFailed {
 /// What happens with the tab now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// Row 1: not decided here.
+    /// Row 1: not decided here. The tab is left alone.
     Elsewhere,
     /// No finish stands. The session is at work, or waits for the operator.
     NotFinished,
@@ -422,6 +426,17 @@ pub fn decide(f: &Facts, before: &Holds) -> Decision {
         hits: Vec::new(),
         over: Vec::new(),
     };
+    // Row 1, its user's part. It comes after the look at the finish on purpose:
+    // a finish that was followed by more work is none, whoever decides about
+    // the tab.
+    match f.exempt {
+        Read::Known(false) => {}
+        Read::Known(true) => {
+            rows.hit(1, Step::Elsewhere, Reason::Exempt, None);
+            return rows.answer();
+        }
+        Read::Unread => rows.wait_then_list(1, Reason::ExemptionUnread),
+    }
     // Row 2, the part that could not be read: whether the finish stands is not
     // known, so the tab stays.
     if f.question_open == Read::Unread {
@@ -499,11 +514,14 @@ fn does_not_stand(f: &Facts, at: Ms) -> Option<Why> {
 /// for the operator. Quiet for two hours without a new finish: on the list,
 /// because otherwise it would drop out of every count. A command left running
 /// and an open dialog do not keep it off the list, exactly as in rows 3 and 4.
+/// Its user's "Hands off" does.
 fn after_taking_back(f: &Facts, at: Ms) -> Decision {
     let waits_for_the_operator = f.question_open == Read::Known(true);
     let in_a_turn = f.claude == Claude::Says(Status::Busy);
+    let left_alone = f.exempt == Read::Known(true);
     let quiet_since = quiet_since(f, at);
-    if waits_for_the_operator || in_a_turn || f.now - quiet_since < LIST_AFTER {
+    let quiet = f.now - quiet_since >= LIST_AFTER;
+    if waits_for_the_operator || in_a_turn || left_alone || !quiet {
         return Decision::plain(Step::NotFinished, 2);
     }
     let reason = Reason::FinishTakenBack;
@@ -517,19 +535,25 @@ fn after_taking_back(f: &Facts, at: Ms) -> Decision {
 }
 
 /// May the runner type a sentence into the tab, that the finish was taken back?
-/// Only where no person ever was, and only at the empty prompt of a session that
-/// has stopped and waits for nothing.
+/// Never when its user keeps the session from the product, and only at the empty
+/// prompt of a session that has stopped and waits for nothing. A person who used
+/// the tab has it to themselves for an hour, as in row 8.
 pub fn may_be_told(f: &Facts) -> bool {
     let (Finish::TakenBack { at }, Read::Known(t)) = (f.finish, f.transcript) else {
         return false;
+    };
+    let quiet = if f.person {
+        QUIET_AFTER_A_PERSON
+    } else {
+        MINUTE
     };
     let goes_on = !t.turn_ended
         || t.background_open
         || t.schedule.repeating
         || t.schedule.wakes(f.now)
-        || f.now - quiet_since(f, at) < MINUTE;
+        || f.now - quiet_since(f, at) < quiet;
     f.elsewhere.is_none()
-        && !f.person
+        && f.exempt == Read::Known(false)
         && !goes_on
         && f.claude == Claude::Says(Status::Idle)
         && f.prompt == Read::Known(Prompt::Clear)

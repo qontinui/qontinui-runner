@@ -16,8 +16,10 @@ use super::{state, Here};
 use crate::terminal::limit_stop::transcript_countdown_armed;
 use crate::terminal::session::PtyWriteCaller;
 
-/// How many sessions one pass tells at most. Each of them then starts a turn.
-pub(super) const PER_PASS: usize = 4;
+/// How many sessions one pass tells at most. Each of them then starts a turn, and
+/// the product may start four of those a minute on one computer. There are two
+/// passes in a minute.
+pub(super) const PER_PASS: usize = 2;
 
 /// Look at the tab once more, and type the sentence when it still may be typed.
 /// Between the pass and this moment somebody may have come to the tab.

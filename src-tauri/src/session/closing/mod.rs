@@ -22,6 +22,7 @@ mod ci;
 mod closer;
 mod coord;
 mod events;
+mod exempt;
 mod facts;
 pub(crate) mod finish_check;
 mod ledger;
@@ -41,9 +42,11 @@ pub(crate) mod view;
 
 use std::sync::Arc;
 
-use session_lifecycle::closing::Ms;
+use session_lifecycle::closing::{Ms, Read};
 use tauri::{AppHandle, Manager};
 
+use self::exempt::Exemptions;
+use self::tabs::Tab;
 use self::view::{Closing, Computer, Counts, Overview};
 use crate::claude_session::coord_register::AiCoordRegistrar;
 use crate::session::session_lifecycle_store::SessionLifecycleStore;
@@ -104,7 +107,9 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
     let here = Here::of(app)?;
     // From the records as they are now, not from the last pass.
     let seen = pass::seen(&here).await?;
-    let finished = seen.tabs.iter().filter(|tab| !tab.mirror);
+    let exemptions = Exemptions::read(&here).await;
+    let is_kept = |tab: &Tab| exemptions.of(tab.claude_session_id()) == Read::Known(true);
+    let finished = seen.tabs.iter().filter(|tab| !tab.mirror && !is_kept(tab));
     let finished = finished.filter_map(|tab| tab.record.finished_at);
     let at = now();
     let counts = Counts::of(finished, at);

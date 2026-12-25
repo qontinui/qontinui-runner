@@ -154,7 +154,8 @@ fn detail(reasons: &[Reason], d: &Details) -> Option<String> {
     (!said.is_empty()).then(|| said.join("; "))
 }
 
-/// How many finished sessions are still open, by age.
+/// How many finished sessions are still open, by age. Without those their users
+/// keep.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Counts {

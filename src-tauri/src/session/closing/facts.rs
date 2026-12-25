@@ -18,6 +18,7 @@ use session_lifecycle::closing::{
 
 use super::activity::{self, Activity, Found};
 use super::coord::{self, SessionRow};
+use super::exempt::Exemptions;
 use super::memory::{Head, Kept};
 use super::tabs::Tab;
 use super::view::Details;
@@ -37,6 +38,7 @@ pub(super) struct Round {
     pub switch: Switch,
     /// Tabs the runner itself keeps running: its stewards and loops.
     kept_running: HashSet<String>,
+    exemptions: Exemptions,
     rows: HashMap<String, SessionRow>,
     panes: BTreeMap<u32, Result<PaneHolds, String>>,
     transcripts: Result<Found, String>,
@@ -99,6 +101,7 @@ impl Round {
             now: super::now(),
             switch: switch(paused),
             kept_running,
+            exemptions: Exemptions::read(here).await,
             rows,
             panes,
             transcripts: transcripts.unwrap_or_else(|e| Err(e.to_string())),
@@ -199,6 +202,7 @@ impl Round {
             now: self.now,
             finish,
             elsewhere,
+            exempt: self.exemptions.of(tab.claude_session_id()),
             opened_at: Some(tab.record.opened_at),
             question_open: Read::Unread,
             first_result: FirstResult::Waiting,

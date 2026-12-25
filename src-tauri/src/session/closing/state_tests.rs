@@ -35,6 +35,7 @@ fn facts(finish: Finish, own_work: OwnWork) -> Facts {
         now: NOW,
         finish,
         elsewhere: None,
+        exempt: Read::Known(false),
         opened_at: Some(0),
         question_open: Read::Known(false),
         first_result: FirstResult::Nothing,

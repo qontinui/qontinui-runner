@@ -5,7 +5,7 @@
 //! contract: `closed` comes directly after the session's last `close_eligible`.
 
 use super::audit::Look;
-use super::{reason, Decision, Facts, Finish, Ms, Step, LEFT_OPEN, MINUTE};
+use super::{reason, Decision, Facts, Finish, Ms, Reason, Step, LEFT_OPEN, MINUTE};
 
 /// A session whose state goes back and forth is reported at most this often.
 const AGAIN: Ms = 5 * MINUTE;
@@ -18,7 +18,7 @@ pub enum Phase {
     /// The runner closed it, read back.
     Closed,
     /// Something holds it and it is on the list, or it still waits three hours
-    /// after its finish.
+    /// after its finish. Or its user keeps it, which is no cause for an alarm.
     Held,
     /// A close that was near is not, or a hold ended without a close.
     Waiting,
@@ -141,9 +141,15 @@ pub fn news(told: &mut Told, decision: &Decision, f: &Facts) -> Option<Event> {
         Step::Elsewhere | Step::NotFinished | Step::List => false,
     };
     let left_open = matches!(f.finish, Finish::Standing { at } if f.now - at >= LEFT_OPEN);
+    // Coord counts every finished session that stays open, until it hears that
+    // its user keeps it.
+    let its_user_keeps_it = decision.reason == Some(Reason::Exempt);
     let phase = if near && !f.person {
         Phase::CloseEligible
-    } else if decision.step == Step::List || (decision.step == Step::Wait && !near && left_open) {
+    } else if decision.step == Step::List
+        || its_user_keeps_it
+        || (decision.step == Step::Wait && !near && left_open)
+    {
         Phase::Held
     } else {
         Phase::Waiting
@@ -310,6 +316,20 @@ mod tests {
             })
             .collect();
         assert_eq!(said(&mut told, &passes).len(), 3);
+    }
+
+    /// Coord would count it as left open otherwise, and raise an alarm.
+    #[test]
+    fn a_session_its_user_keeps_is_said_once_with_that_reason() {
+        let mut kept = finished();
+        kept.exempt = Read::Known(true);
+        let mut told = Told::default();
+        let days: Vec<Facts> = (0..50).map(|h| at(kept.clone(), NOW + h * HOUR)).collect();
+        assert_eq!(said(&mut told, &days), ["held"]);
+        assert_eq!(told.reasons(), ["overlord_exempt"]);
+        // Its user lets go of it.
+        let free = at(finished(), NOW + 50 * HOUR);
+        assert_eq!(said(&mut told, &[free]), ["close_eligible"]);
     }
 
     #[test]

@@ -4,6 +4,10 @@
 /// What holds a finished tab open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Reason {
+    /// Its user keeps the session from the product ("Hands off").
+    Exempt,
+    /// Whether its user does could not be read.
+    ExemptionUnread,
     /// A command, an agent or a monitor is still running.
     BackgroundWork,
     /// A dialog is open.
@@ -65,6 +69,9 @@ impl OffBy {
 impl Reason {
     pub fn word(self) -> &'static str {
         match self {
+            // The words the button's own plan uses for `windDown.reason`.
+            Reason::Exempt => "overlord_exempt",
+            Reason::ExemptionUnread => "overlord_exemption_unreadable",
             Reason::BackgroundWork => "background_work",
             Reason::DialogOpen => "dialog_open",
             Reason::UnsentText => "unsent_text",
@@ -107,7 +114,9 @@ impl Reason {
 
 /// Every reason. `OwnWorkUnread` comes after the reason whose word it shares, so
 /// `own_unsaved_work` reads as work that is really there.
-const ALL: [Reason; 18] = [
+const ALL: [Reason; 20] = [
+    Reason::Exempt,
+    Reason::ExemptionUnread,
     Reason::BackgroundWork,
     Reason::DialogOpen,
     Reason::UnsentText,

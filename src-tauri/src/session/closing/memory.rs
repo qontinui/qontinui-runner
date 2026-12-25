@@ -286,6 +286,7 @@ mod tests {
             now,
             finish: Finish::Standing { at: finished },
             elsewhere: None,
+            exempt: Read::Known(false),
             opened_at: Some(finished - HOUR),
             question_open: Read::Known(false),
             first_result: FirstResult::Nothing,

@@ -16,6 +16,7 @@ pub(super) fn finished() -> Facts {
         now: NOW,
         finish: Finish::Standing { at },
         elsewhere: None,
+        exempt: Read::Known(false),
         opened_at: Some(at - 5 * HOUR),
         question_open: Read::Known(false),
         first_result: FirstResult::Nothing,
@@ -82,6 +83,48 @@ fn row_1_somebody_else_decides() {
         let f = with(|f| f.elsewhere = Some(elsewhere));
         assert_eq!(says(&first(&f)), (Step::Elsewhere, 1, None));
     }
+}
+
+#[test]
+fn row_1_a_session_its_user_keeps_is_left_alone() {
+    let kept = with(|f| f.exempt = Read::Known(true));
+    let alone = (Step::Elsewhere, 1, Some("overlord_exempt"));
+    assert_eq!(says(&first(&kept)), alone);
+    let later = after(&kept, 100 * HOUR);
+    assert_eq!(says(&later), alone);
+    assert_eq!((later.since, later.closes_at), (Some(NOW), None));
+    // Whatever else is so in the tab is nobody's business then.
+    let mut busy = kept.clone();
+    busy.claude = Claude::Says(Status::Busy);
+    busy.own_work = OwnWork::OnlyHere;
+    assert_eq!(first(&busy).reasons, [Reason::Exempt]);
+    // Pressed again: it closes like any other.
+    let mut free = at(kept, NOW + HOUR);
+    free.exempt = Read::Known(false);
+    assert_eq!(first(&free).step, Step::Close);
+}
+
+#[test]
+fn row_1_whether_its_user_keeps_it_must_be_known() {
+    let unread = with(|f| f.exempt = Read::Unread);
+    let says_so = Some("overlord_exemption_unreadable");
+    assert_eq!(says(&first(&unread)), (Step::Wait, 1, says_so));
+    assert_eq!(after(&unread, LIST_AFTER - 1).step, Step::Wait);
+    let later = after(&unread, 100 * HOUR);
+    assert_eq!(says(&later), (Step::List, 1, says_so));
+}
+
+#[test]
+fn a_session_its_user_keeps_loses_a_finish_that_does_not_stand_like_any_other() {
+    let mut worked_on = with(|f| f.exempt = Read::Known(true));
+    transcript(&mut worked_on).last_turn_opened = Some(NOW - MINUTE);
+    assert_eq!(first(&worked_on).take_back, Some(Why::TurnAfterIt));
+    // Then it is an unfinished session, and nobody takes it up.
+    let mut taken_back = with(|f| f.finish = Finish::TakenBack { at: NOW });
+    taken_back.now = NOW + 100 * HOUR;
+    assert_eq!(first(&taken_back).step, Step::List);
+    taken_back.exempt = Read::Known(true);
+    assert_eq!(says(&first(&taken_back)), (Step::NotFinished, 2, None));
 }
 
 #[test]
@@ -178,10 +221,17 @@ fn a_taken_back_finish_is_spoken_of_only_to_a_session_that_waits_for_nothing() {
     assert!(may_be_told(&stopped));
     // The turn has only just ended.
     assert!(!may_be_told(&at(stopped, NOW - AGO + SECOND)));
+    // A person who used the tab has it to themselves for an hour.
+    let mut persons = taken_back(|f| f.person = true);
+    persons.last_input = Some(NOW);
+    let last = NOW + QUIET_AFTER_A_PERSON;
+    assert!(!may_be_told(&at(persons.clone(), last - 1)));
+    assert!(may_be_told(&at(persons, last)));
     for change in [
         (|f| f.finish = Finish::Standing { at: NOW - HOUR }) as fn(&mut Facts),
         |f| f.elsewhere = Some(Elsewhere::KeptRunning),
-        |f| f.person = true,
+        |f| f.exempt = Read::Known(true),
+        |f| f.exempt = Read::Unread,
         |f| f.claude = Claude::Says(Status::Shell),
         |f| f.claude = Claude::Unread,
         |f| f.claude = Claude::Gone,
