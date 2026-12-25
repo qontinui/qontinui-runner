@@ -326,6 +326,11 @@ pub enum SessionOrgOp {
         /// The last thing the session said. Any length: the list shortens it.
         #[serde(default)]
         last_message: Option<String>,
+        /// Where it ran, and under which account.
+        #[serde(default)]
+        working_dir: Option<String>,
+        #[serde(default)]
+        config_dir: Option<String>,
     },
     /// Save (or overwrite, by name) a named query.
     SaveView {
@@ -578,7 +583,7 @@ impl SessionOrgStore {
                 // The list first: the other file keeps only its newest lines.
                 known
                     .closed
-                    .save()
+                    .save(now)
                     .and_then(|()| {
                         let org = known.with_closed(RECENTLY_CLOSED_SHOWN, now);
                         write_atomic(&self.path, &org)
@@ -980,6 +985,8 @@ fn apply_op(Known { org, closed }: &mut Known, op: &SessionOrgOp, now: i64) -> S
             resume_cmd,
             closed_by,
             last_message,
+            working_dir,
+            config_dir,
         } => {
             let session_key = session_key.trim();
             if session_key.is_empty() {
@@ -994,6 +1001,8 @@ fn apply_op(Known { org, closed }: &mut Known, op: &SessionOrgOp, now: i64) -> S
                 group_id: member.and_then(|m| m.group_id.clone()),
                 closed_by: *closed_by,
                 last_message: last_message.clone(),
+                working_dir: working_dir.clone(),
+                config_dir: config_dir.clone(),
             };
             closed.record(session, now);
             SessionOrgOpResult::ok()
@@ -1635,11 +1644,13 @@ mod tests {
     fn session_org_carries_the_newest_closed_sessions_and_their_number() {
         let dir = tempdir().unwrap();
         let store = store_in(dir.path());
+        // The store looks at the clock itself when it is opened.
+        let now = now_ms();
         let all = RECENTLY_CLOSED_SHOWN + 150;
         let ops: Vec<SessionOrgOp> = (0..all)
-            .map(|i| close(&format!("s{i}"), T0 + i as i64))
+            .map(|i| close(&format!("s{i}"), now + i as i64))
             .collect();
-        let told = store.apply_at(&ops, T0).unwrap().snapshot.org.unwrap();
+        let told = store.apply_at(&ops, now).unwrap().snapshot.org.unwrap();
         assert_eq!(told.recently_closed.len(), RECENTLY_CLOSED_SHOWN);
         assert_eq!(told.recently_closed_total, all as u64);
         assert_eq!(told.recently_closed[0].session_key, format!("s{}", all - 1));
@@ -1650,10 +1661,10 @@ mod tests {
         let on_disk: SessionOrg = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(on_disk, told);
         let store = store_in(dir.path());
-        let more = org_at(&store, usize::MAX, T0);
+        let more = org_at(&store, usize::MAX, now);
         assert_eq!(more.recently_closed.len(), all);
         assert_eq!(more.recently_closed_total, all as u64);
-        assert_eq!(org_at(&store, 0, T0).recently_closed, []);
+        assert_eq!(org_at(&store, 0, now).recently_closed, []);
     }
 
     /// The file of a build whose list stood in it: 200 lines without the two new
@@ -1671,6 +1682,8 @@ mod tests {
             })
         };
         older["recentlyClosed"] = (0..200).map(line).collect();
+        // One of a newer build, whose word this one does not know.
+        older["recentlyClosed"][0]["closedBy"] = serde_json::json!("moved");
         older["recentlyClosedTotal"] = serde_json::json!(712);
         std::fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
 
@@ -1692,7 +1705,8 @@ mod tests {
         let ops = serde_json::json!([
             {"op": "createGroup", "groupId": "g1", "title": "A", "sessionKeys": ["s1"]},
             {"op": "recordClosed", "sessionKey": " s1 ", "title": " One ", "closedAt": T0,
-             "closedBy": "runner", "lastMessage": format!("{}end", "word ".repeat(200))},
+             "closedBy": "runner", "lastMessage": format!("{}end", "word ".repeat(200)),
+             "workingDir": "C:/50%", "configDir": "C:/one"},
             {"op": "recordClosed", "sessionKey": " ", "title": "", "closedAt": T0},
         ]);
         let ops: Vec<SessionOrgOp> = serde_json::from_value(ops).unwrap();
@@ -1711,6 +1725,11 @@ mod tests {
         assert_eq!(line.group_id.as_deref(), Some("g1"));
         assert_eq!(line.closed_by, Some(ClosedBy::Runner));
         assert_eq!(line.last_message.as_ref().unwrap().chars().count(), 500);
+        let shown = serde_json::to_value(line).unwrap();
+        assert_eq!(
+            (&shown["workingDir"], &shown["configDir"]),
+            (&serde_json::json!("C:/50%"), &serde_json::json!("C:/one"))
+        );
         let unknown = serde_json::json!({
             "op": "recordClosed", "sessionKey": "s", "title": "", "closedAt": T0,
             "closedBy": "nobody",

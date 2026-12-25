@@ -9,7 +9,7 @@
 //!
 //! The window writes a line itself for a tab that somebody closes there. When
 //! Claude Code had left the tab before, or runs where the window lists no
-//! transcripts, that line does not say how to open the session again or what it
+//! transcripts, that line does not say where to open the session again or what it
 //! said last. The pass completes it.
 
 use std::cmp::Reverse;
@@ -33,7 +33,7 @@ use super::within::within;
 use super::Here;
 use crate::agent_worktree::custody::TranscriptCopy;
 use crate::session::closed_sessions::{ClosedBy, ClosedSessions};
-use crate::session::past_sessions::resume_command_for_record;
+use crate::session::past_sessions::{resume_command_for_record, resume_config_dir};
 use crate::session::session_ledger::display_name;
 use crate::session::session_lifecycle_store::{SessionLifecycleStore, TerminalSessionRecord};
 use crate::session::session_org_store::{SessionOrgOp, SessionOrgStore};
@@ -191,6 +191,7 @@ fn lines(accounts: &[PathBuf], gone: Vec<Gone>) -> Vec<SessionOrgOp> {
     let found = activity::find(accounts, &ids.collect());
     let line = |Gone { record, by, at }: Gone| {
         let id = &record.claude_session_id;
+        let working_dir = record.working_dir.as_deref();
         let copies = found.of(id);
         if let Err(why) = &copies {
             warn!(session = %id, %why, "closing: a closed session is listed without its last message");
@@ -207,21 +208,25 @@ fn lines(accounts: &[PathBuf], gone: Vec<Gone>) -> Vec<SessionOrgOp> {
                 id,
             )
         };
+        let config_dir = || resume_config_dir(record.config_dir.as_deref(), working_dir, id);
         started.then(|| SessionOrgOp::RecordClosed {
             session_key: id.clone(),
             // A line that is there keeps the name the person saw.
             title: by.map(|_| name()).unwrap_or_default(),
             closed_at: at,
-            resume_cmd: resume_command_for_record(
-                record.config_dir.as_deref(),
-                record.working_dir.as_deref(),
-                id,
-            ),
+            resume_cmd: resume_command_for_record(record.config_dir.as_deref(), working_dir, id),
             closed_by: by,
             last_message: copies.and_then(last_message),
+            working_dir: known(working_dir.map(str::to_string)),
+            config_dir: known(config_dir()),
         })
     };
     gone.into_iter().filter_map(line).collect()
+}
+
+/// An empty path on a record names no folder.
+fn known(path: Option<String>) -> Option<String> {
+    path.filter(|path| !path.trim().is_empty())
 }
 
 /// The newest text the session wrote.

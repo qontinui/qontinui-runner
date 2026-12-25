@@ -106,6 +106,7 @@ pub mod session_ledger; // Rebuild-safe, DISK-persisted open-session ledger — 
 pub mod session_lifecycle_store;
 pub mod session_org_store; // Operator-defined Session Manager organization (groups, pins, tags, recently closed, saved views) — plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search, Phase 2
 pub mod session_transcript_tailer; // Interactive-pane Claude Code transcript -> coord transcript stream (plan 2026-08-26-claude-code-session-repository-in-qontinui-web, Phase 2)
+pub(crate) mod set_aside; // A file that could not be read is kept beside its next version for two weeks
 pub mod shutdown_marker;
 pub mod snapshot_history;
 pub mod spawn_prompt; // The spawn-time system-prompt carrier: ONE composed file (briefing + policy body) via --append-system-prompt-file (plan 2026-09-15-runner-policy-injection-off-sessionstart-hook-channel, Phase 1)

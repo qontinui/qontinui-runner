@@ -13,8 +13,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::warn;
+
+use super::set_aside::{drop_old, set_aside};
 
 /// Its file, in the folder of the organization store.
 pub const FILE_NAME: &str = "closed-sessions.json";
@@ -57,11 +59,23 @@ pub struct ClosedSession {
     /// membership.
     #[serde(default)]
     pub group_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_word")]
     pub closed_by: Option<ClosedBy>,
     /// The last thing it said, shortened.
     #[serde(default)]
     pub last_message: Option<String>,
+    /// Where it ran, and under which account. A folder whose name does not go into
+    /// a command line has no `resume_cmd`, and the session can be opened from here.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// A word of a newer build costs its own line that word, and not the whole list.
+fn known_word<'de, D: Deserializer<'de>>(word: D) -> Result<Option<ClosedBy>, D::Error> {
+    let word = serde_json::Value::deserialize(word)?;
+    Ok(ClosedBy::deserialize(word).ok())
 }
 
 impl ClosedSession {
@@ -77,6 +91,8 @@ impl ClosedSession {
             group_id: or(self.group_id, &before.group_id),
             closed_by: self.closed_by.or(before.closed_by),
             last_message: or(self.last_message, &before.last_message),
+            working_dir: or(self.working_dir, &before.working_dir),
+            config_dir: or(self.config_dir, &before.config_dir),
             session_key: self.session_key,
         }
     }
@@ -90,6 +106,8 @@ pub struct ClosedSessions {
     lines: Arc<Vec<ClosedSession>>,
     /// The file does not hold these lines yet.
     unsaved: bool,
+    /// The file holds lines that could not be read, and is still in its place.
+    unread: bool,
 }
 
 impl PartialEq for ClosedSessions {
@@ -107,16 +125,19 @@ impl ClosedSessions {
     /// The list in the file at `path`, and what `beside` still carries: the
     /// lines a build without this file wrote into the organization store's.
     pub fn open(path: PathBuf, beside: Vec<ClosedSession>, now: i64) -> Self {
+        drop_old(&path, now);
+        let lines = read(&path, now);
         let mut list = ClosedSessions {
-            lines: Arc::new(read(&path, now)),
             path,
             unsaved: false,
+            unread: lines.is_none(),
+            lines: Arc::new(lines.unwrap_or_default()),
         };
         for closed in beside.into_iter().rev() {
             list.record(closed, now);
         }
         // The other file keeps only the newest of them from its next writing on.
-        if let Err(e) = list.save() {
+        if let Err(e) = list.save(now) {
             warn!(path = %list.path.display(), error = %e, "closed sessions: not written yet");
         }
         list
@@ -165,12 +186,12 @@ impl ClosedSessions {
             && !self.lines.iter().any(has_it)
     }
 
-    /// The lines that do not say how to open the session again, or what it said
+    /// The lines that do not say where to open the session again, or what it said
     /// last: by session, with the time of its close. The window does not know that
     /// of every session it closes.
     pub fn incomplete(&self) -> HashMap<&str, i64> {
         let lines = self.lines.iter();
-        let lines = lines.filter(|line| line.resume_cmd.is_none() || line.last_message.is_none());
+        let lines = lines.filter(|line| line.working_dir.is_none() || line.last_message.is_none());
         lines
             .map(|line| (line.session_key.as_str(), line.closed_at))
             .collect()
@@ -182,8 +203,20 @@ impl ClosedSessions {
         (kept().take(most).cloned().collect(), kept().count() as u64)
     }
 
-    /// Write the file when it does not hold the list yet. Blocks.
-    pub fn save(&mut self) -> std::io::Result<()> {
+    /// Write the file when it does not hold the list yet. One that could not be
+    /// read is tried again first, and nothing is written over it until it can be:
+    /// the newest lines are in the organization store's file meanwhile. Blocks.
+    pub fn save(&mut self, now: i64) -> std::io::Result<()> {
+        if self.unread {
+            let Some(lines) = read(&self.path, now) else {
+                return Ok(());
+            };
+            let newer = std::mem::replace(&mut self.lines, Arc::new(lines));
+            for closed in newer.iter().rev() {
+                self.record(closed.clone(), now);
+            }
+            self.unread = false;
+        }
         if self.unsaved {
             let sessions: &Vec<ClosedSession> = &self.lines;
             let body = serde_json::to_vec(&File { sessions })?;
@@ -198,26 +231,32 @@ fn still_kept(line: &ClosedSession, now: i64) -> bool {
     now - line.closed_at < KEPT_FOR
 }
 
-/// The lines of the file. One that cannot be read is moved aside, because the
-/// next close writes the file anew: nothing of it is lost, and the list goes on
-/// with the newest lines, which the organization store holds as well.
-fn read(path: &Path, now: i64) -> Vec<ClosedSession> {
-    let read = match std::fs::read(path) {
-        Ok(body) => {
-            serde_json::from_slice::<File<Vec<ClosedSession>>>(&body).map_err(|e| e.to_string())
+/// The lines of the file, those of the last fourteen days. One with something else
+/// in it is moved aside, because the next close writes the file anew: nothing of it
+/// is lost, and the list goes on with the newest lines, which the organization
+/// store holds as well. `None`: the file is there and could not be read, or not be
+/// moved. It may be readable the next time.
+fn read(path: &Path, now: i64) -> Option<Vec<ClosedSession>> {
+    let body = match std::fs::read(path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(Vec::new()),
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "closed sessions: the list could not be read and is tried again");
+            return None;
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(e) => Err(e.to_string()),
     };
-    read.map(|file| file.sessions).unwrap_or_else(|why| {
-        let aside = path.with_extension(format!("unread-{now}.json"));
-        let moved = std::fs::rename(path, &aside);
-        warn!(
-            path = %path.display(), %why, aside = %aside.display(), ?moved,
-            "closed sessions: the list could not be read and goes on with its newest lines"
-        );
-        Vec::new()
-    })
+    match serde_json::from_slice::<File<Vec<ClosedSession>>>(&body) {
+        Ok(file) => {
+            let mut lines = file.sessions;
+            lines.retain(|line| still_kept(line, now));
+            Some(lines)
+        }
+        Err(why) => {
+            let aside = set_aside(path, now);
+            warn!(path = %path.display(), %why, ?aside, "closed sessions: the list could not be read and goes on with its newest lines");
+            aside.ok().map(|_| Vec::new())
+        }
+    }
 }
 
 /// At most [`LAST_MESSAGE`] characters of a message, cut at a word.
@@ -251,6 +290,8 @@ mod tests {
             group_id: None,
             closed_by: None,
             last_message: None,
+            working_dir: None,
+            config_dir: None,
         }
     }
 
@@ -293,6 +334,8 @@ mod tests {
             title: String::new(),
             resume_cmd: Some("claude --resume a".into()),
             last_message: Some("done".into()),
+            working_dir: Some("C:/50%".into()),
+            config_dir: Some("C:/one".into()),
             ..closed("a", NOW - MINUTE)
         };
         list.record(by_the_runner.clone(), NOW);
@@ -306,9 +349,19 @@ mod tests {
         assert_eq!(list.newest(9, NOW), (vec![whole], 1));
 
         // Told once more it is no news, so nothing is written for it.
-        list.save().unwrap();
+        list.save(NOW).unwrap();
         list.record(by_the_runner, NOW);
         assert!(!list.unsaved);
+        // Who knows less than the line does takes nothing from it.
+        list.record(closed("a", NOW), NOW);
+        assert_eq!(
+            list.newest(9, NOW).0[0].working_dir.as_deref(),
+            Some("C:/50%")
+        );
+        assert_eq!(
+            list.newest(9, NOW).0[0].config_dir.as_deref(),
+            Some("C:/one")
+        );
     }
 
     #[test]
@@ -334,13 +387,14 @@ mod tests {
     fn the_list_knows_which_lines_are_incomplete() {
         let folder = tempfile::tempdir().unwrap();
         let mut list = empty(folder.path());
-        for (key, resume, said) in [
-            ("whole", Some("cd …"), Some("done")),
+        for (key, folder, said) in [
+            // Nobody can ever write a command line for this one.
+            ("whole", Some("C:/50%"), Some("done")),
             ("no_way_back", None, Some("done")),
-            ("silent", Some("cd …"), None),
+            ("silent", Some("C:/work"), None),
         ] {
             let line = ClosedSession {
-                resume_cmd: resume.map(str::to_string),
+                working_dir: folder.map(str::to_string),
                 last_message: said.map(str::to_string),
                 ..closed(key, NOW)
             };
@@ -407,8 +461,12 @@ mod tests {
         line.last_message = Some("done".into());
         list.record(line, NOW);
         list.record(closed("b", NOW - 1), NOW);
-        list.save().unwrap();
+        list.save(NOW).unwrap();
         assert_eq!(empty(folder.path()), list);
+        // A line that got too old since is gone when the next runner starts.
+        let path = folder.path().join(FILE_NAME);
+        let next = ClosedSessions::open(path, Vec::new(), NOW - 1 + KEPT_FOR);
+        assert_eq!(next.lines.len(), 1);
         let text = std::fs::read_to_string(folder.path().join(FILE_NAME)).unwrap();
         assert!(
             text.contains(r#""closedBy":"exited","lastMessage":"done""#),
@@ -421,7 +479,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut list = empty(folder.path());
         list.record(closed("a", NOW - 60 * MINUTE), NOW);
-        list.save().unwrap();
+        list.save(NOW).unwrap();
         // An older build closed `a` again, and `b`.
         let beside = vec![closed("a", NOW), closed("b", NOW - MINUTE)];
         let path = folder.path().join(FILE_NAME);
@@ -440,6 +498,53 @@ mod tests {
         let aside = folder
             .path()
             .join(format!("closed-sessions.unread-{NOW}.json"));
-        assert_eq!(std::fs::read_to_string(aside).unwrap(), "{ half");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ half");
+        // For as long as its lines would have stood in the list.
+        let path = folder.path().join(FILE_NAME);
+        ClosedSessions::open(path, Vec::new(), NOW + KEPT_FOR);
+        assert!(!aside.exists());
+    }
+
+    #[test]
+    fn a_word_of_a_newer_build_costs_no_line() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(FILE_NAME);
+        let line = |key: &str, by: &str| {
+            serde_json::json!({
+                "sessionKey": key, "title": "t", "closedAt": NOW, "resumeCmd": null,
+                "closedBy": by, "lastMessage": "done",
+            })
+        };
+        let file = serde_json::json!({"sessions": [line("a", "moved"), line("b", "runner")]});
+        std::fs::write(&path, file.to_string()).unwrap();
+        let (lines, _) = ClosedSessions::open(path, Vec::new(), NOW).newest(9, NOW);
+        let by: Vec<_> = lines.iter().map(|line| line.closed_by).collect();
+        assert_eq!(by, [None, Some(ClosedBy::Runner)]);
+        assert_eq!(lines[0].last_message.as_deref(), Some("done"));
+    }
+
+    /// Another program holds the file. (Here a folder is in its place.)
+    #[test]
+    fn a_file_that_cannot_be_read_now_is_not_written_over() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(FILE_NAME);
+        let held = folder.path().join("held.json");
+        let mut before = ClosedSessions::open(held.clone(), Vec::new(), NOW);
+        before.record(closed("old", NOW - 60 * MINUTE), NOW);
+        before.save(NOW).unwrap();
+
+        std::fs::create_dir(&path).unwrap();
+        let mut list = ClosedSessions::open(path.clone(), vec![closed("a", NOW - 1)], NOW);
+        list.record(closed("b", NOW), NOW);
+        // The organization is written all the same, so this is no error.
+        list.save(NOW).unwrap();
+        assert!(path.is_dir());
+        assert_eq!(keys(&list), ["b", "a"]);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&held, &path).unwrap();
+        list.save(NOW).unwrap();
+        assert_eq!(keys(&list), ["b", "a", "old"]);
+        assert_eq!(ClosedSessions::open(path, Vec::new(), NOW), list);
     }
 }

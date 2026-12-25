@@ -124,6 +124,8 @@ fn by_the_window(id: &str, at: Ms, resume_cmd: Option<&str>) -> SessionOrgOp {
         resume_cmd: resume_cmd.map(str::to_string),
         closed_by: Some(ClosedBy::Person),
         last_message: None,
+        working_dir: None,
+        config_dir: None,
     }
 }
 
@@ -292,26 +294,38 @@ fn who_closed_a_tab_by_hand_and_when_stays_as_the_window_said() {
 
 #[test]
 fn what_the_runner_does_not_know_either_is_looked_up_once_and_writes_nothing() {
-    for (folder, account) in [("", ""), (r#"C:/a "b""#, "C:/accounts/one")] {
-        let mut r = Runner::new();
-        r.finished_in("s", folder, account);
-        let at = r.left_and_closed_by_hand("s", None);
-        let before = r.lines();
-        for file in r.files() {
-            std::fs::remove_file(file).unwrap();
-        }
-        assert_eq!((r.look(&[]), r.look(&[])), (1, 0));
-        assert_eq!(r.lines(), before);
-        assert_eq!(r.files().map(|file| file.exists()), [false, false]);
-
-        // It was opened again elsewhere, and that end is another one.
-        r.finished("s");
-        r.records.record_close("s", "poll-dead");
-        let again = by_the_window("s", at + HOUR, None);
-        r.list.apply(&[again]).unwrap();
-        assert_eq!((r.look(&[]), r.look(&[])), (1, 0));
-        assert!(r.line().resume_cmd.is_some());
+    let mut r = Runner::new();
+    r.finished_in("s", "", "");
+    let at = r.left_and_closed_by_hand("s", None);
+    let before = r.lines();
+    for file in r.files() {
+        std::fs::remove_file(file).unwrap();
     }
+    assert_eq!((r.look(&[]), r.look(&[])), (1, 0));
+    assert_eq!(r.lines(), before);
+    assert_eq!(r.files().map(|file| file.exists()), [false, false]);
+
+    // It was opened again elsewhere, and that end is another one.
+    r.finished("s");
+    r.records.record_close("s", "poll-dead");
+    let again = by_the_window("s", at + HOUR, None);
+    r.list.apply(&[again]).unwrap();
+    assert_eq!((r.look(&[]), r.look(&[])), (1, 0));
+    assert!(r.line().resume_cmd.is_some());
+}
+
+/// There is no command line for it, and the window opens it from the two folders.
+#[test]
+fn a_folder_that_goes_into_no_command_line_is_named() {
+    let mut r = Runner::new();
+    let folder = r#"C:/a "b""#;
+    r.finished_in("s", folder, "C:/accounts/one");
+    r.left_and_closed_by_hand("s", None);
+    assert_eq!((r.look(&[]), r.look(&[])), (1, 0));
+    let line = r.line();
+    assert_eq!(line.resume_cmd, None);
+    assert_eq!(line.working_dir.as_deref(), Some(folder));
+    assert_eq!(line.config_dir.as_deref(), Some("C:/accounts/one"));
 }
 
 fn write(account: &Path, lines: &[String]) {
@@ -370,6 +384,8 @@ fn a_line_says_how_to_open_it_again_and_what_it_said_last() {
         resume_cmd,
         closed_by,
         last_message,
+        working_dir,
+        config_dir,
     }] = &lines[..]
     else {
         panic!("{lines:?}");
@@ -377,6 +393,8 @@ fn a_line_says_how_to_open_it_again_and_what_it_said_last() {
     assert_eq!((session_key.as_str(), title.as_str()), ("s", "a title"));
     assert_eq!((*closed_at, *closed_by), (7, Some(ClosedBy::Person)));
     assert_eq!(last_message.as_deref(), Some("It is done."));
+    let ran = (working_dir.as_deref(), config_dir.as_deref());
+    assert_eq!(ran, (Some("C:/work"), Some("C:/accounts/one")));
     assert_eq!(
         resume_cmd.as_deref(),
         Some(r#"cd "C:/work" && CLAUDE_CONFIG_DIR="C:/accounts/one" claude --resume s"#)
