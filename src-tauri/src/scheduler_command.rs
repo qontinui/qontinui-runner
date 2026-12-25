@@ -1142,13 +1142,16 @@ pub(crate) mod tests {
         pub(crate) pidfile: std::path::PathBuf,
         pub(crate) pid: Option<i32>,
         /// Reads a pid's command line ([`read_argv`] unless a test injects
-        /// one): `None` when it is unreadable or empty.
+        /// one).
         pub(crate) argv: ArgvReader,
+        /// How long the drop re-reads a command line that reads empty or
+        /// unreadable ([`ARGV_SETTLE`] unless a test shortens it).
+        pub(crate) settle: Duration,
     }
 
-    /// A pid's command line, or `None` when it cannot be read or is empty.
+    /// A pid's command line, or why there is none: it is empty or unreadable.
     #[cfg(unix)]
-    pub(crate) type ArgvReader = Box<dyn Fn(i32) -> Option<Vec<String>> + Send>;
+    pub(crate) type ArgvReader = Box<dyn Fn(i32) -> Result<Vec<String>, String> + Send>;
 
     #[cfg(unix)]
     impl PidFileReaper {
@@ -1157,6 +1160,7 @@ pub(crate) mod tests {
                 pidfile: pidfile.into(),
                 pid: None,
                 argv: Box::new(read_argv),
+                settle: ARGV_SETTLE,
             }
         }
 
@@ -1166,6 +1170,7 @@ pub(crate) mod tests {
                 pidfile: std::path::PathBuf::new(),
                 pid: Some(pid),
                 argv: Box::new(read_argv),
+                settle: ARGV_SETTLE,
             }
         }
 
@@ -1186,51 +1191,91 @@ pub(crate) mod tests {
                     std::thread::sleep(Duration::from_millis(50));
                     pid = self.read_pid();
                 }
+                if pid.is_none() {
+                    eprintln!("PidFileReaper: no pidfile within 10 s; nothing killed");
+                }
             }
-            if let Some(pid) = pid.filter(|p| *p > 0 && alive(*p) && runs_sleep(*p, &self.argv)) {
-                kill_pid(pid);
+            let Some(pid) = pid.filter(|p| *p > 0 && alive(*p)) else {
+                return;
+            };
+            let started = std::time::Instant::now();
+            let killed = runs_sleep(pid, &self.argv, self.settle).and_then(|ours| {
+                // SAFETY: best-effort cleanup of a process this test started.
+                if ours && unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                    return Err(format!("kill: {}", std::io::Error::last_os_error()));
+                }
+                Ok(())
+            });
+            if let Err(why) = killed {
+                // `eprintln!`, so libtest keeps the line in a failed test's
+                // output; short, because the flake census cuts that output.
+                let why: String = why.chars().take(160).collect();
+                eprintln!(
+                    "PidFileReaper: pid {pid} (state {}) not killed after {:?}: {why}",
+                    proc_state(pid),
+                    started.elapsed()
+                );
             }
         }
     }
 
-    /// How long a reaper re-reads a command line that reads empty or
-    /// unreadable: `/proc/<pid>/cmdline` is empty for a moment while `sh`
-    /// execs `sleep` (coord finding e6be9321: p50 0.18 ms, max 1.04 ms over
-    /// 300 trials), so this is about 100x that window.
+    /// A pid's state letter from `/proc/<pid>/stat`, or `?`.
     #[cfg(unix)]
-    const ARGV_SETTLE: Duration = Duration::from_millis(100);
+    fn proc_state(pid: i32) -> char {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(')')?.1.trim_start().chars().next())
+            .unwrap_or('?')
+    }
+
+    /// How long a reaper re-reads a command line that reads empty or
+    /// unreadable: `/proc/<pid>/cmdline` is empty while `sh` execs `sleep`.
+    /// That is about 1 ms on a quiet host, but windows up to 755 ms were
+    /// measured under CPU contention, so this is as long as the guard waits for
+    /// a pidfile. A drop pays it only while the argv stays unreadable.
+    #[cfg(unix)]
+    const ARGV_SETTLE: Duration = Duration::from_secs(10);
 
     /// Whether `pid` is still one of the processes a reaper is armed against
-    /// ([`argv_runs_sleep`]), by the command line `argv` reads. A command line
-    /// that reads as nothing is re-read every 1 ms for up to [`ARGV_SETTLE`];
-    /// one still unreadable then is not shown to be ours and is left alone.
+    /// ([`argv_runs_sleep`]), by the command line `argv` reads: `Ok(true)` when
+    /// it is, `Ok(false)` when it exited meanwhile, else why it is left alone.
+    /// A command line that reads as nothing is re-read every 1 ms for up to
+    /// `settle`; one still unreadable then is not shown to be ours.
     #[cfg(unix)]
-    fn runs_sleep(pid: i32, argv: &ArgvReader) -> bool {
-        let deadline = std::time::Instant::now() + ARGV_SETTLE;
+    fn runs_sleep(pid: i32, argv: &ArgvReader, settle: Duration) -> Result<bool, String> {
+        let deadline = std::time::Instant::now() + settle;
         loop {
-            if let Some(argv) = argv(pid) {
-                return argv_runs_sleep(&argv);
-            }
+            let why = match argv(pid) {
+                Ok(argv) if argv_runs_sleep(&argv) => return Ok(true),
+                Ok(argv) => {
+                    let argv: String = argv.join(" ").chars().take(120).collect();
+                    return Err(format!("argv is not ours: {argv}"));
+                }
+                Err(why) => why,
+            };
             // A pid that is gone is not mid-exec: stop re-reading it.
-            if std::time::Instant::now() >= deadline || !alive(pid) {
-                return false;
+            if !alive(pid) {
+                return Ok(false);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(why);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    /// A pid's command line from `/proc` on Linux, else from `ps`; `None` when
+    /// A pid's command line from `/proc` on Linux, else from `ps`; `Err` when
     /// it cannot be read or is EMPTY (as `/proc/<pid>/cmdline` reads for a
     /// moment while `sh` execs `sleep`).
     #[cfg(unix)]
-    fn read_argv(pid: i32) -> Option<Vec<String>> {
+    fn read_argv(pid: i32) -> Result<Vec<String>, String> {
         let argv: Vec<String> = match std::fs::read(format!("/proc/{pid}/cmdline")) {
             Ok(raw) => raw
                 .split(|b| *b == 0)
                 .filter(|a| !a.is_empty())
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect(),
-            Err(_) => match std::process::Command::new("ps")
+            Err(e) => match std::process::Command::new("ps")
                 .args(["-p", &pid.to_string(), "-o", "args="])
                 .output()
             {
@@ -1238,10 +1283,13 @@ pub(crate) mod tests {
                     .split_whitespace()
                     .map(str::to_owned)
                     .collect(),
-                _ => return None,
+                _ => return Err(format!("argv unreadable: {e}")),
             },
         };
-        (!argv.is_empty()).then_some(argv)
+        if argv.is_empty() {
+            return Err("argv is empty".into());
+        }
+        Ok(argv)
     }
 
     /// Whether a command line is one a reaper is armed against: a `sleep` (its
@@ -1280,9 +1328,9 @@ pub(crate) mod tests {
         let mut reaper = PidFileReaper::for_pid(pid);
         reaper.argv = Box::new(move |_| {
             if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                None
+                Err("argv is empty".into())
             } else {
-                Some(vec!["sleep".into(), "120".into()])
+                Ok(vec!["sleep".into(), "120".into()])
             }
         });
         drop(reaper);
@@ -1294,6 +1342,54 @@ pub(crate) mod tests {
         let _ = child.wait();
     }
 
+    /// A reaper over a real sleeper whose argv reads empty until 300 ms after
+    /// the first read, as it does when a loaded host stalls the exec.
+    #[cfg(unix)]
+    fn slow_exec_reaper(pid: i32) -> PidFileReaper {
+        let first = std::sync::OnceLock::new();
+        let mut reaper = PidFileReaper::for_pid(pid);
+        reaper.argv = Box::new(move |_| {
+            if first.get_or_init(std::time::Instant::now).elapsed() < Duration::from_millis(300) {
+                Err("argv is empty".into())
+            } else {
+                Ok(vec!["sleep".into(), "120".into()])
+            }
+        });
+        reaper
+    }
+
+    /// An exec stalled for 300 ms still ends in a kill on a normal drop.
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_outwaits_a_slow_exec_on_a_normal_drop() {
+        let (mut child, pid, _backstop) = spawn_sleeper();
+        drop(slow_exec_reaper(pid));
+        assert!(
+            wait_gone(pid, Duration::from_secs(10)),
+            "the guard left {pid} running"
+        );
+        let _ = child.wait();
+    }
+
+    /// An exec stalled for 300 ms still ends in a kill when the drop is an
+    /// unwind.
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_reaper_outwaits_a_slow_exec_while_panicking() {
+        let (mut child, pid, _backstop) = spawn_sleeper();
+        let reaper = slow_exec_reaper(pid);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = reaper;
+            panic!("an assert failed before the test's own kill");
+        }));
+        assert!(unwound.is_err());
+        assert!(
+            wait_gone(pid, Duration::from_secs(10)),
+            "the guard left {pid} running"
+        );
+        let _ = child.wait();
+    }
+
     /// A command line that never becomes readable is never shown to be ours:
     /// the reaper leaves the process alone (the backstop then kills it).
     #[cfg(unix)]
@@ -1301,11 +1397,13 @@ pub(crate) mod tests {
     fn pid_file_reaper_leaves_a_process_whose_argv_never_settles() {
         let (mut child, pid, backstop) = spawn_sleeper();
         let mut reaper = PidFileReaper::for_pid(pid);
-        reaper.argv = Box::new(|_| None);
+        reaper.argv = Box::new(|_| Err("argv is empty".into()));
+        reaper.settle = Duration::from_millis(100);
+        let settle = reaper.settle;
         let started = std::time::Instant::now();
         drop(reaper);
         assert!(
-            started.elapsed() >= ARGV_SETTLE,
+            started.elapsed() >= settle,
             "the reaper gave up before the settle window"
         );
         std::thread::sleep(Duration::from_millis(200));

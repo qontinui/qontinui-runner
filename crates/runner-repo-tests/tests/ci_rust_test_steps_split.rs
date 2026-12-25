@@ -705,6 +705,92 @@ fn the_memory_sampler_is_gated_to_the_windows_leg() {
     );
 }
 
+/// Plan 2026-12-21-runner-ubuntu-test-reruns-fall-to-a-hosted-floor-that-cannot-build-the-test-binary,
+/// Phase 2. `flake-escalation.yml`'s census and `test-timings.yml`'s ubuntu leg
+/// compile the same `qontinui_runner` bin test target on the same hosted VM, so
+/// a swapfile raised in one workflow only leaves the others exposed to the
+/// deaths it was raised for.
+#[test]
+fn the_hosted_swapfile_is_the_same_size_wherever_the_bin_test_target_is_built() {
+    const SWAP: &str = "Add swapfile (Ubuntu \u{2014} guard against link-time OOM)";
+    let size = |file: &str, job: &str| -> String {
+        let path = repo_root().join(".github").join("workflows").join(file);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        let steps = job_steps(&doc, job);
+        let body = command_lines(find_step(&steps, SWAP), SWAP);
+        body.lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("sudo fallocate -l ")?
+                    .strip_suffix(" /swapfile")
+            })
+            .unwrap_or_else(|| panic!("{file}: `{SWAP}` allocates no /swapfile:\n{body}"))
+            .to_string()
+    };
+    let ci = size("ci.yml", "test");
+    for (file, job) in [
+        ("flake-escalation.yml", "census"),
+        ("test-timings.yml", "timings"),
+    ] {
+        assert_eq!(
+            ci,
+            size(file, job),
+            "{file} `{job}` compiles the bin test target ci.yml `test` compiles, \
+             on the same hosted VM, so their swapfiles must match"
+        );
+    }
+}
+
+/// Same plan and phase. The heartbeat is the only memory evidence a hosted job
+/// that dies with its machine can leave, so it must run in the build step itself,
+/// start before cargo does, stop with the step, and stay out of the build log
+/// later steps parse. It must not start on the pool or on another OS.
+#[test]
+fn the_build_half_prints_a_memory_heartbeat_on_hosted_linux_only() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let body = command_lines(find_step(&steps, BUILD), BUILD);
+
+    let (before_guard, after_guard) = body
+        .split_once(
+            r#"if [ "$RUNNER_OS" = "Linux" ] && [ "$RUNNER_ENVIRONMENT" = "github-hosted" ]; then"#,
+        )
+        .unwrap_or_else(|| panic!("`{BUILD}` has no hosted-Linux-only guard:\n{body}"));
+    let (block, _) = after_guard
+        .split_once("\nfi")
+        .expect("the guard's `if` closes");
+    assert!(
+        block
+            .lines()
+            .any(|l| l.trim() == "bash scripts/ci/mem-heartbeat.sh 30 &"),
+        "the hosted-Linux guard must start the heartbeat in the background:\n{block}"
+    );
+    assert!(
+        block.contains("trap 'kill \"$mem_heartbeat_pid\"") && block.contains("' EXIT"),
+        "an EXIT trap must stop the heartbeat, or the step waits on it:\n{block}"
+    );
+    assert_eq!(
+        body.matches("mem-heartbeat.sh").count(),
+        1,
+        "the heartbeat must start only inside the hosted-Linux guard:\n{body}"
+    );
+    assert!(
+        CARGO_INVOCATION.is_match(after_guard),
+        "the build half invokes cargo after the guard"
+    );
+    assert!(
+        !CARGO_INVOCATION.is_match(before_guard),
+        "the heartbeat must start before the first cargo invocation"
+    );
+    assert!(
+        repo_root().join("scripts/ci/mem-heartbeat.sh").is_file(),
+        "`{BUILD}` names scripts/ci/mem-heartbeat.sh, which does not exist"
+    );
+}
+
 /// Phase 5a of 2026-09-17-the-windows-test-gate-is-a-90-minute-build-wearing-a-test-shaped-bound:
 /// the JOB cap must contain the two Rust step bounds plus the measured time
 /// outside them (max 49.0 min over 881 windows jobs, 2026-09-24..10-07).
