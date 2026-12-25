@@ -137,8 +137,14 @@
 //!   - `state::<Arc<TerminalManager>>()`, optionally `.inner()`;
 //!   - `self` inside an `impl … TerminalManager`.
 //!
+//!   `.inner()`, `.as_ref()` and `.clone()` may stand between the first two and
+//!   the call. The path `TerminalManager::close` is seen as a call and as a
+//!   value.
+//!
 //!   A manager bound to an unrelated name is not seen. The call must carry an
 //!   argument, which `TerminalManager::close` always does.
+//! * A kill by process id is no close to this scan, whatever tab the process
+//!   is in.
 //! * A zero-argument `.close()` reads as `TerminalSession::close` only on a
 //!   receiver named `session` or `self`, and only under `terminal/`. The
 //!   session-level entry points are `pub(super)`, callable only from
@@ -1144,20 +1150,24 @@ fn close_families() -> Vec<(&'static str, Vec<Pattern>)> {
     // A manager-shaped receiver: `tm`, `mgr`, `manager`, and names built on
     // them with `_` (`close_tm`, `tm_clone`, `graceful_tm`).
     const MGR: &str = r"\b(?:[A-Za-z0-9]+_)*(?:tm|mgr|manager)(?:_[A-Za-z0-9]+)*";
+    // Calls between the receiver and the close that hand the same manager on.
+    const STILL_IT: &str = r"(?:\.\s*(?:inner|as_ref|clone)\s*\(\s*\)\s*)*";
     vec![
         (
             "TerminalManager::close",
             vec![
                 pat(
-                    r"\b[A-Za-z_]*terminal_manager[A-Za-z0-9_]*\s*\.\s*close\s*\(\s*[^)\s]",
+                    &format!(
+                        r"\b[A-Za-z_]*terminal_manager[A-Za-z0-9_]*\s*{STILL_IT}\.\s*close\s*\(\s*[^)\s]"
+                    ),
                     Scope::Anywhere,
                 ),
                 pat(
-                    &format!(r"{MGR}\s*\.\s*close\s*\(\s*[^)\s]"),
+                    &format!(r"{MGR}\s*{STILL_IT}\.\s*close\s*\(\s*[^)\s]"),
                     Scope::Anywhere,
                 ),
                 pat(
-                    &format!(r"{MGR}\s*\.\s*inner\s*\(\s*\)\s*\.\s*close\s*\(\s*[^)\s]"),
+                    r"\bTerminalManager\s*>*\s*::\s*close\s*[(),;]",
                     Scope::Anywhere,
                 ),
                 pat(
@@ -2662,6 +2672,10 @@ fn every_receiver_shape_and_scope_is_found() {
             "impl Holder { fn by_field(&self) { self.terminal_manager.close(id); } }\n\
              fn by_suffix(close_tm: T) { close_tm.close(&id); }\n\
              fn by_inner(tm: S) { tm.inner().close(tid); }\n\
+             fn by_as_ref(manager: S) { manager.as_ref().close(id); }\n\
+             fn by_clone(s: S) { s.terminal_manager.clone().close(id); }\n\
+             fn by_path(m: &M) { TerminalManager::close(m, id); }\n\
+             fn by_value(m: &M) { ids.map(<TerminalManager>::close); }\n\
              fn by_getter(s: &S) { get_terminal_manager(&s).close(id); }\n\
              fn by_state(app: &A) { app.state::<Arc<TerminalManager>>().inner().close(id); }\n\
              fn by_drain(tm: T) { tm.close_all(deadline); }\n\
@@ -2683,13 +2697,17 @@ fn every_receiver_shape_and_scope_is_found() {
     assert_eq!(
         found,
         vec![
+            "mcp/shapes.rs:by_as_ref",
+            "mcp/shapes.rs:by_clone",
             "mcp/shapes.rs:by_drain",
             "mcp/shapes.rs:by_field",
             "mcp/shapes.rs:by_getter",
             "mcp/shapes.rs:by_inner",
+            "mcp/shapes.rs:by_path",
             "mcp/shapes.rs:by_session",
             "mcp/shapes.rs:by_state",
             "mcp/shapes.rs:by_suffix",
+            "mcp/shapes.rs:by_value",
             "mcp/shapes.rs:reap",
             "mcp/shapes.rs:relay_frame",
             "terminal/inner.rs:drop",

@@ -26,10 +26,11 @@
 //! Relayed input keeps the relay's provenance beside it
 //! ([`RelayInputProvenance`]): the `origin` the relay stamps on a frame it
 //! forwards from the operator's user-session path (Phase 16's web half), and a
-//! source's `writer` stamp. Both are RECORDED, never authority: `origin`
-//! counts only on a frame that carries no relay `remote` block (NC6-2), an
-//! absent stamp proves nothing, and `writer` is diagnostic provenance only —
-//! a device credential can set it (N5-2, NC5-3).
+//! source's `writer` stamp. `origin` counts only on a frame that carries no relay
+//! `remote` block (NC6-2). For input it is recorded and decides nothing; for the
+//! end of a session it is what makes the frame its owner's order
+//! (`crate::mcp::owner_end`). An absent stamp proves nothing, and `writer` is
+//! diagnostic provenance only — a device credential can set it (N5-2, NC5-3).
 //!
 //! This module is pure state and folds; it holds no lock and does no I/O.
 //! The session keeps one [`InputFunnel`] beside its last-input slots and folds
