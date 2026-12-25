@@ -6913,6 +6913,23 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // Load configs from settings and register them
                 let mut configs = settings::get_managed_process_configs();
 
+                // In every environment: a stored embedding service marked
+                // dev-only never starts on a production runner, and the memory
+                // job poller has no embedder without it. Before the backfill
+                // below, so what is persisted differs in that one field.
+                if let Ok(workspace) = crate::workspace_paths::require_workspace_root() {
+                    if dev_services::correct_embedding_dev_only(&mut configs, &workspace) {
+                        info!("Embedding service was stored as dev-only; correcting it");
+                        if let Err(e) = settings::replace_managed_process_configs(configs.clone())
+                        {
+                            warn!(
+                                "Failed to persist the embedding service correction: {e}. \
+                                 It applies to this boot and is retried on the next one."
+                            );
+                        }
+                    }
+                }
+
                 // Backfill build commands for configs that don't have them yet
                 // (ProcessConfigExt trait provides backfill_build_command after
                 // the DTO moved to qontinui_types::process_management).
@@ -7028,7 +7045,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // Filter out dev_only services in production
                 let is_dev = dev_services::is_dev_mode();
                 for config in configs {
-                    if config.enabled && (is_dev || !config.dev_only) {
+                    if dev_services::registers_at_boot(&config, is_dev) {
                         manager.register(config).await;
                     }
                 }
