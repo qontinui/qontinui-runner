@@ -58,7 +58,7 @@
 
 pub mod attach; // Remote-attach grants: the `attach_request` directive arm + device-bound catch-up poll (plan 2026-08-31-remote-session-tabs-in-runner-terminal, Phase 3c)
 pub mod census; // Machine-wide live Claude session census → POST /coord/session-census/:device_id (plan 2026-10-01-a-commit-author-session-is-unreachable-because-every-session-roster-is-per-account, Phases 2+4)
-pub mod classify_finished; // `classify_child` ARMED for the finished_close arm: the census replaces the 60 s boot-window rule with it and the close exempts a proven shim (plan 2026-11-04-runner-finished-close-closes-nothing-on-any-box, Phase 2b)
+pub mod classify_finished; // Which children of a finished session's `claude` are process-creation shims, proven by `classify_child`: the census goes by that instead of the 60 s boot-window rule (plan 2026-11-04-runner-finished-close-closes-nothing-on-any-box, Phase 2b)
 pub mod claude_activity; // The ACTIVITY axis of a live `claude` (working/idle/stale/unknown) — report-only, rendered as /restart-readiness live_claude.by_activity (plan 2026-09-29-quiet-is-measured-by-session-existence-and-machine-wide-so-a-24x7-box-never-gets-one, Phase 6)
 pub mod claude_hook;
 pub mod claude_session_registry;
@@ -100,7 +100,7 @@ pub mod restore_census; // Pre/post-restart session census — the G6 outcome ch
 pub mod restore_record_emitter;
 pub mod resume_argv; // The persisted launch argv and the shell-inert `--resume` relaunch built from it (plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions, Phase 6 / D11)
 pub mod resume_door; // POST /control/sessions/resume — local resume of closed unfinished sessions (plan 2026-10-06-closed-sessions-whose-work-is-unfinished, Phase 4)
-pub mod served_residue; // The served-corpus residue rule the custody probe applies before calling a tree dirty — the runner half of qontinui-claude-config session-closeable.sh (plan 2026-11-03-the-runners-served-claude-corpus-makes-every-no-op-closeout-not-closeable, Phase 2)
+pub mod served_residue; // The served-corpus residue rule: which untracked files of a tree are the runner's own copies and no work of its session — the runner half of qontinui-claude-config session-closeable.sh (plan 2026-11-03-the-runners-served-claude-corpus-makes-every-no-op-closeout-not-closeable, Phase 2)
 pub mod session_id; // The ONE Rust answer to "is this a usable provider session id?" — mirrors the frontend isValidSessionId (plan 2026-08-23-single-source-derived-facts, item 1 step 1)
 pub mod session_ledger; // Rebuild-safe, DISK-persisted open-session ledger — the post-rebuild "what did not come back" report (plan 2026-08-22-wip-custody, Phase 4)
 pub mod session_lifecycle_store;
@@ -116,22 +116,19 @@ pub mod spawn_prompt; // The spawn-time system-prompt carrier: ONE composed file
 pub use qontinui_runner_lib::tenant_pin;
 pub mod finish_heal; // Heal finished marks stamped synced over a write coord never applied; the finish read-back's coord.observed (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-status, Phase 5)
 pub mod finish_net_retire; // Every runner finish door retires the finished session's implement→ship nets BEFORE writing the mark (plan 2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net, Phase 1)
-pub mod finished_close; // The wind-down executor's `finished_close` arm: switch, cadence, candidates, published custody (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
-pub mod finished_close_guard; // The finished_close arm's close guard: every served close condition judged fresh per close, SHADOW in Phase 1 (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions)
 pub mod launch_consumed_spool; // Undelivered launch-ledger `consumed` acks spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded, Phase 1.3)
 pub mod spawn_report_spool; // Undelivered `spawn-failed` reports spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling, Phase 6)
 pub mod stop_reason; // "Why did my session stop?" — the typed answer behind GET /sessions/{id}/stop-reason (plan 2026-09-20-the-published-product-works-without-knowing-a-development-environment-exists, C5)
-pub mod stray_wait; // Tells a wait loop that can never end from work, so a finished session it holds can close (plan 2026-10-23-finished-sessions-stay-busy-behind-background-wait-loops-that-can-never-exit, Phase 4)
+pub mod stray_wait; // Tells a wait loop that can never end from work, so the census does not call a finished session busy because of one (plan 2026-10-23-finished-sessions-stay-busy-behind-background-wait-loops-that-can-never-exit, Phase 4)
 pub mod terminal_door_key; // Door-scoped keys derived from a terminal's per-spawn secret (beside permission_accept's grant registry): how a loopback request proves WHICH terminal it comes from (plan 2026-11-05-transcript-bind-refuses-a-hosted-session-whose-only-key-is-the-workdir-nonce, Phase 2)
 pub mod tracking_health;
 pub mod transcript_autobind; // The watcher binds EVERY transcript it sees to a coord session (plan 2026-10-06-closed-sessions-whose-work-is-unfinished-are-found-fleet-wide-and-resumed, Phase 1)
 pub mod transcript_emitter;
-pub mod transcript_facts; // What a transcript says happened after a finish (prompt, turn opener, assistant work), from the newest copy — the close guard's revival input (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions, D6)
+pub mod transcript_facts; // What a transcript says happened after a finish (turn opener, assistant work, the end of the turn), from the newest copy (plan 2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions, D6)
 pub mod transcript_last_turn; // When a transcript last had a TURN, cached per (len, mtime) — orders a migrated session's copies and stamps last_acted_at (plan 2026-10-19-session-lookup-by-name-shows-claude-account-in-web, Phase 2)
-pub mod transcript_trees; // The directories a session's transcript names (record cwds, write-tool targets, main + subagent sidechains) and the no-write proof — the finished_close custody gather's transcript source (plan 2026-11-20-triage-sessions-custody-reads-the-sessions-recorded-trees-not-its-cwd, D6)
 pub mod transport;
 pub mod usage_totals; // Per-session, per-model token usage off live Claude Code transcripts -> `usage_totals` outbox rows (plan 2026-10-09-kpi-telemetry-and-dashboards, Phase 1)
-pub mod wind_down_executor; // The wind-down TICK — the only place that closes a session for wind-down, drained (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4) or finished (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain)
+pub mod wind_down_executor; // The wind-down TICK: one pass of `closing`, then the finished, idle sessions of a drained computer (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4); and the one way to a typed /exit for both
 pub mod wind_down_observer; // Wind-down eligibility observation — the one entry point readiness and the drain wind-down tick share (plan 2026-09-13-drained-runner-never-reaches-idle)
 pub mod workspace_tenant; // The workspace's own tenant declaration — tiers 1-3 of coord_mcp's authority order (plan 2026-09-20-per-tenant-coord-credentials-and-a-workspace-tenant-pin, D1/Phase 1)
 

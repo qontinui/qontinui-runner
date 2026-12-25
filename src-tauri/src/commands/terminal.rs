@@ -5293,7 +5293,6 @@ mod tests {
                 .map(|&pid| ProcIdentity { pid, started_at: 1 })
                 .collect(),
             top_level_children: 0,
-            exempted_children: Vec::new(),
             tracked_alive: Vec::new(),
             root: PaneRoot {
                 image: image.map(str::to_string),

@@ -212,7 +212,7 @@ pub mod session_info; // One-shot session-identity projection (durable record â¨
 pub mod session_info_list; // Batched session-info listing (`session_info_list` + `GET /control/sessions/info`) with per-working-dir branch, plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search Phase 4
 pub mod session_org; // Session Manager organization store commands: session_org_get / session_org_apply (plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search, Phase 2)
 pub mod session_tenant_display; // The ONE derived "which tenant is this session?" answer the session-info surfaces render
-pub mod sessions_settings; // Settings > General > Sessions: the wind-down executor's finished_close switch (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain, D3)
+pub mod sessions_settings; // Settings > General > Sessions: whether finished tabs close by themselves (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain, D3)
 pub mod setup_discovery; // Native (pure-Rust) setup-wizard discovery â€” no Python interpreter needed
 pub mod setup_wizard; // First-launch setup wizard commands
 pub mod shell_commands; // Shell command management and execution

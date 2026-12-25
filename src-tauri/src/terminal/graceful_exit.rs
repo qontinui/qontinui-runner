@@ -28,35 +28,25 @@
 //!    **Then check the close authority.** A live `claude` has been found and
 //!    nothing has been typed yet. A caller that presents no
 //!    [`CloseAuthority`] is refused `NoCloseAuthority` here (plan
-//!    `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). There are
-//!    two production minters: the wind-down executor's `finished_close` arm,
-//!    from a guard `Close`, and a person's order about one tab
-//!    ([`crate::session::closing::anyway`]). Every other production call that
-//!    finds a live `claude` ends here — see
-//!    [`crate::terminal::close_authority`].
+//!    `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). Two have
+//!    one: the closer of finished sessions, made from its own decision, and a
+//!    person's order about the tab. Every other production call that finds a
+//!    live `claude` ends here — see [`crate::terminal::close_authority`].
 //!
 //!    Past the authority: more than one `claude` (a nested one would not
 //!    leave with `/exit`), or a `claude` with child processes attached →
-//!    `Refused`. A direct child the caller's [`ChildExemptions`] admits is not
-//!    counted: a [`ChildExemption::ProvenStray`] the close recorded,
-//!    re-proven stray at this probe (`stray_wait::reprove_strays`: same pid,
-//!    start ticks and argv, and a fresh verdict of the same class), and a
-//!    [`ChildExemption::ShimOrPump`] child `classify_child` proves to be the
-//!    session's own MCP shim at this probe (plan
-//!    `2026-11-04-runner-finished-close-closes-nothing-on-any-box`, Phase 2b;
-//!    only the `finished_close` arm asks for it). It fails closed, and the refusal names any child it left out (plan
-//!    `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`).
-//!    Only the FIRST probe applies exemptions; it is the one whose child count
-//!    this gate reads.
+//!    `Refused`.
 //!
-//!    A finished tab's close asks for more ([`ChildExemption::OfAnIdleSession`]):
-//!    what a session leaves running while it is idle is no work, so once Claude
-//!    Code's own status record reads `idle` AT this probe, no child of the
-//!    `claude` counts, and a further process with the image `claude` counts
-//!    only when Claude Code keeps a session record for it ([`PaneSession`]).
-//!    Claude Code starts processes of its own beside every session (its MCP
-//!    shims, and since 2.1.353 a search helper that runs from the `claude`
-//!    image), and counting those refused nearly every close.
+//!    A finished tab's close leaves out what is no work
+//!    ([`ChildExemptions::of_an_idle_session`]): what a session leaves running
+//!    while it is idle. Once Claude Code's own status record reads `idle` AT
+//!    this probe, no child of the `claude` counts, and a further process with
+//!    the image `claude` counts only when Claude Code keeps a session record
+//!    for it ([`PaneSession`]). Claude Code starts processes of its own beside
+//!    every session (its MCP shims, and since 2.1.353 a search helper that runs
+//!    from the `claude` image), and counting those refused nearly every close.
+//!    Only this first probe leaves anything out: the wait in step 4 counts
+//!    every `claude`.
 //! 2. **Check the screen** ([`exit_prompt_ready`]): the cursor sits at the
 //!    start of an empty `❯` input line, the screen looks idle, and no dialog is
 //!    showing. Otherwise `Refused` — typing `\r` into a permission dialog would
@@ -632,18 +622,15 @@ pub struct PaneProcesses {
     /// `claude` processes in the pane's subtree, top-level first.
     pub subtree_claude: Vec<ProcIdentity>,
     /// Child processes of the top-level `claude` that COUNT against the close
-    /// (0 when there is none): every direct child except those in
-    /// [`Self::exempted_children`].
+    /// (0 when there is none): every direct child, or none of them when the
+    /// probe was asked for an idle session and read it as one.
     pub top_level_children: usize,
-    /// Direct children of the top-level `claude` an exemption admitted, sorted.
-    /// Empty unless the probe was given [`ChildExemptions`].
-    pub exempted_children: Vec<u32>,
     /// Of the identities asked about, those alive ANYWHERE in the table.
     pub tracked_alive: Vec<ProcIdentity>,
     /// The pane's root process itself, read from the SAME snapshot.
     pub root: PaneRoot,
     /// Whether the pane's session is idle. `None` unless the probe was asked
-    /// ([`ChildExemption::OfAnIdleSession`]) and the pane holds a `claude`.
+    /// ([`ChildExemptions::of_an_idle_session`]) and the pane holds a `claude`.
     pub session: Option<SessionReading>,
 }
 
@@ -1641,7 +1628,7 @@ impl PaneLook {
         &self.registry
     }
 
-    /// [`probe_from_snapshot`] for the pane rooted at `root_pid`.
+    /// [`probe_within`] for the pane rooted at `root_pid`.
     pub fn probe(&self, root_pid: u32, tracked: &[ProcIdentity]) -> ClaudeProbe {
         if let Some(unread) = self.unread_root(root_pid) {
             return ClaudeProbe::Unreadable(unread);
@@ -1651,7 +1638,6 @@ impl PaneLook {
             &self.snapshot,
             tracked,
             &self.registry,
-            &BTreeSet::new(),
             &self.roots,
         )
     }
@@ -1744,71 +1730,39 @@ impl PaneLook {
         session_records_of(claudes).await
     }
 
-    /// [`Self::probe`], leaving out each direct child of the top-level
-    /// `claude` that `exempt` admits on this look. The top-level `claude` is
-    /// the probe's own — an image-proven `claude` or a registry-named pid —
-    /// so an npm-installed `claude`'s children are the ones asked about. With
-    /// no exemptions it is exactly [`Self::probe`].
+    /// [`Self::probe`] for a caller that presents `exempt`. With
+    /// [`ChildExemptions::none`] it is exactly [`Self::probe`].
     ///
-    /// Asked for an idle session ([`ChildExemption::OfAnIdleSession`]) it also
-    /// says whether the session IS idle, leaves out the session's helpers, and
-    /// admits every child when it is.
+    /// Asked for an idle session ([`ChildExemptions::of_an_idle_session`]) it
+    /// also says whether the session IS idle, leaves out the session's helpers,
+    /// and counts no child when it is.
     pub async fn probe_exempting(
         &self,
         root_pid: u32,
         tracked: &[ProcIdentity],
         exempt: &ChildExemptions,
     ) -> ClaudeProbe {
-        if exempt.is_empty() {
-            return self.probe(root_pid, tracked);
-        }
-        if let Some(unread) = self.unread_root(root_pid) {
-            return ClaudeProbe::Unreadable(unread);
-        }
-        let session = match exempt.idle_session() {
-            None => None,
-            Some(transcript_ended) => match self.panes(&[root_pid]).await.remove(&root_pid) {
-                Some(Ok(PaneHolds::Claude(session))) => {
-                    Some((session.reading(transcript_ended), session))
-                }
-                // No `claude` in the pane: nothing to judge.
-                Some(Ok(PaneHolds::NoClaude { .. })) | None => None,
-                Some(Err(why)) => return ClaudeProbe::Unreadable(why),
-            },
+        let mut probe = self.probe(root_pid, tracked);
+        let (Some(transcript_ended), ClaudeProbe::Readable(view)) =
+            (exempt.idle_session, &mut probe)
+        else {
+            return probe;
         };
-        // A registry that cannot settle the pane leaves no children to ask
-        // about; the probe below then reads `Unreadable` whatever is admitted.
-        let claude_pids =
-            subtree_claude_pids(root_pid, &self.snapshot, &self.registry, &self.roots);
-        let top_claude = claude_pids
-            .as_ref()
-            .ok()
-            .and_then(|pids| pids.first().copied());
-        let children = claude_pids
-            .map(|pids| top_claude_children(&pids, &self.snapshot))
-            .unwrap_or_default();
-        let mut admitted = exempt.admitted(top_claude, &children).await;
-        let idle = SessionReading::is_idle;
-        if session.as_ref().is_some_and(|(reading, _)| idle(reading)) {
-            admitted.extend(children);
-        }
-        let probe = probe_within(
-            root_pid,
-            &self.snapshot,
-            tracked,
-            &self.registry,
-            &admitted,
-            &self.roots,
-        );
-        match (probe, session) {
-            (ClaudeProbe::Readable(mut view), Some((reading, session))) => {
+        match self.panes(&[root_pid]).await.remove(&root_pid) {
+            Some(Ok(PaneHolds::Claude(session))) => {
+                let reading = session.reading(transcript_ended);
                 view.subtree_claude
                     .retain(|id| !session.helpers.contains(&id.pid));
+                if reading.is_idle() {
+                    view.top_level_children = 0;
+                }
                 view.session = Some(reading);
-                ClaudeProbe::Readable(view)
             }
-            (probe, _) => probe,
+            // No `claude` in the pane: nothing to judge.
+            Some(Ok(PaneHolds::NoClaude { .. })) | None => {}
+            Some(Err(why)) => return ClaudeProbe::Unreadable(why),
         }
+        probe
     }
 
     /// Every live `claude` in the inclusive subtree rooted at `root_pid`, and
@@ -2022,24 +1976,6 @@ fn subtree_claude_pids(
     subtree_claudes(root_pid, snapshot, registry, read_roots).decided()
 }
 
-/// Pure probe over one snapshot of the whole process table and the registry
-/// witness read for it ([`read_registry_witness`]).
-///
-/// A `claude` is a pid whose image is `claude`, or one a Claude Code registry
-/// record names ([`RegistryWitness`]). When the registry cannot settle a pid
-/// in the subtree that the image leaves open, the probe is `Unreadable` —
-/// never a reading that silently leaves that pid out. Every child is
-/// counted: [`probe_from_snapshot_exempting`] with nothing admitted.
-#[cfg(test)]
-fn probe_from_snapshot(
-    root_pid: u32,
-    snapshot: &ProcessSnapshot,
-    tracked: &[ProcIdentity],
-    registry: &RegistryWitness,
-) -> ClaudeProbe {
-    probe_from_snapshot_exempting(root_pid, snapshot, tracked, registry, &BTreeSet::new())
-}
-
 /// Why nothing may be concluded from `snapshot`, or `None` when it can be.
 fn unreadable_table(snapshot: &ProcessSnapshot) -> Option<String> {
     if snapshot.parent_map.is_empty() {
@@ -2050,14 +1986,18 @@ fn unreadable_table(snapshot: &ProcessSnapshot) -> Option<String> {
     })
 }
 
-/// [`probe_from_snapshot_exempting`] for a pane the registry was read for as
-/// one root of `read_roots` (one look's roots), rather than as its own.
+/// Pure probe over one snapshot of the whole process table and the registry
+/// witness read for `read_roots` ([`read_registry_witness`]).
+///
+/// A `claude` is a pid whose image is `claude`, or one a Claude Code registry
+/// record names ([`RegistryWitness`]). When the registry cannot settle a pid
+/// in the subtree that the image leaves open, the probe is `Unreadable` —
+/// never a reading that silently leaves that pid out. Every child is counted.
 fn probe_within(
     root_pid: u32,
     snapshot: &ProcessSnapshot,
     tracked: &[ProcIdentity],
     registry: &RegistryWitness,
-    admitted: &BTreeSet<u32>,
     read_roots: &BTreeSet<u32>,
 ) -> ClaudeProbe {
     if let Some(why) = unreadable_table(snapshot) {
@@ -2076,18 +2016,10 @@ fn probe_within(
         .collect();
     // Inclusive-subtree order is root first, then breadth-first, so the first
     // `claude` has no `claude` ancestor inside the pane.
-    let children = top_claude_children(&pids, snapshot);
-    let mut exempted_children: Vec<u32> = children
-        .iter()
-        .copied()
-        .filter(|pid| admitted.contains(pid))
-        .collect();
-    exempted_children.sort_unstable();
-    exempted_children.dedup();
-    let top_level_children = children
-        .iter()
-        .filter(|pid| !admitted.contains(pid))
-        .count();
+    let top_level_children = pids
+        .first()
+        .and_then(|pid| snapshot.parent_map.get(pid))
+        .map_or(0, Vec::len);
     let tracked_alive = tracked
         .iter()
         .copied()
@@ -2096,118 +2028,41 @@ fn probe_within(
     ClaudeProbe::Readable(PaneProcesses {
         subtree_claude,
         top_level_children,
-        exempted_children,
         tracked_alive,
         root: pane_root_in(root_pid, snapshot),
         session: None,
     })
 }
 
-/// [`probe_from_snapshot`], except that a DIRECT child of the top-level
-/// `claude` whose pid is in `admitted` is left out of `top_level_children` and
-/// listed in `exempted_children` instead. A pid in `admitted` that is not such
-/// a child (a grandchild, an unrelated process) changes nothing. Private like
-/// [`probe_from_snapshot`]: [`PaneLook::probe_exempting`] is the door.
+/// [`probe_within`] for a pane the registry was read for as its only root.
 #[cfg(test)]
-fn probe_from_snapshot_exempting(
+fn probe_from_snapshot(
     root_pid: u32,
     snapshot: &ProcessSnapshot,
     tracked: &[ProcIdentity],
     registry: &RegistryWitness,
-    admitted: &BTreeSet<u32>,
 ) -> ClaudeProbe {
     probe_within(
         root_pid,
         snapshot,
         tracked,
         registry,
-        admitted,
         &BTreeSet::from([root_pid]),
     )
-}
-
-/// The direct children of the first (top-level) `claude` in `claude_pids`,
-/// which is in inclusive-subtree order. Empty when there is no `claude`.
-fn top_claude_children(claude_pids: &[u32], snapshot: &ProcessSnapshot) -> Vec<u32> {
-    claude_pids
-        .first()
-        .and_then(|pid| snapshot.parent_map.get(pid))
-        .cloned()
-        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
 // Child exemptions
 // ---------------------------------------------------------------------------
 
-/// One reason a direct child of the top-level `claude` may be left out of the
-/// child gate's count. Each variant must be RE-PROVEN at the probe; holding one
-/// is a claim, not an admission.
-///
-/// Plan `2026-11-04-runner-finished-close-closes-nothing-on-any-box` Phase 2b
-/// put its shim / pump class here, beside the stray.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChildExemption {
-    /// A child `session_lifecycle::classify_child` positively identifies as the
-    /// session's own MCP shim or message pump (served `finished-criteria`
-    /// condition 2, v11). Carries no pid: the class is re-judged AT the probe,
-    /// from two fresh process tables and the raw command lines of the child's
-    /// whole subtree ([`crate::session::classify_finished::shim_children`]),
-    /// so what is admitted is what is there now, never what an earlier census
-    /// saw. Anything the judgement cannot read is counted.
-    ShimOrPump,
-    /// A stray wait loop the close recorded on its own pass
-    /// ([`crate::session::stray_wait::record_strays`]). Admitted only while
-    /// [`crate::session::stray_wait::reprove_strays`] keeps it.
-    ProvenStray(crate::session::stray_wait::RecordedStray),
-    /// Any child of a session that is idle: whatever runs there is not work
-    /// (served `finished-criteria`, the rule for closing a finished tab).
-    /// Claude Code's own status record is read AT the probe; only `idle`
-    /// admits. The same reading leaves this session's helper processes out of
-    /// the pane's `claude` count ([`PaneSession`]).
-    OfAnIdleSession {
-        /// The caller has just read the session's transcript, and its last
-        /// turn there has ended. Decides only where the record cannot be read.
-        transcript_ended: bool,
-    },
-    /// Test-only: admits this pid, unproven, when it is a direct child. Lets a
-    /// wiring test prove the exemptions reach the probe with no real process.
-    #[cfg(test)]
-    AdmitForTest(u32),
-    /// Test-only: admits nothing, and counts each [`ChildExemptions::admitted`]
-    /// call it is consulted in. Lets a test pin WHICH probes apply exemptions.
-    #[cfg(test)]
-    CountAdmissions(AdmissionCounter),
-}
-
-/// Test-only: a shared count of [`ChildExemptions::admitted`] calls. Two
-/// counters are equal only when they are the same counter.
-#[cfg(test)]
-#[derive(Debug, Clone, Default)]
-pub(crate) struct AdmissionCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-#[cfg(test)]
-impl AdmissionCounter {
-    pub(crate) fn count(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[cfg(test)]
-impl PartialEq for AdmissionCounter {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-#[cfg(test)]
-impl Eq for AdmissionCounter {}
-
-/// The child-gate policy a graceful-exit caller presents. [`Self::none`] is
+/// What a graceful-exit caller lets the child gate leave out. [`Self::none`] is
 /// every child counted, which is what every caller passes but the two that may
 /// type into a live `claude`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ChildExemptions(Vec<ChildExemption>);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChildExemptions {
+    /// `Some`: [`Self::of_an_idle_session`], with its `transcript_ended`.
+    idle_session: Option<bool>,
+}
 
 impl ChildExemptions {
     /// No exemption: every child counts.
@@ -2215,108 +2070,20 @@ impl ChildExemptions {
         Self::default()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Test-only: admit `pid`, unproven, when it is a direct child.
-    #[cfg(test)]
-    pub(crate) fn admit_for_test(pid: u32) -> Self {
-        Self(vec![ChildExemption::AdmitForTest(pid)])
-    }
-
-    /// Test-only: exactly these exemptions.
-    #[cfg(test)]
-    pub(crate) fn for_test(exemptions: Vec<ChildExemption>) -> Self {
-        Self(exemptions)
-    }
-
-    /// This policy with the [`ChildExemption::ShimOrPump`] class added: the
-    /// children `classify_child` proves to be the session's own MCP shim.
-    pub fn with_shim_or_pump(mut self) -> Self {
-        if !self.0.contains(&ChildExemption::ShimOrPump) {
-            self.0.push(ChildExemption::ShimOrPump);
-        }
-        self
-    }
-
-    /// One [`ChildExemption::ProvenStray`] per recorded stray.
-    pub fn from_strays(strays: Vec<crate::session::stray_wait::RecordedStray>) -> Self {
-        Self(
-            strays
-                .into_iter()
-                .map(ChildExemption::ProvenStray)
-                .collect(),
-        )
-    }
-
     /// The policy of a finished tab's close: the session must read idle at the
-    /// probe, and then nothing it left running counts
-    /// ([`ChildExemption::OfAnIdleSession`]).
+    /// probe, and then nothing it left running counts (served
+    /// `finished-criteria`, the rule for closing a finished tab). Claude Code's
+    /// own status record is read AT the probe; only `idle` admits. The same
+    /// reading leaves this session's helper processes out of the pane's `claude`
+    /// count ([`PaneSession`]).
+    ///
+    /// `transcript_ended`: the caller has just read the session's transcript, and
+    /// its last turn there has ended. Decides only where the record cannot be
+    /// read.
     pub fn of_an_idle_session(transcript_ended: bool) -> Self {
-        Self(vec![ChildExemption::OfAnIdleSession { transcript_ended }])
-    }
-
-    /// Is the probe asked for an idle session, and did the caller see its
-    /// transcript end?
-    fn idle_session(&self) -> Option<bool> {
-        self.0.iter().find_map(|exemption| match exemption {
-            ChildExemption::OfAnIdleSession { transcript_ended } => Some(*transcript_ended),
-            _ => None,
-        })
-    }
-
-    /// Of `children` (the direct children of the top-level `claude`,
-    /// `top_claude`), the pids an exemption admits NOW. A `ProvenStray` is
-    /// re-proven only when its pid is among `children`, and admitted only when
-    /// the re-proof keeps it; a `ShimOrPump` is judged afresh for `top_claude`
-    /// and admits only a child whose whole subtree matched a measured chain. So
-    /// anything unprovable (an unreadable table, a reused pid, a changed argv,
-    /// a re-proof past its budget, a non-Linux host, no top-level `claude`) is
-    /// counted.
-    pub async fn admitted(&self, top_claude: Option<u32>, children: &[u32]) -> BTreeSet<u32> {
-        let mut admitted = BTreeSet::new();
-        let mut strays = Vec::new();
-        for exemption in &self.0 {
-            match exemption {
-                ChildExemption::ShimOrPump => {
-                    if let Some(claude) = top_claude {
-                        admitted.extend(
-                            crate::session::classify_finished::shim_children(claude, children)
-                                .await,
-                        );
-                    }
-                }
-                ChildExemption::ProvenStray(stray) => {
-                    if children.contains(&stray.pid) {
-                        strays.push(stray.clone());
-                    }
-                }
-                // Judged for the whole pane, by the probe itself
-                // ([`PaneLook::probe_exempting`]).
-                ChildExemption::OfAnIdleSession { .. } => {}
-                #[cfg(test)]
-                ChildExemption::AdmitForTest(pid) => {
-                    if children.contains(pid) {
-                        admitted.insert(*pid);
-                    }
-                }
-                #[cfg(test)]
-                ChildExemption::CountAdmissions(counter) => {
-                    counter.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
+        Self {
+            idle_session: Some(transcript_ended),
         }
-        if !strays.is_empty() {
-            admitted.extend(
-                crate::session::stray_wait::reprove_strays(strays)
-                    .await
-                    .into_iter()
-                    .map(|stray| stray.pid)
-                    .filter(|pid| children.contains(pid)),
-            );
-        }
-        admitted
     }
 }
 
@@ -2327,9 +2094,8 @@ pub async fn probe_claude_under(root_pid: Option<u32>, tracked: Vec<ProcIdentity
     probe_claude_under_exempting(root_pid, tracked, &ChildExemptions::none()).await
 }
 
-/// [`probe_claude_under`], leaving out each direct child of the top-level
-/// `claude` that `exempt` admits on this snapshot. With no exemptions it reads
-/// the table exactly as `probe_claude_under` always has.
+/// [`probe_claude_under`] for a caller that presents `exempt`
+/// ([`PaneLook::probe_exempting`]).
 pub async fn probe_claude_under_exempting(
     root_pid: Option<u32>,
     tracked: Vec<ProcIdentity>,
@@ -2347,7 +2113,7 @@ pub async fn probe_claude_under_exempting(
     // judged by the SAME `probe_exempting` call below as a real one. Every
     // real pid falls through to a fresh look.
     #[cfg(test)]
-    let look = match fake_process_table::probe(root, &tracked, exempt).await {
+    let look = match fake_process_table::probe(root, &tracked).await {
         Some(fake_process_table::Scripted::View(probe)) => return probe,
         Some(fake_process_table::Scripted::Table(look)) => look,
         None => PaneLook::take_fresh(&[root]).await,
@@ -2362,7 +2128,7 @@ pub async fn probe_claude_under_exempting(
 /// process table read after this call.
 pub(crate) async fn pane_holds(root_pid: u32) -> Result<PaneHolds, String> {
     #[cfg(test)]
-    let look = match fake_process_table::probe(root_pid, &[], &ChildExemptions::none()).await {
+    let look = match fake_process_table::probe(root_pid, &[]).await {
         Some(fake_process_table::Scripted::View(_)) => {
             return Err("a scripted view has no session records".to_string());
         }
@@ -2421,8 +2187,8 @@ pub enum GracefulExitOutcome {
     /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a).
     ///
     /// Every caller that finds a live `claude` gets this answer except the two
-    /// production minters: the `finished_close` arm acting on a guard `Close`, and
-    /// a person's order about the tab.
+    /// production minters: the closer of finished sessions, acting on its own
+    /// decision to close, and a person's order about the tab.
     NoCloseAuthority {
         /// The `claude` pids the probe found.
         claude_pids: Vec<u32>,
@@ -2585,18 +2351,9 @@ where
         };
     }
     if initial.top_level_children > 0 {
-        let exempted = if initial.exempted_children.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; {} proven stray wait loop(s) not counted: {:?}",
-                initial.exempted_children.len(),
-                initial.exempted_children
-            )
-        };
         return GracefulExitOutcome::Refused {
             reason: format!(
-                "the claude process has {} child process(es) attached{exempted}",
+                "the claude process has {} child process(es) attached",
                 initial.top_level_children
             ),
             claude_pids,
@@ -2735,14 +2492,14 @@ where
 /// Registering a pane here gives that path either the same `PaneProcesses`
 /// view the driver tests use ([`register`](fake_process_table::register)), or
 /// a raw process table and registry dirs that the PRODUCTION derivation —
-/// the registry read and [`probe_from_snapshot`] — runs over
+/// the registry read and [`PaneLook::probe_exempting`] — runs over
 /// ([`register_table`](fake_process_table::register_table)). Everything
 /// between the caller and the probe stays production code.
 #[cfg(test)]
 pub(crate) mod fake_process_table {
-    use super::{ChildExemptions, ClaudeProbe, PaneLook, PaneProcesses, ProcIdentity};
+    use super::{ClaudeProbe, PaneLook, PaneProcesses, ProcIdentity};
     use crate::process_capture::process_tree::ProcessSnapshot;
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -2758,14 +2515,7 @@ pub(crate) mod fake_process_table {
     #[derive(Clone)]
     enum Registered {
         /// A finished view: the derivation is skipped.
-        View {
-            view: PaneProcesses,
-            /// `None`: the view's own `top_level_children` stands, exemptions
-            /// admit nothing. `Some`: the child count is derived from these
-            /// pids (the top-level `claude`'s direct children), less those an
-            /// exemption admits.
-            children: Option<Vec<u32>>,
-        },
+        View(PaneProcesses),
         /// A raw table the production derivation runs over.
         Table(Arc<ScriptedTable>),
     }
@@ -2773,6 +2523,7 @@ pub(crate) mod fake_process_table {
     /// A scripted process table, plus the Claude Code config dirs whose
     /// registry the probe reads and the kernel start-time read it checks a
     /// record's identity against.
+    #[derive(Clone)]
     pub(crate) struct ScriptedTable {
         pub(crate) snapshot: ProcessSnapshot,
         pub(crate) config_dirs: Vec<PathBuf>,
@@ -2809,14 +2560,24 @@ pub(crate) mod fake_process_table {
     }
 
     impl FakePane {
-        /// The pane's `claude` exits: every later probe finds no `claude` in it,
-        /// as it does once a real `/exit` has been honoured. Only a registered
-        /// view can leave; a scripted table's `claude` is its snapshot's.
+        /// The pane's `claude` exits, and what ran under it with it: every later
+        /// probe finds no `claude` in the pane, as it does once a real `/exit`
+        /// has been honoured.
         pub(crate) fn claude_leaves(&self) {
             let mut table = table().lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(Registered::View { view, .. }) = table.get_mut(&self.root_pid) {
-                view.subtree_claude.clear();
-                view.tracked_alive.clear();
+            match table.get_mut(&self.root_pid) {
+                Some(Registered::View(view)) => {
+                    view.subtree_claude.clear();
+                    view.tracked_alive.clear();
+                }
+                Some(Registered::Table(scripted)) => {
+                    let shell = self.root_pid;
+                    let snapshot = &mut Arc::make_mut(scripted).snapshot;
+                    snapshot.parent_map.remove(&shell);
+                    snapshot.creation_times.retain(|pid, _| *pid == shell);
+                    snapshot.names.retain(|pid, _| *pid == shell);
+                }
+                None => {}
             }
         }
     }
@@ -2825,54 +2586,17 @@ pub(crate) mod fake_process_table {
     /// pid.
     pub(crate) fn register(view: PaneProcesses) -> FakePane {
         let root_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-        insert(
-            root_pid,
-            Registered::View {
-                view,
-                children: None,
-            },
-        )
-    }
-
-    /// Register a pane whose top-level `claude` has exactly the direct
-    /// children `children`. Each probe counts those an exemption does not
-    /// admit, and lists the admitted ones as `exempted_children`; the view's
-    /// own `top_level_children` and `exempted_children` are ignored.
-    pub(crate) fn register_with_children(view: PaneProcesses, children: Vec<u32>) -> FakePane {
-        let root_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-        insert(
-            root_pid,
-            Registered::View {
-                view,
-                children: Some(children),
-            },
-        )
+        insert(root_pid, Registered::View(view))
     }
 
     /// Register a pane whose every probe runs the PRODUCTION derivation over
     /// the table `build` returns for the fresh fake root pid it is handed: the
     /// registry read over the table's config dirs, then
-    /// [`super::probe_from_snapshot`] (with any exemptions, through
-    /// [`PaneLook::probe_exempting`]).
+    /// [`PaneLook::probe_exempting`].
     pub(crate) fn register_table(build: impl FnOnce(u32) -> ScriptedTable) -> FakePane {
         let root_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
         let scripted = Registered::Table(Arc::new(build(root_pid)));
         insert(root_pid, scripted)
-    }
-
-    /// The registered direct children of `root_pid`'s top-level `claude`
-    /// (empty when the pane registered none, or registered a table, whose
-    /// children the derivation finds), or `None` for any pid nobody
-    /// registered (every real one).
-    pub(super) fn children(root_pid: u32) -> Option<Vec<u32>> {
-        table()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&root_pid)
-            .map(|scripted| match scripted {
-                Registered::View { children, .. } => children.clone().unwrap_or_default(),
-                Registered::Table(_) => Vec::new(),
-            })
     }
 
     /// What a registered pane answers a probe with.
@@ -2888,30 +2612,16 @@ pub(crate) mod fake_process_table {
     /// registered (every real one).
     ///
     /// For a view: of the identities asked about, those the view holds (in its
-    /// subtree or as alive elsewhere) read alive, and for a pane registered
-    /// with children, what `exempt` admits of them is applied as the pure
-    /// probe applies it to a real table. `exempt` is consulted exactly when a
-    /// real probe would consult it: whenever it is not empty. For a table: a
-    /// look the production derivation then runs over.
-    pub(super) async fn probe(
-        root_pid: u32,
-        tracked: &[ProcIdentity],
-        exempt: &ChildExemptions,
-    ) -> Option<Scripted> {
+    /// subtree or as alive elsewhere) read alive. For a table: a look the
+    /// production derivation then runs over.
+    pub(super) async fn probe(root_pid: u32, tracked: &[ProcIdentity]) -> Option<Scripted> {
         let scripted = table()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&root_pid)?
             .clone();
         Some(match scripted {
-            Registered::View { view, children } => {
-                let admitted = if exempt.is_empty() {
-                    BTreeSet::new()
-                } else {
-                    exempt
-                        .admitted(None, children.as_deref().unwrap_or_default())
-                        .await
-                };
+            Registered::View(view) => {
                 let tracked_alive = tracked
                     .iter()
                     .copied()
@@ -2919,27 +2629,8 @@ pub(crate) mod fake_process_table {
                         view.subtree_claude.contains(id) || view.tracked_alive.contains(id)
                     })
                     .collect();
-                let (top_level_children, exempted_children) = match children {
-                    None => (view.top_level_children, view.exempted_children.clone()),
-                    Some(children) => {
-                        let mut exempted: Vec<u32> = children
-                            .iter()
-                            .copied()
-                            .filter(|pid| admitted.contains(pid))
-                            .collect();
-                        exempted.sort_unstable();
-                        exempted.dedup();
-                        let counted = children
-                            .iter()
-                            .filter(|pid| !admitted.contains(pid))
-                            .count();
-                        (counted, exempted)
-                    }
-                };
                 Scripted::View(ClaudeProbe::Readable(PaneProcesses {
                     tracked_alive,
-                    top_level_children,
-                    exempted_children,
                     ..view
                 }))
             }
@@ -3778,302 +3469,6 @@ mod tests {
         assert!(!alive_in(&snap, id(4242, 20)));
     }
 
-    // ---- child exemptions (plan 2026-11-08-wind-down-exempts-proven-strays-
-    //      from-graceful-exit-child-refusal) ------------------------------------
-
-    /// root 100 (shell) -> 200 (claude) -> each of `children` ; unrelated 300.
-    fn claude_with_children(children: &[u32]) -> ProcessSnapshot {
-        let mut entries = vec![
-            (100, 1, "bash", 10),
-            (200, 100, "claude", 20),
-            (300, 1, "sshd", 5),
-        ];
-        entries.extend(children.iter().map(|&pid| (pid, 200, "bash", 30)));
-        snapshot(&entries)
-    }
-
-    fn view_of(probe: ClaudeProbe) -> PaneProcesses {
-        match probe {
-            ClaudeProbe::Readable(view) => view,
-            ClaudeProbe::Unreadable(why) => panic!("unreadable: {why}"),
-        }
-    }
-
-    fn set(pids: &[u32]) -> BTreeSet<u32> {
-        pids.iter().copied().collect()
-    }
-
-    #[test]
-    fn an_admitted_only_child_is_not_counted_and_is_named() {
-        let snap = claude_with_children(&[210]);
-        let view = view_of(probe_from_snapshot_exempting(
-            100,
-            &snap,
-            &[],
-            &RegistryWitness::naming(&[]),
-            &set(&[210]),
-        ));
-        assert_eq!(view.top_level_children, 0);
-        assert_eq!(view.exempted_children, vec![210]);
-        assert_eq!(view.subtree_claude, vec![id(200, 20)]);
-    }
-
-    #[test]
-    fn an_admitted_child_beside_a_real_one_still_leaves_one_counted() {
-        let snap = claude_with_children(&[211, 210]);
-        let view = view_of(probe_from_snapshot_exempting(
-            100,
-            &snap,
-            &[],
-            &RegistryWitness::naming(&[]),
-            &set(&[210]),
-        ));
-        assert_eq!(view.top_level_children, 1);
-        assert_eq!(view.exempted_children, vec![210]);
-    }
-
-    #[test]
-    fn nothing_admitted_counts_every_child_as_before() {
-        let snap = claude_with_children(&[210, 211]);
-        let exempting = view_of(probe_from_snapshot_exempting(
-            100,
-            &snap,
-            &[id(200, 20)],
-            &RegistryWitness::naming(&[]),
-            &BTreeSet::new(),
-        ));
-        assert_eq!(exempting.top_level_children, 2);
-        assert!(exempting.exempted_children.is_empty());
-        assert_eq!(
-            probe_from_snapshot(100, &snap, &[id(200, 20)], &RegistryWitness::naming(&[])),
-            ClaudeProbe::Readable(exempting),
-            "the unexempting probe is the exempting one with an empty set"
-        );
-    }
-
-    #[test]
-    fn an_admitted_pid_that_is_not_a_direct_child_changes_nothing() {
-        // 210 is a child of claude; 220 is ITS child (a grandchild of claude);
-        // 300 is unrelated; 200 is the claude itself.
-        let mut snap = claude_with_children(&[210]);
-        snap.parent_map.entry(210).or_default().push(220);
-        snap.creation_times.insert(220, 31);
-        snap.names.insert(220, "sleep".to_string());
-        let view = view_of(probe_from_snapshot_exempting(
-            100,
-            &snap,
-            &[],
-            &RegistryWitness::naming(&[]),
-            &set(&[220, 300, 200, 100]),
-        ));
-        assert_eq!(view.top_level_children, 1);
-        assert!(view.exempted_children.is_empty());
-    }
-
-    #[tokio::test]
-    async fn exemptions_admit_only_a_direct_child_they_name() {
-        let exempt = ChildExemptions(vec![
-            ChildExemption::AdmitForTest(210),
-            ChildExemption::AdmitForTest(999),
-        ]);
-        assert_eq!(exempt.admitted(None, &[210, 211]).await, set(&[210]));
-        assert!(ChildExemptions::none()
-            .admitted(None, &[210])
-            .await
-            .is_empty());
-        assert!(ChildExemptions::none().is_empty());
-        // A recorded stray whose pid is not among the children is not
-        // admitted. (This pid could not re-prove either; the live twin in
-        // `stray_wait`'s `reprove_keeps_only_…` test uses one that would.)
-        let stray = crate::session::stray_wait::RecordedStray {
-            pid: 4_000_000_002,
-            start: 1,
-            argv: vec!["bash".to_string()],
-            class: "a".to_string(),
-        };
-        let strays = ChildExemptions::from_strays(vec![stray.clone()]);
-        assert!(!strays.is_empty());
-        assert_eq!(
-            strays,
-            ChildExemptions(vec![ChildExemption::ProvenStray(stray)])
-        );
-        assert!(strays.admitted(None, &[210, 211]).await.is_empty());
-        assert!(ChildExemptions::from_strays(Vec::new()).is_empty());
-    }
-
-    /// Phase 2b: the shim class is a policy, not a pid — it admits nothing it is
-    /// not asked about, and nothing at all when there is no top-level `claude`
-    /// to judge, or no real process behind the pid.
-    #[tokio::test]
-    async fn the_shim_class_admits_nothing_it_cannot_judge() {
-        let shim = ChildExemptions::none().with_shim_or_pump();
-        assert!(!shim.is_empty());
-        assert_eq!(shim, ChildExemptions(vec![ChildExemption::ShimOrPump]));
-        assert_eq!(shim.clone().with_shim_or_pump(), shim, "added once");
-        assert!(shim.admitted(None, &[210, 211]).await.is_empty());
-        assert!(shim.admitted(Some(4_000_000_005), &[210]).await.is_empty());
-        // It composes with the other classes.
-        let mixed =
-            ChildExemptions::for_test(vec![ChildExemption::AdmitForTest(210)]).with_shim_or_pump();
-        assert_eq!(mixed.admitted(None, &[210, 211]).await, set(&[210]));
-    }
-
-    /// A probe over the PURE exempting probe: the first call reads `first`
-    /// with `admitted` applied (the one exemption-bearing call); every later
-    /// call reads a table with no claude in it.
-    fn exempting_probe(
-        first: ProcessSnapshot,
-        admitted: BTreeSet<u32>,
-        log: Log,
-    ) -> impl FnMut(Vec<ProcIdentity>) -> std::future::Ready<ClaudeProbe> {
-        let mut calls = 0usize;
-        let gone = snapshot(&[(100, 1, "bash", 10), (300, 1, "sshd", 5)]);
-        move |tracked| {
-            calls += 1;
-            log.lock()
-                .unwrap()
-                .push(format!("probe(tracked={})", tracked.len()));
-            std::future::ready(if calls == 1 {
-                probe_from_snapshot_exempting(
-                    100,
-                    &first,
-                    &tracked,
-                    &RegistryWitness::naming(&[]),
-                    &admitted,
-                )
-            } else {
-                probe_from_snapshot(100, &gone, &tracked, &RegistryWitness::naming(&[]))
-            })
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_claude_whose_only_child_is_an_admitted_stray_passes_the_child_gate() {
-        let log: Log = Arc::default();
-        let pane = FakePane::new(empty_prompt(), true);
-        let outcome = drive_graceful_exit(
-            pane.write(log.clone()),
-            pane.screen(),
-            exempting_probe(claude_with_children(&[210]), set(&[210]), log.clone()),
-            recording_close(log.clone()),
-            timing(),
-            Some(CloseAuthority::for_test()),
-        )
-        .await;
-        assert!(
-            matches!(outcome, GracefulExitOutcome::Exited { ref claude_pids, .. } if *claude_pids == vec![200]),
-            "{outcome:?}"
-        );
-        assert_eq!(pane.typed.lock().unwrap().as_slice(), b"/exit\r");
-        let log = entries(&log);
-        assert_eq!(
-            &log[..3],
-            ["probe(tracked=0)", "write:\"/exit\"", "write:\"\\r\""]
-        );
-        assert_eq!(log.last().map(String::as_str), Some("close"));
-    }
-
-    /// The same stray-only pane at a screen that is not ready: the child gate
-    /// is passed, and it is the SCREEN check that refuses, typing nothing.
-    #[tokio::test(start_paused = true)]
-    async fn past_the_child_gate_the_screen_check_still_decides() {
-        let log: Log = Arc::default();
-        let pane = FakePane::new(draft_prompt(), true);
-        let outcome = drive_graceful_exit(
-            pane.write(log.clone()),
-            pane.screen(),
-            exempting_probe(claude_with_children(&[210]), set(&[210]), log.clone()),
-            recording_close(log.clone()),
-            timing(),
-            Some(CloseAuthority::for_test()),
-        )
-        .await;
-        match &outcome {
-            GracefulExitOutcome::Refused { reason, .. } => {
-                assert!(reason.contains("not at an empty prompt"), "{reason}")
-            }
-            other => panic!("expected the screen refusal, got {other:?}"),
-        }
-        assert!(pane.typed.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_child_that_is_not_admitted_still_refuses_and_writes_nothing() {
-        let log: Log = Arc::default();
-        let pane = FakePane::new(empty_prompt(), true);
-        let outcome = drive_graceful_exit(
-            pane.write(log.clone()),
-            pane.screen(),
-            exempting_probe(claude_with_children(&[210, 211]), set(&[210]), log.clone()),
-            recording_close(log.clone()),
-            timing(),
-            Some(CloseAuthority::for_test()),
-        )
-        .await;
-        assert_eq!(
-            outcome,
-            GracefulExitOutcome::Refused {
-                reason: "the claude process has 1 child process(es) attached; 1 proven stray \
-                         wait loop(s) not counted: [210]"
-                    .to_string(),
-                claude_pids: vec![200],
-            }
-        );
-        assert!(
-            pane.typed.lock().unwrap().is_empty(),
-            "typed into a live claude"
-        );
-        assert_eq!(entries(&log), vec!["probe(tracked=0)"]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_admitted_stray_does_not_get_past_a_missing_authority() {
-        let log: Log = Arc::default();
-        let pane = FakePane::new(empty_prompt(), true);
-        let outcome = drive_graceful_exit(
-            pane.write(log.clone()),
-            pane.screen(),
-            exempting_probe(claude_with_children(&[210]), set(&[210]), log.clone()),
-            recording_close(log.clone()),
-            timing(),
-            None,
-        )
-        .await;
-        assert_eq!(
-            outcome,
-            GracefulExitOutcome::NoCloseAuthority {
-                claude_pids: vec![200]
-            }
-        );
-        assert!(pane.typed.lock().unwrap().is_empty());
-        assert_eq!(entries(&log), vec!["probe(tracked=0)"]);
-    }
-
-    /// The scripted table applies exemptions only to a pane that registered
-    /// its children, and only through the exempting probe.
-    #[tokio::test]
-    async fn a_scripted_pane_with_children_applies_exemptions() {
-        let pane = fake_process_table::register_with_children(
-            PaneProcesses {
-                subtree_claude: vec![CLAUDE],
-                top_level_children: 0,
-                exempted_children: Vec::new(),
-                tracked_alive: Vec::new(),
-                root: PaneRoot::default(),
-                session: None,
-            },
-            vec![77, 78],
-        );
-        let root = Some(pane.root_pid);
-        let counted = view_of(probe_claude_under(root, Vec::new()).await);
-        assert_eq!(counted.top_level_children, 2);
-        assert!(counted.exempted_children.is_empty());
-        let exempt = ChildExemptions(vec![ChildExemption::AdmitForTest(78)]);
-        let exempted = view_of(probe_claude_under_exempting(root, Vec::new(), &exempt).await);
-        assert_eq!(exempted.top_level_children, 1);
-        assert_eq!(exempted.exempted_children, vec![78]);
-    }
-
     // ---- the registry witness (R0c-2) -----------------------------------------
 
     /// The pid of the `node` process an npm-installed Claude Code runs as.
@@ -4149,15 +3544,19 @@ mod tests {
         );
     }
 
-    /// The child-gate exemptions reach the REAL look's derivation: a pane
-    /// whose top-level `claude` is a registry-named `node` (an npm-installed
-    /// Claude Code) with one direct child. Admitted, the child is left out of
-    /// the count and named; with no exemption it counts. The top-level
-    /// `claude` here is known only to the registry, so the children the
-    /// exemptions are asked about must come from the registry-aware
-    /// derivation, not the image alone.
+    fn view_of(probe: ClaudeProbe) -> PaneProcesses {
+        match probe {
+            ClaudeProbe::Readable(view) => view,
+            ClaudeProbe::Unreadable(why) => panic!("unreadable: {why}"),
+        }
+    }
+
+    /// The children of a registry-named `claude` are found through the real
+    /// look: a pane whose top-level `claude` is a `node` (an npm-installed
+    /// Claude Code) with one direct child. It counts, until the session is asked
+    /// for as an idle one and reads idle.
     #[tokio::test]
-    async fn exemptions_reach_a_registry_named_claudes_children_through_the_real_look() {
+    async fn a_registry_named_claudes_child_counts_unless_its_session_is_idle() {
         const CHILD: u32 = 7_101;
         let root = tempfile::tempdir().unwrap();
         let recorded = config_dir(root.path(), ".claude-npm", &[(NODE, npm_record(NODE, 20))]);
@@ -4170,24 +3569,14 @@ mod tests {
             config_dirs: vec![recorded],
             proc_start: no_kernel,
         });
-        let root_pid = Some(pane.root_pid);
 
-        let exempted = view_of(
-            probe_claude_under_exempting(
-                root_pid,
-                Vec::new(),
-                &ChildExemptions::admit_for_test(CHILD),
-            )
-            .await,
-        );
-        assert_eq!(exempted.subtree_claude, vec![id(NODE, 20)]);
-        assert_eq!(exempted.exempted_children, vec![CHILD]);
-        assert_eq!(exempted.top_level_children, 0);
-
-        let counted = view_of(probe_claude_under(root_pid, Vec::new()).await);
+        let counted = view_of(probe_claude_under(Some(pane.root_pid), Vec::new()).await);
         assert_eq!(counted.subtree_claude, vec![id(NODE, 20)]);
-        assert!(counted.exempted_children.is_empty());
         assert_eq!(counted.top_level_children, 1);
+
+        let idle = probe_for_an_idle_session(&pane, false).await;
+        assert_eq!(idle.subtree_claude, vec![id(NODE, 20)]);
+        assert_eq!(idle.top_level_children, 0);
     }
 
     // ---- a finished tab's close: only a session at work counts ---------------
@@ -4255,7 +3644,6 @@ mod tests {
         assert_eq!(asked.session, Some(SessionReading::Idle));
         assert_eq!(asked.subtree_claude, vec![id(OWN, 20)]);
         assert_eq!(asked.top_level_children, 0);
-        assert_eq!(asked.exempted_children, vec![HELPER, SHIM]);
 
         let not_asked = view_of(probe_claude_under(Some(pane.root_pid), Vec::new()).await);
         assert_eq!(not_asked.session, None);
@@ -4948,7 +4336,6 @@ mod tests {
         ClaudeProbe::Readable(PaneProcesses {
             subtree_claude: subtree.to_vec(),
             top_level_children: children,
-            exempted_children: Vec::new(),
             tracked_alive: alive.to_vec(),
             root: PaneRoot::default(),
             session: None,
@@ -5087,7 +4474,6 @@ mod tests {
         ClaudeProbe::Readable(PaneProcesses {
             subtree_claude: vec![CLAUDE],
             top_level_children: 0,
-            exempted_children: vec![77, 78],
             tracked_alive: Vec::new(),
             root: PaneRoot::default(),
             session: Some(session),
@@ -5512,7 +4898,8 @@ mod tests {
     /// is typed into (`exits_then_closes_only_after_two_consecutive_gone_probes`).
     /// The other cases pin that the refusal does not wait on any later
     /// predicate: children, a nested `claude`, a draft or a dialog each answer
-    /// `NoCloseAuthority` too, not their own refusal.
+    /// `NoCloseAuthority` too, not their own refusal. Nor does a session known to
+    /// be idle get past it.
     #[tokio::test(start_paused = true)]
     async fn a_live_claude_without_an_authority_is_refused_before_any_byte() {
         let cases: Vec<(ClaudeProbe, ScreenText, Vec<u32>)> = vec![
@@ -5525,6 +4912,11 @@ mod tests {
             ),
             (readable(&[CLAUDE], 0, &[]), draft_prompt(), vec![42]),
             (readable(&[CLAUDE], 0, &[]), permission_dialog(), vec![42]),
+            (
+                session_probe(SessionReading::Idle),
+                empty_prompt(),
+                vec![42],
+            ),
         ];
         for (probe, initial, pids) in cases {
             let log: Log = Arc::default();
@@ -5620,7 +5012,6 @@ mod tests {
         let pane = fake_process_table::register(PaneProcesses {
             subtree_claude: vec![CLAUDE],
             top_level_children: 0,
-            exempted_children: Vec::new(),
             tracked_alive: Vec::new(),
             root: PaneRoot::default(),
             session: None,
@@ -5631,12 +5022,7 @@ mod tests {
             readable(&[CLAUDE], 0, &[CLAUDE])
         );
         drop(pane);
-        assert!(
-            fake_process_table::probe(root, &[], &ChildExemptions::none())
-                .await
-                .is_none()
-        );
-        assert!(fake_process_table::children(root).is_none());
+        assert!(fake_process_table::probe(root, &[]).await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

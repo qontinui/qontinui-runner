@@ -22,14 +22,12 @@
 //! The type has two production constructors. Each takes BY VALUE a proof that
 //! one module alone can build, and each has ONE production minter.
 //!
-//! [`CloseAuthority::for_finished_close`] is called by the `finished_close` arm's
-//! `wind_down_exit` (`session/wind_down_executor.rs`). It takes a
-//! [`GuardClose`](crate::session::finished_close_guard::GuardClose):
-//! the token only `finished_close_guard::judge` can build, which it hands out
-//! only when every input served `finished-criteria` names was read fresh for
-//! that one session and pane and came back ok (plan
-//! `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
-//! Phase 2).
+//! [`CloseAuthority::for_finished_close`] is called by `wind_down_exit`
+//! (`session/wind_down_executor.rs`). It takes a
+//! [`GuardClose`](crate::session::closing::GuardClose), which only
+//! `session/closing/closer.rs` can make, and only from a `Close` that
+//! `session_lifecycle::closing::decide` has just answered about that one session
+//! in that one tab.
 //!
 //! [`CloseAuthority::for_a_persons_order`] is called by `exit_by_order`
 //! (`session/closing/anyway.rs`). It takes a
@@ -51,7 +49,7 @@
 //! Every other caller of the primitive passes `None` and is refused once a live
 //! `claude` is found:
 //!
-//! * the wind-down drain arm (it presents no token, whatever the guard says);
+//! * the wind-down drain arm (it presents no proof);
 //! * the steward stop's `?at=boundary`;
 //! * the relay's remote end under a grant;
 //! * the debug `graceful-exit` door.
@@ -62,9 +60,6 @@
 //! never forces one: the primitive's own refusals (a nested `claude`, a child
 //! process, a screen not at an empty prompt, the echo confirmation, the
 //! gone-probes) all still stand.
-//!
-//! The lifecycle Closer (Phase 93, architecture R6) later replaces the guard's
-//! BODY with `decide()`; the token, its constructor and its minter stay.
 //!
 //! ## What enforces it
 //!
@@ -95,11 +90,10 @@
 //! tick.
 
 use crate::session::closing::anyway::PersonsOrder;
-use crate::session::finished_close_guard::GuardClose;
+use crate::session::closing::GuardClose;
 
-/// Proof that the close guard decided THIS close, or that a person ordered it —
-/// see the module docs. Absent (`None`) on every other production call, and on
-/// the `finished_close` arm's whenever the guard did not answer `Close`.
+/// Proof that THIS close was decided, or that a person ordered it — see the
+/// module docs. Absent (`None`) on every other production call.
 #[derive(Debug)]
 #[must_use = "a CloseAuthority authorises nothing unless it is handed to the graceful-exit primitive"]
 pub struct CloseAuthority {
@@ -108,11 +102,11 @@ pub struct CloseAuthority {
 }
 
 impl CloseAuthority {
-    /// An authority for the one close a [`GuardClose`] was judged for. Consumes
-    /// the token, so one guard `Close` buys one authority, and the authority is
+    /// An authority for the one close a [`GuardClose`] was made for. Consumes the
+    /// proof, so one decided close buys one authority, and the authority is
     /// consumed by the one primitive call it is handed to. Only `wind_down_exit`
     /// may call it (the source scan's `AUTHORIZED_MINTERS`), and it checks the
-    /// token's ids against the close it is about to make first.
+    /// proof's ids against the close it is about to make first.
     pub(crate) fn for_finished_close(_proof: GuardClose) -> Self {
         Self { _sealed: () }
     }

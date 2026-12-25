@@ -595,8 +595,8 @@ pub(crate) async fn snapshot_fresh() -> ProcessSnapshot {
 }
 
 /// A fresh process table walked PRIVATELY, for an OBSERVER whose reads must
-/// change nothing any other caller is served (the `finished_close` arm's
-/// `classify_child` shadow). It is the same in-process walk the provider runs
+/// change nothing any other caller is served (the census's `classify_child`
+/// pass over finished sessions). It is the same in-process walk the provider runs
 /// ([`walk_in_process`]), on the blocking pool and bounded by `budget`, but
 /// entirely outside the provider: it leads no walk another caller can join,
 /// reads and writes no memo, never takes the external-probe fallback slot and

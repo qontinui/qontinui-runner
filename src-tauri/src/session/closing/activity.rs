@@ -450,6 +450,31 @@ mod tests {
         assert!(activity.transcript.background_open);
     }
 
+    /// Only the end of a long transcript is read. When that begins after the
+    /// finish and shows no turn, there may be one before it that nobody read.
+    #[test]
+    fn a_window_that_begins_after_the_finish_is_an_error_unless_it_shows_a_turn() {
+        let long = format!(
+            r#"{{"type":"progress","timestamp":"2026-12-24T11:00:00.000Z","data":"{}"}}"#,
+            "x".repeat(1024 * 1024)
+        );
+        let later = r#"{"type":"user","timestamp":"2026-12-24T12:00:00.000Z","message":{"role":"user","content":"more"}}"#;
+        let deep = usize::try_from(TAIL_DEEP / (1024 * 1024)).unwrap();
+        let read_with = |last: &[&str]| {
+            let root = tempfile::tempdir().unwrap();
+            let mut lines = vec![PROMPT, ANSWER, ENDED];
+            lines.extend(std::iter::repeat_n(long.as_str(), deep + 1));
+            lines.extend(last);
+            write(root.path(), "p", "s", &lines);
+            let copies = find(&[root.path().into()], &wanted(&["s"])).of("s");
+            read(copies.unwrap(), Some(FINISHED), None, FINISHED + HOUR)
+        };
+        let why = read_with(&[]).unwrap_err();
+        assert!(why.contains("does not reach back to the finish"), "{why}");
+        let opened = read_with(&[later]).unwrap().transcript.last_turn_opened;
+        assert!(opened.is_some_and(|at| at > FINISHED));
+    }
+
     #[test]
     fn no_transcript_is_an_error() {
         assert!(read(Vec::new(), None, None, FINISHED).is_err());

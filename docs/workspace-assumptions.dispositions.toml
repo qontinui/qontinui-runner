@@ -1064,7 +1064,7 @@ class = "repo_layout"
 file = "src/session/served_residue.rs"
 symbol = "Classifier::classify"
 disposition = "fallback_correct"
-note = "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+note = "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN, never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
 reviewed = [
     "\"it equals a version qontinui-claude-config origin/main held and replaced, but this \\",
     "\"it equals neither qontinui-claude-config origin/main nor its checkout's copy\"",

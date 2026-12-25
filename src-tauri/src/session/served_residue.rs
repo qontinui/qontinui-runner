@@ -1,13 +1,13 @@
-//! The served-corpus residue rule: may a finished session's tree close when
-//! the only untracked files in it are the runner's own provisioned copies?
+//! The served-corpus residue rule: which untracked files of a tree are the
+//! runner's own provisioned copies, and no work of its session?
 //!
 //! The runner writes its served corpus — `.claude/commands/**`,
 //! `.claude/skills/**`, and on the agent-dispatch path `.claude/agents/**` —
 //! into every session cwd at spawn. None of it is the session's work, and none
-//! of it exists only on that disk. Before this module, the custody probe
-//! ([`super::wind_down_observer::GitCustodyProbe`]) marked a tree dirty on any
-//! `git status` output, so `finished_close` refused every no-op closeout in a
-//! repo that does not ignore `.claude/` (plan
+//! of it exists only on that disk. Yet `git status` lists all of it in a repo
+//! that does not ignore `.claude/`, so a look for a finished session's unsaved
+//! work (`closing/trees.rs`) that went by that list alone would hold every tab
+//! there (plan
 //! `2026-11-03-the-runners-served-claude-corpus-makes-every-no-op-closeout-not-closeable`,
 //! Phase 2, runner half).
 //!
@@ -17,9 +17,9 @@
 //! [policy: verification-and-evidence/a-control-must-test-the-property-it-names].
 //!
 //! **The reference implementation is the shell half**, qontinui-claude-config
-//! `scripts/session-closeable.sh` (`served_corpus_classify` / `judge_changes`),
-//! and this module mirrors its R/U/K/X mapping — plan items 1-12 as amended —
-//! verdict for verdict:
+//! `scripts/session-closeable.sh` (`served_corpus_classify`), and this module
+//! mirrors its R/U/K/X mapping — plan items 1-11 as amended — verdict for
+//! verdict:
 //!
 //! * `R` residue: the runner's own bytes.
 //! * `U` uncommitted: a definite reason the tree holds work.
@@ -59,18 +59,19 @@
 //! 8. A path no provisioner's source history ever held → `U` (both histories
 //!    read; a shallow one is named in the reason).
 //! 9. A symlink → `U`.
-//! 10. Any stderr from a `.claude/` listing leaves what it hid unjudged → `K`.
+//! 10. Any stderr from the listing leaves what it hid unjudged
+//!     ([`ServedFiles::unjudged`]).
 //! 11. An embedded repository → `U`.
-//! 12. Any stderr from `git status` → `K` likewise; a definite reason still
-//!     outranks both.
 //!
-//! Caller `GIT_CONFIG_*` overrides are dropped before every probe (one can set
-//! `core.excludesFile` and hide untracked work), and files git ignores outside
-//! `.claude/` are not judged — both as in the script.
+//! What else a tree holds, and what `git status` warned about (item 12), is for
+//! the caller to judge: `closing/trees/`.
+//!
+//! Caller `GIT_CONFIG_*` overrides are dropped before every probe, as in the
+//! script: one can set `core.excludesFile` and hide untracked work.
 //!
 //! The shell-only hardening (trust boundary, completion check, coord-door
 //! rule) has no counterpart here: this is Rust over git's own output, and an
-//! incomplete classification is a `K` by construction.
+//! incomplete classification says so in [`ServedFiles::unjudged`].
 //!
 //! One deliberate difference: a stamped file whose bytes are not UTF-8 is `U`
 //! here (the runner writes every stamped file from a `String`, so no runner
@@ -90,8 +91,6 @@ use crate::process_deadline::{run_with_deadline_detailed, DeadlineOutcome};
 /// The three folders the runner provisions into a session cwd.
 pub(crate) const SERVED_ROOTS: [&str; 3] = [".claude/commands", ".claude/skills", ".claude/agents"];
 const SERVED_LABEL: &str = ".claude/{commands,skills,agents}";
-/// How many paths a reason lists before it says how many more there are.
-const SERVED_LIST_MAX: usize = 10;
 /// The largest stamped file or `SKILL.md` read whole (the bytecode check's own
 /// `PYC_MAX`); a larger one is unreadable here, so never residue.
 const WHOLE_MAX: u64 = 16 * 1024 * 1024;
@@ -196,26 +195,6 @@ pub(crate) enum Verdict {
     LeftOut,
 }
 
-/// What judging one tree's untracked changes found — `judge_changes` in the
-/// script. Definite reasons outrank unknowns; neither closes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ChangesJudgement {
-    /// Definite reasons the tree holds work, each a whole sentence.
-    pub uncommitted: Option<String>,
-    /// Why what the tree holds could not be judged, when nothing definite was
-    /// found.
-    pub unknown: Option<String>,
-    /// How many untracked served files were judged residue.
-    pub residue: usize,
-}
-
-impl ChangesJudgement {
-    /// Nothing definite and nothing unjudged: the tree holds no work of its own.
-    pub(crate) fn is_clean(&self) -> bool {
-        self.uncommitted.is_none() && self.unknown.is_none()
-    }
-}
-
 /// A bounded git runner for the rule: `-C <cwd>`, the probe environment, and
 /// one overall deadline shared by every call in a pass.
 pub(crate) struct Git {
@@ -224,10 +203,10 @@ pub(crate) struct Git {
 }
 
 /// What one git call returned.
-pub(crate) struct GitOut {
-    pub code: Option<i32>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+struct GitOut {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 impl GitOut {
@@ -258,8 +237,8 @@ impl Git {
     /// directory, or the call (or the pass) ran out of time. Output comes back
     /// through PIPES, never temp files: a full temp directory can accept an
     /// empty file and then lose git's writes to it, and a lost stderr would
-    /// read as "git warned about nothing" (item 12).
-    pub(crate) fn run(&self, cwd: &Path, args: &[&str]) -> Option<GitOut> {
+    /// read as "git warned about nothing" (item 10).
+    fn run(&self, cwd: &Path, args: &[&str]) -> Option<GitOut> {
         if !cwd.is_dir() {
             return None;
         }
@@ -1485,35 +1464,6 @@ fn run_pyc_checks(
     Err(last)
 }
 
-// ---------------------------------------------------------------------------
-// judge_changes
-// ---------------------------------------------------------------------------
-
-/// Is a porcelain entry one the served-corpus listing judges itself?
-fn porcelain_is_served(line: &str) -> bool {
-    let Some(path) = line.strip_prefix("?? ") else {
-        return false;
-    };
-    let path = path.strip_prefix('"').unwrap_or(path);
-    SERVED_ROOTS
-        .iter()
-        .any(|root| path == *root || path.starts_with(&format!("{root}/")))
-}
-
-fn listed_path_is_served(path: &str) -> bool {
-    SERVED_ROOTS
-        .iter()
-        .any(|root| path == *root || path.starts_with(&format!("{root}/")))
-}
-
-fn more(n: usize) -> String {
-    if n > SERVED_LIST_MAX {
-        format!(" (+{} more)", n - SERVED_LIST_MAX)
-    } else {
-        String::new()
-    }
-}
-
 /// What lies under the served roots of a tree and is not tracked there.
 #[derive(Debug, Default)]
 pub(crate) struct ServedFiles {
@@ -1616,150 +1566,6 @@ pub(crate) fn served_files(
         ));
     }
     served
-}
-
-/// Judge the `uncommitted` arm of one tree from its `git status --porcelain
-/// --untracked-files=normal` output — `judge_changes`. `status_warning` is
-/// `git status`'s stderr gist when it wrote any (item 12).
-///
-/// Every porcelain entry is a definite reason except the bare collapsed
-/// `?? .claude/` and an untracked path under a served root. Inside a collapsed
-/// `?? .claude/` a non-ignored, non-served file is definite too, and every
-/// untracked file under a served root — ignored or excluded too — goes through
-/// the residue rule. A definite reason outranks every unknown.
-pub(crate) fn judge_changes(
-    root: &Path,
-    status: &str,
-    status_warning: Option<&str>,
-    refs: &ServedRefs,
-    git: &Git,
-) -> ChangesJudgement {
-    let mut unknowns: Vec<String> = Vec::new();
-    if let Some(warning) = status_warning {
-        unknowns.push(format!(
-            "git status warned ({warning}); what it could not open is left out of its listing, so it cannot be judged"
-        ));
-    }
-    let entries: Vec<&str> = status.lines().filter(|l| !l.is_empty()).collect();
-    let mut collapsed = false;
-    let mut n_out = 0usize;
-    for line in &entries {
-        if *line == "?? .claude/" {
-            collapsed = true;
-        } else if !porcelain_is_served(line) {
-            n_out += 1;
-        }
-    }
-
-    let (mut n_r, mut n_x) = (0usize, 0usize);
-    let mut u_list: Vec<String> = Vec::new();
-    let mut k_list: Vec<String> = Vec::new();
-    let mut unjudged: Option<String> = None;
-    let claude = root.join(".claude");
-    let claude_is_dir = std::fs::symlink_metadata(&claude).is_ok_and(|m| m.is_dir());
-    if claude_is_dir {
-        let others = git.run(
-            root,
-            &[
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ".claude",
-            ],
-        );
-        let others = match others {
-            Some(o) if o.ok() && o.stderr.is_empty() => Some(split_z(&o.stdout)),
-            Some(o) => {
-                let why = if o.ok() {
-                    format!("it warned: {}", stderr_gist(&o.stderr))
-                } else {
-                    format!("it exited {:?}: {}", o.code, stderr_gist(&o.stderr))
-                };
-                unknowns.push(format!(
-                    "git ls-files --others --exclude-standard -- .claude failed or warned ({why}), so what else .claude/ holds cannot be judged"
-                ));
-                None
-            }
-            None => {
-                unknowns.push("git ls-files --others --exclude-standard -- .claude did not answer, so what else .claude/ holds cannot be judged".into());
-                None
-            }
-        };
-        if collapsed {
-            for path in others.iter().flatten() {
-                if !listed_path_is_served(path) {
-                    n_out += 1;
-                }
-            }
-        }
-        let served = served_files(root, refs, git, Ignored::Judged);
-        for (rel, verdict) in &served.verdicts {
-            match verdict {
-                Verdict::Residue => n_r += 1,
-                Verdict::LeftOut => n_x += 1,
-                Verdict::Uncommitted(why) => u_list.push(format!("{}: {why}", quoted(rel))),
-                Verdict::Unknown(why) => k_list.push(format!("{}: {why}", quoted(rel))),
-            }
-        }
-        unjudged = served.unjudged;
-    }
-
-    let n_u = u_list.len();
-    let n_k = k_list.len();
-    let mut judgement = ChangesJudgement {
-        residue: n_r,
-        ..Default::default()
-    };
-    if n_out + n_u > 0 {
-        let tail = if n_u == 0 {
-            String::new()
-        } else {
-            let shown: Vec<&str> = u_list
-                .iter()
-                .take(SERVED_LIST_MAX)
-                .map(String::as_str)
-                .collect();
-            format!(
-                "; {n_u} under {SERVED_LABEL} are not the runner's own bytes: {}{}",
-                shown.join("; "),
-                more(n_u)
-            )
-        };
-        judgement.uncommitted = Some(format!(
-            "{} has uncommitted changes or untracked files ({} path(s)){tail}",
-            root.display(),
-            n_out + n_u
-        ));
-        return judgement;
-    }
-    if let Some(why) = unjudged {
-        unknowns.push(why);
-    } else if n_k > 0 {
-        let shown: Vec<&str> = k_list
-            .iter()
-            .take(SERVED_LIST_MAX)
-            .map(String::as_str)
-            .collect();
-        unknowns.push(format!(
-            "{n_k} untracked file(s) under {SERVED_LABEL} cannot be shown to be the runner's own bytes: {}{}",
-            shown.join("; "),
-            more(n_k)
-        ));
-    }
-    if unknowns.is_empty() && n_r == 0 && n_x == 0 && !entries.is_empty() {
-        // git status listed something, and judging it gave no reason, no
-        // verdict and no left-out cache: what it holds went unjudged.
-        unknowns.push(format!(
-            "git status listed {} entr(ies), and judging them gave no reason, no residue verdict and no left-out cache, so what they hold went unjudged",
-            entries.len()
-        ));
-    }
-    if !unknowns.is_empty() {
-        judgement.unknown = Some(format!("{}: {}", root.display(), unknowns.join("; ")));
-    }
-    judgement
 }
 
 #[cfg(test)]

@@ -5547,12 +5547,12 @@ impl TerminalSession {
     }
 
     /// Every worktree the parked `IsolatedEditContext` materialized — empty
-    /// when none is parked. Read by the wind-down executor's custody gate,
-    /// which must judge every worktree this session could have edited.
+    /// when none is parked: part of what a session could have edited, for the
+    /// question whether it left work that exists only on this computer.
     ///
     /// `Err` on a poisoned slot: "could not read the context" must stay
-    /// distinguishable from "no context is parked", because the custody gate
-    /// reads the second as "nothing more to check".
+    /// distinguishable from "no context is parked", which says that there is
+    /// nothing more to check.
     pub fn isolated_edit_worktree_paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
         let slot = self
             .isolated_edit_ctx
@@ -5782,10 +5782,11 @@ impl TerminalSession {
     /// found a live `claude` and before any byte is typed. See
     /// [`crate::terminal::close_authority`].
     ///
-    /// `exempt` is the child-gate policy: the direct children of the `claude`
-    /// it admits are not counted against the close. It reaches the FIRST probe
-    /// only, the one whose child count the gate reads; every later probe
-    /// (the wait for `claude` to leave) counts nothing and needs none.
+    /// `exempt` is the child-gate policy: what it leaves out is not counted
+    /// against the close. It reaches the FIRST probe only, the one whose child
+    /// count the gate reads. Every later probe (the wait for `claude` to leave)
+    /// leaves nothing out, so the pane is not closed over a helper process that
+    /// is still there.
     pub(super) async fn graceful_exit_then<C, CF>(
         &self,
         deadline: std::time::Duration,
@@ -5856,8 +5857,7 @@ impl TerminalSession {
                 pids = ?claude_pids,
                 outcome = outcome.word(),
                 "graceful_exit: refused no_close_authority — a live claude is in the pane and \
-                 the caller presented no CloseAuthority (none can be minted before the \
-                 lifecycle Closer); nothing typed, nothing closed"
+                 the caller presented no CloseAuthority; nothing typed, nothing closed"
             ),
             GracefulExitOutcome::ExitStuck { claude_pids, .. } => warn!(
                 terminal_id = %self.id,
@@ -7479,9 +7479,14 @@ pub(crate) mod tests {
     /// * [`npm_claude_pane`] — a shell running ONE `node` process that a Claude
     ///   Code registry record names: an npm-installed `claude` (plan Phase 15 /
     ///   R0c-2). Its image alone reads as a bare shell; the registry witness
-    ///   is what makes every caller see it as the live `claude` it is. Unlike
-    ///   the two above, its probe runs the PRODUCTION derivation (registry
-    ///   read included) over a scripted table.
+    ///   is what makes every caller see it as the live `claude` it is.
+    /// * [`live_claude_pane_with_child`] — ONE live `claude` with one direct
+    ///   child, and no session record: it may be at work.
+    /// * [`idle_claude_pane_with_child`] — the same, called idle by its
+    ///   session record.
+    ///
+    /// Unlike the first two, the last three run the PRODUCTION derivation
+    /// (registry read included) over a scripted table.
     ///
     /// The probe is the production `probe_claude_under`, answering from the
     /// scripted table (`graceful_exit::fake_process_table`) under a root pid no
@@ -7523,23 +7528,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// `children`: the direct children of the top-level `claude`, each counted
-    /// against a close unless the caller's exemptions admit it.
     fn scripted_pane(
         subtree_claude: Vec<crate::terminal::graceful_exit::ProcIdentity>,
-        children: Vec<u32>,
     ) -> ScriptedPane {
         let claude_pids = subtree_claude.iter().map(|id| id.pid).collect();
-        let scripted = crate::terminal::graceful_exit::fake_process_table::register_with_children(
+        let scripted = crate::terminal::graceful_exit::fake_process_table::register(
             crate::terminal::graceful_exit::PaneProcesses {
                 subtree_claude,
                 top_level_children: 0,
-                exempted_children: Vec::new(),
                 tracked_alive: Vec::new(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
                 session: None,
             },
-            children,
         );
         let (session, io, typed) = live_prompt_parts(EMPTY_PROMPT, true, Some(scripted.root_pid));
         ScriptedPane {
@@ -7569,26 +7569,36 @@ pub(crate) mod tests {
     /// under its own id, so the two never differ there; a test that goes
     /// through `list` (the steward roster does) needs them equal too.
     pub(crate) fn npm_claude_pane_as(id: &str) -> ScriptedPane {
+        claude_pane(id, (NPM_CLAUDE_PID, "node"), true, &[])
+    }
+
+    /// A shell running one `claude` (its pid and image), and under that
+    /// `claude` its `children`. `idle`: a session record names it and calls it
+    /// idle. Without one nothing says what it is doing.
+    fn claude_pane(
+        id: &str,
+        (claude, image): (u32, &str),
+        idle: bool,
+        children: &[(u32, &str)],
+    ) -> ScriptedPane {
         use crate::process_capture::process_tree::ProcessSnapshot;
 
         fn no_kernel(_: u32) -> Option<String> {
             None
         }
         let registry = tempfile::tempdir().unwrap();
-        let config_dir = registry.path().join(".claude-npm");
+        let config_dir = registry.path().join(".claude-one");
         std::fs::create_dir_all(config_dir.join("sessions")).unwrap();
         // The process began at 20 s; `startedAt` is one second later, inside
         // the +0.9 s to +78 s lag `claude_activity::START_LEAD_MS` documents
         // as measured, so the record's identity check accepts it.
-        std::fs::write(
-            config_dir
-                .join("sessions")
-                .join(format!("{NPM_CLAUDE_PID}.json")),
-            format!(
-                r#"{{"pid":{NPM_CLAUDE_PID},"sessionId":"npm-session","status":"idle","startedAt":21000}}"#
-            ),
-        )
-        .unwrap();
+        if idle {
+            std::fs::write(
+                config_dir.join("sessions").join(format!("{claude}.json")),
+                format!(r#"{{"pid":{claude},"sessionId":"npm-session","status":"idle","startedAt":21000}}"#),
+            )
+            .unwrap();
+        }
         let scripted = crate::terminal::graceful_exit::fake_process_table::register_table(|root| {
             // A live read: `Default` alone is a stale table, which the probe
             // reads as UNKNOWN.
@@ -7596,8 +7606,10 @@ pub(crate) mod tests {
                 stale: false,
                 ..ProcessSnapshot::default()
             };
-            for (pid, ppid, name, started) in
-                [(root, 1, "bash", 10), (NPM_CLAUDE_PID, root, "node", 20)]
+            let of_claude = children.iter().map(|&(pid, name)| (pid, claude, name, 30));
+            for (pid, ppid, name, started) in [(root, 1, "bash", 10), (claude, root, image, 20)]
+                .into_iter()
+                .chain(of_claude)
             {
                 snapshot.parent_map.entry(ppid).or_default().push(pid);
                 snapshot.creation_times.insert(pid, started);
@@ -7614,7 +7626,7 @@ pub(crate) mod tests {
         session.id = id.to_string();
         ScriptedPane {
             session: Arc::new(session),
-            claude_pids: vec![NPM_CLAUDE_PID],
+            claude_pids: vec![claude],
             io,
             typed,
             _scripted: scripted,
@@ -7624,30 +7636,25 @@ pub(crate) mod tests {
 
     /// One live `claude`, ZERO children — see [`ScriptedPane`].
     pub(crate) fn live_claude_pane() -> ScriptedPane {
-        scripted_pane(
-            vec![crate::terminal::graceful_exit::ProcIdentity {
-                pid: 4242,
-                started_at: 1_000,
-            }],
-            Vec::new(),
-        )
+        scripted_pane(vec![CLAUDE_ID])
     }
 
-    /// One live `claude` whose ONLY direct child is `child` — refused for its
-    /// child unless the caller's exemptions admit it. See [`ScriptedPane`].
+    /// One live `claude` whose ONLY direct child is `child`, and no session
+    /// record: refused, whatever the caller asks for. See [`ScriptedPane`].
     pub(crate) fn live_claude_pane_with_child(child: u32) -> ScriptedPane {
-        scripted_pane(
-            vec![crate::terminal::graceful_exit::ProcIdentity {
-                pid: 4242,
-                started_at: 1_000,
-            }],
-            vec![child],
-        )
+        claude_pane("test", (CLAUDE_ID.pid, "claude"), false, &[(child, "bash")])
+    }
+
+    /// One idle `claude` whose ONLY direct child is `child` — refused for its
+    /// child, unless the caller asks for an idle session. See
+    /// [`ScriptedPane`].
+    pub(crate) fn idle_claude_pane_with_child(child: u32) -> ScriptedPane {
+        claude_pane("test", (CLAUDE_ID.pid, "claude"), true, &[(child, "bash")])
     }
 
     /// No `claude` in the pane: a bare shell — see [`ScriptedPane`].
     pub(crate) fn bare_shell_pane() -> ScriptedPane {
-        scripted_pane(Vec::new(), Vec::new())
+        scripted_pane(Vec::new())
     }
 
     const EMPTY_PROMPT: &str = "done.\r\n\u{276f} ";
@@ -7675,7 +7682,6 @@ pub(crate) mod tests {
             crate::terminal::graceful_exit::PaneProcesses {
                 subtree_claude: subtree.to_vec(),
                 top_level_children: 0,
-                exempted_children: Vec::new(),
                 tracked_alive: alive.to_vec(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
                 session: None,
@@ -7774,20 +7780,18 @@ pub(crate) mod tests {
         assert!(pane.session.is_alive());
     }
 
-    /// The child-gate exemptions reach the FIRST probe only: the one whose child
-    /// count the gate reads. The wait loop that follows probes many more times
-    /// (the scripted `claude` never leaves, so the run ends `ExitStuck` at the
-    /// deadline after a probe every poll interval) and must consult the
-    /// exemptions — which, for a stray, is a `/proc` re-proof — not once more.
+    /// What the child gate leaves out of an idle session is left out of the FIRST
+    /// probe only. The wait that follows counts every `claude` in the pane, the
+    /// session's own search helper too, or the pane would be closed while that
+    /// one is still there. (The scripted processes never leave, so the run ends
+    /// `ExitStuck` at the deadline, after a probe every poll interval.)
     #[tokio::test(start_paused = true)]
-    async fn graceful_exit_then_applies_exemptions_on_the_first_probe_only() {
-        use crate::terminal::graceful_exit::{
-            AdmissionCounter, ChildExemption, ChildExemptions, GracefulExitOutcome,
-        };
+    async fn graceful_exit_then_leaves_a_helper_out_of_the_first_probe_only() {
+        use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome};
 
-        const CHILD: u32 = 5252;
-        let pane = live_claude_pane_with_child(CHILD);
-        let counter = AdmissionCounter::default();
+        const HELPER: u32 = 5252;
+        let helpers = [(HELPER, "claude")];
+        let pane = claude_pane("test", (CLAUDE_ID.pid, "claude"), true, &helpers);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_flag = Arc::clone(&closed);
         let outcome = pane
@@ -7799,27 +7803,24 @@ pub(crate) mod tests {
                     crate::terminal::graceful_exit::CloseTabResult::Closed
                 },
                 Some(crate::terminal::close_authority::CloseAuthority::for_test()),
-                ChildExemptions::for_test(vec![
-                    ChildExemption::AdmitForTest(CHILD),
-                    ChildExemption::CountAdmissions(counter.clone()),
-                ]),
+                ChildExemptions::of_an_idle_session(false),
             )
             .await;
 
-        // Past the child gate (the admitted child), `/exit` typed, then a full
-        // deadline of wait probes.
+        // Two `claude` in the pane are a refusal, so the first probe left the
+        // helper out; the last one names both.
         match &outcome {
-            GracefulExitOutcome::ExitStuck { waited_ms, .. } => {
-                assert!(*waited_ms >= 60_000, "{outcome:?}")
+            GracefulExitOutcome::ExitStuck {
+                waited_ms,
+                claude_pids,
+                ..
+            } => {
+                assert!(*waited_ms >= 60_000, "{outcome:?}");
+                assert_eq!(*claude_pids, vec![CLAUDE_ID.pid, HELPER]);
             }
             other => panic!("expected ExitStuck past the child gate, got {other:?}"),
         }
         assert_eq!(pane.typed(), b"/exit\r");
-        assert_eq!(
-            counter.count(),
-            1,
-            "the exemptions were consulted on a probe other than the first"
-        );
         assert!(!closed.load(Ordering::SeqCst));
         assert_eq!(pane.kills(), 0);
     }

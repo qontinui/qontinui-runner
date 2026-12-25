@@ -10,10 +10,10 @@
 //! inferred from process state, logs or coord. Three recorded axes decide the
 //! answer, in this precedence:
 //!
-//! 1. **`wind_down_outcome`** — the wind-down executor asked a FINISHED
-//!    session to `/exit`, on one of two arms recorded in `wind_down_arm`: the
-//!    DRAIN arm ([`WIND_DOWN_ARM_DRAIN`], and every outcome recorded before
-//!    the arm field existed) or the `finished_close` arm
+//! 1. **`wind_down_outcome`** — the runner asked a FINISHED session to
+//!    `/exit`, and `wind_down_arm` says why: the computer is drained
+//!    ([`WIND_DOWN_ARM_DRAIN`], and every outcome recorded before the arm field
+//!    existed), or the closer of finished sessions found that nothing holds it
 //!    ([`WIND_DOWN_ARM_FINISHED_CLOSE`]). The three outcomes in which the agent
 //!    left ([`WIND_DOWN_CLOSED`], [`WIND_DOWN_CLOSE_REFUSED`],
 //!    [`WIND_DOWN_CLOSE_UNKNOWN`]) are the stop, whatever `close_reason` the
@@ -98,8 +98,8 @@ pub enum StopCode {
     Finished,
     /// A drained runner asked this finished session to exit, and it did.
     WoundDown,
-    /// The `finished_close` arm closed this finished, idle session's window —
-    /// no drain involved.
+    /// The closer of finished sessions closed this session's tab — no drain
+    /// involved.
     ClosedAfterFinishing,
     /// [`CLOSE_REASON_EXPLICIT`] — the operator closed the tab.
     ClosedByOperator,
@@ -920,8 +920,9 @@ mod tests {
 
     /// The arm decides which code a wind-down stop reads as: the drain arm
     /// (and an outcome recorded before the arm field existed) is
-    /// `wound_down`, the `finished_close` arm is `closed_after_finishing`, and
-    /// an arm this version does not name is `unknown` with the raw value.
+    /// `wound_down`, the closer of finished sessions is
+    /// `closed_after_finishing`, and an arm this version does not name is
+    /// `unknown` with the raw value.
     #[test]
     fn the_wind_down_arm_decides_the_code() {
         for (arm, code) in [

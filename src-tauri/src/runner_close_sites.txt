@@ -35,10 +35,11 @@
 # Columns:  file (relative to src/) | fn | class | detail
 #
 # class (architecture §3.8) / detail:
-#   product      the lifecycle's own close: the Closer (from Phase 93), and until then the wind-down
-#                executor's arms, which R0a REFUSES `no_close_authority` on any live claude; and a
-#                launcher's own relaunch of the pane it runs, which §3.8's inventory does not class
-#                (the looping-agent supervisor — an open question for R0b-1). detail = what it is.
+#   product      the lifecycle's own close: the closer of finished sessions (session/closing/); the
+#                wind-down executor's drain arm, which R0a REFUSES `no_close_authority` on any live
+#                claude; and a launcher's own relaunch of the pane it runs, which §3.8's inventory
+#                does not class (the looping-agent supervisor — an open question for R0b-1).
+#                detail = what it is.
 #   operator     an operator twin (`operator_terminal_close`, `operator_remote_session_end`, R0b).
 #                CHECKED five ways, so that no automation can borrow it: (1) its name is NOT on
 #                the POST /ui-bridge/invoke/<name> allowlist (NC5-1); (2) its name is NOT in the
@@ -68,11 +69,11 @@
 #   helper       a shared close recipe, not a door. detail = the call token through which its callers
 #                reach it; every production caller of that token is itself a site and needs a row.
 
-# ── the graceful-exit primitive's callers — all refused `no_close_authority` on a live claude (R0a)
+# ── the graceful-exit primitive's callers, a person's order (below) aside — all but the closer of finished sessions refused `no_close_authority` on a live claude (R0a)
 session/wind_down_executor.rs | wind_down_exit | helper | wind_down_exit(
 session/closing/closer.rs | end | product | the closer of finished sessions: types /exit into a tab its one rule has just judged `Close` (`GuardClose::decided`), on its own pass every 30 s and, for one tab, on `POST /terminals/{id}/graceful-exit`
 session/closing/closer.rs | remove_left_over_tab | exempt | no live claude in the pane: the tab a finished session left behind when it ended, read a moment before with no program left in its shell
-session/wind_down_executor.rs | wind_down_one | product | the wind-down executor's ONE pane reach, for both arms — the drain arm and runner#2426's finished_close — through `TerminalManager::graceful_exit`; the finished_close arm presents a CloseAuthority minted from a guard Close, the drain arm presents none and is refused on a live claude
+session/wind_down_executor.rs | wind_down_one | product | the drain arm's ONE pane reach, through `TerminalManager::graceful_exit`; it presents no CloseAuthority and is refused on a live claude
 mcp/steward.rs | stop_at_boundary | helper | stop_at_boundary(
 mcp/steward.rs | steward_stop_handler | agent | POST /steward/{kind}/stop: the default arm is the `TerminalManager::close` kill; `?at=boundary` is the graceful exit (`stop_at_boundary`), refused `no_close_authority` on a live claude
 mcp/debug_graceful_exit.rs | graceful_exit_door | helper | graceful_exit_door(

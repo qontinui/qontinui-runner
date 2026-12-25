@@ -2127,7 +2127,7 @@
       "excerpt": "\"it equals a version qontinui-claude-config origin/main held and replaced, but this \\",
       "count": 1,
       "disposition": "fallback_correct",
-      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN, never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
     },
     {
       "class": "repo_layout",
@@ -2136,7 +2136,7 @@
       "excerpt": "\"it equals neither qontinui-claude-config origin/main nor its checkout's copy\"",
       "count": 1,
       "disposition": "fallback_correct",
-      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN, never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
     },
     {
       "class": "repo_layout",
@@ -2145,7 +2145,7 @@
       "excerpt": "\"neither qontinui-claude-config origin/main nor its checkout holds it\".to_string()",
       "count": 1,
       "disposition": "fallback_correct",
-      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN, never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
     },
     {
       "class": "repo_layout",
@@ -2154,7 +2154,7 @@
       "excerpt": "\"qontinui-claude-config\",",
       "count": 1,
       "disposition": "fallback_correct",
-      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN, never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
     },
     {
       "class": "repo_layout",
@@ -2163,7 +2163,7 @@
       "excerpt": "match unreadable(ccfg.as_deref(), \"qontinui-claude-config\") {",
       "count": 1,
       "disposition": "fallback_correct",
-      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+      "note": "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN, never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
     },
     {
       "class": "repo_layout",

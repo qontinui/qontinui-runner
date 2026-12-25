@@ -6,8 +6,9 @@
 //! ## Why
 //!
 //! A `run_skill` gate continuation is an interactive `claude` that sits at its
-//! prompt once its skill ends. The close path (wind-down) may only close a
-//! session whose coord row reads `finished` (served `finished-criteria`
+//! prompt once its skill ends. The closer of finished sessions
+//! ([`crate::session::closing`]) closes only a session that reported `finished`
+//! (served `finished-criteria`
 //! `the-product-closes-only-a-finished-custody-clean-session`), so a
 //! continuation that never wrote its session status holds its continuation
 //! slot forever. Some continuations DO report their work outcome on their own
@@ -17,8 +18,7 @@
 //!
 //! ## What one tick does
 //!
-//! Every [`TICK`], on its OWN ticker — never the drain-gated wind-down
-//! executor, which acts only while coord holds the device drained:
+//! Every [`TICK`], on its OWN ticker, drained or not:
 //!
 //! 1. Snapshot the live gate continuations from the runner's own registry
 //!    ([`crate::agent_runtime::live_gate_continuations`]). None ⇒ nothing else
@@ -41,8 +41,8 @@
 //!   outcome, a missing row, a non-2xx or an undecodable answer: a session that
 //!   said nothing stays open (served `verification-and-evidence`
 //!   `unknown-must-not-render-as-a-default`).
-//! - It never closes anything. Closing stays with wind-down under the four
-//!   served conditions; this only records what the session already stated.
+//! - It never closes anything. That stays with the closer; this only records
+//!   what the session already stated.
 //! - It never reports success it did not get: a `set_finished` whose coord
 //!   write was not queued (`no_coord_session`, …) is logged UNRELAYED.
 //! - It never holds silently. Every per-gate hold is `debug`, so on its own a

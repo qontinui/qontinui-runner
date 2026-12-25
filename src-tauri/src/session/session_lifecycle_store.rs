@@ -310,21 +310,17 @@ pub const WIND_DOWN_NOT_ATTEMPTED: &str = "exit_not_submitted";
 /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). Nothing was
 /// written and nothing was closed. The session is STILL RUNNING.
 ///
-/// What a wind-down close of a live session records when no close authority
-/// was presented: every drain-arm close, and a `finished_close` close the
-/// close guard did not answer `Close` for. A guard `Close` mints its authority
-/// (plan `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
-/// Phase 2) and is not refused here. It is the read-back that the gate is armed
-/// on a box that restarted into it.
+/// What the DRAIN arm records on every live session: it presents no authority.
+/// The closer of finished sessions (`session::closing`) presents one, made from
+/// its own decision, and is not refused here. It is the read-back that the gate
+/// is armed on a box that restarted into it.
 pub const WIND_DOWN_NO_CLOSE_AUTHORITY: &str = "no_close_authority";
 
 /// [`TerminalSessionRecord::wind_down_arm`] — the close was made by the
 /// executor's DRAIN arm: coord held this device drained.
 pub const WIND_DOWN_ARM_DRAIN: &str = "drain";
-/// [`TerminalSessionRecord::wind_down_arm`] — the close was made by the
-/// executor's `finished_close` arm: a finished, idle, custody-clean terminal
-/// session past grace, with no drain involved (plan
-/// `2026-10-03-finished-runner-sessions-close-their-window-without-a-drain`).
+/// [`TerminalSessionRecord::wind_down_arm`] — the close was made by the closer
+/// of finished sessions (`session::closing`), with no drain involved.
 pub const WIND_DOWN_ARM_FINISHED_CLOSE: &str = "finished_close";
 
 /// Restore tier: the session was brought back with `claude --resume` and the
@@ -1033,9 +1029,11 @@ pub struct TerminalSessionRecord {
     /// the sessions this feature exists to preserve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
-    /// What the drained-runner wind-down executor did to this session (plan
-    /// `2026-09-13-drained-runner-never-reaches-idle`, Phase 4). One of the
-    /// SIX `WIND_DOWN_*` words, and they say different things:
+    /// What an automatic close did to this session: the wind-down executor's on
+    /// a drained runner (plan `2026-09-13-drained-runner-never-reaches-idle`,
+    /// Phase 4), or the closer of finished sessions (`session::closing`).
+    /// [`Self::wind_down_arm`] says which. One of the SIX `WIND_DOWN_*` words,
+    /// and they say different things:
     ///
     /// * [`WIND_DOWN_CLOSED`] — `claude` left and the pane was closed;
     /// * [`WIND_DOWN_EXIT_STUCK`] — `claude` outlived the deadline, nothing was
@@ -1069,7 +1067,7 @@ pub struct TerminalSessionRecord {
     /// Unix millis when [`Self::wind_down_outcome`] was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_down_at: Option<i64>,
-    /// WHICH executor arm produced [`Self::wind_down_outcome`]:
+    /// WHICH automatic close produced [`Self::wind_down_outcome`]:
     /// [`WIND_DOWN_ARM_DRAIN`] or [`WIND_DOWN_ARM_FINISHED_CLOSE`]. Written
     /// together with the outcome, so the two always describe the same act.
     /// `None` on a record no arm acted on — and on every outcome recorded
@@ -4698,7 +4696,7 @@ impl SessionLifecycleStore {
         RedirectFinish::Ran(verdict)
     }
 
-    /// Record what the wind-down executor did to this session — one of the
+    /// Record what an automatic close did to this session — one of the
     /// `WIND_DOWN_*` outcome words above — and which arm did it (one of the
     /// `WIND_DOWN_ARM_*` words). No-op when the record is absent.
     ///

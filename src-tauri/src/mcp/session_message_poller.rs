@@ -4429,7 +4429,6 @@ mod tests {
         let no_claude = ClaudeProbe::Readable(PaneProcesses {
             subtree_claude: vec![],
             top_level_children: 0,
-            exempted_children: Vec::new(),
             tracked_alive: vec![],
             root: crate::terminal::graceful_exit::PaneRoot::default(),
             session: None,
@@ -4449,7 +4448,6 @@ mod tests {
                 started_at: 1,
             }],
             top_level_children: 0,
-            exempted_children: Vec::new(),
             tracked_alive: vec![],
             root: crate::terminal::graceful_exit::PaneRoot::default(),
             session: None,

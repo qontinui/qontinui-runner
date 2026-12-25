@@ -879,20 +879,17 @@ pub struct LiveClaudeProcess {
     /// terminal-hosted processes; `None` — and omitted from the JSON —
     /// everywhere else, including every background census and `/health`.
     ///
-    /// ⚠ **NOT a dry run any more.** It was one in Phase 1, when the only
-    /// reader was `GET /restart-readiness`. Since Phase 4 the wind-down
-    /// executor (`session::wind_down_executor`) reads the same field and ACTS
-    /// on it — an `eligible` on a DRAINED device is a session the runner will
-    /// graceful-`/exit` on its next tick, and an `eligible` FINISHED terminal
-    /// session is one its `finished_close` arm will close without a drain once
-    /// its custody is clean. Reading it costs nothing; writing a wrong one
-    /// closes a session.
+    /// ⚠ **Not only a report.** The wind-down executor
+    /// (`session::wind_down_executor`) reads the same field and ACTS on it: an
+    /// `eligible` on a DRAINED device is a session the runner asks to leave on
+    /// its next tick. Whether a finished session's tab closes without a drain is
+    /// not said here: `session::closing` decides that by a rule of its own
+    /// (`GET /sessions/closing`).
     ///
     /// The two readers still differ, and the difference is the endpoint's, not
     /// this field's: `/restart-readiness` reports whatever the verdict says
     /// whether or not the runner is drained and closes nothing itself, while
-    /// the executor applies its own further gates (the drain or the
-    /// `finished_close` switch, that arm's custody gate, a wall-clock-jump
+    /// the executor applies its own further gates (the drain, a wall-clock-jump
     /// quarantine, a per-tick budget, and a re-check immediately before each
     /// close). So `eligible` here is a candidacy, never a prediction.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2095,18 +2092,13 @@ pub async fn compute(
         strays = crate::session::stray_wait::stray_shells(stray_candidates).await;
         report.discount_stray_shells(look.snapshot(), &strays);
     }
-    // Plan `2026-11-04-runner-finished-close-closes-nothing-on-any-box` Phase 2b:
-    // where the `finished_close` arm runs, a finished terminal-hosted session's
-    // children are read through `classify_child`, not the 60 s boot-window rule.
-    if crate::session::finished_close::current_mode() != crate::settings::FinishedSessionClose::Off
-    {
-        let verdicts = crate::session::classify_finished::judge_finished(
-            &report.terminal_hosted,
-            look.snapshot(),
-        )
-        .await;
-        report.replace_boot_window_for_finished(look.snapshot(), &strays, verdicts.as_ref());
-    }
+    // A finished terminal-hosted session's children are read through
+    // `classify_child`, not the 60 s boot-window rule (plan
+    // `2026-11-04-runner-finished-close-closes-nothing-on-any-box`, Phase 2b).
+    let verdicts =
+        crate::session::classify_finished::judge_finished(&report.terminal_hosted, look.snapshot())
+            .await;
+    report.replace_boot_window_for_finished(look.snapshot(), &strays, verdicts.as_ref());
 
     Some(TrackingHealthPass {
         report,

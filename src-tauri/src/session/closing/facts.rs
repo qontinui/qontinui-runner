@@ -12,18 +12,18 @@ use std::time::Duration;
 
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use session_lifecycle::closing::{
-    Claude, Elsewhere, ExitFailed, Facts, Finish, FirstResult, Ms, OffBy, OwnWork, PausedBy,
-    Prompt, Read, Status, Switch,
+    Claude, Elsewhere, ExitFailed, Facts, Finish, FirstResult, Ms, OwnWork, PausedBy, Prompt, Read,
+    Status, Switch,
 };
 
 use super::activity::{self, look_up, Activity, Found};
 use super::coord::{self, SessionRow};
 use super::exempt::Exemptions;
 use super::memory::{Head, Kept};
+use super::switch::switch;
 use super::tabs::Tab;
 use super::view::Details;
 use super::{ci, trees, Here};
-use crate::settings::FinishedSessionClose;
 use crate::terminal::graceful_exit::{
     idle_session_prompt, InTheWay, PaneHolds, PaneLook, ScreenText,
 };
@@ -77,8 +77,8 @@ impl Round {
         fresh: bool,
         paused: Option<PausedBy>,
     ) -> Option<Self> {
-        let mut kept_running = crate::session::wind_down_observer::looping_terminal_ids(&here.app)?;
-        kept_running.extend(crate::mcp::steward::steward_terminal_ids());
+        let loops = crate::session::wind_down_observer::looping_terminal_ids(&here.app);
+        let kept_running = kept_running(loops, crate::mcp::steward::steward_terminal_ids())?;
 
         let roots: Vec<u32> = tabs.iter().filter_map(Tab::root).collect();
         let wanted: HashSet<String> = tabs
@@ -368,6 +368,17 @@ fn in_a_turn(
     turn_ended.map_or(Read::Unread, |ended| Read::Known(!ended))
 }
 
+/// The tabs of the runner's own stewards and loops. `None`: it cannot say yet
+/// which its loops are.
+fn kept_running(
+    loops: Option<HashSet<String>>,
+    stewards: HashSet<String>,
+) -> Option<HashSet<String>> {
+    let mut kept = loops?;
+    kept.extend(stewards);
+    Some(kept)
+}
+
 fn prompt_of(screen: &ScreenText, details: &mut Details) -> Read<Prompt> {
     let Err(seen) = idle_session_prompt(screen) else {
         return Read::Known(Prompt::Clear);
@@ -382,32 +393,12 @@ fn prompt_of(screen: &ScreenText, details: &mut Details) -> Read<Prompt> {
     }
 }
 
-/// Whether this computer closes tabs by itself now. `paused`: what has stopped it
-/// (D8).
-pub(super) fn switch(paused: Option<PausedBy>) -> Switch {
-    let by_the_machine = crate::session::finished_close::kill_switch_engaged()
-        || !crate::session::wind_down_executor::enabled();
-    let setting = crate::settings::get_finished_session_close();
-    switch_from(by_the_machine, setting.ok(), paused)
-}
-
-fn switch_from(
-    by_the_machine: bool,
-    setting: Option<FinishedSessionClose>,
-    paused: Option<PausedBy>,
-) -> Switch {
-    match setting {
-        _ if by_the_machine => Switch::Off(OffBy::MachineSwitch),
-        None => Switch::Off(OffBy::SettingsUnreadable),
-        Some(FinishedSessionClose::Off) => Switch::Off(OffBy::Setting),
-        Some(FinishedSessionClose::Shadow) => Switch::Shadow,
-        Some(FinishedSessionClose::On) => paused.map_or(Switch::On, Switch::Paused),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::TenantScope;
+    use crate::session::closing::coord::Home;
+    use crate::session::in_flight::SessionInFlight;
     use crate::terminal::graceful_exit::{PaneSession, ProcIdentity, RegistryRecord};
 
     fn claude(record: Result<&str, &str>, further: &[u32]) -> Result<PaneHolds, String> {
@@ -429,6 +420,72 @@ mod tests {
         let mut details = Details::default();
         let claude = claude_in(exited, pane.as_ref(), &mut details);
         (claude, details)
+    }
+
+    /// The tab `t` of the session `id`.
+    fn tab(id: &str, mirror: bool) -> Tab {
+        let record = serde_json::json!({
+            "claudeSessionId": id, "configDir": "", "workingDir": "", "pageId": "p",
+            "zoneIndex": 0, "terminalId": "t", "openedAt": 1, "lastSeenAt": 1, "state": "open",
+        });
+        Tab {
+            id: "t".into(),
+            session: crate::terminal::session::tests::bare_shell_pane()
+                .session
+                .clone(),
+            record: serde_json::from_value(record).unwrap(),
+            home: Home {
+                subject: None,
+                scope: TenantScope::Device,
+            },
+            mirror,
+        }
+    }
+
+    fn round(kept_running: &[&str]) -> Round {
+        Round {
+            now: 0,
+            switch: Switch::On,
+            kept_running: kept_running.iter().map(|id| (*id).to_string()).collect(),
+            exemptions: Exemptions,
+            rows: HashMap::new(),
+            panes: BTreeMap::new(),
+            transcripts: Found::unread("not read".into()),
+        }
+    }
+
+    /// Row 1: a tab of a steward or a loop, one that shows another computer's
+    /// session, one whose session is being moved, and one that runs another
+    /// session by now are never judged by what else is seen in them.
+    #[test]
+    fn tabs_somebody_else_decides_about_are_told_apart() {
+        let runs_s = claude(Ok("idle"), &[]);
+        let who = |kept: &[&str], tab: Tab| round(kept).elsewhere(&tab, Some(&runs_s));
+        assert_eq!(who(&["another tab"], tab("s", false)), None);
+        assert_eq!(who(&[], tab("S", false)), None);
+        assert_eq!(who(&["t"], tab("s", false)), Some(Elsewhere::KeptRunning));
+        assert_eq!(who(&[], tab("s", true)), Some(Elsewhere::Mirror));
+        let other = tab("other", false);
+        assert_eq!(who(&[], other), Some(Elsewhere::OtherSession));
+        assert_eq!(round(&[]).elsewhere(&tab("other", false), None), None);
+
+        let moving = SessionInFlight::claim("a session on the move", "test").unwrap();
+        let moved = || tab("a session on the move", false);
+        let gone = Ok(PaneHolds::NoClaude { program: None });
+        let elsewhere = round(&[]).elsewhere(&moved(), Some(&gone));
+        assert_eq!(elsewhere, Some(Elsewhere::AccountMoving));
+        drop(moving);
+        assert_eq!(round(&[]).elsewhere(&moved(), Some(&gone)), None);
+    }
+
+    /// A tab the runner keeps running is known before anything is judged: while
+    /// nobody can say which its loops are, there is no round at all.
+    #[test]
+    fn the_runners_own_tabs_are_its_stewards_and_its_loops() {
+        let ids = |ids: &[&str]| -> HashSet<String> { ids.iter().map(|i| (*i).into()).collect() };
+        let both = kept_running(Some(ids(&["loop"])), ids(&["steward"]));
+        assert_eq!(both, Some(ids(&["loop", "steward"])));
+        assert_eq!(kept_running(None, ids(&["steward"])), None);
     }
 
     #[test]
@@ -536,27 +593,5 @@ mod tests {
             assert_eq!(read, Read::Known(prompt), "{line}");
         }
         assert!(details.unread.is_empty());
-    }
-
-    #[test]
-    fn closing_is_on_only_when_nothing_says_otherwise() {
-        use FinishedSessionClose as Setting;
-        let off = Switch::Off;
-        let lost = Some(PausedBy::MemoryUnreadable);
-        for (by_the_machine, setting, paused, expected) in [
-            (false, Some(Setting::On), None, Switch::On),
-            (
-                false,
-                Some(Setting::On),
-                lost,
-                Switch::Paused(PausedBy::MemoryUnreadable),
-            ),
-            (false, Some(Setting::Shadow), lost, Switch::Shadow),
-            (false, Some(Setting::Off), lost, off(OffBy::Setting)),
-            (false, None, None, off(OffBy::SettingsUnreadable)),
-            (true, Some(Setting::On), None, off(OffBy::MachineSwitch)),
-        ] {
-            assert_eq!(switch_from(by_the_machine, setting, paused), expected);
-        }
     }
 }

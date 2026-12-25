@@ -51,10 +51,9 @@
 //! primitive requires before it types into a live `claude`. Two constructors
 //! exist, and exactly one minter calls each:
 //!
-//! * `CloseAuthority::for_finished_close` consumes the close guard's
-//!   `GuardClose` token, and the `finished_close` arm's `wind_down_exit` calls
-//!   it. Phase 93 replaces the guard's body with the lifecycle Closer's
-//!   `decide()` and keeps both.
+//! * `CloseAuthority::for_finished_close` consumes the `GuardClose` proof of a
+//!   decided close (`session::closing`), and the wind-down executor's
+//!   `wind_down_exit` calls it.
 //! * `CloseAuthority::for_a_persons_order` consumes a `PersonsOrder`, a person's
 //!   order to end one tab they named, and `exit_by_order` calls it.
 //!
@@ -249,20 +248,17 @@ const AUTHORITY_TYPE: &str = "CloseAuthority";
 
 /// Production fns that may CONSTRUCT a close authority (a struct literal, or a
 /// fn returning one), as `(file, fn)`. Exactly two: `for_finished_close`, which
-/// consumes the close guard's `GuardClose` token (plan
-/// `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
-/// Phase 2), and `for_a_persons_order`, which consumes a person's order about one
-/// tab. The lifecycle Closer (Phase 93) replaces the guard's body, not its
-/// constructor.
+/// consumes the `GuardClose` proof of a decided close, and `for_a_persons_order`,
+/// which consumes a person's order about one tab.
 const AUTHORIZED_CONSTRUCTORS: &[(&str, &str)] = &[
     ("terminal/close_authority.rs", "for_finished_close"),
     ("terminal/close_authority.rs", "for_a_persons_order"),
 ];
 
 /// Production fns that may OBTAIN a close authority by calling a constructor,
-/// as `(file, fn)`. Exactly two: the `finished_close` arm's `wind_down_exit`, and
-/// the `exit_by_order` of a person's order. Each mints once, immediately before
-/// its one `graceful_exit(` call.
+/// as `(file, fn)`. Exactly two: `wind_down_exit`, for the closer of finished
+/// sessions, and the `exit_by_order` of a person's order. Each mints once,
+/// immediately before its one `graceful_exit(` call.
 const AUTHORIZED_MINTERS: &[(&str, &str)] = &[
     ("session/wind_down_executor.rs", "wind_down_exit"),
     ("session/closing/anyway.rs", "exit_by_order"),
@@ -2477,10 +2473,9 @@ fn close_authority_has_no_constructor_outside_test_code() {
 /// The check above finds nothing; this proves it LOOKED. It found the test
 /// constructor, and that it is test-only. It allowed exactly the four entry
 /// points' `authority` parameters. It saw the three forwards between them, it
-/// saw the production callers pass `None`, and it saw exactly two mints, at the
-/// `finished_close` arm's `wind_down_exit` and at a person's `exit_by_order`. A
-/// scan gone blind to the type or to the calls fails here instead of passing
-/// vacuously.
+/// saw the production callers pass `None`, and it saw exactly two mints, in
+/// `wind_down_exit` and in a person's `exit_by_order`. A scan gone blind to the
+/// type or to the calls fails here instead of passing vacuously.
 #[test]
 fn no_module_but_the_closer_can_obtain_a_close_authority() {
     let prepared = real_tree();
@@ -3273,14 +3268,14 @@ fn a_production_mint_outside_the_closer_is_red() {
     ));
 }
 
-/// The sealed type with its ONE production constructor, which takes the close
-/// guard's token by value.
-const SEALED_WITH_CONSTRUCTOR: &str = "use crate::session::finished_close_guard::GuardClose;\n\
+/// The sealed type with its ONE production constructor, which takes the proof
+/// of a decided close by value.
+const SEALED_WITH_CONSTRUCTOR: &str = "use crate::session::closing::GuardClose;\n\
     #[derive(Debug)]\npub struct CloseAuthority {\n    _sealed: (),\n}\n\
     impl CloseAuthority {\n    pub(crate) fn for_finished_close(_proof: GuardClose) -> Self {\n        Self { _sealed: () }\n    }\n}\n";
 
-/// The `finished_close` arm's one authorized shape: it mints once, as the
-/// argument of its one call of the primitive.
+/// The minter's one authorized shape: it mints once, as the argument of its one
+/// call of the primitive.
 const THE_MINTER: &str = "use crate::terminal::close_authority::CloseAuthority;\n\
     pub(crate) async fn wind_down_exit(m: &M, guard: Option<GuardClose>) {\n    \
     m.graceful_exit(id, d, guard.map(CloseAuthority::for_finished_close)).await;\n}\n";
@@ -3364,12 +3359,12 @@ fn a_second_minter_call_is_red() {
         &authority_tree(
             SEALED_WITH_CONSTRUCTOR,
             &[(
-                "session/finished_close.rs",
+                "session/closing/closer.rs",
                 "use crate::terminal::close_authority::CloseAuthority;\n\
                  pub(crate) fn sneak(g: GuardClose) { let _a = CloseAuthority::for_finished_close(g); }\n",
             )],
         ),
-        &["session/finished_close.rs:2 (sneak) calls `CloseAuthority::for_finished_close`"],
+        &["session/closing/closer.rs:2 (sneak) calls `CloseAuthority::for_finished_close`"],
     );
     // A same-named fn in another file is not the authorized minter.
     assert_red(
@@ -3378,10 +3373,9 @@ fn a_second_minter_call_is_red() {
     );
 }
 
-/// `close_batch` and the `CloseEffects` trait carry the `GuardClose` token
-/// only. A `CloseAuthority` there, as a parameter, a return type or a local,
-/// is red: the authority is minted at the one call of the primitive and
-/// nowhere upstream.
+/// The drain arm's `close_batch` and its `CloseEffects` trait carry no
+/// authority. One there, as a parameter, a return type or a local, is red: it is
+/// minted at the one call of the primitive and nowhere upstream.
 #[test]
 fn a_close_authority_in_close_batch_or_the_trait_is_red() {
     assert_red(

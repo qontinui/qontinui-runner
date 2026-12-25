@@ -12,6 +12,7 @@ use session_lifecycle::closing::{
 use uuid::Uuid;
 
 use super::memory::{FalseClose, Kept, Pause, Subject};
+use super::on_request::custody;
 use super::trees::Tree;
 use crate::terminal::layout::RegisteredPage;
 
@@ -59,6 +60,11 @@ pub(crate) struct Row {
     pub detail: Option<String>,
     /// What was open, or could not be read, when it reported finished.
     pub open_at_finish: Vec<String>,
+    /// `clean`, `dirty` or `unknown`: its own worktrees, for `windDown.custody`.
+    /// Not served here, where `reasons` names them. `None` when the tab is left
+    /// alone.
+    #[serde(skip)]
+    pub custody: Option<&'static str>,
 }
 
 /// Whose tab a [`Row`] is about.
@@ -107,6 +113,7 @@ impl Row {
             closes_at: decision.closes_at,
             detail: detail(&decision.reasons, details),
             open_at_finish: kept.open_at_finish.clone(),
+            custody: custody(decision),
         })
     }
 
@@ -334,6 +341,7 @@ mod tests {
         };
         let reasons = vec![Reason::OwnUnsavedWork, Reason::BackgroundWork];
         let row = row(Step::List, reasons, &details).unwrap();
+        assert_eq!(row.custody, Some("dirty"));
         assert_eq!(
             serde_json::to_value(&row).unwrap(),
             json!({

@@ -25,6 +25,7 @@ mod beside;
 mod ci;
 mod closer;
 mod coord;
+pub(crate) mod custody;
 mod events;
 mod exempt;
 mod facts;
@@ -41,6 +42,7 @@ mod remind;
 mod reports;
 mod standing;
 mod state;
+pub(crate) mod switch;
 mod tabs;
 mod trees;
 pub(crate) mod view;
@@ -51,6 +53,7 @@ use std::sync::Arc;
 use session_lifecycle::closing::{Ms, Read};
 use tauri::{AppHandle, Manager};
 
+pub(crate) use self::closer::GuardClose;
 use self::exempt::Exemptions;
 use self::tabs::Tab;
 use self::view::{Closing, Computer, Counts, HandsOff, Overview};
@@ -143,7 +146,7 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         read_at: at,
         pass_at: s.last_pass,
         closing: Closing::of(
-            facts::switch(s.memory.pause.as_ref().map(memory::Pause::by)),
+            switch::switch(s.memory.pause.as_ref().map(memory::Pause::by)),
             s.memory.pause.as_ref(),
         ),
         coord_readable: s.coord_readable,

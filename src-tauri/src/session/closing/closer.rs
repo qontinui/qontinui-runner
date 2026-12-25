@@ -6,12 +6,11 @@
 
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use qontinui_runner_lib::wind_down::SessionKind;
-use session_lifecycle::closing::{Claude, Decision, Facts, Ms, Read};
+use session_lifecycle::closing::{Claude, Decision, Facts, Ms, Read, Step};
 use tracing::warn;
 
 use super::tabs::Tab;
 use super::Here;
-use crate::session::finished_close_guard::GuardClose;
 use crate::session::in_flight::SessionInFlight;
 use crate::session::wind_down_executor::{
     claude_was_observed, outcome_word, wind_down_exit, CloseArm,
@@ -20,6 +19,43 @@ use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome, PaneH
 
 /// Whoever wants to move the session meanwhile hears that this holds it.
 const HOLDER: &str = "finished-close";
+
+/// The proof that the rule has said `Close` about exactly this session in exactly
+/// this tab. Only [`end`] can make one, from such a decision, and
+/// `CloseAuthority::for_finished_close` takes it by value: one decision types one
+/// `/exit`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GuardClose {
+    session_id: String,
+    terminal_id: String,
+}
+
+impl GuardClose {
+    /// `None` for every answer but `Close`.
+    fn decided(decision: &Decision, session_id: &str, terminal_id: &str) -> Option<Self> {
+        (decision.step == Step::Close).then(|| Self {
+            session_id: session_id.to_string(),
+            terminal_id: terminal_id.to_string(),
+        })
+    }
+
+    /// For the tests of what a proof is good for, which are not in this module.
+    #[cfg(test)]
+    pub(crate) fn for_test(session_id: &str, terminal_id: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            terminal_id: terminal_id.to_string(),
+        }
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn terminal_id(&self) -> &str {
+        &self.terminal_id
+    }
+}
 
 /// What came of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +213,27 @@ async fn remove_left_over_tab(here: &Here, tab: &Tab) -> Ending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use session_lifecycle::closing::Holds;
+
+    #[test]
+    fn only_a_decided_close_makes_a_proof_and_only_for_its_own_tab() {
+        let decision = |step| Decision {
+            step,
+            row: 9,
+            reason: None,
+            reasons: Vec::new(),
+            since: None,
+            closes_at: None,
+            take_back: None,
+            holds: Holds::default(),
+        };
+        for step in [Step::Elsewhere, Step::NotFinished, Step::Wait, Step::List] {
+            let proof = GuardClose::decided(&decision(step), "s", "t");
+            assert_eq!(proof, None, "{step:?}");
+        }
+        let proof = GuardClose::decided(&decision(Step::Close), "s", "t").unwrap();
+        assert_eq!((proof.session_id(), proof.terminal_id()), ("s", "t"));
+    }
 
     #[test]
     fn whoever_comes_after_the_look_is_seen() {

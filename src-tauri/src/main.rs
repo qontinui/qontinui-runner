@@ -6102,6 +6102,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // that are finished and idle past their grace period with a
                 // graceful `/exit`, so a drained runner actually reaches idle;
                 // on undrain, restart exactly the stewards the drain stopped.
+                // Its tick also runs the closer of finished sessions
+                // (`session::closing`), whether or not a drain is on.
                 // Started after the looping supervisor so the two agree about
                 // which tabs exist, and after the lifecycle store is managed
                 // (it records each outcome there).
@@ -6112,7 +6114,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // Phase 2): a gate continuation idle past grace whose own gate
                 // reads work_completed/work_abandoned gets session_status
                 // finished recorded. Its OWN ticker — it must run on an
-                // undrained box, where the wind-down executor does nothing.
+                // undrained box, where the executor's drain arm does nothing.
                 session::continuation_finish_relay::start();
 
                 // Renderer-memory self-watchdog (plan

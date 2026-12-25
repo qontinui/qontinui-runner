@@ -177,10 +177,12 @@ impl CloseNowReply {
 }
 
 /// The session's own worktrees, in the words this answer has always used.
-fn custody(decision: &Decision) -> Option<&'static str> {
+pub(super) fn custody(decision: &Decision) -> Option<&'static str> {
     match decision.step {
         Step::Elsewhere | Step::NotFinished => None,
         _ if decision.reasons.contains(&Reason::OwnUnsavedWork) => Some("dirty"),
+        // Once a finish was taken back, nobody looks at the worktrees.
+        _ if decision.reasons.contains(&Reason::FinishTakenBack) => Some("unknown"),
         _ if decision.holds.since(Reason::OwnWorkUnread).is_some() => Some("unknown"),
         _ => Some("clean"),
     }
@@ -375,5 +377,35 @@ mod tests {
         assert_eq!(reply.result, CloseNowResult::NotClosed);
         assert_eq!(reply.reasons, ["overlord_exempt"]);
         assert_eq!(reply.custody, None);
+    }
+
+    #[test]
+    fn worktrees_nobody_read_are_never_called_clean() {
+        for reason in [Reason::OwnWorkUnread, Reason::FinishTakenBack] {
+            let reply = CloseNowReply::of("t", "s", &came(Step::List, vec![reason], None));
+            assert_eq!(reply.custody, Some("unknown"), "{reason:?}");
+        }
+    }
+
+    /// Commands and the web page read these words.
+    #[test]
+    fn the_answer_keeps_its_words() {
+        for (result, word) in [
+            (CloseNowResult::Closed, "closed"),
+            (CloseNowResult::NotClosed, "not_closed"),
+            (CloseNowResult::NotACandidate, "not_a_candidate"),
+            (CloseNowResult::Skipped, "skipped"),
+            (CloseNowResult::Busy, "busy"),
+        ] {
+            let reply = CloseNowReply::bare("t", result, None);
+            assert_eq!(
+                serde_json::to_value(reply).unwrap(),
+                serde_json::json!({
+                    "terminalId": "t", "result": word, "reason": null, "reasons": [],
+                    "closesAt": null, "claudeSessionId": null, "custody": null,
+                    "windDownOutcome": null,
+                })
+            );
+        }
     }
 }
