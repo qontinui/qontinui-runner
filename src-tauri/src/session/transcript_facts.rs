@@ -169,6 +169,9 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
     // as long as its end has not been written down.
     let mut running = false;
     let mut opened_by: Option<String> = None;
+    // The prompt of the newest `user` record. Every record of a turn names the
+    // same one, tool results included.
+    let mut belongs_to: Option<String> = None;
     for line in tail.lines() {
         let Ok(e) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -250,6 +253,14 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                     && t.starts_with(STOP_HOOK_FEEDBACK)
                     && prompt_id.is_some()
                     && prompt_id == opened_by.as_deref();
+
+                // A tool call that was killed leaves its turn open for ever. What
+                // is typed after it belongs to another prompt, so to another turn.
+                let another = |id: &str| belongs_to.as_deref().is_some_and(|before| before != id);
+                if !meta && !has_tool_result && prompt_id.is_some_and(another) {
+                    turn_in = false;
+                }
+                belongs_to = prompt_id.map(str::to_string).or(belongs_to);
 
                 // Turn openers (`turn_open` in the script).
                 if starts_with_any(t, &LOCAL_OUTPUT) {
@@ -813,6 +824,38 @@ mod tests {
             (another.last_turn_open_ms, another.turn_ended),
             (Some(t(6)), false)
         );
+    }
+
+    /// Its `claude` was killed during the call, so no result was ever written.
+    #[test]
+    fn a_prompt_after_a_killed_tool_call_opens_a_turn() {
+        let of = |sec: i64, prompt_id: Option<&str>, meta: bool, content: serde_json::Value| {
+            serde_json::json!({
+                "type": "user", "timestamp": at(sec), "promptId": prompt_id, "isMeta": meta,
+                "message": {"role": "user", "content": content},
+            })
+            .to_string()
+        };
+        let result = serde_json::json!([{"type": "tool_result", "content": "ok"}]);
+        let opened = |later: String| {
+            let records = [
+                of(0, Some("p1"), false, serde_json::json!("fix the bug")),
+                said(5, "tool_use"),
+                of(6, Some("p1"), false, result.clone()),
+                said(7, "tool_use"),
+                later,
+            ];
+            // The window may begin after the prompt that opened the turn.
+            let whole = facts(&records).last_turn_open_ms;
+            (whole, facts(&records[1..]).last_turn_open_ms)
+        };
+        let typed = |id, meta| of(60, id, meta, serde_json::json!("go on"));
+        let new = (Some(t(60)), Some(t(60)));
+        let same = (Some(t(0)), None);
+        assert_eq!(opened(typed(Some("p2"), false)), new);
+        assert_eq!(opened(typed(Some("p1"), false)), same);
+        assert_eq!(opened(typed(Some("p2"), true)), same);
+        assert_eq!(opened(typed(None, false)), same);
     }
 
     const WAKE: &str = "<task-notification>scheduled wake-up</task-notification>";
