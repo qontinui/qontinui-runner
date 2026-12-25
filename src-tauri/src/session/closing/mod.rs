@@ -123,9 +123,11 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
     let exemptions = Exemptions::read(&here).await;
     let is_kept = |tab: &Tab| exemptions.of(tab.claude_session_id()) == Read::Known(true);
     let finished = seen.tabs.iter().filter(|tab| !tab.mirror && !is_kept(tab));
-    let finished = finished.filter_map(|tab| tab.record.finished_at);
+    let finished = finished.filter_map(|tab| {
+        let finished_at = tab.record.finished_at?;
+        Some((tab.claude_session_id(), finished_at))
+    });
     let at = now();
-    let counts = Counts::of(finished, at);
     let device = crate::fleet::load_device_file().map(|device| device.device_id);
     let mut overview = state::with(|s| Overview {
         computer: Computer {
@@ -140,7 +142,7 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
             s.memory.pause.as_ref(),
         ),
         coord_readable: s.coord_readable,
-        counts,
+        counts: Counts::of(finished, &s.rows, at),
         sessions: s.rows.values().cloned().collect(),
     });
     overview.sessions.sort_by_key(|row| row.finished_at);

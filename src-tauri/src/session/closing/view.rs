@@ -2,6 +2,7 @@
 //! (`GET /sessions/closing`). Nobody has to work out for himself why a finished
 //! tab is still there.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -71,6 +72,9 @@ pub(super) struct Whose {
     pub page: String,
 }
 
+/// The decision about a tab that is not the closer's to close.
+const ELSEWHERE: &str = "elsewhere";
+
 impl Row {
     /// `None` for a session that is at work again: it is on no list.
     pub(super) fn of(
@@ -81,7 +85,7 @@ impl Row {
     ) -> Option<Self> {
         let word = match decision.step {
             Step::NotFinished => return None,
-            Step::Elsewhere => "elsewhere",
+            Step::Elsewhere => ELSEWHERE,
             Step::Wait => "wait",
             Step::List => "list",
             Step::Close => "close",
@@ -154,8 +158,8 @@ fn detail(reasons: &[Reason], d: &Details) -> Option<String> {
     (!said.is_empty()).then(|| said.join("; "))
 }
 
-/// How many finished sessions are still open, by age. Without those their users
-/// keep.
+/// How many finished sessions are still open, by age. Without those the runner
+/// leaves alone and those their users keep.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Counts {
@@ -165,10 +169,19 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
-    /// From when each of them finished.
-    pub fn of(finished_at: impl IntoIterator<Item = Ms>, now: Ms) -> Self {
+    /// `finished`: the Claude session id of each, and from when it finished.
+    /// `rows`: the last pass, by the same id. Whom it left alone, because another
+    /// session runs in the tab or it is being moved, does not count.
+    pub fn of<'a>(
+        finished: impl IntoIterator<Item = (&'a str, Ms)>,
+        rows: &BTreeMap<String, Row>,
+        now: Ms,
+    ) -> Self {
         let mut counts = Counts::default();
-        for at in finished_at {
+        for (id, at) in finished {
+            if rows.get(id).is_some_and(|row| row.decision == ELSEWHERE) {
+                continue;
+            }
             counts.finished_open += 1;
             counts.over_three_hours += usize::from(now - at >= LEFT_OPEN);
             counts.over_a_day += usize::from(now - at >= OVER_A_DAY);
@@ -361,14 +374,31 @@ mod tests {
     fn counts_go_by_the_age_of_the_finish() {
         let now = 100 * HOUR;
         let ages = [0, 3 * HOUR - 1, 3 * HOUR, 24 * HOUR];
+        let finished = ages.map(|age| ("s", now - age));
         assert_eq!(
-            Counts::of(ages.map(|age| now - age), now),
+            Counts::of(finished, &BTreeMap::new(), now),
             Counts {
                 finished_open: 4,
                 over_three_hours: 2,
                 over_a_day: 1
             }
         );
+    }
+
+    #[test]
+    fn a_tab_that_is_left_alone_does_not_count() {
+        let now = 100 * HOUR;
+        let finished = [("alone", now - 30 * HOUR), ("held", now - 30 * HOUR)];
+        let rows = BTreeMap::from([("alone", Step::Elsewhere), ("held", Step::List)].map(
+            |(id, step)| {
+                let row = row(step, vec![], &Details::default()).unwrap();
+                (id.to_string(), row)
+            },
+        ));
+        let counts = Counts::of(finished, &rows, now);
+        assert_eq!((counts.finished_open, counts.over_a_day), (1, 1));
+        // Before the first pass nobody knows better.
+        assert_eq!(Counts::of(finished, &BTreeMap::new(), now).over_a_day, 2);
     }
 
     #[test]
