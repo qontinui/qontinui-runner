@@ -169,7 +169,7 @@ function ClosedEntry({
       {entry.lastMessage && <LastMessage sessionKey={entry.sessionKey} text={entry.lastMessage} />}
       {result !== null && result !== "pending" && (
         <span
-          className="block text-[10px]"
+          className="block text-[10px] [overflow-wrap:anywhere]"
           data-reopen-state={result.state}
           style={{ color: RESULT_COLOR[result.state] }}
         >

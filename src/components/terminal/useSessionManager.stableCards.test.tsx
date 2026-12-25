@@ -147,6 +147,7 @@ function params(
     desktopNotify: false,
     onRefreshSessions: () => {},
     onResumeSession: async () => "resumed" as const,
+    onResumeTarget: async () => "resumed" as const,
     onSelectSession: () => {},
     onFocusSessionTab: () => {},
     onCloseSessionTab: () => {},

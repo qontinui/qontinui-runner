@@ -42,7 +42,11 @@ import {
   reuseUnchangedRows,
   type UnclassifiedSession,
 } from "./sessionManagerLiveRows";
-import { refreshLiveClaudeSessions, useLiveClaudeSessions } from "./useLiveClaudeSessions";
+import {
+  lastLookAtLiveSessions,
+  refreshLiveClaudeSessions,
+  useLiveClaudeSessions,
+} from "./useLiveClaudeSessions";
 import { refreshExternalClaudeScan, useExternalClaudeScan } from "./useExternalClaudeScan";
 import { finishedMarker, rowLastActivityAt, type SessionFacts } from "./sessionFacts";
 import { closingList } from "./closing/closingStore";
@@ -63,11 +67,12 @@ import {
   countUnidentified,
   type RegistryRead,
   type SessionActivity,
+  type SessionLocation,
   type SessionStatus,
   type StatusTabInput,
 } from "./sessionStatusModel";
 import { useSessionOrg, memberOf, sessionKeyFor, type SessionOrgView } from "./useSessionOrg";
-import type { SessionOrgApplyResponse, SessionOrgOp } from "./sessionOrgTypes";
+import type { ClosedSession, SessionOrgApplyResponse, SessionOrgOp } from "./sessionOrgTypes";
 import { parseGroupBy, type SessionGroupBy } from "./sessionGrouping";
 import {
   closeSessionsGracefully,
@@ -76,7 +81,8 @@ import {
   type CloseItemResult,
   type TerminalCloseOutcome,
 } from "./sessionClose";
-import type { ResumeOutcome } from "./resumeGate";
+import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
+import type { ResumeTarget } from "./resumeInNewTab";
 import type { ResumeSessionOptions } from "./useShellIntegration";
 import { useRecentlyClosed, type UseRecentlyClosedResult } from "./useRecentlyClosed";
 
@@ -358,6 +364,8 @@ export interface UseSessionManagerParams {
     session: TranscriptSession,
     opts?: ResumeSessionOptions,
   ) => Promise<ResumeOutcome>;
+  /** The same funnel for a session whose transcript this window does not list. */
+  onResumeTarget: (target: ResumeTarget, opts?: ClickResumeOptions) => Promise<ResumeOutcome>;
   onSelectSession: (sessionId: string) => void;
   /**
    * Bring a session's open terminal tab into view. Called by `openSession`
@@ -632,6 +640,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     desktopNotify,
     onRefreshSessions,
     onResumeSession,
+    onResumeTarget,
     onSelectSession,
     onFocusSessionTab,
     onCloseSessionTab,
@@ -1258,6 +1267,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     tabs,
     onRefreshSessions,
     onResumeSession,
+    onResumeTarget,
     onSelectSession,
     onFocusSessionTab,
     onCloseSessionTab,
@@ -1269,6 +1279,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
       tabs,
       onRefreshSessions,
       onResumeSession,
+      onResumeTarget,
       onSelectSession,
       onFocusSessionTab,
       onCloseSessionTab,
@@ -1298,6 +1309,12 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
       }
       return latest.current.onResumeSession(session._transcript, opts);
     },
+    [],
+  );
+
+  const resumeTarget = useCallback(
+    (target: ResumeTarget, opts?: ClickResumeOptions) =>
+      latest.current.onResumeTarget(target, opts),
     [],
   );
 
@@ -1343,6 +1360,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     (session: UnifiedSession): CloseItem => {
       const tabId = closableTabId(session);
       const tab = tabs.find((t) => t.id === tabId);
+      const live = liveRegistry.bySessionId.get(claudeIdOf(session) ?? "");
       return {
         sessionId: session.sessionId,
         title: session.registryName || session.resumeName || session.displayName,
@@ -1350,16 +1368,18 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
         tabAlive: liveTabIdForSession(session, tabs) !== null,
         processMayStillRun: tab !== undefined && tabMayStillRun(tab),
         sessionKey: sessionKeyOf(session),
-        resumeCmd:
-          session.source === "transcript" && !isInjectedSession(session)
-            ? `claude --resume ${session.sessionId}`
-            : null,
+        // The runner's line names the folder too, which a session without a
+        // listed transcript needs to be opened again.
+        resumeCmd: isInjectedSession(session)
+          ? null
+          : (live?.resumeCommand ??
+            (session.source === "transcript" ? `claude --resume ${session.sessionId}` : null)),
         // The last message can also be the person's, which says less about it.
         lastMessage:
           (session.lastMessageType === "assistant" && session.lastMessagePreview) || null,
       };
     },
-    [closableTabId, sessionKeyOf, tabs, tabMayStillRun],
+    [closableTabId, sessionKeyOf, claudeIdOf, liveRegistry.bySessionId, tabs, tabMayStillRun],
   );
 
   const closeEffects = useMemo(
@@ -1418,12 +1438,30 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   // ── Recently closed ────────────────────────────────────────────────────────
 
+  const locationOfClosed = useCallback(
+    ({ sessionKey, closedAt }: ClosedSession, row: UnifiedSession | null): SessionLocation => {
+      if (row?.zoneTabId) return row.status.location;
+      // The registry was read before it closed, and still calls it running.
+      const lookedAt = lastLookAtLiveSessions();
+      if (lookedAt !== null && closedAt > lookedAt) return "not-running";
+      const registry = registryForId(sessionKey);
+      return (
+        row?.status.location ??
+        classifyLocation({ tab: null, registry, externalScan: externalScan.state }).value
+      );
+    },
+    [registryForId, externalScan.state],
+  );
+
   const { recentlyClosed, reopenClosed, reopenLastClosed } = useRecentlyClosed({
     org,
     readClosed,
     rows: allSessions,
+    keyOf: sessionKeyOf,
+    locationOf: locationOfClosed,
     applyOrg: applyOrgRaw,
     resume: resumeSession,
+    resumeTarget,
     focus: openSession,
   });
 

@@ -46,10 +46,10 @@ import type {
   SessionOrgApplyResponse,
   SessionOrgOp,
 } from "./sessionOrgTypes";
-import { reopenClosedSession, type ReopenRow } from "./sessionReopen";
+import { reopenClosedSession, type ReopenEffects, type ReopenRow } from "./sessionReopen";
 import type { ResumeOutcome } from "./resumeGate";
 import { EMPTY_SELECTION, clickRow, renderedRowIds, selectAll } from "./sessionSelection";
-import type { SessionActivity, SessionLocation } from "./sessionStatusModel";
+import type { SessionActivity } from "./sessionStatusModel";
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -382,12 +382,21 @@ describe("Shift-range across a collapsed group", () => {
 
 // ── Reopen after close restores group membership ─────────────────────────────
 
-interface LiveRow extends ReopenRow {
-  title: string;
-}
+/** `a` is no longer running; its transcript is still listed. */
+const NOT_RUNNING = {
+  row: { source: "transcript", status: { location: "not-running" } },
+  location: "not-running",
+} as const;
 
-function liveRow(id: string, location: SessionLocation): LiveRow {
-  return { sessionId: id, title: id, source: "transcript", status: { location } };
+function reopenEffects(over: Partial<ReopenEffects<ReopenRow>>): ReopenEffects<ReopenRow> {
+  return {
+    resume: vi.fn(async () => "resumed" as const),
+    resumeRecorded: vi.fn(),
+    folderIsGone: vi.fn(),
+    focus: vi.fn(),
+    applyOrg: vi.fn(),
+    ...over,
+  };
 }
 
 describe("reopen after close", () => {
@@ -416,15 +425,11 @@ describe("reopen after close", () => {
     store.set(applyOpsOptimistic(store.get(), [{ op: "removeMembers", sessionKeys: ["a"] }]));
     expect(store.get().members.a?.groupId ?? null).toBeNull();
 
-    const resume = vi.fn();
+    const fx = reopenEffects({ applyOrg: store.apply });
     const entry = store.get().recentlyClosed[0];
-    const result = await reopenClosedSession(entry, [liveRow("a", "not-running")], store.get(), {
-      resume,
-      focus: vi.fn(),
-      applyOrg: store.apply,
-    });
+    const result = await reopenClosedSession(entry, NOT_RUNNING, store.get(), fx);
 
-    expect(resume).toHaveBeenCalledTimes(1);
+    expect(fx.resume).toHaveBeenCalledTimes(1);
     expect(store.apply).toHaveBeenLastCalledWith([
       { op: "addMembers", groupId: "g", sessionKeys: ["a"] },
     ]);
@@ -437,9 +442,9 @@ describe("reopen after close", () => {
     const calls = store.apply.mock.calls.length;
     const result = await reopenClosedSession(
       store.get().recentlyClosed[0],
-      [liveRow("a", "not-running")],
+      NOT_RUNNING,
       store.get(),
-      { resume: vi.fn(), focus: vi.fn(), applyOrg: store.apply },
+      reopenEffects({ applyOrg: store.apply }),
     );
     expect(store.apply.mock.calls.length).toBe(calls);
     expect(store.get().members.a?.groupId).toBe("g");
@@ -457,9 +462,9 @@ describe("reopen after close", () => {
     );
     const result = await reopenClosedSession(
       store.get().recentlyClosed[0],
-      [liveRow("a", "not-running")],
+      NOT_RUNNING,
       store.get(),
-      { resume: vi.fn(), focus: vi.fn(), applyOrg: lyingApply },
+      reopenEffects({ applyOrg: lyingApply }),
     );
     expect(result.state).toBe("not-done");
   });
@@ -469,16 +474,14 @@ describe("reopen after close", () => {
     store.set(applyOpsOptimistic(store.get(), [{ op: "removeMembers", sessionKeys: ["a"] }]));
     const result = await reopenClosedSession(
       store.get().recentlyClosed[0],
-      [liveRow("a", "not-running")],
+      NOT_RUNNING,
       store.get(),
-      {
-        resume: vi.fn(),
-        focus: vi.fn(),
+      reopenEffects({
         applyOrg: async () => ({
           results: [{ ok: true, error: null, groupId: null }],
           snapshot: { status: "unknown", org: null, reason: "store unreadable", preservedAt: null },
         }),
-      },
+      }),
     );
     expect(result.state).toBe("unknown");
     expect(result.detail).toContain("store unreadable");
@@ -489,15 +492,14 @@ describe("reopen after close", () => {
     const calls = store.apply.mock.calls.length;
     const result = await reopenClosedSession(
       store.get().recentlyClosed[0],
-      [liveRow("a", "not-running")],
+      NOT_RUNNING,
       store.get(),
-      {
-        resume: () => {
+      reopenEffects({
+        resume: async () => {
           throw new Error("spawn failed");
         },
-        focus: vi.fn(),
         applyOrg: store.apply,
-      },
+      }),
     );
     expect(result).toEqual({ state: "not-done", detail: "not reopened: spawn failed" });
     expect(store.apply.mock.calls.length).toBe(calls);

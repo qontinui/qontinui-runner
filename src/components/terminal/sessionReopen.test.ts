@@ -5,10 +5,21 @@
  * file, `sessionBulkActions.test.ts`.
  */
 
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 
+import type { ResumeOutcome } from "./resumeGate";
 import type { ClosedSession, MemberOrg, SessionOrg } from "./sessionOrgTypes";
-import { groupRestore, lastReopenable, planReopen, type ReopenRow } from "./sessionReopen";
+import {
+  groupRestore,
+  lastReopenable,
+  planReopen,
+  reopenClosedSession,
+  type ReopenEffects,
+  type ReopenRow,
+  type Whereabouts,
+} from "./sessionReopen";
 import type { SessionLocation } from "./sessionStatusModel";
 
 const member = (groupId: string | null): MemberOrg => ({
@@ -48,15 +59,22 @@ const closed = (sessionKey: string, over: Partial<ClosedSession> = {}): ClosedSe
   ...over,
 });
 
-const row = (
-  sessionId: string,
+const FOLDER = "D:/work/agent-worktrees/one two/repo";
+const ACCOUNT = "C:/claude/.claude-gmail";
+/** One as the runner writes it. */
+const recorded = (sessionKey: string): ClosedSession =>
+  closed(sessionKey, {
+    resumeCmd: `cd "${FOLDER}" && CLAUDE_CONFIG_DIR="${ACCOUNT}" claude --resume ${sessionKey}`,
+  });
+
+/** A session with a row here. */
+const listed = (
   location: SessionLocation,
-  source: "transcript" | "tab" = "transcript",
-): ReopenRow => ({
-  sessionId,
-  source,
-  status: { location },
-});
+  source: ReopenRow["source"] = "transcript",
+): Whereabouts<ReopenRow> => ({ row: { source, status: { location } }, location });
+
+/** A session this window lists neither a tab nor a transcript of. */
+const unlisted = (location: SessionLocation): Whereabouts<ReopenRow> => ({ row: null, location });
 
 describe("groupRestore", () => {
   it("adds it back to the group it closed from", () => {
@@ -85,48 +103,170 @@ describe("groupRestore", () => {
 
 describe("planReopen", () => {
   it("resumes a transcript known not to be running, with its group restore", () => {
-    const plan = planReopen(closed("a"), [row("a", "not-running")], org({}));
+    const plan = planReopen(recorded("a"), listed("not-running"), org({}));
     expect(plan).toMatchObject({ kind: "resume", ops: [{ op: "addMembers" }] });
   });
 
   it("focuses one that is already live here — never forks it", () => {
-    expect(planReopen(closed("a"), [row("a", "on-screen")], org({})).kind).toBe("focus");
-    expect(planReopen(closed("a"), [row("a", "hidden-here")], org({})).kind).toBe("focus");
+    expect(planReopen(closed("a"), listed("on-screen"), org({})).kind).toBe("focus");
+    expect(planReopen(closed("a"), listed("hidden-here"), org({})).kind).toBe("focus");
+    expect(planReopen(recorded("a"), listed("hidden-here", "tab"), org({})).kind).toBe("focus");
   });
 
-  it("refuses one running elsewhere, one whose placement is unknown, one with no transcript", () => {
-    expect(planReopen(closed("a"), [row("a", "unknown")], org({}))).toMatchObject({
-      kind: "refused",
-      reason: expect.stringContaining("unknown"),
+  it.each([listed, unlisted])(
+    "refuses one running elsewhere, one whose placement is unknown, one with no line",
+    (where) => {
+      expect(planReopen(recorded("a"), where("unknown"), org({}))).toMatchObject({
+        kind: "refused",
+        reason: expect.stringContaining("unknown"),
+      });
+      expect(planReopen(recorded("a"), where("outside-runner"), org({})).kind).toBe("refused");
+      const without = closed("a", { resumeCmd: null });
+      expect(planReopen(without, where("not-running"), org({})).kind).toBe("refused");
+    },
+  );
+
+  it("resumes one whose transcript is not listed where its line says it ran", () => {
+    expect(planReopen(recorded("a"), unlisted("not-running"), org({}))).toEqual({
+      kind: "resume-recorded",
+      target: {
+        claudeSessionId: "a",
+        displayName: "a",
+        workingDir: FOLDER,
+        configDir: ACCOUNT,
+      },
+      ops: [{ op: "addMembers", groupId: "g", sessionKeys: ["a"] }],
+      note: null,
     });
-    expect(planReopen(closed("a"), [row("a", "outside-runner")], org({})).kind).toBe("refused");
-    expect(
-      planReopen(closed("a", { resumeCmd: null }), [row("a", "not-running")], org({})).kind,
-    ).toBe("refused");
-    expect(planReopen(closed("a"), [row("a", "not-running", "tab")], org({})).kind).toBe("refused");
-    expect(planReopen(closed("a"), [], org({})).kind).toBe("refused");
+  });
+
+  it("does not start a second one of a session that runs on another page", () => {
+    expect(planReopen(recorded("a"), unlisted("hidden-here"), org({}))).toEqual({
+      kind: "refused",
+      reason: "it is open on another page of this runner",
+    });
+  });
+
+  it("does not guess the folder, and takes no line of another session", () => {
+    const refused = { kind: "refused", reason: "the folder it ran in is not known" };
+    expect(planReopen(closed("a"), unlisted("not-running"), org({}))).toEqual(refused);
+    const others = { ...recorded("b"), sessionKey: "a" };
+    expect(planReopen(others, unlisted("not-running"), org({}))).toEqual(refused);
+  });
+
+  it("understands every line the runner writes", () => {
+    const rust = readFileSync(
+      fileURLToPath(new URL("../../../src-tauri/src/session/session_ledger.rs", import.meta.url)),
+      "utf8",
+    );
+    const [writer] = /pub fn resume_command_for\([^]*?\n}/.exec(rust) ?? [""];
+    const lines = [...writer.matchAll(/"(cd (?:[^"\\]|\\.)*)"/g)].map(([, text]) =>
+      text
+        .replaceAll('\\"', '"')
+        .replace("{dir}", FOLDER)
+        .replace("{config}", ACCOUNT)
+        .replace("{session_id}", "a"),
+    );
+    const accounts = lines.map((resumeCmd) => {
+      const plan = planReopen(closed("a", { resumeCmd }), unlisted("not-running"), org({}));
+      return plan.kind === "resume-recorded" ? plan.target.configDir : plan;
+    });
+    expect(accounts).toEqual([undefined, ACCOUNT]);
   });
 });
 
 describe("lastReopenable (Ctrl+Shift+Backspace)", () => {
+  const where: Record<string, Whereabouts<ReopenRow>> = {
+    open: listed("on-screen"),
+    refused: listed("not-running"),
+    unlisted: unlisted("not-running"),
+    b: listed("not-running"),
+  };
+  const whereIs = ({ sessionKey }: ClosedSession) => where[sessionKey];
+
   it("takes the newest entry that would resume, passing over open and refused ones", () => {
-    const entries = [
-      closed("open"),
-      closed("refused", { resumeCmd: null }),
-      closed("b"),
-      closed("c"),
-    ];
-    const rows = [
-      row("open", "on-screen"),
-      row("refused", "not-running"),
-      row("b", "not-running"),
-      row("c", "not-running"),
-    ];
-    expect(lastReopenable(entries, rows, org({}))?.entry.sessionKey).toBe("b");
+    const passedOver = [closed("open"), closed("refused", { resumeCmd: null })];
+    const entries = [...passedOver, closed("b"), recorded("unlisted")];
+    expect(lastReopenable(entries, whereIs, org({}))?.sessionKey).toBe("b");
+    const other = [...passedOver, recorded("unlisted"), closed("b")];
+    expect(lastReopenable(other, whereIs, org({}))?.sessionKey).toBe("unlisted");
   });
 
   it("null when nothing can be resumed", () => {
-    expect(lastReopenable([closed("a")], [row("a", "on-screen")], org({}))).toBeNull();
-    expect(lastReopenable([], [], org({}))).toBeNull();
+    expect(lastReopenable([closed("open")], whereIs, org({}))).toBeNull();
+    expect(lastReopenable([], whereIs, org({}))).toBeNull();
+  });
+});
+
+describe("reopenClosedSession", () => {
+  const store = org({});
+  const effects = (outcome: ResumeOutcome) =>
+    ({
+      resume: vi.fn(async () => outcome),
+      resumeRecorded: vi.fn(async () => outcome),
+      folderIsGone: vi.fn(async () => false),
+      focus: vi.fn(),
+      applyOrg: vi.fn(async () => ({
+        results: [{ ok: true, error: null, groupId: null }],
+        snapshot: {
+          status: "known" as const,
+          org: org({ a: member("g") }),
+          reason: null,
+          preservedAt: null,
+        },
+      })),
+    }) satisfies ReopenEffects<ReopenRow>;
+
+  describe.each([
+    ["listed", listed("not-running")],
+    ["not listed", unlisted("not-running")],
+  ])("a session that is %s", (_, where) => {
+    it("is reopened once its resume verified, and only then goes in its group", async () => {
+      const fx = effects("resumed");
+      let verified: (outcome: ResumeOutcome) => void = () => {};
+      const pending = new Promise<ResumeOutcome>((resolve) => (verified = resolve));
+      fx.resume.mockReturnValue(pending);
+      fx.resumeRecorded.mockReturnValue(pending);
+      const result = reopenClosedSession(recorded("a"), where, store, fx);
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(fx.applyOrg).not.toHaveBeenCalled();
+      verified("resumed");
+      expect(await result).toEqual({ state: "done", detail: "Reopened in its group" });
+    });
+
+    it.each([
+      ["skipped-live", "not reopened: it is already running"],
+      [
+        "skipped-unknown",
+        "not reopened: whether it is already running is unknown — a resume could fork it",
+      ],
+      ["cancelled", "not reopened: it was cancelled"],
+      ["refused", "not reopened: no tab could be opened for it"],
+    ] as const)("is not called reopened after %s, and joins no group", async (outcome, detail) => {
+      const fx = effects(outcome);
+      const result = await reopenClosedSession(recorded("a"), where, store, fx);
+      expect(result).toEqual({ state: "not-done", detail });
+      expect(fx.applyOrg).not.toHaveBeenCalled();
+    });
+
+    it("goes in its group with a tab in which it is not back yet, and is not called reopened", async () => {
+      const fx = effects("failed");
+      expect(await reopenClosedSession(recorded("a"), where, store, fx)).toEqual({
+        state: "not-done",
+        detail:
+          "not reopened: its tab is open, but the conversation did not come back. Try again there",
+      });
+      expect(fx.applyOrg).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("opens no tab when the folder is gone, and names it", async () => {
+    const fx = { ...effects("resumed"), folderIsGone: vi.fn(async () => true) };
+    expect(await reopenClosedSession(recorded("a"), unlisted("not-running"), store, fx)).toEqual({
+      state: "not-done",
+      detail: `not reopened: the folder it ran in is gone: ${FOLDER}`,
+    });
+    expect(fx.folderIsGone).toHaveBeenCalledWith(FOLDER);
+    expect(fx.resumeRecorded).not.toHaveBeenCalled();
   });
 });

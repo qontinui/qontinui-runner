@@ -9,14 +9,20 @@
  */
 
 import { useCallback, useMemo } from "react";
+import { exists } from "@tauri-apps/plugin-fs";
 
+import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
+import type { ResumeTarget } from "./resumeInNewTab";
 import {
   lastReopenable,
   reopenClosedSession,
   type ReopenResult,
   type ReopenRow,
+  type Whereabouts,
 } from "./sessionReopen";
 import type { ClosedSession, SessionOrgApplyResponse, SessionOrgOp } from "./sessionOrgTypes";
+import type { SessionLocation } from "./sessionStatusModel";
+import { personActsNow } from "./spawnSource";
 import type { SessionOrgClient, SessionOrgView } from "./useSessionOrg";
 
 export type { ReopenResult } from "./sessionReopen";
@@ -37,8 +43,17 @@ export interface UseRecentlyClosedDeps<R extends ReopenRow> {
   org: SessionOrgView;
   readClosed: SessionOrgClient["readClosed"];
   rows: readonly R[];
+  /** The key a row has in the store. */
+  keyOf: (row: R) => string;
+  /** Where a closed session is now. `row` is the one it has in this window, if any. */
+  locationOf: (entry: ClosedSession, row: R | null) => SessionLocation;
   applyOrg: (ops: SessionOrgOp[]) => Promise<SessionOrgApplyResponse>;
-  resume: (row: R) => void;
+  resume: (
+    row: R,
+    opts: Pick<ClickResumeOptions, "startedByPerson">,
+  ) => Promise<ResumeOutcome | null>;
+  /** The same for a session whose transcript this window does not list. */
+  resumeTarget: (target: ResumeTarget, opts: ClickResumeOptions) => Promise<ResumeOutcome>;
   focus: (row: R) => void;
 }
 
@@ -49,12 +64,22 @@ export interface UseRecentlyClosedResult {
   reopenLastClosed: () => Promise<ReopenResult | null>;
 }
 
+/** A question that fails says nothing about the folder. */
+const folderIsGone = (folder: string) =>
+  exists(folder).then(
+    (there) => !there,
+    () => false,
+  );
+
 export function useRecentlyClosed<R extends ReopenRow>({
   org,
   readClosed,
   rows,
+  keyOf,
+  locationOf,
   applyOrg,
   resume,
+  resumeTarget,
   focus,
 }: UseRecentlyClosedDeps<R>): UseRecentlyClosedResult {
   const known = org.phase === "known" ? org.org : null;
@@ -87,26 +112,44 @@ export function useRecentlyClosed<R extends ReopenRow>({
     [known, org, readMore],
   );
 
+  /** Answers where any closed session is now; the rows are gone through once for all of them. */
+  const whereabouts = useCallback(() => {
+    // Of two rows of one session its tab counts, which comes after the transcript.
+    const rowOf = new Map(rows.map((row) => [keyOf(row), row] as const));
+    return (entry: ClosedSession): Whereabouts<R> => {
+      const row = rowOf.get(entry.sessionKey) ?? null;
+      return { row, location: locationOf(entry, row) };
+    };
+  }, [rows, keyOf, locationOf]);
+
   const run = useCallback(
-    (entry: ClosedSession): Promise<ReopenResult> =>
-      reopenClosedSession(entry, rows, known, { resume, focus, applyOrg }),
-    [rows, known, applyOrg, resume, focus],
+    (entry: ClosedSession, startedByPerson = personActsNow()): Promise<ReopenResult> =>
+      reopenClosedSession(entry, whereabouts()(entry), known, {
+        resume: (row) => resume(row, { startedByPerson }),
+        resumeRecorded: (target) =>
+          resumeTarget(target, { startedByPerson, conversationName: target.displayName }),
+        folderIsGone,
+        focus,
+        applyOrg,
+      }),
+    [whereabouts, known, applyOrg, resume, resumeTarget, focus],
   );
 
   const reopenLastClosed = useCallback(async (): Promise<ReopenResult | null> => {
+    const startedByPerson = personActsNow();
     if (!known) return null;
     const { recentlyClosed: newest, recentlyClosedTotal: total } = known;
-    let next = lastReopenable(newest, rows, known);
+    let next = lastReopenable(newest, whereabouts(), known);
     if (next === null && newest.length < total) {
       const all = await readClosed(total).catch(() => null);
       if (all === null) {
         const detail = "Not reopened: the older closed sessions could not be read";
         return { state: "unknown", detail };
       }
-      next = lastReopenable(all, rows, known);
+      next = lastReopenable(all, whereabouts(), known);
     }
-    return next ? run(next.entry) : null;
-  }, [known, readClosed, rows, run]);
+    return next ? run(next, startedByPerson) : null;
+  }, [known, readClosed, whereabouts, run]);
 
   return { recentlyClosed, reopenClosed: run, reopenLastClosed };
 }

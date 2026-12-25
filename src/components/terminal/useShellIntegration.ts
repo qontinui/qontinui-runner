@@ -163,7 +163,7 @@ export interface ResumeSessionOptions {
    * `skipped-unknown`, and failures are left to the caller's summary.
    */
   interactive?: boolean;
-  /** From a bulk caller, whose click is long past at this row (`spawnSource.ts`). */
+  /** From a caller whose click is long past by now (`spawnSource.ts`). */
   startedByPerson?: boolean | null;
 }
 

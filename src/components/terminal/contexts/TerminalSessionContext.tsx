@@ -864,6 +864,7 @@ const PageSessionScope = memo(function PageSessionScope({
     desktopNotify: desktopNotifyFlag,
     onRefreshSessions: refreshSessions,
     onResumeSession: shellIntegration.handleResumeSession,
+    onResumeTarget: shellIntegration.resumeClick,
     onSelectSession: (sessionId: string) => {
       selectedSessionSetterRef.current(sessionId);
       rightPanelModeSetterRef.current("transcript" as never);
