@@ -52,6 +52,9 @@ pub(crate) struct CloseNowReply {
     pub custody: Option<&'static str>,
     /// What the attempt to close came to, when there was one.
     pub wind_down_outcome: Option<&'static str>,
+    /// The processes of its Claude Code that still run although the tab is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<u32>,
 }
 
 impl CloseNowReply {
@@ -69,6 +72,7 @@ impl CloseNowReply {
             claude_session_id: None,
             custody: None,
             wind_down_outcome: None,
+            processes: Vec::new(),
         }
     }
 
@@ -119,17 +123,22 @@ impl CloseNowReply {
                 Ending::Failed { stuck: true } => "exit_stuck",
                 Ending::Failed { stuck: false } => "not_attempted",
             }),
+            processes: Vec::new(),
         }
     }
 
     /// What came of a person's order.
     fn of_an_order(terminal_id: &str, came: anyway::Reply) -> Self {
         use CloseNowResult::{Busy, Closed, NotACandidate, NotClosed, Skipped};
+        let mut processes = Vec::new();
         let (result, reason, wind_down_outcome) = match came.answer {
             Answer::Ended(_) => (Closed, None, Some("closed")),
             // The tab is gone, so no word for what holds a tab fits. An order from
             // the web page is answered with the same two.
-            Answer::LivesOn(_) => (NotClosed, Some("lives_on"), None),
+            Answer::LivesOn(left) => {
+                processes = left;
+                (NotClosed, Some("lives_on"), None)
+            }
             Answer::Unread(_) => (NotClosed, Some("process_unread"), None),
             Answer::StillThere(_) => (
                 NotClosed,
@@ -152,6 +161,7 @@ impl CloseNowReply {
         CloseNowReply {
             claude_session_id: came.claude_session_id,
             wind_down_outcome,
+            processes,
             ..Self::bare(terminal_id, result, reason)
         }
     }
@@ -274,6 +284,9 @@ mod tests {
             let reply = CloseNowReply::of_an_order("t", came);
             assert_eq!(reply.claude_session_id.as_deref(), Some("s"));
             assert_eq!(reply.reasons, Vec::from_iter(reply.reason));
+            // The number of the process that lives on, and nothing else ever.
+            let lives_on = reply.reason == Some("lives_on");
+            assert_eq!(reply.processes, if lives_on { vec![7] } else { vec![] });
             (reply.result, reply.reason, reply.wind_down_outcome)
         };
         use CloseNowResult::{Busy, Closed, NotACandidate, NotClosed, Skipped};
