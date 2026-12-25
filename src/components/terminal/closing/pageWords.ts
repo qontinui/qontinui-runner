@@ -50,7 +50,7 @@ export interface HeldReason {
   says: string;
   /** Who ends it, and when. A sentence. */
   endedBy: string;
-  /** Only a person can end it. */
+  /** It waits for a person: nothing else ends it. */
   needsPerson: boolean;
   /**
    * What exists only in the tab and would end with it. Null when nothing does:
@@ -137,6 +137,18 @@ const REASONS: Readonly<Record<string, HeldReason>> = {
   exit_stuck: NO_EXIT,
   coord_unreadable: {
     says: "This computer's runner has lost contact",
+    endedBy: HOURLY_JOB,
+    needsPerson: false,
+    endsWithTab: null,
+  },
+  overlord_exempt: {
+    says: "You pressed “Hands off” for it",
+    endedBy: "It stays open until you close it or press that again.",
+    needsPerson: false,
+    endsWithTab: null,
+  },
+  overlord_exemption_unreadable: {
+    says: "Whether you pressed “Hands off” for it could not be read",
     endedBy: HOURLY_JOB,
     needsPerson: false,
     endsWithTab: null,

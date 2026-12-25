@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { aHeldRow, aList, aRow, asSent, HOUR, MINUTE, NOW } from "./closing.testkit";
 import {
+  isKept,
   isLeftAlone,
   moreAbout,
   nothingHolds,
@@ -138,8 +139,10 @@ describe("each decision", () => {
 
   it("elsewhere: not a tab this computer decides about", () => {
     const row = aRow({ decision: "elsewhere", closesAt: null });
-    expect([isLeftAlone(row), nothingHolds(row)]).toEqual([true, false]);
+    expect([isLeftAlone(row), isKept(row), nothingHolds(row)]).toEqual([true, false, false]);
     expect(isLeftAlone(aHeldRow())).toBe(false);
+    const kept = { decision: "elsewhere", reasons: ["overlord_exempt"], closesAt: null };
+    expect([isLeftAlone(aRow(kept)), isKept(aRow(kept))]).toEqual([true, true]);
   });
 
   it("without a reason and without a time, nobody said that nothing holds it", () => {

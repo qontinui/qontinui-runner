@@ -132,12 +132,17 @@ export function nothingHolds(row: ClosingRow): boolean {
 }
 
 /**
- * Not a tab the runner decides about: another computer's, one that is being
- * moved to another account, one it keeps running on purpose, or one in which
- * another session runs by now.
+ * Not a tab the runner decides about: one its user keeps, another computer's,
+ * one that is being moved to another account, one it keeps running on purpose,
+ * or one in which another session runs by now.
  */
 export function isLeftAlone(row: ClosingRow): boolean {
   return row.decision === "elsewhere";
+}
+
+/** Its user pressed “Hands off” for the session. */
+export function isKept(row: ClosingRow): boolean {
+  return isLeftAlone(row) && row.reasons.includes("overlord_exempt");
 }
 
 /** What stops this computer from closing tabs by itself; null while it does. */

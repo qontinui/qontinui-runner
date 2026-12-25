@@ -96,9 +96,9 @@ impl CloseNowReply {
         };
         // Two answers that hold no tab, but say why this one did not close.
         let beside = match decision.step {
-            Step::Elsewhere => Some("elsewhere"),
+            Step::Elsewhere if reasons.is_empty() => Some("elsewhere"),
             Step::NotFinished => Some(Reason::FinishTakenBack.word()),
-            Step::Wait | Step::List | Step::Close => None,
+            Step::Elsewhere | Step::Wait | Step::List | Step::Close => None,
         };
         let words = reasons.iter().map(|reason| reason.word());
         let words: Vec<&'static str> = words.chain(beside).collect();
@@ -230,5 +230,14 @@ mod tests {
         let elsewhere = CloseNowReply::of("t", "s", &came(Step::Elsewhere, vec![], None));
         assert_eq!(elsewhere.reason, Some("elsewhere"));
         assert_eq!(elsewhere.custody, None);
+    }
+
+    #[test]
+    fn a_session_its_user_keeps_is_said_to_be_kept() {
+        let kept = came(Step::Elsewhere, vec![Reason::Exempt], None);
+        let reply = CloseNowReply::of("t", "s", &kept);
+        assert_eq!(reply.result, CloseNowResult::NotClosed);
+        assert_eq!(reply.reasons, ["overlord_exempt"]);
+        assert_eq!(reply.custody, None);
     }
 }

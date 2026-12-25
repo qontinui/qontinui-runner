@@ -110,6 +110,22 @@ describe("a line, for each decision of the runner", () => {
     expect(page.text()).toContain("Left alone by the runner and not listed: 1 finished session");
   });
 
+  it("one that its user keeps: not on a line, and said as such", async () => {
+    const kept = { decision: "elsewhere", reasons: ["overlord_exempt"], closesAt: null };
+    await openRows(aRow({ terminalId: "t2", ...kept }));
+    expect(line("t2")).toBeNull();
+    expect(page.text()).toContain(
+      "Apart from what is said below, no finished session is still open.",
+    );
+    expect(page.text()).toContain(
+      "You pressed “Hands off” for 1 finished session. " +
+        "The runner leaves it open until you close it or press that again.",
+    );
+    expect(page.text()).not.toContain("Left alone by the runner");
+    await openRows(aRow({ terminalId: "t2", ...kept }), aRow({ terminalId: "t3", ...kept }));
+    expect(page.text()).toContain("for 2 finished sessions. The runner leaves them open until");
+  });
+
   it("a finish that was taken back is not called finished", async () => {
     await openRows(aHeldRow({ reasons: ["finish_taken_back"] }));
     expect(words()).toContain("finish taken back · held since 13:30");
@@ -183,6 +199,10 @@ describe("“Close”", () => {
     [
       { result: "not_closed", closesAt: NOW + MINUTE },
       "Not closed yet: it closes by itself at 14:31.",
+    ],
+    [
+      { result: "not_closed", reasons: ["overlord_exempt"] },
+      "Not closed: you pressed “Hands off” for it.",
     ],
     [{ result: "skipped", reasons: ["starting"] }, "Not closed: the runner is still starting."],
     [{ result: "not_a_candidate", reasons: ["not_finished"] }, "Not closed: it does not read as"],

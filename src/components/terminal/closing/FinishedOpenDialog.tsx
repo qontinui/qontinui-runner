@@ -8,7 +8,13 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { sessionOrgControlAttrs } from "../sessionOrgControls";
 import { closeOrders, useCloseOrders, type CloseOrder } from "./closeOrders";
-import { isLeftAlone, whyNotByItself, type ClosingList, type ClosingRow } from "./closingList";
+import {
+  isKept,
+  isLeftAlone,
+  whyNotByItself,
+  type ClosingList,
+  type ClosingRow,
+} from "./closingList";
 import { closingList } from "./closingStore";
 import { FinishedOpenRow } from "./FinishedOpenRow";
 import { openTabs } from "./openTabs";
@@ -30,7 +36,12 @@ function howItCloses({ closing, hostname }: ClosingList, now: number): string {
 }
 
 /** What is said in place of the rows; null when they speak for themselves. */
-function inPlaceOfRows(read: ReadState<ClosingList>, shown: number, now: number): string | null {
+function inPlaceOfRows(
+  read: ReadState<ClosingList>,
+  shown: number,
+  below: number,
+  now: number,
+): string | null {
   if (read.kind === "reading") return "Reading which finished sessions are still open…";
   if (read.kind === "unread") {
     return "Which finished sessions are still open could not be read. It is tried again every half minute.";
@@ -44,12 +55,29 @@ function inPlaceOfRows(read: ReadState<ClosingList>, shown: number, now: number)
         : `last looked at its tabs at ${looked}`;
     return `${counted(finishedOpen, "finished session")} ${finishedOpen === 1 ? "is" : "are"} still open. What holds them is not known: the runner ${when}.`;
   }
-  return shown === 0 ? "No finished session is still open." : null;
+  if (shown > 0) return null;
+  return below === 0
+    ? "No finished session is still open."
+    : "Apart from what is said below, no finished session is still open.";
 }
 
-/** Tabs in the runner's list that it does not decide about. */
-function leftAlone(n: number): string {
-  return `Left alone by the runner and not listed: ${counted(n, "finished session")} of another computer, on the move to another account, or kept running on purpose.`;
+/** The tabs in the runner's list that stand on no line here, in words. */
+function notListed(alone: readonly ClosingRow[]): string[] {
+  const kept = alone.filter(isKept).length;
+  const others = alone.length - kept;
+  const them = kept === 1 ? "it" : "them";
+  return [
+    ...(kept > 0
+      ? [
+          `You pressed “Hands off” for ${counted(kept, "finished session")}. The runner leaves ${them} open until you close ${them} or press that again.`,
+        ]
+      : []),
+    ...(others > 0
+      ? [
+          `Left alone by the runner and not listed: ${counted(others, "finished session")} of another computer, on the move to another account, or kept running on purpose.`,
+        ]
+      : []),
+  ];
 }
 
 /** For a screen reader: what came of the last order. */
@@ -77,8 +105,8 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
   const list = read.kind === "read" ? read.value : null;
   const hostname = list?.hostname ?? THIS_COMPUTER;
   const tabs = list === null ? [] : openTabs(list, orders);
-  const alone = list?.rows?.filter(isLeftAlone).length ?? 0;
-  const instead = inPlaceOfRows(read, tabs.length, now);
+  const below = notListed(list?.rows?.filter(isLeftAlone) ?? []);
+  const instead = inPlaceOfRows(read, tabs.length, below.length, now);
 
   const dismiss = () => {
     closeOrders.forgetSettled();
@@ -147,10 +175,12 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
               ))}
             </ul>
           )}
-          {alone > 0 && (
-            <p className="border-t border-[#2a2d3d] px-3 py-2 text-[10px] text-[#565f89]">
-              {leftAlone(alone)}
-            </p>
+          {below.length > 0 && (
+            <div className="space-y-1 border-t border-[#2a2d3d] px-3 py-2 text-[10px] text-[#565f89]">
+              {below.map((said) => (
+                <p key={said}>{said}</p>
+              ))}
+            </div>
           )}
         </Dialog.Content>
       </Dialog.Portal>
