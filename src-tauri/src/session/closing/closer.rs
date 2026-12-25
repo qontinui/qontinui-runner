@@ -34,6 +34,15 @@ pub(super) enum Ending {
 /// End the tab. `decision` is the rule's answer about `facts`, which were read a
 /// moment ago. Anything but a close is refused.
 pub(super) async fn end(here: &Here, tab: &Tab, decision: &Decision, facts: &Facts) -> Ending {
+    // A person's order may be ending this tab, or have ended it since it was
+    // looked at.
+    let slots = crate::mcp::remote_terminal::end_slots();
+    let Some(_ending) = slots.try_acquire(&tab.id) else {
+        return Ending::Failed { stuck: false };
+    };
+    if here.manager.get(&tab.id).is_none() {
+        return Ending::Failed { stuck: false };
+    }
     let Some(token) = GuardClose::decided(decision, tab.claude_session_id(), &tab.id) else {
         return Ending::Failed { stuck: false };
     };

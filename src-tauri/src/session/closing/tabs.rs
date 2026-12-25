@@ -4,11 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use session_lifecycle::closing::Ms;
+use uuid::Uuid;
 
 use super::coord::{home, Home};
 use super::{state, Here};
 use crate::session::session_lifecycle_store::TerminalSessionRecord;
 use crate::terminal::session::TerminalSession;
+use crate::terminal::TerminalManager;
 
 /// A tab and the session that belongs to it.
 #[derive(Clone)]
@@ -88,8 +90,7 @@ pub(super) fn see(here: &Here) -> Result<Seen, String> {
             })?;
             Some(Tab {
                 home: home(here, &record),
-                mirror: here.manager.remote_identity(&id).is_some()
-                    || here.manager.remote_pane(&id).is_some(),
+                mirror: is_mirror(&here.manager, &id),
                 id,
                 session,
                 record,
@@ -102,6 +103,58 @@ pub(super) fn see(here: &Here) -> Result<Seen, String> {
         .map(|id| (id.clone(), record_of(id).cloned()))
         .collect();
     Ok(Seen { tabs, remembered })
+}
+
+/// Does the tab `id` show a session of another computer?
+pub(super) fn is_mirror(manager: &TerminalManager, id: &str) -> bool {
+    manager.remote_identity(id).is_some() || manager.remote_pane(id).is_some()
+}
+
+/// The tab with the session in it that coord keeps under `named`; several when
+/// it was opened more than once.
+pub(super) fn tabs_with(here: &Here, tabs: &[Tab], named: Uuid) -> Vec<String> {
+    let registrar = here.registrar.as_ref();
+    let registered = registrar.and_then(|r| r.task_run_id_for(&named));
+    let mut panes = here.manager.sessions_snapshot();
+    panes.retain(|(id, pane)| {
+        InTab {
+            now: tabs.iter().find(|tab| tab.id == *id).map(|tab| {
+                let row = tab.home.subject.map(|about| about.session_id);
+                (tab.claude_session_id(), row)
+            }),
+            opened_for: pane.pinned_session_id(),
+            panes_row: pane.coord_session_id(),
+        }
+        .holds(named, registered.as_deref())
+    });
+    panes.into_iter().map(|(id, _)| id).collect()
+}
+
+/// What a tab says about the session in it.
+struct InTab<'a> {
+    /// The session it belongs to now, with coord's row of it.
+    now: Option<(&'a str, Option<Uuid>)>,
+    /// The session it was opened for, and the row coord got for the tab then.
+    opened_for: &'a str,
+    panes_row: Option<Uuid>,
+}
+
+impl InTab<'_> {
+    /// Does coord's row `named` mean the session in this tab? `registered`: the
+    /// session this runner registered under that row. The row the tab was opened
+    /// with counts only while the same session is in it: another one may run
+    /// there by now.
+    fn holds(&self, named: Uuid, registered: Option<&str>) -> bool {
+        let opened_with_it = self.panes_row == Some(named);
+        match self.now {
+            Some((session, row)) => {
+                row == Some(named)
+                    || registered == Some(session)
+                    || (opened_with_it && session == self.opened_for)
+            }
+            None => opened_with_it,
+        }
+    }
 }
 
 /// A tab whose session has ended is still that session's, until somebody types
@@ -120,5 +173,29 @@ mod tests {
         assert!(still_its_tab(Some(100), Some(90)));
         assert!(!still_its_tab(Some(100), Some(101)));
         assert!(!still_its_tab(None, None));
+    }
+
+    #[test]
+    fn a_session_is_looked_for_where_it_is_now() {
+        let [first, second, other] = [1, 2, 3].map(Uuid::from_u128);
+        // Opened for one session. Another one runs there now.
+        let tab = InTab {
+            now: Some(("second", Some(second))),
+            opened_for: "first",
+            panes_row: Some(first),
+        };
+        assert!(tab.holds(second, None));
+        assert!(tab.holds(other, Some("second")));
+        assert!(!tab.holds(first, None));
+        assert!(!tab.holds(first, Some("first")));
+
+        let still = InTab {
+            now: Some(("first", None)),
+            ..tab
+        };
+        assert!(still.holds(first, None));
+        let a_shell = InTab { now: None, ..tab };
+        assert!(a_shell.holds(first, None));
+        assert!(!a_shell.holds(other, Some("first")));
     }
 }

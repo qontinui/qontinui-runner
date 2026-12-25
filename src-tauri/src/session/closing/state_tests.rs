@@ -238,6 +238,23 @@ fn a_close_is_told_and_waits_for_its_two_looks() {
 }
 
 #[test]
+fn what_a_person_ordered_is_not_a_close_of_the_closer() {
+    let mut s = finished();
+    let facts = facts(STANDING, OwnWork::Saved);
+    // The closer had decided already when the order came.
+    let (decision, _) = s.judge("s", &facts, None, true).unwrap();
+    let (whose, event) = s.ended_by_order("s", NOW).unwrap();
+    assert_eq!(Some(whose), about());
+    assert_eq!((event.phase.word(), event.action), ("gone", Some("person")));
+    let (_, events) = s.closed("s", &decision, &facts, vec![], None, NOW + 1);
+    assert_eq!(events, []);
+    // So nobody looks at it again, and nothing is said twice.
+    assert_eq!(s.memory.closes, []);
+    assert_eq!(s.ended_by_order("s", NOW + 1), None);
+    assert_eq!(s.ended_by_order("never finished", NOW), None);
+}
+
+#[test]
 fn a_tab_that_ended_some_other_way_is_told_once() {
     let mut s = held();
     let (whose, event) = s.ended("s", Ended::ByAPerson, NOW).unwrap();

@@ -1534,11 +1534,12 @@ impl TerminalManager {
     /// **`authority`** (plan `2026-10-28-one-session-lifecycle-authority`,
     /// Phase 14 / R0a): once the probe has found a live `claude`, and before any
     /// byte is typed into it, a call presenting `None` is refused
-    /// `NoCloseAuthority`, with nothing typed and nothing closed. Only the
-    /// `finished_close` arm's `wind_down_exit` mints one, from the close guard's
-    /// `Close` token (`CloseAuthority::for_finished_close`); every other caller
-    /// passes `None` and is refused on any pane holding a live `claude`. A bare
-    /// shell pane still answers
+    /// `NoCloseAuthority`, with nothing typed and nothing closed. Two callers mint
+    /// one: the `finished_close` arm's `wind_down_exit`, from the close guard's
+    /// `Close` token (`CloseAuthority::for_finished_close`), and `exit_by_order`,
+    /// from a person's order about this tab (`CloseAuthority::for_a_persons_order`).
+    /// Every other caller passes `None` and is refused on any pane holding a live
+    /// `claude`. A bare shell pane still answers
     /// `NoLiveClaude`, as before. See [`crate::terminal::close_authority`].
     ///
     /// **`exempt`** (plan
@@ -1546,9 +1547,8 @@ impl TerminalManager {
     /// the child-gate policy. A direct child of the `claude` it admits — today
     /// only a recorded stray wait loop re-proven stray at the probe — is not
     /// counted against the close. It never moves the check above, and every
-    /// caller but the wind-down `finished_close` arm passes
-    /// [`ChildExemptions::none`]. The close-time re-probe below counts nothing
-    /// and takes none.
+    /// caller but those two passes [`ChildExemptions::none`]. The close-time
+    /// re-probe below counts nothing and takes none.
     ///
     /// [`CloseAuthority`]: crate::terminal::close_authority::CloseAuthority
     /// [`ChildExemptions::none`]: crate::terminal::graceful_exit::ChildExemptions::none

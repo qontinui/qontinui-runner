@@ -1,6 +1,7 @@
 //! `POST /terminals/{id}/graceful-exit`: judge one tab now, by the same nine
 //! rows, and close it when nothing holds it. It works while closing by itself is
-//! switched off or paused, because then these requests are what closes tabs.
+//! switched off or paused, because then these requests are what closes tabs. With
+//! `{"anyway": true}` nothing is judged: a person ordered it.
 
 use std::time::Duration;
 
@@ -9,13 +10,14 @@ use session_lifecycle::closing::{Decision, Ms, Read, Reason, Step};
 use tauri::AppHandle;
 use tracing::info;
 
+use super::anyway::{self, end_by_order, Answer, Named, Order, Refusal};
 use super::closer::Ending;
 use super::pass::{close, rows_of, seen, settle, By, Came};
 use super::Here;
 use crate::session::wind_down_executor::acquire_close_pass;
 
 /// How long a request waits for the pass that is under way.
-pub(crate) const WAIT_FOR_THE_PASS: Duration = Duration::from_secs(30);
+const WAIT_FOR_THE_PASS: Duration = Duration::from_secs(30);
 
 /// What came of the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -30,7 +32,8 @@ pub(crate) enum CloseNowResult {
     NotACandidate,
     /// The runner has not started completely yet.
     Skipped,
-    /// A pass was under way all the time. Nothing was looked at.
+    /// A pass was under way all the time, or somebody else was ending the tab.
+    /// Nothing was looked at.
     Busy,
 }
 
@@ -118,6 +121,42 @@ impl CloseNowReply {
             }),
         }
     }
+
+    /// What came of a person's order.
+    fn of_an_order(terminal_id: &str, came: anyway::Reply) -> Self {
+        use CloseNowResult::{Busy, Closed, NotACandidate, NotClosed, Skipped};
+        let (result, reason, wind_down_outcome) = match came.answer {
+            Answer::Ended(_) => (Closed, None, Some("closed")),
+            Answer::LivesOn(_) => (
+                NotClosed,
+                Some(Reason::ExitStuck.word()),
+                Some("exit_stuck"),
+            ),
+            Answer::Unread(_) => (NotClosed, Some(Reason::ActivityUnreadable.word()), None),
+            Answer::StillThere(_) => (
+                NotClosed,
+                Some(Reason::ExitRefused.word()),
+                Some("not_attempted"),
+            ),
+            Answer::Refused(refusal) => {
+                let (result, reason) = match refusal {
+                    Refusal::Starting => (Skipped, Some("starting")),
+                    Refusal::RecordsUnreadable => (Skipped, Some("records_unreadable")),
+                    Refusal::NoTab => (NotACandidate, Some("no_session")),
+                    Refusal::SeveralTabs => (NotACandidate, Some("several_tabs")),
+                    Refusal::OtherComputer => (NotACandidate, Some("other_computer")),
+                    Refusal::BeingMoved => (NotACandidate, Some("elsewhere")),
+                    Refusal::UnderWay => (Busy, None),
+                };
+                (result, reason, None)
+            }
+        };
+        CloseNowReply {
+            claude_session_id: came.claude_session_id,
+            wind_down_outcome,
+            ..Self::bare(terminal_id, result, reason)
+        }
+    }
 }
 
 /// The session's own worktrees, in the words this answer has always used.
@@ -128,6 +167,13 @@ fn custody(decision: &Decision) -> Option<&'static str> {
         _ if decision.holds.since(Reason::OwnWorkUnread).is_some() => Some("unknown"),
         _ => Some("clean"),
     }
+}
+
+/// Close the tab because a person ordered it, whatever holds it.
+pub(crate) async fn close_anyway(app: &AppHandle, terminal_id: &str) -> CloseNowReply {
+    let named = Named::Tab(terminal_id.to_string());
+    let came = end_by_order(app, named, Order::Anyway).await;
+    CloseNowReply::of_an_order(terminal_id, came)
 }
 
 /// Close the tab when nothing holds it.
@@ -170,6 +216,7 @@ async fn judge_and_close(app: &AppHandle, terminal_id: &str) -> CloseNowReply {
 
 #[cfg(test)]
 mod tests {
+    use super::anyway::Way;
     use super::*;
     use session_lifecycle::closing::Holds;
 
@@ -216,6 +263,56 @@ mod tests {
         let reply = CloseNowReply::of("t", "s", &closed);
         assert_eq!(reply.result, CloseNowResult::Closed);
         assert_eq!((reply.reason, reply.custody), (None, Some("clean")));
+    }
+
+    #[test]
+    fn an_order_is_closed_only_when_claude_code_and_the_tab_are_gone() {
+        let said = |answer| {
+            let came = anyway::Reply {
+                terminal_id: Some("t".into()),
+                claude_session_id: Some("s".into()),
+                answer,
+            };
+            let reply = CloseNowReply::of_an_order("t", came);
+            assert_eq!(reply.claude_session_id.as_deref(), Some("s"));
+            assert_eq!(reply.reasons, Vec::from_iter(reply.reason));
+            (reply.result, reply.reason, reply.wind_down_outcome)
+        };
+        use CloseNowResult::{Busy, Closed, NotACandidate, NotClosed, Skipped};
+        for way in [Way::Exit, Way::Empty, Way::Killed] {
+            assert_eq!(said(Answer::Ended(way)), (Closed, None, Some("closed")));
+        }
+        assert_eq!(
+            said(Answer::LivesOn(vec![7])),
+            (NotClosed, Some("exit_stuck"), Some("exit_stuck"))
+        );
+        assert_eq!(
+            said(Answer::Unread("no table".into())),
+            (NotClosed, Some("activity_unreadable"), None)
+        );
+        assert_eq!(
+            said(Answer::StillThere(Err("still there".into()))),
+            (NotClosed, Some("exit_refused"), Some("not_attempted"))
+        );
+        for (refusal, result, reason) in [
+            (Refusal::Starting, Skipped, Some("starting")),
+            (
+                Refusal::RecordsUnreadable,
+                Skipped,
+                Some("records_unreadable"),
+            ),
+            (Refusal::NoTab, NotACandidate, Some("no_session")),
+            (Refusal::SeveralTabs, NotACandidate, Some("several_tabs")),
+            (
+                Refusal::OtherComputer,
+                NotACandidate,
+                Some("other_computer"),
+            ),
+            (Refusal::BeingMoved, NotACandidate, Some("elsewhere")),
+            (Refusal::UnderWay, Busy, None),
+        ] {
+            assert_eq!(said(Answer::Refused(refusal)), (result, reason, None));
+        }
     }
 
     #[test]

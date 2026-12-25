@@ -1543,6 +1543,16 @@ mod tests {
                 "CLOSE_REASON_WORKER_BIND_FAILED",
             ),
             (
+                "session/closing/anyway.rs",
+                "write_on_purpose",
+                "CLOSE_REASON_EXPLICIT",
+            ),
+            (
+                "session/session_lifecycle_store.rs",
+                "SessionLifecycleStore::closed_on_purpose",
+                "CLOSE_REASON_EXPLICIT",
+            ),
+            (
                 "session/session_lifecycle_store.rs",
                 "SessionLifecycleStore::open_locked",
                 "CLOSE_REASON_SUPERSEDED",

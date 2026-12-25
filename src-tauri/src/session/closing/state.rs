@@ -173,7 +173,8 @@ impl State {
         self.failed.insert(id.to_string(), (finish, failed));
     }
 
-    /// The closer ended the session at `at`. It is looked at twice more.
+    /// The closer ended the session at `at`. It is looked at twice more. Nothing
+    /// comes of it when an order was faster ([`Self::ended_by_order`]).
     pub fn closed(
         &mut self,
         id: &str,
@@ -212,6 +213,15 @@ impl State {
             None => tell::let_go(&mut kept.was_told(), now),
         };
         kept.coord.zip(event)
+    }
+
+    /// A person ordered the end of the session, and it came. Nothing is left to
+    /// decide about it, nor for a close of the closer that was under way.
+    pub fn ended_by_order(&mut self, id: &str, now: Ms) -> Option<(Subject, Event)> {
+        let said = self.ended(id, Ended::ByAPerson, now);
+        self.memory.sessions.remove(id);
+        self.drop_the_rest(id);
+        said
     }
 
     /// `tabs` are there now.

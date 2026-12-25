@@ -3464,6 +3464,39 @@ impl SessionLifecycleStore {
         outcome
     }
 
+    /// The session that ended in `terminal_id` was closed on purpose: a restart
+    /// does not bring it back. For a person's order to end a tab, whose own close
+    /// can come second: the window reports a `pty-exit` as soon as the process is
+    /// gone, and that one brings a session back. Leaves an open record alone, and
+    /// one that belongs to another terminal by now.
+    pub fn closed_on_purpose(&self, claude_session_id: &str, terminal_id: &str) {
+        let mut m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on closed_on_purpose");
+                return;
+            }
+        };
+        let changed = match m.get_mut(claude_session_id) {
+            Some(rec)
+                if rec.state == "closed"
+                    && rec.terminal_id == terminal_id
+                    && rec.close_reason.as_deref() != Some(CLOSE_REASON_EXPLICIT) =>
+            {
+                rec.close_reason = Some(CLOSE_REASON_EXPLICIT.to_string());
+                rec.clone()
+            }
+            _ => return,
+        };
+        self.persist(
+            m,
+            &[LifecycleDelta::Upsert {
+                rec: Box::new(changed.clone()),
+            }],
+        );
+        self.snapshot_change(std::iter::once(changed));
+    }
+
     /// Note that `claude_session_id` was NOT resumed because its account is
     /// unknown, and is waiting for the operator to choose one: stamps
     /// [`TerminalSessionRecord::awaiting_account_since`] (the row's current

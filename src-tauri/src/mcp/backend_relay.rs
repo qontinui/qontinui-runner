@@ -6638,6 +6638,8 @@ where
 /// attach grant (plan `2026-09-30-close-remote-sessions-from-the-local-runner`,
 /// Phase 1), or to close the terminal its create grant just spawned
 /// ([`end_under_create_grant`]). Runs in its own task (`runs_off_read_loop`).
+/// An end that the session's owner ordered on the web page needs no grant; it is
+/// [`crate::mcp::owner_end`]'s.
 ///
 /// Admission is `admit_terminal_end`: the terminal comes from the grant ROW's
 /// session, a named terminal is only compared, a missing `remote` block is
@@ -6654,6 +6656,10 @@ async fn handle_terminal_end(api_state: &Arc<ApiState>, data: &Value) -> Option<
     use crate::mcp::remote_terminal::{
         grants, now_epoch_secs, terminal_ended_frame, AdmittedEnd, EndOutcome, EndVerdict,
     };
+    let app = &api_state.app_handle;
+    if let Some(answer) = crate::mcp::owner_end::end_for_its_owner(app, data).await {
+        return Some(answer);
+    }
     let Some(tm) = api_state
         .app_handle
         .try_state::<Arc<crate::terminal::TerminalManager>>()
@@ -6850,8 +6856,8 @@ async fn end_under_create_grant(
 ///   guard-held, so it is freed on every path this leaves by, panic too.
 /// * `force: true` is the hard `tm.close`.
 /// * Otherwise it is `TerminalManager::graceful_exit`, presenting NO close
-///   authority. A relay end from another device is not the lifecycle Closer,
-///   and only the Closer will mint one (plan
+///   authority. A relay end from another device is neither the lifecycle Closer
+///   nor the order of the session's owner, and only those two mint one (plan
 ///   `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). So while a
 ///   live `claude` is in the pane, the end is refused `no_close_authority`
 ///   before a byte is typed (`refused`, with that reason, on the wire). A bare
@@ -9695,9 +9701,13 @@ mod remote_admission_tests {
                 .expect("char boundary")
         };
         let end = body("async fn handle_terminal_end(");
+        let owner = end
+            .find("owner_end::end_for_its_owner(app, data)")
+            .expect("the owner's end needs no grant");
         let branch = end
             .find("if carries_create_grant(data) {")
             .expect("handle_terminal_end must branch on the block kind");
+        assert!(owner < branch, "the owner's end comes before every grant");
         let arm = end
             .find("end_under_create_grant(tm, data, force)")
             .expect("the create branch must run the create arm");
@@ -12702,5 +12712,30 @@ mod resolve_local_terminal_tests {
             end("j-unknown").expect("admitted"),
             AdmittedEnd::NotLocal { .. }
         ));
+
+        // The same end without a grant, naming the pane and its session. With the
+        // stamp of the session's owner it never comes here; without it, it is
+        // refused.
+        let without_a_grant = serde_json::json!({
+            "type": "terminal_end",
+            "request_id": "end-2",
+            "force": true,
+            "session_id": claude_row.to_string(),
+            "terminal_id": "pane-b4dd",
+        });
+        let refused = admit_relay_terminal_end(
+            &grants,
+            || AcceptRemoteAttach::Tenant,
+            &without_a_grant,
+            NOW,
+            &tm,
+            Some(&registrar),
+            Some(&store),
+        )
+        .err()
+        .expect("refused");
+        assert_eq!(refused["code"], "operator_stamp_required");
+        assert_eq!(pane.kills(), 0);
+        assert!(tm.get("pane-b4dd").is_some());
     }
 }

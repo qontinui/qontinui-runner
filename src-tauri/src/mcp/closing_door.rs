@@ -5,7 +5,9 @@
 //!   holds each of them, and whether this computer closes them by itself.
 //! - `POST /terminals/{id}/graceful-exit`: judge one tab now and close it when
 //!   nothing holds it. The same nine rows as on the closer's own pass; it
-//!   changes when a tab is judged, never whether it qualifies.
+//!   changes when a tab is judged, never whether it qualifies. With
+//!   `{"anyway": true}` it is a person's order: the tab ends, whatever holds it
+//!   ([`crate::session::closing::anyway`]).
 //! - `POST /sessions/closing/unpause`: closing by itself goes on after a close
 //!   that ended something, once a finding names the cause.
 //! - `GET /sessions/{id}/finish-check`: what a session still has open, and what
@@ -16,6 +18,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -27,9 +30,7 @@ use uuid::Uuid;
 
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
 use crate::session::closing::finish_check::{check, FinishCheck, NotChecked};
-use crate::session::closing::on_request::{
-    close_now, CloseNowReply, CloseNowResult, WAIT_FOR_THE_PASS,
-};
+use crate::session::closing::on_request::{close_anyway, close_now, CloseNowReply, CloseNowResult};
 use crate::session::closing::{overview, pause, view::Overview};
 use crate::terminal::TerminalManager;
 
@@ -90,13 +91,34 @@ fn finding_of(body: &Unpause) -> Option<Uuid> {
     Uuid::parse_str(body.finding_id.as_deref()?.trim()).ok()
 }
 
-/// `POST /terminals/{id}/graceful-exit`: `200` with what came of it, `404` for
-/// a tab this runner does not have, `409` when another pass was under way all
-/// the time, so that nothing was judged.
+/// What is asked about a tab. Nothing said: judge it.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct CloseTab {
+    /// A person's order to end it, whatever holds it.
+    anyway: bool,
+}
+
+/// A body that cannot be read is refused: it may have been an order, and judging
+/// the tab instead would answer something nobody asked.
+#[allow(clippy::result_large_err)] // as in `has_tab`
+fn asked(body: &[u8]) -> Result<CloseTab, HandlerError> {
+    if body.trim_ascii().is_empty() {
+        return Ok(CloseTab::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("unreadable body: {e}")))
+}
+
+/// `POST /terminals/{id}/graceful-exit`, with no body, `{}` or `{"anyway": true}`:
+/// `200` with what came of it, `404` for a tab this runner does not have, `409`
+/// when another close stood in the way, so that nothing was done.
 async fn close_tab(
     State(state): State<Arc<ApiState>>,
     Path(terminal_id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<ApiResponse<CloseNowReply>>, HandlerError> {
+    let CloseTab { anyway } = asked(&body)?;
     let manager = state
         .app_handle
         .try_state::<Arc<TerminalManager>>()
@@ -105,14 +127,19 @@ async fn close_tab(
     // In a task of its own: a caller that hangs up drops this future, and a
     // close given up after `/exit` was typed would be recorded nowhere.
     let app = state.app_handle.clone();
-    let reply = tauri::async_runtime::spawn(async move { close_now(&app, &terminal_id).await })
-        .await
-        .map_err(|e| {
-            refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the close failed: {e}"),
-            )
-        })?;
+    let closing = async move {
+        if anyway {
+            close_anyway(&app, &terminal_id).await
+        } else {
+            close_now(&app, &terminal_id).await
+        }
+    };
+    let reply = tauri::async_runtime::spawn(closing).await.map_err(|e| {
+        refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the close failed: {e}"),
+        )
+    })?;
     answer(reply)
 }
 
@@ -138,11 +165,7 @@ fn answer(reply: CloseNowReply) -> Result<Json<ApiResponse<CloseNowReply>>, Hand
     if reply.result == CloseNowResult::Busy {
         return Err(refuse(
             StatusCode::CONFLICT,
-            format!(
-                "another pass over the finished sessions was under way for {} s; nothing was \
-                 judged",
-                WAIT_FOR_THE_PASS.as_secs()
-            ),
+            "another close is under way on this runner; nothing was judged and nothing was closed",
         ));
     }
     Ok(Json(ApiResponse::success(reply)))
@@ -173,6 +196,32 @@ mod tests {
         let tab = crate::terminal::session::tests::make_test_session_with_id("t1");
         manager.insert_for_test("t1", Arc::new(tab));
         assert!(has_tab(Some(&manager), "t1").is_ok());
+    }
+
+    #[test]
+    fn only_a_body_that_says_so_is_an_order() {
+        let anyway = |body: &str| asked(body.as_bytes()).ok().map(|asked| asked.anyway);
+        for judge in [
+            "",
+            " \n",
+            "{}",
+            r#"{"anyway": false}"#,
+            r#"{"anyone": true}"#,
+        ] {
+            assert_eq!(anyway(judge), Some(false), "{judge:?}");
+        }
+        assert_eq!(anyway(r#"{"anyway": true}"#), Some(true));
+        for neither in [
+            "{",
+            "null",
+            "true",
+            r#"{"anyway": "true"}"#,
+            r#"{"anyway": 1}"#,
+        ] {
+            assert_eq!(anyway(neither), None, "{neither:?}");
+        }
+        let (status, _) = asked(b"{").unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

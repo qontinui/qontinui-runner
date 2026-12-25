@@ -123,6 +123,7 @@ pub mod orchestration_report;
 pub mod orchestration_run_api;
 pub mod origin_guard; // Host gate + browser-origin classification + per-class route allowlists for the loopback API (plan 2026-09-17-runner-loopback-api-accepts-any-origin)
 pub mod otel_status;
+pub mod owner_end; // `terminal_end` that the owner of a session ordered on the web page (plan 2026-12-23-finished-sessions-close-themselves)
 pub mod pg_guard;
 pub mod physical_device;
 pub mod physical_device_api;

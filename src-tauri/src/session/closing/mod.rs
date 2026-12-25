@@ -12,10 +12,13 @@
 //! Most of what would hold a tab is met before: a session that reports finished
 //! is told at once what of its own is still open ([`finish_check`]).
 //!
+//! A person can end any tab ([`anyway`]). The rule is not asked then.
+//!
 //! The rule itself is not here: it is pure and lives in the kernel crate. This
 //! module reads, acts and tells.
 
 mod activity;
+pub(crate) mod anyway;
 mod as_it_was;
 mod audit;
 mod beside;

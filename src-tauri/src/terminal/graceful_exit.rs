@@ -2192,8 +2192,8 @@ impl PartialEq for AdmissionCounter {
 impl Eq for AdmissionCounter {}
 
 /// The child-gate policy a graceful-exit caller presents. [`Self::none`] is
-/// every child counted, which is what every caller but the wind-down
-/// `finished_close` arm passes.
+/// every child counted, which is what every caller passes but the two that may
+/// type into a live `claude`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChildExemptions(Vec<ChildExemption>);
 
@@ -2390,8 +2390,9 @@ pub enum GracefulExitOutcome {
     /// [`CloseAuthority`]. Nothing was typed and nothing was closed (plan
     /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a).
     ///
-    /// Every caller that finds a live `claude` gets this answer except the
-    /// `finished_close` arm acting on a guard `Close`, the one production minter.
+    /// Every caller that finds a live `claude` gets this answer except the two
+    /// production minters: the `finished_close` arm acting on a guard `Close`, and
+    /// a person's order about the tab.
     NoCloseAuthority {
         /// The `claude` pids the probe found.
         claude_pids: Vec<u32>,
