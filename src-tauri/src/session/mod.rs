@@ -62,6 +62,7 @@ pub mod classify_finished; // `classify_child` ARMED for the finished_close arm:
 pub mod claude_activity; // The ACTIVITY axis of a live `claude` (working/idle/stale/unknown) — report-only, rendered as /restart-readiness live_claude.by_activity (plan 2026-09-29-quiet-is-measured-by-session-existence-and-machine-wide-so-a-24x7-box-never-gets-one, Phase 6)
 pub mod claude_hook;
 pub mod claude_session_registry;
+pub mod closed_sessions; // The closed sessions of the Session Manager's Recently closed list, in a file of their own (plan 2026-12-23-finished-sessions-close-themselves, D6)
 pub mod closeout_spool; // Producer for the two closeout outbox kinds — the loopback coord-write forwarders spool here when coord is UNREACHABLE (plan 2026-08-28-closeout-has-no-durable-store-when-the-runner-is-offline, Phase 3)
 pub mod closing; // Finished sessions close themselves: which finish stands, what still lives in the tab, the typed /exit, the list of those still open (plan 2026-12-23-finished-sessions-close-themselves)
 pub mod continuation_finish_relay; // Relays a gate continuation's own work_completed/work_abandoned onto session_status finished, on its own ticker (plan 2026-10-28-finished-gate-continuations-never-free-a-slot-so-the-box-deadlocks-at-the-continuation-cap, Phase 2)

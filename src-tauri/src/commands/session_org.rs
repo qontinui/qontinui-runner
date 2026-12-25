@@ -20,7 +20,8 @@ use crate::session::session_org_store::{
 };
 
 /// The whole organization, or `status: "unknown"` with the reason and where
-/// an unreadable file was preserved.
+/// an unreadable file was preserved. `closed`: how many of the closed sessions
+/// it carries, the newest first; without it as many as every change event does.
 ///
 /// `async` + blocking pool: the store lock is held across an apply's file
 /// write, so even this read must not wait for it on the main thread. Never
@@ -29,9 +30,10 @@ use crate::session::session_org_store::{
 #[tauri::command]
 pub async fn session_org_get(
     store: tauri::State<'_, Arc<SessionOrgStore>>,
+    closed: Option<usize>,
 ) -> Result<SessionOrgSnapshot, String> {
     let store = Arc::clone(store.inner());
-    Ok(spawn_blocking_tracked(move || store.snapshot())
+    Ok(spawn_blocking_tracked(move || store.snapshot(closed))
         .await
         .unwrap_or_else(|e| SessionOrgSnapshot {
             status: SessionOrgStatus::Unknown,

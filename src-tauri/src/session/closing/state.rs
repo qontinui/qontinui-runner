@@ -36,6 +36,10 @@ pub(super) struct State {
     pub last_pass: Option<Ms>,
     /// Could coord be read on the last pass?
     pub coord_readable: Option<bool>,
+    /// The closes about which the list of closed sessions was told all that the
+    /// runner knows: by Claude session id, with the time of the close. As long as
+    /// the runner has a record of the session.
+    pub told_the_list: HashMap<String, Ms>,
 }
 
 /// What a look at a session's finish asks for.

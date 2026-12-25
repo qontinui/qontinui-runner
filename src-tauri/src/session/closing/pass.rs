@@ -17,12 +17,15 @@ use super::coord::{self, SessionRow};
 use super::events::{self, Message};
 use super::facts::{Look, Round};
 use super::memory::Kept;
+use super::recently_closed::Gone;
 use super::standing::Mark;
 use super::state::{self, ToRecord};
 use super::tabs::{is_open, see, Seen, Tab};
 use super::view::{Row, Whose};
 use super::{audit, ci, finish_check, recently_closed, remind, trees, Here};
+use crate::session::closed_sessions::ClosedBy;
 use crate::session::session_lifecycle_store::{TerminalSessionRecord, CLOSE_REASON_EXPLICIT};
+use crate::session::shutdown_marker::{boot_classification, BootClassification};
 
 /// How many tabs are looked at side by side.
 const AT_ONCE: usize = 4;
@@ -39,6 +42,7 @@ pub(super) async fn over_all_tabs(here: &Here) -> Vec<String> {
     settle(here, &seen.tabs, &rows).await;
     finish_check::take_refused_reports(here, &seen.tabs, &rows).await;
     say_what_ended(here, &seen).await;
+    recently_closed::fill_up(here, &seen).await;
     let tried = decide_and_close(here, seen.tabs, rows).await;
     audit::look_again(here);
     state::with(|s| s.last_pass = Some(super::now()));
@@ -142,22 +146,18 @@ async fn write_records(here: &Here, changes: Vec<(Tab, ToRecord)>) {
 /// Tell coord which remembered sessions ended some other way, and forget those
 /// about which nothing is left to do.
 async fn say_what_ended(here: &Here, seen: &Seen) {
-    let now = super::now();
+    let (now, last_stop) = (super::now(), last_stop());
     let mut messages = Vec::new();
-    let mut by_a_restart = Vec::new();
     let has_a_tab = |id: &str| seen.tabs.iter().any(|tab| tab.claude_session_id() == id);
     state::with(|s| {
         for (id, record) in &seen.remembered {
             let Some(record) = record.as_ref().filter(|record| !is_open(record)) else {
                 continue;
             };
-            let how = how_it_ended(record, s.has_seen(&record.terminal_id));
+            let how = how_it_ended(record, s.has_seen(&record.terminal_id), last_stop);
             let Some((about, event)) = s.ended(id, how, now) else {
                 continue;
             };
-            if how == Ended::ByARestart {
-                by_a_restart.push(record.clone());
-            }
             messages.push(Message {
                 about: Some(about),
                 event,
@@ -175,15 +175,31 @@ async fn say_what_ended(here: &Here, seen: &Seen) {
     trees::retain(has_a_tab);
     ci::READINGS.retain(has_a_tab);
     events::send(here, messages).await;
-    for record in by_a_restart {
-        recently_closed::ended_by_a_restart(here, &record).await;
-    }
 }
 
-fn how_it_ended(record: &TerminalSessionRecord, had_its_tab: bool) -> Ended {
+/// When the runner before this one began to stop. `None`: nobody knows.
+pub(super) fn last_stop() -> Option<Ms> {
+    boot_classification().map(stop_before)
+}
+
+/// A runner that crashed closed nothing while it went down, so whatever is
+/// closed since this one began was ended by the crash.
+fn stop_before(boot: BootClassification) -> Ms {
+    let in_order = boot.prior_marker_at.filter(|_| !boot.crash_recovery);
+    in_order.unwrap_or(boot.booted_at_ms)
+}
+
+/// `had_its_tab`: this process had it. What was closed before the last stop did
+/// not end with it.
+pub(super) fn how_it_ended(
+    record: &TerminalSessionRecord,
+    had_its_tab: bool,
+    last_stop: Option<Ms>,
+) -> Ended {
+    let ended_before = |stop| record.closed_at.is_some_and(|closed| closed < stop);
     if record.close_reason.as_deref() == Some(CLOSE_REASON_EXPLICIT) {
         Ended::ByAPerson
-    } else if had_its_tab {
+    } else if had_its_tab || last_stop.is_some_and(ended_before) {
         Ended::Exited
     } else {
         Ended::ByARestart
@@ -358,6 +374,17 @@ pub(super) enum By {
     ARequest,
 }
 
+/// How the list of closed sessions says that this one ended. `None`: something
+/// of it is still there.
+fn closed_by(ending: Ending, by: By) -> Option<ClosedBy> {
+    match (ending, by) {
+        (Ending::Closed, By::TheRunner) => Some(ClosedBy::Runner),
+        (Ending::Closed, By::ARequest) => Some(ClosedBy::Person),
+        (Ending::Removed, _) => Some(ClosedBy::Exited),
+        (Ending::Emptied | Ending::Failed { .. }, _) => None,
+    }
+}
+
 /// What came of closing one tab.
 pub(super) struct Came {
     /// `None` when its finish was gone before it was looked at.
@@ -442,8 +469,14 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
     });
     events::send(here, messages.collect()).await;
     save().await;
-    if ending == Ending::Closed {
-        recently_closed::finished(here, &tab.record).await;
+    if let Some(by) = closed_by(ending, by) {
+        let record = tab.record.clone();
+        let gone = vec![Gone {
+            record,
+            by: Some(by),
+            at: now,
+        }];
+        recently_closed::add(here, gone).await;
     }
     Came {
         decision: Some(decision),
@@ -466,12 +499,42 @@ mod tests {
         let mut record: TerminalSessionRecord = serde_json::from_value(serde_json::json!({
             "claudeSessionId": "s", "configDir": "", "workingDir": "", "pageId": "p",
             "zoneIndex": 0, "terminalId": "t", "openedAt": 1, "lastSeenAt": 1,
-            "state": "closed", "closeReason": "no-terminal",
+            "state": "closed", "closeReason": "no-terminal", "closedAt": 50,
         }))
         .unwrap();
-        assert_eq!(how_it_ended(&record, false), Ended::ByARestart);
-        assert_eq!(how_it_ended(&record, true), Ended::Exited);
+        assert_eq!(how_it_ended(&record, false, Some(50)), Ended::ByARestart);
+        assert_eq!(how_it_ended(&record, false, None), Ended::ByARestart);
+        // It had ended before the runner was stopped.
+        assert_eq!(how_it_ended(&record, false, Some(51)), Ended::Exited);
+        assert_eq!(how_it_ended(&record, true, Some(50)), Ended::Exited);
         record.close_reason = Some(CLOSE_REASON_EXPLICIT.into());
-        assert_eq!(how_it_ended(&record, true), Ended::ByAPerson);
+        assert_eq!(how_it_ended(&record, true, Some(50)), Ended::ByAPerson);
+        assert_eq!(how_it_ended(&record, false, Some(50)), Ended::ByAPerson);
+    }
+
+    #[test]
+    fn a_stop_in_order_began_before_this_process_and_a_crash_is_seen_by_it() {
+        let boot = |crash_recovery, prior_marker_at| BootClassification {
+            crash_recovery,
+            prior_marker_at,
+            booted_at_ms: 90,
+            teardown_complete: false,
+        };
+        assert_eq!(stop_before(boot(false, Some(60))), 60);
+        // There the marker holds when the runner began that crashed.
+        assert_eq!(stop_before(boot(true, Some(10))), 90);
+        assert_eq!(stop_before(boot(true, None)), 90);
+    }
+
+    #[test]
+    fn a_tab_is_listed_with_who_ended_it() {
+        for by in [By::TheRunner, By::ARequest] {
+            assert_eq!(closed_by(Ending::Removed, by), Some(ClosedBy::Exited));
+            assert_eq!(closed_by(Ending::Emptied, by), None);
+            assert_eq!(closed_by(Ending::Failed { stuck: true }, by), None);
+        }
+        let closed = |by| closed_by(Ending::Closed, by);
+        assert_eq!(closed(By::TheRunner), Some(ClosedBy::Runner));
+        assert_eq!(closed(By::ARequest), Some(ClosedBy::Person));
     }
 }
