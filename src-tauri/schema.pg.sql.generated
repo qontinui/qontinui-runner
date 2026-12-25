@@ -1200,6 +1200,8 @@ CREATE TABLE agent.work_artifacts (
     difficulty_signals jsonb,
     spec_ref text,
     search_tsv tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, ((COALESCE(title, ''::text) || ' '::text) || COALESCE(body, ''::text)))) STORED,
+    tenant_id uuid,
+    tenant_source text DEFAULT 'unknown'::text NOT NULL,
     CONSTRAINT ck_work_artifacts_captured_by CHECK ((captured_by = ANY (ARRAY['runner_scan'::text, 'agent'::text, 'operator'::text]))),
     CONSTRAINT ck_work_artifacts_difficulty CHECK ((difficulty = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text]))),
     CONSTRAINT ck_work_artifacts_difficulty_conceptual CHECK ((difficulty_conceptual = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text]))),
@@ -1215,7 +1217,8 @@ CASE kind
     WHEN 'test_case'::text THEN ((spec_ref IS NOT NULL) AND (spec_ref ~ '^TC-[0-9]{4,}$'::text))
     WHEN 'doc_correction'::text THEN ((spec_ref IS NOT NULL) AND (spec_ref ~ '^DOC-[0-9]{4,}$'::text))
     ELSE (spec_ref IS NULL)
-END)
+END),
+    CONSTRAINT ck_work_artifacts_tenant_source CHECK ((tenant_source = ANY (ARRAY['declared'::text, 'derived_repo'::text, 'derived_sole_binding'::text, 'ambiguous'::text, 'unknown'::text])))
 );
 
 
@@ -32135,6 +32138,13 @@ CREATE INDEX ix_work_artifacts_search_tsv ON agent.work_artifacts USING gin (sea
 --
 
 CREATE INDEX ix_work_artifacts_slug_trgm ON agent.work_artifacts USING gin (slug public.gin_trgm_ops);
+
+
+--
+-- Name: ix_work_artifacts_tenant_id; Type: INDEX; Schema: agent; Owner: -
+--
+
+CREATE INDEX ix_work_artifacts_tenant_id ON agent.work_artifacts USING btree (tenant_id);
 
 
 --
