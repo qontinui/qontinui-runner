@@ -2,7 +2,8 @@ use super::*;
 use crate::session::in_flight::is_in_flight;
 use crate::session::session_lifecycle_store::{test_open_record, ORIGIN_AUTHORITATIVE};
 use crate::terminal::session::tests::{
-    bare_shell_pane, live_claude_pane, live_claude_pane_with_child, npm_claude_pane, ScriptedPane,
+    bare_shell_pane, live_claude_pane, live_claude_pane_with_child, npm_claude_pane,
+    shell_pane_with, ScriptedPane,
 };
 use crate::terminal::types::RemoteTabIdentity;
 
@@ -156,8 +157,9 @@ async fn a_tab_without_claude_code_is_taken_away() {
     let the_process_is_gone = bare_shell_pane();
     the_process_is_gone.session.set_alive_for_test(false);
     for (pane, order) in [
-        (bare_shell_pane(), Order::Exit),
+        (shell_pane_with(&[]), Order::Exit),
         (bare_shell_pane(), Order::Anyway),
+        (shell_pane_with(&[(77, "cargo")]), Order::Anyway),
         (the_process_is_gone, Order::Exit),
     ] {
         let tab = OneTab::with(pane);
@@ -166,6 +168,22 @@ async fn a_tab_without_claude_code_is_taken_away() {
         assert!(!tab.is_there());
         assert_eq!(tab.closed_for(), on_purpose());
     }
+}
+
+/// Whoever only wanted the session to end keeps the build that runs in its shell.
+#[tokio::test(start_paused = true)]
+async fn without_anyway_a_tab_in_which_something_else_runs_stays() {
+    let tab = OneTab::with(shell_pane_with(&[(77, "cargo")]));
+    let answer = tab.order(Order::Exit).await;
+    let why = "cargo still runs in its shell".to_string();
+    assert_eq!(answer, Answer::StillThere(Err(why)));
+    assert!(tab.was_left_alone());
+
+    // What runs there cannot be read.
+    let tab = OneTab::with(bare_shell_pane());
+    let answer = tab.order(Order::Exit).await;
+    assert!(matches!(answer, Answer::StillThere(Err(_))), "{answer:?}");
+    assert!(tab.was_left_alone());
 }
 
 /// Windows still knows under which shell it was started.

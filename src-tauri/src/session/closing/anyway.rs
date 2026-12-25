@@ -322,10 +322,17 @@ async fn end_the_tab(
         Ok(GracefulExitOutcome::CloseOutcomeUnknown { .. }) if manager.get(id).is_none() => {
             Answer::Ended(Way::Exit)
         }
-        Ok(GracefulExitOutcome::NoLiveClaude) => match take_away(manager, id).await {
-            Ok(()) => Answer::Ended(Way::Empty),
-            Err(why) => Answer::StillThere(Err(why)),
-        },
+        Ok(GracefulExitOutcome::NoLiveClaude) => {
+            if order == Order::Exit {
+                if let Err(why) = holds_nothing_else(pane).await {
+                    return Answer::StillThere(Err(why));
+                }
+            }
+            match take_away(manager, id).await {
+                Ok(()) => Answer::Ended(Way::Empty),
+                Err(why) => Answer::StillThere(Err(why)),
+            }
+        }
         // Somebody else took it away meanwhile.
         Err(_) if order == Order::Exit && manager.get(id).is_none() => {
             Answer::Refused(Refusal::NoTab)
@@ -335,6 +342,21 @@ async fn end_the_tab(
             info!(tab = %id, ?typed, "closing: /exit did not end it, so it goes by its X");
             end_by_its_x(manager, id, pane.child_pid()).await
         }
+    }
+}
+
+/// Claude Code has left this tab. Is its shell empty, too? An error says what still
+/// runs in it, or why nobody can tell.
+async fn holds_nothing_else(pane: &TerminalSession) -> Result<(), String> {
+    let Some(root) = pane.child_pid() else {
+        return Err("what runs in its shell cannot be read".into());
+    };
+    match pane_holds(root).await? {
+        PaneHolds::NoClaude { program: None } => Ok(()),
+        PaneHolds::NoClaude {
+            program: Some(program),
+        } => Err(format!("{program} still runs in its shell")),
+        PaneHolds::Claude(_) => Err("Claude Code runs in it again".into()),
     }
 }
 
