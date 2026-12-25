@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 // Unit tests for ci-cargo-audit-gate.mjs. All I/O is injected (git, cargo
-// audit, the clock), so no test touches git, the network or the advisory DB.
+// audit, the clock), so no test touches the network or the advisory DB. One
+// test spawns the real CLI, which asks git for a revision that does not exist.
 //
 // Run with:
 //   node --test scripts/__tests__/ci-cargo-audit-gate.test.mjs
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   AUDIT_CONFIG,
@@ -34,6 +37,7 @@ import {
 import * as pnpmGate from "../ci-pnpm-audit-gate.mjs";
 import { resolveBase } from "../lib/ci-audit-base.mjs";
 
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "ci-cargo-audit-gate.mjs");
 const NOW = new Date("2026-12-16T12:00:00Z");
 const DAY = 24 * 60 * 60 * 1000;
 /** The YYYY-MM-DD `n` days before NOW. */
@@ -386,6 +390,8 @@ test("D5: a filtered report, a count mismatch, or an exit code that contradicts 
   const cases = [
     answer(report({ over: { settings: { ignore: IGNORES, target_os: ["linux"], target_arch: [], severity: null } } })),
     answer(report({ over: { settings: { ignore: IGNORES, target_os: [], target_arch: [], severity: "critical" } } })),
+    answer(report({ over: { settings: { ignore: IGNORES, target_os: [], target_arch: ["x86_64"], severity: null } } })),
+    answer(report({ over: { vulnerabilities: { found: true, count: 1, list: [] } } })),
     answer(report({ deps: 2 })),
     answer(report({ over: { database: { "advisory-count": 0, "last-commit": DB } } })),
     answer(report({ over: { warnings: null } })),
@@ -507,6 +513,28 @@ test("makeCargoAudit: every run's cwd is the scratch dir (never the repo), both 
     assert.equal(seen[0].args[seen[0].args.indexOf("--db") + 1], seen[1].args[seen[1].args.indexOf("--db") + 1]);
     assert.deepEqual(seen.map((s) => s.lock), [LOCK_A, LOCK_B]);
     assert.ok(seen.every((s) => s.timeout > 0));
+    runner.dispose();
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("makeCargoAudit: a fetching run starts from no DB (a retry never builds on a half-cloned one), a --no-fetch run keeps it", () => {
+  const temp = mkdtempSync(join(tmpdir(), "cargo-audit-gate-test-"));
+  try {
+    const dbAtStart = [];
+    const spawn = (cmd, args) => {
+      if (cmd === "git") return { status: 0, stdout: `${DB}\n` };
+      const db = args[args.indexOf("--db") + 1];
+      dbAtStart.push(existsSync(db));
+      mkdirSync(db, { recursive: true });
+      return { status: 0, stdout: "{}", stderr: "" };
+    };
+    const runner = makeCargoAudit(IGNORES, spawn, { RUNNER_TEMP: temp });
+    runner.audit({ lock: LOCK_A, fetch: true });
+    runner.audit({ lock: LOCK_A, fetch: true });
+    runner.audit({ lock: LOCK_B, fetch: false });
+    assert.deepEqual(dbAtStart, [false, false, true]);
     runner.dispose();
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -635,8 +663,47 @@ test("main: a step summary is written for a verdict and for no verdict", () => {
     const code = main(["--base", "no-such-rev"], { spawn: repoSpawn([]), env: { RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY: summary }, write: () => {} });
     assert.equal(code, EXIT.usage);
     assert.match(readFileSync(summary, "utf8"), /### cargo audit gate[\s\S]*no verdict \(exit 2\)/);
+
+    // --base P: HEAD's lock equals P's, and its one advisory is inside the grace at NOW.
+    const verdict = join(temp, "verdict.md");
+    const passed = main(["--base", P, ...IGNORES.flatMap((id) => ["--ignore", id])], {
+      spawn: repoSpawn([]),
+      now: NOW,
+      env: { RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY: verdict },
+      write: () => {},
+    });
+    assert.equal(passed, EXIT.pass);
+    assert.match(readFileSync(verdict, "utf8"), /### cargo audit gate[\s\S]*PASS: neither arm fired/);
   } finally {
     rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("the CLI itself, run through a linked directory, runs main() and exits with its code (no silent exit 0)", () => {
+  const root = mkdtempSync(join(tmpdir(), "cargo-audit-gate-link-"));
+  const link = join(root, "linked");
+  try {
+    // A copy, not the repo's own scripts/, so cleanup can never reach the checkout through the link.
+    const real = join(root, "real");
+    mkdirSync(join(real, "lib"), { recursive: true });
+    copyFileSync(SCRIPT, join(real, "ci-cargo-audit-gate.mjs"));
+    copyFileSync(join(dirname(SCRIPT), "lib", "ci-audit-base.mjs"), join(real, "lib", "ci-audit-base.mjs"));
+    symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
+    const work = join(root, "work");
+    mkdirSync(work);
+    // Only what node and git need to start: no GITHUB_* or GIT_* reaches the child.
+    const { PATH, SystemRoot } = process.env;
+    const env = { PATH, RUNNER_TEMP: root, ...(SystemRoot ? { SystemRoot } : {}) };
+    const r = spawnSync(process.execPath, [join(link, "ci-cargo-audit-gate.mjs"), "--base", "no-such-rev"], { cwd: work, env, encoding: "utf8" });
+    assert.equal(r.status, EXIT.usage, r.stdout + r.stderr);
+    assert.match(r.stdout, /no-such-rev does not resolve/);
+  } finally {
+    try {
+      unlinkSync(link);
+    } catch {
+      // Not created.
+    }
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

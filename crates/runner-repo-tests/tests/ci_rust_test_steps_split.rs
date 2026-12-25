@@ -2709,7 +2709,7 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
         "`{GATE}` must carry only `name`, `if`, `env` and `run` (a `shell:` or \
          `continue-on-error` changes what its status means)"
     );
-    // The npm half of the job runs even when `cargo audit` above it is red,
+    // The npm half of the job runs even when the cargo audit gate is red,
     // so a Rust advisory can never skip the npm verdict; `!cancelled()` and
     // nothing looser, so the steps still stop on a cancel; and only after
     // this job's own checkout succeeded, so the gate never judges a tree the
@@ -2722,7 +2722,7 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
                 .get("if")
                 .and_then(|v| v.as_str()),
             Some(NPM_HALF_IF),
-            "`{name}` must carry exactly `if: {NPM_HALF_IF}`, so a red `cargo audit` \
+            "`{name}` must carry exactly `if: {NPM_HALF_IF}`, so a red cargo audit gate \
              does not skip the npm verdict and a failed checkout does"
         );
     }
