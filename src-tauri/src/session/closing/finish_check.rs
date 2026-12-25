@@ -229,7 +229,7 @@ async fn look(here: &Here, tab: &Tab, until: Instant) -> Option<Seen> {
         rows.ok().and_then(|mut rows| rows.remove(id))
     };
     let at_work = async {
-        let round = Round::take(here, from_ref(tab), HashMap::new(), false, false).await?;
+        let round = Round::take(here, from_ref(tab), HashMap::new(), false, None).await?;
         Some(round.at_work(tab).await)
     };
     let pull_requests = ci::READINGS.ask_now(id, now, left, ci::read(id, tab.home.scope));
@@ -316,7 +316,7 @@ pub(super) async fn take_refused_reports(
         return;
     }
     let of: Vec<Tab> = refused.iter().map(|(tab, _)| tab.clone()).collect();
-    let Some(round) = Round::take(here, &of, HashMap::new(), false, false).await else {
+    let Some(round) = Round::take(here, &of, HashMap::new(), false, None).await else {
         return;
     };
     // Made into lists first, as in the pass.
@@ -427,7 +427,7 @@ async fn take(
     }
     retire_nets(here, id, report.reason.as_deref()).await;
     // All that took seconds, and somebody may have typed a prompt since.
-    let round = Round::take(here, from_ref(tab), HashMap::new(), true, false).await?;
+    let round = Round::take(here, from_ref(tab), HashMap::new(), true, None).await?;
     let next = what_next(&round, tab, report, row).await;
     if next != Next::Take || !state::with(|s| s.reports.is_there(id, report)) {
         return None;

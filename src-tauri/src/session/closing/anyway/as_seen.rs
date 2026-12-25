@@ -39,7 +39,7 @@ impl AsSeen {
             ..Kept::default()
         });
         let of_it = std::slice::from_ref(tab);
-        let round = Round::take(here, of_it, HashMap::new(), false, false).await;
+        let round = Round::take(here, of_it, HashMap::new(), false, None).await;
         let round = round.ok_or(Refusal::Starting)?;
         let look = round.look(tab, &kept, None).await;
         // One that is at work again is on no list. What cannot be read says

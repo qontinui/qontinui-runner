@@ -143,7 +143,7 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         read_at: at,
         pass_at: s.last_pass,
         closing: Closing::of(
-            facts::switch(s.memory.pause.as_ref().map(Pause::by)),
+            facts::switch(s.memory.pause.as_ref().map(memory::Pause::by)),
             s.memory.pause.as_ref(),
         ),
         coord_readable: s.coord_readable,
