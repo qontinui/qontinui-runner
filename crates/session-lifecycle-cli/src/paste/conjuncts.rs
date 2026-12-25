@@ -195,8 +195,8 @@ pub struct QueueCounts {
 }
 
 /// `enqueues - (dequeues + removes)` newer than `start_ms`; `None` when the
-/// transcript cannot be read (an operation this instrument does not know is
-/// UNKNOWN, never ignored).
+/// transcript cannot be read (an operation this instrument does not know, or an
+/// input taken that nothing queued, is UNKNOWN, never ignored).
 pub fn queue_balance(
     text: &str,
     start_ms: i64,
@@ -234,6 +234,11 @@ pub fn queue_balance(
                 return (None, c, Some(format!("{other:?}")));
             }
         }
+        // At every record, as the runner reads it: an input taken whose enqueue
+        // was not seen, then a new enqueue, would net to "nothing queued".
+        if c.enqueue < c.dequeue + c.remove {
+            return (None, c, Some("taken_but_never_enqueued".into()));
+        }
     }
     (Some(c.enqueue - c.dequeue - c.remove), c, None)
 }
@@ -254,9 +259,6 @@ pub fn c_queued(
         return Conj::unknown("unreadable_transcript");
     };
     match queue_balance(&text, start_ms, now_ms, m) {
-        (Some(bal), c, _) if bal < 0 => {
-            Conj::unknown(format!("taken_but_never_enqueued={} {c:?}", -bal))
-        }
         (Some(bal), c, _) => Conj::new(bal == 0, format!("unbalanced={bal} {c:?}")),
         (None, c, why) => Conj::unknown(format!("unreadable {c:?} {}", why.unwrap_or_default())),
     }

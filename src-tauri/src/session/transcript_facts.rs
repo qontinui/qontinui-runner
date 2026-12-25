@@ -479,6 +479,13 @@ pub fn facts_for_session(
 /// - any other operation (`popAll`, or one the CLI adds later) is UNKNOWN —
 ///   `Err`: how many inputs it takes is not measured.
 ///
+/// The last two hold until `claude` restarts, because the record stays in the
+/// file: nothing is delivered to that pane by paste meanwhile. So does an
+/// enqueue whose take Claude Code never wrote, about 1 in 85 of the operator's
+/// transcripts that hold queue records (2026-12-25). It is not told apart from
+/// real queued input by age: 106 takes in the same files came more than 30 s
+/// after a finished turn, one nearly four hours after.
+///
 /// A record older than the start belongs to an earlier process (the kernel's
 /// rule too).
 ///

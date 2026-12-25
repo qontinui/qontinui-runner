@@ -129,9 +129,19 @@ fn assertions(m: Mutations) -> Vec<String> {
         "queue no start refuses",
         !c_queued(Some(balanced.as_path()), None, now, m).ok,
     );
+    let op = |operation: &str, at: &str| {
+        json!({"type": "queue-operation", "operation": operation, "timestamp": t(at)}).to_string()
+    };
     ok(
-        "queue taken but never enqueued refuses",
-        !c_queued(Some(balanced.as_path()), Some(ms(&t("00:11"))), now, m).ok,
+        "queue taken before its enqueue is unknown, whatever follows",
+        queue_balance(
+            &[op("dequeue", "00:10"), op("enqueue", "00:11")].join("\n"),
+            start,
+            now,
+            m,
+        )
+        .0
+        .is_none(),
     );
     // activity
     let stop_ok = stop(

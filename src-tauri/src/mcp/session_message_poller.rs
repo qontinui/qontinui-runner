@@ -977,16 +977,21 @@ fn typed_prompt_ready(screen: &crate::terminal::graceful_exit::ScreenText) -> Re
         .ok_or(GateMiss::PromptNotEmpty)
 }
 
-/// Does a horizontal rule run directly above AND below the cursor row? A run,
-/// not a whole row: Claude Code writes the session's name into the top edge.
+/// Is the cursor row directly between the two edges of Claude Code's input box?
+/// The bottom edge is box characters only. The top edge may carry the session's
+/// name, so it is read by its two ends, which holds at any pane width. Older
+/// versions draw corners on both.
 fn prompt_row_is_boxed(screen: &crate::terminal::graceful_exit::ScreenText) -> bool {
-    const RULE: &str = "────────";
-    let ruled = |row: Option<usize>| {
+    let line = |row: Option<usize>| {
         row.and_then(|r| screen.lines.get(r))
-            .is_some_and(|line| line.contains(RULE))
+            .map_or("", |line| line.trim().trim_matches(['╭', '╮', '╰', '╯']))
     };
     let row = usize::from(screen.cursor_row);
-    ruled(row.checked_sub(1)) && ruled(row.checked_add(1))
+    let (top, bottom) = (line(row.checked_sub(1)), line(row.checked_add(1)));
+    top.starts_with("──")
+        && top.ends_with('─')
+        && bottom.starts_with("───")
+        && crate::terminal::graceful_exit::is_box_edge(bottom)
 }
 
 /// Typed-terminal arm: is a `claude` process live in this pane AND reading its
@@ -998,7 +1003,8 @@ fn prompt_row_is_boxed(screen: &crate::terminal::graceful_exit::ScreenText) -> b
 /// process evidence: the pane's top-level `claude` — the one whose registry
 /// record and transcript the rest of the gate reads — is one `is_foreground`
 /// says owns the terminal. A claude that exists but does not read the terminal
-/// (one suspended with Ctrl-Z, started with `&`, or given a console of its own)
+/// (on Linux one suspended with Ctrl-Z or started with `&`, on Windows one
+/// given a console of its own)
 /// leaves the shell prompt showing, so existence alone is not enough, and
 /// neither is some other claude reading it. An unreadable process table says nothing
 /// either way, so it is treated as not live and the message stays pending.
@@ -1033,10 +1039,12 @@ fn pid_reads_its_terminal(
         .unwrap_or(false)
 }
 
-/// Windows has no job control, but a process in the pane's subtree can still
-/// read another console than the pane's: `Start-Process claude` leaves the
-/// shell prompt showing and gives `claude` a console window of its own. E-PT1
-/// on Windows saw a message typed into the shell that way.
+/// Windows has no foreground process group to read. What can be read is whether
+/// `pid` uses another console than the pane's: `Start-Process claude` leaves
+/// the shell prompt showing and gives `claude` a console window of its own.
+/// E-PT1 on Windows saw a message typed into the shell that way. A `claude`
+/// that shares the pane's console with a waiting shell is not told apart here;
+/// [`launch_is_measured`] keeps the shells that do that out.
 #[cfg(windows)]
 fn pid_reads_its_terminal(
     pid: u32,
@@ -1060,53 +1068,80 @@ fn pid_reads_its_terminal(
     false
 }
 
+/// The processes from `pid` up to the pane's `root`, both included; `None` when
+/// the table is unknown or does not lead there.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn path_to_root(
+    pid: u32,
+    root: u32,
+    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> Option<Vec<u32>> {
+    if snapshot.is_unknown() {
+        return None;
+    }
+    let mut path = vec![pid];
+    // Bounded: a reused pid could close a loop in the parent links.
+    while path.len() <= 64 {
+        let at = *path.last()?;
+        if at == root {
+            return Some(path);
+        }
+        path.push(
+            snapshot
+                .parent_map
+                .iter()
+                .find(|(_, kids)| kids.contains(&at))
+                .map(|(&parent, _)| parent)?,
+        );
+    }
+    None
+}
+
 /// Does `pid` use the console the pane's `root` was given? Windows starts a
 /// console host as a child of the process a NEW console is made for, and the
 /// pane's own host is the runner's child, outside the pane's subtree. So `pid`
 /// shares the pane's console when no process from `pid` up to `root` has a
-/// console host of its own. A table that is unknown, or does not lead from
-/// `pid` to `root`, is `false` (fail closed).
+/// console host of its own. (A process started with no console at all has no
+/// host either; it draws no input box, so the screen check refuses it.) An
+/// unreadable path, or a child with no name, is `false` (fail closed).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn shares_the_pane_console(
     pid: u32,
     root: u32,
     snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
 ) -> bool {
-    if snapshot.is_unknown() {
-        return false;
-    }
-    let owns_a_console = |p: u32| {
-        snapshot
-            .parent_map
-            .get(&p)
-            .into_iter()
-            .flatten()
-            .any(|kid| match snapshot.names.get(kid) {
-                Some(name) => ["conhost", "openconsole"]
-                    .contains(&name.to_ascii_lowercase().trim_end_matches(".exe")),
-                None => true,
-            })
-    };
-    let mut at = pid;
-    // Bounded: a reused pid could close a loop in the parent links.
-    for _ in 0..64 {
-        if owns_a_console(at) {
-            return false;
-        }
-        if at == root {
-            return true;
-        }
-        let Some(parent) = snapshot
-            .parent_map
+    use crate::process_capture::process_tree::image_stem;
+    path_to_root(pid, root, snapshot).is_some_and(|path| {
+        !path
             .iter()
-            .find(|(_, kids)| kids.contains(&at))
-            .map(|(&parent, _)| parent)
-        else {
-            return false;
-        };
-        at = parent;
-    }
-    false
+            .filter_map(|p| snapshot.parent_map.get(p))
+            .flatten()
+            .any(|kid| {
+                snapshot.names.get(kid).is_none_or(|name| {
+                    matches!(image_stem(name).as_str(), "conhost" | "openconsole")
+                })
+            })
+    })
+}
+
+/// Was `pid` launched the way E-PT1 measured on Windows: as the pane's own
+/// process, or typed into PowerShell (through Claude Code's own launcher
+/// processes)? Git Bash and `cmd` can leave a `claude` drawing in the pane while
+/// they read the same console (`claude &`, `start /b claude`), and no cell
+/// measured where a paste goes then.
+fn launch_is_measured(
+    pid: u32,
+    root: u32,
+    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> bool {
+    use crate::process_capture::process_tree::image_stem;
+    path_to_root(pid, root, snapshot).is_some_and(|path| {
+        path.iter().all(|p| {
+            snapshot.names.get(p).is_some_and(|name| {
+                matches!(image_stem(name).as_str(), "claude" | "powershell" | "pwsh")
+            })
+        })
+    })
 }
 
 /// Parse a `/proc/<pid>/stat` line: `true` when the state is not stopped
@@ -1268,14 +1303,15 @@ impl GateMiss {
     }
 }
 
-/// Is the paste arm measured for this pane? E-PT1 measured `claude` in a pane
-/// the runner hosts itself, on Linux and on Windows (ConPTY; Claude Code
+/// Is the paste arm measured for this pane? E-PT1 ran on `claude` in a pane the
+/// runner hosts itself, on Linux and on Windows (ConPTY; Claude Code
 /// 2.1.357, both typed into a shell and spawned as the pane's own process;
 /// records `E-PT1.md` and `E-PT1-windows.md`). Linux admits a pane hosted by a
-/// PTY holder too, without a measurement of that host. A pane on Windows that is hosted by an out-of-process PTY holder, or whose
-/// host is not recorded, is not measured: the arm refuses it there with
-/// [`GateMiss::PlatformUnmeasured`] and the message stays pending and surfaced
-/// [plan Phase 6: "not measured stays off"].
+/// PTY holder too, without a measurement of that host. A pane on Windows that is
+/// hosted by an out-of-process PTY holder, or whose host is not recorded, is not
+/// measured: the arm refuses it there with [`GateMiss::PlatformUnmeasured`] and
+/// the message stays pending and surfaced [plan Phase 6: "not measured stays
+/// off"].
 fn paste_arm_measured(windows: bool, host: Option<&HolderState>) -> bool {
     !windows || host.is_some_and(|h| !h.holder)
 }
@@ -1614,6 +1650,7 @@ async fn paste_gate(
     let Some(&top) = pane.subtree_claude.first() else {
         return Err(GateMiss::ClaudeNotLive);
     };
+    platform_admits(!cfg!(windows) || launch_is_measured(top.pid, root, look.snapshot()))?;
 
     // The file reads. The transcript is keyed on the session the live
     // process's own record names, and only when that is the target.
@@ -4854,6 +4891,8 @@ mod tests {
             [BOX_TOP, "❯ ", "", ""],
             ["", "❯ ", BOX_BOTTOM, ""],
             [BOX_TOP, "", "❯ ", BOX_BOTTOM],
+            ["── done", "❯ ", BOX_BOTTOM, ""],
+            [BOX_TOP, "❯ ", "── next ──", ""],
         ] {
             let row = rows.iter().position(|r| *r == "❯ ").unwrap();
             let s = screen(&rows, u16::try_from(row).unwrap(), 2);
@@ -4863,17 +4902,26 @@ mod tests {
                 "{rows:?}"
             );
         }
-        // The edge that carries the session's name is still an edge.
-        let named = screen(
-            &[
-                "────────────── my session ──",
-                "❯ ",
-                "──────────────────────────",
-            ],
-            1,
-            2,
-        );
-        assert_eq!(typed_prompt_ready(&named), Ok(()));
+        // The edge that carries the session's name is still an edge: a rule, the
+        // name, one more dash, as Claude Code 2.1.357 draws it. In a narrow
+        // pane the name leaves little of the rule.
+        for (width, name) in [(120, 42), (50, 42), (18, 0)] {
+            let bottom = "─".repeat(width);
+            let top = match name {
+                0 => bottom.clone(),
+                n => format!("{}{}─", "─".repeat(width - n - 1), "n".repeat(n)),
+            };
+            let named = screen(&[&top, "❯ ", &bottom], 1, 2);
+            assert_eq!(typed_prompt_ready(&named), Ok(()), "{width} {name}");
+        }
+        // A captured idle Claude Code screen.
+        let rows: Vec<&str> =
+            include_str!("../terminal/fixtures/parked_screens/idle_prompt_under_weekly_banner.txt")
+                .lines()
+                .collect();
+        let row = rows.iter().rposition(|r| r.starts_with('❯')).unwrap();
+        let captured = screen(&rows, u16::try_from(row).unwrap(), 2);
+        assert_eq!(typed_prompt_ready(&captured), Ok(()));
         use crate::terminal::graceful_exit::{ClaudeProbe, PaneProcesses, ProcIdentity};
         let no_claude = ClaudeProbe::Readable(PaneProcesses {
             subtree_claude: vec![],
@@ -4976,6 +5024,32 @@ mod tests {
         assert!(!shares_the_pane_console(30, 99, &table(&typed)));
         let looped = [(20, 30, "claude.exe"), (30, 20, "claude.exe")];
         assert!(!shares_the_pane_console(30, 10, &table(&looped)));
+
+        // The door the gate calls answers the same.
+        #[cfg(windows)]
+        {
+            let mut detached = typed.to_vec();
+            detached.push((21, 20, "conhost.exe"));
+            assert!(pid_reads_its_terminal(30, 10, &table(&typed)));
+            assert!(!pid_reads_its_terminal(30, 10, &table(&detached)));
+        }
+
+        // Only the two launches E-PT1 ran are measured.
+        assert!(launch_is_measured(30, 10, &table(&typed)));
+        assert!(launch_is_measured(10, 10, &table(&spawned)));
+        for shell in ["bash.exe", "cmd.exe", "wsl.exe"] {
+            let mut other = typed;
+            other[0].2 = shell;
+            assert!(!launch_is_measured(30, 10, &table(&other)), "{shell}");
+            // A shell between the pane's PowerShell and the `claude`.
+            let between = [
+                (10, 1, "powershell.exe"),
+                (15, 10, shell),
+                (30, 15, "claude.exe"),
+            ];
+            assert!(!launch_is_measured(30, 10, &table(&between)), "{shell}");
+        }
+        assert!(!launch_is_measured(30, 99, &table(&typed)));
     }
 
     #[test]
@@ -5381,8 +5455,8 @@ mod tests {
         }
     }
 
-    /// `paste_gate` needs a live terminal, so what it feeds the two Windows
-    /// checks is pinned here by source: a constant in either place passes every
+    /// `paste_gate` needs a live terminal, so what it feeds the Windows
+    /// checks is pinned here by source: a constant in any of them passes every
     /// other test and reopens the arm where E-PT1 did not measure it.
     #[test]
     fn the_paste_gate_reads_the_host_and_the_process_table() {
@@ -5397,6 +5471,7 @@ mod tests {
         for call in [
             "paste_arm_measured(cfg!(windows), term.holder_state())",
             "pid_reads_its_terminal(pid, root, look.snapshot())",
+            "platform_admits(!cfg!(windows) || launch_is_measured(top.pid, root, look.snapshot()))",
         ] {
             assert_eq!(gate.matches(call).count(), 1, "{call}");
         }
