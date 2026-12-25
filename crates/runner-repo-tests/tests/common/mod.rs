@@ -10,7 +10,8 @@
 //! compile time. `repo_tests_layout.rs` pins that no test file uses
 //! `std::env::current_dir` or a bare relative path.
 //!
-//! Each test binary includes this module with `mod common;` and uses a subset
+//! Each top-level test file includes this module with `mod common;`, and
+//! `repo_lints/main.rs` includes it once for all its guards. Each uses a subset
 //! of it; `dead_code` is allowed workspace-wide, so the unused rest is silent.
 
 use std::path::{Path, PathBuf};

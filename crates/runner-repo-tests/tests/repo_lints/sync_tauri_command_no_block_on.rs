@@ -47,7 +47,7 @@
 //! a call to an `_async` helper, if one exists). See `commands/meta_optimizer.rs`
 //! and `meta_optimizer/recommendations.rs` for the canonical pattern.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -268,7 +268,7 @@ fn no_sync_tauri_command_directly_calls_block_on_or_block_in_place() {
                     violations.push(format!(
                         "{}::{}  contains `{}` — convert the command to `pub async fn` and \
                          `.await` the underlying async call (or call an `_async` helper). See \
-                         tests/sync_tauri_command_no_block_on.rs for the full rationale.",
+                         tests/repo_lints/sync_tauri_command_no_block_on.rs for the full rationale.",
                         file.strip_prefix(crate_root()).unwrap_or(&file).display(),
                         name,
                         token,

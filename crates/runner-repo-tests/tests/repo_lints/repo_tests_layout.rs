@@ -17,8 +17,13 @@
 //!    different files on the two lanes. Every `.rs` file in this package's
 //!    `tests/` (including `common/`) is scanned for `env::current_dir` and for
 //!    a filesystem call handed a bare relative string literal.
+//! 3. `every_guard_is_compiled_and_every_other_target_is_listed` — Phase 5
+//!    folded the source-scanning guards into the one `repo_lints` binary. A
+//!    file there with no `mod` line in `main.rs` is never compiled, so its
+//!    guard is silently gone; a new top-level file in `tests/` is one more
+//!    binary to link on every platform. Both are red here instead.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 
@@ -46,8 +51,10 @@ fn the_runner_package_has_no_integration_tests() {
         stray.is_empty(),
         "src-tauri/tests/ holds .rs files again: {:?}. While the qontinui-runner package has \
          any integration test, `cargo test --no-run` compiles and links its non-test bins too. \
-         Put the test in crates/runner-repo-tests/tests/ \
-         and root its paths with `mod common;` (plan \
+         Put a guard that only reads repository text in \
+         crates/runner-repo-tests/tests/repo_lints/ (`use crate::common;` and a `mod` line in its \
+         main.rs), and any other test in crates/runner-repo-tests/tests/ (`mod common;` and a \
+         SEPARATE_TARGETS entry) (plan \
          2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).",
         stray
             .iter()
@@ -209,6 +216,144 @@ fn no_test_reads_a_path_relative_to_the_working_directory() {
          `common::runner_src_tauri()` / `common::repo_root()` / `common::package_dir()` \
          instead:\n  {}",
         offenders.join("\n  ")
+    );
+}
+
+/// The test targets that are NOT part of `repo_lints`, each with why.
+const SEPARATE_TARGETS: [(&str, &str); 7] = [
+    (
+        "arena_cap_holds",
+        "links the runner lib and re-executes itself",
+    ),
+    (
+        "coord_schema_authorship",
+        "a policy-pinned invariant; its own binary keeps its result row unambiguous",
+    ),
+    ("interactive_session_test", "executes a runner bin"),
+    (
+        "knowledge_acquisition_integration",
+        "its ignored tests call external services over HTTP",
+    ),
+    (
+        "portable_pty_exec_failure_reports",
+        "unix-only; forks through a PTY",
+    ),
+    (
+        "qontinui_pr_plan_phase_declaration",
+        "links the runner lib and executes a runner bin",
+    ),
+    (
+        "qontinui_specs",
+        "links the runner lib and executes a runner bin",
+    ),
+];
+
+/// The modules a `main.rs` compiles unconditionally: its `mod <name>;` lines,
+/// except one under an attribute (a `#[cfg(..)]` can remove it) and everything
+/// after a block comment opens (it may be commented out).
+pub(crate) fn declared_modules(main_rs: &str) -> Vec<&str> {
+    let code = main_rs.split("/*").next().unwrap_or(main_rs);
+    let mut under_attribute = false;
+    let mut found = Vec::new();
+    for line in code.lines().map(str::trim) {
+        if line.starts_with("#[") {
+            under_attribute = true;
+        } else if !line.is_empty() && !line.starts_with("//") {
+            if let Some(name) = line.strip_prefix("mod ").and_then(|l| l.strip_suffix(';')) {
+                if !under_attribute {
+                    found.push(name);
+                }
+            }
+            // An attribute can span lines, so only the end of an item clears it.
+            if line.ends_with([';', '}']) {
+                under_attribute = false;
+            }
+        }
+    }
+    found
+}
+
+/// The `.rs` file stems directly in `dir`, sorted.
+fn rs_stems_in(dir: &Path) -> Vec<String> {
+    let mut stems: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        .map(|entry| entry.expect("dir entry").path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .map(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .expect("test file names are UTF-8")
+                .to_owned()
+        })
+        .collect();
+    stems.sort();
+    stems
+}
+
+#[test]
+fn every_guard_is_compiled_and_every_other_target_is_listed() {
+    let tests_dir = common::package_dir().join("tests");
+
+    let lints = tests_dir.join("repo_lints");
+    let main_path = lints.join("main.rs");
+    let main_rs = std::fs::read_to_string(&main_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", main_path.display()));
+    let mut declared = declared_modules(&main_rs);
+    declared.sort_unstable();
+    let mut files = rs_stems_in(&lints);
+    files.retain(|f| f != "main");
+    assert_eq!(
+        files,
+        declared,
+        "the files in {} (left) and the `mod` lines in its main.rs (right) differ; a file with \
+         no `mod` line is never compiled, so its guard does not run",
+        lints.display()
+    );
+
+    let mut dir_targets: Vec<String> = std::fs::read_dir(&tests_dir)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", tests_dir.display()))
+        .map(|entry| entry.expect("dir entry").path())
+        .filter(|p| p.join("main.rs").is_file())
+        .map(|p| common::repo_rel(&p))
+        .collect();
+    dir_targets.sort();
+    assert_eq!(
+        dir_targets,
+        ["crates/runner-repo-tests/tests/repo_lints"],
+        "cargo builds each tests/<dir>/main.rs as one more binary; put a new guard in repo_lints/"
+    );
+    let manifest_path = common::package_dir().join("Cargo.toml");
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+    let manifest: toml::Value = toml::from_str(&manifest)
+        .unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
+    assert!(
+        manifest.get("test").is_none(),
+        "{} declares a [[test]] target, which this check cannot see in tests/",
+        manifest_path.display()
+    );
+
+    let listed: Vec<&str> = SEPARATE_TARGETS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        rs_stems_in(&tests_dir),
+        listed,
+        "the top-level files in {} (left) and SEPARATE_TARGETS (right) differ. Each such file is \
+         one more binary to link on every platform. A guard that only reads repository text goes \
+         in tests/repo_lints/ with a `mod` line in its main.rs; a test that needs its own binary \
+         is added to SEPARATE_TARGETS, sorted, with the reason",
+        tests_dir.display()
+    );
+}
+
+#[test]
+fn only_an_unconditional_mod_line_counts_as_declared() {
+    assert_eq!(
+        declared_modules(
+            "#[path = \"../common/mod.rs\"]\nmod common;\n// mod gone;\nmod kept;\n\
+             #[cfg(windows)]\n// why\nmod one_platform;\n\
+             #[cfg(any(\nwindows,\ntarget_os = \"macos\"\n))]\nmod two_platforms;\nmod also_kept;\n/*\nmod hidden;\n*/\n"
+        ),
+        ["kept", "also_kept"]
     );
 }
 

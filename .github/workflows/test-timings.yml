@@ -14,7 +14,7 @@
 # WHAT IT IS NOT: a gate, or an ingest. It has no `pull_request` / `push`
 # trigger, so coord never sees it as a required context or a main baseline
 # (coord's `establishes_main_baseline` ignores `workflow_dispatch`; see
-# crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs), and it needs no
+# crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs), and it needs no
 # `.qontinui/ci-targets.toml` row (ci_targets_map_covers_every_gating_job.rs
 # counts `workflow_dispatch` as a non-gating trigger, and the map names gating
 # jobs "and nothing else").

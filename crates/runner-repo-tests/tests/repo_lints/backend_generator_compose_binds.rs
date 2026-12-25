@@ -25,7 +25,7 @@
 //! moving or renaming that file fails it rather than leaving it green over
 //! nothing.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

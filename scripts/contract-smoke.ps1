@@ -1416,7 +1416,7 @@ try {
     $effectProbeName = "/control/component/:id (effect probe)"
     # The two annotations Phase 1 declares. Kept in lock-step with
     # EXPECTED_EFFECTS in scripts/capture-component-effect-fixture.cjs and with
-    # crates/runner-repo-tests/tests/component_effect_fixture.rs.
+    # crates/runner-repo-tests/tests/repo_lints/component_effect_fixture.rs.
     $expectedEffects = @{ "list-tabs" = "read"; "switch-tab" = "write" }
     try {
         $activate = Invoke-Probe -Method "POST" -Url "$runnerBase/control/activate-tab/settings"

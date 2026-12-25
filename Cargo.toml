@@ -273,7 +273,7 @@ debug-assertions = false
 # becomes atomic -- the pointee is still only ever dereferenced on the main
 # thread, so this adds no new soundness assumption, it only removes a data race.
 #
-# `crates/runner-repo-tests/tests/tao_arc_patch_active.rs` fails the build if this patch ever stops
+# `crates/runner-repo-tests/tests/repo_lints/tao_arc_patch_active.rs` fails the build if this patch ever stops
 # applying (e.g. a tauri bump moves the tree to a tao version this doesn't
 # match), if tao is not 0.37.2, or if the vendored source loses any of the
 # three changes -- without that guard the crash would silently return.

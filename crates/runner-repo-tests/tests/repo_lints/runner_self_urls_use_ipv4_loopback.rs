@@ -78,7 +78,7 @@
 //! Prompt or asset text: spell `127.0.0.1:<port>`.
 //! Not a runner at all: add `// runner-localhost-ok: <what it targets>`.
 
-mod common;
+use crate::common;
 
 use std::collections::HashSet;
 use std::fs;

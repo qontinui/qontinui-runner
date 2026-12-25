@@ -2829,7 +2829,7 @@ fn the_operator_check_on_the_real_doors() {
 
 /// The fixture's operator command module: the command and its `ipc_group`
 /// registration. The macro's name is split across `concat!` on purpose:
-/// `tests/tauri_commands_are_registered.rs` reads every source file for an
+/// `tests/repo_lints/tauri_commands_are_registered.rs` reads every source file for an
 /// invocation of that macro, string literals included, and would take this
 /// fixture for a real command group with no `GROUPS` entry.
 const OPERATOR_MODULE: &str = concat!(

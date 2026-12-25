@@ -24,7 +24,7 @@
 //! silent regression that cost ten days of misdiagnosis the first time.
 //! These assertions turn that into a red test.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 
