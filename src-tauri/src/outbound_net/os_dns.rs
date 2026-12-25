@@ -59,7 +59,8 @@
 //! and an existing fn-level `#[expect(clippy::disallowed_methods)]` for
 //! `Row::get` would also silence a reqwest call added to that fn. So
 //! `tests::no_raw_async_reqwest_constructor_outside_the_door` scans
-//! `src-tauri/src` and `src-tauri/tests` as text, under `cargo test`.
+//! `src-tauri/src` and `crates/runner-repo-tests/tests` as text, under
+//! `cargo test`.
 //! Per-client settings (timeouts, proxies, TLS roots, pool sizes) chain on the
 //! returned builder exactly as they did on the raw one: the resolver is the
 //! only thing these constructors set.
@@ -669,7 +670,8 @@ mod tests {
     }
 
     /// The source-level half of the guard (module doc): no raw async reqwest
-    /// constructor in the code of `src-tauri/src` or `src-tauri/tests`, test
+    /// constructor in the code of `src-tauri/src` or
+    /// `crates/runner-repo-tests/tests`, test
     /// code included. This file is scanned too, and may hold exactly one hit:
     /// the door's own call. Every file must lex to its end in code, so a
     /// literal the lexer misreads cannot blank the rest of a file unnoticed.
@@ -684,7 +686,12 @@ mod tests {
     fn no_raw_async_reqwest_constructor_outside_the_door() {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let door = manifest.join("src").join("outbound_net").join("os_dns.rs");
-        let mut stack = vec![manifest.join("src"), manifest.join("tests")];
+        let repo_tests = manifest
+            .join("..")
+            .join("crates")
+            .join("runner-repo-tests")
+            .join("tests");
+        let mut stack = vec![manifest.join("src"), repo_tests];
         let (mut walked, mut offenders, mut lost_files) = (0usize, Vec::new(), Vec::new());
         let mut door_hits = Vec::new();
         while let Some(dir) = stack.pop() {
