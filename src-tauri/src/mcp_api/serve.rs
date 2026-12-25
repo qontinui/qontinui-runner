@@ -1033,7 +1033,7 @@ mod listener_adoption_tests {
             .unwrap()
             .expect("the inherited api fd is adopted");
 
-        let client = reqwest::Client::builder()
+        let client = qontinui_runner_lib::outbound_net::client_builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(20))
             .build()
