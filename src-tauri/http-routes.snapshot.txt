@@ -432,6 +432,7 @@ GET /session-repository/unfinished unfinished_handler
 GET /session-repository/{id} detail_handler
 GET /session-repository/{id}/export export_handler
 GET /session-repository/{id}/turns turns_handler
+GET /sessions/closing closing
 GET /sessions/compliance-coverage compliance_coverage
 GET /sessions/history list_history
 GET /sessions/idle-status idle_status
@@ -439,6 +440,7 @@ GET /sessions/policy-context-stats policy_context_stats
 GET /sessions/transcript-coverage transcript_coverage
 GET /sessions/tree-resets list_tree_resets
 GET /sessions/{id} get_session
+GET /sessions/{id}/finish-check finish_check
 GET /sessions/{id}/latest-review get_latest_review_for_session
 GET /sessions/{id}/policy-context policy_context
 GET /sessions/{id}/stop-reason get_stop_reason
@@ -898,6 +900,7 @@ MERGE canvas::routes
 MERGE capabilities::routes
 MERGE cascade::routes
 MERGE checks::routes
+MERGE closing_door::routes
 MERGE cloud_snapshot::routes
 MERGE code_graph_api::routes
 MERGE code_semantics::routes
@@ -928,7 +931,6 @@ MERGE extraction::routes
 MERGE file_browser::routes
 MERGE file_registry::routes
 MERGE findings_api::routes
-MERGE finished_close_door::routes
 MERGE fleet_capacity_api::routes
 MERGE followups::router
 MERGE forms::routes
@@ -1299,6 +1301,7 @@ POST /scheduler/reconcile-now reconcile_now
 POST /scheduler/tasks create_scheduled_task
 POST /scheduler/tasks/{id}/run run_task_now
 POST /session-recap/analyze analyze_handler
+POST /sessions/closing/unpause unpause
 POST /sessions/spawn spawn_session
 POST /sessions/transcript-bind transcript_bind
 POST /sessions/{id}/context-low context_low
@@ -1373,7 +1376,7 @@ POST /task-runs/{id}/unpause unpause_task_run
 POST /terminal/session-org apply_session_org_handler
 POST /terminals create_terminal_detached
 POST /terminals/transport-stats reset_transport_stats_handler
-POST /terminals/{id}/graceful-exit finished_close_graceful_exit_handler
+POST /terminals/{id}/graceful-exit close_tab
 POST /terminals/{id}/move move_terminal_handler
 POST /terminals/{id}/resize resize_terminal_handler
 POST /terminals/{id}/submit-prompt submit_prompt_handler

@@ -93,7 +93,7 @@ fn finding_of(body: &Unpause) -> Option<Uuid> {
 /// `POST /terminals/{id}/graceful-exit`: `200` with what came of it, `404` for
 /// a tab this runner does not have, `409` when another pass was under way all
 /// the time, so that nothing was judged.
-async fn graceful_exit(
+async fn close_tab(
     State(state): State<Arc<ApiState>>,
     Path(terminal_id): Path<String>,
 ) -> Result<Json<ApiResponse<CloseNowReply>>, HandlerError> {
@@ -153,7 +153,7 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
         .route("/sessions/closing", get(closing))
         .route("/sessions/closing/unpause", post(unpause))
         .route("/sessions/{id}/finish-check", get(finish_check))
-        .route("/terminals/{id}/graceful-exit", post(graceful_exit))
+        .route("/terminals/{id}/graceful-exit", post(close_tab))
 }
 
 #[cfg(test)]
