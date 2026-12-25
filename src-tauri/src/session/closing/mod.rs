@@ -126,5 +126,9 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         sessions: s.rows.values().cloned().collect(),
     });
     overview.sessions.sort_by_key(|row| row.finished_at);
+    let pages = crate::terminal::layout::page_labels().snapshot();
+    for row in &mut overview.sessions {
+        row.name_page(pages.pages());
+    }
     Some(overview)
 }

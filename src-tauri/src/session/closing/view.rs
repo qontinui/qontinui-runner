@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::memory::{Kept, Pause, Subject};
 use super::trees::Tree;
+use crate::terminal::layout::RegisteredPage;
 
 /// What stands behind the facts of one look.
 #[derive(Debug, Clone, Default)]
@@ -40,7 +41,10 @@ pub(crate) struct Row {
     pub coord_session_id: Option<Uuid>,
     pub name: Option<String>,
     pub account: Option<String>,
+    /// The page's id.
     pub page: String,
+    /// What the window calls the page. `None` until it has said so.
+    pub page_name: Option<String>,
     /// Of a finish that was taken back: when that was.
     pub finished_at: Ms,
     /// `wait`, `list`, `close` or `elsewhere`.
@@ -89,6 +93,7 @@ impl Row {
             name: whose.name,
             account: whose.account,
             page: whose.page,
+            page_name: None,
             finished_at: kept.finish.or(kept.taken_back)?,
             decision: word,
             row: decision.row,
@@ -99,6 +104,13 @@ impl Row {
             detail: detail(&decision.reasons, details),
             open_at_finish: kept.open_at_finish.clone(),
         })
+    }
+
+    /// Pages are renamed at any time, so the name is looked up when the row is
+    /// shown.
+    pub(super) fn name_page(&mut self, pages: &[RegisteredPage]) {
+        let page = pages.iter().find(|page| page.page_id == self.page);
+        self.page_name = page.and_then(|page| page.label.clone());
     }
 
     /// Does it say something else than `before` did? Times and texts aside.
@@ -289,7 +301,7 @@ mod tests {
             serde_json::to_value(&row).unwrap(),
             json!({
                 "terminalId": "t", "claudeSessionId": "s", "coordSessionId": Uuid::nil(),
-                "name": "4284 finished sessions", "account": null, "page": "fixer-1",
+                "name": "4284 finished sessions", "account": null, "page": "fixer-1", "pageName": null,
                 "finishedAt": 1_000, "decision": "list", "row": 7,
                 "reason": "own_unsaved_work",
                 "reasons": ["own_unsaved_work", "background_work"],
@@ -299,6 +311,26 @@ mod tests {
                 "openAtFinish": ["a wake-up"],
             })
         );
+    }
+
+    #[test]
+    fn the_page_has_the_name_the_window_gives_it() {
+        let page = |id: &str, label: Option<&str>| RegisteredPage {
+            page_id: id.into(),
+            label: label.map(str::to_string),
+            order: 0,
+            window: None,
+        };
+        let named = |pages: &[RegisteredPage]| {
+            let mut row = row(Step::Wait, vec![], &Details::default()).unwrap();
+            row.name_page(pages);
+            row.page_name
+        };
+        let others = page("pr-1", Some("PRs"));
+        let own = page("fixer-1", Some("Fixer"));
+        assert_eq!(named(&[others.clone(), own]).as_deref(), Some("Fixer"));
+        assert_eq!(named(&[others, page("fixer-1", None)]), None);
+        assert_eq!(named(&[]), None);
     }
 
     #[test]
