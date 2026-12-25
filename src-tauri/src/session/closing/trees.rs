@@ -1,11 +1,63 @@
 //! Row 7: does work of the session exist only on this computer?
+//!
+//! [`own`] says which worktrees are the session's, [`only_here`] what in them is
+//! nowhere else. Both only read. git looks at one worktree in a fraction of a
+//! second, but a question to a remote takes seconds, and there may be many
+//! sessions, so the pass never waits for it.
 
+mod checkout;
+mod commits;
+mod elsewhere;
+mod git;
+mod only_here;
+mod own;
+mod remote;
+mod slots;
+mod status;
+#[cfg(test)]
+mod testing;
+
+use std::future::Future;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
-use session_lifecycle::closing::{Ms, OwnWork};
+use session_lifecycle::closing::{Ms, OwnWork, MINUTE};
+use tokio::sync::Semaphore;
+use tokio::time::timeout_at;
 
+use self::checkout::Checkout;
+use self::only_here::Look;
+use self::own::{Found, Whose};
+use super::beside::Beside;
 use super::tabs::Tab;
+use crate::process_deadline::KILL_GRACE;
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
+
+/// After this time the worktrees of a session are looked at again. Somebody may
+/// have pushed what was in them.
+const AGAIN: Ms = 10 * MINUTE;
+
+/// How old the list of worktrees by session may be for the pass, and for a
+/// session that waits for the answer.
+const LIST_KEPT: Ms = 5 * MINUTE;
+const LIST_KEPT_NOW: Ms = MINUTE;
+
+/// A look beside the pass may take this long, and one worktree of it this long.
+const LONG: Duration = Duration::from_secs(10 * 60);
+const ONE_TREE: Duration = Duration::from_secs(2 * 60);
+
+/// A git that is killed at the end of its time takes a moment to end. What was
+/// read before that is still worth having.
+const ENDING: Duration = KILL_GRACE.saturating_mul(2);
+
+static READINGS: LazyLock<Beside<Own>> = LazyLock::new(Beside::default);
+
+/// How many worktrees are looked at at the same time, for all sessions together.
+/// There is one git at a time for each of them. Somebody who waits for the answer
+/// does not stand in line behind the pass.
+static BESIDE_THE_PASS: Semaphore = Semaphore::const_new(2);
+static ASKED_NOW: Semaphore = Semaphore::const_new(4);
 
 /// A worktree of the session with work that is nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,45 +111,162 @@ pub(super) struct Own {
 }
 
 impl Own {
-    fn unread() -> Self {
+    fn unread(why: String) -> Self {
         Own {
             answer: OwnWork::Unread,
             trees: Vec::new(),
             only_here: Vec::new(),
-            unread: vec!["its own worktrees".into()],
+            unread: vec![why],
+        }
+    }
+
+    fn of(found: Found, looks: Vec<Look>) -> Self {
+        let mut only_here = Vec::new();
+        let mut unread = found.unread;
+        for look in looks {
+            only_here.extend(look.only_here);
+            unread.extend(look.unread);
+        }
+        Own {
+            answer: match (only_here.is_empty(), unread.is_empty()) {
+                (false, _) => OwnWork::OnlyHere,
+                (true, false) => OwnWork::Unread,
+                (true, true) => OwnWork::Saved,
+            },
+            trees: found.trees.into_iter().map(|tree| tree.path).collect(),
+            only_here,
+            unread,
         }
     }
 }
 
-/// The newest answer about the trees of the session in `tab`, which last did
-/// something at `last_work`. Never waits: the reading runs beside the pass.
-pub(super) fn own_work(_tab: &Tab, _last_work: Ms, _now: Ms) -> Own {
-    Own::unread()
-}
-
-/// The same, asked now, waiting for the answer `limit` at most.
-pub(super) async fn own_work_now(_tab: &Tab, _now: Ms, _limit: Duration) -> Own {
-    Own::unread()
-}
-
-/// Files of one checkout that is not the session's own.
+/// A checkout that is not the session's own, with files it edited there that are
+/// still changed or new.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Elsewhere {
     pub root: PathBuf,
+    /// By their path in the checkout.
     pub files: Vec<String>,
 }
 
-/// Which of `files` lie outside the trees in `own` and are still modified or new
-/// there, by checkout.
-pub(super) async fn edited_elsewhere(
-    _files: Vec<PathBuf>,
-    _own: Vec<PathBuf>,
-    _limit: Duration,
-) -> Result<Vec<Elsewhere>, String> {
-    Err("not built yet".into())
+/// The newest answer about the trees of the session in `tab`, which last did
+/// something at `last_work`. Never waits: the reading runs beside the pass.
+pub(super) fn own_work(tab: &Tab, last_work: Ms, now: Ms) -> Own {
+    let look = || {
+        let until = Instant::now() + LONG;
+        let list_from = last_work.max(now - LIST_KEPT);
+        look_at_its_own(Whose::of(tab), list_from, until, &BESIDE_THE_PASS)
+    };
+    READINGS
+        .answer(tab.claude_session_id(), last_work, AGAIN, now, look)
+        .unwrap_or_else(|| Own::unread("its own worktrees: still being read".into()))
+}
+
+/// The same, asked now, waiting for the answer `limit` at most.
+pub(super) async fn own_work_now(tab: &Tab, now: Ms, limit: Duration) -> Own {
+    let until = Instant::now() + limit.saturating_sub(ENDING);
+    let look = look_at_its_own(Whose::of(tab), now - LIST_KEPT_NOW, until, &ASKED_NOW);
+    READINGS
+        .ask_now(tab.claude_session_id(), now, limit, look)
+        .await
+        .unwrap_or_else(|| Own::unread(format!("its own worktrees: {}", no_answer(limit))))
 }
 
 /// The same about `trees`, whoever they belong to, for the look after a close.
-pub(super) async fn look_at(_trees: Vec<PathBuf>) -> Own {
-    Own::unread()
+pub(super) async fn look_at(trees: Vec<PathBuf>) -> Own {
+    let until = Instant::now() + LONG;
+    let found = own::still_there(trees, until).await;
+    look_through(found, until, &BESIDE_THE_PASS).await
 }
+
+/// Which of `files`, that the session edited, are changed or new in a checkout
+/// that is not one of its `own`?
+pub(super) async fn edited_elsewhere(
+    files: Vec<PathBuf>,
+    own: Vec<PathBuf>,
+    limit: Duration,
+) -> Result<Vec<Elsewhere>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let until = Instant::now() + limit.saturating_sub(ENDING);
+    let look = move || elsewhere::still_modified(&files, &own, until);
+    match in_turn(&ASKED_NOW, until, look).await {
+        Some(found) => found,
+        None => Err(no_answer(limit)),
+    }
+}
+
+/// Forget the sessions nobody asks about any more.
+pub(super) fn retain(wanted: impl Fn(&str) -> bool) {
+    READINGS.retain(wanted);
+}
+
+async fn look_at_its_own(
+    whose: Whose,
+    list_from: Ms,
+    until: Instant,
+    line: &'static Semaphore,
+) -> Own {
+    let found = own::find(whose, list_from, until).await;
+    look_through(found, until, line).await
+}
+
+async fn look_through(found: Found, until: Instant, line: &'static Semaphore) -> Own {
+    let began = Instant::now();
+    let looks = found.trees.iter().map(|tree| look(tree, until, line));
+    let looks = futures::future::join_all(looks).await;
+    let own = Own::of(found, looks);
+    tracing::debug!(
+        trees = own.trees.len(),
+        answer = ?own.answer,
+        ms = began.elapsed().as_millis() as u64,
+        "looked for work that is only in the worktrees of a session"
+    );
+    own
+}
+
+fn look(
+    tree: &Checkout,
+    until: Instant,
+    line: &'static Semaphore,
+) -> impl Future<Output = Look> + Send + 'static {
+    let path = tree.path.clone();
+    let tree = tree.clone();
+    let look = in_turn(line, until, move || {
+        let workspace = crate::workspace_paths::runner_workspace_root().into_root();
+        let until = until.min(Instant::now() + ONE_TREE);
+        only_here::look(&tree, workspace.as_deref(), until)
+    });
+    async move {
+        look.await.unwrap_or_else(|| Look {
+            only_here: None,
+            unread: vec![format!("{}: there was no time left for it", path.display())],
+        })
+    }
+}
+
+/// Run `look` when it is its turn. None when it was not, or did not end, by
+/// `until`.
+async fn in_turn<T: Send + 'static>(
+    line: &'static Semaphore,
+    until: Instant,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let turn = timeout_at(until.into(), line.acquire()).await.ok()?.ok()?;
+    // The turn is over when the look is, not when nobody waits for it any more: a
+    // disk that does not answer must not get more and more of them.
+    let look = spawn_blocking_tracked(move || {
+        let _turn = turn;
+        look()
+    });
+    let ends = until + ENDING.mul_f32(0.75);
+    timeout_at(ends.into(), look).await.ok()?.ok()
+}
+
+fn no_answer(limit: Duration) -> String {
+    format!("no answer within {} seconds", limit.as_secs())
+}
+
+#[cfg(test)]
+mod tests;

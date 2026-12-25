@@ -1156,3 +1156,25 @@ note = "Display text of ReplayRefusal::MsysPath (qontinui-runner#3707 review A5)
 reviewed = [
     'launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \',
 ]
+
+# Plan 2026-12-23-finished-sessions-close-themselves Phase 3: what a session
+# started and edited is read from its transcript.
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/session/closing/ledger.rs"
+symbol = "static WORDS"
+disposition = "fallback_correct"
+note = "The names Claude Code gives its own tools, looked for in the lines of a transcript on every OS, never launched or required. In a session without a PowerShell tool that name does not occur, and the others are found as before."
+reviewed = [
+    'r#""name":"(?:Bash|PowerShell|Monitor|Agent|Task|CronDelete|Edit|Write|MultiEdit|NotebookEdit)""#,',
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/session/closing/ledger.rs"
+symbol = "Ledger::calls_in"
+disposition = "fallback_correct"
+note = "The name of the tool in a transcript's tool_use record, compared on every OS, never launched or required: a command given to any of the three shell tools is remembered until its result comes."
+reviewed = [
+    '"Bash" | "PowerShell" | "Monitor" => {',
+]

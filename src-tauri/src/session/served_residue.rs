@@ -216,6 +216,14 @@ impl Git {
         }
     }
 
+    /// Every call, and the whole pass, is over at `deadline`.
+    pub(crate) fn until(deadline: Instant) -> Self {
+        Self {
+            per_call: deadline.saturating_duration_since(Instant::now()),
+            deadline,
+        }
+    }
+
     /// Run git in `cwd`. `None` when it could not run, `cwd` is not a
     /// directory, or the call (or the pass) ran out of time. Output comes back
     /// through PIPES, never temp files: a full temp directory can accept an
@@ -1427,6 +1435,69 @@ fn more(n: usize) -> String {
     }
 }
 
+/// What lies under the served roots of a tree and is not tracked there.
+#[derive(Debug, Default)]
+pub(crate) struct ServedFiles {
+    /// By path in the tree; ignored files too.
+    pub verdicts: BTreeMap<String, Verdict>,
+    /// Why not every such file has a verdict.
+    pub unjudged: Option<String>,
+}
+
+/// Judge every untracked file under the served roots of the tree at `root`.
+pub(crate) fn served_files(root: &Path, refs: &ServedRefs, git: &Git) -> ServedFiles {
+    let mut served = ServedFiles::default();
+    if !std::fs::symlink_metadata(root.join(".claude")).is_ok_and(|m| m.is_dir()) {
+        return served;
+    }
+    let mut args = vec!["ls-files", "--others", "-z", "--"];
+    args.extend(SERVED_ROOTS);
+    let cands = match git.run(root, &args) {
+        Some(o) if o.ok() && o.stderr.is_empty() => split_z(&o.stdout),
+        Some(o) => {
+            let why = if o.ok() {
+                format!("it warned: {}", stderr_gist(&o.stderr))
+            } else {
+                format!("it exited {:?}: {}", o.code, stderr_gist(&o.stderr))
+            };
+            served.unjudged = Some(format!(
+                "git ls-files --others -- {SERVED_LABEL} failed or warned ({why}), so its served-corpus files cannot be judged"
+            ));
+            return served;
+        }
+        None => {
+            served.unjudged = Some(format!("git ls-files --others -- {SERVED_LABEL} did not answer, so its served-corpus files cannot be judged"));
+            return served;
+        }
+    };
+    if cands.is_empty() {
+        return served;
+    }
+    let mut classifier = Classifier {
+        root,
+        refs,
+        git,
+        commits: HashMap::new(),
+        trees: HashMap::new(),
+        history: HashMap::new(),
+        tracks_agents: None,
+    };
+    served.verdicts = classifier.classify(&cands);
+    let out_of_time = Instant::now() >= git.deadline;
+    if served.verdicts.len() != cands.len() || out_of_time {
+        served.unjudged = Some(format!(
+            "{} untracked file(s) under {SERVED_LABEL} were not judged: the classifier {}",
+            cands.len(),
+            if out_of_time {
+                "ran out of time"
+            } else {
+                "did not give one verdict per file"
+            }
+        ));
+    }
+    served
+}
+
 /// Judge the `uncommitted` arm of one tree from its `git status --porcelain
 /// --untracked-files=normal` output — `judge_changes`. `status_warning` is
 /// `git status`'s stderr gist when it wrote any (item 12).
@@ -1496,26 +1567,6 @@ pub(crate) fn judge_changes(
                 None
             }
         };
-        let mut args = vec!["ls-files", "--others", "-z", "--"];
-        args.extend(SERVED_ROOTS);
-        let cands = match git.run(root, &args) {
-            Some(o) if o.ok() && o.stderr.is_empty() => Some(split_z(&o.stdout)),
-            Some(o) => {
-                let why = if o.ok() {
-                    format!("it warned: {}", stderr_gist(&o.stderr))
-                } else {
-                    format!("it exited {:?}: {}", o.code, stderr_gist(&o.stderr))
-                };
-                unknowns.push(format!(
-                    "git ls-files --others -- {SERVED_LABEL} failed or warned ({why}), so its served-corpus files cannot be judged"
-                ));
-                None
-            }
-            None => {
-                unknowns.push(format!("git ls-files --others -- {SERVED_LABEL} did not answer, so its served-corpus files cannot be judged"));
-                None
-            }
-        };
         if collapsed {
             for path in others.iter().flatten() {
                 if !listed_path_is_served(path) {
@@ -1523,40 +1574,16 @@ pub(crate) fn judge_changes(
                 }
             }
         }
-        if let Some(cands) = cands.filter(|c| !c.is_empty()) {
-            let mut classifier = Classifier {
-                root,
-                refs,
-                git,
-                commits: HashMap::new(),
-                trees: HashMap::new(),
-                history: HashMap::new(),
-                tracks_agents: None,
-            };
-            let verdicts = classifier.classify(&cands);
-            if verdicts.len() != cands.len() || Instant::now() >= git.deadline {
-                unjudged = Some(format!(
-                    "{} untracked file(s) under {SERVED_LABEL} were not judged: the classifier {}",
-                    cands.len(),
-                    if Instant::now() >= git.deadline {
-                        "ran out of time"
-                    } else {
-                        "did not give one verdict per file"
-                    }
-                ));
-            }
-            for rel in &cands {
-                match verdicts.get(rel) {
-                    Some(Verdict::Residue) => n_r += 1,
-                    Some(Verdict::LeftOut) => n_x += 1,
-                    Some(Verdict::Uncommitted(why)) => {
-                        u_list.push(format!("{}: {why}", quoted(rel)))
-                    }
-                    Some(Verdict::Unknown(why)) => k_list.push(format!("{}: {why}", quoted(rel))),
-                    None => {}
-                }
+        let served = served_files(root, refs, git);
+        for (rel, verdict) in &served.verdicts {
+            match verdict {
+                Verdict::Residue => n_r += 1,
+                Verdict::LeftOut => n_x += 1,
+                Verdict::Uncommitted(why) => u_list.push(format!("{}: {why}", quoted(rel))),
+                Verdict::Unknown(why) => k_list.push(format!("{}: {why}", quoted(rel))),
             }
         }
+        unjudged = served.unjudged;
     }
 
     let n_u = u_list.len();

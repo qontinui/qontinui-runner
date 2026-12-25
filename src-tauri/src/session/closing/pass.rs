@@ -21,7 +21,7 @@ use super::standing::Mark;
 use super::state::{self, ToRecord};
 use super::tabs::{is_open, see, Seen, Tab};
 use super::view::{Row, Whose};
-use super::{audit, finish_check, recently_closed, remind, Here};
+use super::{audit, ci, finish_check, recently_closed, remind, trees, Here};
 use crate::session::session_lifecycle_store::{TerminalSessionRecord, CLOSE_REASON_EXPLICIT};
 
 /// How many tabs are looked at side by side.
@@ -145,6 +145,7 @@ async fn say_what_ended(here: &Here, seen: &Seen) {
     let now = super::now();
     let mut messages = Vec::new();
     let mut by_a_restart = Vec::new();
+    let has_a_tab = |id: &str| seen.tabs.iter().any(|tab| tab.claude_session_id() == id);
     state::with(|s| {
         for (id, record) in &seen.remembered {
             let Some(record) = record.as_ref().filter(|record| !is_open(record)) else {
@@ -169,8 +170,10 @@ async fn say_what_ended(here: &Here, seen: &Seen) {
                 s.memory.sessions.remove(id);
             }
         }
-        s.forget(|id| seen.tabs.iter().any(|tab| tab.claude_session_id() == id));
+        s.forget(has_a_tab);
     });
+    trees::retain(has_a_tab);
+    ci::READINGS.retain(has_a_tab);
     events::send(here, messages).await;
     for record in by_a_restart {
         recently_closed::ended_by_a_restart(here, &record).await;

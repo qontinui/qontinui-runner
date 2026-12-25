@@ -1047,6 +1047,24 @@
     },
     {
       "class": "os_bound_tooling",
+      "file": "src/session/closing/ledger.rs",
+      "symbol": "Ledger::calls_in",
+      "excerpt": "\"Bash\" | \"PowerShell\" | \"Monitor\" => {",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The name of the tool in a transcript's tool_use record, compared on every OS, never launched or required: a command given to any of the three shell tools is remembered until its result comes."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/session/closing/ledger.rs",
+      "symbol": "static WORDS",
+      "excerpt": "r#\"\"name\":\"(?:Bash|PowerShell|Monitor|Agent|Task|CronDelete|Edit|Write|MultiEdit|NotebookEdit)\"\"#,",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "The names Claude Code gives its own tools, looked for in the lines of a transcript on every OS, never launched or required. In a session without a PowerShell tool that name does not occur, and the others are found as before."
+    },
+    {
+      "class": "os_bound_tooling",
       "file": "src/session/resume_argv.rs",
       "symbol": "ReplayRefusal::fmt",
       "excerpt": "launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \\",
