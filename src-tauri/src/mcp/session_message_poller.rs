@@ -964,22 +964,43 @@ async fn surface_blocked_delivery(
 /// `NoDraft`. It is not a change to the shared predicate: "is anyone typing"
 /// is a question only an injector asks, so wind-down, the looping-agent
 /// supervisor and graceful exit keep reading the predicate unchanged.
+///
+/// One check is this gate's own: the `❯` row must sit between the input box's
+/// two edges. A shell can show the same `❯` (starship, oh-my-posh), and a
+/// message pasted there runs as commands; no shell prompt draws a rule above
+/// and below itself.
 fn typed_prompt_ready(screen: &crate::terminal::graceful_exit::ScreenText) -> Result<(), GateMiss> {
-    crate::terminal::graceful_exit::input_prompt_ready(screen).map_err(|_| GateMiss::PromptNotEmpty)
+    crate::terminal::graceful_exit::input_prompt_ready(screen)
+        .map_err(|_| GateMiss::PromptNotEmpty)?;
+    prompt_row_is_boxed(screen)
+        .then_some(())
+        .ok_or(GateMiss::PromptNotEmpty)
+}
+
+/// Does a horizontal rule run directly above AND below the cursor row? A run,
+/// not a whole row: Claude Code writes the session's name into the top edge.
+fn prompt_row_is_boxed(screen: &crate::terminal::graceful_exit::ScreenText) -> bool {
+    const RULE: &str = "────────";
+    let ruled = |row: Option<usize>| {
+        row.and_then(|r| screen.lines.get(r))
+            .is_some_and(|line| line.contains(RULE))
+    };
+    let row = usize::from(screen.cursor_row);
+    ruled(row.checked_sub(1)) && ruled(row.checked_add(1))
 }
 
 /// Typed-terminal arm: is a `claude` process live in this pane AND reading its
 /// terminal right now?
 ///
 /// A typed terminal's PTY is the operator's SHELL. After `/exit` its lifecycle
-/// record stays `open` until the liveness poll notices, and a `❯` shell prompt
-/// (starship, oh-my-posh) is an empty `❯` line with the cursor on it, which
-/// passes every screen check. Without this check, a message pasted there is
-/// run line by line as shell commands. So we require process evidence: a
-/// `claude` image in the pane's inclusive subtree that `is_foreground` says
-/// owns the terminal. A claude that exists but does not read the terminal (one
-/// suspended with Ctrl-Z, or started with `&`) leaves the shell prompt showing,
-/// so existence alone is not enough. An unreadable process table says nothing
+/// record stays `open` until the liveness poll notices, and a message pasted
+/// at the shell's prompt is run line by line as shell commands. So we require
+/// process evidence: the pane's top-level `claude` — the one whose registry
+/// record and transcript the rest of the gate reads — is one `is_foreground`
+/// says owns the terminal. A claude that exists but does not read the terminal
+/// (one suspended with Ctrl-Z, started with `&`, or given a console of its own)
+/// leaves the shell prompt showing, so existence alone is not enough, and
+/// neither is some other claude reading it. An unreadable process table says nothing
 /// either way, so it is treated as not live and the message stays pending.
 /// Deferring is recoverable; typing into a shell is not.
 fn claude_live(
@@ -988,7 +1009,9 @@ fn claude_live(
 ) -> Result<(), GateMiss> {
     match probe {
         crate::terminal::graceful_exit::ClaudeProbe::Readable(p)
-            if p.subtree_claude.iter().any(|id| is_foreground(id.pid)) =>
+            if p.subtree_claude
+                .first()
+                .is_some_and(|id| is_foreground(id.pid)) =>
         {
             Ok(())
         }
@@ -1000,18 +1023,27 @@ fn claude_live(
 /// terminal, and is it not stopped? Read from `/proc/<pid>/stat`; an
 /// unreadable file is `false` (fail closed).
 #[cfg(target_os = "linux")]
-fn pid_reads_its_terminal(pid: u32) -> bool {
+fn pid_reads_its_terminal(
+    pid: u32,
+    _root: u32,
+    _snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .map(|stat| stat_says_foreground(&stat))
         .unwrap_or(false)
 }
 
-/// Windows has no job control: a process in the pane cannot be suspended or
-/// backgrounded away from the console the way a Unix shell does it, so
-/// existence in the subtree is the whole answer there.
+/// Windows has no job control, but a process in the pane's subtree can still
+/// read another console than the pane's: `Start-Process claude` leaves the
+/// shell prompt showing and gives `claude` a console window of its own. E-PT1
+/// on Windows saw a message typed into the shell that way.
 #[cfg(windows)]
-fn pid_reads_its_terminal(_pid: u32) -> bool {
-    true
+fn pid_reads_its_terminal(
+    pid: u32,
+    root: u32,
+    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> bool {
+    shares_the_pane_console(pid, root, snapshot)
 }
 
 /// Other Unixes (macOS) have job control but no `/proc/<pid>/stat` to read the
@@ -1020,7 +1052,60 @@ fn pid_reads_its_terminal(_pid: u32) -> bool {
 /// never delivers on macOS either way; this keeps that true if the probe is
 /// ever made to work.)
 #[cfg(all(unix, not(target_os = "linux")))]
-fn pid_reads_its_terminal(_pid: u32) -> bool {
+fn pid_reads_its_terminal(
+    _pid: u32,
+    _root: u32,
+    _snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> bool {
+    false
+}
+
+/// Does `pid` use the console the pane's `root` was given? Windows starts a
+/// console host as a child of the process a NEW console is made for, and the
+/// pane's own host is the runner's child, outside the pane's subtree. So `pid`
+/// shares the pane's console when no process from `pid` up to `root` has a
+/// console host of its own. A table that is unknown, or does not lead from
+/// `pid` to `root`, is `false` (fail closed).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shares_the_pane_console(
+    pid: u32,
+    root: u32,
+    snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
+) -> bool {
+    if snapshot.is_unknown() {
+        return false;
+    }
+    let owns_a_console = |p: u32| {
+        snapshot
+            .parent_map
+            .get(&p)
+            .into_iter()
+            .flatten()
+            .any(|kid| match snapshot.names.get(kid) {
+                Some(name) => ["conhost", "openconsole"]
+                    .contains(&name.to_ascii_lowercase().trim_end_matches(".exe")),
+                None => true,
+            })
+    };
+    let mut at = pid;
+    // Bounded: a reused pid could close a loop in the parent links.
+    for _ in 0..64 {
+        if owns_a_console(at) {
+            return false;
+        }
+        if at == root {
+            return true;
+        }
+        let Some(parent) = snapshot
+            .parent_map
+            .iter()
+            .find(|(_, kids)| kids.contains(&at))
+            .map(|(&parent, _)| parent)
+        else {
+            return false;
+        };
+        at = parent;
+    }
     false
 }
 
@@ -1519,7 +1604,9 @@ async fn paste_gate(
     };
     let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&[root]).await;
     let probe = look.probe(root, &[]);
-    claude_live(&probe, pid_reads_its_terminal)?;
+    claude_live(&probe, |pid| {
+        pid_reads_its_terminal(pid, root, look.snapshot())
+    })?;
     let crate::terminal::graceful_exit::ClaudeProbe::Readable(pane) = &probe else {
         return Err(GateMiss::ClaudeNotLive);
     };
@@ -4750,12 +4837,42 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_shell_prompt_passes_the_screen_but_not_the_process_check() {
-        // After `/exit`, a starship shell prompt `❯ ` with the cursor on it is
-        // indistinguishable on screen from an empty Claude input line. The
-        // screen checks cannot refuse it; the process check must.
+    fn a_bare_shell_prompt_is_refused_by_the_screen_and_by_the_process_check() {
+        // After `/exit`, a starship shell prompt `❯ ` with the cursor on it.
+        // The shared screen check reads it as an empty Claude input line; the
+        // box edges are what tells them apart.
         let shell = screen(&["~/repo on main", "❯ "], 1, 2);
-        assert_eq!(typed_prompt_ready(&shell), Ok(()));
+        assert_eq!(
+            crate::terminal::graceful_exit::input_prompt_ready(&shell),
+            Ok(())
+        );
+        assert_eq!(typed_prompt_ready(&shell), Err(GateMiss::PromptNotEmpty));
+        // One edge is not a box: a rule the last command printed above the
+        // prompt, or an old box's bottom edge left below it.
+        for rows in [
+            [BOX_TOP, "❯ ", "", ""],
+            ["", "❯ ", BOX_BOTTOM, ""],
+            [BOX_TOP, "", "❯ ", BOX_BOTTOM],
+        ] {
+            let row = rows.iter().position(|r| *r == "❯ ").unwrap();
+            let s = screen(&rows, u16::try_from(row).unwrap(), 2);
+            assert_eq!(
+                typed_prompt_ready(&s),
+                Err(GateMiss::PromptNotEmpty),
+                "{rows:?}"
+            );
+        }
+        // The edge that carries the session's name is still an edge.
+        let named = screen(
+            &[
+                "────────────── my session ──",
+                "❯ ",
+                "──────────────────────────",
+            ],
+            1,
+            2,
+        );
+        assert_eq!(typed_prompt_ready(&named), Ok(()));
         use crate::terminal::graceful_exit::{ClaudeProbe, PaneProcesses, ProcIdentity};
         let no_claude = ClaudeProbe::Readable(PaneProcesses {
             subtree_claude: vec![],
@@ -4787,6 +4904,77 @@ mod tests {
         // A claude that exists but does not own the terminal (Ctrl-Z, `&`)
         // leaves the shell prompt showing: refused.
         assert_eq!(claude_live(&live, |_| false), Err(GateMiss::ClaudeNotLive));
+        // Another claude reading the terminal does not vouch for the one the
+        // gate goes on to read.
+        let ClaudeProbe::Readable(mut two) = live else {
+            unreachable!()
+        };
+        two.subtree_claude.push(ProcIdentity {
+            pid: 43,
+            started_at: 1,
+        });
+        let two = ClaudeProbe::Readable(two);
+        assert_eq!(claude_live(&two, |pid| pid == 42), Ok(()));
+        assert_eq!(
+            claude_live(&two, |pid| pid == 43),
+            Err(GateMiss::ClaudeNotLive)
+        );
+    }
+
+    /// The two trees E-PT1 read on Windows, and every way the table cannot say.
+    #[test]
+    fn a_claude_with_a_console_of_its_own_does_not_read_the_pane() {
+        use crate::process_capture::process_tree::ProcessSnapshot;
+        // (pid, parent, image); the pane's root is pid 10, the runner pid 1.
+        let table = |rows: &[(u32, u32, &str)]| {
+            let mut snap = ProcessSnapshot {
+                stale: false,
+                ..ProcessSnapshot::default()
+            };
+            for &(pid, parent, name) in rows {
+                snap.parent_map.entry(parent).or_default().push(pid);
+                snap.names.insert(pid, name.to_string());
+            }
+            snap
+        };
+        // `claude` typed at the prompt: shell -> shim -> claude -> helper. The
+        // pane's own console host is the runner's child, and a tool's is the
+        // tool's.
+        let typed = [
+            (10, 1, "powershell.exe"),
+            (11, 1, "conhost.exe"),
+            (20, 10, "claude.exe"),
+            (30, 20, "claude.exe"),
+            (40, 30, "claude.exe"),
+            (50, 30, "gh.exe"),
+            (51, 50, "conhost.exe"),
+        ];
+        assert!(shares_the_pane_console(30, 10, &table(&typed)));
+        // The runner's own spawn: `claude` is the pane's root.
+        let spawned = [(10, 1, "claude.exe"), (11, 1, "conhost.exe")];
+        assert!(shares_the_pane_console(10, 10, &table(&spawned)));
+        // `Start-Process claude`: the shim was given a console.
+        for host in ["conhost.exe", "OpenConsole.exe"] {
+            for owner in [20, 30] {
+                let mut detached = typed.to_vec();
+                detached.push((21, owner, host));
+                assert!(
+                    !shares_the_pane_console(30, 10, &table(&detached)),
+                    "{host} under {owner}"
+                );
+            }
+        }
+        // Fail closed: a child with no name, a stale table, no way up to the
+        // root, a loop in the parent links.
+        let mut unnamed = table(&typed);
+        unnamed.parent_map.entry(20).or_default().push(22);
+        assert!(!shares_the_pane_console(30, 10, &unnamed));
+        let mut stale = table(&typed);
+        stale.stale = true;
+        assert!(!shares_the_pane_console(30, 10, &stale));
+        assert!(!shares_the_pane_console(30, 99, &table(&typed)));
+        let looped = [(20, 30, "claude.exe"), (30, 20, "claude.exe")];
+        assert!(!shares_the_pane_console(30, 10, &table(&looped)));
     }
 
     #[test]
