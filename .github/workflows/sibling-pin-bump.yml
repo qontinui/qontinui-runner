@@ -61,7 +61,7 @@ name: sibling pin bump
 #     un-editable.
 #
 # Self-inclusion in the `paths:` filter is mandatory, not decorative:
-# `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs` enforces it, and a
+# `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs` enforces it, and a
 # paths-filtered gate that omits its own path does not run on the PR that edits
 # it — a check that passes because it never ran.
 #
@@ -117,7 +117,7 @@ on:
     paths:
       - ".github/sibling-pins.conf"
       # Self-inclusion — see TRIGGER POSTURE above. Enforced by
-      # crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs.
+      # crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs.
       - ".github/workflows/sibling-pin-bump.yml"
       # The bump-PR step's stubbed-gh test and the shared draft->ready script
       # it calls: an edit to either re-runs that test here.

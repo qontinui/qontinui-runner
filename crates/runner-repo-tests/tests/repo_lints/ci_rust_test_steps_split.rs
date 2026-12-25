@@ -52,9 +52,9 @@
 //! bounds EXIST and that the run bound stays the smaller of the two.
 //!
 //! Sibling precedent, and the file to copy when adding another of these:
-//! `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs`.
+//! `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs`.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 

@@ -50,7 +50,7 @@
 //! make "a new pairing entry point silently forgot the marker" impossible to
 //! merge unnoticed.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

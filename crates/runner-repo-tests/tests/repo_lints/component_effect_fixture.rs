@@ -61,7 +61,7 @@ use qontinui_types::ir::IrEffect;
 use qontinui_types::ui_bridge::{ComponentActionInfo, UIBridgeComponent};
 
 /// The captured body, embedded at compile time so the test needs no cwd.
-const CAPTURED_BODY: &str = include_str!("fixtures/control-components-effect.json");
+const CAPTURED_BODY: &str = include_str!("../fixtures/control-components-effect.json");
 
 /// The `data.components` array as raw JSON, before typing.
 fn captured_components_json() -> serde_json::Value {

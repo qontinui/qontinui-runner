@@ -29,7 +29,7 @@
 //! macro that changes what the line does. It catches what is plausible, a step
 //! added above the cap or the call moved down.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 
