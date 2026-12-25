@@ -288,16 +288,17 @@ fn unwatched(gates: &Gates, things: &mut Vec<Thing>) {
 
 fn still_owed(one: &PullRequest, things: &mut Vec<Thing>) {
     for owed in &one.owed {
+        let named = |what: &str| format!("{} {what}", one.name);
         let (what, to_do) = match owed {
             Owed::Repair => (
-                super::ci::FAILED,
+                super::ci::failed(one),
                 "Repair it, or register a gate that carries the repair. If it failed without your \
                  doing (a job that never started, or a failure that is on the default branch too), \
                  nothing is to be repaired: report finished again and say so.",
             ),
-            Owed::Rebase => ("is in conflict with its base", "Resolve that."),
+            Owed::Rebase => (named("is in conflict with its base"), "Resolve that."),
             Owed::Gate => (
-                "has no gate on its landing",
+                named("has no gate on its landing"),
                 "Register one (predicate pr_merged) whose follow-up does what is left to do then.",
             ),
         };
@@ -305,8 +306,8 @@ fn still_owed(one: &PullRequest, things: &mut Vec<Thing>) {
             pull_request: Some(one.name.clone()),
             ..Thing::open(
                 Kind::PullRequest,
-                &format!("{} {what}", one.name),
-                format!("your pull request {} {what}", one.name),
+                &what,
+                format!("your pull request {what}"),
                 to_do,
             )
         });

@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::Value;
-use session_lifecycle::closing::{FirstResult, Ms, FIRST_RESULT_WAIT, MINUTE, SECOND};
+use session_lifecycle::closing::{FirstResult, Ms, FIRST_RESULT_WAIT, MINUTE, QUIET, SECOND};
 
 use super::beside::Beside;
 use super::memory::{Awaited, Head, Kept};
@@ -23,11 +23,15 @@ use crate::auth::TenantScope;
 /// Coord builds this answer from many reads and gives itself 25 seconds.
 const LIMIT: Duration = Duration::from_secs(30);
 const AGAIN: Ms = 90 * SECOND;
-/// So long after a finish, coord has heard of every push made before it. The rule
-/// closes no tab earlier than ten minutes after its finish.
+/// So long after a finish, coord has heard of every push made before it.
 const HEARD: Ms = 5 * MINUTE;
-/// How a session is told of a red pull request, after its name.
-pub(super) const FAILED: &str = "has failed a check";
+
+/// How a session is told that a check of this pull request is red. Names the
+/// commit, so that a later one is not taken for known.
+pub(super) fn failed(p: &PullRequest) -> String {
+    let commit: String = p.head.chars().take(9).collect();
+    format!("{} has failed a check at {commit}", p.name)
+}
 
 /// Coord's list of the pull requests of a session, or why there is none.
 pub(super) type Reading = Result<Vec<PullRequest>, String>;
@@ -81,15 +85,11 @@ pub(super) struct Knew<'a> {
 }
 
 impl Knew<'_> {
+    /// That this very head is red.
     fn of(&self, p: &PullRequest) -> bool {
-        let failed = format!("{} {FAILED}", p.name);
-        self.open.iter().any(|open| open.contains(&failed)) || self.told(p)
-    }
-
-    /// The runner told it of this very head.
-    fn told(&self, p: &PullRequest) -> bool {
+        let failed = failed(p);
         let is_it = |head: &Head| head.pull_request == p.name && head.sha == p.head;
-        self.red.iter().any(is_it)
+        self.open.iter().any(|open| open.contains(&failed)) || self.red.iter().any(is_it)
     }
 }
 
@@ -121,6 +121,12 @@ pub(super) fn first_result(
             let waits_for = before.as_ref().map(|b| b.heads.as_slice());
             let (result, heads) = judge(waits_for, &pull_requests, knew, complete);
             let complete = complete || began >= finished_at + HEARD;
+            // From here on the tab could close.
+            let too_early = !complete && now >= finished_at + QUIET;
+            let result = match result {
+                FirstResult::Nothing if too_early => FirstResult::Waiting,
+                result => result,
+            };
             (result, Some(Awaited { heads, complete }))
         }
         Some((_, Err(_))) | None => (FirstResult::Waiting, before),
@@ -158,18 +164,13 @@ fn judge(
         let Some(p) = open.clone().find(|p| p.name == head.pull_request) else {
             continue;
         };
-        // Its result came after the finish. So what the session was told of this
-        // pull request by then was about an earlier one.
-        let came_after = !head.sha.is_empty();
-        let known = if came_after { knew.told(p) } else { knew.of(p) };
         match p.checks {
             Checks::Unread => still.push(head.clone()),
             // Pushed again: that is not this result.
-            _ if came_after && head.sha != p.head => {}
+            _ if !head.sha.is_empty() && head.sha != p.head => {}
             Checks::Running => still.push(noted(p)),
-            Checks::Red if known => {}
-            Checks::Red if p.owed.contains(&Owed::Repair) => red.push(noted(p)),
-            Checks::Red if !p.known => still.push(head.clone()),
+            Checks::Red if is_news(p) => red.push(noted(p)),
+            Checks::Red if may_be_news(p) => still.push(head.clone()),
             Checks::Red | Checks::Passed => {}
         }
     }
@@ -421,11 +422,13 @@ mod tests {
             let (_, noted) = super::judge(None, &now, open, false);
             super::judge(Some(&noted), &now, open, false)
         };
-        let said = "your pull request o/a#1 has failed a check";
-        let of_another = "your pull request o/a#12 has failed a check";
+        let said = "your pull request o/a#1 has failed a check at aa";
+        let of_another = "your pull request o/a#12 has failed a check at aa";
+        let of_an_earlier_one = "your pull request o/a#1 has failed a check at bb";
         assert_eq!(first(&[]), red);
         assert_eq!(judge(None, &now).0, FirstResult::Waiting);
         assert_eq!(first(&[of_another]), red);
+        assert_eq!(first(&[of_an_earlier_one]), red);
         // Named for another reason.
         assert_eq!(
             first(&["coord's picture of o/a#1 is old or incomplete"]),
@@ -461,9 +464,14 @@ mod tests {
         assert_eq!(after(pr("o/a#1", "aa", Checks::Red), &[], &[]), nothing);
         // Told of it, and the check only ran once more.
         assert_eq!(after(failed(), &[], &noted), nothing);
-        // What was open at the finish was the failure before the last push.
-        let said = ["your pull request o/a#1 has failed a check".to_string()];
-        assert_eq!(after(failed(), &said, &[]), is_red);
+        let said = |commit| {
+            [format!(
+                "your pull request o/a#1 has failed a check at {commit}"
+            )]
+        };
+        assert_eq!(after(failed(), &said("aa"), &[]), nothing);
+        // That was the failure before the last push.
+        assert_eq!(after(failed(), &said("bb"), &[]), is_red);
         // Whether a gate carries it was not read.
         let unread = PullRequest {
             known: false,
@@ -525,7 +533,7 @@ mod tests {
         assert_eq!(judge(Some(&[head("o/a#1", "bb")]), &new), red);
         // One the session finished knowing does not count, nor a later one.
         let nothing = (FirstResult::Nothing, vec![]);
-        let said = ["your pull request o/a#1 has failed a check".to_string()];
+        let said = ["your pull request o/a#1 has failed a check at bb".to_string()];
         let knew = Knew {
             open: &said,
             red: &[],
@@ -613,14 +621,15 @@ mod tests {
         assert_eq!(after, (FirstResult::Nothing, none.waits_for));
     }
 
-    /// Coord's answer to a reading that began `at`, and what comes of it for a
-    /// finish at 0.
-    async fn reads(id: &str, at: Ms, now: PullRequest, kept: &mut Kept) -> FirstResult {
+    /// What a look ten seconds after `began` makes of the reading that began then,
+    /// for a finish at 0.
+    async fn reads(id: &str, began: Ms, now: PullRequest, kept: &mut Kept) -> FirstResult {
         let answer = async { Ok(vec![now]) };
         let limit = Duration::from_secs(5);
-        let read = READINGS.ask_now(id, at, limit, answer).await;
+        let read = READINGS.ask_now(id, began, limit, answer).await;
         assert!(matches!(read, Some(Ok(_))));
-        let (result, waits_for) = first_result(id, TenantScope::Device, 0, kept, at);
+        let look = began + 10 * SECOND;
+        let (result, waits_for) = first_result(id, TenantScope::Device, 0, kept, look);
         kept.waits_for = waits_for;
         result
     }
@@ -632,6 +641,10 @@ mod tests {
         let mut kept = Kept::default();
         let first = reads(id, MINUTE, passed(), &mut kept).await;
         assert_eq!(first, FirstResult::Nothing);
+        assert_eq!(kept.waits_for, waiting_for(&[], false).waits_for);
+        // The look comes after the five minutes, the reading began before.
+        let next = reads(id, HEARD - SECOND, passed(), &mut kept).await;
+        assert_eq!(next, FirstResult::Nothing);
         assert_eq!(kept.waits_for, waiting_for(&[], false).waits_for);
         // Coord did not answer for half an hour. Then it knows of one more.
         let pushed = pr("o/a#2", "bb", Checks::Running);
@@ -646,6 +659,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_tab_closes_on_a_reading_that_began_too_early() {
+        let id = "ci-too-early";
+        let mut kept = waiting_for(&[], false);
+        let passed = pr("o/a#1", "aa", Checks::Passed);
+        let early = reads(id, HEARD - SECOND, passed, &mut kept).await;
+        assert_eq!(early, FirstResult::Nothing);
+        // No look came in between, and this one starts the next reading.
+        let late = first_result(id, TenantScope::Device, 0, &kept, QUIET);
+        assert_eq!(late, (FirstResult::Waiting, kept.waits_for));
+    }
+
+    #[tokio::test]
     async fn what_the_session_was_told_is_looked_up_in_its_memory() {
         let id = "ci-told-in-the-memory";
         let failed = || to_repair("o/a#1", "aa");
@@ -657,7 +682,7 @@ mod tests {
         let result = reads(id, 2 * MINUTE, failed(), &mut kept).await;
         assert_eq!(result, FirstResult::Nothing);
         let mut kept = waiting_for(&[], false);
-        kept.open_at_finish = vec!["your pull request o/a#1 has failed a check".into()];
+        kept.open_at_finish = vec!["your pull request o/a#1 has failed a check at aa".into()];
         let result = reads(id, 3 * MINUTE, failed(), &mut kept).await;
         assert_eq!(result, FirstResult::Nothing);
     }

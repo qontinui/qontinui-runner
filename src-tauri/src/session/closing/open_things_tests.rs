@@ -160,7 +160,9 @@ fn a_pull_request_refuses_only_for_what_is_owed() {
     // Repaired but still without a gate is another thing than before.
     assert_ne!(open[0], open[1]);
     let said = refusal(&things, true);
-    assert!(said.contains("- Your pull request qontinui/qontinui-coord#1 has failed a check. "));
+    assert!(
+        said.contains("- Your pull request qontinui/qontinui-coord#1 has failed a check at aa. ")
+    );
     assert!(said.contains("coord's picture of qontinui/qontinui-coord#1 is old or incomplete"));
 }
 

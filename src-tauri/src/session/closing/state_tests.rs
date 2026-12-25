@@ -228,6 +228,14 @@ fn a_session_is_told_once_why_its_finish_no_longer_counts() {
     assert_eq!(s.take_to_say("s"), Some(ToSay::WorkedOn));
     s.heard("s");
     assert_eq!(s.memory.sessions["s"].told_red, []);
+
+    // The sentence about the red head gives way to another one.
+    let mut s = finished();
+    s.judge("s", &red, came_back("aa"), true).unwrap();
+    s.worked_on("s", None, NOW + 1);
+    assert_eq!(s.take_to_say("s"), Some(ToSay::WorkedOn));
+    s.heard("s");
+    assert_eq!(s.memory.sessions["s"].told_red, []);
 }
 
 #[test]
