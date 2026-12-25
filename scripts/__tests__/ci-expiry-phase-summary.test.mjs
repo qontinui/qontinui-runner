@@ -160,6 +160,8 @@ test("a build OOM names the throttle's own revert ladder", () => {
   assert.equal(v.phase, "build");
   assert.match(renderSummary(v), /out-of-memory/);
   assert.match(renderSummary(v), /32 GB pagefile/);
+  // Hosted Windows measured the two settings together, so they revert together.
+  assert.match(renderSummary(v), /RUNNER_TEST_CODEGEN_UNITS/);
 });
 
 test("the two build fixtures produce DIFFERENT text — the phase is not hard-coded", () => {

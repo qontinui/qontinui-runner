@@ -227,7 +227,8 @@ export function classifyExpiry({ buildLog, runLog, buildOutcome, runOutcome }) {
       lines.push(
         "The log carries an rustc/LLVM out-of-memory signature. That is the condition " +
           "`CARGO_BUILD_JOBS` is throttled against — follow the revert ladder in the step's " +
-          "own `env:` comment (revert the jobs value, keep the 32 GB pagefile).",
+          "own `env:` comment (revert the jobs value, on hosted Windows together with " +
+          "`RUNNER_TEST_CODEGEN_UNITS`; keep the 32 GB pagefile).",
       );
     } else if (buildLog.compileError) {
       // Likewise ahead of the abstain arm: `error: failed to select a version`
