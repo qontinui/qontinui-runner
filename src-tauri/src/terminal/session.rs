@@ -1309,12 +1309,15 @@ impl PtyInputSlots {
 }
 
 /// Does `data` consist SOLELY of terminal control-response sequences — bytes a
-/// terminal emulator writes back in answer to a query, never text a person
-/// typed?
+/// terminal emulator writes by itself, in answer to a query or because it was
+/// asked to report something, never what a person typed or clicked?
 ///
 /// Recognized, each as a complete sequence, in any concatenation:
 ///
 /// - focus reports `ESC [ I` / `ESC [ O`;
+/// - reports that the mouse moved while no button was held
+///   ([`is_hover_report`]). Claude Code asks for them, so a pointer on its way
+///   to somewhere else sends dozens to every pane it crosses;
 /// - CSI reports by final byte: `c` (primary/secondary/tertiary device
 ///   attributes, e.g. `ESC [ ? 1 ; 2 c`, `ESC [ > 0 ; 276 ; 0 c`), `n` (device
 ///   status), `R` with two parameters (cursor position, including the `?` DEC
@@ -1325,8 +1328,8 @@ impl PtyInputSlots {
 /// - DCS replies `ESC P … ESC \` (DECRQSS, XTGETTCAP).
 ///
 /// Everything else is input: arrows, function and editing keys (`A`–`D`, `H`,
-/// `F`, `Z`, `~` finals), bracketed-paste markers, mouse reports, and any
-/// printable or control byte. A chunk mixing a reply with anything else is
+/// `F`, `Z`, `~` finals), bracketed-paste markers, mouse buttons, the wheel and
+/// dragging, and any printable or control byte. A chunk mixing a reply with anything else is
 /// input. One known ambiguity is accepted: some terminals encode a MODIFIED F3
 /// as `ESC [ 1 ; <mod> R`, the shape of a cursor-position report; misreading
 /// that one key as a reply costs at worst a phantom-turn warn line, while
@@ -1378,6 +1381,7 @@ pub fn is_terminal_control_response(data: &[u8]) -> bool {
                     }
                     b'y' => intermediates == b"$",
                     b'u' => intermediates.is_empty() && params.first() == Some(&b'?'),
+                    b'M' => intermediates.is_empty() && is_hover_report(params),
                     _ => false,
                 };
                 if !is_reply {
@@ -1409,6 +1413,19 @@ pub fn is_terminal_control_response(data: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Are these the parameters of a mouse report (`< button ; column ; row`) that
+/// says that the pointer moved with no button held? In the button number 32 stands
+/// for a movement, 3 in the lowest two bits for no button, and 4, 8 and 16 for the
+/// keys Shift, Alt and Ctrl.
+fn is_hover_report(params: &[u8]) -> bool {
+    let Some(report) = params.strip_prefix(b"<") else {
+        return false;
+    };
+    let button = report.split(|b| *b == b';').next();
+    let button = button.and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<u32>().ok());
+    button.is_some_and(|button| button & !(4 | 8 | 16) == 32 | 3)
 }
 
 /// The first 8 hex chars of `HMAC-SHA256(key, body)` under a per-process random
@@ -7581,11 +7598,6 @@ pub(crate) mod tests {
         idle: bool,
         children: &[(u32, &str)],
     ) -> ScriptedPane {
-        use crate::process_capture::process_tree::ProcessSnapshot;
-
-        fn no_kernel(_: u32) -> Option<String> {
-            None
-        }
         let registry = tempfile::tempdir().unwrap();
         let config_dir = registry.path().join(".claude-one");
         std::fs::create_dir_all(config_dir.join("sessions")).unwrap();
@@ -7599,6 +7611,28 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+        let of_claude = children.iter().map(|&(pid, name)| (pid, claude, name, 30));
+        let own = std::iter::once((claude, ROOT, image, 20));
+        let processes: Vec<_> = own.chain(of_claude).collect();
+        table_pane(id, vec![claude], registry, config_dir, &processes)
+    }
+
+    /// Stands for the pane's shell as the parent of a process in [`table_pane`].
+    const ROOT: u32 = 0;
+
+    /// A shell and `processes` (pid, parent, image, start), over a scripted table.
+    fn table_pane(
+        id: &str,
+        claude_pids: Vec<u32>,
+        registry: tempfile::TempDir,
+        config_dir: std::path::PathBuf,
+        processes: &[(u32, u32, &str, i64)],
+    ) -> ScriptedPane {
+        use crate::process_capture::process_tree::ProcessSnapshot;
+
+        fn no_kernel(_: u32) -> Option<String> {
+            None
+        }
         let scripted = crate::terminal::graceful_exit::fake_process_table::register_table(|root| {
             // A live read: `Default` alone is a stale table, which the probe
             // reads as UNKNOWN.
@@ -7606,11 +7640,9 @@ pub(crate) mod tests {
                 stale: false,
                 ..ProcessSnapshot::default()
             };
-            let of_claude = children.iter().map(|&(pid, name)| (pid, claude, name, 30));
-            for (pid, ppid, name, started) in [(root, 1, "bash", 10), (claude, root, image, 20)]
-                .into_iter()
-                .chain(of_claude)
-            {
+            let shell = std::iter::once((root, 1, "bash", 10));
+            for (pid, ppid, name, started) in shell.chain(processes.iter().copied()) {
+                let ppid = if ppid == ROOT { root } else { ppid };
                 snapshot.parent_map.entry(ppid).or_default().push(pid);
                 snapshot.creation_times.insert(pid, started);
                 snapshot.names.insert(pid, name.to_string());
@@ -7626,12 +7658,21 @@ pub(crate) mod tests {
         session.id = id.to_string();
         ScriptedPane {
             session: Arc::new(session),
-            claude_pids: vec![claude],
+            claude_pids,
             io,
             typed,
             _scripted: scripted,
             _registry: Some(registry),
         }
+    }
+
+    /// No `claude` in the pane: a shell and, under it, the `programs`.
+    pub(crate) fn shell_pane_with(programs: &[(u32, &str)]) -> ScriptedPane {
+        let registry = tempfile::tempdir().unwrap();
+        let config_dir = registry.path().join(".claude-one");
+        let of_shell = programs.iter().map(|&(pid, name)| (pid, ROOT, name, 20));
+        let processes: Vec<_> = of_shell.collect();
+        table_pane("test", Vec::new(), registry, config_dir, &processes)
     }
 
     /// One live `claude`, ZERO children — see [`ScriptedPane`].
@@ -10828,6 +10869,9 @@ pub(crate) mod tests {
             b"\x1b[12;2$y",
             b"\x1b[8;50;200t",
             b"\x1b[?1u",
+            // The pointer passes by, once with Ctrl held.
+            b"\x1b[<35;10;5M",
+            b"\x1b[<51;10;5M\x1b[<35;11;5M",
             b"\x1b]11;rgb:0000/0000/0000\x07",
             b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
             b"\x1bP1$r0m\x1b\\",
@@ -10853,6 +10897,11 @@ pub(crate) mod tests {
             b"\x1b[Z",
             b"\x1b[200~is\x1b[201~",
             b"\x1b[<0;10;5M",
+            b"\x1b[<0;10;5m",
+            b"\x1b[<32;10;5M",
+            b"\x1b[<64;10;5M",
+            b"\x1b[<35;10;5M\x1b[<0;10;5M",
+            b"\x1b[35;10;5M",
             b"\x1b[5R",
             b"\x1b[97;5u",
             b"\x1b[2004y",
