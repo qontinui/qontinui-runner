@@ -2,3 +2,4 @@
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-25T09:12:21Z	open	1						d6215f5f127736ff3897bf80fe488da44b2088f8	base=main
 2026-12-25T09:17:58Z	acquire	1	2026-12-25-devops-the-runner-embeds-memories-for-its-default-tenant-only					d6215f5f127736ff3897bf80fe488da44b2088f8	session=dbefe243-c47f-438f-a754-55354696880e worktree=/data/qontinui/agent-worktrees/01a2ac76-8b0c-7f62-b1ac-ba43316acb0a/qontinui-runner
+2026-12-25T13:09:04Z	release	1	2026-12-25-devops-the-runner-embeds-memories-for-its-default-tenant-only	d6215f5f127736ff3897bf80fe488da44b2088f8	0de507039d6a991bb546b1b058b9d165e309d039	review-arm:dbefe243-c47f-438f-a754-55354696880e@0de507039d6a991bb546b1b058b9d165e309d039	cargo-verify: verdict=VERIFIED repo=qontinui-runner crate_targets=36 tests_ran=22227 floor=none target_floor=none cargo_exit=0 tree_bracket=stable tree_samples=52	0de507039d6a991bb546b1b058b9d165e309d039	commits=4
