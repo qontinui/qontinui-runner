@@ -322,8 +322,10 @@ jobs:
       - name: Build Rust tests
         env:
           QONTINUI_DISABLE_KEYCHAIN: "1"
-          # ci.yml's hosted value on both legs (its `Build Rust tests` comment
-          # holds the OOM ladder that put both at 1).
+          # ci.yml's hosted ubuntu value (its `Build Rust tests` comment holds
+          # the OOM ladder). ci.yml's hosted windows leg builds with 4 jobs and 64
+          # codegen units since 2026-12-25; this workflow stays at 1 on purpose,
+          # because it measures test times, not the build.
           CARGO_BUILD_JOBS: "1"
         run: |
           set -o pipefail

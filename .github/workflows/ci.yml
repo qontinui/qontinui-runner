@@ -1117,8 +1117,8 @@ jobs:
       # the commit spike is transient peak, not steady-state; disk cost on
       # D: is the only cost. If JOBS=2 OOMs again at 32 GB, stop climbing:
       # revert the test step to JOBS=1 and keep this pagefile. (That happened
-      # on 2026-10-27, run 40449994591. JOBS=1 held on every leg until
-      # 2026-12-25.)
+      # on 2026-10-27, run 40449994591. JOBS=1 held on both hosted legs
+      # until 2026-12-25.)
       # Hosted only: the action needs admin, and a self-hosted Windows runner
       # account is not one. The pool's host provisions its own pagefile (the
       # nawa VM: 4 GiB on C: + 64 GiB on its data disk, scripts/winvm/).
@@ -1753,13 +1753,12 @@ jobs:
           #
           # `codegen_config` is empty unless RUNNER_TEST_CODEGEN_UNITS is set. It
           # names the one package, so the cached dependencies keep their
-          # fingerprints. Both profiles: `--tests` builds the test harnesses in
-          # `test` and the libs and `--bin`s they use in `dev`.
+          # fingerprints. `profile.dev`, not `profile.test`: `cargo build` uses
+          # its one requested profile for every unit, test harnesses included,
+          # so a `profile.test` override would do nothing here.
           codegen_config=()
           if [ -n "$RUNNER_TEST_CODEGEN_UNITS" ]; then
-            for profile in dev test; do
-              codegen_config+=(--config "profile.$profile.package.qontinui-runner.codegen-units=$RUNNER_TEST_CODEGEN_UNITS")
-            done
+            codegen_config+=(--config "profile.dev.package.qontinui-runner.codegen-units=$RUNNER_TEST_CODEGEN_UNITS")
           fi
           cargo build --tests --verbose "${codegen_config[@]}" -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
           echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"

@@ -2833,13 +2833,12 @@ fn the_hosted_windows_test_build_carries_both_measured_settings() {
     let lines: Vec<&str> = body.lines().map(str::trim).collect();
     for want in [
         r#"if [ -n "$RUNNER_TEST_CODEGEN_UNITS" ]; then"#,
-        "for profile in dev test; do",
-        r#"codegen_config+=(--config "profile.$profile.package.qontinui-runner.codegen-units=$RUNNER_TEST_CODEGEN_UNITS")"#,
+        r#"codegen_config+=(--config "profile.dev.package.qontinui-runner.codegen-units=$RUNNER_TEST_CODEGEN_UNITS")"#,
     ] {
         assert!(
             lines.contains(&want),
-            "`{BUILD}` must turn RUNNER_TEST_CODEGEN_UNITS into one `--config` per \
-             profile; missing `{want}`. Body was:\n{body}"
+            "`{BUILD}` must turn RUNNER_TEST_CODEGEN_UNITS into a \
+             `profile.dev` `--config`; missing `{want}`. Body was:\n{body}"
         );
     }
     assert!(

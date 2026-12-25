@@ -563,7 +563,8 @@ jobs:
           # parallelism it survives at, so start conservative.
           #
           # If wall-clock becomes the problem rather than OOM, JOBS=2 is the
-          # next thing to try (that is the value ci.yml settled on for Windows)
+          # next thing to try (ci.yml's hosted Windows test build runs at 4
+          # with 64 codegen units, measured on that build only)
           # — do not just delete the cap. Note this also caps the sidecar build
           # that tauri.conf.json's beforeBuildCommand kicks off, so the ubuntu
           # leg serializes two cold compiles; there is no cargo cache here.

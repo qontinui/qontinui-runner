@@ -177,8 +177,8 @@ cargo_build_jobs = 1
 #   meaning (fail-fast on the first failing binary), without the per-phase
 #   bounds; and `cargo test` also runs the doctests the split drops. The
 #   split exists to attribute an Actions-timeout expiry, which this lane's
-#   own per-step timeout does not need. ci.yml runs it at CARGO_BUILD_JOBS=2
-#   on windows; this lane is capped at 1 by [limits] above — a declared
+#   own per-step timeout does not need. ci.yml runs it at CARGO_BUILD_JOBS=4
+#   with 64 codegen units on hosted windows; this lane is capped at 1 by [limits] above — a declared
 #   difference (compile is slower here), not an equivalence. And because
 #   `cargo test` also runs the doctests the Actions split drops, a broken
 #   doctest reds THIS lane alone: that red is a real doctest defect, not drift.
