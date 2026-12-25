@@ -574,7 +574,9 @@ name = "resource-report-tests"
 observes = [
   "scripts/ci/resource-report.sh",
   "scripts/ci/resource-report-windows.ps1",
+  "scripts/ci/mem-heartbeat.sh",
   "scripts/tests/test_resource_report.sh",
+  "scripts/tests/test_mem_heartbeat.sh",
   "scripts/tests/fixtures/resource-report/**",
   ".github/workflows/resource-report-tests.yml",
 ]
