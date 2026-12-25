@@ -47,8 +47,8 @@ describe("this computer", () => {
       {
         computer: HERE,
         says:
-          "6 sessions that finished over a day ago are still open on spaceship. Most of them " +
-          "are sessions with unsent text. Only you can end this, in the tab.",
+          "6 sessions that finished over a day ago are still open on spaceship. The most common " +
+          "reason: sessions with unsent text. Only you can end this, in the tab.",
       },
     ]);
     expect(lines(read(aList({ rows: oldRows(5) })))).toEqual([]);
@@ -95,8 +95,8 @@ describe("this computer", () => {
   it("the pile is seen without a pass of the runner, only not what holds it", () => {
     const list = aList({ rows: null, overADay: 9 });
     expect(lines(read(list))[0].says).toBe(
-      "9 sessions that finished over a day ago are still open on spaceship. What holds most of " +
-        "them could not be read.",
+      "9 sessions that finished over a day ago are still open on spaceship. The most common " +
+        "reason could not be read.",
     );
   });
 
@@ -109,7 +109,7 @@ describe("this computer", () => {
       })),
     ];
     expect(lines(read(aList({ rows })))[0].says).toContain(
-      "Most of them are sessions running a repeating job.",
+      "The most common reason: sessions running a repeating job.",
     );
   });
 
@@ -161,7 +161,7 @@ describe("another computer", () => {
   it.each([
     [
       { overADayTopReason: "person_present" },
-      "on nawa. Most of them are sessions that somebody used within the last hour. It ends by itself",
+      "on nawa. The most common reason: sessions that somebody used within the last hour. It ends by itself",
     ],
     [
       { overADayTopReason: "unsent_text" },
@@ -169,14 +169,14 @@ describe("another computer", () => {
     ],
     [
       { overADayTopReason: "coord_unreadable" },
-      "Most of them are sessions on a runner that has lost contact.",
+      "The most common reason: sessions on a runner that has lost contact.",
     ],
     [
       { overADayTopReason: "closing_off:setting" },
       "held because closing is off. Only its owner can switch it on again.",
     ],
     [{ overADayTopReason: null }, "No reason was reported."],
-    [{ overADayTopReason: undefined }, "What holds most of them could not be read."],
+    [{ overADayTopReason: undefined }, "The most common reason could not be read."],
   ])("with %j", (over, words) => {
     expect(lines(nothingHere, others({ overADay: 7, ...over }))[0].says).toContain(words);
   });

@@ -257,7 +257,7 @@ fn a_taken_back_finish_is_spoken_of_only_to_a_session_that_waits_for_nothing() {
         |f| transcript(f).schedule.repeating = true,
         |f| transcript(f).schedule.wake_up = Some(NOW + HOUR),
         |f| f.switch = Switch::Shadow,
-        |f| f.switch = Switch::Paused,
+        |f| f.switch = Switch::Paused(PausedBy::FalseClose),
     ] {
         let facts = taken_back(change);
         assert!(!may_be_told(&facts), "{facts:?}");
@@ -497,7 +497,14 @@ fn row_9_what_is_wrong_with_the_computer_puts_it_on_the_list() {
             Switch::Off(OffBy::SettingsUnreadable),
             "closing_off:settings_unreadable",
         ),
-        (Switch::Paused, "closing_paused"),
+        (
+            Switch::Paused(PausedBy::FalseClose),
+            "closing_paused:false_close",
+        ),
+        (
+            Switch::Paused(PausedBy::MemoryUnreadable),
+            "closing_paused:memory_unreadable",
+        ),
     ] {
         let f = with(|f| f.switch = switch);
         assert_eq!(says(&first(&f)), (Step::List, 9, Some(reason)));
@@ -541,7 +548,7 @@ fn row(n: u8) -> fn(&mut Facts) {
         6 => |f| f.first_result = FirstResult::Waiting,
         7 => |f| f.own_work = OwnWork::OnlyHere,
         8 => |f| f.last_input = Some(NOW),
-        _ => |f| f.switch = Switch::Paused,
+        _ => |f| f.switch = Switch::Paused(PausedBy::FalseClose),
     }
 }
 

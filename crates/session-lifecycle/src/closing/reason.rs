@@ -44,8 +44,27 @@ pub enum Reason {
     CoordNotFinished,
     /// Closing is switched off on this computer.
     ClosingOff(OffBy),
-    /// Closing is paused after a close with work left.
-    ClosingPaused,
+    /// Closing is paused on this computer.
+    ClosingPaused(PausedBy),
+}
+
+/// What paused closing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PausedBy {
+    /// A close with work left (D8).
+    FalseClose,
+    /// What the runner knew of its finished sessions could not be read, so
+    /// whether closing was paused is not known.
+    MemoryUnreadable,
+}
+
+impl PausedBy {
+    pub fn word(self) -> &'static str {
+        match self {
+            PausedBy::FalseClose => "false_close",
+            PausedBy::MemoryUnreadable => "memory_unreadable",
+        }
+    }
 }
 
 /// Who switched closing off.
@@ -93,7 +112,8 @@ impl Reason {
             Reason::ClosingOff(OffBy::Setting) => "closing_off:setting",
             Reason::ClosingOff(OffBy::MachineSwitch) => "closing_off:machine_switch",
             Reason::ClosingOff(OffBy::SettingsUnreadable) => "closing_off:settings_unreadable",
-            Reason::ClosingPaused => "closing_paused",
+            Reason::ClosingPaused(PausedBy::FalseClose) => "closing_paused:false_close",
+            Reason::ClosingPaused(PausedBy::MemoryUnreadable) => "closing_paused:memory_unreadable",
         }
     }
 
@@ -119,7 +139,7 @@ impl Reason {
 
 /// Every reason. `OwnWorkUnread` comes after the reason whose word it shares, so
 /// `own_unsaved_work` reads as work that is really there.
-const ALL: [Reason; 21] = [
+const ALL: [Reason; 22] = [
     Reason::Exempt,
     Reason::ExemptionUnread,
     Reason::BackgroundWork,
@@ -140,7 +160,8 @@ const ALL: [Reason; 21] = [
     Reason::ClosingOff(OffBy::Setting),
     Reason::ClosingOff(OffBy::MachineSwitch),
     Reason::ClosingOff(OffBy::SettingsUnreadable),
-    Reason::ClosingPaused,
+    Reason::ClosingPaused(PausedBy::FalseClose),
+    Reason::ClosingPaused(PausedBy::MemoryUnreadable),
 ];
 
 /// The words of `reasons`, each once, in their order.

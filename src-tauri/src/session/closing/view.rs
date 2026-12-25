@@ -208,20 +208,15 @@ pub(crate) struct Closing {
 
 impl Closing {
     pub fn of(switch: Switch, pause: Option<&Pause>) -> Self {
-        // The closes are named beside it, so this word hides none of them.
-        let paused_by = match pause {
-            Some(pause) if pause.memory_unreadable => "memory_unreadable",
-            _ => "false_close",
-        };
         let (state, source) = match switch {
             Switch::On => ("on", None),
             Switch::Shadow => ("shadow", Some("setting")),
             Switch::Off(OffBy::Setting) => ("off", Some("setting")),
             Switch::Off(OffBy::MachineSwitch) => ("off", Some("machine_switch")),
             Switch::Off(OffBy::SettingsUnreadable) => ("off", Some("settings_unreadable")),
-            Switch::Paused => ("paused", Some(paused_by)),
+            Switch::Paused(by) => ("paused", Some(by.word())),
         };
-        let pause = pause.filter(|_| switch == Switch::Paused);
+        let pause = pause.filter(|_| matches!(switch, Switch::Paused(_)));
         Closing {
             state,
             source,
@@ -452,7 +447,9 @@ mod tests {
             closes: vec![close("s", "wake_up_pending"), close("t", "dialog_open")],
             memory_unreadable: false,
         };
-        let paused = |pause: &Pause| serde_json::to_value(Closing::of(Switch::Paused, Some(pause)));
+        let paused = |pause: &Pause| {
+            serde_json::to_value(Closing::of(Switch::Paused(pause.by()), Some(pause)))
+        };
         assert_eq!(
             paused(&pause).unwrap(),
             json!({"state": "paused", "source": "false_close", "since": 7,

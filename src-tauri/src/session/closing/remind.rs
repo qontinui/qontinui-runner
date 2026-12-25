@@ -11,6 +11,7 @@ use tracing::{info, warn};
 
 use super::coord::SessionRow;
 use super::facts::Round;
+use super::memory::Pause;
 use super::tabs::Tab;
 use super::{state, Here};
 use crate::terminal::limit_stop::transcript_countdown_armed;
@@ -27,7 +28,7 @@ pub(super) async fn tell(here: &Here, tab: &Tab, row: SessionRow) {
     let id = tab.claude_session_id();
     let (kept, paused) = state::with(|s| {
         let kept = s.memory.sessions.get(id).cloned();
-        (kept, s.memory.pause.is_some())
+        (kept, s.memory.pause.as_ref().map(Pause::by))
     });
     let Some(kept) = kept.filter(|kept| kept.to_say.is_some()) else {
         return;
@@ -55,7 +56,7 @@ pub(super) async fn tell(here: &Here, tab: &Tab, row: SessionRow) {
             return Ok(());
         }
         // Said once, whatever comes of it.
-        let Some(said) = state::with(|s| s.to_say(&id)) else {
+        let Some(said) = state::with(|s| s.take_to_say(&id)) else {
             return Ok(());
         };
         state::save();

@@ -189,8 +189,11 @@ fn a_session_is_told_once_why_its_finish_no_longer_counts() {
     let mut red = facts(STANDING, OwnWork::Saved);
     red.first_result = FirstResult::Red;
     s.judge("s", &red, heads(&["o/r#1"]), true).unwrap();
-    assert_eq!(s.to_say("s"), Some(ToSay::RedResult(vec!["o/r#1".into()])));
-    assert_eq!(s.to_say("s"), None);
+    assert_eq!(
+        s.take_to_say("s"),
+        Some(ToSay::RedResult(vec!["o/r#1".into()]))
+    );
+    assert_eq!(s.take_to_say("s"), None);
 
     let mut s = finished();
     let mut later = facts(STANDING, OwnWork::Saved);
@@ -199,7 +202,7 @@ fn a_session_is_told_once_why_its_finish_no_longer_counts() {
         ..Transcript::default()
     });
     s.judge("s", &later, heads(&["o/r#1"]), true).unwrap();
-    assert_eq!(s.to_say("s"), Some(ToSay::WorkedOn));
+    assert_eq!(s.take_to_say("s"), Some(ToSay::WorkedOn));
 }
 
 #[test]
@@ -209,7 +212,7 @@ fn a_refused_report_after_which_the_session_worked_on_is_like_a_finish_taken_bac
     let kept = &s.memory.sessions["s"];
     assert_eq!(kept.the_finish(), Some(Finish::TakenBack { at: NOW }));
     assert_eq!(kept.coord, about());
-    assert_eq!(s.to_say("s"), Some(ToSay::WorkedOn));
+    assert_eq!(s.take_to_say("s"), Some(ToSay::WorkedOn));
 }
 
 #[test]
@@ -330,7 +333,7 @@ fn a_session_that_runs_again_in_the_tab_has_not_left() {
     s.left("s", leaving(&decision, &facts, Before::default(), NOW));
     // Remembered over a restart, and also when its finish no longer counts.
     s.memory.let_go("s");
-    s.forget(|_| false);
+    s.forget(NOW + 48 * HOUR, |_| false);
     assert!(s.has_left("s"));
     s.runs_again("s");
     assert_eq!(s.left_tab_is_gone("s"), None);
@@ -438,7 +441,7 @@ fn a_restart_does_not_forget_what_a_session_has_to_hear() {
     s.ended("s", Ended::ByARestart, NOW);
     s.forget(NOW + HOUR, |_| false);
     assert_eq!(s.memory.sessions.len(), 2);
-    assert_eq!(s.to_say("s"), Some(ToSay::WorkedOn));
+    assert_eq!(s.take_to_say("s"), Some(ToSay::WorkedOn));
     s.forget(NOW + 24 * HOUR, |_| false);
     assert!(s.memory.sessions.is_empty());
 }

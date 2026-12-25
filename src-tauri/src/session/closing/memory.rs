@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use session_lifecycle::closing::audit::{self, Look};
 use session_lifecycle::closing::tell::{self, Event, Phase, Told};
 use session_lifecycle::closing::{
-    decide, Decision, Facts, Finish, Holds, Ms, Reason, HOUR, MINUTE,
+    decide, Decision, Facts, Finish, Holds, Ms, PausedBy, Reason, HOUR, MINUTE,
 };
 use uuid::Uuid;
 
@@ -44,6 +44,17 @@ pub struct Pause {
     /// This file could not be read when the runner started. Whether closing was
     /// paused, and which looks were due, is not known.
     pub memory_unreadable: bool,
+}
+
+impl Pause {
+    /// The closes are named beside it, so the lost memory hides none of them.
+    pub fn by(&self) -> PausedBy {
+        if self.memory_unreadable {
+            PausedBy::MemoryUnreadable
+        } else {
+            PausedBy::FalseClose
+        }
+    }
 }
 
 /// A session that was closed with work left, and what was open.

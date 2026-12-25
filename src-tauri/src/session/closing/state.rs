@@ -199,7 +199,7 @@ impl State {
     }
 
     /// What the session is to be told, if anything. Given out once.
-    pub fn to_say(&mut self, id: &str) -> Option<ToSay> {
+    pub fn take_to_say(&mut self, id: &str) -> Option<ToSay> {
         self.memory.sessions.get_mut(id)?.to_say.take()
     }
 

@@ -16,7 +16,7 @@ use super::closer::{self, Ending};
 use super::coord::{self, SessionRow};
 use super::events::{self, Message};
 use super::facts::{Look, Round};
-use super::memory::{Before, Kept};
+use super::memory::{Before, Kept, Pause};
 use super::recently_closed::Gone;
 use super::standing::Mark;
 use super::state::{self, Leaving, State, ToRecord};
@@ -253,7 +253,7 @@ async fn decide_and_close(
                 Some((tab, kept, failed))
             })
             .collect();
-        (finished, s.memory.pause.is_some())
+        (finished, s.memory.pause.as_ref().map(Pause::by))
     });
     if finished.is_empty() {
         state::with(|s| s.rows.clear());
@@ -486,7 +486,11 @@ pub(super) async fn close(here: &Here, tab: &Tab, by: By) -> Came {
     let (kept, failed, paused) = state::with(|s| {
         let kept = s.memory.sessions.get(id).cloned();
         let finish = kept.as_ref().and_then(|kept| kept.finish);
-        (kept, s.exit_failed(id, finish), s.memory.pause.is_some())
+        (
+            kept,
+            s.exit_failed(id, finish),
+            s.memory.pause.as_ref().map(Pause::by),
+        )
     });
     let kept = match still_finished(kept, tab.record.finished_at) {
         Ok(kept) => kept,

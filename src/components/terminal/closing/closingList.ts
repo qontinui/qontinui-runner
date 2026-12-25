@@ -4,7 +4,7 @@
  * reads and says it.
  */
 
-import { heldReason, MEMORY_UNREADABLE, type HeldReason } from "./pageWords";
+import { heldReason, type HeldReason } from "./pageWords";
 
 export interface ClosingRow {
   terminalId: string;
@@ -148,15 +148,11 @@ export function isKept(row: ClosingRow): boolean {
   return isLeftAlone(row) && row.reasons.includes("overlord_exempt");
 }
 
-function pausedBy(source: string | null): HeldReason {
-  return heldReason(source === MEMORY_UNREADABLE ? `closing_paused:${source}` : "closing_paused");
-}
-
 /** What stops this computer from closing tabs by itself; null while it does. */
 export function whyNotByItself({ state, source }: ClosingSwitch): HeldReason | null {
   if (state === "on") return null;
-  if (state === "paused") return pausedBy(source);
-  return heldReason(source === null ? "closing_off" : `closing_off:${source}`);
+  const word = state === "paused" ? "closing_paused" : "closing_off";
+  return heldReason(source === null ? word : `${word}:${source}`);
 }
 
 const OWN_WORK = "own_unsaved_work";

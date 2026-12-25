@@ -32,7 +32,7 @@ pub mod tell;
 #[cfg(test)]
 mod tests;
 
-pub use reason::{OffBy, Reason};
+pub use reason::{OffBy, PausedBy, Reason};
 
 /// Milliseconds since the epoch, or a length in milliseconds.
 pub type Ms = i64;
@@ -210,8 +210,8 @@ pub enum Switch {
     /// Everything is judged and logged, nothing closes.
     Shadow,
     Off(OffBy),
-    /// Stopped after a close with work left (D8), until the cause is recorded.
-    Paused,
+    /// Stopped until the cause is recorded.
+    Paused(PausedBy),
 }
 
 /// The typed `/exit` did not end the session.
@@ -614,7 +614,7 @@ fn row_9_close(f: &Facts, rows: &mut Rows<'_>) {
         Switch::On => {}
         Switch::Shadow => rows.hit(9, Step::List, Reason::ClosingOff(OffBy::Setting), None),
         Switch::Off(by) => rows.hit(9, Step::List, Reason::ClosingOff(by), None),
-        Switch::Paused => rows.hit(9, Step::List, Reason::ClosingPaused, None),
+        Switch::Paused(by) => rows.hit(9, Step::List, Reason::ClosingPaused(by), None),
     }
     if let Some(failed) = f.exit_failed {
         if failed.times >= EXIT_TRIES && f.now < failed.last + EXIT_AGAIN {

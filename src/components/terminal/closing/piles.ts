@@ -23,7 +23,7 @@ export const HERE = "here";
 export interface Pile {
   /** {@link HERE}, or the id of the other computer. */
   computer: string;
-  /** Which computer, how many, what holds most of them, and what ends that. */
+  /** Which computer, how many, the most common reason, and what ends that. */
   says: string;
 }
 

@@ -83,7 +83,13 @@ pub fn standing(said: &Said) -> Standing {
             _ => Standing::Mark(mark.at),
         },
         (Some(mark), None) => Standing::Mark(mark.at),
-        (None, Some(Row { status, since })) if status == Status::Finished => {
+        (
+            None,
+            Some(Row {
+                status: Status::Finished,
+                since,
+            }),
+        ) => {
             let at = since.unwrap_or(said.now);
             match said.taken_back {
                 Some(back) if !is_a_new_one(since, back, said.which) => Standing::TakenBack(back),

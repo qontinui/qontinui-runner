@@ -153,7 +153,9 @@ describe("each decision", () => {
 describe("closing that does not work", () => {
   it("holds what nothing else holds", () => {
     expect(says(aRow(), OFF)).toEqual(["Closing is switched off in the saved setting"]);
-    expect(says(aRow(), PAUSED)).toEqual(["Closing is paused"]);
+    expect(says(aRow(), PAUSED)).toEqual([
+      "Closing is paused: a tab was closed there with work left",
+    ]);
     expect(says(aHeldRow(), OFF)).toEqual(["There is unsent text in it"]);
   });
 

@@ -197,8 +197,10 @@ const SWITCH_IT_ON = {
   endedByForOthers: "Only its owner can switch it on again.",
 };
 
+/** What paused closing: a close that ended something. */
+const FALSE_CLOSE = "false_close";
 /** What paused closing when it was not a close that ended something. */
-export const MEMORY_UNREADABLE = "memory_unreadable";
+const MEMORY_UNREADABLE = "memory_unreadable";
 const NO_MEMORY = "the runner's memory of its finished sessions could not be read";
 
 /** `<word>:<source>`: what switched closing off, or paused it. */
@@ -216,6 +218,9 @@ const STOPPED_BY: Readonly<Record<string, Partial<HeldReason>>> = {
     endedBy: HOURLY_JOB,
     endedByForOthers: undefined,
     counted: "held because the settings file there cannot be read",
+  },
+  [`closing_paused:${FALSE_CLOSE}`]: {
+    says: "Closing is paused: a tab was closed there with work left",
   },
   [`closing_paused:${MEMORY_UNREADABLE}`]: { says: `Closing is paused: ${NO_MEMORY}` },
 };
@@ -256,12 +261,12 @@ export type PileCause =
   | { kind: "switched_off"; since: string | number | null }
   /** What stops closing for all of them. The page asks the computer's line for it. */
   | { kind: "stopped"; reason: HeldReason }
-  /** What holds most of them. */
+  /** The most common reason among them. */
   | { kind: "held"; reason: HeldReason }
   /** Nobody reported a reason. */
   | { kind: "not_reported" }
   | { kind: "unread" }
-  /** Nothing holds most of them. The page has no such case: its list is old. */
+  /** Most often nothing holds them. The page has no such case: its list is old. */
   | { kind: "closing" };
 
 export function lowerFirst(text: string): string {
@@ -277,17 +282,17 @@ function whyPiled(cause: PileCause, own: boolean, now: number): string {
     case "stopped":
       return `${cause.reason.says}. ${whoEnds(cause.reason, own)}`;
     case "held":
-      return `Most of them are sessions ${cause.reason.counted}. ${whoEnds(cause.reason, own)}`;
+      return `The most common reason: sessions ${cause.reason.counted}. ${whoEnds(cause.reason, own)}`;
     case "not_reported":
       return "No reason was reported.";
     case "unread":
-      return "What holds most of them could not be read.";
+      return "The most common reason could not be read.";
     case "closing":
-      return "Nothing holds most of them. They close by themselves, a few at a time.";
+      return "Most often nothing holds them. They close by themselves, a few at a time.";
   }
 }
 
-/** Which computer, how many, what holds most of them, and what ends that. */
+/** Which computer, how many, the most common reason, and what ends that. */
 export function oldPile(
   count: number,
   { hostname, own }: { hostname: string; own: boolean },
@@ -303,10 +308,20 @@ export interface Pause {
   source: string | null;
 }
 
+function whyPaused(source: string | null): string {
+  switch (source) {
+    case MEMORY_UNREADABLE:
+      return NO_MEMORY;
+    case FALSE_CLOSE:
+      return "a tab was closed there with work left";
+    default:
+      return "of something its runner has not named";
+  }
+}
+
 export function closingIsPaused(hostname: string, { since, source }: Pause, now: number): string {
-  const why = source === MEMORY_UNREADABLE ? NO_MEMORY : "a tab was closed there with work left";
   const long = isOverADay(since, now);
-  const paused = `Closing ${long ? "has been" : "is"} paused on ${hostname} ${sinceWhen(since, now)}, because ${why}.`;
+  const paused = `Closing ${long ? "has been" : "is"} paused on ${hostname} ${sinceWhen(since, now)}, because ${whyPaused(source)}.`;
   return long
     ? `${paused} In a day the hourly job has not lifted the pause.`
     : `${paused} The hourly job lifts the pause once it has the cause.`;

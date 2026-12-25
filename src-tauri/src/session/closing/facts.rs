@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use session_lifecycle::closing::{
-    Claude, Elsewhere, ExitFailed, Facts, Finish, FirstResult, Ms, OffBy, OwnWork, Prompt, Read,
-    Status, Switch,
+    Claude, Elsewhere, ExitFailed, Facts, Finish, FirstResult, Ms, OffBy, OwnWork, PausedBy,
+    Prompt, Read, Status, Switch,
 };
 
 use super::activity::{self, look_up, Activity, Found};
@@ -75,7 +75,7 @@ impl Round {
         tabs: &[Tab],
         rows: HashMap<String, SessionRow>,
         fresh: bool,
-        paused: bool,
+        paused: Option<PausedBy>,
     ) -> Option<Self> {
         let mut kept_running = crate::session::wind_down_observer::looping_terminal_ids(&here.app)?;
         kept_running.extend(crate::mcp::steward::steward_terminal_ids());
@@ -382,9 +382,9 @@ fn prompt_of(screen: &ScreenText, details: &mut Details) -> Read<Prompt> {
     }
 }
 
-/// Whether this computer closes tabs by itself now. `paused`: a close with work
-/// left has stopped it (D8).
-pub(super) fn switch(paused: bool) -> Switch {
+/// Whether this computer closes tabs by itself now. `paused`: what has stopped it
+/// (D8).
+pub(super) fn switch(paused: Option<PausedBy>) -> Switch {
     let by_the_machine = crate::session::finished_close::kill_switch_engaged()
         || !crate::session::wind_down_executor::enabled();
     let setting = crate::settings::get_finished_session_close();
@@ -394,15 +394,14 @@ pub(super) fn switch(paused: bool) -> Switch {
 fn switch_from(
     by_the_machine: bool,
     setting: Option<FinishedSessionClose>,
-    paused: bool,
+    paused: Option<PausedBy>,
 ) -> Switch {
     match setting {
         _ if by_the_machine => Switch::Off(OffBy::MachineSwitch),
         None => Switch::Off(OffBy::SettingsUnreadable),
         Some(FinishedSessionClose::Off) => Switch::Off(OffBy::Setting),
         Some(FinishedSessionClose::Shadow) => Switch::Shadow,
-        Some(FinishedSessionClose::On) if paused => Switch::Paused,
-        Some(FinishedSessionClose::On) => Switch::On,
+        Some(FinishedSessionClose::On) => paused.map_or(Switch::On, Switch::Paused),
     }
 }
 
@@ -543,13 +542,19 @@ mod tests {
     fn closing_is_on_only_when_nothing_says_otherwise() {
         use FinishedSessionClose as Setting;
         let off = Switch::Off;
+        let lost = Some(PausedBy::MemoryUnreadable);
         for (by_the_machine, setting, paused, expected) in [
-            (false, Some(Setting::On), false, Switch::On),
-            (false, Some(Setting::On), true, Switch::Paused),
-            (false, Some(Setting::Shadow), true, Switch::Shadow),
-            (false, Some(Setting::Off), true, off(OffBy::Setting)),
-            (false, None, false, off(OffBy::SettingsUnreadable)),
-            (true, Some(Setting::On), false, off(OffBy::MachineSwitch)),
+            (false, Some(Setting::On), None, Switch::On),
+            (
+                false,
+                Some(Setting::On),
+                lost,
+                Switch::Paused(PausedBy::MemoryUnreadable),
+            ),
+            (false, Some(Setting::Shadow), lost, Switch::Shadow),
+            (false, Some(Setting::Off), lost, off(OffBy::Setting)),
+            (false, None, None, off(OffBy::SettingsUnreadable)),
+            (true, Some(Setting::On), None, off(OffBy::MachineSwitch)),
         ] {
             assert_eq!(switch_from(by_the_machine, setting, paused), expected);
         }
