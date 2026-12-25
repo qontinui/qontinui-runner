@@ -368,6 +368,7 @@ pub(crate) fn tail_delivery(outcome: &IdlePromptOutcome) -> TailDelivery {
         IdlePromptOutcome::Submitted => TailDelivery::Delivered,
         IdlePromptOutcome::SubmitFailed(_) => TailDelivery::SubmitFailed,
         IdlePromptOutcome::GaveUp { .. }
+        | IdlePromptOutcome::BudgetSpent
         | IdlePromptOutcome::TerminalGone
         | IdlePromptOutcome::AlreadyBusy => TailDelivery::GaveUp,
     }
@@ -571,6 +572,9 @@ pub(crate) enum NudgeStep {
     Done,
     /// The idle watcher gave up: decide between `Esc` + retry and a stall.
     GaveUp { last_refusal: String },
+    /// Only the wake budget was in the way: watch again. The pane is not
+    /// stalled, so no `Esc` and no report.
+    Again,
     /// Report this stall now.
     Stalled(StallReason),
 }
@@ -584,6 +588,7 @@ pub(crate) fn nudge_step(outcome: IdlePromptOutcome) -> NudgeStep {
         | IdlePromptOutcome::TerminalGone => NudgeStep::Done,
         IdlePromptOutcome::SubmitFailed(_) => NudgeStep::Stalled(StallReason::SubmitFailed),
         IdlePromptOutcome::GaveUp { last_refusal } => NudgeStep::GaveUp { last_refusal },
+        IdlePromptOutcome::BudgetSpent => NudgeStep::Again,
     }
 }
 
@@ -802,6 +807,7 @@ async fn nudge_with_stall_recovery(p: &PostMigration, nudge: &str) -> NudgeEnd {
                 report_stalled(p, reason, screen.as_ref(), esc_sent).await;
                 return NudgeEnd::Stalled;
             }
+            NudgeStep::Again => continue,
             NudgeStep::GaveUp { last_refusal } => last_refusal,
         };
         let screen = pane_screen(&p.new_terminal_id);

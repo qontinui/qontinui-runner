@@ -392,6 +392,7 @@ mod verification;
 mod vga;
 mod video_recorder;
 mod vision;
+mod wake_budget;
 mod wake_handler; // Phase F.1 — qontinui:// custom-URL deep-link wake handler
 mod webview_recovery; // Dead-webview detection (WebView2 ProcessFailed) + in-process recovery
 mod win32_compat;

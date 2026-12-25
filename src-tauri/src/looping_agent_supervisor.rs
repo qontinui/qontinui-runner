@@ -1413,11 +1413,16 @@ async fn supervise_one(
         }
         Action::Nudge => {
             let Some((tid, session)) = &live else { return };
+            // Spent: the next tick decides again.
+            let Some(turn) = crate::wake_budget::draw().await else {
+                return;
+            };
             match session.submit_prompt(
                 &playbook::nudge_prompt(&rec.def.journal_path),
                 crate::terminal::session::PtyWriteCaller::LoopingAgentNudge,
             ) {
                 Ok(_) => {
+                    turn.started_a_turn();
                     info!(
                         agent = %rec.def.id,
                         terminal = %tid,

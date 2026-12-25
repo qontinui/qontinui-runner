@@ -741,6 +741,23 @@ fn a_continue_that_does_not_reach_the_pane_is_retried_at_most_three_times() {
     assert_eq!(l.claim("s", "e"), Claim::OutOfAttempts);
 }
 
+/// Mutation: count it like a give-up, and three busy minutes end the continue
+/// for good without one try.
+#[test]
+fn a_spent_wake_budget_is_not_an_attempt() {
+    let mut l = ContinueLedger::default();
+    for _ in 0..5 {
+        assert_eq!(l.claim("s", "e"), Claim::Claimed);
+        assert_eq!(
+            l.settle("s", "e", &IdlePromptOutcome::BudgetSpent),
+            Settled::Released {
+                attempts: 0,
+                retry: true,
+            }
+        );
+    }
+}
+
 #[tokio::test]
 async fn two_concurrent_hints_for_one_stop_submit_once() {
     let ledger: Mutex<Option<ContinueLedger>> = Mutex::new(None);

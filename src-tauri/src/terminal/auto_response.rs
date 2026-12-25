@@ -512,9 +512,15 @@ mod scheduler {
         });
     }
 
+    /// How often a waiting response asks the spent wake budget again.
+    const BUDGET_RETRY: Duration = Duration::from_secs(5);
+
     /// Resolve the live session for `tid` and submit `prompt` into it. If the
     /// session is gone (closed during the backoff), log and return — the
     /// scheduler state is reaped lazily by the next reload / process anyway.
+    ///
+    /// The match fires once, so while the device's wake budget is spent this
+    /// waits, and asks everything again before it types.
     ///
     /// Returns `true` only when the prompt was actually submitted into a live
     /// session (so the caller can gate audit reporting on a real injection).
@@ -527,30 +533,37 @@ mod scheduler {
         let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() else {
             return false;
         };
-        let Some(session) = tm.get(tid) else {
-            info!(
-                terminal_id = %tid,
-                "auto_response: session gone before scheduled submission — skipping"
-            );
-            return false;
+        let (session, turn) = loop {
+            let Some(session) = tm.get(tid) else {
+                info!(
+                    terminal_id = %tid,
+                    "auto_response: session gone before scheduled submission — skipping"
+                );
+                return false;
+            };
+            // Not into a session its user took away from the overlord. Read here and
+            // not at the match: the scheduled delay lies between the two.
+            let claude_session_id = app
+                .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
+                .and_then(|store| store.latest_open_on_terminal(tid, ""))
+                .map(|r| r.claude_session_id);
+            let exemption = crate::session::session_org_store::read_exemptions(&app)
+                .await
+                .read(claude_session_id.as_deref());
+            if exemption != qontinui_runner_lib::wind_down::ExemptionRead::NotExempt {
+                info!(
+                    terminal_id = %tid,
+                    ?exemption,
+                    "auto_response: the session is exempt from the overlord, or that cannot be read — skipping"
+                );
+                return false;
+            }
+            if let Some(turn) = crate::wake_budget::draw().await {
+                break (session, turn);
+            }
+            drop(session);
+            tokio::time::sleep(BUDGET_RETRY).await;
         };
-        // Not into a session its user took away from the overlord. Read here and
-        // not at the match: the scheduled delay lies between the two.
-        let claude_session_id = app
-            .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
-            .and_then(|store| store.latest_open_on_terminal(tid, ""))
-            .map(|r| r.claude_session_id);
-        let exemption = crate::session::session_org_store::read_exemptions(&app)
-            .await
-            .read(claude_session_id.as_deref());
-        if exemption != qontinui_runner_lib::wind_down::ExemptionRead::NotExempt {
-            info!(
-                terminal_id = %tid,
-                ?exemption,
-                "auto_response: the session is exempt from the overlord, or that cannot be read — skipping"
-            );
-            return false;
-        }
         if let Err(e) = session.submit_prompt(
             prompt,
             crate::terminal::session::PtyWriteCaller::AutoResponse {
@@ -564,6 +577,7 @@ mod scheduler {
             );
             return false;
         }
+        turn.started_a_turn();
         true
     }
 

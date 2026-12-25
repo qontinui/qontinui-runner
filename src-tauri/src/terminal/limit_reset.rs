@@ -694,6 +694,11 @@ impl ContinueLedger {
                 e.done = true;
                 Settled::Kept
             }
+            // Not an attempt: the pane was never tried.
+            IdlePromptOutcome::BudgetSpent => Settled::Released {
+                attempts: e.attempts,
+                retry: true,
+            },
             IdlePromptOutcome::TerminalGone
             | IdlePromptOutcome::SubmitFailed(_)
             | IdlePromptOutcome::GaveUp { .. } => {

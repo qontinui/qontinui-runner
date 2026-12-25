@@ -213,6 +213,23 @@ fn seam_delivered(message_id: &str) {
 #[cfg(not(any(debug_assertions, feature = "test-fixtures")))]
 fn seam_delivered(_message_id: &str) {}
 
+/// Who goes first when the wake budget cannot carry everyone: `blocking`, then
+/// the freshest. A message with no readable time goes last in its class.
+fn in_delivery_order(mut messages: Vec<PendingMessage>) -> Vec<PendingMessage> {
+    messages.sort_by_key(|m| {
+        let created_ms = m
+            .created_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.timestamp_millis());
+        (
+            m.priority != "blocking",
+            std::cmp::Reverse(created_ms.unwrap_or(i64::MIN)),
+        )
+    });
+    messages
+}
+
 /// Coord's pending set with the seam's injected messages appended (an id coord
 /// already returned is not added twice).
 fn with_seam_messages(
@@ -498,7 +515,8 @@ const DELIVERED_ARM_SLOT_BASE: usize = PUSH_MISS_SLOT_BASE + BlockReason::ALL.le
 const RECIPIENT_FINISHED_SLOT: usize = DELIVERED_ARM_SLOT_BASE + DeliveredArm::ALL.len();
 const RECIPIENT_EXEMPT_SLOT: usize = RECIPIENT_FINISHED_SLOT + 1;
 const EXEMPTION_UNREADABLE_SLOT: usize = RECIPIENT_EXEMPT_SLOT + 1;
-const PUSH_COUNTER_SLOTS: usize = EXEMPTION_UNREADABLE_SLOT + 1;
+const BUDGET_DEFERRED_SLOT: usize = EXEMPTION_UNREADABLE_SLOT + 1;
+const PUSH_COUNTER_SLOTS: usize = BUDGET_DEFERRED_SLOT + 1;
 
 fn push_counters() -> &'static [std::sync::atomic::AtomicU64; PUSH_COUNTER_SLOTS] {
     static COUNTERS: std::sync::OnceLock<[std::sync::atomic::AtomicU64; PUSH_COUNTER_SLOTS]> =
@@ -549,7 +567,8 @@ fn record_recipient_finished() {
 ///                  "session_id_unbound": n },
 ///   "delivered_arm": { "sdk": n, "terminal": n },
 ///   "recipient_finished": n,
-///   "recipient_exempt": n, "exemption_unreadable": n }
+///   "recipient_exempt": n, "exemption_unreadable": n,
+///   "budget_deferred": n }
 /// ```
 ///
 /// Every series is present even at zero — an absent key would read as "this
@@ -578,6 +597,7 @@ pub(crate) fn health_snapshot() -> serde_json::Value {
         "recipient_finished": counters[RECIPIENT_FINISHED_SLOT].load(Relaxed),
         "recipient_exempt": counters[RECIPIENT_EXEMPT_SLOT].load(Relaxed),
         "exemption_unreadable": counters[EXEMPTION_UNREADABLE_SLOT].load(Relaxed),
+        "budget_deferred": counters[BUDGET_DEFERRED_SLOT].load(Relaxed),
     })
 }
 
@@ -2076,6 +2096,9 @@ enum Held {
     /// Its recipient is finished ([`skip_finished_recipient`]).
     Finished,
     Exemption(ExemptionHold),
+    /// The device's wake budget is spent: a wait, not a fault of the pane, so
+    /// coord is not told.
+    WakeBudgetSpent,
 }
 
 /// Add `msg`, held for `reason` on `terminal_id`, to this tick's view.
@@ -2098,10 +2121,11 @@ fn note_view(
             Held::Blocked(r) => r.as_str(),
             Held::Finished => RECIPIENT_FINISHED_REASON,
             Held::Exemption(hold) => hold.as_str(),
+            Held::WakeBudgetSpent => "wake_budget_spent",
         },
         blocked_since: match reason {
             Held::Blocked(r) => tracker.first_seen_wall(&msg.message_id, r),
-            Held::Finished | Held::Exemption(_) => None,
+            Held::Finished | Held::Exemption(_) | Held::WakeBudgetSpent => None,
         }
         .map(|t| t.to_rfc3339()),
         veto: veto.map(str::to_string),
@@ -2597,7 +2621,7 @@ async fn deliver_once(
         None => Vec::new(),
     };
     let pending = PendingResponse {
-        messages: with_seam_messages(coord_messages, seam),
+        messages: in_delivery_order(with_seam_messages(coord_messages, seam)),
     };
     // Drop surfacing entries for messages no longer pending (delivered
     // elsewhere / cancelled / expired) so the tracker stays bounded.
@@ -2795,6 +2819,23 @@ async fn deliver_once(
         // pending rather than marking a keystroke that reached no process as
         // delivered.
         let framed = frame_message(msg);
+        // A spent budget defers this message, never the loop: the view is
+        // rebuilt on every tick and must still name the ones after it.
+        let Some(turn) = crate::wake_budget::draw().await else {
+            push_counters()[BUDGET_DEFERRED_SLOT]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let ResolvedTarget::Terminal { terminal_id, .. } = &target {
+                note_view(
+                    &mut view,
+                    tracker,
+                    terminal_id,
+                    msg,
+                    Held::WakeBudgetSpent,
+                    None,
+                );
+            }
+            continue;
+        };
         // The gate can take seconds, and the user may have pressed "Hands off"
         // meanwhile. The next tick finds it held and shows why.
         let exemptions =
@@ -2820,7 +2861,10 @@ async fn deliver_once(
                 .map(|_payload| DeliveredArm::Terminal),
         };
         let arm = match injected {
-            Ok(arm) => arm,
+            Ok(arm) => {
+                turn.started_a_turn();
+                arm
+            }
             Err(e) => {
                 // debug, not warn: this repeats every poll tick while the
                 // refusal lasts, and `surface_blocked_delivery` below already
@@ -4195,6 +4239,32 @@ mod tests {
     }
 
     #[test]
+    fn blocking_messages_go_first_then_the_freshest() {
+        let msg = |id: &str, priority: &str, created_at: Option<&str>| PendingMessage {
+            message_id: id.to_string(),
+            priority: priority.to_string(),
+            created_at: created_at.map(str::to_string),
+            ..phase6_msg()
+        };
+        let ids = |v: &[PendingMessage]| -> Vec<String> {
+            v.iter().map(|m| m.message_id.clone()).collect()
+        };
+        let mut sorted = in_delivery_order(vec![
+            msg("old", "normal", Some("2026-12-25T01:00:00Z")),
+            msg("undated", "normal", None),
+            msg("old-blocking", "blocking", Some("2026-12-24T01:00:00Z")),
+            // Later than `old`, in another offset.
+            msg("new", "normal", Some("2026-12-25T02:30:00+01:00")),
+            msg("new-blocking", "blocking", Some("2026-12-25T00:00:00Z")),
+        ]);
+        let order = ["new-blocking", "old-blocking", "new", "old", "undated"];
+        assert_eq!(ids(&sorted), order);
+        // A deferred message keeps its place on the next tick.
+        sorted.reverse();
+        assert_eq!(ids(&in_delivery_order(sorted)), order);
+    }
+
+    #[test]
     fn an_exemption_hold_counts_each_message_once() {
         let _serial = counter_test_guard();
         let count = |key: &str| health_snapshot()[key].as_u64().unwrap();
@@ -4477,6 +4547,7 @@ mod tests {
         assert_eq!(
             keys(&snap),
             [
+                "budget_deferred",
                 "delivered_arm",
                 "exemption_unreadable",
                 "push_miss",

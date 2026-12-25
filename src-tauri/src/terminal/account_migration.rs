@@ -1805,6 +1805,10 @@ pub(crate) enum IdlePromptOutcome {
     /// The deadline passed with no submission; `last_refusal` is why the last
     /// read was not ready.
     GaveUp { last_refusal: String },
+    /// The deadline passed with the prompt up and the device's wake budget
+    /// ([`crate::wake_budget`]) spent: nothing was typed, and nothing is wrong
+    /// with the pane.
+    BudgetSpent,
 }
 
 /// How long, and how patiently, [`prompt_when_idle`] waits.
@@ -1922,7 +1926,7 @@ const IDLE_WATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
 
 /// How one idle watch ([`watch_for_idle_prompt`]) ended.
 #[derive(Debug, PartialEq, Eq)]
-enum IdleWatchEnd {
+enum IdleWatchEnd<T> {
     /// The pane is gone.
     Gone,
     /// The pane's child exited before painting its prompt — `Some(code)` when
@@ -1934,10 +1938,12 @@ enum IdleWatchEnd {
     /// The pane shows a usage-limit stop and the wait stands down on one
     /// ([`IdleWait::stand_down_on_limit`]).
     LimitShown,
-    /// The idle prompt is up and settled: submit now.
-    Ready,
+    /// The idle prompt is up and settled, and the turn is drawn: submit now.
+    Ready(T),
     /// Nothing submittable by the deadline; the last refusal.
     GaveUp(String),
+    /// The prompt was up at the deadline, but no turn could be drawn.
+    BudgetSpent,
 }
 
 /// The idle watcher's loop over an injected pane reader (`None` = the pane is
@@ -1948,13 +1954,19 @@ enum IdleWatchEnd {
 /// was read for the full bound and logged `never painted its idle prompt` at
 /// 11:54:33, hiding the exit behind a give-up (plan
 /// `2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn`).
-async fn watch_for_idle_prompt<R>(
+///
+/// A ready prompt still needs a turn from `draw` ([`crate::wake_budget`]). While
+/// there is none the watch goes on, so the prompt is late rather than lost.
+async fn watch_for_idle_prompt<R, D, F, T>(
     mut read: R,
     poll: std::time::Duration,
     wait: IdleWait,
-) -> IdleWatchEnd
+    mut draw: D,
+) -> IdleWatchEnd<T>
 where
     R: FnMut() -> Option<super::respawn_liveness::PaneReading>,
+    D: FnMut() -> F,
+    F: std::future::Future<Output = Option<T>>,
 {
     let until = tokio::time::Instant::now() + wait.deadline;
     let mut debounce = ReadyDebounce::default();
@@ -1969,11 +1981,14 @@ where
         let refusal = match idle_step(reading.screen, &mut debounce, wait) {
             IdleStep::StandDown => return IdleWatchEnd::Busy,
             IdleStep::LimitShown => return IdleWatchEnd::LimitShown,
-            IdleStep::Submit => return IdleWatchEnd::Ready,
-            IdleStep::Wait(why) => why,
+            IdleStep::Submit => match draw().await {
+                Some(turn) => return IdleWatchEnd::Ready(turn),
+                None => None,
+            },
+            IdleStep::Wait(why) => Some(why),
         };
         if tokio::time::Instant::now() >= until {
-            return IdleWatchEnd::GaveUp(refusal);
+            return refusal.map_or(IdleWatchEnd::BudgetSpent, IdleWatchEnd::GaveUp);
         }
     }
 }
@@ -2009,6 +2024,7 @@ pub(crate) async fn prompt_when_idle(
         },
         IDLE_WATCH_POLL,
         wait,
+        crate::wake_budget::draw,
     )
     .await;
     match end {
@@ -2045,7 +2061,7 @@ pub(crate) async fn prompt_when_idle(
                 last_refusal: LIMIT_SHOWN_REFUSAL.to_string(),
             }
         }
-        IdleWatchEnd::Ready => {
+        IdleWatchEnd::Ready(turn) => {
             let Some(session) = session_now() else {
                 info!(
                     terminal_id,
@@ -2059,6 +2075,7 @@ pub(crate) async fn prompt_when_idle(
                 crate::terminal::session::PtyWriteCaller::AccountMigration,
             ) {
                 Ok(_) => {
+                    turn.started_a_turn();
                     info!(terminal_id, label, "prompt-when-idle submitted");
                     // Anything the pane renders after a RUNNER submission is
                     // the session working, not the transcript replaying: lift
@@ -2082,6 +2099,13 @@ pub(crate) async fn prompt_when_idle(
                 "prompt-when-idle: resumed CLI never painted its idle prompt within the wait — giving up"
             );
             IdlePromptOutcome::GaveUp { last_refusal }
+        }
+        IdleWatchEnd::BudgetSpent => {
+            info!(
+                terminal_id,
+                label, "prompt-when-idle: this computer's wake budget was spent for the whole wait"
+            );
+            IdlePromptOutcome::BudgetSpent
         }
     }
 }
@@ -3961,6 +3985,11 @@ mod tests {
         crate::terminal::respawn_liveness::PaneReading { exited, screen }
     }
 
+    /// A wake budget with a place free.
+    async fn drawn() -> Option<()> {
+        Some(())
+    }
+
     /// The 11:51Z shape (plan
     /// 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn): a
     /// resumed pane whose child already EXITED 127 is not read for the full
@@ -3977,6 +4006,7 @@ mod tests {
             },
             IDLE_WATCH_POLL,
             IdleWait::NUDGE,
+            drawn,
         )
         .await;
         assert_eq!(end, IdleWatchEnd::ChildExited(Some(127)));
@@ -3996,20 +4026,21 @@ mod tests {
             watch_for_idle_prompt(
                 || Some(reading(Some(None), idle_bypass_screen())),
                 poll,
-                wait
+                wait,
+                drawn
             )
             .await,
             IdleWatchEnd::ChildExited(None),
             "an exited child wins over a prompt still on its last frame"
         );
         assert_eq!(
-            watch_for_idle_prompt(|| None, poll, wait).await,
+            watch_for_idle_prompt(|| None, poll, wait, drawn).await,
             IdleWatchEnd::Gone
         );
         let rule = "─".repeat(75);
         let busy = v2_screen(&["✻ Compiling… (esc to interrupt)", &rule, "❯\u{a0}"], 2, 2);
         assert_eq!(
-            watch_for_idle_prompt(|| Some(reading(None, busy.clone())), poll, wait).await,
+            watch_for_idle_prompt(|| Some(reading(None, busy.clone())), poll, wait, drawn).await,
             IdleWatchEnd::Busy
         );
         let reads = std::cell::Cell::new(0u32);
@@ -4020,10 +4051,11 @@ mod tests {
                     Some(reading(None, idle_bypass_screen()))
                 },
                 poll,
-                wait
+                wait,
+                drawn
             )
             .await,
-            IdleWatchEnd::Ready
+            IdleWatchEnd::Ready(())
         );
         assert_eq!(
             reads.get(),
@@ -4040,10 +4072,35 @@ mod tests {
             },
             poll,
             wait,
+            drawn,
         )
         .await;
         assert!(matches!(end, IdleWatchEnd::GaveUp(_)), "{end:?}");
         assert!(started.elapsed() >= deadline);
+    }
+
+    /// The prompt is up and the wake budget is spent. A place that comes free is
+    /// taken at the next read, and a wait that never got one says so instead of
+    /// blaming the pane. Mutation: end the watch at the first refused draw.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_prompt_waits_for_a_turn_inside_its_own_deadline() {
+        let watch = |free_after: u32| {
+            let asked = std::cell::Cell::new(0u32);
+            watch_for_idle_prompt(
+                || Some(reading(None, idle_bypass_screen())),
+                IDLE_WATCH_POLL,
+                IdleWait::NUDGE,
+                move || {
+                    asked.set(asked.get() + 1);
+                    let turn = (asked.get() > free_after).then_some(());
+                    async move { turn }
+                },
+            )
+        };
+        assert_eq!(watch(3).await, IdleWatchEnd::Ready(()));
+        let started = tokio::time::Instant::now();
+        assert_eq!(watch(u32::MAX).await, IdleWatchEnd::BudgetSpent);
+        assert!(started.elapsed() >= IDLE_WATCH_DEADLINE);
     }
 
     /// The screen every resumed session actually paints: bypass mode, so the

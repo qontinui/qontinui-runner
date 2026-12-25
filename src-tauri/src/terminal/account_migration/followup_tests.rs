@@ -479,6 +479,8 @@ fn a_failed_nudge_write_is_a_stall() {
     ] {
         assert_eq!(nudge_step(done), NudgeStep::Done);
     }
+    // The pane was ready and only the budget was not: no `Esc`, no stall.
+    assert_eq!(nudge_step(IdlePromptOutcome::BudgetSpent), NudgeStep::Again);
     assert_eq!(
         nudge_step(IdlePromptOutcome::GaveUp {
             last_refusal: "x".into()
@@ -858,6 +860,7 @@ async fn a_limit_menu_during_the_catch_up_ends_it_and_rescans_once_released() {
                 },
                 am::IDLE_WATCH_POLL,
                 CATCH_UP_WAIT,
+                || async { Some(()) },
             )
             .await;
             assert!(
