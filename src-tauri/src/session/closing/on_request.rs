@@ -127,12 +127,10 @@ impl CloseNowReply {
         use CloseNowResult::{Busy, Closed, NotACandidate, NotClosed, Skipped};
         let (result, reason, wind_down_outcome) = match came.answer {
             Answer::Ended(_) => (Closed, None, Some("closed")),
-            Answer::LivesOn(_) => (
-                NotClosed,
-                Some(Reason::ExitStuck.word()),
-                Some("exit_stuck"),
-            ),
-            Answer::Unread(_) => (NotClosed, Some(Reason::ActivityUnreadable.word()), None),
+            // The tab is gone, so no word for what holds a tab fits. An order from
+            // the web page is answered with the same two.
+            Answer::LivesOn(_) => (NotClosed, Some("lives_on"), None),
+            Answer::Unread(_) => (NotClosed, Some("process_unread"), None),
             Answer::StillThere(_) => (
                 NotClosed,
                 Some(Reason::ExitRefused.word()),
@@ -284,11 +282,11 @@ mod tests {
         }
         assert_eq!(
             said(Answer::LivesOn(vec![7])),
-            (NotClosed, Some("exit_stuck"), Some("exit_stuck"))
+            (NotClosed, Some("lives_on"), None)
         );
         assert_eq!(
             said(Answer::Unread("no table".into())),
-            (NotClosed, Some("activity_unreadable"), None)
+            (NotClosed, Some("process_unread"), None)
         );
         assert_eq!(
             said(Answer::StillThere(Err("still there".into()))),
