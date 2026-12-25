@@ -2956,8 +2956,8 @@ mod tests {
     #[test]
     fn the_shim_plus_a_background_bash_is_still_live_children() {
         use qontinui_runner_lib::wind_down::{
-            eligibility, Eligibility, EligibilityInputs, GridIdle, SessionKind, Sideband,
-            WorkStatus,
+            eligibility, Eligibility, EligibilityInputs, ExemptionRead, GridIdle, SessionKind,
+            Sideband, WorkStatus,
         };
         let now_s = chrono::Utc::now().timestamp();
         let now_ms = now_s * 1000;
@@ -3036,6 +3036,7 @@ mod tests {
             eligibility(
                 &EligibilityInputs {
                     kind: SessionKind::Terminal,
+                    exemption: ExemptionRead::NotExempt,
                     work_status: WorkStatus::Finished,
                     sideband: Sideband::NeverReported,
                     grid: GridIdle::Idle { since_ms: 1_000 },

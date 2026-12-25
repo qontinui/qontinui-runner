@@ -109,7 +109,10 @@ use tauri::Manager;
 use tokio::sync::{watch, Mutex};
 use tracing::{debug, info, warn};
 
+use qontinui_runner_lib::wind_down::ExemptionRead;
+
 use crate::mcp::types::ApiState;
+use crate::session::session_org_store::Exemptions;
 
 /// How often the loop polls the mailbox. 10s sits in the plan's ~5-15s window
 /// — responsive enough that an author's CI-red rework prompt lands within a
@@ -251,6 +254,9 @@ struct DeliveryGuard {
     /// held message once rather than once per poll tick. Trimmed to coord's
     /// pending set every tick.
     finished_held: std::collections::HashSet<String>,
+    /// The same for messages held by the recipient's exemption
+    /// ([`exemption_hold`]).
+    exemption_held: std::collections::HashSet<String>,
 }
 
 impl DeliveryGuard {
@@ -490,7 +496,9 @@ const DELIVERED_ARM_SLOT_BASE: usize = PUSH_MISS_SLOT_BASE + BlockReason::ALL.le
 /// `DELIVERY_BLOCKED_REASONS` refuses unknown reasons and a POST would raise
 /// an alert for correct behaviour.
 const RECIPIENT_FINISHED_SLOT: usize = DELIVERED_ARM_SLOT_BASE + DeliveredArm::ALL.len();
-const PUSH_COUNTER_SLOTS: usize = RECIPIENT_FINISHED_SLOT + 1;
+const RECIPIENT_EXEMPT_SLOT: usize = RECIPIENT_FINISHED_SLOT + 1;
+const EXEMPTION_UNREADABLE_SLOT: usize = RECIPIENT_EXEMPT_SLOT + 1;
+const PUSH_COUNTER_SLOTS: usize = EXEMPTION_UNREADABLE_SLOT + 1;
 
 fn push_counters() -> &'static [std::sync::atomic::AtomicU64; PUSH_COUNTER_SLOTS] {
     static COUNTERS: std::sync::OnceLock<[std::sync::atomic::AtomicU64; PUSH_COUNTER_SLOTS]> =
@@ -540,7 +548,8 @@ fn record_recipient_finished() {
 ///   "push_miss": { "target_not_live": n, "pty_never_idle": n, "no_pusher": n,
 ///                  "session_id_unbound": n },
 ///   "delivered_arm": { "sdk": n, "terminal": n },
-///   "recipient_finished": n }
+///   "recipient_finished": n,
+///   "recipient_exempt": n, "exemption_unreadable": n }
 /// ```
 ///
 /// Every series is present even at zero — an absent key would read as "this
@@ -567,6 +576,8 @@ pub(crate) fn health_snapshot() -> serde_json::Value {
         "push_miss": serde_json::Value::Object(push_miss),
         "delivered_arm": serde_json::Value::Object(delivered_arm),
         "recipient_finished": counters[RECIPIENT_FINISHED_SLOT].load(Relaxed),
+        "recipient_exempt": counters[RECIPIENT_EXEMPT_SLOT].load(Relaxed),
+        "exemption_unreadable": counters[EXEMPTION_UNREADABLE_SLOT].load(Relaxed),
     })
 }
 
@@ -1752,6 +1763,70 @@ fn skip_finished_recipient(
     true
 }
 
+/// Why the recipient's exemption holds a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExemptionHold {
+    /// Its user pressed "Hands off".
+    Exempt,
+    /// Whether they did cannot be read, so nothing is typed.
+    Unreadable,
+}
+
+impl ExemptionHold {
+    /// The pending view's pseudo-reason: shown on the badge, never posted to
+    /// coord, whose reasons do not include it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Exempt => "recipient_exempt",
+            Self::Unreadable => "exemption_unreadable",
+        }
+    }
+}
+
+/// May the product type into this recipient? Both arms ask, before the gate
+/// and once more directly before the write, by the key [`recipient_finished`]
+/// uses.
+fn exemption_hold(exemptions: &Exemptions, target: &ResolvedTarget) -> Option<ExemptionHold> {
+    let key = match target {
+        ResolvedTarget::Sdk { task_run_id } => task_run_id,
+        ResolvedTarget::Terminal {
+            claude_session_id, ..
+        } => claude_session_id,
+    };
+    match exemptions.read(Some(key)) {
+        ExemptionRead::NotExempt => None,
+        ExemptionRead::Exempt => Some(ExemptionHold::Exempt),
+        ExemptionRead::Unreadable => Some(ExemptionHold::Unreadable),
+    }
+}
+
+/// Count and log a held message the first time it is held; it stays pending.
+fn note_exemption_hold(
+    hold: ExemptionHold,
+    exemptions: &Exemptions,
+    held: &mut std::collections::HashSet<String>,
+    message_id: &str,
+    to_session: &str,
+) {
+    if !held.insert(message_id.to_string()) {
+        return;
+    }
+    let slot = match hold {
+        ExemptionHold::Exempt => RECIPIENT_EXEMPT_SLOT,
+        ExemptionHold::Unreadable => EXEMPTION_UNREADABLE_SLOT,
+    };
+    push_counters()[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let why = match exemptions {
+        Exemptions::Unreadable(why) => why.as_str(),
+        Exemptions::Known(_) => "its user took it away from the overlord",
+    };
+    info!(
+        "session_message_poller: msg {message_id} to session {to_session} held — {}: {why}; \
+         leaving it pending",
+        hold.as_str()
+    );
+}
+
 /// Does the runner host `session_id` — would [`resolve_target`] route a
 /// message to it right now? The ONE "live local session the runner hosts"
 /// predicate, shared with the session census's `runner_hosted` column so the
@@ -1868,11 +1943,12 @@ const RECIPIENT_FINISHED_REASON: &str = "recipient_finished";
 pub(crate) struct PendingViewEntry {
     message_id: String,
     priority: String,
-    /// The block reason's wire value ([`BlockReason::as_str`]), or
-    /// `recipient_finished`.
+    /// The block reason's wire value ([`BlockReason::as_str`]),
+    /// `recipient_finished`, or an [`ExemptionHold`]'s.
     reason: &'static str,
     /// When this message was first seen blocked for `reason` (RFC 3339);
-    /// `None` for a held finished recipient, which has no blocked clock.
+    /// `None` for a held finished or exempt recipient, which has no blocked
+    /// clock.
     blocked_since: Option<String>,
     /// For a `pty_never_idle` paste-gate miss, which conjunct held the pane
     /// ([`GateMiss::veto`]: e.g. the registry not reading `idle`); `None`
@@ -1993,13 +2069,22 @@ pub(crate) async fn pending_view_handler() -> axum::Json<serde_json::Value> {
     axum::Json(body)
 }
 
-/// Add `msg`, blocked for `reason` on `terminal_id`, to this tick's view.
+/// Why a message is in the view.
+#[derive(Debug, Clone, Copy)]
+enum Held {
+    Blocked(BlockReason),
+    /// Its recipient is finished ([`skip_finished_recipient`]).
+    Finished,
+    Exemption(ExemptionHold),
+}
+
+/// Add `msg`, held for `reason` on `terminal_id`, to this tick's view.
 fn note_view(
     view: &mut std::collections::BTreeMap<String, Vec<PendingViewEntry>>,
     tracker: &SurfacingTracker,
     terminal_id: &str,
     msg: &PendingMessage,
-    reason: Option<BlockReason>,
+    reason: Held,
     veto: Option<&str>,
 ) {
     let entry = PendingViewEntry {
@@ -2009,10 +2094,16 @@ fn note_view(
         } else {
             msg.priority.clone()
         },
-        reason: reason.map_or(RECIPIENT_FINISHED_REASON, BlockReason::as_str),
-        blocked_since: reason
-            .and_then(|r| tracker.first_seen_wall(&msg.message_id, r))
-            .map(|t| t.to_rfc3339()),
+        reason: match reason {
+            Held::Blocked(r) => r.as_str(),
+            Held::Finished => RECIPIENT_FINISHED_REASON,
+            Held::Exemption(hold) => hold.as_str(),
+        },
+        blocked_since: match reason {
+            Held::Blocked(r) => tracker.first_seen_wall(&msg.message_id, r),
+            Held::Finished | Held::Exemption(_) => None,
+        }
+        .map(|t| t.to_rfc3339()),
         veto: veto.map(str::to_string),
     };
     view.entry(terminal_id.to_string()).or_default().push(entry);
@@ -2519,6 +2610,9 @@ async fn deliver_once(
     guard
         .finished_held
         .retain(|id| pending_ids.contains(id.as_str()));
+    guard
+        .exemption_held
+        .retain(|id| pending_ids.contains(id.as_str()));
     let mut view: std::collections::BTreeMap<String, Vec<PendingViewEntry>> =
         std::collections::BTreeMap::new();
     if pending.messages.is_empty() {
@@ -2597,7 +2691,14 @@ async fn deliver_once(
                 if let Some(terminal_id) =
                     crate::session::census::local_unbound_terminal(to_session, now)
                 {
-                    note_view(&mut view, tracker, &terminal_id, msg, Some(reason), None);
+                    note_view(
+                        &mut view,
+                        tracker,
+                        &terminal_id,
+                        msg,
+                        Held::Blocked(reason),
+                        None,
+                    );
                 }
             }
             continue;
@@ -2613,10 +2714,35 @@ async fn deliver_once(
             to_session,
         ) {
             if let ResolvedTarget::Terminal { terminal_id, .. } = &target {
-                note_view(&mut view, tracker, terminal_id, msg, None, None);
+                note_view(&mut view, tracker, terminal_id, msg, Held::Finished, None);
             }
             continue;
         }
+
+        // Nor is one its user took away from the overlord.
+        let exemptions =
+            crate::session::session_org_store::read_exemptions(&api_state.app_handle).await;
+        if let Some(hold) = exemption_hold(&exemptions, &target) {
+            note_exemption_hold(
+                hold,
+                &exemptions,
+                &mut guard.exemption_held,
+                &msg.message_id,
+                to_session,
+            );
+            if let ResolvedTarget::Terminal { terminal_id, .. } = &target {
+                note_view(
+                    &mut view,
+                    tracker,
+                    terminal_id,
+                    msg,
+                    Held::Exemption(hold),
+                    None,
+                );
+            }
+            continue;
+        }
+        guard.exemption_held.remove(&msg.message_id);
 
         // Turn arbitration: SDK queues safely; a typed terminal PTY must be
         // idle, and its input box must also be EMPTY (an operator may be
@@ -2649,7 +2775,7 @@ async fn deliver_once(
                                 tracker,
                                 terminal_id,
                                 msg,
-                                Some(reason),
+                                Held::Blocked(reason),
                                 miss.veto(),
                             );
                         }
@@ -2669,6 +2795,13 @@ async fn deliver_once(
         // pending rather than marking a keystroke that reached no process as
         // delivered.
         let framed = frame_message(msg);
+        // The gate can take seconds, and the user may have pressed "Hands off"
+        // meanwhile. The next tick finds it held and shows why.
+        let exemptions =
+            crate::session::session_org_store::read_exemptions(&api_state.app_handle).await;
+        if exemption_hold(&exemptions, &target).is_some() {
+            continue;
+        }
         let injected: Result<DeliveredArm, String> = match inject {
             Inject::Sdk(task_run_id) => {
                 crate::claude_session::worker_message::send_message_to_worker_via_handle(
@@ -2713,7 +2846,7 @@ async fn deliver_once(
                         tracker,
                         terminal_id,
                         msg,
-                        Some(BlockReason::TargetNotLive),
+                        Held::Blocked(BlockReason::TargetNotLive),
                         None,
                     );
                 }
@@ -3619,7 +3752,15 @@ mod tests {
             &t,
             "term-1",
             &msg,
-            Some(BlockReason::SessionIdUnbound),
+            Held::Blocked(BlockReason::SessionIdUnbound),
+            None,
+        );
+        note_view(
+            &mut by_terminal,
+            &t,
+            "term-1",
+            &msg,
+            Held::Exemption(ExemptionHold::Exempt),
             None,
         );
         let fresh = ViewRecord {
@@ -3634,6 +3775,9 @@ mod tests {
         assert_eq!(entry["priority"], "normal");
         assert_eq!(entry["reason"], "session_id_unbound");
         assert!(entry["blockedSince"].is_string());
+        let exempt = &v["byTerminal"]["term-1"][1];
+        assert_eq!(exempt["reason"], "recipient_exempt");
+        assert!(exempt["blockedSince"].is_null());
 
         let stale = render_pending_view(Some(&fresh), t0 + PENDING_VIEW_STALE_AFTER * 2);
         assert_eq!(stale["state"], "unknown");
@@ -4019,6 +4163,70 @@ mod tests {
         assert_eq!(after, before, "no skip, no bump");
     }
 
+    /// "Hands off" holds a message in both arms; an unreadable store holds every
+    /// message; anything else is delivered as before, whoever started the
+    /// session.
+    #[test]
+    fn an_exempt_recipient_is_held_in_both_arms_and_an_unreadable_store_holds_all() {
+        let sdk = ResolvedTarget::Sdk {
+            task_run_id: "task-1".to_string(),
+        };
+        let terminal = ResolvedTarget::Terminal {
+            terminal_id: "term-1".to_string(),
+            claude_session_id: "csid-1".to_string(),
+        };
+        let exempt = |id: &str| Exemptions::Known([id.to_string()].into());
+        for (target, key) in [(&sdk, "task-1"), (&terminal, "csid-1")] {
+            assert_eq!(
+                exemption_hold(&exempt(key), target),
+                Some(ExemptionHold::Exempt)
+            );
+            // The terminal is not the session: a flag on the tab's id is none.
+            assert_eq!(exemption_hold(&exempt("term-1"), target), None);
+            assert_eq!(
+                exemption_hold(&Exemptions::Known(Default::default()), target),
+                None
+            );
+            assert_eq!(
+                exemption_hold(&Exemptions::Unreadable("torn".into()), target),
+                Some(ExemptionHold::Unreadable)
+            );
+        }
+    }
+
+    #[test]
+    fn an_exemption_hold_counts_each_message_once() {
+        let _serial = counter_test_guard();
+        let count = |key: &str| health_snapshot()[key].as_u64().unwrap();
+        let before = (count("recipient_exempt"), count("exemption_unreadable"));
+        let mut held = std::collections::HashSet::new();
+        let known = Exemptions::Known(["s".to_string()].into());
+        for _tick in 0..2 {
+            note_exemption_hold(ExemptionHold::Exempt, &known, &mut held, "m-1", "s");
+        }
+        let torn = Exemptions::Unreadable("torn".into());
+        note_exemption_hold(ExemptionHold::Unreadable, &torn, &mut held, "m-2", "s");
+        let after = (count("recipient_exempt"), count("exemption_unreadable"));
+        assert_eq!(after, (before.0 + 1, before.1 + 1));
+    }
+
+    /// `deliver_once` needs a live app, so where it asks is pinned by source:
+    /// before the arms part, and again after the gate, right before the write.
+    #[test]
+    fn deliver_once_asks_for_the_exemption_before_the_gate_and_before_the_write() {
+        let src = include_str!("session_message_poller.rs");
+        let (_, rest) = src.split_once("async fn deliver_once(").unwrap();
+        let (body, _) = rest.split_once("pub mod commands").unwrap();
+        let at: Vec<usize> = body
+            .match_indices("exemption_hold(&exemptions, &target)")
+            .map(|(i, _)| i)
+            .collect();
+        let gate = body.find("paste_gate(").unwrap();
+        let write = body.find("send_message_to_worker_via_handle(").unwrap();
+        assert_eq!(at.len(), 2);
+        assert!(at[0] < gate && gate < at[1] && at[1] < write);
+    }
+
     #[test]
     fn absent_record_resolves_none() {
         // A session this device has never recorded is not ours to inject
@@ -4270,8 +4478,10 @@ mod tests {
             keys(&snap),
             [
                 "delivered_arm",
+                "exemption_unreadable",
                 "push_miss",
                 "push_ok",
+                "recipient_exempt",
                 "recipient_finished"
             ]
         );
@@ -4541,7 +4751,7 @@ mod tests {
             &t,
             "term-v",
             &msg,
-            coarse_reason(miss),
+            Held::Blocked(coarse_reason(miss).unwrap()),
             miss.veto(),
         );
         let record = ViewRecord {

@@ -14,6 +14,7 @@ import type { TerminalTab } from "../useTerminalManager";
 import type { ZoneAssignments, SessionState } from "../useZoneLayout";
 import { isNonDurablePty, NON_DURABLE_TOOLTIP, NON_DURABLE_LABEL } from "../sessionDurability";
 import { TenantBadge } from "../TenantBadge";
+import { OverlordExemptionButton } from "../OverlordExemptionButton";
 import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { TabPaneLabel } from "../PaneLabelView";
 import { RemoteTabControls } from "../RemoteTabControls";
@@ -356,6 +357,7 @@ function CompactZoneCardInner({
             Self-hides for a tab with no Claude session, like every other mount
             site. */}
         <SessionInfoDropdown claudeSessionId={tab.claudeSessionId} zoneIndex={zoneIndex} />
+        {!tab.remote && <OverlordExemptionButton claudeSessionId={tab.claudeSessionId} />}
         {/* Pending coord messages, at parity with the full-zone header. */}
         {!tab.remote && <PendingMessagesBadge terminalId={tab.id} zoneIndex={zoneIndex} />}
         {lastLines.length > 0 && (

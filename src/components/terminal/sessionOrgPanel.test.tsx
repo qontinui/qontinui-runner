@@ -331,7 +331,7 @@ describe("the control table", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it("exactly the closing controls are destructive", () => {
+  it("exactly the closing controls, and starting over, are destructive", () => {
     expect(
       Object.entries(SESSION_ORG_CONTROLS)
         .filter(([, c]) => c.effect === "destructive")
@@ -346,6 +346,8 @@ describe("the control table", () => {
       "groupMenuCloseGroup",
       "readyToCloseReview",
       "sessionMenuClose",
+      // Drops every pin, group and exemption the unreadable file held.
+      "startOverConfirm",
     ]);
   });
 });

@@ -2098,7 +2098,19 @@ async fn continuation_verdict(
     // Stop-hook read is made under — decided once per Stop inside the verdict
     // (plan
     // `2026-11-13-runner-stop-hook-continuation-rules-and-compliance-use-the-device-default-tenant`).
-    Json(crate::mcp::continuation_verdict::continuation_verdict(&id, &key, &hook_input, mode).await)
+    let exemption = crate::session::session_org_store::read_exemptions(&state.app_handle)
+        .await
+        .read(crate::mcp::continuation_verdict::session_id_from(&hook_input).as_deref());
+    Json(
+        crate::mcp::continuation_verdict::continuation_verdict(
+            &id,
+            &key,
+            &hook_input,
+            mode,
+            exemption,
+        )
+        .await,
+    )
 }
 
 // =============================================================================

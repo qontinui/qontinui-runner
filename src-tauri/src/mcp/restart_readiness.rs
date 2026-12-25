@@ -4077,6 +4077,7 @@ mod tests {
 
         apply_wind_down(
             &mut processes,
+            &crate::session::session_org_store::Exemptions::Known(Default::default()),
             &terminal_ids_by_session(&open),
             &observations,
             &HashMap::new(),
@@ -4150,6 +4151,7 @@ mod tests {
         let without = with.clone();
         apply_wind_down(
             &mut with,
+            &crate::session::session_org_store::Exemptions::Known(Default::default()),
             &terminal_ids_by_session(&open),
             &[("t-done".to_string(), IDLE_LONG_AGO)].into(),
             &HashMap::new(),

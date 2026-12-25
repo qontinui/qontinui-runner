@@ -39,6 +39,16 @@ export interface SessionGroup {
   createdAt: number;
 }
 
+/**
+ * "Hands off": the session's user took it away from the overlord. Absent =
+ * never set. Mirrors `OverlordExemption`.
+ */
+export type OverlordExemption = {
+  exempt: boolean;
+  /** Unix millis. */
+  setAt: number;
+} & ({ by: "person" } | { by: "session"; bySession: string; reason: string });
+
 export interface MemberOrg {
   groupId: string | null;
   /** Position within its group, or within Ungrouped. */
@@ -51,6 +61,7 @@ export interface MemberOrg {
   snoozedUntil: number | null;
   /** Unix millis of the last focus. */
   lastSeenAt: number | null;
+  overlordExemption?: OverlordExemption;
 }
 
 export interface ClosedSession {
@@ -125,8 +136,19 @@ export type SessionOrgOp =
   | { op: "saveView"; name: string; query: string }
   | { op: "deleteView"; name: string }
   | { op: "dismissSuggestion"; key: string }
-  /** The one op accepted while the org is unknown: start a fresh org. */
-  | { op: "resetAfterUnknown" };
+  /** `bySession` + `reason` when a session, not a person, asked for it. */
+  | {
+      op: "setOverlordExempt";
+      claudeSessionId: string;
+      exempt: boolean;
+      bySession?: string;
+      reason?: string;
+    }
+  /**
+   * The one op accepted while the org is unknown: start a fresh org. It drops
+   * any exemption the unreadable file held, which the caller must acknowledge.
+   */
+  | { op: "resetAfterUnknown"; acknowledgeExemptionLoss: boolean };
 
 export interface SessionOrgOpResult {
   ok: boolean;

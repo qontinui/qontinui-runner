@@ -102,6 +102,7 @@
 //! The verdict names the tenant and the rules version it used
 //! ([`VerdictResponse::tenant`], [`VerdictResponse::rules_version`]).
 
+use qontinui_runner_lib::wind_down::ExemptionRead;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1187,7 +1188,8 @@ fn tenant_cache_remember(key: TenantCacheKey, at: Instant, decided: &Result<Poli
 
 /// Compute the continuation verdict for `session_key` given the raw Stop-hook
 /// input payload, under `mode` (the route resolves it with
-/// [`mode_for_terminal`]). `route_id` is the route's path id (the runner
+/// [`mode_for_terminal`]) and `exemption`, the session's "Hands off" reading:
+/// anything but `NotExempt` lets the turn end under both arms. `route_id` is the route's path id (the runner
 /// TERMINAL id the hook sends) — with `session_key`, what names the session
 /// whose tenant every read below acts under. Fail-open end to end; never
 /// panics the caller.
@@ -1196,6 +1198,7 @@ pub async fn continuation_verdict(
     session_key: &str,
     hook_input: &Value,
     mode: Mode,
+    exemption: ExemptionRead,
 ) -> VerdictResponse {
     // The session's tenant, decided ONCE for this Stop and handed to every
     // reader: the compliance config read and POST, the work-status read and
@@ -1213,6 +1216,36 @@ pub async fn continuation_verdict(
     let compliance = crate::mcp::session_compliance::observe_turn_end(hook_input, &tenant).await;
 
     let stop_hook_active = stop_hook_active_from(hook_input);
+
+    // A block, by either arm, is the product acting on the session, so an exempt
+    // session's turn just ends. Compliance observation above still ran.
+    if let Some(reason) = match exemption {
+        ExemptionRead::NotExempt => None,
+        ExemptionRead::Exempt => Some("overlord_exempt"),
+        ExemptionRead::Unreadable => Some("overlord_exemption_unreadable"),
+    } {
+        info!(
+            session = %session_key,
+            mode = mode.as_str(),
+            decision = "allow",
+            reason,
+            "continuation-verdict"
+        );
+        return VerdictResponse {
+            decision: "allow",
+            prompt: None,
+            mode: mode.as_str(),
+            reason: reason.to_string(),
+            would_block: false,
+            session: session_key.to_string(),
+            status_seen: "unconsulted".to_string(),
+            source: "continuation",
+            tenant: tenant_label.0,
+            tenant_reason: tenant_label.1,
+            rules_version: None,
+            background: background_label(None),
+        };
+    }
 
     // Fast path: dark flag ⇒ allow with ZERO continuation coord traffic (the
     // hook is provisioned fleet-wide, so this is the hot path until the ramp).

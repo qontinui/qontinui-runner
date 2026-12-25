@@ -60,6 +60,7 @@ use crate::agent_worktree::custody::{self, coord::CoordOwnership};
 use crate::mcp::session_work_status::StatusFetch;
 use crate::session::served_residue;
 use crate::session::session_lifecycle_store::TerminalSessionRecord;
+use crate::session::session_org_store::Exemptions;
 use crate::session::tracking_health::{LiveClaudeProcess, SessionWorkStatus, TrackingHealthPass};
 use crate::session::transcript_trees::{self, TranscriptScan};
 use crate::terminal::agent_status_sideband::ObservedAgentState;
@@ -187,10 +188,12 @@ pub fn observe_and_apply(
     let looping = looping_terminal_ids(app);
     let looping_registry_resolved = looping.is_some();
     let looping_terminal_ids = looping.unwrap_or_default();
+    let exemptions = crate::session::session_org_store::exemptions_of(app);
     let observations = observe_terminals(manager.as_deref(), wanted);
     let now_ms = chrono::Utc::now().timestamp_millis();
     apply_wind_down(
         &mut pass.report.terminal_hosted,
+        &exemptions,
         &terminal_by_session,
         &observations,
         finished_at_by_session,
@@ -463,6 +466,7 @@ pub fn terminal_ids_by_session(open_records: &[TerminalSessionRecord]) -> HashMa
 #[allow(clippy::too_many_arguments)]
 pub fn wind_down_for_process(
     process: &LiveClaudeProcess,
+    exemptions: &Exemptions,
     terminal_by_session: &HashMap<String, String>,
     observations: &HashMap<String, TerminalObservation>,
     finished_at_by_session: &HashMap<String, i64>,
@@ -498,6 +502,7 @@ pub fn wind_down_for_process(
     };
     let inputs = EligibilityInputs {
         kind,
+        exemption: exemptions.read(process.session_id.as_deref()),
         work_status,
         sideband: observation.sideband,
         grid: observation.grid,
@@ -519,6 +524,7 @@ pub fn wind_down_for_process(
 #[allow(clippy::too_many_arguments)]
 pub fn apply_wind_down(
     processes: &mut [LiveClaudeProcess],
+    exemptions: &Exemptions,
     terminal_by_session: &HashMap<String, String>,
     observations: &HashMap<String, TerminalObservation>,
     finished_at_by_session: &HashMap<String, i64>,
@@ -530,6 +536,7 @@ pub fn apply_wind_down(
     for process in processes.iter_mut() {
         process.wind_down = wind_down_for_process(
             process,
+            exemptions,
             terminal_by_session,
             observations,
             finished_at_by_session,
@@ -2206,6 +2213,57 @@ mod tests {
         );
     }
 
+    fn no_exemptions() -> Exemptions {
+        Exemptions::Known(Default::default())
+    }
+
+    /// The user's "Hands off" holds a finished, long-idle session's window; an
+    /// exemption that cannot be read holds it too, also for a process whose
+    /// session is not known while some session is exempt.
+    #[test]
+    fn an_exempt_session_is_never_eligible_and_an_unreadable_exemption_is_unknown() {
+        let observations: HashMap<String, TerminalObservation> = [(
+            "t".to_string(),
+            TerminalObservation {
+                sideband: Sideband::NeverReported,
+                grid: GridIdle::Idle { since_ms: 0 },
+            },
+        )]
+        .into();
+        let view = |exemptions: &Exemptions, sid: Option<&str>| {
+            let view = wind_down_for_process(
+                &process(sid, Some("finished")),
+                exemptions,
+                &[("s".to_string(), "t".to_string())].into(),
+                &observations,
+                &HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                Duration::from_secs(1),
+                i64::MAX,
+            )
+            .unwrap();
+            (view.eligibility, view.reason)
+        };
+        let exempt = |id: &str| Exemptions::Known([id.to_string()].into());
+        assert_eq!(view(&no_exemptions(), Some("s")), ("eligible", None));
+        assert_eq!(view(&exempt("other"), Some("s")), ("eligible", None));
+        assert_eq!(
+            view(&exempt("s"), Some("s")),
+            ("ineligible", Some("overlord_exempt"))
+        );
+        let unreadable = ("unknown", Some("overlord_exemption_unreadable"));
+        assert_eq!(
+            view(&Exemptions::Unreadable("torn".into()), Some("s")),
+            unreadable
+        );
+        assert_eq!(view(&exempt("s"), None), unreadable);
+        assert_eq!(
+            view(&no_exemptions(), None),
+            ("unknown", Some("work_status_unknown"))
+        );
+    }
+
     #[test]
     fn finished_at_bounds_the_window_only_for_a_finished_row() {
         let grace = Duration::from_secs(600);
@@ -2223,6 +2281,7 @@ mod tests {
         let view = |status: &str, now_ms: i64| {
             wind_down_for_process(
                 &process(Some("s"), Some(status)),
+                &no_exemptions(),
                 &terminal_by_session,
                 &observations,
                 &finished_at,

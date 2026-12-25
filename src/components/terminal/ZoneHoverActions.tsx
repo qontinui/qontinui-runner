@@ -189,6 +189,15 @@ export const HEADER_TRUNCATING_FLOORS_PX = {
 } as const;
 
 /**
+ * The truncating row item only a LOCAL tab has: the "Hands off" button
+ * (`OverlordExemptionButton`), which keeps its icon (`min-w-[18px]`: `px-1` + a
+ * `w-2.5` icon) and never leaves the row.
+ */
+export const HEADER_LOCAL_FLOORS_PX = {
+  overlordExemption: 18,
+} as const;
+
+/**
  * What a REMOTE tab adds to the row (`RemoteTabControls`), every item
  * truncating: the device badge, which keeps its Monitor icon (`min-w-[18px]`); the "earlier output" / "reattach"
  * action — one at a time, live vs ended — which keeps its icon (`min-w-[18px]`);
@@ -221,7 +230,7 @@ export function headerControlsMinPx(remote = false): number {
     ...Object.values(HEADER_FIXED_ITEMS_PX),
     ...(remote ? [] : Object.values(HEADER_LOCAL_FIXED_ITEMS_PX)),
     ...Object.values(HEADER_TRUNCATING_FLOORS_PX),
-    ...(remote ? Object.values(HEADER_REMOTE_FLOORS_PX) : []),
+    ...Object.values(remote ? HEADER_REMOTE_FLOORS_PX : HEADER_LOCAL_FLOORS_PX),
   ];
   const total = widths.reduce((sum, w) => sum + w, 0);
   return total + Math.max(0, widths.length - 1) * HEADER_ROW_GAP_PX;

@@ -30,6 +30,7 @@ import { describeThrown } from "@/lib/utils";
 import type { MemberOrg, SessionGroup, SessionOrgOp } from "./sessionOrgTypes";
 import { sessionOrgControlAttrs } from "./sessionOrgControls";
 import { SessionOrgMenuItems, type MenuPage } from "./SessionOrgMenus";
+import { OverlordExemptionMarker } from "./OverlordExemptionButton";
 import { sessionTopic, sessionTopicTitle } from "./sessionTopic";
 import { unseenAttr, type UnseenVerdict } from "./sessionUnseen";
 import type { SessionHoverCardController } from "./SessionHoverCard";
@@ -816,6 +817,10 @@ function SessionCardInner({
               <Pin className="w-3 h-3 text-[#e0af68]" aria-label="Pinned" />
             </span>
           )}
+          {sessionKey &&
+            !sessionKey.startsWith("pane:") &&
+            mayBeRunning &&
+            !session.remoteDeviceLabel && <OverlordExemptionMarker claudeSessionId={sessionKey} />}
           {orgMember?.muted && (
             <span className="shrink-0 inline-flex" title="Muted: no needs-input toast or sound">
               <BellOff className="w-3 h-3 text-[#565f89]" aria-label="Muted" />

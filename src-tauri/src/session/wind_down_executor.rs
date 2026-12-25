@@ -5272,8 +5272,8 @@ mod tests {
     // the verdict a candidate must carry before `graceful_exit` is called.
 
     use qontinui_runner_lib::wind_down::{
-        eligibility, Eligibility, EligibilityInputs, GridIdle, IneligibleReason, Sideband,
-        SidebandState, WorkStatus,
+        eligibility, Eligibility, EligibilityInputs, ExemptionRead, GridIdle, IneligibleReason,
+        Sideband, SidebandState, WorkStatus,
     };
 
     const GRACE: Duration = Duration::from_secs(600);
@@ -5291,6 +5291,7 @@ mod tests {
         let idle_since = 1_000;
         let base = EligibilityInputs {
             kind: SessionKind::Terminal,
+            exemption: ExemptionRead::NotExempt,
             work_status: WorkStatus::Finished,
             sideband: Sideband::NeverReported,
             grid: GridIdle::Idle {
@@ -5341,6 +5342,7 @@ mod tests {
         for work_status in [WorkStatus::NotFinished, WorkStatus::Unknown] {
             let inputs = EligibilityInputs {
                 kind: SessionKind::Terminal,
+                exemption: ExemptionRead::NotExempt,
                 work_status,
                 sideband: Sideband::NeverReported,
                 grid: GridIdle::Idle { since_ms: 0 },
@@ -5357,6 +5359,7 @@ mod tests {
         for kind in [SessionKind::Looping, SessionKind::Steward] {
             let inputs = EligibilityInputs {
                 kind,
+                exemption: ExemptionRead::NotExempt,
                 work_status: WorkStatus::Unknown,
                 sideband: Sideband::NeverReported,
                 grid: GridIdle::Idle { since_ms: 0 },
@@ -5383,6 +5386,7 @@ mod tests {
     fn finished_idle() -> EligibilityInputs {
         EligibilityInputs {
             kind: SessionKind::Terminal,
+            exemption: ExemptionRead::NotExempt,
             work_status: WorkStatus::Finished,
             sideband: Sideband::NeverReported,
             grid: GridIdle::Idle { since_ms: 0 },
@@ -5524,6 +5528,22 @@ mod tests {
                 past_grace,
             ),
             ("inside grace", finished_idle(), GRACE_MS - 1),
+            (
+                "exempt from the overlord",
+                EligibilityInputs {
+                    exemption: ExemptionRead::Exempt,
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
+            (
+                "exemption unreadable",
+                EligibilityInputs {
+                    exemption: ExemptionRead::Unreadable,
+                    ..finished_idle()
+                },
+                past_grace,
+            ),
         ];
         let observed = observed_with(&[("s", "t1")]);
         for (name, inputs, now_ms) in cases {

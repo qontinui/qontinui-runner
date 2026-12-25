@@ -10,6 +10,7 @@ import type { UnseenVerdict } from "./sessionUnseen";
 import { X, CheckSquare, History, Radio, Server } from "lucide-react";
 import { SessionManagerHeader } from "./SessionManagerHeader";
 import { StewardControl } from "./StewardControl";
+import { SessionOrgStartOver } from "./SessionOrgStartOver";
 import { SessionCard } from "./SessionCard";
 import { WorktreesPanel } from "../worktrees/WorktreesPanel";
 import { PastSessionsView } from "./PastSessionsView";
@@ -495,6 +496,7 @@ export function SessionManagerPanel({
       ) : (
         <>
           <StewardControl />
+          <SessionOrgStartOver />
           <SessionManagerHeader
             loading={loading}
             queryBar={queryBar}

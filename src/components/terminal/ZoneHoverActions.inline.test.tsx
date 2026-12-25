@@ -255,7 +255,7 @@ describe("header reserve for the hover overlay", () => {
  */
 describe("narrow zones collapse the hover cluster", () => {
   it("the collapse width is left padding + the header's minimum + the full reserve", () => {
-    expect(headerControlsMinPx()).toBe(316);
+    expect(headerControlsMinPx()).toBe(340);
     expect(headerControlsMinPx(true)).toBe(346);
     // The hover padding replaces only the row's right `px-2`; the left 8 stays.
     expect(ZONE_HOVER_COLLAPSE_BELOW_PX).toBe(
@@ -293,7 +293,7 @@ describe("narrow zones collapse the hover cluster", () => {
     // Known limit (headerReserve.ts): with every item present the row still
     // needs this much beside the collapsed cluster.
     const allPresent = 8 + headerControlsMinPx() - hidden + ZONE_HEADER_COLLAPSED_RESERVE_PX;
-    expect(allPresent).toBe(304);
+    expect(allPresent).toBe(328);
     expect(8 + headerControlsMinPx(true) - hidden + ZONE_HEADER_COLLAPSED_RESERVE_REMOTE_PX).toBe(
       356,
     );
@@ -308,8 +308,8 @@ describe("narrow zones collapse the hover cluster", () => {
       HEADER_LOCAL_FIXED_ITEMS_PX.pendingMessages +
       4 * HEADER_ROW_GAP_PX;
     const withBadge = allPresent - optional;
-    expect(withBadge).toBe(216);
-    expect(withBadge - HEADER_TRUNCATING_FLOORS_PX.tenantBadge - HEADER_ROW_GAP_PX).toBe(192);
+    expect(withBadge).toBe(240);
+    expect(withBadge - HEADER_TRUNCATING_FLOORS_PX.tenantBadge - HEADER_ROW_GAP_PX).toBe(216);
   });
 
   it("the classes carry the same numbers against the named zone container", () => {

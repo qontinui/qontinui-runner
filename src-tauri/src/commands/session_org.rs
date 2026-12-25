@@ -16,7 +16,8 @@ use std::sync::Arc;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 use crate::session::session_org_store::{
-    SessionOrgApplyResponse, SessionOrgOp, SessionOrgSnapshot, SessionOrgStatus, SessionOrgStore,
+    ApplyDoor, SessionOrgApplyResponse, SessionOrgOp, SessionOrgSnapshot, SessionOrgStatus,
+    SessionOrgStore,
 };
 
 /// The whole organization, or `status: "unknown"` with the reason and where
@@ -50,7 +51,7 @@ pub async fn session_org_apply(
     ops: Vec<SessionOrgOp>,
 ) -> Result<SessionOrgApplyResponse, String> {
     let store = Arc::clone(store.inner());
-    spawn_blocking_tracked(move || store.apply(&ops))
+    spawn_blocking_tracked(move || store.apply(&ops, ApplyDoor::Window))
         .await
         .map_err(|e| format!("session_org_apply task failed: {e}"))?
 }

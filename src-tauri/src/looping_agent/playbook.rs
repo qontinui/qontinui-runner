@@ -488,6 +488,33 @@ mod tests {
     /// step 8 names the title of every input it could not read and files
     /// those about no one session at most once a day and once a cycle,
     /// and step 9 journals the three new words.
+    /// The user's "Hands off": the two words the close verdict writes, the store
+    /// read for a session with no tab, and that who started it does not matter.
+    #[test]
+    fn the_overlord_playbook_leaves_an_exempt_session_alone() {
+        use qontinui_runner_lib::wind_down::{IneligibleReason, UnknownReason};
+        let (_, scope) = OVERLORD_PLAYBOOK
+            .split_once("## Scope (decision (c))")
+            .expect("scope");
+        let (scope, _) = scope.split_once("\n## ").expect("a section follows Scope");
+        let screen =
+            include_str!("../fleet_skills/command-scripts/_scripts/close-finished-sessions.py");
+        let (_, no_veto) = screen.split_once("WIND_DOWN_NO_VETO = {").expect("set");
+        let (no_veto, _) = no_veto.split_once('}').expect("set end");
+        for word in [
+            IneligibleReason::OverlordExempt.as_str(),
+            UnknownReason::OverlordExemptionUnreadable.as_str(),
+        ] {
+            assert!(scope.contains(&format!("`{word}`")), "{word}");
+            // The bundled screen reads a word outside this set as BUSY.
+            assert!(!no_veto.contains(&format!("\"{word}\"")), "{word}");
+        }
+        assert!(scope.contains("GET /terminal/session-org"));
+        assert!(scope.contains("whoever started it"));
+        assert!(scope.contains("Never set or clear an exemption yourself."));
+        assert!(OVERLORD_PLAYBOOK.contains("`exempt` / `exemption_unread`"));
+    }
+
     #[test]
     fn the_overlord_playbook_screens_every_runner_on_this_device() {
         let pb = OVERLORD_PLAYBOOK;

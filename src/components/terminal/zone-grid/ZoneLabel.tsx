@@ -6,6 +6,7 @@ import type { ZoneAssignments, SessionState } from "../useZoneLayout";
 import { STATE_BORDER_COLORS, ZONE_HEADER_HEIGHT_PX } from "./constants";
 import { isNonDurablePty, NON_DURABLE_TOOLTIP, NON_DURABLE_LABEL } from "../sessionDurability";
 import { TenantBadge } from "../TenantBadge";
+import { OverlordExemptionButton } from "../OverlordExemptionButton";
 import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { HolderBadge } from "../HolderBadge";
 import { RemoteTabControls } from "../RemoteTabControls";
@@ -245,6 +246,9 @@ export function ZoneLabel({
         claudeSessionId={tab.claudeSessionId}
         zoneIndex={zoneIndex}
       />
+
+      {/* "Hands off": may the fleet act on this session? Local tabs only. */}
+      {!tab.remote && <OverlordExemptionButton claudeSessionId={tab.claudeSessionId} />}
 
       {/* Pending coord messages the runner's poller could not push into this
           pane, with why; a muted "?" when that is unknown. Local tabs only. */}

@@ -37,6 +37,7 @@ import { SuggestionChip } from "../suggestions";
 import { ZoneHoverActions } from "../ZoneHoverActions";
 import { SessionInfoDropdown } from "../SessionInfoDropdown";
 import { TenantBadge, tenantBadgeRendersWithoutSession } from "../TenantBadge";
+import { OverlordExemptionButton } from "../OverlordExemptionButton";
 import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { ZonePromptsPanel } from "../ZonePromptsPanel";
 import { SessionReviewPanel, SessionReviewToggle } from "../SessionReviewPanel";
@@ -812,6 +813,7 @@ function ZoneCellInner({
                 zoneIndex={zoneIdx}
               />
               <SessionInfoDropdown claudeSessionId={tab.claudeSessionId} zoneIndex={zoneIdx} />
+              {!tab.remote && <OverlordExemptionButton claudeSessionId={tab.claudeSessionId} />}
               {/* The pending coord-message chip at parity with `ZoneLabel`:
                   a one-terminal page has no ZoneLabel, so without it the
                   layout most operators run never showed the badge. */}

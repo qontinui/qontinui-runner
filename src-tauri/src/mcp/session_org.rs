@@ -23,6 +23,9 @@
 //!   `ApiResponse<SessionOrgApplyResponse>` with one result per op. A refused
 //!   op is a per-op `ok: false`, not an HTTP error; a 500 means the batch
 //!   could not be persisted and NOTHING changed.
+//! - `setOverlordExempt` ("Hands off") needs `bySession` and a `reason` quoting
+//!   the user's instruction here: a session does not exempt itself on its own
+//!   initiative, and the pane shows both.
 
 use std::sync::Arc;
 
@@ -32,7 +35,7 @@ use tauri::Manager;
 
 use crate::mcp::types::{ApiResponse, ApiState};
 use crate::session::session_org_store::{
-    SessionOrgApplyResponse, SessionOrgOp, SessionOrgSnapshot, SessionOrgStore,
+    ApplyDoor, SessionOrgApplyResponse, SessionOrgOp, SessionOrgSnapshot, SessionOrgStore,
 };
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -104,7 +107,7 @@ pub async fn apply_session_org_handler(
 ) -> Result<Json<ApiResponse<SessionOrgApplyResponse>>, HandlerError> {
     let store = store(&state).map_err(|e| *e)?;
     // File I/O under a std mutex — keep it off the async workers.
-    let result = spawn_blocking_tracked(move || store.apply(&body.ops))
+    let result = spawn_blocking_tracked(move || store.apply(&body.ops, ApplyDoor::Http))
         .await
         .map_err(|e| internal_error(format!("session org apply task failed: {e}")))?;
     result

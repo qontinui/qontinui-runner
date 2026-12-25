@@ -4,7 +4,7 @@
 //!
 //! ## What this answers, and what it never does
 //!
-//! [`eligibility`] folds five observations about ONE live `claude` session into
+//! [`eligibility`] folds six observations about ONE live `claude` session into
 //! a four-way verdict ([`Eligibility`]). It performs no I/O, reads no clock
 //! (`now_ms` is an argument) and acts on nothing itself.
 //!
@@ -20,6 +20,9 @@
 //!
 //! Evaluated in this fixed order, first match wins:
 //!
+//! 0. **The user's exemption ("Hands off") → `Ineligible`; one that cannot be
+//!    read → `Unknown`.** It holds every kind of session, and an exempt session
+//!    keeps its window even when it is finished.
 //! 1. **Any unknown input → [`Eligibility::Unknown`].** An unreadable coord
 //!    work axis, an unreadable sideband slot, a grid that could not be
 //!    observed, or a children hint that could not be computed. *"`finished` is
@@ -160,10 +163,23 @@ pub enum GridIdle {
     Unknown,
 }
 
+/// Has the session's user taken it away from the overlord ("Hands off", plan
+/// `2026-12-25-per-session-overlord-exemption-and-device-wake-budget`)? Only
+/// [`ExemptionRead::NotExempt`] lets the product type into a session, nudge it
+/// or close its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExemptionRead {
+    NotExempt,
+    Exempt,
+    /// The store, or which session this is, could not be read.
+    Unreadable,
+}
+
 /// Everything [`eligibility`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EligibilityInputs {
     pub kind: SessionKind,
+    pub exemption: ExemptionRead,
     pub work_status: WorkStatus,
     pub sideband: Sideband,
     pub grid: GridIdle,
@@ -182,6 +198,7 @@ pub struct EligibilityInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IneligibleReason {
+    OverlordExempt,
     SidebandWorking,
     GridBusy,
     LiveChildren,
@@ -191,6 +208,7 @@ pub enum IneligibleReason {
 impl IneligibleReason {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::OverlordExempt => "overlord_exempt",
             Self::SidebandWorking => "sideband_working",
             Self::GridBusy => "grid_busy",
             Self::LiveChildren => "live_children",
@@ -203,6 +221,7 @@ impl IneligibleReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownReason {
+    OverlordExemptionUnreadable,
     WorkStatusUnknown,
     SidebandUnreadable,
     GridUnknown,
@@ -212,6 +231,7 @@ pub enum UnknownReason {
 impl UnknownReason {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::OverlordExemptionUnreadable => "overlord_exemption_unreadable",
             Self::WorkStatusUnknown => "work_status_unknown",
             Self::SidebandUnreadable => "sideband_unreadable",
             Self::GridUnknown => "grid_unknown",
@@ -257,6 +277,23 @@ impl Eligibility {
 /// Decide wind-down eligibility. Pure; see the module docs for the rules.
 pub fn eligibility(inputs: &EligibilityInputs, now_ms: i64) -> Eligibility {
     let finished_required = inputs.kind == SessionKind::Terminal;
+
+    // (0) The user's exemption, before every other rule: the word it leaves on
+    // `windDown.reason` is also what keeps the overlord's screen, nudge and
+    // close scripts off the session, whatever state the session is in.
+    match inputs.exemption {
+        ExemptionRead::NotExempt => {}
+        ExemptionRead::Exempt => {
+            return Eligibility::Ineligible {
+                reason: IneligibleReason::OverlordExempt,
+            }
+        }
+        ExemptionRead::Unreadable => {
+            return Eligibility::Unknown {
+                reason: UnknownReason::OverlordExemptionUnreadable,
+            }
+        }
+    }
 
     // (1) Any unknown input.
     if finished_required && inputs.work_status == WorkStatus::Unknown {
@@ -1385,6 +1422,7 @@ mod tests {
     fn eligible_terminal() -> EligibilityInputs {
         EligibilityInputs {
             kind: SessionKind::Terminal,
+            exemption: ExemptionRead::NotExempt,
             work_status: WorkStatus::Finished,
             sideband: Sideband::NeverReported,
             grid: GridIdle::Idle { since_ms: 1_000 },
@@ -1591,6 +1629,50 @@ mod tests {
         );
     }
 
+    // ---- rule 0: the user's exemption --------------------------------------
+
+    /// It is judged before every other rule and for every kind of session.
+    #[test]
+    fn an_exempt_session_is_never_eligible_and_an_unreadable_exemption_is_unknown() {
+        for kind in [
+            SessionKind::Terminal,
+            SessionKind::Looping,
+            SessionKind::Steward,
+        ] {
+            for work_status in [WorkStatus::Finished, WorkStatus::Unknown] {
+                let judged = |exemption| {
+                    eligibility(
+                        &EligibilityInputs {
+                            kind,
+                            exemption,
+                            work_status,
+                            ..eligible_terminal()
+                        },
+                        i64::MAX,
+                    )
+                };
+                assert_eq!(
+                    judged(ExemptionRead::Exempt),
+                    Eligibility::Ineligible {
+                        reason: IneligibleReason::OverlordExempt
+                    }
+                );
+                assert_eq!(
+                    judged(ExemptionRead::Unreadable),
+                    Eligibility::Unknown {
+                        reason: UnknownReason::OverlordExemptionUnreadable
+                    }
+                );
+            }
+        }
+        assert!(eligibility(&eligible_terminal(), i64::MAX).is_eligible());
+        assert_eq!(IneligibleReason::OverlordExempt.as_str(), "overlord_exempt");
+        assert_eq!(
+            UnknownReason::OverlordExemptionUnreadable.as_str(),
+            "overlord_exemption_unreadable"
+        );
+    }
+
     // ---- rule 5: finished -------------------------------------------------
 
     #[test]
@@ -1633,6 +1715,7 @@ mod tests {
         for kind in [SessionKind::Looping, SessionKind::Steward] {
             let base = EligibilityInputs {
                 kind,
+                exemption: ExemptionRead::NotExempt,
                 work_status: WorkStatus::NotFinished,
                 ..eligible_terminal()
             };

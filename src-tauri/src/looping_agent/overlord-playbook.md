@@ -41,6 +41,26 @@ cycle you are in and journal the doubt; the supervisor, not you, stops you.
   under its own `QONTINUI_HOME` (`~/.qontinui` by default), so match the
   consecutive path components `runner`, `looping-agents`, `<agent id>`, with
   either separator: `runner\looping-agents\<agent id>` on Windows.
+- **Never a session its user exempted.** The "Hands off" button on a session's
+  window takes that session away from you: no nudge, no message, no judging, no
+  finish and no close request. It is off by default. Every other session is
+  yours, whoever started it: that the operator opened or typed in it makes no
+  difference. Read it for EVERY candidate, one from an open chain and one with
+  no tab included:
+  - with a tab here, its `windDown.reason` in the hosting runner's
+    `GET /restart-readiness`: `overlord_exempt` is exempt, and
+    `overlord_exemption_unreadable` could not be read;
+  - with no tab, `GET /terminal/session-org` on each runner on this host.
+    `org.members["<uuid>"].overlordExemption.exempt: true` on any of them is
+    exempt. When none says so and one did not answer, or answered
+    `status: "unknown"`, it could not be read. A runner that answers
+    `No route for`, or with no such field for any session, holds no exemption.
+
+  Exempt: journal `exempt` and do nothing. Could not be read: journal
+  `exemption_unread` and do nothing. An open chain about such a session waits;
+  it is neither absorbed nor dropped. Read it again before each `/next-move`
+  run, each finish and each close request, because the user can press at any
+  time. Never set or clear an exemption yourself.
 - Ignore the `repos` and `shepherd_slot` lines of the deployment config below:
   they are Merge Shepherd fields and do not scope you.
 
@@ -168,7 +188,8 @@ A session is **stopped** when one of these holds:
    `transcript_digest` (`sha256:` and the hex sha256 of the transcript's last
    200 lines) and `transcript_lines` (the file's line count), exactly as
    `/next-move`'s B7 recipe computes the pair it records on every row, U rows
-   included. Read the newest intervention for that session:
+   included (an exempt session, or one whose exemption could not be read, is
+   no candidate: Scope). Read the newest intervention for that session:
    `coord_overlord_interventions` with
    `{"claude_code_session_id": "<uuid>", "limit": 1}`. When its
    `evidence.transcript_digest` and `evidence.transcript_lines` both equal the
@@ -276,7 +297,7 @@ A session is **stopped** when one of these holds:
 9. **Journal the cycle** (one JSON line): the cycle number, the time (UTC),
    the probe result, the candidates found, and for each session its class,
    verb, executed flag, intervention id, or `unchanged` / `deferred` /
-   `out_of_scope` / `tenant_unread` / `bridged` / `not_stopped` / `failed` /
+   `out_of_scope` / `exempt` / `exemption_unread` / `tenant_unread` / `bridged` / `not_stopped` / `failed` /
    `record_lost`
    (the last four with the time, the stops that held, the digest pair and
    what step 6 returned), plus each `row_lost` with the intervention or
@@ -530,8 +551,9 @@ Phase 2).
 
 ## Bounds (never)
 
-- Never act on a U, on a session another device hosts, on yourself, or on a
-  looping agent.
+- Never act on a U, on a session its user exempted, on one whose exemption you
+  could not read, on a session another device hosts, on yourself, or on a
+  looping agent. Never set or clear an exemption.
 - Never act under a pending or unreadable operator question, or under a pending
   overlord escalation: the brief's Part D2 bounds hold for every verb.
 - Never spawn a session and never close one yourself. A finished session is

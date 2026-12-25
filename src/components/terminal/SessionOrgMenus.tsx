@@ -4,8 +4,8 @@
  * Phase 3):
  *
  * - **Session** ({@link SessionOrgMenuItems}): Add to new group, Add to
- *   group ▸, Remove from group, Pin/Unpin, Move to page ▸, Mute, Snooze ▸,
- *   tags. Close stays in the card's own menu, below these.
+ *   group ▸, Remove from group, Pin/Unpin, Move to page ▸, Hands off, Mute,
+ *   Snooze ▸, tags. Close stays in the card's own menu, below these.
  * - **Group header** ({@link GroupMenuItems}): Rename, Color ▸, Collapse,
  *   New session in group, Move group to page ▸, Ungroup, Close group…,
  *   Delete group.
@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 
 import { SESSION_GROUP_COLOR_VAR } from "./sessionGroupColors";
+import { OverlordExemptionMenuItem } from "./OverlordExemptionButton";
 import { sessionOrgControlAttrs, type SessionOrgControlName } from "./sessionOrgControls";
 import {
   SESSION_GROUP_COLOR_ROLES,
@@ -380,6 +381,13 @@ export function SessionOrgMenuItems({
           </SubItem>
         ))}
       </SubMenu>
+      {!sessionKey.startsWith("pane:") && (
+        <OverlordExemptionMenuItem
+          claudeSessionId={sessionKey}
+          className={ITEM_CLASS}
+          close={close}
+        />
+      )}
       <MenuItem
         control="sessionMenuMute"
         itemId={sessionId}

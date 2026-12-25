@@ -534,6 +534,23 @@ mod scheduler {
             );
             return false;
         };
+        // Not into a session its user took away from the overlord. Read here and
+        // not at the match: the scheduled delay lies between the two.
+        let claude_session_id = app
+            .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
+            .and_then(|store| store.latest_open_on_terminal(tid, ""))
+            .map(|r| r.claude_session_id);
+        let exemption = crate::session::session_org_store::read_exemptions(&app)
+            .await
+            .read(claude_session_id.as_deref());
+        if exemption != qontinui_runner_lib::wind_down::ExemptionRead::NotExempt {
+            info!(
+                terminal_id = %tid,
+                ?exemption,
+                "auto_response: the session is exempt from the overlord, or that cannot be read — skipping"
+            );
+            return false;
+        }
         if let Err(e) = session.submit_prompt(
             prompt,
             crate::terminal::session::PtyWriteCaller::AutoResponse {

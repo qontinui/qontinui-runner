@@ -31,6 +31,10 @@ export const SESSION_ORG_CONTROLS = {
   // Panel
   railToggle: control("rail-toggle", "read"),
   resizeHandle: control("resize-handle", "read"),
+  // Only while the organization file cannot be read
+  startOver: control("start-over", "read"),
+  startOverConfirm: control("start-over-confirm", "destructive"),
+  startOverCancel: control("start-over-cancel", "read"),
   suggestGroups: control("suggest-groups", "read"),
   pinnedSection: control("pinned-section", "read"),
   ungroupedSection: control("ungrouped-section", "read"),
@@ -50,12 +54,16 @@ export const SESSION_ORG_CONTROLS = {
   groupMenuUngroup: control("group-menu.ungroup", "write"),
   groupMenuCloseGroup: control("group-menu.close-group", "destructive"),
   groupMenuDelete: control("group-menu.delete", "write"),
+  // On the session's own window ("Hands off")
+  overlordExempt: control("overlord-exempt", "write"),
   // Session context menu
   sessionMenuNewGroup: control("session-menu.new-group", "write"),
   sessionMenuAddToGroup: control("session-menu.add-to-group", "write"),
   sessionMenuRemoveFromGroup: control("session-menu.remove-from-group", "write"),
   sessionMenuPin: control("session-menu.pin", "write"),
   sessionMenuMoveToPage: control("session-menu.move-to-page", "write"),
+  sessionRowOverlordExempt: control("session-row.overlord-exempt", "write"),
+  sessionMenuOverlordExempt: control("session-menu.overlord-exempt", "write"),
   sessionMenuMute: control("session-menu.mute", "write"),
   sessionMenuSnooze: control("session-menu.snooze", "write"),
   sessionMenuTag: control("session-menu.tag", "write"),

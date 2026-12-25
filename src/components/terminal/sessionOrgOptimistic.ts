@@ -44,7 +44,8 @@ function isDefaultMember(m: MemberOrg): boolean {
     m.tags.length === 0 &&
     !m.muted &&
     m.snoozedUntil === null &&
-    m.lastSeenAt === null
+    m.lastSeenAt === null &&
+    m.overlordExemption === undefined
   );
 }
 
@@ -275,6 +276,8 @@ function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
       }
       return;
     }
+    // Never previewed: "Hands off" must not show before it holds.
+    case "setOverlordExempt":
     case "resetAfterUnknown":
       return;
   }

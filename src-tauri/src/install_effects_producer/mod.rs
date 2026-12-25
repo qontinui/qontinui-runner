@@ -371,6 +371,38 @@ fn session_open_rejection(req: &SessionOpenRequest) -> Option<String> {
     None
 }
 
+/// `/clear` gave the session on this terminal a new id: the user's exemption
+/// ("Hands off") follows it, from the same predecessor [`record_session_open`]
+/// marks. Called before the new id's record is opened, so no tick sees that id
+/// without it. A write that fails is logged; the button then shows the session
+/// as not exempt.
+async fn carry_exemption_over_clear(
+    org: Option<Arc<crate::session::session_org_store::SessionOrgStore>>,
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    req: &SessionOpenRequest,
+) {
+    if req.source.as_deref() != Some(HOOK_SOURCE_CLEAR) {
+        return;
+    }
+    let (Some(org), Some(prior)) = (
+        org,
+        store.latest_open_on_terminal(&req.terminal_id, &req.session_id),
+    ) else {
+        return;
+    };
+    let predecessor = prior.claude_session_id;
+    let session = req.session_id.clone();
+    let carried = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        org.carry_exemption(&predecessor, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    if let Err(e) = carried {
+        tracing::error!(session_id = %req.session_id, "control/session-open: exemption not carried over /clear: {e}");
+    }
+}
+
 /// `POST /control/session-open`. Synchronously records the session
 /// AUTHORITATIVELY in the durable lifecycle store via the same writer the spawn
 /// path uses ([`crate::commands::terminal::record_pinned_session_open`]), then
@@ -413,6 +445,15 @@ async fn post_session_open(
                 .app_handle
                 .try_state::<Arc<crate::terminal::TerminalManager>>()
                 .and_then(|tm| tm.live_page_of(&req.terminal_id));
+            carry_exemption_over_clear(
+                state
+                    .app_handle
+                    .try_state::<Arc<crate::session::session_org_store::SessionOrgStore>>()
+                    .map(|s| s.inner().clone()),
+                &store,
+                &req,
+            )
+            .await;
             record_session_open_into(&store, &req, &provider, live_page.as_deref());
             info!(
                 terminal_id = %req.terminal_id,
@@ -3636,6 +3677,44 @@ mod tests {
             "config dir not erased by a None from the hook"
         );
         assert!(rec.confirmed_at.is_some(), "hook still confirms");
+    }
+
+    /// "Hands off" follows a `/clear` to the new id, before that id has a
+    /// record a tick could judge it by; a resume or a second session on the
+    /// same terminal does not take it.
+    #[tokio::test]
+    async fn a_clear_carries_the_exemption_before_the_new_record_opens() {
+        use crate::session::session_org_store::{ApplyDoor, SessionOrgOp, SessionOrgStore};
+        use qontinui_runner_lib::wind_down::ExemptionRead;
+        for (source, carried) in [
+            ("clear", ExemptionRead::Exempt),
+            ("resume", ExemptionRead::NotExempt),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+                dir.path().join("lifecycle.json"),
+            )
+            .unwrap();
+            let org = Arc::new(SessionOrgStore::open(dir.path().join("org.json")).unwrap());
+            let request = |session_id: &str, source: &str| -> SessionOpenRequest {
+                serde_json::from_value(serde_json::json!({
+                    "terminal_id": "t1", "session_id": session_id, "source": source
+                }))
+                .unwrap()
+            };
+            record_session_open_into(&store, &request("before", "startup"), "claude", None);
+            let exempt = SessionOrgOp::SetOverlordExempt {
+                claude_session_id: "before".into(),
+                exempt: true,
+                by_session: None,
+                reason: None,
+            };
+            org.apply(&[exempt], ApplyDoor::Window).unwrap();
+            let next = request("after", source);
+            carry_exemption_over_clear(Some(org.clone()), &store, &next).await;
+            assert!(store.get("after").is_none(), "carried before it opens");
+            assert_eq!(org.exemptions().read(Some("after")), carried, "{source}");
+        }
     }
 
     /// The ADOPTION predecessor is set only by a `source: "clear"` hook — the

@@ -49,13 +49,26 @@
 //! groups". A file whose `version` is newer than this build's
 //! [`SCHEMA_VERSION`] is Unknown the same way: an older build would drop the
 //! fields it does not know on its first write.
+//!
+//! ## The overlord exemption
+//!
+//! A member may carry an [`OverlordExemption`]: the person's "Hands off" for one
+//! Claude session (plan
+//! `2026-12-25-per-session-overlord-exemption-and-device-wake-budget`). The
+//! runner's close verdict and the session-message poller read it through
+//! [`SessionOrgStore::exemptions`], where an unreadable store answers
+//! `Unreadable`, never "not exempt". An older build would drop the record on its
+//! next write, so a file that carries one is written as version 2 and a file
+//! that carries none stays version 1, which older builds keep reading.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{info, warn};
+
+use qontinui_runner_lib::wind_down::ExemptionRead;
 
 use crate::session::pane_store::PaneKey;
 
@@ -63,7 +76,10 @@ use crate::session::pane_store::PaneKey;
 /// misread. A file carrying a NEWER version loads as Unknown (see the module
 /// doc): serde ignores unknown fields, so an older build would otherwise drop
 /// them on its first write.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// What a file that carries no [`OverlordExemption`] is written as.
+const VERSION_WITHOUT_EXEMPTION: u32 = 1;
 
 /// Recently-closed entries kept. The list is reported as `shown / total`
 /// (`recentlyClosed.len()` / `recentlyClosedTotal`) so a trimmed list never
@@ -72,6 +88,8 @@ pub const RECENTLY_CLOSED_CAP: usize = 200;
 
 /// Longest group title / view name / tag accepted, in chars.
 const MAX_LABEL_CHARS: usize = 120;
+/// Longest exemption reason accepted, in chars.
+const MAX_REASON_CHARS: usize = 500;
 /// Longest saved-view query accepted, in chars.
 const MAX_QUERY_CHARS: usize = 2_000;
 
@@ -133,6 +151,67 @@ pub struct SessionGroup {
     pub created_at: i64,
 }
 
+/// Who last changed an exemption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ExemptionSetter {
+    /// A person, on the session's own window.
+    Person,
+    /// A session, which must say which one it is and quote the user's
+    /// instruction. The runner takes its word for both; the pane shows them.
+    Session { by_session: String, reason: String },
+}
+
+/// "Hands off": the person took this session away from the overlord. A cleared
+/// record (`exempt: false`) is kept only when a session cleared it, so the pane
+/// can say who did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlordExemption {
+    pub exempt: bool,
+    /// Unix millis.
+    pub set_at: i64,
+    #[serde(flatten)]
+    pub setter: ExemptionSetter,
+}
+
+/// Which door an apply came through. Only the window can carry a person's
+/// press; an HTTP caller must name its session and the instruction it acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyDoor {
+    Window,
+    Http,
+}
+
+/// The exemptions of one moment, for a caller that judges several sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exemptions {
+    /// The store could not be read, and why.
+    Unreadable(String),
+    /// The Claude session ids that are exempt.
+    Known(BTreeSet<String>),
+}
+
+impl Exemptions {
+    /// May the product act on this session? A session whose id is not known
+    /// could be any of the exempt ones, so it is `Unreadable` while there are
+    /// some.
+    pub fn read(&self, claude_session_id: Option<&str>) -> ExemptionRead {
+        match (self, claude_session_id.map(str::trim)) {
+            (Exemptions::Unreadable(_), _) => ExemptionRead::Unreadable,
+            (Exemptions::Known(exempt), Some(id)) if !id.is_empty() => {
+                if exempt.contains(id) {
+                    ExemptionRead::Exempt
+                } else {
+                    ExemptionRead::NotExempt
+                }
+            }
+            (Exemptions::Known(exempt), _) if exempt.is_empty() => ExemptionRead::NotExempt,
+            (Exemptions::Known(_), _) => ExemptionRead::Unreadable,
+        }
+    }
+}
+
 /// Per-session organization state. A member whose every field is at its
 /// default is dropped from the map (it carries no information).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +228,9 @@ pub struct MemberOrg {
     pub snoozed_until: Option<i64>,
     /// Unix millis of the last time the operator focused this session.
     pub last_seen_at: Option<i64>,
+    /// Absent = never set: the overlord looks after the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlord_exemption: Option<OverlordExemption>,
 }
 
 impl MemberOrg {
@@ -204,7 +286,7 @@ pub struct SessionOrg {
 impl Default for SessionOrg {
     fn default() -> Self {
         Self {
-            version: SCHEMA_VERSION,
+            version: VERSION_WITHOUT_EXEMPTION,
             revision: 0,
             groups: Vec::new(),
             members: BTreeMap::new(),
@@ -342,10 +424,27 @@ pub enum SessionOrgOp {
     DismissSuggestion {
         key: String,
     },
+    /// Take one Claude session away from the overlord, or give it back.
+    /// `bySession` and `reason` come together: they say a session did it and on
+    /// whose instruction. Without them the change is a person's press, which
+    /// only the window can carry ([`ApplyDoor`]).
+    SetOverlordExempt {
+        claude_session_id: String,
+        exempt: bool,
+        #[serde(default)]
+        by_session: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// The one op accepted while the org is Unknown: acknowledge that the
     /// unreadable file (already preserved aside) is abandoned and start an
-    /// empty org. A no-op when the org is Known.
-    ResetAfterUnknown,
+    /// empty org. A no-op when the org is Known. The abandoned file may hold
+    /// exemptions, and an empty org puts every session back under the overlord,
+    /// so the caller must say it knows.
+    ResetAfterUnknown {
+        #[serde(default)]
+        acknowledge_exemption_loss: bool,
+    },
 }
 
 /// Outcome of one op.
@@ -410,6 +509,10 @@ enum Loaded {
     Unknown {
         reason: String,
         preserved_at: Option<PathBuf>,
+        /// The read itself failed, which can pass: readers try again
+        /// ([`SessionOrgStore::retry_failed_read`]). Bad bytes and a newer
+        /// version stay Unknown until someone starts the file over.
+        read_failed: bool,
     },
 }
 
@@ -440,6 +543,9 @@ impl SessionOrgStore {
             std::fs::create_dir_all(parent)?;
         }
         let loaded = load(&path);
+        if let Loaded::Unknown { reason, .. } = &loaded {
+            warn!(path = %path.display(), "session_org: org is Unknown, file left in place — {reason}");
+        }
         Ok(Self {
             path,
             state: Mutex::new(loaded),
@@ -456,18 +562,139 @@ impl SessionOrgStore {
     }
 
     pub fn snapshot(&self) -> SessionOrgSnapshot {
+        self.retry_failed_read();
         match self.state.lock() {
             Ok(state) => snapshot_of(&state),
             Err(e) => unknown_snapshot(format!("store lock poisoned: {e}"), None),
         }
     }
 
-    /// Apply `ops` in order against the current state. See the module doc.
-    pub fn apply(&self, ops: &[SessionOrgOp]) -> Result<SessionOrgApplyResponse, String> {
-        self.apply_at(ops, now_ms())
+    /// The file is otherwise read once, at start, so a passing read error would
+    /// stop deliveries and closes until the runner restarts. Silent while it
+    /// keeps failing: the reason is on every reader's answer.
+    fn retry_failed_read(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !matches!(
+            &*state,
+            Loaded::Unknown {
+                read_failed: true,
+                ..
+            }
+        ) {
+            return;
+        }
+        *state = load(&self.path);
+        if !matches!(&*state, Loaded::Known(_)) {
+            return;
+        }
+        info!("session_org: the file reads again");
+        let snapshot = snapshot_of(&state);
+        drop(state);
+        self.notify(&snapshot);
     }
 
+    /// Every exemption as of now.
+    pub fn exemptions(&self) -> Exemptions {
+        self.retry_failed_read();
+        match self.state.lock() {
+            Ok(state) => match &*state {
+                Loaded::Known(org) => Exemptions::Known(
+                    org.members
+                        .iter()
+                        .filter(|(_, m)| m.overlord_exemption.as_ref().is_some_and(|e| e.exempt))
+                        .map(|(key, _)| key.clone())
+                        .collect(),
+                ),
+                Loaded::Unknown { reason, .. } => Exemptions::Unreadable(reason.clone()),
+            },
+            Err(e) => Exemptions::Unreadable(format!("store lock poisoned: {e}")),
+        }
+    }
+
+    /// Claude Code's `/clear` gave the session on a window a new id: give the
+    /// new id its predecessor's exemption record. A record of the new id's own
+    /// wins. An unreadable store has nothing to carry and stays unreadable.
+    pub fn carry_exemption(&self, from: &str, to: &str) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|e| format!("session_org: store lock poisoned: {e}"))?;
+        let Loaded::Known(current) = &*state else {
+            return Ok(());
+        };
+        let record = |key: &str| {
+            current
+                .members
+                .get(key)
+                .and_then(|m| m.overlord_exemption.clone())
+        };
+        let (Some(carried), None) = (record(from), record(to)) else {
+            return Ok(());
+        };
+        info!(
+            from,
+            to,
+            exempt = carried.exempt,
+            "session_org: exemption carried over /clear"
+        );
+        let mut org = current.clone();
+        org.members
+            .entry(to.to_string())
+            .or_default()
+            .overlord_exemption = Some(carried);
+        self.commit(&mut state, org)?;
+        let snapshot = snapshot_of(&state);
+        drop(state);
+        self.notify(&snapshot);
+        Ok(())
+    }
+
+    /// Persist `org`, then publish it: if the write fails, the state is left as
+    /// it was.
+    fn commit(&self, state: &mut Loaded, mut org: SessionOrg) -> Result<(), String> {
+        prune_default_members(&mut org);
+        org.version = if org.members.values().any(|m| m.overlord_exemption.is_some()) {
+            SCHEMA_VERSION
+        } else {
+            VERSION_WITHOUT_EXEMPTION
+        };
+        org.revision += 1;
+        write_atomic(&self.path, &org).map_err(|e| format!("session_org: persist failed: {e}"))?;
+        *state = Loaded::Known(org);
+        Ok(())
+    }
+
+    fn notify(&self, snapshot: &SessionOrgSnapshot) {
+        if let Ok(notifier) = self.notifier.lock() {
+            if let Some(notify) = notifier.as_ref() {
+                notify(snapshot);
+            }
+        }
+    }
+
+    /// Apply `ops` in order against the current state. See the module doc.
+    pub fn apply(
+        &self,
+        ops: &[SessionOrgOp],
+        door: ApplyDoor,
+    ) -> Result<SessionOrgApplyResponse, String> {
+        self.apply_from(ops, door, now_ms())
+    }
+
+    /// [`Self::apply`] through the window, at a given time.
+    #[cfg(test)]
     fn apply_at(&self, ops: &[SessionOrgOp], now: i64) -> Result<SessionOrgApplyResponse, String> {
+        self.apply_from(ops, ApplyDoor::Window, now)
+    }
+
+    fn apply_from(
+        &self,
+        ops: &[SessionOrgOp],
+        door: ApplyDoor,
+        now: i64,
+    ) -> Result<SessionOrgApplyResponse, String> {
         let mut state = self
             .state
             .lock()
@@ -490,7 +717,7 @@ impl SessionOrgStore {
             match working.as_mut() {
                 Some(org) => {
                     let before = org.clone();
-                    let result = apply_op(org, op, now);
+                    let result = apply_op(org, op, door, now);
                     // Ops reach members through `entry().or_default()`, so a
                     // no-op (`setPinned false` on a non-member) leaves a
                     // default member behind. It carries no information and is
@@ -503,7 +730,16 @@ impl SessionOrgStore {
                     }
                     results.push(result);
                 }
-                None if matches!(op, SessionOrgOp::ResetAfterUnknown) => {
+                None if matches!(
+                    op,
+                    SessionOrgOp::ResetAfterUnknown {
+                        acknowledge_exemption_loss: false
+                    }
+                ) =>
+                {
+                    results.push(SessionOrgOpResult::refused("exemption_loss_unacknowledged"));
+                }
+                None if matches!(op, SessionOrgOp::ResetAfterUnknown { .. }) => {
                     // A file left IN PLACE (a read error, or a failed move)
                     // is moved aside now, before the fresh org overwrites it;
                     // if it still cannot move, the reset is refused.
@@ -531,26 +767,39 @@ impl SessionOrgStore {
         }
 
         if changed {
-            if let Some(org) = working.as_mut() {
-                prune_default_members(org);
-                org.revision += 1;
-                write_atomic(&self.path, org)
-                    .map_err(|e| format!("session_org: persist failed: {e}"))?;
-                *state = Loaded::Known(org.clone());
+            if let Some(org) = working {
+                self.commit(&mut state, org)?;
             }
         }
         let snapshot = snapshot_of(&state);
         drop(state);
 
         if changed {
-            if let Ok(notifier) = self.notifier.lock() {
-                if let Some(notify) = notifier.as_ref() {
-                    notify(&snapshot);
-                }
-            }
+            self.notify(&snapshot);
         }
         Ok(SessionOrgApplyResponse { results, snapshot })
     }
+}
+
+/// This runner's exemptions, for the doors that act on a session. A store that
+/// is not open (its open failed at boot, or boot is not that far yet) is
+/// `Unreadable`. Takes the store lock, which an apply holds through its fsync,
+/// so async callers go through the blocking pool.
+pub fn exemptions_of(app: &tauri::AppHandle) -> Exemptions {
+    use tauri::Manager;
+    app.try_state::<std::sync::Arc<SessionOrgStore>>()
+        .map_or_else(
+            || Exemptions::Unreadable("the session organization store is not open".to_string()),
+            |store| store.exemptions(),
+        )
+}
+
+/// This runner's exemptions as of now, read off the async workers ([`exemptions_of`]).
+pub async fn read_exemptions(app: &tauri::AppHandle) -> Exemptions {
+    let app = app.clone();
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || exemptions_of(&app))
+        .await
+        .unwrap_or_else(|e| Exemptions::Unreadable(format!("exemption read failed: {e}")))
 }
 
 fn now_ms() -> i64 {
@@ -568,6 +817,7 @@ fn snapshot_of(state: &Loaded) -> SessionOrgSnapshot {
         Loaded::Unknown {
             reason,
             preserved_at,
+            ..
         } => unknown_snapshot(reason.clone(), preserved_at.as_deref()),
     }
 }
@@ -589,10 +839,10 @@ fn load(path: &Path) -> Loaded {
         }
         Err(e) => {
             // Left in place: an I/O error is not evidence the bytes are bad.
-            warn!(error = %e, path = %path.display(), "session_org: read failed — org is Unknown");
             return Loaded::Unknown {
                 reason: format!("read failed: {e}"),
                 preserved_at: Some(path.to_path_buf()),
+                read_failed: true,
             };
         }
     };
@@ -601,26 +851,21 @@ fn load(path: &Path) -> Loaded {
     // move aside only on an explicit `ResetAfterUnknown`.
     match serde_json::from_slice::<SessionOrg>(&bytes) {
         Ok(org) if org.version > SCHEMA_VERSION => {
-            warn!(
-                version = org.version,
-                supported = SCHEMA_VERSION,
-                path = %path.display(),
-                "session_org: file written by a newer build — org is Unknown, file left in place"
-            );
             Loaded::Unknown {
                 reason: format!(
                     "written by a newer build (schema version {}, this build reads up to {SCHEMA_VERSION})",
                     org.version
                 ),
                 preserved_at: Some(path.to_path_buf()),
+                read_failed: false,
             }
         }
         Ok(org) => Loaded::Known(org),
         Err(e) => {
-            warn!(error = %e, path = %path.display(), "session_org: unreadable file — org is Unknown, file left in place");
             Loaded::Unknown {
                 reason: format!("unreadable file: {e}"),
                 preserved_at: Some(path.to_path_buf()),
+                read_failed: false,
             }
         }
     }
@@ -743,7 +988,12 @@ fn renumber_groups(org: &mut SessionOrg) {
 
 /// Apply one op to `org`. Pure apart from `now`; refusals leave `org`
 /// untouched.
-fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpResult {
+fn apply_op(
+    org: &mut SessionOrg,
+    op: &SessionOrgOp,
+    door: ApplyDoor,
+    now: i64,
+) -> SessionOrgOpResult {
     use SessionOrgOp as Op;
     match op {
         Op::CreateGroup {
@@ -986,7 +1236,53 @@ fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpRe
             }
             None => SessionOrgOpResult::refused("invalid_suggestion_key"),
         },
-        Op::ResetAfterUnknown => SessionOrgOpResult::ok(),
+        Op::SetOverlordExempt {
+            claude_session_id,
+            exempt,
+            by_session,
+            reason,
+        } => {
+            let key = claude_session_id.trim();
+            // A `pane:` key names a tab, and the exemption follows the session.
+            if key.is_empty() || key.starts_with("pane:") {
+                return SessionOrgOpResult::refused("invalid_session_key");
+            }
+            let filled =
+                |v: &Option<String>| v.as_deref().and_then(|v| clean_label(v, MAX_REASON_CHARS));
+            let setter = match (by_session, reason, door) {
+                (None, None, ApplyDoor::Window) => ExemptionSetter::Person,
+                _ => match (filled(by_session), filled(reason)) {
+                    (Some(by_session), Some(reason)) => {
+                        ExemptionSetter::Session { by_session, reason }
+                    }
+                    _ => return SessionOrgOpResult::refused("exemption_needs_reason"),
+                },
+            };
+            let member = org.members.entry(key.to_string()).or_default();
+            let (was, last) = match &member.overlord_exemption {
+                Some(e) => (e.exempt, Some(&e.setter)),
+                None => (false, None),
+            };
+            if was == *exempt && (last.is_none() || last == Some(&setter)) {
+                return SessionOrgOpResult::ok();
+            }
+            info!(
+                session = key,
+                exempt,
+                ?setter,
+                "session_org: overlord exemption changed"
+            );
+            // Not exempt is the default, so a person's own "off" leaves nothing
+            // to explain.
+            member.overlord_exemption =
+                (*exempt || setter != ExemptionSetter::Person).then_some(OverlordExemption {
+                    exempt: *exempt,
+                    set_at: now,
+                    setter,
+                });
+            SessionOrgOpResult::ok()
+        }
+        Op::ResetAfterUnknown { .. } => SessionOrgOpResult::ok(),
     }
 }
 
@@ -1207,7 +1503,9 @@ mod tests {
         let resp = store
             .apply_at(
                 &[
-                    SessionOrgOp::ResetAfterUnknown,
+                    SessionOrgOp::ResetAfterUnknown {
+                        acknowledge_exemption_loss: true,
+                    },
                     create("g1", "Fresh", &["s1"]),
                 ],
                 T0,
@@ -1272,7 +1570,12 @@ mod tests {
         );
 
         let resp = store
-            .apply_at(&[SessionOrgOp::ResetAfterUnknown], T0)
+            .apply_at(
+                &[SessionOrgOp::ResetAfterUnknown {
+                    acknowledge_exemption_loss: true,
+                }],
+                T0,
+            )
             .unwrap();
         assert!(resp.results[0].ok, "{:?}", resp.results);
         let aside = corrupt_aside_path(&path, T0);
@@ -1353,7 +1656,12 @@ mod tests {
 
         let reset_at = T0 + 7;
         let err = store
-            .apply_at(&[SessionOrgOp::ResetAfterUnknown], reset_at)
+            .apply_at(
+                &[SessionOrgOp::ResetAfterUnknown {
+                    acknowledge_exemption_loss: true,
+                }],
+                reset_at,
+            )
             .unwrap_err();
         assert!(err.contains("persist failed"), "{err}");
         let aside = corrupt_aside_path(&path, reset_at);
@@ -1698,5 +2006,253 @@ mod tests {
         ));
         let bad = serde_json::from_value::<SessionOrgOp>(serde_json::json!({"op": "nuke"}));
         assert!(bad.is_err(), "an unknown op is refused, not ignored");
+    }
+
+    const SID: &str = "0b9f2c1e-7a55-4c0e-9d5a-2f6a0a3c1d10";
+
+    fn exempt(id: &str, on: bool) -> SessionOrgOp {
+        SessionOrgOp::SetOverlordExempt {
+            claude_session_id: id.into(),
+            exempt: on,
+            by_session: None,
+            reason: None,
+        }
+    }
+
+    fn exempt_by(id: &str, on: bool, by: Option<&str>, reason: Option<&str>) -> SessionOrgOp {
+        SessionOrgOp::SetOverlordExempt {
+            claude_session_id: id.into(),
+            exempt: on,
+            by_session: by.map(str::to_string),
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    fn version_on_disk(dir: &Path) -> u64 {
+        let raw = std::fs::read(dir.join(STORE_FILE_NAME)).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["version"]
+            .as_u64()
+            .unwrap()
+    }
+
+    /// Off by default, on by a press, still on after the store is reopened (a
+    /// runner restart), off by the next press; and it is the session's, so the
+    /// same id reads it from any tab.
+    #[test]
+    fn session_org_exemption_is_off_by_default_and_survives_a_reopen() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        assert_eq!(store.exemptions().read(Some(SID)), ExemptionRead::NotExempt);
+        assert!(store.apply_at(&[exempt(SID, true)], T0).unwrap().results[0].ok);
+        assert_eq!(store.exemptions().read(Some(SID)), ExemptionRead::Exempt);
+        assert_eq!(
+            store.exemptions().read(Some("other")),
+            ExemptionRead::NotExempt
+        );
+
+        let reopened = store_in(dir.path());
+        assert_eq!(reopened.exemptions().read(Some(SID)), ExemptionRead::Exempt);
+        let record = known(&reopened).members[SID].overlord_exemption.clone();
+        assert_eq!(
+            record,
+            Some(OverlordExemption {
+                exempt: true,
+                set_at: T0,
+                setter: ExemptionSetter::Person,
+            })
+        );
+        reopened.apply_at(&[exempt(SID, false)], T0 + 1).unwrap();
+        assert_eq!(
+            reopened.exemptions().read(Some(SID)),
+            ExemptionRead::NotExempt
+        );
+        assert!(
+            known(&reopened).members.is_empty(),
+            "nothing left to explain"
+        );
+    }
+
+    /// An unreadable store, and a session whose id is not known while some
+    /// session is exempt, are neither exempt nor not exempt.
+    #[test]
+    fn session_org_exemption_that_cannot_be_read_is_unreadable() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        assert_eq!(store.exemptions().read(None), ExemptionRead::NotExempt);
+        store.apply_at(&[exempt(SID, true)], T0).unwrap();
+        for unknown_id in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                store.exemptions().read(unknown_id),
+                ExemptionRead::Unreadable
+            );
+        }
+        std::fs::write(dir.path().join(STORE_FILE_NAME), b"{ torn").unwrap();
+        let torn = store_in(dir.path());
+        assert_eq!(torn.exemptions().read(Some(SID)), ExemptionRead::Unreadable);
+        // A fresh start may drop exemptions, so it must be said.
+        let reset = |ack| SessionOrgOp::ResetAfterUnknown {
+            acknowledge_exemption_loss: ack,
+        };
+        let refused = torn.apply_at(&[reset(false)], T0).unwrap();
+        assert_eq!(
+            refused.results[0].error.as_deref(),
+            Some("exemption_loss_unacknowledged")
+        );
+        assert_eq!(torn.exemptions().read(Some(SID)), ExemptionRead::Unreadable);
+        assert!(torn.apply_at(&[reset(true)], T0).unwrap().results[0].ok);
+        assert_eq!(torn.exemptions().read(Some(SID)), ExemptionRead::NotExempt);
+    }
+
+    /// A read error clears by itself once the file can be read, in the same
+    /// process; bad bytes do not, however good the file on disk is by then.
+    #[test]
+    fn session_org_a_failed_read_is_retried_and_bad_bytes_are_not() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE_NAME);
+        store_in(dir.path())
+            .apply_at(&[exempt(SID, true)], T0)
+            .unwrap();
+        let good = std::fs::read(&path).unwrap();
+        // A directory in the file's place makes the read itself fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let store = store_in(dir.path());
+        assert_eq!(
+            store.exemptions().read(Some(SID)),
+            ExemptionRead::Unreadable
+        );
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(store.exemptions().read(Some(SID)), ExemptionRead::Exempt);
+
+        std::fs::write(&path, b"{ torn").unwrap();
+        let torn = store_in(dir.path());
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(torn.exemptions().read(Some(SID)), ExemptionRead::Unreadable);
+    }
+
+    /// The file says version 2 exactly while it holds an exemption record, so a
+    /// build that would drop the record reads the org as Unknown instead.
+    #[test]
+    fn session_org_file_is_version_2_only_while_it_holds_an_exemption() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        let pin = SessionOrgOp::SetPinned {
+            session_keys: keys(&["s1"]),
+            pinned: true,
+        };
+        store.apply_at(&[pin], T0).unwrap();
+        assert_eq!(version_on_disk(dir.path()), 1);
+        store.apply_at(&[exempt(SID, true)], T0).unwrap();
+        assert_eq!(version_on_disk(dir.path()), 2);
+        store.apply_at(&[exempt(SID, false)], T0).unwrap();
+        assert_eq!(version_on_disk(dir.path()), 1);
+        // A record a session cleared is kept, and an older build would drop it.
+        store
+            .apply_at(&[exempt_by(SID, true, Some("s9"), Some("user asked"))], T0)
+            .unwrap();
+        store
+            .apply_at(&[exempt_by(SID, false, Some("s9"), Some("user asked"))], T0)
+            .unwrap();
+        assert_eq!(store.exemptions().read(Some(SID)), ExemptionRead::NotExempt);
+        assert_eq!(version_on_disk(dir.path()), 2);
+    }
+
+    #[test]
+    fn session_org_exemption_refuses_a_tab_and_an_unexplained_agent() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        let error = |op: SessionOrgOp, door| {
+            store.apply_from(&[op], door, T0).unwrap().results[0]
+                .error
+                .clone()
+        };
+        for key in ["pane:p", " ", ""] {
+            assert_eq!(
+                error(exempt(key, true), ApplyDoor::Window).as_deref(),
+                Some("invalid_session_key"),
+                "{key:?}"
+            );
+        }
+        for (by, reason, door) in [
+            (None, None, ApplyDoor::Http),
+            (Some("s9"), None, ApplyDoor::Http),
+            (None, Some("user asked"), ApplyDoor::Http),
+            (Some(" "), Some("user asked"), ApplyDoor::Http),
+            (Some("s9"), Some(" "), ApplyDoor::Window),
+            (Some("s9"), None, ApplyDoor::Window),
+        ] {
+            assert_eq!(
+                error(exempt_by(SID, true, by, reason), door).as_deref(),
+                Some("exemption_needs_reason"),
+                "{by:?} {reason:?} {door:?}"
+            );
+        }
+        assert!(known(&store).members.is_empty());
+        assert_eq!(
+            error(
+                exempt_by(SID, true, Some("s9"), Some("user asked")),
+                ApplyDoor::Http
+            ),
+            None
+        );
+        assert_eq!(
+            known(&store).members[SID]
+                .overlord_exemption
+                .as_ref()
+                .map(|e| e.setter.clone()),
+            Some(ExemptionSetter::Session {
+                by_session: "s9".into(),
+                reason: "user asked".into(),
+            })
+        );
+    }
+
+    /// `/clear` gives the session a new id.
+    #[test]
+    fn session_org_exemption_is_carried_to_the_new_id_but_never_over_its_own() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.carry_exemption(SID, "next").unwrap();
+        assert!(known(&store).members.is_empty(), "nothing to carry");
+        store.apply_at(&[exempt(SID, true)], T0).unwrap();
+        store.carry_exemption(SID, "next").unwrap();
+        let reopened = store_in(dir.path());
+        assert_eq!(
+            reopened.exemptions().read(Some("next")),
+            ExemptionRead::Exempt
+        );
+
+        let off = exempt_by("own", false, Some("s9"), Some("user asked"));
+        let on = exempt_by("own", true, Some("s9"), Some("user asked"));
+        store.apply_at(&[on, off], T0).unwrap();
+        store.carry_exemption(SID, "own").unwrap();
+        assert_eq!(
+            store.exemptions().read(Some("own")),
+            ExemptionRead::NotExempt
+        );
+    }
+
+    #[test]
+    fn session_org_exemption_reads_the_wire_spelling() {
+        let op: SessionOrgOp = serde_json::from_str(
+            r#"{"op":"setOverlordExempt","claudeSessionId":"s1","exempt":true,"bySession":"s9","reason":"asked"}"#,
+        )
+        .unwrap();
+        assert_eq!(op, exempt_by("s1", true, Some("s9"), Some("asked")));
+        let record = OverlordExemption {
+            exempt: true,
+            set_at: 5,
+            setter: ExemptionSetter::Session {
+                by_session: "s9".into(),
+                reason: "asked".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&record).unwrap(),
+            serde_json::json!({
+                "exempt": true, "setAt": 5, "by": "session", "bySession": "s9", "reason": "asked"
+            })
+        );
     }
 }

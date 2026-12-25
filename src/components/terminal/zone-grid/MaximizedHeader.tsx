@@ -13,6 +13,7 @@ import type { TerminalTab } from "../useTerminalManager";
 import { TabPaneLabel } from "../PaneLabelView";
 import { SessionInfoDropdown } from "../SessionInfoDropdown";
 import { TenantBadge } from "../TenantBadge";
+import { OverlordExemptionButton } from "../OverlordExemptionButton";
 import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { MAXIMIZED_HEADER_HEIGHT_PX } from "./constants";
 
@@ -70,6 +71,7 @@ export function MaximizedHeader({
         zoneIndex={zoneIdx}
       />
       <SessionInfoDropdown claudeSessionId={tab.claudeSessionId} zoneIndex={zoneIdx} />
+      {!tab.remote && <OverlordExemptionButton claudeSessionId={tab.claudeSessionId} />}
       {/* Pending coord messages, at parity with the zone header. */}
       {!tab.remote && <PendingMessagesBadge terminalId={tab.id} zoneIndex={zoneIdx} />}
       {onTogglePrompts && (

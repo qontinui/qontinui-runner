@@ -1080,7 +1080,14 @@ mod background_work {
     /// into an allow — not an allow that was coming anyway.
     async fn verdict(s: &Session, key: &str) -> VerdictResponse {
         test_seam::STATUS.with(|st| *st.borrow_mut() = Some(reachable(Some("working"))));
-        let v = continuation_verdict("cv-bg-term", key, &s.hook_input(), Mode::On).await;
+        let v = continuation_verdict(
+            "cv-bg-term",
+            key,
+            &s.hook_input(),
+            Mode::On,
+            ExemptionRead::NotExempt,
+        )
+        .await;
         test_seam::STATUS.with(|st| *st.borrow_mut() = None);
         v
     }
@@ -1112,6 +1119,37 @@ mod background_work {
         assert_eq!(v.background, "none");
     }
 
+    /// "Hands off", and one that cannot be read, end the turn where the same
+    /// Stop blocks otherwise — the continuation arm, and the flag-off path the
+    /// compliance nudge is delivered on.
+    #[tokio::test]
+    async fn an_exempt_session_may_end_its_turn_under_both_arms() {
+        let s = Session::new(&[]);
+        assert_eq!(verdict(&s, "cv-exempt-control").await.decision, "block");
+        for (exemption, reason) in [
+            (ExemptionRead::Exempt, "overlord_exempt"),
+            (ExemptionRead::Unreadable, "overlord_exemption_unreadable"),
+        ] {
+            for mode in [Mode::On, Mode::Off] {
+                test_seam::STATUS.with(|st| *st.borrow_mut() = Some(reachable(Some("working"))));
+                let v = continuation_verdict(
+                    "cv-bg-term",
+                    "cv-exempt",
+                    &s.hook_input(),
+                    mode,
+                    exemption,
+                )
+                .await;
+                test_seam::STATUS.with(|st| *st.borrow_mut() = None);
+                assert_eq!(
+                    (v.decision, v.reason.as_str()),
+                    ("allow", reason),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+
     /// An unreadable signal suppresses nothing: the block stands, and the
     /// response names the cause.
     #[tokio::test]
@@ -1128,8 +1166,14 @@ mod background_work {
     async fn an_allow_with_nothing_to_block_reads_nothing() {
         let s = Session::new(&[]);
         s.meta("x", running_meta());
-        let v =
-            continuation_verdict("cv-bg-term", "cv-bg-sess-off", &s.hook_input(), Mode::Off).await;
+        let v = continuation_verdict(
+            "cv-bg-term",
+            "cv-bg-sess-off",
+            &s.hook_input(),
+            Mode::Off,
+            ExemptionRead::NotExempt,
+        )
+        .await;
         assert_eq!(v.decision, "allow");
         assert_eq!(v.reason, "flag off");
         assert_eq!(v.background, "unread");
