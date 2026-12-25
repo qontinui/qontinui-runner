@@ -651,8 +651,17 @@ pub enum SessionReading {
     /// No turn is running, no command of it runs in the background, and it is
     /// not waiting for an answer.
     Idle,
+    /// Its transcript says so, because its status record could not be read. A
+    /// turn that began since would not be seen, so the screen has a say too.
+    IdleByItsTranscript,
     /// It is not idle, or nothing shows that it is. Says what was read.
     NotIdle(String),
+}
+
+impl SessionReading {
+    fn is_idle(&self) -> bool {
+        !matches!(self, SessionReading::NotIdle(_))
+    }
 }
 
 /// The pane's root process (the PTY child) as one snapshot shows it.
@@ -1429,7 +1438,7 @@ impl PaneSession {
             Ok(record) => {
                 SessionReading::NotIdle(format!("its status record reads `{}`", record.status))
             }
-            Err(_) if transcript_ended => SessionReading::Idle,
+            Err(_) if transcript_ended => SessionReading::IdleByItsTranscript,
             Err(why) => SessionReading::NotIdle(format!(
                 "{why}, and its transcript does not end with an ended turn"
             )),
@@ -1777,7 +1786,8 @@ impl PaneLook {
             .map(|pids| top_claude_children(&pids, &self.snapshot))
             .unwrap_or_default();
         let mut admitted = exempt.admitted(top_claude, &children).await;
-        if matches!(&session, Some((SessionReading::Idle, _))) {
+        let idle = SessionReading::is_idle;
+        if session.as_ref().is_some_and(|(reading, _)| idle(reading)) {
             admitted.extend(children);
         }
         let probe = probe_within(
@@ -2578,6 +2588,12 @@ where
     // input box.
     let prompt = match initial.session {
         Some(SessionReading::Idle) => idle_session_prompt(&screen()).map_err(|seen| seen.why),
+        Some(SessionReading::IdleByItsTranscript) if shows_busy_marker(&screen()) => {
+            Err("a turn is running".to_string())
+        }
+        Some(SessionReading::IdleByItsTranscript) => {
+            idle_session_prompt(&screen()).map_err(|seen| seen.why)
+        }
         _ => exit_prompt_ready(&screen()),
     };
     if let Err(why) = prompt {
@@ -4257,7 +4273,8 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let pane = session_pane(root.path(), &records);
             let ended = probe_for_an_idle_session(&pane, true).await;
-            assert_eq!(ended.session, Some(SessionReading::Idle), "{records:?}");
+            let by_transcript = Some(SessionReading::IdleByItsTranscript);
+            assert_eq!(ended.session, by_transcript, "{records:?}");
             assert_eq!(ended.top_level_children, 0, "{records:?}");
             let open = probe_for_an_idle_session(&pane, false).await;
             assert!(
@@ -5114,6 +5131,39 @@ mod tests {
             "{outcome:?}"
         );
         assert!(pane.typed.lock().unwrap().is_empty());
+    }
+
+    /// Where only the transcript says that a session is idle, a turn that began
+    /// since shows on the screen, and then nothing is typed.
+    #[tokio::test(start_paused = true)]
+    async fn a_running_turn_on_the_screen_counts_where_no_record_was_read() {
+        let mut running = empty_prompt();
+        running
+            .lines
+            .push("  ⏵⏵ bypass permissions on · esc to interrupt".to_string());
+        for (session, typed) in [
+            (SessionReading::Idle, true),
+            (SessionReading::IdleByItsTranscript, false),
+        ] {
+            let log: Log = Arc::default();
+            let pane = FakePane::new(running.clone(), true);
+            let gone = || readable(&[], 0, &[]);
+            let outcome = drive_graceful_exit(
+                pane.write(log.clone()),
+                pane.screen(),
+                scripted_probe(
+                    vec![session_probe(session.clone()), gone(), gone()],
+                    log.clone(),
+                ),
+                recording_close(log.clone()),
+                timing(),
+                Some(CloseAuthority::for_test()),
+            )
+            .await;
+            assert_eq!(!pane.typed.lock().unwrap().is_empty(), typed, "{outcome:?}");
+            let refused = matches!(outcome, GracefulExitOutcome::Refused { .. });
+            assert_eq!(refused, !typed, "{outcome:?}");
+        }
     }
 
     /// A session that turns out to be at work is refused before a byte is
