@@ -103,6 +103,7 @@ impl CloseNowReply {
             Some(Ending::Failed { stuck: false }) => {
                 (CloseNowResult::NotClosed, Some(Reason::ExitRefused))
             }
+            None if left_to_another(decision) => (NotACandidate, None),
             Some(Ending::Emptied | Ending::LeftAlone) | None => (CloseNowResult::NotClosed, None),
         };
         let reasons: Vec<Reason> = match failed {
@@ -111,7 +112,7 @@ impl CloseNowReply {
         };
         // Two answers that hold no tab, but say why this one did not close.
         let beside = match decision.step {
-            Step::Elsewhere if reasons.is_empty() => Some("elsewhere"),
+            _ if left_to_another(decision) => Some("elsewhere"),
             Step::NotFinished => Some(Reason::FinishTakenBack.word()),
             Step::Elsewhere | Step::Wait | Step::List | Step::Close => None,
         };
@@ -174,6 +175,12 @@ impl CloseNowReply {
             ..Self::bare(terminal_id, result, reason)
         }
     }
+}
+
+/// Row 1 without its user's wish: another computer, another part of the runner
+/// or another session has this tab, so there is nothing to judge.
+fn left_to_another(decision: &Decision) -> bool {
+    decision.step == Step::Elsewhere && decision.reasons.is_empty()
 }
 
 /// The session's own worktrees, in the words this answer has always used.
@@ -366,6 +373,7 @@ mod tests {
         let reply = CloseNowReply::of("t", "s", &left_alone);
         assert_eq!((reply.result, reply.reason), (Busy, None));
         let elsewhere = CloseNowReply::of("t", "s", &came(Step::Elsewhere, vec![], None));
+        assert_eq!(elsewhere.result, CloseNowResult::NotACandidate);
         assert_eq!(elsewhere.reason, Some("elsewhere"));
         assert_eq!(elsewhere.custody, None);
     }
