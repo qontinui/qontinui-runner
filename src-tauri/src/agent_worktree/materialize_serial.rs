@@ -2,8 +2,12 @@
 //! checkout.
 //!
 //! [`super::allocate_and_materialize_with_claim`] materialises each planned row
-//! with a locality `git fetch` and a `git worktree add`. Each git call is
-//! bounded at 300 s. Both are synchronous. Concurrent sessions of one repo cut
+//! by making its parent commit present (`parent_commit::ensure_allocated_parent`:
+//! a presence check, then bounded fetches only when the commit is absent) and
+//! a `git worktree add`. The by-sha fetch is bounded at 120 s, the
+//! default-branch fetch at 60 s, a stacked base's PR-ref fetch and the add at
+//! 300 s each. All are synchronous. The coord-dispatched launch path takes the same lock
+//! through `parent_commit::add_worktree_serialized`. Concurrent sessions of one repo cut
 //! their worktrees from the same shared checkout, so an in-process lock per
 //! checkout serialises them rather than letting them race on that checkout's
 //! ref and worktree locks.
@@ -47,7 +51,7 @@ pub(super) fn checkout_materialize_lock(canonical: &Path) -> Arc<tokio::sync::Mu
         .clone()
 }
 
-/// Materialise one planned row (locality fetch, `git worktree add`, push ref)
+/// Materialise one planned row (parent-commit guarantee, `git worktree add`, push ref)
 /// on the blocking pool, serialised against every other materialisation of the
 /// same checkout. This is what the `worktree` arm of
 /// [`super::allocate_and_materialize_with_claim`] calls for each row.
