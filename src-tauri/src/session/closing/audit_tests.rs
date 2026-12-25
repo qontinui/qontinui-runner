@@ -79,6 +79,20 @@ async fn a_wake_up_pending_at_the_close_makes_it_a_false_one_and_pauses_closing(
     assert_eq!(pause.closes[0].reasons, ["wake_up_pending"]);
 }
 
+/// The rule goes by Claude Code's record, and by the transcript only without one.
+#[tokio::test]
+async fn a_task_the_record_called_over_makes_no_false_close() {
+    let session = Session::that_wrote(&[prompt(1)]);
+    let found = |nothing_ran| {
+        let mut close = close();
+        close.was.nothing_ran = nothing_ran;
+        let (copies, none) = (session.copies(), row(OperatorQuestion::None));
+        async move { look_at(&close, copies, Some(&none), no_trees()).await }
+    };
+    assert!(found(false).await.unwrap().turn_open);
+    assert!(!found(true).await.unwrap().turn_open);
+}
+
 #[tokio::test]
 async fn what_came_after_the_close_makes_no_false_one() {
     // Opened again: a message, a wake-up and a question came later.

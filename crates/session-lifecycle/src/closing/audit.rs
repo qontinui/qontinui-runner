@@ -40,11 +40,12 @@ pub fn due(closed_at: Ms, first_done: bool, second_done: bool, now: Ms) -> Optio
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Found {
     pub closed_at: Ms,
-    /// The transcript up to the close: its last turn had not ended.
+    /// Claude Code's record could not be read at the close, and in the transcript
+    /// up to then the last turn had not ended.
     pub turn_open: bool,
     /// The same: something it had started had not reported its end.
     pub background_open: bool,
-    /// The same: what it had armed.
+    /// The transcript up to the close: what it had armed.
     pub schedule: Ahead,
     /// When a question was asked that is still open and that no gate carries.
     pub question_asked: Option<Ms>,

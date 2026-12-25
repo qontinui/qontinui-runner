@@ -127,6 +127,9 @@ pub struct Before {
     pub process_started: Option<Ms>,
     /// Its own worktrees.
     pub trees: Vec<PathBuf>,
+    /// Claude Code's own record said that nothing ran. Then a task whose end the
+    /// transcript never saw was over (row 3).
+    pub nothing_ran: bool,
 }
 
 /// Why a finish was taken back, for the session itself: it believes that it is

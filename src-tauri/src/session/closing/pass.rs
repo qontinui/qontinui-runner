@@ -8,7 +8,8 @@ use futures::stream::{self, StreamExt};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use session_lifecycle::closing::tell::Ended;
 use session_lifecycle::closing::{
-    decide, may_be_told, Decision, ExitFailed, Finish, Ms, Read, Step, Switch, Why, CLOSES_PER_PASS,
+    decide, may_be_told, Claude, Decision, ExitFailed, Finish, Ms, Read, Status, Step, Switch, Why,
+    CLOSES_PER_PASS,
 };
 use tracing::{info, warn};
 
@@ -528,6 +529,7 @@ pub(super) async fn close(here: &Here, tab: &Tab, by: By) -> Came {
         was: Before {
             process_started,
             trees: details.trees,
+            nothing_ran: facts.claude == Claude::Says(Status::Idle),
         },
         on_request: by == By::ARequest,
         at: super::now(),

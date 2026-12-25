@@ -104,7 +104,8 @@ pub(super) async fn end(here: &Here, tab: &Tab, decision: &Decision, facts: &Fac
         return Ending::LeftAlone;
     }
     // The programs under an idle Claude Code are its own helpers: a command it
-    // had started would show in its record, and the transcript says the same.
+    // had started would show in its record. Where that cannot be read, the
+    // transcript has to say that nothing is open.
     let nothing_open = matches!(
         facts.transcript,
         Read::Known(t) if t.turn_ended && !t.background_open

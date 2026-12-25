@@ -131,10 +131,13 @@ async fn look_at(
     };
     let then = then.map_err(|e| e.to_string())??;
     let only_here_since = only_here_since(closed_at, &trees.await)?;
+    // The rule went by the record. The transcript decides only where that could
+    // not be read, here as there.
+    let by_transcript = !close.was.nothing_ran;
     Ok(Found {
         closed_at,
-        turn_open: then.turn_open,
-        background_open: then.background_open,
+        turn_open: by_transcript && then.turn_open,
+        background_open: by_transcript && then.background_open,
         schedule: then.schedule,
         question_asked,
         only_here_since,
