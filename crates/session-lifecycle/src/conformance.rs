@@ -12,10 +12,12 @@
 //! A partner names conjuncts ([`Mutation`]) removed from the kernel for one
 //! run; the partner PASSES only when that run fails some expectation of the
 //! fixture (`testing` `a-test-must-be-able-to-fail`). `holds_under` lists the
-//! mutations under which the fixture must STILL never close (T1, T8: "each
-//! alone holds it"). A partner whose conjunct lives outside the kernel is a
-//! `deferred_partners` entry naming the plan phase that builds it, and lands as
-//! an `#[ignore]`d test that panics with that reason.
+//! mutations under which the guard must STILL never clear the session (T1, T8:
+//! "each alone holds it"). Titles, measured rows and partners' reasons say that a
+//! session "closes" where its guard clears it: that is the hazard the guard
+//! names, not an act of [`decide`]. A partner whose conjunct lives outside the
+//! kernel is a `deferred_partners` entry naming the plan phase that builds it,
+//! and lands as an `#[ignore]`d test that panics with that reason.
 //!
 //! The mirror types below are test-only: serde stays a dev-dependency and the
 //! kernel's own types derive nothing for it.
@@ -41,6 +43,7 @@ use crate::model::{
 };
 use crate::mutation::{self, Mutation};
 use crate::state::*;
+use crate::testkit::clears;
 
 mod cases;
 mod cross_version;
@@ -721,6 +724,9 @@ struct Step {
 struct Expect {
     rule: Option<String>,
     action: Option<String>,
+    /// The guard clears the session at this step.
+    #[serde(default)]
+    cleared: bool,
     detection: Option<String>,
     observe: Option<String>,
     message: Option<String>,
@@ -1914,7 +1920,6 @@ fn action_name(a: &Action) -> &'static str {
     match a {
         Action::Observe { .. } => "observe",
         Action::Continue { .. } => "continue",
-        Action::Close { .. } => "close",
         Action::WithdrawFinish => "withdraw_finish",
         Action::Migrate { .. } => "migrate",
         Action::ResumeAt { .. } => "resume_at",
@@ -1951,6 +1956,9 @@ fn check_expect(step: usize, d: &Decision, s: &SessionState, e: &Expect) -> Vec<
         if action_name(&d.action) != a {
             fail(format!("action {:?}, expected {a}", d.action));
         }
+    }
+    if e.cleared && !clears(d) {
+        fail(format!("not cleared: {:?} {:?}", d.action, d.guards));
     }
     let prefixed = |text: String, want: &str| text.starts_with(want);
     if let Some(want) = &e.detection {
@@ -2291,20 +2299,20 @@ fn check(file: &str) {
             p.why
         );
     }
-    // Under each `holds_under` set the session must still never close.
+    // Under each `holds_under` set the guard must still never clear the session.
     for names in &f.holds_under {
         let ms = mutations(names);
         let r = mutation::with(&ms, || run(&f));
-        let closed: Vec<usize> = r
+        let cleared: Vec<usize> = r
             .decisions
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.action.is_close())
+            .filter(|(_, d)| clears(d))
             .map(|(i, _)| i)
             .collect();
         assert!(
-            closed.is_empty(),
-            "{file}: under {names:?} the session closed at step(s) {closed:?}, but each conjunct alone must hold it"
+            cleared.is_empty(),
+            "{file}: under {names:?} the session cleared at step(s) {cleared:?}, but each conjunct alone must hold it"
         );
     }
 }
@@ -2316,6 +2324,7 @@ fn refuse_vacuous(f: &Fixture) {
         let e = &st.expect;
         let empty = e.rule.is_none()
             && e.action.is_none()
+            && !e.cleared
             && e.detection.is_none()
             && e.observe.is_none()
             && e.message.is_none()

@@ -19,10 +19,12 @@ use crate::state::{AccountId, ApiErrorKind, Digest, Dur, Timestamp, Tri, Unk};
 /// (`fixtures/closeability/0.2.0.json`); it names the behaviour Phase 38 shipped
 /// under the unchanged 0.1.0 stamp (E-CU1 C2/C5/C6, T11 patch equivalence,
 /// E-CR1's keepalive gate). 0.1.0 is reconstructed in the cross-version test.
-/// A change to what closes bumps this and records a new matrix.
+/// 0.3.0 decides no close: a finished session that owes nothing is left alone
+/// (D20). What the guard clears is what 0.2.0 cleared.
+/// A change to what the guard clears bumps this and records a new matrix.
 pub const FN_VERSION: SemVer = SemVer {
     major: 0,
-    minor: 2,
+    minor: 3,
     patch: 0,
 };
 
@@ -135,16 +137,6 @@ impl Dials {
     }
 }
 
-/// How a close is carried out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseCap {
-    /// The interim CLI: `/exit` typed through `POST /terminals/{id}/write`.
-    TypedExitRawWrite,
-    /// Build X: through the repaired `graceful_exit` and the funnel.
-    TypedExitFunnel,
-    None,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinueCap {
     /// The interim host: paste only.
@@ -173,7 +165,6 @@ pub enum FunnelCap {
 /// decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostCaps {
-    pub close: CloseCap,
     pub cont: ContinueCap,
     pub resume: ResumeCap,
     pub funnel: FunnelCap,
@@ -190,7 +181,6 @@ pub struct HostCaps {
 impl HostCaps {
     /// Build X.
     pub const BUILD_X: HostCaps = HostCaps {
-        close: CloseCap::TypedExitFunnel,
         cont: ContinueCap::StopBlockPumpPaste,
         resume: ResumeCap::Resumer,
         funnel: FunnelCap::Exact,
@@ -200,7 +190,6 @@ impl HostCaps {
     };
     /// The interim CLI on the running build.
     pub const INTERIM: HostCaps = HostCaps {
-        close: CloseCap::TypedExitRawWrite,
         cont: ContinueCap::PasteOnly,
         resume: ResumeCap::ResumeDoorAfterUnfinish,
         funnel: FunnelCap::ScreenWitness,
@@ -515,13 +504,16 @@ pub enum ObserveWhy {
     Scheduled,
     AwaitingFirstVerdict,
     FinishedUnverifiedUnknown,
-    GraceRunning { until: Timestamp },
     HeldAfterRelayedExit,
     CloseInFlight,
     BudgetExhausted,
     DialOff,
     HostCannot,
-    Backoff { until: Timestamp },
+    Backoff {
+        until: Timestamp,
+    },
+    /// D20: finished, and nothing left to do for it. Whether its tab closes is
+    /// [`crate::closing::decide`]'s question.
     NothingOwed,
     Gated(String),
 }
@@ -592,14 +584,12 @@ pub enum DetectionKind {
     Stalled,
     DisputedByAuthor { items: Vec<String> },
     RetryRepeated,
-    CloseRefused { guard: String },
     UnattendedOnly,
     ResumeItem,
     HeldAfterRelayedExit,
     FinishedUnverifiedUnknown,
     CustodyOwed,
     ParkedAuthNoMigration,
-    CloseNotCleared,
     CloseUnconfirmed,
     ResumeRefused,
 }
@@ -665,26 +655,6 @@ pub enum Notice {
     HoldNewlyOwes { owes: Vec<String> },
 }
 
-/// Private-constructor proof that the close guard cleared: the only way to hold
-/// one is [`crate::guard::GuardReport::close_proof`] (S1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CloseProof {
-    pub(crate) digest: Digest,
-    _sealed: (),
-}
-
-impl CloseProof {
-    pub(crate) fn seal(digest: Digest) -> CloseProof {
-        CloseProof {
-            digest,
-            _sealed: (),
-        }
-    }
-    pub fn digest(&self) -> Digest {
-        self.digest
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Observe {
@@ -693,11 +663,6 @@ pub enum Action {
     Continue {
         message: ContinueMsg,
         lane: LanePlan,
-    },
-    /// The only close; ONE construction site (`guard::close_action`).
-    Close {
-        not_before: Timestamp,
-        proof: CloseProof,
     },
     WithdrawFinish,
     Migrate {
@@ -716,9 +681,6 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn is_close(&self) -> bool {
-        matches!(self, Action::Close { .. })
-    }
     pub fn is_continue(&self) -> bool {
         matches!(self, Action::Continue { .. })
     }
@@ -741,7 +703,7 @@ pub enum GuardId {
     G9,
     /// Interim narrowing I1 (cell and build allow-list).
     I1,
-    /// I6: an attended session is closed only after 60 min idle.
+    /// I6: an attended session clears only after 60 min idle.
     I6,
     /// I8: no drain or self-hold.
     I8,

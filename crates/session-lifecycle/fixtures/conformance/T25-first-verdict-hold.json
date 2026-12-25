@@ -24,7 +24,7 @@
    "now": 1260,
    "expect": {
     "rule": "D20",
-    "action": "close"
+    "cleared": true
    },
    "items": [
     {
