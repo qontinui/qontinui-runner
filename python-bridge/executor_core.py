@@ -403,7 +403,7 @@ class ExecutorCore:
             # NavigationConfigurationError lists every problem in ``.errors``;
             # read it by attribute so an older library without the class works.
             errors = getattr(e, "errors", None)
-            detail = "".join(f"\n  - {item}" for item in errors) if errors else f" {e}"
+            detail = "".join(f"\n  - {item}" for item in errors) if isinstance(errors, list) and errors else f" {e}"
             self.emit_log(
                 "error",
                 f"Failed to initialize navigation; navigation is unavailable:{detail}",

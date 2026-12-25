@@ -74,6 +74,7 @@ def test_load_still_succeeds_when_navigation_is_refused(monkeypatch, tmp_path):
         "_initialize_executors",
     ):
         monkeypatch.setattr(core, stage, lambda: None)
+    monkeypatch.setattr(executor_core.tempfile, "mkdtemp", lambda **_: str(tmp_path))
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({}))
 
