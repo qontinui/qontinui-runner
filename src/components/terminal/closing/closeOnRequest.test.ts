@@ -135,9 +135,14 @@ describe("why it was not closed", () => {
 
   it("is said to be missing when the runner gave none", async () => {
     expect(await says({})).toBe("Not closed: the runner gave no reason.");
-    expect(await says({ windDownOutcome: "close_refused" })).toBe(
-      "Not closed: the session has ended, but its tab is still there. Close it in the tab.",
-    );
+  });
+
+  it("is a tab that outlived its session, which the runner's next look removes", async () => {
+    const left = { windDownOutcome: "close_refused" };
+    const ended = "Not closed yet: the session has ended, but its tab is still there.";
+    expect(await says(left)).toBe(`${ended} The runner removes it within a minute.`);
+    // It looks for nobody while it closes nothing by itself.
+    expect(await says(left, false)).toBe(`${ended} Try again in a minute.`);
   });
 });
 

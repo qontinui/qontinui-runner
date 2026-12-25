@@ -100,11 +100,11 @@ export function saidOf(answer: Answer | null, byItself: boolean, now: number): C
         : `Not closed yet: it has not been quiet for long enough. It can be closed from ${at} on.`,
     );
   }
-  return notClosed(
-    answer.windDownOutcome === "close_refused"
-      ? "Not closed: the session has ended, but its tab is still there. Close it in the tab."
-      : "Not closed: the runner gave no reason.",
-  );
+  if (answer.windDownOutcome === "close_refused") {
+    const next = byItself ? "The runner removes it within a minute." : "Try again in a minute.";
+    return notClosed(`Not closed yet: the session has ended, but its tab is still there. ${next}`);
+  }
+  return notClosed("Not closed: the runner gave no reason.");
 }
 
 /** Every way to get no answer about the tab itself. */
