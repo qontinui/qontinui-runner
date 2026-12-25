@@ -335,7 +335,7 @@ pub fn mirrored_restore_tier(
 
 /// [`restore_record_payload`] over an explicit profile (`None` = the runner
 /// knows no such provider) — the seam the cross-product test uses to drive a
-/// terminal-only provider, which no shipped profile declares yet.
+/// terminal-only provider without depending on which shipped CLI is one.
 fn restore_record_payload_for_profile(
     rec: &TerminalSessionRecord,
     machine_id: Uuid,
@@ -667,9 +667,9 @@ mod tests {
         "../../../src/components/terminal/__fixtures__/restore-tier-crossproduct.json"
     );
 
-    /// The fixture's terminal-only provider. No shipped profile declares
-    /// [`RestoreTier::TerminalOnly`], so this test supplies one (the vitest
-    /// registers its TS twin the same way); everything but the id and the tier
+    /// The fixture's terminal-only provider: this test supplies one with
+    /// [`RestoreTier::TerminalOnly`] rather than borrow a shipped profile,
+    /// whose tier may change (the vitest registers its TS twin the same way); everything but the id and the tier
     /// is the real Claude profile.
     const FIXTURE_TERMINAL_ONLY_PROVIDER: &str = "fixture-terminal-only";
 

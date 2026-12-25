@@ -559,7 +559,16 @@ pub fn dispatch_line(
                 .get("tool_name")
                 .and_then(|v| v.as_str())
             {
-                let activity = format_tool_activity(tool_name, &ctrl_req.request.data);
+                // The tool's own arguments sit under `input`; the request
+                // object around them has no `file_path` or `command`.
+                let empty = serde_json::Map::new();
+                let input = ctrl_req
+                    .request
+                    .data
+                    .get("input")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or(&empty);
+                let activity = format_tool_activity(tool_name, input);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     emit_ai_output(app_handle, &activity, "tool_activity", None, session_ctx);
                 }));

@@ -27,7 +27,7 @@
 //! | `migrate_account` | `terminal::account_migration::handle_usage_limit_hint` — its usage probe confirms (Hint → Confirmed) or refutes (clears) the failure before anything moves; a stop that cannot move now is parked (`wait_until_reset`) and re-entered at its reset | the in-place restart on a rotated account ([`StructuredRestart`]) |
 //! | `backoff_then_retry` | none: the CLI's TUI owns its own retry, and the runner holds the account (no rotation) | in-place restart on the SAME account after [`backoff_delay`] |
 //! | `handoff_new_session` | `terminal::context_watcher`'s trigger (its flag, threshold and once-per-session debounce apply) | none: the lane has no handoff machinery, so the failure is stated as manual |
-//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart on the same account |
+//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart on the same account, once a failure is recorded: a child that exits with stderr the classifier does not recognise and no typed failure before it records none, and is not restarted |
 //! | `never` (and the two unproduced policies) | none | none |
 //!
 //! Every automatic restart is bounded per session over a rolling window:
@@ -640,7 +640,7 @@ pub const EXIT_FOLD_WINDOW: Duration = Duration::from_secs(60);
 /// twice: by a typed frame on the stream (recorded then by
 /// `claude_session::dispatcher`, without recovery, since the child is still
 /// running) and by the child's exit that follows it. When the lane's exit
-/// signal (its exit status or its stderr) arrives for a session with a typed
+/// signal (its stderr) arrives for a session with a typed
 /// failure observed within [`EXIT_FOLD_WINDOW`], the exit IS that failure's
 /// tail, and [`report`] executes its policy instead of recording a second,
 /// weaker one.

@@ -3,7 +3,7 @@
 //!
 //! Provider-neutral since plan
 //! `2026-09-20-ai-session-handling-is-claude-shaped-provider-manifest-and-failure-taxonomy`
-//! Phase 5 (it was `typed_resume_sniff`): the program, the id flags and the
+//! Phase 5 (it was `claude_resume_sniff`): the program, the id flags and the
 //! bypass spellings all come from the CLI's profile
 //! ([`qontinui_runner_lib::cli_profile`]), and the recognized line carries the
 //! provider it was typed for.

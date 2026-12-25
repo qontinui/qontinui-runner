@@ -46,6 +46,8 @@ tokio = { version = "1", features = ["full"] }
 # `qontinui_specs` seeds its embedded test database directly.
 tokio-postgres = "0.7"
 toml = "1"
+# The live `cli_probes` name each probe session.
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

@@ -2455,10 +2455,6 @@ pub async fn terminal_holder_sweep_settled() -> Result<CommandResponse, String> 
 /// The `purpose` value the boot restore passes to [`terminal_session_list_open`].
 pub const LIST_OPEN_PURPOSE_RESTORE: &str = "restore";
 
-/// List every RESTORABLE Claude terminal session from the lifecycle registry.
-/// The grid hydrates its session tiles from this on boot instead of
-/// `localStorage`.
-///
 /// Every AI-CLI profile the runner knows — the frontend's only source for
 /// per-CLI session facts (resume argv, resume handshake markers, restore
 /// tier). Plan
@@ -2469,6 +2465,10 @@ pub fn terminal_cli_profiles() -> Vec<qontinui_types::cli_session::CliProfile> {
     qontinui_runner_lib::cli_profile::all().to_vec()
 }
 
+/// List every RESTORABLE Claude terminal session from the lifecycle registry.
+/// The grid hydrates its session tiles from this on boot instead of
+/// `localStorage`.
+///
 /// Returns the restorable set (see `restorable_records`): `open` records
 /// whose `last_seen_at` is recent relative to the registry's cohort ANCHOR
 /// (the newest instant of the densest death cohort — see `restorable_records`;

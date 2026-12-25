@@ -1398,10 +1398,6 @@ fn shell_tokenize(s: &str) -> Vec<String> {
     out
 }
 
-/// Quote a token for re-injection into a PTY command string when it contains
-/// characters the shell would otherwise split or interpret. Uses literal
-/// single-quoting for both PowerShell and POSIX (differing only in the escape of
-/// an embedded quote).
 /// The one check for a path the runner interpolates inside double quotes in a
 /// typed shell command (`CLAUDE_CONFIG_DIR="<dir>"`), used by both the launch
 /// and the resume renderer (review N5). Refuses anything that could close the
@@ -1432,6 +1428,10 @@ pub fn check_shell_safe_path(path: &str) -> Result<(), String> {
 /// literal: ASCII `'` and U+2018–U+201B. Each is escaped by doubling it.
 const POWERSHELL_SINGLE_QUOTES: &[char] = &['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
 
+/// Quote a token for re-injection into a PTY command string when it contains
+/// characters the shell would otherwise split or interpret. Uses literal
+/// single-quoting for both PowerShell and POSIX (differing only in the escape of
+/// an embedded quote).
 fn shell_quote(tok: &str, is_windows: bool) -> String {
     let safe = !tok.is_empty()
         && tok
