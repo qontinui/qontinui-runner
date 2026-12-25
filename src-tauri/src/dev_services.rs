@@ -269,6 +269,38 @@ pub fn get_default_dev_services(workspace: &Path) -> Vec<ProcessConfig> {
     services
 }
 
+/// Give the stored embedding service its default `dev_only`, and touch nothing
+/// else. Returns `true` when an entry changed, so the caller can persist it.
+///
+/// Runs on every boot, not only in dev mode: the setup wizard used to save
+/// every service as `dev_only: true`, which left a production runner with no
+/// embedder and nothing to repair it. Only the entry carrying this workspace's
+/// canonical embedding id is corrected — an embedding service the user defined
+/// is theirs.
+pub fn correct_embedding_dev_only(configs: &mut [ProcessConfig], workspace: &Path) -> bool {
+    let id = dev_service_id(workspace, EMBEDDING_SERVICE_ID_SUFFIX);
+    let Some(default) = get_default_dev_services(workspace)
+        .into_iter()
+        .find(|d| d.id == id)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for config in configs.iter_mut().filter(|c| c.id == id) {
+        if config.dev_only != default.dev_only {
+            config.dev_only = default.dev_only;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether this boot registers `config`: enabled, and not a dev-only service on
+/// a production runner.
+pub fn registers_at_boot(config: &ProcessConfig, is_dev: bool) -> bool {
+    config.enabled && (is_dev || !config.dev_only)
+}
+
 /// Check if any existing managed processes already cover a given health port
 /// with auto_start enabled (i.e., they will actually start).
 fn port_has_auto_start(existing: &[ProcessConfig], port: u16) -> bool {
@@ -584,6 +616,67 @@ mod tests {
         // Embedding service is only emitted when this script exists.
         fs::write(python_bridge.join("embedding_server.py"), "# stub\n").unwrap();
         tmp
+    }
+
+    /// The services as the setup wizard used to store them: every one
+    /// `dev_only`, the embedding service included.
+    fn stored_by_the_old_wizard(ws: &Path) -> Vec<ProcessConfig> {
+        let mut stored = get_default_dev_services(ws);
+        for config in &mut stored {
+            config.dev_only = true;
+        }
+        stored
+    }
+
+    /// The names a boot registers, in the order they are stored.
+    fn registered(configs: &[ProcessConfig], is_dev: bool) -> Vec<&str> {
+        configs
+            .iter()
+            .filter(|c| registers_at_boot(c, is_dev))
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_production_boot_registers_an_embedding_service_stored_as_dev_only() {
+        let tmp = make_workspace();
+        let mut configs = stored_by_the_old_wizard(tmp.path());
+        assert!(registered(&configs, false).is_empty());
+
+        assert!(correct_embedding_dev_only(&mut configs, tmp.path()));
+        assert_eq!(
+            registered(&configs, false),
+            ["Embedding Service (MiniLM-L6-v2)"],
+            "the other dev services stay out of a production boot"
+        );
+        assert!(
+            !correct_embedding_dev_only(&mut configs, tmp.path()),
+            "nothing left to persist on the next boot"
+        );
+    }
+
+    #[test]
+    fn the_embedding_correction_changes_only_that_field_of_that_service() {
+        let tmp = make_workspace();
+        let id = dev_service_id(tmp.path(), EMBEDDING_SERVICE_ID_SUFFIX);
+        let mut configs = stored_by_the_old_wizard(tmp.path());
+        for config in &mut configs {
+            // Settings of the user's that must survive.
+            config.auto_start = false;
+            config.args.push("--mine".to_string());
+        }
+        // An embedding service the user defined, on the same port.
+        let mut own = configs.iter().find(|c| c.id == id).unwrap().clone();
+        own.id = "user-defined".to_string();
+        configs.push(own);
+
+        let mut expected = configs.clone();
+        expected.iter_mut().find(|c| c.id == id).unwrap().dev_only = false;
+        correct_embedding_dev_only(&mut configs, tmp.path());
+        assert_eq!(
+            serde_json::to_value(&configs).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
     }
 
     /// The frontend entry, as `get_default_dev_services` emits it for `ws`.

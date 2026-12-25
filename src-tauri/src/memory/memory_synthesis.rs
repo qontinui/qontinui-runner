@@ -28,13 +28,26 @@
 //!    embed call entirely. The runner NEVER writes memory rows — it only
 //!    claims, computes, and posts; the backend owns the inserts and supersedes.
 //!
+//! ## Every bound tenant, each with its own credential
+//!
+//! The backend hands out jobs per bearer, and a device can be bound to several
+//! tenants, so one tick serves **every** tenant in `paired_user.json`: one
+//! claim batch per tenant in turn, round after round, until all are empty. Each
+//! tenant's jobs are claimed and posted with that tenant's own device JWT; a
+//! tenant whose credential is missing is skipped, never served with another's.
+//! A device with no recorded binding polls once with the default JWT.
+//!
+//! Before the first claim the tick embeds one short fixed string. A machine
+//! that cannot embed claims nothing: a claim takes a lease, and holding it
+//! would keep the job from a machine that can.
+//!
 //! ## Gates + posture (mirrors [`crate::memory::tenant_sync`])
 //!
-//! 1. **Consent gate (hard)** — `Settings.coord_sync_enabled`. Closed ⇒ the
-//!    tick idles with ZERO network calls (not even the claim), and **warns
-//!    once** naming the flag. This governs EVERY kind: claiming an
-//!    `embedding` job pulls tenant content onto this device exactly as a
-//!    `synthesis` job does.
+//! 1. **Consent gate (hard)** — the user's `Settings.coord_sync_enabled` AND
+//!    the tenant's own `egress_transcript_sync`. Closed ⇒ ZERO network calls
+//!    for that tenant (not even the claim), and **warns once** naming the
+//!    switch. This governs EVERY kind: claiming an `embedding` job pulls tenant
+//!    content onto this device exactly as a `synthesis` job does.
 //!
 //! ## Saying so — this poller is observable, not merely spawned
 //!
@@ -50,17 +63,19 @@
 //!
 //! The default stays `false` — that is a consent gate and turning it on by
 //! default would be wrong. The bug was the silence, not the default.
-//! 2. **Unpaired** — no device JWT ⇒ idle, no calls, warn once. Jobs are never
-//!    failed for lack of auth.
-//! 3. **This runner can't do the work right now** ⇒ STOP the tick and leave
-//!    the claimed jobs *un-resulted*; the backend reaper returns them to
+//! 2. **No device JWT for a tenant** ⇒ no calls for it, warn once. Jobs are
+//!    never failed for lack of auth.
+//! 3. **This runner can't do the work right now** ⇒ leave the claimed jobs
+//!    *un-resulted*; the backend reaper returns them to
 //!    `pending` after its lease timeout, and another runner (or this one,
 //!    later) picks them up. Do NOT post a `failure` — a failure burns the
-//!    job's `attempt` and eventually wedges a perfectly good job. Two
-//!    conditions share this branch, and they are the same condition:
+//!    job's `attempt` and eventually wedges a perfectly good job.
 //!    - **No LLM credentials** (headless / temp runner: no keychain API key
 //!      and no Claude CLI OAuth token) — the warm provider returns `Disabled`.
-//!    - **Local embedding service unavailable** — the embed call errors.
+//!      Only synthesis needs them, so the rest of the tick claims `embedding`
+//!      jobs alone.
+//!    - **Local embedding service unavailable** — the embed call errors. Every
+//!      kind needs a vector, so the tick ENDS for every tenant.
 //!    - **Local embedding service off-spec** — it ANSWERS, but with a vector
 //!      that is not [`EMBEDDING_DIM`] wide, so it is not in the space
 //!      [`EMBEDDING_MODEL_TAG`] names. Posting it would tag a foreign space as
@@ -79,19 +94,23 @@
 //!
 //! ## Cadence
 //!
-//! Slow idle poll (~10 min) when a claim comes back empty; immediate re-poll
-//! while jobs keep arriving (a non-empty claim is processed and then the loop
-//! claims again right away). Transient failures back off exponentially.
+//! One tick every ~10 min; a tick claims again right away while any tenant's
+//! jobs keep arriving. A tenant whose claim fails is dropped until the next
+//! tick; when that is every tenant that could claim, the loop backs off
+//! exponentially instead of waiting the full interval.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value as JsonValue};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
-use super::tenant_sync::{resolve_web_base, BearerProvider, ConsentGate};
+use super::tenant_sync::resolve_web_base;
 use crate::database::embedding_client::{EmbedFailure, EmbeddingClient, EMBEDDING_MODEL_TAG};
+use crate::egress::TranscriptGate;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 /// Number of jobs to claim per request (server accepts 1..4).
@@ -99,7 +118,13 @@ const CLAIM_LIMIT: u32 = 4;
 
 /// Job kinds this runner can serve, sent as the claim's `kinds` filter so the
 /// server never hands us work we'd only have to fail.
-const CLAIM_KINDS: [&str; 2] = ["synthesis", "embedding"];
+const CLAIM_KINDS: &[&str] = &["synthesis", "embedding"];
+/// The kinds left to claim once this machine has shown it has no LLM
+/// credentials. Holds for the rest of the tick; the next one tries both again.
+const CLAIM_KINDS_NO_LLM: &[&str] = &["embedding"];
+
+/// What a tick embeds before its first claim, to prove this machine can.
+const PREFLIGHT_TEXT: &str = "memory job preflight";
 
 /// Reason string for the "no LLM credentials" arm of [`PollOutcome::Disabled`].
 const DISABLED_NO_LLM: &str = "warm provider has no credentials";
@@ -150,11 +175,15 @@ one-off details that will not generalize.";
 
 /// Initial delay before the first poll — let the app finish booting.
 const INITIAL_DELAY: Duration = Duration::from_secs(60);
-/// Idle cadence when a claim comes back empty (or consent/auth is off).
+/// Time between ticks. A tick drains every tenant before it ends.
 const TICK_IDLE: Duration = Duration::from_secs(600);
-/// Small yield between successive non-empty claims (keeps the loop from
-/// spinning while still draining a backlog "immediately").
-const TICK_BUSY: Duration = Duration::from_secs(1);
+/// Small pause between a tick's rounds (keeps a backlog from being drained in a
+/// spin). Tests drain without it.
+const ROUND_PAUSE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(1)
+};
 /// Initial retry backoff for transient claim/transport failures.
 const BACKOFF_INITIAL: Duration = Duration::from_secs(30);
 /// Backoff ceiling.
@@ -220,8 +249,8 @@ struct ClaimResponse {
     jobs: Vec<ClaimedJob>,
 }
 
-/// Result of one [`MemoryJobPoller::poll_once`]. Drives the loop cadence
-/// and is surfaced for tests.
+/// How one tenant's part of a tick ended, and — ranked by
+/// [`TickReport::new`] — how the whole tick did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollOutcome {
     /// The user's consent (`coord_sync_enabled`) is off — no calls made.
@@ -233,9 +262,9 @@ pub enum PollOutcome {
     /// Claim returned no jobs.
     Idle,
     /// This runner can't do the work right now (no LLM credentials, or the
-    /// local embedding service is down). The tick STOPS and the remaining
-    /// claimed jobs are left un-resulted for the backend reaper — never
-    /// failed. Carries the reason for logs/tests.
+    /// local embedding service is down). Jobs it had claimed and could not do
+    /// are left un-resulted for the backend reaper — never failed. Carries the
+    /// reason for logs/tests.
     Disabled(&'static str),
     /// Processed this many jobs (each got a `result` or `failure` POST).
     Processed(usize),
@@ -243,29 +272,131 @@ pub enum PollOutcome {
     Retry(String),
 }
 
+/// The tenants to poll for. Production reads the device's recorded bindings.
+type TenantsProvider = Box<dyn Fn() -> Vec<Uuid> + Send + Sync>;
+/// One tenant's consent gate (`None` = the default scope), with the reason when
+/// it is closed.
+type TenantGate = Box<dyn Fn(Option<Uuid>) -> TranscriptGate + Send + Sync>;
+/// One tenant's device JWT (`None` = the default slot). `None` back means there
+/// is no credential for THAT tenant; it never answers with another's.
+type TenantBearer = Box<dyn Fn(Option<&Uuid>) -> Option<String> + Send + Sync>;
+
+/// How a tick ended for one tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TenantTick {
+    /// `None` = the default scope, polled when no binding is recorded.
+    tenant: Option<Uuid>,
+    outcome: PollOutcome,
+}
+
+/// Everything one tick did: a line per tenant, and the outcome they add up to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TickReport {
+    outcome: PollOutcome,
+    tenants: Vec<TenantTick>,
+}
+
+impl TickReport {
+    /// Rank the tenants' outcomes into one. A failure comes first, so the tick
+    /// never reads `idle` or `processed` while a tenant that could be claimed
+    /// for failed; a closed gate comes last, so it shows only when no tenant
+    /// got past its own.
+    fn new(tenants: Vec<TenantTick>) -> Self {
+        let first = |wanted: fn(&PollOutcome) -> bool| {
+            tenants
+                .iter()
+                .map(|t| &t.outcome)
+                .find(|o| wanted(o))
+                .cloned()
+        };
+        let processed: usize = tenants
+            .iter()
+            .map(|t| match t.outcome {
+                PollOutcome::Processed(n) => n,
+                _ => 0,
+            })
+            .sum();
+        let outcome = first(|o| matches!(o, PollOutcome::Disabled(_)))
+            .or_else(|| first(|o| matches!(o, PollOutcome::Retry(_))))
+            .or_else(|| (processed > 0).then_some(PollOutcome::Processed(processed)))
+            .or_else(|| first(|o| matches!(o, PollOutcome::Idle)))
+            .or_else(|| first(|_| true))
+            .unwrap_or(PollOutcome::Idle);
+        Self { outcome, tenants }
+    }
+
+    /// The reason to back off: every tenant that could be claimed for answered
+    /// `Retry`. One tenant's failure among others that worked is not a reason
+    /// to poll them all again sooner.
+    fn backoff_reason(&self) -> Option<&str> {
+        let mut reason = None;
+        for t in &self.tenants {
+            match &t.outcome {
+                PollOutcome::Retry(r) => reason = reason.or(Some(r.as_str())),
+                PollOutcome::ConsentOff | PollOutcome::EgressOff | PollOutcome::NoAuth => {}
+                PollOutcome::Idle | PollOutcome::Processed(_) | PollOutcome::Disabled(_) => {
+                    return None;
+                }
+            }
+        }
+        reason
+    }
+}
+
+/// One tenant's progress through a tick.
+struct Lane {
+    tenant: Option<Uuid>,
+    processed: usize,
+    /// A synthesis job was left behind for lack of LLM credentials.
+    left_synthesis: bool,
+    /// Set once the tick is finished with this tenant.
+    ended: Option<PollOutcome>,
+}
+
+impl Lane {
+    /// The outcome of a tenant whose queue came back empty.
+    fn drained(&self) -> PollOutcome {
+        if self.left_synthesis {
+            PollOutcome::Disabled(DISABLED_NO_LLM)
+        } else if self.processed > 0 {
+            PollOutcome::Processed(self.processed)
+        } else {
+            PollOutcome::Idle
+        }
+    }
+}
+
+/// What one claim batch came to.
+enum Batch {
+    Empty,
+    Served {
+        processed: usize,
+        left_synthesis: bool,
+    },
+    /// The claim itself failed.
+    Retry(String),
+    /// The local embedder stopped working; see [`JobHalt::NoEmbedder`].
+    NoEmbedder(&'static str),
+}
+
 /// Consent-gated, credential-aware memory-job poller.
 pub struct MemoryJobPoller {
-    gate: ConsentGate,
-    bearer: BearerProvider,
+    tenants: TenantsProvider,
+    gate: TenantGate,
+    bearer: TenantBearer,
     synthesizer: Synthesizer,
     /// Local embedding service client — both job kinds route through it.
     embedder: EmbeddingClient,
-    warned_no_auth: Once,
-    /// Warn-once latch for the CONSENT gate, mirroring `warned_no_auth`.
+    /// Warn-once latch per tenant and blocking gate (its health code).
     ///
     /// Before plan `2026-07-22-memory-job-poller-consent-gate-is-silent` the
     /// consent branch returned with no log at any level, so a runner spawned
     /// with consent off said `job poller started` once and then nothing,
     /// forever — three temp runners were diagnosed for hours on exactly that
-    /// silence. The `NoAuth` branch directly below was already loud; this makes
-    /// the two symmetrical.
-    warned_consent_off: Once,
-    /// Warn-once latch for the TENANT's `egress_transcript_sync` switch.
-    warned_egress_off: Once,
-    /// How many times the consent-warn body actually ran. `Once` guarantees
-    /// at most one; this makes that guarantee ASSERTABLE from a test instead
-    /// of assumed (the plan's Acceptance asks for exactly that).
-    consent_warns: AtomicUsize,
+    /// silence.
+    warned: Mutex<HashSet<(Option<Uuid>, u8)>>,
+    /// Where each tick is recorded for `/health`.
+    health: Arc<PollerState>,
 }
 
 impl std::fmt::Debug for MemoryJobPoller {
@@ -274,150 +405,272 @@ impl std::fmt::Debug for MemoryJobPoller {
     }
 }
 
+/// The device's bound tenants, the default binding first.
+fn bound_tenants() -> Vec<Uuid> {
+    default_first(
+        qontinui_runner_lib::pair::read_paired_binding_tenant_ids(),
+        crate::auth::default_binding_tenant(),
+    )
+}
+
+fn default_first(mut tenants: Vec<Uuid>, default: Option<Uuid>) -> Vec<Uuid> {
+    // Stable, so the other tenants keep the order they were recorded in.
+    tenants.sort_by_key(|t| Some(*t) != default);
+    tenants
+}
+
 impl MemoryJobPoller {
-    /// Production constructor: consent from [`crate::egress::transcript_sync_permitted`]
-    /// (the user's `Settings.coord_sync_enabled` AND the tenant's `egress_transcript_sync`),
-    /// bearer from the default device-JWT slot, synthesizer = warm Claude,
-    /// embedder = the local embedding service.
+    /// Production constructor: every bound tenant, each behind its own
+    /// [`crate::egress::transcript_sync_gate_for`] (the user's
+    /// `Settings.coord_sync_enabled` AND that tenant's `egress_transcript_sync`)
+    /// and with its own device-JWT slot, synthesizer = warm Claude, embedder =
+    /// the local embedding service.
     pub fn new() -> Self {
-        Self::with_probes(
-            Box::new(crate::egress::transcript_sync_permitted),
-            Box::new(crate::auth::device_bearer),
+        let mut poller = Self::with_probes(
+            Box::new(bound_tenants),
+            Box::new(crate::egress::transcript_sync_gate_for),
+            Box::new(crate::auth::device_bearer_for),
             Arc::new(warm_synthesize),
-        )
+        );
+        poller.health = Arc::clone(&POLLER_STATE);
+        poller
     }
 
-    /// Injectable constructor for tests.
-    pub fn with_probes(
-        gate: ConsentGate,
-        bearer: BearerProvider,
+    /// Injectable constructor for tests. Records its ticks in a state of its
+    /// own, not the process-wide one.
+    fn with_probes(
+        tenants: TenantsProvider,
+        gate: TenantGate,
+        bearer: TenantBearer,
         synthesizer: Synthesizer,
     ) -> Self {
         Self {
+            tenants,
             gate,
             bearer,
             synthesizer,
             embedder: EmbeddingClient::new(),
-            warned_no_auth: Once::new(),
-            warned_consent_off: Once::new(),
-            warned_egress_off: Once::new(),
-            consent_warns: AtomicUsize::new(0),
+            warned: Mutex::new(HashSet::new()),
+            health: Arc::new(PollerState::default()),
         }
     }
 
     /// Point the poller at a specific embedding service (tests aim this at a
     /// local fake, or at an unroutable host to drive the embedder-down path).
-    pub fn with_embedder(mut self, embedder: EmbeddingClient) -> Self {
+    #[cfg(test)]
+    fn with_embedder(mut self, embedder: EmbeddingClient) -> Self {
         self.embedder = embedder;
         self
     }
 
-    /// Read the consent gate without polling. The startup log line uses this
-    /// so `job poller started` can say whether the poller can act at all —
-    /// `started` on its own is not evidence it works.
-    pub(crate) fn consent_open(&self) -> bool {
-        (self.gate)()
-    }
-
-    /// Claim one batch and process it. See [`PollOutcome`] for the branches.
-    ///
-    /// Every return path is stamped into the process-wide poller state so
-    /// `/health` can report what the poller is actually doing — see
-    /// [`poller_health`].
-    pub(crate) async fn poll_once(&self, client: &reqwest::Client, base: &str) -> PollOutcome {
-        let outcome = self.poll_once_inner(client, base).await;
-        record_tick(outcome_code(&outcome));
-        outcome
-    }
-
-    async fn poll_once_inner(&self, client: &reqwest::Client, base: &str) -> PollOutcome {
-        if !(self.gate)() {
-            // The gate is the user's toggle AND the tenant's switch; name the
-            // one that closed it, so `/health` and the log blame the right
-            // setting.
-            if !crate::egress::permit(crate::egress::Flow::TranscriptSync).allowed {
-                self.warned_egress_off.call_once(|| {
-                    warn!(
-                        "memory_jobs: egress_transcript_sync is off for this project — job \
-                         poller idle (no jobs will be claimed). It is the tenant's switch, \
-                         changed in the web console under Coord → Tenant policy."
-                    );
-                });
-                return PollOutcome::EgressOff;
-            }
-            self.warned_consent_off.call_once(|| {
-                self.consent_warns.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    "memory_jobs: coord_sync_enabled is false — job poller idle \
-                     (no jobs will be claimed). Enable it in Settings, or write it \
-                     into this instance's settings.json."
-                );
-            });
-            return PollOutcome::ConsentOff;
+    /// Who this tick polls for: each bound tenant, or the default scope when no
+    /// binding is recorded.
+    fn scopes(&self) -> Vec<Option<Uuid>> {
+        let tenants = (self.tenants)();
+        if tenants.is_empty() {
+            vec![None]
+        } else {
+            tenants.into_iter().map(Some).collect()
         }
-        let Some(bearer) = (self.bearer)() else {
-            self.warned_no_auth.call_once(|| {
-                warn!(
-                    "memory_jobs: no device JWT available — job poller idle until \
-                     this runner is paired"
-                );
-            });
-            return PollOutcome::NoAuth;
-        };
+    }
 
-        let base = base.trim_end_matches('/');
+    /// Read the consent gates without polling: is any tenant's open? The
+    /// startup log line uses this so `job poller started` can say whether the
+    /// poller can act at all — `started` on its own is not evidence it works.
+    pub(crate) fn consent_open(&self) -> bool {
+        self.scopes().into_iter().any(|t| (self.gate)(t).is_open())
+    }
+
+    /// The bearer to claim with for `tenant`, or the closed gate that stops us.
+    fn admit(&self, tenant: Option<Uuid>) -> Result<String, PollOutcome> {
+        let closed = match (self.gate)(tenant) {
+            TranscriptGate::Open => match (self.bearer)(tenant.as_ref()) {
+                Some(bearer) => return Ok(bearer),
+                None => PollOutcome::NoAuth,
+            },
+            TranscriptGate::UserConsentOff => PollOutcome::ConsentOff,
+            TranscriptGate::TenantSwitchOff => PollOutcome::EgressOff,
+        };
+        let first_time = self
+            .warned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((tenant, outcome_code(&closed)));
+        if first_time {
+            let tenant = tenant.map_or_else(|| "default".to_string(), |t| t.to_string());
+            match closed {
+                PollOutcome::ConsentOff => warn!(
+                    %tenant,
+                    "memory_jobs: coord_sync_enabled is false — no jobs will be claimed for \
+                     this tenant. Enable it in Settings, or write it into this instance's \
+                     settings.json."
+                ),
+                PollOutcome::EgressOff => warn!(
+                    %tenant,
+                    "memory_jobs: egress_transcript_sync is off for this tenant — no jobs will \
+                     be claimed for it. It is the tenant's switch, changed in the web console \
+                     under Coord → Tenant policy."
+                ),
+                _ => warn!(
+                    %tenant,
+                    "memory_jobs: no device JWT for this tenant — no jobs will be claimed for \
+                     it until this runner is paired with it"
+                ),
+            }
+        }
+        Err(closed)
+    }
+
+    /// Run one tick: serve every bound tenant until none has a job left. See
+    /// [`PollOutcome`] for the branches.
+    ///
+    /// Every return path is recorded so `/health` can report what the poller is
+    /// actually doing — see [`poller_health`].
+    pub(crate) async fn poll_once(&self, client: &reqwest::Client, base: &str) -> TickReport {
+        let report = self.run_tick(client, base.trim_end_matches('/')).await;
+        self.health
+            .record(outcome_code(&report.outcome), &report.tenants);
+        report
+    }
+
+    /// Record a tick that could not start: no web backend to claim from.
+    fn record_no_web_base(&self) {
+        self.health.record(OUTCOME_NO_WEB_BASE, &[]);
+    }
+
+    async fn run_tick(&self, client: &reqwest::Client, base: &str) -> TickReport {
+        let mut lanes: Vec<Lane> = self
+            .scopes()
+            .into_iter()
+            .map(|tenant| Lane {
+                tenant,
+                processed: 0,
+                left_synthesis: false,
+                ended: self.admit(tenant).err(),
+            })
+            .collect();
+
+        // Claiming takes a lease, so prove this machine can embed first: a job
+        // claimed here and then dropped waits out the lease before a machine
+        // that could have done it gets to try.
+        if lanes.iter().any(|lane| lane.ended.is_none()) {
+            if let Err(reason) = self.preflight().await {
+                info!(%reason, "memory_jobs: this runner can't embed right now — claiming nothing");
+                return Self::end_all(lanes, reason);
+            }
+        }
+
+        let mut kinds = CLAIM_KINDS;
+        loop {
+            let mut served_any = false;
+            for i in 0..lanes.len() {
+                let lane = &mut lanes[i];
+                if lane.ended.is_some() {
+                    continue;
+                }
+                // Read again before every claim: a long drain must notice that
+                // consent was withdrawn, and pick up a refreshed JWT.
+                let bearer = match self.admit(lane.tenant) {
+                    Ok(bearer) => bearer,
+                    Err(closed) => {
+                        lane.ended = Some(closed);
+                        continue;
+                    }
+                };
+                match self.serve_batch(client, base, &bearer, kinds).await {
+                    Batch::Empty => lane.ended = Some(lane.drained()),
+                    Batch::Served {
+                        processed,
+                        left_synthesis,
+                    } => {
+                        served_any = true;
+                        lane.processed += processed;
+                        if left_synthesis {
+                            lane.left_synthesis = true;
+                            kinds = CLAIM_KINDS_NO_LLM;
+                        }
+                    }
+                    Batch::Retry(reason) => {
+                        debug!(tenant = ?lane.tenant, %reason, "memory_jobs: claim failed");
+                        lane.ended = Some(PollOutcome::Retry(reason));
+                    }
+                    Batch::NoEmbedder(reason) => return Self::end_all(lanes, reason),
+                }
+            }
+            if !served_any {
+                break;
+            }
+            tokio::time::sleep(ROUND_PAUSE).await;
+        }
+
+        Self::report(lanes)
+    }
+
+    /// Prove the local embedder works, and in our space, before claiming.
+    async fn preflight(&self) -> Result<(), &'static str> {
+        match self.embed_one("preflight", PREFLIGHT_TEXT).await {
+            Err(JobHalt::NoEmbedder(reason)) => Err(reason),
+            _ => Ok(()),
+        }
+    }
+
+    /// End the tick for every tenant still being served: no embedder, no work.
+    fn end_all(mut lanes: Vec<Lane>, reason: &'static str) -> TickReport {
+        for lane in &mut lanes {
+            lane.ended.get_or_insert(PollOutcome::Disabled(reason));
+        }
+        Self::report(lanes)
+    }
+
+    fn report(lanes: Vec<Lane>) -> TickReport {
+        TickReport::new(
+            lanes
+                .into_iter()
+                .map(|lane| TenantTick {
+                    tenant: lane.tenant,
+                    outcome: lane.ended.clone().unwrap_or_else(|| lane.drained()),
+                })
+                .collect(),
+        )
+    }
+
+    /// Claim one batch with `bearer` and process it. Results are posted with the
+    /// same bearer: the backend applies a result to the tenant that presents it.
+    async fn serve_batch(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        bearer: &str,
+        kinds: &[&str],
+    ) -> Batch {
         let claim_url = format!("{base}/api/v1/memory/jobs/claim");
         // coord-auth-exempt(not-coord): `qontinui-web` `/api/v1/memory/jobs/claim`.
         // It carries the device JWT, but the peer is the web backend, not coord.
         let resp = client
             .post(&claim_url)
             .header("Authorization", format!("Bearer {bearer}"))
-            .json(&json!({ "limit": CLAIM_LIMIT, "kinds": CLAIM_KINDS }))
+            .json(&json!({ "limit": CLAIM_LIMIT, "kinds": kinds }))
             .send()
             .await;
 
         let jobs = match parse_claim(resp).await {
             Ok(j) => j,
-            Err(reason) => return PollOutcome::Retry(reason),
+            Err(reason) => return Batch::Retry(reason),
         };
         if jobs.is_empty() {
-            return PollOutcome::Idle;
+            return Batch::Empty;
         }
 
         let mut processed = 0usize;
+        let mut left_synthesis = false;
         for job in jobs {
             // Dispatch on the job's kind. Each arm yields either a result body
-            // to post, or a Disabled reason that stops the tick and leaves this
-            // job (and the rest of the batch) for the backend reaper.
-            let body = match job.kind {
-                JobKind::Synthesis => match self.run_synthesis_job(&job).await {
-                    Ok(body) => body,
-                    Err(JobHalt::Disabled(reason)) => {
-                        info!(
-                            job_id = %job.job_id,
-                            kind = "synthesis",
-                            %reason,
-                            "memory_jobs: this runner can't do the work right now — leaving \
-                             claimed job(s) un-resulted for the backend reaper"
-                        );
-                        return PollOutcome::Disabled(reason);
-                    }
-                    Err(JobHalt::Skip) => continue,
-                },
-                JobKind::Embedding => match self.run_embedding_job(&job).await {
-                    Ok(body) => body,
-                    Err(JobHalt::Disabled(reason)) => {
-                        info!(
-                            job_id = %job.job_id,
-                            kind = "embedding",
-                            %reason,
-                            "memory_jobs: this runner can't do the work right now — leaving \
-                             claimed job(s) un-resulted for the backend reaper"
-                        );
-                        return PollOutcome::Disabled(reason);
-                    }
-                    Err(JobHalt::Skip) => continue,
-                },
+            // to post, or a halt that leaves this job for the backend reaper.
+            let (kind, result) = match job.kind {
+                // Known by now: don't ask the warm provider again.
+                JobKind::Synthesis if left_synthesis => ("synthesis", Err(JobHalt::NoLlm)),
+                JobKind::Synthesis => ("synthesis", self.run_synthesis_job(&job).await),
+                JobKind::Embedding => ("embedding", self.run_embedding_job(&job).await),
                 JobKind::Unknown => {
                     // We asked for kinds we can serve, so this is a server
                     // contract break, not a capability gap. Fail it: leaving it
@@ -426,18 +679,45 @@ impl MemoryJobPoller {
                         job_id = %job.job_id,
                         "memory_jobs: claimed a job of an unknown kind — posting failure"
                     );
-                    ResultBody::Failure(
-                        "runner cannot serve this job kind (unknown to this build)".to_string(),
-                    )
+                    let reason = "runner cannot serve this job kind (unknown to this build)";
+                    ("unknown", Ok(ResultBody::Failure(reason.to_string())))
+                }
+            };
+            let body = match result {
+                Ok(body) => body,
+                Err(JobHalt::Skip) => continue,
+                Err(JobHalt::NoLlm) => {
+                    info!(
+                        job_id = %job.job_id,
+                        kind,
+                        reason = DISABLED_NO_LLM,
+                        "memory_jobs: leaving claimed job un-resulted for the backend reaper; \
+                         embedding jobs go on"
+                    );
+                    left_synthesis = true;
+                    continue;
+                }
+                Err(JobHalt::NoEmbedder(reason)) => {
+                    info!(
+                        job_id = %job.job_id,
+                        kind,
+                        %reason,
+                        "memory_jobs: this runner can't do the work right now — leaving \
+                         claimed job(s) un-resulted for the backend reaper"
+                    );
+                    return Batch::NoEmbedder(reason);
                 }
             };
 
-            self.post_result(client, base, &bearer, &job.job_id, body)
+            self.post_result(client, base, bearer, &job.job_id, body)
                 .await;
             processed += 1;
         }
 
-        PollOutcome::Processed(processed)
+        Batch::Served {
+            processed,
+            left_synthesis,
+        }
     }
 
     /// `kind="synthesis"`: distill the member texts via the warm Claude
@@ -457,7 +737,7 @@ impl MemoryJobPoller {
         };
 
         let (text, cache_read_tokens, cache_creation_tokens) = match outcome {
-            SynthOutcome::Disabled => return Err(JobHalt::Disabled(DISABLED_NO_LLM)),
+            SynthOutcome::Disabled => return Err(JobHalt::NoLlm),
             SynthOutcome::Failed(reason) => {
                 warn!(job_id = %job.job_id, %reason, "memory_jobs: synthesis failed — posting failure");
                 return Ok(ResultBody::Failure(reason));
@@ -513,11 +793,11 @@ impl MemoryJobPoller {
                     want = crate::database::embeddings::EMBEDDING_DIM,
                     "memory_jobs: local embedder returned an off-spec vector width"
                 );
-                return Err(JobHalt::Disabled(DISABLED_EMBEDDER_OFF_SPEC));
+                return Err(JobHalt::NoEmbedder(DISABLED_EMBEDDER_OFF_SPEC));
             }
             Err(e) => {
                 debug!(job_id = %job.job_id, error = %e, "memory_jobs: local embed failed");
-                return Err(JobHalt::Disabled(DISABLED_NO_EMBEDDER));
+                return Err(JobHalt::NoEmbedder(DISABLED_NO_EMBEDDER));
             }
         };
         if embeddings.len() != job.input_texts.len() {
@@ -529,7 +809,7 @@ impl MemoryJobPoller {
                 want = job.input_texts.len(),
                 "memory_jobs: embedding service returned the wrong vector count"
             );
-            return Err(JobHalt::Disabled(DISABLED_NO_EMBEDDER));
+            return Err(JobHalt::NoEmbedder(DISABLED_NO_EMBEDDER));
         }
 
         info!(
@@ -561,11 +841,11 @@ impl MemoryJobPoller {
                     want = crate::database::embeddings::EMBEDDING_DIM,
                     "memory_jobs: local embedder returned an off-spec vector width"
                 );
-                Err(JobHalt::Disabled(DISABLED_EMBEDDER_OFF_SPEC))
+                Err(JobHalt::NoEmbedder(DISABLED_EMBEDDER_OFF_SPEC))
             }
             Err(e) => {
                 debug!(job_id, error = %e, "memory_jobs: local embed failed");
-                Err(JobHalt::Disabled(DISABLED_NO_EMBEDDER))
+                Err(JobHalt::NoEmbedder(DISABLED_NO_EMBEDDER))
             }
         }
     }
@@ -654,11 +934,14 @@ impl ResultBody {
 /// Why an arm produced no result body. Distinct from [`ResultBody::Failure`],
 /// which IS a result (a negative one) — these two never post anything.
 enum JobHalt {
-    /// This runner can't do the work right now. Stop the tick; leave the
-    /// claimed jobs un-resulted for the backend reaper. Never a `failure` POST
-    /// — that would burn the job's `attempt` for a condition the job did not
-    /// cause.
-    Disabled(&'static str),
+    /// No LLM credentials. Leave this job un-resulted for the backend reaper
+    /// and claim no more synthesis this tick; embedding jobs go on. Never a
+    /// `failure` POST — that would burn the job's `attempt` for a condition the
+    /// job did not cause.
+    NoLlm,
+    /// The local embedder is down or off-spec, and every kind needs a vector.
+    /// End the tick; leave the claimed jobs un-resulted, for the same reason.
+    NoEmbedder(&'static str),
     /// Skip just this job (e.g. a panicking synthesizer closure) and continue
     /// the batch. Also leaves the job for the reaper.
     Skip,
@@ -772,12 +1055,55 @@ const OUTCOME_PROCESSED: u8 = 6;
 const OUTCOME_RETRY: u8 = 7;
 const OUTCOME_EGRESS_OFF: u8 = 8;
 
-/// Set once the poll loop task has been spawned.
-static POLLER_SPAWNED: AtomicBool = AtomicBool::new(false);
-/// Encoded outcome of the most recent tick (`OUTCOME_NONE` = no tick yet).
-static POLLER_LAST_OUTCOME: AtomicU8 = AtomicU8::new(OUTCOME_NONE);
-/// Unix-ms stamp of the most recent tick (0 = no tick yet).
-static POLLER_LAST_TICK_UNIX_MS: AtomicU64 = AtomicU64::new(0);
+/// The poller as `/health` sees it.
+#[derive(Debug, Default)]
+struct PollerState {
+    /// Set once the poll loop task has been spawned.
+    spawned: AtomicBool,
+    /// The most recent tick; `None` = no tick yet.
+    last_tick: Mutex<Option<RecordedTick>>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedTick {
+    code: u8,
+    unix_ms: u64,
+    /// Each bound tenant's outcome code, rebuilt from the bindings every tick.
+    tenants: Vec<(Uuid, u8)>,
+}
+
+/// The production poller's state.
+static POLLER_STATE: LazyLock<Arc<PollerState>> = LazyLock::new(Arc::default);
+
+impl PollerState {
+    fn record(&self, code: u8, tenants: &[TenantTick]) {
+        let unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let tick = RecordedTick {
+            code,
+            unix_ms,
+            tenants: tenants
+                .iter()
+                .filter_map(|t| Some((t.tenant?, outcome_code(&t.outcome))))
+                .collect(),
+        };
+        *self
+            .last_tick
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tick);
+    }
+
+    fn render(&self) -> JsonValue {
+        let tick = self
+            .last_tick
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        render_poller_health(self.spawned.load(Ordering::Relaxed), tick.as_ref())
+    }
+}
 
 fn outcome_code(outcome: &PollOutcome) -> u8 {
     match outcome {
@@ -791,69 +1117,81 @@ fn outcome_code(outcome: &PollOutcome) -> u8 {
     }
 }
 
-fn record_tick(code: u8) {
-    POLLER_LAST_OUTCOME.store(code, Ordering::Relaxed);
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    POLLER_LAST_TICK_UNIX_MS.store(now_ms, Ordering::Relaxed);
-}
-
-/// Pure renderer, split out so it is testable without touching the
-/// process-wide statics (which every other test in this binary shares).
-fn render_poller_health(spawned: bool, code: u8, last_tick_unix_ms: u64) -> JsonValue {
+/// The `(lastOutcome, gatesOpen, blockedBy)` an outcome code stands for.
+fn describe_outcome(code: u8) -> (Option<&'static str>, Option<bool>, Option<&'static str>) {
     // `gatesOpen` answers "did this tick get as far as calling claim?" —
     // i.e. consent, auth and a resolvable base were all satisfied. It is NOT
     // "the work succeeded": `disabled` and `retry` both got through the gates.
-    let (last_outcome, gates_open, blocked_by): (Option<&str>, Option<bool>, Option<&str>) =
-        match code {
-            OUTCOME_CONSENT_OFF => (Some("consent_off"), Some(false), Some("coord_sync_enabled")),
-            OUTCOME_EGRESS_OFF => (
-                Some("egress_off"),
-                Some(false),
-                Some("egress_transcript_sync"),
-            ),
-            OUTCOME_NO_AUTH => (Some("no_auth"), Some(false), Some("device_jwt")),
-            OUTCOME_NO_WEB_BASE => (Some("no_web_base"), Some(false), Some("web_backend_base")),
-            OUTCOME_IDLE => (Some("idle"), Some(true), None),
-            OUTCOME_DISABLED => (
-                Some("disabled"),
-                Some(true),
-                Some("llm_credentials_or_embedding_service"),
-            ),
-            OUTCOME_PROCESSED => (Some("processed"), Some(true), None),
-            OUTCOME_RETRY => (Some("retry"), Some(true), Some("transient_transport")),
-            // No tick has completed yet (the loop waits `INITIAL_DELAY` before
-            // its first poll). UNKNOWN — deliberately not rendered as "fine".
-            _ => (None, None, None),
-        };
+    match code {
+        OUTCOME_CONSENT_OFF => (Some("consent_off"), Some(false), Some("coord_sync_enabled")),
+        OUTCOME_EGRESS_OFF => (
+            Some("egress_off"),
+            Some(false),
+            Some("egress_transcript_sync"),
+        ),
+        OUTCOME_NO_AUTH => (Some("no_auth"), Some(false), Some("device_jwt")),
+        OUTCOME_NO_WEB_BASE => (Some("no_web_base"), Some(false), Some("web_backend_base")),
+        OUTCOME_IDLE => (Some("idle"), Some(true), None),
+        OUTCOME_DISABLED => (
+            Some("disabled"),
+            Some(true),
+            Some("llm_credentials_or_embedding_service"),
+        ),
+        OUTCOME_PROCESSED => (Some("processed"), Some(true), None),
+        OUTCOME_RETRY => (Some("retry"), Some(true), Some("transient_transport")),
+        // No tick has completed yet (the loop waits `INITIAL_DELAY` before
+        // its first poll). UNKNOWN — deliberately not rendered as "fine".
+        _ => (None, None, None),
+    }
+}
+
+/// Pure renderer, split out so each case is testable on its own.
+fn render_poller_health(spawned: bool, tick: Option<&RecordedTick>) -> JsonValue {
+    let (last_outcome, gates_open, blocked_by) =
+        describe_outcome(tick.map_or(OUTCOME_NONE, |t| t.code));
+    let tenants: Vec<JsonValue> = tick
+        .into_iter()
+        .flat_map(|t| {
+            t.tenants
+                .iter()
+                .map(move |(tenant, code)| (t, tenant, *code))
+        })
+        .map(|(t, tenant, code)| {
+            let (last_outcome, gates_open, blocked_by) = describe_outcome(code);
+            json!({
+                "tenant_id": tenant,
+                "lastOutcome": last_outcome,
+                "gatesOpen": gates_open,
+                "blockedBy": blocked_by,
+                "lastTickUnixMs": t.unix_ms,
+            })
+        })
+        .collect();
     json!({
         "spawned": spawned,
         "lastOutcome": last_outcome,
         "gatesOpen": gates_open,
         "blockedBy": blocked_by,
-        "lastTickUnixMs": if last_tick_unix_ms == 0 { JsonValue::Null } else { json!(last_tick_unix_ms) },
+        "lastTickUnixMs": tick.map(|t| t.unix_ms),
+        "tenants": tenants,
     })
 }
 
 /// The memory job poller's effective state, for `/health`.
 ///
 /// `lastOutcome` / `gatesOpen` / `blockedBy` are `null` until the first tick
-/// completes — that is UNKNOWN, never "healthy".
+/// completes — that is UNKNOWN, never "healthy". `tenants` has one entry per
+/// bound tenant the last tick looked at; the top-level fields rank them (see
+/// [`TickReport::new`]).
 pub fn poller_health() -> JsonValue {
-    render_poller_health(
-        POLLER_SPAWNED.load(Ordering::Relaxed),
-        POLLER_LAST_OUTCOME.load(Ordering::Relaxed),
-        POLLER_LAST_TICK_UNIX_MS.load(Ordering::Relaxed),
-    )
+    POLLER_STATE.render()
 }
 
 /// Spawn the memory-job poll loop as a Tauri background task. Mirrors
 /// `memory::scheduler::start_memory_scheduler`'s spawn shape.
 pub fn start_memory_job_poller() -> tauri::async_runtime::JoinHandle<()> {
     let poller = Arc::new(MemoryJobPoller::new());
-    POLLER_SPAWNED.store(true, Ordering::Relaxed);
+    POLLER_STATE.spawned.store(true, Ordering::Relaxed);
     tauri::async_runtime::spawn(run_poll_loop(poller))
 }
 
@@ -867,7 +1205,7 @@ async fn run_poll_loop(poller: Arc<MemoryJobPoller>) {
     info!(
         kinds = ?CLAIM_KINDS,
         consent = consent_open,
-        "memory_jobs: job poller started (idle cadence {}s, consent={} — {})",
+        "memory_jobs: job poller started (tick every {}s, consent={} — {})",
         TICK_IDLE.as_secs(),
         if consent_open { "on" } else { "off" },
         if consent_open { "ACTIVE" } else { "IDLE" }
@@ -886,7 +1224,7 @@ async fn run_poll_loop(poller: Arc<MemoryJobPoller>) {
 
     loop {
         let Some(base) = resolve_web_base() else {
-            record_tick(OUTCOME_NO_WEB_BASE);
+            poller.record_no_web_base();
             warned_no_base.call_once(|| {
                 warn!(
                     "memory_jobs: no web backend base resolvable (QONTINUI_WEB_BASE unset \
@@ -897,26 +1235,14 @@ async fn run_poll_loop(poller: Arc<MemoryJobPoller>) {
             continue;
         };
 
-        match poller.poll_once(&client, &base).await {
-            PollOutcome::Processed(n) if n > 0 => {
-                // Jobs are flowing — drain the backlog by re-polling promptly.
-                backoff = BACKOFF_INITIAL;
-                tokio::time::sleep(TICK_BUSY).await;
-            }
-            PollOutcome::Processed(_)
-            | PollOutcome::Idle
-            | PollOutcome::ConsentOff
-            | PollOutcome::EgressOff
-            | PollOutcome::NoAuth
-            | PollOutcome::Disabled(_) => {
-                backoff = BACKOFF_INITIAL;
-                tokio::time::sleep(TICK_IDLE).await;
-            }
-            PollOutcome::Retry(reason) => {
-                debug!(%reason, "memory_jobs: poll failed; backing off");
-                tokio::time::sleep(backoff).await;
-                backoff = std::cmp::min(backoff * 2, BACKOFF_MAX);
-            }
+        let report = poller.poll_once(&client, &base).await;
+        if let Some(reason) = report.backoff_reason() {
+            debug!(%reason, "memory_jobs: every claim failed; backing off");
+            tokio::time::sleep(backoff).await;
+            backoff = std::cmp::min(backoff * 2, BACKOFF_MAX);
+        } else {
+            backoff = BACKOFF_INITIAL;
+            tokio::time::sleep(TICK_IDLE).await;
         }
     }
 }
@@ -1040,6 +1366,19 @@ mod tests {
         format!("http://{addr}/api/embeddings/compute-text")
     }
 
+    fn user_gate(open: bool) -> TranscriptGate {
+        if open {
+            TranscriptGate::Open
+        } else {
+            TranscriptGate::UserConsentOff
+        }
+    }
+
+    /// How many (tenant, gate) pairs have warned.
+    fn warnings(p: &MemoryJobPoller) -> usize {
+        p.warned.lock().unwrap().len()
+    }
+
     /// A poller whose embedder is up (points at a local fake).
     async fn poller(
         gate_open: bool,
@@ -1057,8 +1396,9 @@ mod tests {
         embed_url: &str,
     ) -> MemoryJobPoller {
         MemoryJobPoller::with_probes(
-            Box::new(move || gate_open),
-            Box::new(move || bearer.map(str::to_string)),
+            Box::new(Vec::new),
+            Box::new(move |_| user_gate(gate_open)),
+            Box::new(move |_| bearer.map(str::to_string)),
             synth,
         )
         .with_embedder(EmbeddingClient::with_url(embed_url))
@@ -1089,7 +1429,7 @@ mod tests {
             Arc::new(|_| SynthOutcome::Disabled),
         )
         .await;
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::ConsentOff);
         let g = rec.lock().await;
         assert_eq!(g.claim_calls, 0, "consent off ⇒ no claim call");
@@ -1098,31 +1438,26 @@ mod tests {
 
     /// Plan `2026-07-22-memory-job-poller-consent-gate-is-silent`, Acceptance
     /// bullet 4: the consent branch must WARN, and warn exactly once across N
-    /// calls — the silence, not the default, was the bug. `Once` promises at
-    /// most one execution; `consent_warns` is what makes that assertable.
+    /// calls — the silence, not the default, was the bug. The warning is behind
+    /// the insert into `warned`, so one entry is one warning.
     #[tokio::test(flavor = "multi_thread")]
     async fn consent_gate_off_warns_exactly_once_across_many_polls() {
         let (base, rec) = spawn_fake_jobs_web(vec![synth_job("j1", &["a"])]).await;
         let p = poller(false, Some("test.jwt"), ok_synth()).await;
-        assert_eq!(
-            p.consent_warns.load(Ordering::Relaxed),
-            0,
-            "nothing warned before the first tick"
-        );
+        assert_eq!(warnings(&p), 0, "nothing warned before the first tick");
         let client = reqwest::Client::new();
         for _ in 0..5 {
             assert_eq!(
-                p.poll_once(&client, &base).await,
+                p.poll_once(&client, &base).await.outcome,
                 PollOutcome::ConsentOff,
                 "the gate stays closed"
             );
         }
         assert_eq!(
-            p.consent_warns.load(Ordering::Relaxed),
+            warnings(&p),
             1,
             "consent warn fires ONCE across N ticks, not once per 600s tick"
         );
-        assert!(p.warned_consent_off.is_completed());
         assert_eq!(rec.lock().await.claim_calls, 0, "still zero network calls");
     }
 
@@ -1137,20 +1472,24 @@ mod tests {
         let gate_flag = Arc::clone(&open);
         let embed_url = spawn_fake_embedder().await;
         let p = MemoryJobPoller::with_probes(
-            Box::new(move || gate_flag.load(Ordering::Relaxed)),
-            Box::new(|| Some("test.jwt".to_string())),
+            Box::new(Vec::new),
+            Box::new(move |_| user_gate(gate_flag.load(Ordering::Relaxed))),
+            Box::new(|_| Some("test.jwt".to_string())),
             ok_synth(),
         )
         .with_embedder(EmbeddingClient::with_url(&embed_url));
         let client = reqwest::Client::new();
 
-        assert_eq!(p.poll_once(&client, &base).await, PollOutcome::ConsentOff);
+        assert_eq!(
+            p.poll_once(&client, &base).await.outcome,
+            PollOutcome::ConsentOff
+        );
         assert_eq!(rec.lock().await.claim_calls, 0);
 
         // No restart — just flip the flag the gate reads.
         open.store(true, Ordering::Relaxed);
         assert_eq!(
-            p.poll_once(&client, &base).await,
+            p.poll_once(&client, &base).await.outcome,
             PollOutcome::Idle,
             "gate open ⇒ the claim actually goes out"
         );
@@ -1160,7 +1499,7 @@ mod tests {
             "a claim attempt on the next tick, no restart"
         );
         assert_eq!(
-            p.consent_warns.load(Ordering::Relaxed),
+            warnings(&p),
             1,
             "the one warn was from the closed tick; the open tick adds none"
         );
@@ -1172,22 +1511,29 @@ mod tests {
         let (base, _rec) = spawn_fake_jobs_web(vec![]).await;
         let p = poller(true, Some("test.jwt"), ok_synth()).await;
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Idle
         );
-        assert_eq!(p.consent_warns.load(Ordering::Relaxed), 0);
-        assert!(!p.warned_consent_off.is_completed());
+        assert_eq!(warnings(&p), 0);
     }
 
     // -----------------------------------------------------------------------
     // `/health` surface (plan 2026-07-22 item 3)
     // -----------------------------------------------------------------------
 
+    fn tick(code: u8, unix_ms: u64) -> RecordedTick {
+        RecordedTick {
+            code,
+            unix_ms,
+            tenants: Vec::new(),
+        }
+    }
+
     /// Before the first tick the poller state is UNKNOWN, and must render as
     /// nulls rather than as a healthy-looking default.
     #[test]
     fn poller_health_before_first_tick_is_unknown_not_healthy() {
-        let h = render_poller_health(true, OUTCOME_NONE, 0);
+        let h = render_poller_health(true, None);
         assert_eq!(h["spawned"], json!(true));
         assert!(h["lastOutcome"].is_null());
         assert!(h["gatesOpen"].is_null());
@@ -1199,7 +1545,7 @@ mod tests {
     /// and `/health` says so, naming the flag.
     #[test]
     fn poller_health_names_the_consent_flag_when_the_gate_is_closed() {
-        let h = render_poller_health(true, OUTCOME_CONSENT_OFF, 1_700_000_000_000);
+        let h = render_poller_health(true, Some(&tick(OUTCOME_CONSENT_OFF, 1_700_000_000_000)));
         assert_eq!(h["spawned"], json!(true));
         assert_eq!(h["lastOutcome"], json!("consent_off"));
         assert_eq!(h["gatesOpen"], json!(false));
@@ -1214,14 +1560,22 @@ mod tests {
         use crate::egress::{test_support::pin, Flow, Level};
         let _pin = pin(Flow::TranscriptSync, Level::Off);
         let p = MemoryJobPoller::with_probes(
-            Box::new(|| crate::egress::transcript_sync_permitted_with(|| true)),
-            Box::new(|| None),
+            Box::new(Vec::new),
+            Box::new(|tenant| {
+                crate::egress::transcript_gate_with(
+                    crate::egress::permit_for(Flow::TranscriptSync, tenant).allowed,
+                    || true,
+                )
+            }),
+            Box::new(|_| None),
             ok_synth(),
         );
-        let client = reqwest::Client::new();
-        let outcome = p.poll_once_inner(&client, "http://127.0.0.1:9").await;
-        let h = render_poller_health(true, outcome_code(&outcome), 1);
-        assert_eq!(h["blockedBy"], json!("egress_transcript_sync"));
+        p.poll_once(&reqwest::Client::new(), "http://127.0.0.1:9")
+            .await;
+        assert_eq!(
+            p.health.render()["blockedBy"],
+            json!("egress_transcript_sync")
+        );
     }
 
     /// `gatesOpen` is "did the claim go out", not "did the work succeed":
@@ -1236,7 +1590,7 @@ mod tests {
             (OUTCOME_PROCESSED, "processed", true),
             (OUTCOME_RETRY, "retry", true),
         ] {
-            let h = render_poller_health(true, code, 1);
+            let h = render_poller_health(true, Some(&tick(code, 1)));
             assert_eq!(h["lastOutcome"], json!(outcome));
             assert_eq!(h["gatesOpen"], json!(gates), "gatesOpen for {outcome}");
         }
@@ -1261,7 +1615,7 @@ mod tests {
             assert_ne!(c, OUTCOME_NONE, "{o:?} must not map to NONE");
             assert!(seen.insert(c), "{o:?} reuses code {c}");
             assert!(
-                render_poller_health(true, c, 1)["lastOutcome"].is_string(),
+                render_poller_health(true, Some(&tick(c, 1)))["lastOutcome"].is_string(),
                 "{o:?} must render a label"
             );
         }
@@ -1274,7 +1628,7 @@ mod tests {
         let (base, rec) = spawn_fake_jobs_web(vec![embed_job("e1", &["a"])]).await;
         let p = poller(false, Some("test.jwt"), ok_synth()).await;
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::ConsentOff
         );
         assert_eq!(
@@ -1288,7 +1642,7 @@ mod tests {
     async fn unpaired_no_bearer_makes_no_http_calls() {
         let (base, rec) = spawn_fake_jobs_web(vec![synth_job("j1", &["a"])]).await;
         let p = poller(true, None, Arc::new(|_| SynthOutcome::Disabled)).await;
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::NoAuth);
         let g = rec.lock().await;
         assert_eq!(g.claim_calls, 0, "no device JWT ⇒ no claim call");
@@ -1303,7 +1657,7 @@ mod tests {
     async fn claim_filters_to_the_kinds_this_runner_serves() {
         let (base, rec) = spawn_fake_jobs_web(vec![]).await;
         let p = poller(true, Some("test.jwt"), ok_synth()).await;
-        p.poll_once(&reqwest::Client::new(), &base).await;
+        p.poll_once(&reqwest::Client::new(), &base).await.outcome;
 
         let g = rec.lock().await;
         assert_eq!(g.claim_bodies.len(), 1);
@@ -1320,7 +1674,7 @@ mod tests {
     async fn empty_claim_is_idle() {
         let (base, rec) = spawn_fake_jobs_web(vec![]).await;
         let p = poller(true, Some("test.jwt"), Arc::new(|_| SynthOutcome::Disabled)).await;
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::Idle);
         assert!(rec.lock().await.result_calls.is_empty());
     }
@@ -1333,7 +1687,7 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
-        let outcome = p.poll_once(&client, "http://127.0.0.1:1").await;
+        let outcome = p.poll_once(&client, "http://127.0.0.1:1").await.outcome;
         assert!(matches!(outcome, PollOutcome::Retry(_)), "got {outcome:?}");
     }
 
@@ -1347,11 +1701,11 @@ mod tests {
     async fn synthesis_job_posts_text_and_its_embedding() {
         let (base, rec) = spawn_fake_jobs_web(vec![synth_job("j1", &["ep one", "ep two"])]).await;
         let p = poller(true, Some("test.jwt"), ok_synth()).await;
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::Processed(1));
 
         let g = rec.lock().await;
-        assert_eq!(g.claim_calls, 1);
+        assert_eq!(g.claim_calls, 2, "claims again until the queue is empty");
         assert_eq!(g.result_calls.len(), 1);
         assert_eq!(g.result_calls[0].0, "j1");
         let result = &g.result_calls[0].1["result"];
@@ -1377,7 +1731,7 @@ mod tests {
             Arc::new(|_| SynthOutcome::Failed("boom".to_string())),
         )
         .await;
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::Processed(1));
 
         let g = rec.lock().await;
@@ -1399,7 +1753,7 @@ mod tests {
         let (base, rec) =
             spawn_fake_jobs_web(vec![embed_job("e1", &["first", "second", "third"])]).await;
         let p = poller(true, Some("test.jwt"), ok_synth()).await;
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::Processed(1));
 
         let g = rec.lock().await;
@@ -1434,7 +1788,7 @@ mod tests {
             Arc::new(|_| panic!("the embedding arm must never invoke the synthesizer"));
         let p = poller(true, Some("test.jwt"), never).await;
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Processed(1)
         );
         assert!(rec.lock().await.result_calls[0].1["result"]["embeddings"].is_array());
@@ -1448,7 +1802,7 @@ mod tests {
         let (base, rec) = spawn_fake_jobs_web(vec![embed_job("e1", &[])]).await;
         let p = poller(true, Some("test.jwt"), ok_synth()).await;
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Processed(1)
         );
         let g = rec.lock().await;
@@ -1466,11 +1820,19 @@ mod tests {
     async fn no_llm_credentials_leaves_jobs_unresulted() {
         let (base, rec) = spawn_fake_jobs_web(vec![synth_job("j1", &["a"])]).await;
         let p = poller(true, Some("test.jwt"), Arc::new(|_| SynthOutcome::Disabled)).await;
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::Disabled(DISABLED_NO_LLM));
 
         let g = rec.lock().await;
-        assert_eq!(g.claim_calls, 1, "claim still happens");
+        assert_eq!(
+            g.claim_bodies[0]["kinds"],
+            json!(["synthesis", "embedding"])
+        );
+        assert_eq!(
+            g.claim_bodies[1]["kinds"],
+            json!(["embedding"]),
+            "no more synthesis is claimed this tick"
+        );
         assert!(
             g.result_calls.is_empty(),
             "warm provider disabled ⇒ no result/failure POST; job left for the reaper"
@@ -1480,20 +1842,20 @@ mod tests {
     /// A local embedder that is down is "this runner can't do the work right
     /// now", NOT a bad job: it takes the same branch as missing LLM
     /// credentials. Posting a `failure` here would burn the job's `attempt`
-    /// and eventually wedge a perfectly good job.
+    /// and eventually wedge a perfectly good job. The preflight finds the outage
+    /// first, so the job is not even claimed.
     #[tokio::test(flavor = "multi_thread")]
     async fn embedder_down_leaves_embedding_job_unresulted() {
         let (base, rec) = spawn_fake_jobs_web(vec![embed_job("e1", &["a", "b"])]).await;
         let p = poller_with_embed_url(true, Some("test.jwt"), ok_synth(), EMBEDDER_DOWN_URL);
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::Disabled(DISABLED_NO_EMBEDDER));
 
         let g = rec.lock().await;
-        assert_eq!(g.claim_calls, 1, "claim still happens");
+        assert_eq!(g.claim_calls, 0, "a claim takes a lease; take none");
         assert!(
             g.result_calls.is_empty(),
-            "embedder down ⇒ NO failure POST (that would burn `attempt`); the \
-             job is left for the backend reaper to return to pending"
+            "embedder down ⇒ NO failure POST (that would burn `attempt`)"
         );
     }
 
@@ -1504,7 +1866,7 @@ mod tests {
     async fn embedder_down_leaves_synthesis_job_unresulted() {
         let (base, rec) = spawn_fake_jobs_web(vec![synth_job("j1", &["a"])]).await;
         let p = poller_with_embed_url(true, Some("test.jwt"), ok_synth(), EMBEDDER_DOWN_URL);
-        let outcome = p.poll_once(&reqwest::Client::new(), &base).await;
+        let outcome = p.poll_once(&reqwest::Client::new(), &base).await.outcome;
         assert_eq!(outcome, PollOutcome::Disabled(DISABLED_NO_EMBEDDER));
         assert!(
             rec.lock().await.result_calls.is_empty(),
@@ -1521,7 +1883,7 @@ mod tests {
             spawn_fake_jobs_web(vec![embed_job("e1", &["a"]), embed_job("e2", &["b"])]).await;
         let p = poller_with_embed_url(true, Some("test.jwt"), ok_synth(), EMBEDDER_DOWN_URL);
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Disabled(DISABLED_NO_EMBEDDER)
         );
         assert!(
@@ -1570,7 +1932,7 @@ mod tests {
         let p = poller_with_embed_url(true, Some("test.jwt"), ok_synth(), &url);
 
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Disabled(DISABLED_EMBEDDER_OFF_SPEC),
             "an up-but-wrong embedder must be named as such, NOT as an outage — \
              the operator action differs"
@@ -1591,7 +1953,7 @@ mod tests {
         let p = poller_with_embed_url(true, Some("test.jwt"), ok_synth(), &url);
 
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Disabled(DISABLED_EMBEDDER_OFF_SPEC)
         );
         assert!(
@@ -1610,7 +1972,7 @@ mod tests {
         let p = poller_with_embed_url(true, Some("test.jwt"), ok_synth(), &url);
 
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Processed(1)
         );
         let g = rec.lock().await;
@@ -1653,7 +2015,7 @@ mod tests {
         .await;
         let p = poller(true, Some("test.jwt"), ok_synth()).await;
         assert_eq!(
-            p.poll_once(&reqwest::Client::new(), &base).await,
+            p.poll_once(&reqwest::Client::new(), &base).await.outcome,
             PollOutcome::Processed(1)
         );
         let g = rec.lock().await;
@@ -1671,5 +2033,402 @@ mod tests {
         assert!(msg.contains("Episode 2:"));
         assert!(msg.contains("beta"));
         assert!(msg.trim_end().ends_with("Mental model:"));
+    }
+
+    // -----------------------------------------------------------------------
+    // One tick serves every bound tenant (plan
+    // `2026-12-25-devops-the-runner-embeds-memories-for-its-default-tenant-only`)
+    // -----------------------------------------------------------------------
+
+    const TENANT_A: Uuid = Uuid::from_u128(0xa);
+    const TENANT_B: Uuid = Uuid::from_u128(0xb);
+    const TENANT_C: Uuid = Uuid::from_u128(0xc);
+
+    fn jwt(tenant: &Uuid) -> String {
+        format!("jwt-{tenant}")
+    }
+
+    /// A jobs backend that, like the real one, answers each bearer with its own
+    /// tenant's jobs.
+    #[derive(Default)]
+    struct TenantWeb {
+        /// Batches still to hand out, by bearer.
+        batches: std::collections::HashMap<String, std::collections::VecDeque<Vec<JsonValue>>>,
+        /// Bearers whose claims fail with a 503.
+        broken: HashSet<String>,
+        /// (bearer, kinds) of each claim.
+        claims: Vec<(String, JsonValue)>,
+        /// (bearer, job_id, body) of each result.
+        results: Vec<(String, String, JsonValue)>,
+    }
+
+    impl TenantWeb {
+        fn queue(mut self, tenant: &Uuid, batches: Vec<Vec<JsonValue>>) -> Self {
+            self.batches.insert(jwt(tenant), batches.into());
+            self
+        }
+
+        fn claimed_by(&self, tenant: &Uuid) -> usize {
+            let bearer = jwt(tenant);
+            self.claims.iter().filter(|(b, _)| *b == bearer).count()
+        }
+
+        /// (bearer, job_id) of each result, in the order they arrived.
+        fn posted(&self) -> Vec<(String, &str)> {
+            self.results
+                .iter()
+                .map(|(b, id, _)| (b.clone(), id.as_str()))
+                .collect()
+        }
+    }
+
+    fn bearer_of(headers: &axum::http::HeaderMap) -> String {
+        headers["authorization"]
+            .to_str()
+            .unwrap()
+            .trim_start_matches("Bearer ")
+            .to_string()
+    }
+
+    async fn spawn_tenant_web(web: TenantWeb) -> (String, Arc<TokMutex<TenantWeb>>) {
+        type Web = AxumState<Arc<TokMutex<TenantWeb>>>;
+        let state = Arc::new(TokMutex::new(web));
+        let app: Router = Router::new()
+            .route(
+                "/api/v1/memory/jobs/claim",
+                post(
+                    |AxumState(web): Web,
+                     headers: axum::http::HeaderMap,
+                     Json(body): Json<JsonValue>| async move {
+                        let bearer = bearer_of(&headers);
+                        let mut web = web.lock().await;
+                        web.claims.push((bearer.clone(), body["kinds"].clone()));
+                        if web.broken.contains(&bearer) {
+                            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                        }
+                        let jobs = web
+                            .batches
+                            .get_mut(&bearer)
+                            .and_then(|b| b.pop_front())
+                            .unwrap_or_default();
+                        Ok(Json(json!({ "jobs": jobs })))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/memory/jobs/{job_id}/result",
+                post(
+                    |AxumState(web): Web,
+                     Path(job_id): Path<String>,
+                     headers: axum::http::HeaderMap,
+                     Json(body): Json<JsonValue>| async move {
+                        let bearer = bearer_of(&headers);
+                        web.lock().await.results.push((bearer, job_id, body));
+                        Json(json!({ "status": "applied" }))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    /// A poller bound to `tenants`, every gate open and every credential held.
+    async fn bound_poller(tenants: &[Uuid], synth: Synthesizer) -> MemoryJobPoller {
+        let tenants = tenants.to_vec();
+        MemoryJobPoller::with_probes(
+            Box::new(move || tenants.clone()),
+            Box::new(|_| TranscriptGate::Open),
+            Box::new(|tenant| Some(jwt(tenant.expect("a bound tenant is always named")))),
+            synth,
+        )
+        .with_embedder(EmbeddingClient::with_url(&spawn_fake_embedder().await))
+    }
+
+    fn outcome_of(report: &TickReport, tenant: Uuid) -> &PollOutcome {
+        &report
+            .tenants
+            .iter()
+            .find(|t| t.tenant == Some(tenant))
+            .expect("the report names every bound tenant")
+            .outcome
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_bound_tenant_is_served_with_its_own_credential() {
+        let (base, web) = spawn_tenant_web(
+            TenantWeb::default()
+                .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
+                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+        )
+        .await;
+        let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth()).await;
+        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+        assert_eq!(report.outcome, PollOutcome::Processed(2));
+        assert_eq!(
+            web.lock().await.posted(),
+            [(jwt(&TENANT_A), "a1"), (jwt(&TENANT_B), "b1")],
+            "each result goes back under the credential that claimed it"
+        );
+    }
+
+    /// A slot miss skips that tenant. It must not be claimed for with anyone
+    /// else's credential, and the others go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_without_a_credential_is_skipped_and_said_so() {
+        let (base, web) = spawn_tenant_web(
+            TenantWeb::default()
+                .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
+                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+        )
+        .await;
+        let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
+        p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_B).map(jwt));
+        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+        assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::NoAuth);
+        assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(1));
+        let web = web.lock().await;
+        assert!(web.claims.iter().all(|(b, _)| *b == jwt(&TENANT_A)));
+        assert_eq!(web.posted(), [(jwt(&TENANT_A), "a1")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_whose_egress_switch_is_off_gets_no_request() {
+        let (base, web) = spawn_tenant_web(
+            TenantWeb::default()
+                .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
+                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+        )
+        .await;
+        let mut p = bound_poller(&[TENANT_B, TENANT_A], ok_synth()).await;
+        p.gate = Box::new(|tenant| {
+            if tenant == Some(TENANT_B) {
+                TranscriptGate::TenantSwitchOff
+            } else {
+                TranscriptGate::Open
+            }
+        });
+        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+        assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::EgressOff);
+        assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(1));
+        assert_eq!(web.lock().await.claimed_by(&TENANT_B), 0);
+    }
+
+    /// Tenants take turns, one batch each, so a long backlog delays the others
+    /// by a batch and not by its whole length.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_backlog_does_not_starve_the_next_tenant() {
+        let backlog = ["a1", "a2", "a3"].map(|id| vec![embed_job(id, &["x"])]);
+        let (base, web) = spawn_tenant_web(
+            TenantWeb::default()
+                .queue(&TENANT_A, backlog.to_vec())
+                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+        )
+        .await;
+        let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth()).await;
+        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+        assert_eq!(report.outcome, PollOutcome::Processed(4));
+        let web = web.lock().await;
+        let order: Vec<&str> = web.posted().into_iter().map(|(_, id)| id).collect();
+        assert_eq!(order, ["a1", "b1", "a2", "a3"]);
+    }
+
+    /// A device with no recorded binding keeps polling the default scope.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_recorded_binding_polls_once_with_the_default_credential() {
+        let (base, web) = spawn_tenant_web(TenantWeb::default()).await;
+        let mut p = bound_poller(&[], ok_synth()).await;
+        p.bearer = Box::new(|tenant| tenant.is_none().then(|| "default.jwt".to_string()));
+        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+        assert_eq!(report.outcome, PollOutcome::Idle);
+        let web = web.lock().await;
+        assert_eq!(web.claims.len(), 1);
+        assert_eq!(web.claims[0].0, "default.jwt");
+        assert_eq!(p.health.render()["tenants"], json!([]));
+    }
+
+    #[test]
+    fn the_default_binding_is_polled_first() {
+        assert_eq!(
+            default_first(vec![TENANT_A, TENANT_B, TENANT_C], Some(TENANT_C)),
+            [TENANT_C, TENANT_A, TENANT_B]
+        );
+        assert_eq!(
+            default_first(vec![TENANT_B, TENANT_A], None),
+            [TENANT_B, TENANT_A]
+        );
+    }
+
+    /// `/health` has a line per bound tenant, and its top level does not call
+    /// the tick idle while one of them failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_names_every_bound_tenant_and_ranks_a_failure_first() {
+        let mut web = TenantWeb::default();
+        web.broken.insert(jwt(&TENANT_B));
+        let (base, _web) = spawn_tenant_web(web).await;
+        let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
+        p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
+        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+        let health = p.health.render();
+        assert_eq!(health["lastOutcome"], json!("retry"));
+        let tenants = health["tenants"].as_array().unwrap();
+        let lines: Vec<_> = tenants
+            .iter()
+            .map(|t| (&t["tenant_id"], &t["lastOutcome"], &t["blockedBy"]))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (&json!(TENANT_A), &json!("idle"), &JsonValue::Null),
+                (
+                    &json!(TENANT_B),
+                    &json!("retry"),
+                    &json!("transient_transport")
+                ),
+                (&json!(TENANT_C), &json!("no_auth"), &json!("device_jwt")),
+            ]
+        );
+        assert!(tenants.iter().all(|t| t["lastTickUnixMs"].is_u64()));
+        assert_eq!(
+            report.backoff_reason(),
+            None,
+            "A answered, so the loop keeps its normal interval"
+        );
+    }
+
+    /// A failed claim drops that tenant for the tick; the loop backs off only
+    /// when every tenant it could claim for failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_loop_backs_off_only_when_every_claim_failed() {
+        let mut web = TenantWeb::default().queue(
+            &TENANT_A,
+            vec![vec![embed_job("a1", &["x"])], vec![embed_job("a2", &["x"])]],
+        );
+        web.broken.insert(jwt(&TENANT_B));
+        let (base, web) = spawn_tenant_web(web).await;
+        let mut p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth()).await;
+        p.bearer = Box::new(|tenant| tenant.filter(|t| **t != TENANT_C).map(jwt));
+        let client = reqwest::Client::new();
+
+        let report = p.poll_once(&client, &base).await;
+        assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(2));
+        assert_eq!(web.lock().await.claimed_by(&TENANT_B), 1);
+        assert_eq!(report.backoff_reason(), None);
+
+        web.lock().await.broken.insert(jwt(&TENANT_A));
+        let report = p.poll_once(&client, &base).await;
+        assert!(
+            report.backoff_reason().is_some(),
+            "C has no credential, so A and B are every claim there was"
+        );
+    }
+
+    /// Serves vectors until `works_for` single-text calls have been answered,
+    /// then fails. The batch route fails from the start, which sends the client
+    /// down its one-text-at-a-time fallback.
+    async fn spawn_dying_embedder(works_for: usize) -> String {
+        use axum::http::StatusCode;
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(works_for));
+        let app: Router = Router::new().route(
+            "/api/embeddings/compute-text",
+            post(move || {
+                let alive = left
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok();
+                async move {
+                    if alive {
+                        Ok(Json(json!({ "embedding": vec![0.5f32; 384] })))
+                    } else {
+                        Err(StatusCode::INTERNAL_SERVER_ERROR)
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/api/embeddings/compute-text")
+    }
+
+    /// The preflight passed and then the embedder died: the claimed batch is
+    /// left for the reaper, and nobody else's jobs are claimed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_embedder_that_dies_mid_tick_ends_it_for_every_tenant() {
+        let (base, web) = spawn_tenant_web(
+            TenantWeb::default()
+                .queue(&TENANT_A, vec![vec![embed_job("a1", &["x"])]])
+                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+        )
+        .await;
+        let url = spawn_dying_embedder(1).await;
+        let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth())
+            .await
+            .with_embedder(EmbeddingClient::with_url(&url));
+        let report = p.poll_once(&reqwest::Client::new(), &base).await;
+
+        for tenant in [TENANT_A, TENANT_B] {
+            assert_eq!(
+                *outcome_of(&report, tenant),
+                PollOutcome::Disabled(DISABLED_NO_EMBEDDER)
+            );
+        }
+        let web = web.lock().await;
+        assert_eq!(web.claimed_by(&TENANT_A), 1, "the preflight had passed");
+        assert_eq!(web.claimed_by(&TENANT_B), 0);
+        assert!(web.results.is_empty(), "no failure POST either");
+    }
+
+    /// Only synthesis needs an LLM. A tenant's synthesis job on a machine
+    /// without one must not cost anyone their embeddings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_llm_credentials_do_not_stop_embedding_for_anyone() {
+        let (base, web) = spawn_tenant_web(
+            TenantWeb::default()
+                .queue(
+                    &TENANT_A,
+                    vec![vec![synth_job("a-synth", &["x"]), embed_job("a1", &["x"])]],
+                )
+                .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+        )
+        .await;
+        let p = bound_poller(&[TENANT_A, TENANT_B], Arc::new(|_| SynthOutcome::Disabled)).await;
+        let client = reqwest::Client::new();
+        let report = p.poll_once(&client, &base).await;
+
+        assert_eq!(
+            *outcome_of(&report, TENANT_A),
+            PollOutcome::Disabled(DISABLED_NO_LLM)
+        );
+        assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::Processed(1));
+        assert_eq!(
+            web.lock().await.posted(),
+            [(jwt(&TENANT_A), "a1"), (jwt(&TENANT_B), "b1")]
+        );
+        assert!(
+            web.lock().await.claims[1..]
+                .iter()
+                .all(|(_, kinds)| *kinds == json!(["embedding"])),
+            "no more synthesis is claimed this tick, for any tenant"
+        );
+
+        web.lock().await.claims.clear();
+        p.poll_once(&client, &base).await;
+        assert_eq!(
+            web.lock().await.claims[0].1,
+            json!(["synthesis", "embedding"]),
+            "the next tick tries both kinds again"
+        );
     }
 }

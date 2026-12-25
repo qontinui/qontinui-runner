@@ -1768,8 +1768,9 @@ pub async fn suggest_process_configs_for_setup(projects: Vec<Value>) -> Result<V
 /// for services like Docker, Backend, and Frontend that should auto-start
 /// with the runner in development mode.
 ///
-/// Each suggested config includes `start_group` for ordered startup and
-/// `dev_only: true` to ensure they're only active in dev builds.
+/// Each suggested config includes `start_group` for ordered startup, and
+/// `dev_only` saying whether it is active in dev builds only (all but the
+/// embedding service are).
 #[tauri::command]
 pub async fn suggest_dev_services_for_setup(
     already_selected: Option<Vec<Value>>,
@@ -1808,36 +1809,36 @@ pub async fn suggest_dev_services_for_setup(
 
     let services = crate::dev_services::get_missing_dev_services(&workspace, &existing);
 
-    let result: Vec<Value> = services
-        .into_iter()
-        .map(|svc| {
-            serde_json::json!({
-                "id": svc.id,
-                "name": svc.name,
-                "command": svc.command,
-                "args": svc.args,
-                "cwd": svc.cwd,
-                "env": svc.env,
-                "health_port": svc.health_port,
-                "parser": svc.parser,
-                "category": svc.category,
-                "auto_start": svc.auto_start,
-                "enabled": svc.enabled,
-                "buffer_size": svc.buffer_size,
-                "start_group": svc.start_group,
-                "dev_only": svc.dev_only,
-            })
-        })
-        .collect();
+    let result: Vec<Value> = services.into_iter().map(suggestion).collect();
 
     info!("Suggested {} dev services", result.len());
     Ok(result)
 }
 
+/// A suggested service as the wizard's frontend receives it and sends it back.
+fn suggestion(svc: crate::process_capture::ProcessConfig) -> Value {
+    serde_json::json!({
+        "id": svc.id,
+        "name": svc.name,
+        "command": svc.command,
+        "args": svc.args,
+        "cwd": svc.cwd,
+        "env": svc.env,
+        "health_port": svc.health_port,
+        "parser": svc.parser,
+        "category": svc.category,
+        "auto_start": svc.auto_start,
+        "enabled": svc.enabled,
+        "buffer_size": svc.buffer_size,
+        "start_group": svc.start_group,
+        "dev_only": svc.dev_only,
+    })
+}
+
 /// Save selected dev services from the setup wizard.
 ///
-/// Saves the selected services as managed process configs with `auto_start: true`
-/// and `dev_only: true`. Services not selected are saved with `auto_start: false`.
+/// Saves each service as a managed process config, with `auto_start` set to
+/// whether the user selected it.
 #[tauri::command]
 pub fn save_dev_services_from_setup(
     services: Vec<Value>,
@@ -1850,22 +1851,28 @@ pub fn save_dev_services_from_setup(
     );
 
     for service_value in services {
-        let mut config: crate::process_capture::ProcessConfig =
-            serde_json::from_value(service_value).map_err(|e| {
-                String::from(AppError::ValidationError(format!(
-                    "Invalid process config: {}",
-                    e
-                )))
-            })?;
-
-        // Set auto_start based on whether the user selected this service
-        config.auto_start = selected_ids.contains(&config.id);
-        config.dev_only = true;
-
-        settings::save_managed_process_config(config)?;
+        settings::save_managed_process_config(config_from_setup(service_value, &selected_ids)?)?;
     }
 
     Ok(())
+}
+
+/// One wizard service as it is stored. `dev_only` stays what the service says:
+/// the embedding service is needed by production runners too, and forcing the
+/// flag kept it from ever being registered there.
+fn config_from_setup(
+    service: Value,
+    selected_ids: &[String],
+) -> Result<crate::process_capture::ProcessConfig, String> {
+    let mut config: crate::process_capture::ProcessConfig = serde_json::from_value(service)
+        .map_err(|e| {
+            String::from(AppError::ValidationError(format!(
+                "Invalid process config: {}",
+                e
+            )))
+        })?;
+    config.auto_start = selected_ids.contains(&config.id);
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -1884,6 +1891,34 @@ mod tests {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone())
         }
+    }
+
+    /// The wizard round trip: what it suggests, sent back and stored, keeps each
+    /// service's own `dev_only`.
+    #[test]
+    fn the_wizard_stores_each_services_own_dev_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let web = tmp.path().join("qontinui-web");
+        let bridge = tmp.path().join("qontinui-runner").join("python-bridge");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::create_dir_all(&bridge).unwrap();
+        std::fs::write(web.join("docker-compose.yml"), "services: {}\n").unwrap();
+        std::fs::write(bridge.join("embedding_server.py"), "# stub\n").unwrap();
+
+        let stored: Vec<(Option<u16>, bool, bool)> =
+            crate::dev_services::get_default_dev_services(tmp.path())
+                .into_iter()
+                .map(|svc| {
+                    let selected = [svc.id.clone()];
+                    let config = config_from_setup(suggestion(svc), &selected).unwrap();
+                    (config.health_port, config.dev_only, config.auto_start)
+                })
+                .collect();
+        assert_eq!(
+            stored,
+            [(Some(6379), true, true), (Some(8001), false, true)],
+            "Docker stays dev-only; the embedding service runs in production too"
+        );
     }
 
     #[test]
