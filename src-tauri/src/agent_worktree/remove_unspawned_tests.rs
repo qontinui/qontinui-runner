@@ -1062,3 +1062,27 @@ fn the_scaffolding_listing_sees_scaffolding_hidden_by_show_untracked_no() {
         "every .claude file was listed and deleted"
     );
 }
+
+/// A repo that ignores all of `.claude/`. What the provisioners wrote in it goes,
+/// and a hook somebody wrote keeps the tree.
+#[tokio::test]
+async fn an_ignored_claude_folder_is_judged_by_what_is_in_it() {
+    let fx = Fixture::new();
+    let id = agent();
+    let [empty, used] = ["one", "two"].map(|name| fx.allocate(&id, name));
+    std::fs::create_dir_all(fx.canonical.join(".git/info")).unwrap();
+    std::fs::write(fx.canonical.join(".git/info/exclude"), ".claude/\n").unwrap();
+    for tree in [&empty, &used] {
+        provision_scaffolding(tree);
+        std::fs::write(fx.canonical.join(".git/info/exclude"), ".claude/\n").unwrap();
+    }
+    assert!(git(&empty, PORCELAIN_ALL).contains("!! .claude/"));
+    std::fs::create_dir_all(used.join(".claude/hooks")).unwrap();
+    std::fs::write(used.join(".claude/hooks/mine.sh"), "echo\n").unwrap();
+
+    assert_eq!(delete_scaffolding(&empty), Ok(()));
+    assert_eq!(git(&empty, PORCELAIN_ALL), "");
+    let kept = KeepReason::IgnoredContent(".claude/hooks/mine.sh".to_string());
+    assert_eq!(delete_scaffolding(&used), Err(kept));
+    assert!(used.join(".claude/hooks/mine.sh").exists());
+}

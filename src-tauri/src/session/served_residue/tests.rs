@@ -718,3 +718,124 @@ fn session_added_file_in_a_builtin_skill_is_not_residue() {
     assert!(why.contains(".claude/skills/demo/new.sh"), "{why}");
     assert_eq!(j.residue, 3, "{why}");
 }
+
+/// On Windows `git` is a wrapper. The real git must not outlive its time.
+#[test]
+fn at_the_end_of_its_time_git_is_killed_with_all_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path());
+    let run = |marker: &str, bound| {
+        let alias = format!("alias.slow=!sleep 3 && touch {marker}");
+        let git = super::Git::new(Duration::from_secs(bound));
+        let answer = git.run(dir.path(), &["-c", &alias, "slow"]);
+        std::thread::sleep(Duration::from_secs(5));
+        (answer.is_some(), dir.path().join(marker).exists())
+    };
+    assert_eq!(run("one", 1), (false, false));
+    assert_eq!(run("two", 60), (true, true), "so the test can see it");
+}
+
+fn shipped(name: &str, versions: &[&str]) -> crate::fleet_agents::ShippedAgent {
+    let blobs = versions.iter();
+    let blobs = blobs.map(|text| crate::provenance::git_blob_id(text.as_bytes()));
+    let ever: Vec<String> = blobs.collect();
+    crate::fleet_agents::ShippedAgent {
+        name: name.into(),
+        now: ever.last().cloned(),
+        ever,
+    }
+}
+
+/// An outside user has no checkout, and the runner writes its definitions there
+/// all the same.
+#[test]
+fn without_a_checkout_the_binary_says_which_agents_are_its_own() {
+    let fx = Fixture::new(&[]);
+    provision_builtin(&fx.tree);
+    let refs = ServedRefs {
+        agents: vec![
+            shipped("a.md", &["old\n", "new\n"]),
+            shipped("b.md", &["b\n"]),
+        ],
+        ..no_checkout_refs()
+    };
+    let put = |name: &str, text: &str| {
+        write(&fx.tree.join(".claude/agents").join(name), text.as_bytes());
+    };
+    put("a.md", "new\n");
+    put("b.md", "b\r\n");
+    let j = judge_with(&fx.tree, &refs);
+    assert!(j.is_clean() && j.residue == 5, "{j:?}");
+    // An earlier build wrote it.
+    put("a.md", "old\n");
+    let j = judge_with(&fx.tree, &refs);
+    assert!(j.is_clean() && j.residue == 5, "{j:?}");
+
+    for (name, text) in [("a.md", "new\nand mine\n"), ("c.md", "mine\n")] {
+        put(name, text);
+        let why = judge_with(&fx.tree, &refs).uncommitted.expect(name);
+        assert!(why.contains(name), "{why}");
+        std::fs::remove_file(fx.tree.join(".claude/agents").join(name)).unwrap();
+    }
+
+    // Where definitions are tracked, somebody may have restored an old one.
+    put("kept.md", "kept\n");
+    git(&fx.tree, &["add", "-f", ".claude/agents/kept.md"]);
+    git(&fx.tree, &["commit", "-qm", "kept"]);
+    put("a.md", "new\n");
+    let j = judge_with(&fx.tree, &refs);
+    assert!(j.is_clean(), "{j:?}");
+    put("a.md", "old\n");
+    let unknown = judge_with(&fx.tree, &refs).unknown.unwrap_or_default();
+    assert!(unknown.contains("a.md"), "{unknown}");
+    std::fs::remove_file(fx.tree.join(".claude/agents/a.md")).unwrap();
+
+    // With a checkout, the overlay may have copied it from there.
+    put("reviewer.md", "---\nname: reviewer\n---\nOther.\n");
+    let refs = ServedRefs {
+        agents: refs.agents,
+        ..fx.refs.clone()
+    };
+    let j = judge_with(&fx.tree, &refs);
+    let unknown = j.unknown.unwrap_or_default();
+    assert!(unknown.contains("reviewer.md"), "{unknown}");
+}
+
+/// The skill's stamp says this very build wrote it, and what that was is known.
+#[test]
+fn an_edited_helper_of_this_build_is_uncommitted() {
+    let fx = Fixture::new(&[]);
+    provision_builtin(&fx.tree);
+    write(&fx.tree.join(".claude/skills/demo/helper.sh"), b"mine\n");
+    let why = judge_with(&fx.tree, &no_checkout_refs()).uncommitted;
+    let this_build = !crate::provenance::RUNNER_BUILD.starts_with("unstamped");
+    assert_eq!(why.is_some(), this_build, "{why:?}");
+}
+
+#[test]
+fn what_the_repository_ignores_itself_can_be_left_out() {
+    let fx = Fixture::new(&[]);
+    fx.provision();
+    write(&fx.tree.join(".claude/commands/mine.md"), b"# mine\n");
+    let judged = |ignored| {
+        let git = Git::new(Duration::from_secs(30));
+        let served = served_files(&fx.tree, &fx.refs, &git, ignored);
+        assert_eq!(served.unjudged, None);
+        served.verdicts
+    };
+    let all = judged(Ignored::Judged);
+    assert_eq!(judged(Ignored::LeftOut), all);
+    // The runner hides what it provisions, so git cannot show an edit of it.
+    let exclude = git(&fx.tree, &["rev-parse", "--git-path", "info/exclude"]);
+    write(&fx.tree.join(exclude.trim()), b".claude/\n");
+    assert_eq!(judged(Ignored::LeftOut), all);
+
+    write(&fx.tree.join(exclude.trim()), b"");
+    write(&fx.tree.join(".gitignore"), b".claude/commands/\n");
+    let rest = judged(Ignored::LeftOut);
+    assert!(!rest.is_empty() && rest.len() < all.len());
+    assert!(!rest
+        .keys()
+        .any(|path| path.starts_with(".claude/commands/")));
+    assert_eq!(judged(Ignored::Judged), all);
+}

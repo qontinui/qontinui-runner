@@ -42,7 +42,11 @@
 //!    at all — the bytes exist outside this tree, in the binary. Anything else
 //!    (different bytes, a path the binary does not provision) falls through to
 //!    the checkout rule, so a session-added or edited helper is never residue.
-//! 4. An unstamped agent def equal to qontinui-claude-config `origin/main`, its
+//!    Bytes that differ from what this very build wrote there are `U`.
+//! 4. Runner-only, first: an unstamped agent def this binary or an earlier one
+//!    wrote ([`crate::fleet_agents::shipped_agents`]) is residue. One that none
+//!    of them wrote is `U` where there is no checkout to have copied it from.
+//!    Otherwise: one equal to qontinui-claude-config `origin/main`, its
 //!    checkout's copy, or a version `origin/main` held there and replaced, is
 //!    residue; otherwise `K` (both references move).
 //! 5. `__pycache__/` bytecode: beside a residue source, residue only when it is
@@ -80,6 +84,8 @@ use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
+
+use crate::process_deadline::{run_with_deadline_detailed, DeadlineOutcome};
 
 /// The three folders the runner provisions into a session cwd.
 pub(crate) const SERVED_ROOTS: [&str; 3] = [".claude/commands", ".claude/skills", ".claude/agents"];
@@ -130,6 +136,16 @@ pub(crate) struct ServedRefs {
     /// reference checkout (every end-user box); empty means "judge against the
     /// checkouts only".
     pub builtin: Vec<crate::agent_skills::ResolvedSkill>,
+    /// The agent definitions this binary and earlier ones wrote; empty means
+    /// "judge against the checkout only".
+    pub agents: Vec<crate::fleet_agents::ShippedAgent>,
+}
+
+/// What this binary or an earlier one wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    Now,
+    Before,
 }
 
 impl ServedRefs {
@@ -140,7 +156,21 @@ impl ServedRefs {
             ccfg: workspace_root.map(|w| w.join("qontinui-claude-config")),
             runner: workspace_root.map(|w| w.join("qontinui-runner")),
             builtin: crate::fleet_skills::embedded_skills(),
+            agents: crate::fleet_agents::shipped_agents(),
         }
+    }
+
+    /// Did a runner write `bytes` as the agent definition `name`? A checkout may
+    /// have given them other line ends.
+    fn wrote_agent(&self, name: &str, bytes: &[u8]) -> Option<Wrote> {
+        let shipped = self.agents.iter().find(|agent| agent.name == name)?;
+        let folded = crate::fleet_agents::fold_crlf(bytes);
+        let blobs = [bytes, &folded[..]].map(crate::provenance::git_blob_id);
+        if blobs.iter().any(|blob| shipped.now.as_ref() == Some(blob)) {
+            return Some(Wrote::Now);
+        }
+        let before = blobs.iter().any(|blob| shipped.ever.contains(blob));
+        before.then_some(Wrote::Before)
     }
 
     /// The bytes this binary provisions at `<rest>` of builtin skill `name`.
@@ -241,7 +271,17 @@ impl Git {
             cmd.env_remove(key);
         }
         cmd.envs(set);
-        run_bounded(cmd, None, bound).ok()
+        // `git` may be a wrapper that starts the real one, so at the end of its
+        // time all that it started is killed.
+        let run = run_with_deadline_detailed(cmd, Instant::now() + bound).ok()?;
+        match run.outcome {
+            DeadlineOutcome::Completed(out) if run.truncation.is_none() => Some(GitOut {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            }),
+            _ => None,
+        }
     }
 
     /// What is left of one call's bound inside the pass deadline; `None` once
@@ -308,22 +348,18 @@ pub(crate) fn probe_env() -> (Vec<std::ffi::OsString>, Vec<(&'static str, &'stat
     (remove, set)
 }
 
-/// Run `cmd` with piped stdout/stderr (and `stdin` fed when given), each read
-/// on its own thread, killed past `bound`. `Err` when it could not start, did
-/// not finish in time, or a pipe could not be read.
+/// Run `cmd` with `stdin` fed and piped stdout/stderr, each read on its own
+/// thread, killed past `bound`. `Err` when it could not start, did not finish in
+/// time, or a pipe could not be read.
 fn run_bounded(
     mut cmd: std::process::Command,
-    stdin: Option<Vec<u8>>,
+    stdin: Vec<u8>,
     bound: Duration,
 ) -> Result<GitOut, String> {
     use std::io::Write as _;
-    cmd.stdin(if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
     let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -349,9 +385,9 @@ fn run_bounded(
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
-    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+    if let Some(mut pipe) = child.stdin.take() {
         std::thread::spawn(move || {
-            let _ = pipe.write_all(&bytes);
+            let _ = pipe.write_all(&stdin);
         });
     }
     let until = Instant::now() + bound;
@@ -968,8 +1004,24 @@ impl<'a> Classifier<'a> {
                             // binary does not provision, fall through.
                             let refs = self.refs;
                             if let Some(ours) = refs.builtin_file(name, rest) {
-                                if self.whole(rel).is_some_and(|have| have == ours) {
+                                let have = self.whole(rel);
+                                if have.as_deref() == Some(ours) {
                                     verdict.insert(rel.clone(), Verdict::Residue);
+                                    continue;
+                                }
+                                // Another build may have written other bytes.
+                                let build = &fields["runner_build"];
+                                if have.is_some()
+                                    && build == crate::provenance::RUNNER_BUILD
+                                    && !build.starts_with("unstamped")
+                                {
+                                    verdict.insert(
+                                        rel.clone(),
+                                        Verdict::Uncommitted(
+                                            "its bytes differ from what this runner wrote there"
+                                                .into(),
+                                        ),
+                                    );
                                     continue;
                                 }
                             }
@@ -1077,6 +1129,37 @@ impl<'a> Classifier<'a> {
             }
         }
 
+        // The runner knows by itself what it wrote. Where a checkout could be the
+        // source of the rest, the checkout decides about it.
+        let checkout = self.refs.ccfg.as_deref().is_some_and(Path::is_dir);
+        let mut left = Vec::new();
+        for rel in agents {
+            let bytes = self.whole(&rel);
+            let name = rel.rsplit('/').next().unwrap_or_default();
+            let refs = self.refs;
+            let wrote = bytes.as_ref().and_then(|b| refs.wrote_agent(name, b));
+            // A tree that tracks definitions itself may hold an older version
+            // that somebody restored.
+            let ours = match wrote {
+                Some(Wrote::Now) => true,
+                Some(Wrote::Before) => self.tracks_agents() == Some(false),
+                None => false,
+            };
+            if ours {
+                verdict.insert(rel, Verdict::Residue);
+            } else if checkout || refs.agents.is_empty() || wrote.is_some() || bytes.is_none() {
+                left.push(rel);
+            } else {
+                verdict.insert(
+                    rel,
+                    Verdict::Uncommitted(
+                        "no runner up to this one wrote it, and there is no checkout it could be a copy of"
+                            .into(),
+                    ),
+                );
+            }
+        }
+        let agents = left;
         if !agents.is_empty() {
             let ccfg = self.refs.ccfg.clone();
             let main_tree = ccfg
@@ -1203,17 +1286,13 @@ impl<'a> Classifier<'a> {
                         format!("{RUNNER_AGENTS}/{file}"),
                     )
                 } else {
-                    let mut parts = rel.splitn(4, '/');
-                    let (_, _, name, rest) = (
-                        parts.next(),
-                        parts.next(),
-                        parts.next().unwrap_or(""),
-                        parts.next().unwrap_or(""),
-                    );
+                    // Asked once for all skills: git reads the whole history for
+                    // one of them, too, which takes seconds.
+                    let file = rel.splitn(3, '/').nth(2).unwrap_or("");
                     (
-                        format!("{CCFG_SKILLS}/{name}"),
-                        format!("{RUNNER_SKILLS}/{name}"),
-                        format!("{RUNNER_SKILLS}/{name}/{rest}"),
+                        CCFG_SKILLS.to_string(),
+                        RUNNER_SKILLS.to_string(),
+                        format!("{RUNNER_SKILLS}/{file}"),
                     )
                 };
             let ccfg = self.refs.ccfg.clone();
@@ -1371,7 +1450,7 @@ fn run_pyc_checks(
         };
         let mut cmd = crate::process_helpers::no_window(interpreter);
         cmd.arg("-I").arg("-c").arg(PYC_CHECK);
-        let out = match run_bounded(cmd, Some(request.clone().into_bytes()), bound) {
+        let out = match run_bounded(cmd, request.clone().into_bytes(), bound) {
             Ok(out) => out,
             // Only a failure to START tries the next interpreter: one that
             // started and ran out of time has spent the bound, and a second
@@ -1444,15 +1523,52 @@ pub(crate) struct ServedFiles {
     pub unjudged: Option<String>,
 }
 
+/// What to do with files that the repository's own rules ignore (`.gitignore`, or
+/// the user's excludes file). Those in `info/exclude` do not count: the runner
+/// writes there what it provisions, so git would hide an edit of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ignored {
+    Judged,
+    LeftOut,
+}
+
+/// Those of `paths` that the repository's own rules ignore. One that git does not
+/// answer for is not among them.
+fn ignored_by_the_repository(root: &Path, git: &Git, paths: &[String]) -> HashSet<String> {
+    let mut ignored = HashSet::new();
+    for some in paths.chunks(100) {
+        let mut args = vec!["-c", "core.quotePath=false", "check-ignore", "-v", "--"];
+        args.extend(some.iter().map(String::as_str));
+        // `<file>:<line>:<pattern>`, a tab, and the path.
+        let said = git.run(root, &args).map(|out| out.stdout);
+        let said = String::from_utf8_lossy(&said.unwrap_or_default()).into_owned();
+        for line in said.lines() {
+            let Some((rule, path)) = line.rsplit_once('\t') else {
+                continue;
+            };
+            let taken_back = rule.rsplit(':').next().is_some_and(|p| p.starts_with('!'));
+            if !rule.contains("info/exclude:") && !taken_back {
+                ignored.insert(path.to_string());
+            }
+        }
+    }
+    ignored
+}
+
 /// Judge every untracked file under the served roots of the tree at `root`.
-pub(crate) fn served_files(root: &Path, refs: &ServedRefs, git: &Git) -> ServedFiles {
+pub(crate) fn served_files(
+    root: &Path,
+    refs: &ServedRefs,
+    git: &Git,
+    ignored: Ignored,
+) -> ServedFiles {
     let mut served = ServedFiles::default();
     if !std::fs::symlink_metadata(root.join(".claude")).is_ok_and(|m| m.is_dir()) {
         return served;
     }
     let mut args = vec!["ls-files", "--others", "-z", "--"];
     args.extend(SERVED_ROOTS);
-    let cands = match git.run(root, &args) {
+    let mut cands = match git.run(root, &args) {
         Some(o) if o.ok() && o.stderr.is_empty() => split_z(&o.stdout),
         Some(o) => {
             let why = if o.ok() {
@@ -1470,6 +1586,10 @@ pub(crate) fn served_files(root: &Path, refs: &ServedRefs, git: &Git) -> ServedF
             return served;
         }
     };
+    if ignored == Ignored::LeftOut {
+        let left_out = ignored_by_the_repository(root, git, &cands);
+        cands.retain(|path| !left_out.contains(path));
+    }
     if cands.is_empty() {
         return served;
     }
@@ -1574,7 +1694,7 @@ pub(crate) fn judge_changes(
                 }
             }
         }
-        let served = served_files(root, refs, git);
+        let served = served_files(root, refs, git, Ignored::Judged);
         for (rel, verdict) in &served.verdicts {
             match verdict {
                 Verdict::Residue => n_r += 1,

@@ -7578,13 +7578,20 @@ mod tests {",
 
         // Exactly what provisioning an agent worktree leaves behind.
         std::fs::create_dir_all(path.join(".claude").join("agents")).unwrap();
-        std::fs::write(path.join(".claude").join("agents").join("r.md"), b"x").unwrap();
+        let (agent, text) = crate::fleet_agents::bundled_texts().remove(0);
+        std::fs::write(path.join(".claude/agents").join(agent), text).unwrap();
         std::fs::write(path.join(".coord-mcp-status"), b"UNREACHABLE").unwrap();
         std::fs::write(path.join(".mcp.json"), b"{}").unwrap();
         assert!(
             !capture_worktree("qontinui-runner", path).is_dirty,
             "runner-written scaffolding alone must NOT read as dirty"
         );
+
+        // A definition somebody wrote there does.
+        let own = path.join(".claude/agents/mine.md");
+        std::fs::write(&own, b"x").unwrap();
+        assert!(capture_worktree("qontinui-runner", path).is_dirty);
+        std::fs::remove_file(own).unwrap();
 
         // A tracked modification still does.
         std::fs::write(path.join("a.txt"), b"edited").unwrap();

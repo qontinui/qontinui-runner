@@ -82,6 +82,7 @@ fn served(git: &Git, workspace: Option<&Path>) -> ServedFiles {
         &git.tree.path,
         &ServedRefs::under(workspace),
         &git_of_the_rule,
+        served_residue::Ignored::Judged,
     )
 }
 
