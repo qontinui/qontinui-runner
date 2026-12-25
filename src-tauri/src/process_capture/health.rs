@@ -1101,7 +1101,14 @@ pub async fn kill_port_process(port: u16) -> bool {
 
 #[cfg(not(windows))]
 pub async fn kill_port_process(port: u16) -> bool {
-    for pid in port_listeners(port) {
+    kill_port_listener(port, TABLE_READ_TIMEOUT)
+}
+
+/// Kills the first other process listening on `port`; `lookup` bounds the
+/// search for it.
+#[cfg(not(windows))]
+fn kill_port_listener(port: u16, lookup: Duration) -> bool {
+    for pid in port_listeners(port, lookup) {
         if pid > 0 && pid != std::process::id() {
             let mut kill_cmd = crate::process_helpers::no_window("kill");
             kill_cmd.args(["-9", &pid.to_string()]);
@@ -1118,14 +1125,14 @@ pub async fn kill_port_process(port: u16) -> bool {
 /// The processes listening on `port`. A bare `lsof -i :<port>` also lists the
 /// port's clients, and this runner is a client of the services it manages.
 #[cfg(not(windows))]
-fn port_listeners(port: u16) -> Vec<u32> {
+fn port_listeners(port: u16, lookup: Duration) -> Vec<u32> {
     let mut lsof_cmd = crate::process_helpers::no_window("lsof");
     lsof_cmd.args(["-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]);
     // `run_probe_quiet`: same as the probe above — `lsof` exits 1 when nothing
     // listens on the port, i.e. when there is nothing to kill.
     let ProbeOutcome::Captured(raw) = run_probe_quiet(
         lsof_cmd,
-        TABLE_READ_TIMEOUT,
+        lookup,
         "process_capture::health: kill_port_process lsof",
     ) else {
         return Vec::new();
@@ -1160,40 +1167,80 @@ mod port_owner_tests {
         // Either outcome is acceptable — the function must not panic.
     }
 
+    /// `lsof` reads every process on the machine, which on a loaded one takes
+    /// longer than the runner waits for it. These tests are about whom it names.
+    #[cfg(unix)]
+    const LOOKUP: Duration = Duration::from_secs(300);
+
+    /// Without `lsof` nothing is ever killed, so there is nothing to prove.
+    #[cfg(unix)]
+    fn has_lsof() -> bool {
+        let mut version = crate::process_helpers::no_window("lsof");
+        version.arg("-v");
+        let found = matches!(
+            run_probe_quiet(version, LOOKUP, "test: lsof -v"),
+            ProbeOutcome::Captured(_)
+        );
+        if !found {
+            eprintln!("skipped: no lsof on this machine");
+        }
+        found
+    }
+
+    /// The child holds the listening socket as its stdin, and is its only owner.
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_ports_owner_ends_the_process_that_listens() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut owner = crate::process_helpers::no_window("sleep")
+            .arg("900")
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                listener,
+            )))
+            .spawn()
+            .unwrap();
+        if has_lsof() {
+            assert!(kill_port_listener(port, LOOKUP));
+            let status = owner.wait().unwrap();
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(9),
+                "{status}"
+            );
+        } else {
+            owner.kill().unwrap();
+            owner.wait().unwrap();
+        }
+    }
+
     /// Killing a port's owner spares this process and the port's clients. The
     /// client is a child, so a kill that picked it would end the child.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn kill_port_process_spares_this_process_and_the_ports_clients() {
+    #[test]
+    fn killing_a_ports_owner_spares_this_process_and_the_ports_clients() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut client = crate::process_helpers::no_window("bash")
             .args([
                 "-c",
-                &format!("exec 3<>/dev/tcp/127.0.0.1/{port}; read -t 30 -u 3"),
+                &format!("exec 3<>/dev/tcp/127.0.0.1/{port}; read -t 900 -u 3"),
             ])
             .spawn()
             .unwrap();
         let _connected = listener.accept().unwrap();
 
-        // Without `lsof` nothing is ever killed, so there is nothing to prove.
-        let mut version = crate::process_helpers::no_window("lsof");
-        version.arg("-v");
-        if !matches!(
-            run_probe_quiet(version, TABLE_READ_TIMEOUT, "test: lsof -v"),
-            ProbeOutcome::Captured(_)
-        ) {
-            eprintln!("skipped: no lsof on this machine");
+        if !has_lsof() {
             client.kill().unwrap();
             client.wait().unwrap();
             return;
         }
         assert_eq!(
-            port_listeners(port),
+            port_listeners(port, LOOKUP),
             [std::process::id()],
             "the listener, and not its client"
         );
-        assert!(!kill_port_process(port).await);
+        assert!(!kill_port_listener(port, LOOKUP));
         assert!(
             client.try_wait().unwrap().is_none(),
             "the client was killed"

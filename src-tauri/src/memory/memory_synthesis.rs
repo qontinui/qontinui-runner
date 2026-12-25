@@ -2366,6 +2366,24 @@ mod tests {
             );
         }
 
+        /// The production poller reads this device's own pairing file.
+        #[test]
+        fn the_production_poller_serves_every_paired_tenant() {
+            let ambient = crate::test_env::isolated_ambient();
+            let binding = |t: Uuid| json!({ "tenant_id": t, "user_id": "u" });
+            std::fs::write(
+                ambient.dir().join("paired_user.json"),
+                json!({
+                    "user_id": "u",
+                    "default_tenant_id": TENANT_B,
+                    "bindings": [binding(TENANT_A), binding(TENANT_B)],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!((MemoryJobPoller::new().tenants)(), [TENANT_B, TENANT_A]);
+        }
+
         /// `/health` has a line per bound tenant, and its top level does not call
         /// the tick idle while one of them failed.
         #[tokio::test(flavor = "multi_thread")]
@@ -2466,6 +2484,8 @@ mod tests {
         async fn an_embedder_that_dies_mid_tick_ends_it_for_every_tenant() {
             for batch in [
                 vec![embed_job("a1", &["x"]), embed_job("a2", &["x"])],
+                // One failure ends the tick when the embedder fails a recheck.
+                vec![embed_job("a1", &["x"])],
                 // The LLM answers, and then there is no vector to post with it.
                 vec![synth_job("a1", &["x"]), synth_job("a2", &["x"])],
             ] {
