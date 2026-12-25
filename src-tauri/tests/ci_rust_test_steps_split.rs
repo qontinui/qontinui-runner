@@ -1719,10 +1719,11 @@ fn the_always_cleanups_act_only_on_what_this_job_set_up() {
 fn the_self_hosted_steps_are_split_by_operating_system() {
     let doc = ci_workflow();
     let test_steps = job_steps(&doc, "test");
-    for name in [
-        "Self-hosted: clear the previous job's sibling checkouts and give the job its own HOME",
-        "Self-hosted: system packages, compile caps and the persistent target",
-    ] {
+    const JOB_HOME: &str =
+        "Self-hosted: clear the previous job's sibling checkouts and give the job its own HOME";
+    const PYYAML: &str = "Self-hosted: PyYAML for the job's own HOME";
+    const PACKAGES: &str = "Self-hosted: system packages, compile caps and the persistent target";
+    for name in [JOB_HOME, PYYAML, PACKAGES] {
         let cond = find_step(&test_steps, name)
             .get("if")
             .and_then(|v| v.as_str())
@@ -1732,6 +1733,13 @@ fn the_self_hosted_steps_are_split_by_operating_system() {
             "`{name}` is linux bash and must be gated to exactly self-hosted LINUX"
         );
     }
+    // Moving HOME hides a PyYAML in the account's user site, so it is
+    // provisioned after the move and before the check that requires it.
+    assert!(
+        position(&test_steps, JOB_HOME) < position(&test_steps, PYYAML)
+            && position(&test_steps, PYYAML) < position(&test_steps, PACKAGES),
+        "`{PYYAML}` must sit between `{JOB_HOME}` and `{PACKAGES}`"
+    );
     const PREP: &str =
         "Self-hosted Windows: sibling cleanup, host preflight, compile caps and the persistent target";
     for job in ["test-windows", "clippy-windows", "holder-crates"] {
