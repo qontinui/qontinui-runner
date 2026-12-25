@@ -1043,8 +1043,8 @@ fn pid_reads_its_terminal(
 /// `pid` uses another console than the pane's: `Start-Process claude` leaves
 /// the shell prompt showing and gives `claude` a console window of its own.
 /// E-PT1 on Windows saw a message typed into the shell that way. A `claude`
-/// that shares the pane's console with a waiting shell is not told apart here;
-/// [`launch_is_measured`] keeps the shells that do that out.
+/// that shares the pane's console with a shell at its prompt is not told apart
+/// here; [`shell_waits_for_claude`] does that.
 #[cfg(windows)]
 fn pid_reads_its_terminal(
     pid: u32,
@@ -1124,24 +1124,38 @@ fn shares_the_pane_console(
     })
 }
 
-/// Was `pid` launched the way E-PT1 measured on Windows: as the pane's own
-/// process, or typed into PowerShell (through Claude Code's own launcher
-/// processes)? Git Bash and `cmd` can leave a `claude` drawing in the pane while
-/// they read the same console (`claude &`, `start /b claude`), and no cell
-/// measured where a paste goes then.
-fn launch_is_measured(
+/// On Windows: is `pid` the program the pane's console belongs to right now?
+/// Two launches are measured (E-PT1): `claude` as the pane's own process, and
+/// `claude` typed at the prompt of the pane's PowerShell (through Claude Code's
+/// own launcher processes).
+///
+/// `Start-Process -NoNewWindow claude` gives the second one's process tree and
+/// draws the same input box, but PowerShell is back at its prompt and reads the
+/// same console: E-PT1 saw a paste split between the two. Only the shell can
+/// tell them apart, so it must say by its own marks that it is waiting for a
+/// command. A shell that marks nothing, a nested one, Git Bash and `cmd` say
+/// nothing about that, and stay unmeasured.
+fn shell_waits_for_claude(
     pid: u32,
     root: u32,
     snapshot: &crate::process_capture::process_tree::ProcessSnapshot,
-) -> bool {
+    shell: ShellCommand,
+) -> Result<(), GateMiss> {
     use crate::process_capture::process_tree::image_stem;
-    path_to_root(pid, root, snapshot).is_some_and(|path| {
-        path.iter().all(|p| {
-            snapshot.names.get(p).is_some_and(|name| {
-                matches!(image_stem(name).as_str(), "claude" | "powershell" | "pwsh")
-            })
-        })
-    })
+    let path = path_to_root(pid, root, snapshot).ok_or(GateMiss::PlatformUnmeasured)?;
+    let mut images = path
+        .iter()
+        .rev()
+        .map(|p| snapshot.names.get(p).map(|name| image_stem(name)));
+    let pane = images.next().flatten();
+    if !images.all(|image| image.as_deref() == Some("claude")) {
+        return Err(GateMiss::PlatformUnmeasured);
+    }
+    match (pane.as_deref(), shell) {
+        (Some("claude"), _) | (Some("powershell" | "pwsh"), ShellCommand::Running) => Ok(()),
+        (Some("powershell" | "pwsh"), ShellCommand::AtPrompt) => Err(GateMiss::ClaudeNotLive),
+        _ => Err(GateMiss::PlatformUnmeasured),
+    }
 }
 
 /// Parse a `/proc/<pid>/stat` line: `true` when the state is not stopped
@@ -1186,7 +1200,8 @@ enum GateMiss {
     /// The manager holds no terminal under that id: the target is not live.
     Gone,
     /// This kind of pane has no passing E-PT1 cell on this platform
-    /// ([`paste_arm_measured`]): a paste is not measured safe here, so the
+    /// ([`paste_arm_measured`], [`shell_waits_for_claude`]): a paste is not
+    /// measured safe here, so the
     /// message stays pending and surfaced. Counted as `pty_never_idle`.
     PlatformUnmeasured,
     /// Funnel: the composer holds text nobody submitted (an operator's draft,
@@ -1256,8 +1271,9 @@ impl GateMiss {
             GateMiss::NoManager => "TerminalManager unavailable",
             GateMiss::Gone => "terminal gone from TerminalManager",
             GateMiss::PlatformUnmeasured => {
-                "the paste arm is DISABLED on Windows for a pane this runner does not host itself \
-                 (no passing E-PT1 cell); the message waits for a pull"
+                "the paste arm is DISABLED on Windows for this pane: E-PT1 passed only for a claude \
+                 that this runner hosts itself, as the pane's own process or typed into its \
+                 PowerShell; the message waits for a pull"
             }
             GateMiss::DraftInComposer => "funnel: the composer holds an unsubmitted draft",
             GateMiss::DraftUnknown => "funnel: whether the composer holds a draft is unknown",
@@ -1410,6 +1426,7 @@ fn funnel_admits(draft: DraftRead) -> Result<(), GateMiss> {
 
 use crate::terminal::daemon_pane_io::HolderState;
 use crate::terminal::graceful_exit::RegistryRecord;
+use crate::terminal::grid::ShellCommand;
 
 /// Registry conjunct: exactly `idle` admits. Never through
 /// `claude_activity::classify_from_record`, which folds `waiting` into `Idle`.
@@ -1650,7 +1667,9 @@ async fn paste_gate(
     let Some(&top) = pane.subtree_claude.first() else {
         return Err(GateMiss::ClaudeNotLive);
     };
-    platform_admits(!cfg!(windows) || launch_is_measured(top.pid, root, look.snapshot()))?;
+    if cfg!(windows) {
+        shell_waits_for_claude(top.pid, root, look.snapshot(), term.shell_command())?;
+    }
 
     // The file reads. The transcript is keyed on the session the live
     // process's own record names, and only when that is the target.
@@ -1699,10 +1718,12 @@ async fn paste_gate(
     Ok(term)
 }
 
-/// The gate's last look again, directly before the paste: nothing typed, and an
-/// empty input box. No await may stand between this and the write.
+/// The gate's last look again, directly before the paste: nothing typed, an
+/// empty input box, and (on Windows) a shell that has not come back to its
+/// prompt. No await may stand between this and the write.
 fn still_ready(term: &crate::terminal::session::TerminalSession) -> bool {
     funnel_admits(DraftRead::of(&term.draft_state())).is_ok()
+        && !(cfg!(windows) && term.shell_command() == ShellCommand::AtPrompt)
         && typed_prompt_ready(&term.grid_screen()).is_ok()
 }
 
@@ -5034,22 +5055,49 @@ mod tests {
             assert!(!pid_reads_its_terminal(30, 10, &table(&detached)));
         }
 
-        // Only the two launches E-PT1 ran are measured.
-        assert!(launch_is_measured(30, 10, &table(&typed)));
-        assert!(launch_is_measured(10, 10, &table(&spawned)));
-        for shell in ["bash.exe", "cmd.exe", "wsl.exe"] {
-            let mut other = typed;
-            other[0].2 = shell;
-            assert!(!launch_is_measured(30, 10, &table(&other)), "{shell}");
-            // A shell between the pane's PowerShell and the `claude`.
+        // Only the two launches E-PT1 ran are measured, and the typed one only
+        // while the shell itself says it waits.
+        use ShellCommand::{AtPrompt, Running, Unknown};
+        let waits = |rows: &[(u32, u32, &str)], pid, shell| {
+            shell_waits_for_claude(pid, 10, &table(rows), shell)
+        };
+        for (rows, pid, shell, want) in [
+            (&typed[..], 30, Running, Ok(())),
+            // `Start-Process -NoNewWindow claude`: the same tree.
+            (&typed, 30, AtPrompt, Err(GateMiss::ClaudeNotLive)),
+            (&typed, 30, Unknown, Err(GateMiss::PlatformUnmeasured)),
+            // No shell, so no marks.
+            (&spawned, 10, Unknown, Ok(())),
+        ] {
+            assert_eq!(waits(rows, pid, shell), want, "{pid} {shell:?}");
+        }
+        for shell in ["bash.exe", "cmd.exe", "wsl.exe", "powershell.exe"] {
+            // A shell between the pane's PowerShell and the `claude`: the marks
+            // are the outer one's.
             let between = [
                 (10, 1, "powershell.exe"),
                 (15, 10, shell),
                 (30, 15, "claude.exe"),
             ];
-            assert!(!launch_is_measured(30, 10, &table(&between)), "{shell}");
+            assert_eq!(
+                waits(&between, 30, Running),
+                Err(GateMiss::PlatformUnmeasured),
+                "{shell} between"
+            );
+            if shell != "powershell.exe" {
+                let mut other = typed;
+                other[0].2 = shell;
+                assert_eq!(
+                    waits(&other, 30, Running),
+                    Err(GateMiss::PlatformUnmeasured),
+                    "{shell}"
+                );
+            }
         }
-        assert!(!launch_is_measured(30, 99, &table(&typed)));
+        assert_eq!(
+            shell_waits_for_claude(30, 99, &table(&typed), Running),
+            Err(GateMiss::PlatformUnmeasured)
+        );
     }
 
     #[test]
@@ -5471,10 +5519,19 @@ mod tests {
         for call in [
             "paste_arm_measured(cfg!(windows), term.holder_state())",
             "pid_reads_its_terminal(pid, root, look.snapshot())",
-            "platform_admits(!cfg!(windows) || launch_is_measured(top.pid, root, look.snapshot()))",
+            "if cfg!(windows) { shell_waits_for_claude(top.pid, root, look.snapshot(), term.shell_command())?; }",
         ] {
             assert_eq!(gate.matches(call).count(), 1, "{call}");
         }
+        let last = src
+            .split_once("fn still_ready(")
+            .and_then(|(_, rest)| rest.split_once("}"))
+            .map_or(src, |(last, _)| last);
+        assert_eq!(
+            last.matches("term.shell_command() == ShellCommand::AtPrompt")
+                .count(),
+            1
+        );
     }
 
     /// The activity conjunct over a scripted table: a shell child is work, no

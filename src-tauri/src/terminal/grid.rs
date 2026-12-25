@@ -136,6 +136,25 @@ pub struct Grid {
     /// thread's one before/after check covers both. See
     /// [`OSC_SESSION_START_TAG`].
     session_start_sideband: Option<String>,
+    /// What the pane's shell last said with its OSC 633 marks.
+    shell_command: ShellCommand,
+    /// `P;CommandMarks=1` was read and its prompt (`A`) has not come yet.
+    shell_marks_announced: bool,
+}
+
+/// What a pane's shell says about itself with the OSC 633 marks of the runner's
+/// shell integration: is it waiting for the command it was given, or reading the
+/// console at its own prompt?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellCommand {
+    /// No prompt that promises a mark for every command was seen: the pane runs
+    /// no such shell, or its integration is off.
+    #[default]
+    Unknown,
+    /// The shell drew its prompt (`A`) and has started no command since.
+    AtPrompt,
+    /// The shell started a typed command (`C`) and has not come back.
+    Running,
 }
 
 // ---- OSC 9999 agent-status sideband --------------------------------------
@@ -239,6 +258,8 @@ impl Grid {
             agent_status_sideband: None,
             agent_status_sideband_seq: 0,
             session_start_sideband: None,
+            shell_command: ShellCommand::Unknown,
+            shell_marks_announced: false,
         }
     }
 
@@ -324,6 +345,31 @@ impl Grid {
     /// whether the pane happened to be scrolled into view.
     pub fn bracketed_paste(&self) -> bool {
         self.bracketed_paste
+    }
+
+    /// Is the pane's shell waiting for a command, by its own marks?
+    pub fn shell_command(&self) -> ShellCommand {
+        self.shell_command
+    }
+
+    /// One OSC 633 payload. Only a prompt that announced its marks says
+    /// anything: without the promise, a prompt is no sign that a later command
+    /// start would have been marked.
+    fn accept_shell_mark(&mut self, parts: &[&[u8]]) {
+        match parts {
+            [b"P", b"CommandMarks=1"] => self.shell_marks_announced = true,
+            [b"A", ..] => {
+                self.shell_command = if std::mem::take(&mut self.shell_marks_announced) {
+                    ShellCommand::AtPrompt
+                } else {
+                    ShellCommand::Unknown
+                };
+            }
+            [b"C", ..] if self.shell_command == ShellCommand::AtPrompt => {
+                self.shell_command = ShellCommand::Running;
+            }
+            _ => {}
+        }
     }
 
     /// Monotonic counter of ACCEPTED OSC 9999 sideband payloads. Read either
@@ -1324,6 +1370,8 @@ impl<'a> Perform for GridPerformer<'a> {
             }
         } else if kind == OSC_AGENT_STATUS {
             self.grid.accept_agent_status_sideband(&params[1..]);
+        } else if kind == b"633" {
+            self.grid.accept_shell_mark(&params[1..]);
         }
     }
 
@@ -1774,6 +1822,32 @@ mod tests {
         let mut grid = Grid::new(80, 24);
         feed(&mut grid, b"\x1b]0;Hello Title\x07");
         assert_eq!(grid.title(), Some("Hello Title"));
+    }
+
+    // ---- OSC 633 shell marks ---------------------------------------------
+
+    #[test]
+    fn a_shell_is_waiting_only_between_its_command_mark_and_its_next_prompt() {
+        let prompt = b"\x1b]633;D;0\x07\x1b]633;P;Cwd=C:\\x\x07\x1b]633;P;CommandMarks=1\x07\
+              \x1b]633;A\x07PS> \x1b]633;B\x07";
+        let mut grid = Grid::new(80, 24);
+        assert_eq!(grid.shell_command(), ShellCommand::Unknown);
+        // A command mark with no prompt before it proves nothing.
+        feed(&mut grid, b"\x1b]633;C\x07");
+        assert_eq!(grid.shell_command(), ShellCommand::Unknown);
+        feed(&mut grid, prompt);
+        assert_eq!(grid.shell_command(), ShellCommand::AtPrompt);
+        feed(&mut grid, b"\x1b]633;E;claude\x07\x1b]633;C\x1b\\");
+        assert_eq!(grid.shell_command(), ShellCommand::Running);
+        // Output, a title and a screen switch say nothing about the shell.
+        feed(&mut grid, b"\x1b]0;Claude Code\x07\x1b[?1049h\x1b[2Jhi");
+        assert_eq!(grid.shell_command(), ShellCommand::Running);
+        // `Start-Process -NoNewWindow claude`: the prompt is back.
+        feed(&mut grid, prompt);
+        assert_eq!(grid.shell_command(), ShellCommand::AtPrompt);
+        // A prompt that no longer promises marks: its commands are unmarked.
+        feed(&mut grid, b"\x1b]633;C\x07\x1b]633;A\x07PS> \x1b]633;C\x07");
+        assert_eq!(grid.shell_command(), ShellCommand::Unknown);
     }
 
     // ---- OSC 9999 agent-status sideband ----------------------------------

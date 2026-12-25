@@ -5597,6 +5597,13 @@ impl TerminalSession {
         }
     }
 
+    /// Is this pane's shell waiting for a command, by its own OSC 633 marks?
+    pub fn shell_command(&self) -> crate::terminal::grid::ShellCommand {
+        let grid = self.grid();
+        let guard = grid.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shell_command()
+    }
+
     /// Debounced idle gate: the grid looks idle
     /// ([`qontinui_runner_lib::looping_agent::idle::snapshot_looks_idle`]), and
     /// after `debounce` it still looks idle AND renders identical text — nothing
