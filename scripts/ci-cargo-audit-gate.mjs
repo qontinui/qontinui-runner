@@ -16,7 +16,8 @@
  *       because RustSec's `date` is NOT its publication time: advisories are
  *       published days to weeks after their `date` (in 5 of 13 advisory
  *       episodes over 90 days, the oldest failing advisory's `date` was
- *       already 7+ days old at its first red, plan Phase 1), so a clock on
+ *       already 7+ days old at its first red: the plan's Phase 1 baseline,
+ *       r3_audit_baseline.md in qontinui-dev-notes@7aff31eb), so a clock on
  *       `date` alone would red those runs at once. The commit time is read
  *       from the git history of the DB the HEAD run fetched (the explicit
  *       --db; the gate checks itself whether that clone is shallow). When that
