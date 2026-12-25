@@ -45,6 +45,8 @@ import {
 import { refreshLiveClaudeSessions, useLiveClaudeSessions } from "./useLiveClaudeSessions";
 import { refreshExternalClaudeScan, useExternalClaudeScan } from "./useExternalClaudeScan";
 import { finishedMarker, rowLastActivityAt, type SessionFacts } from "./sessionFacts";
+import { closingList } from "./closing/closingStore";
+import { useReadState } from "./closing/readStore";
 import { useSessionUnseen, type UnseenRow } from "./useSessionUnseen";
 import { focusedSessionKey, type UnseenVerdict } from "./sessionUnseen";
 import { useSessionFacts, useSessionInfoList, type SessionFactsRowInput } from "./useSessionFacts";
@@ -1093,7 +1095,13 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
       }),
     [allSessions, sessionKeyOf, claudeIdOf, pageId, unseenVerdictOf],
   );
-  const { facts: factsById } = useSessionFacts({ rows: factsRows, org, info: sessionInfo });
+  const closing = useReadState(closingList);
+  const { facts: factsById } = useSessionFacts({
+    rows: factsRows,
+    org,
+    info: sessionInfo,
+    closing,
+  });
   const liveFacts = useMemo(
     () => allSessions.map((s) => factsById.get(s.sessionId)).filter((f): f is SessionFacts => !!f),
     [allSessions, factsById],

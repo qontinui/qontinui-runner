@@ -338,13 +338,14 @@ describe("the control table", () => {
         .map(([n]) => n)
         .sort(),
     ).toEqual([
-      // Each opens, or confirms, the D7 close: the bulk bar's Close and the
-      // Ready-to-close Review open the same confirmation the menu's Close does.
+      // Each opens, or confirms, the D7 close, or asks the runner to close a
+      // finished tab. "Close anyway" is not one: it only opens its question.
       "bulkClose",
       "closeConfirm",
+      "finishedOpenClose",
+      "finishedOpenCloseConfirm",
       "forceCloseConfirm",
       "groupMenuCloseGroup",
-      "readyToCloseReview",
       "sessionMenuClose",
     ]);
   });

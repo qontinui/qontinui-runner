@@ -103,6 +103,7 @@ import { RemoteRestoreBanner } from "./RemoteRestoreBanner";
 import { useZoneActions } from "./useZoneActions";
 import { personActsNow, personBehind, type SpawnSource } from "./spawnSource";
 import { useTerminalInFront } from "./terminalInFront";
+import { useGoToPane } from "./useGoToPane";
 import { writeWhenReady as writeWhenReadyHelper } from "./writeWhenReady";
 import { setTerminalSessions, type TerminalSessionEntry } from "@/lib/terminal-sessions-registry";
 import { UIBridgeComponentScope } from "@qontinui/ui-bridge";
@@ -133,6 +134,9 @@ import { WaitingLockBanner } from "./WaitingLockBanner";
 import { DeconflictAdvisoryBanner } from "./DeconflictAdvisoryBanner";
 import { CoordWarningBanner } from "./CoordWarningBanner";
 import { SessionCountBanner } from "./SessionCountBanner";
+import { closingList } from "./closing/closingStore";
+import { FinishedOpenDialog } from "./closing/FinishedOpenDialog";
+import { useReadWhileSeen } from "./closing/readStore";
 import { loadPerfCaps } from "@/lib/perfCaps";
 import { ProjectFolderChip } from "./ProjectFolderChip";
 import { useApplyZoneProfile } from "./useApplyZoneProfile";
@@ -141,6 +145,9 @@ import { useHotField } from "./useTerminalHotStore";
 import { memberOf } from "./useSessionOrg";
 
 const logger = createLogger("TerminalPage");
+
+/** What this page reads again and again while somebody can see it. */
+const READ_WHILE_SEEN = [closingList];
 
 /**
  * `paramSchema`s hoisted so the REGISTRATION and its guarded HANDLER read the
@@ -259,6 +266,7 @@ function TerminalPageInner({
   const { showCard } = useResultCard();
 
   useTerminalInFront();
+  useReadWhileSeen(pageRootRef, READ_WHILE_SEEN);
 
   // Per-page / per-terminal window detach actions (pop-out-page UI Bridge action).
   const { popOutPage } = useTerminalWindowActions();
@@ -773,6 +781,7 @@ function TerminalPageInner({
   // the contention toast, matching its visual language.
   const [dismissedBanners, setDismissedBanners] = useState<Set<string>>(new Set());
   const [showDocFinder, setShowDocFinder] = useState(false);
+  const [showFinishedOpen, setShowFinishedOpen] = useState(false);
   // Prompt-library modal (`/prompt`). `promptFocusSlug` preselects one
   // prompt when a dynamic `/<slug>` command with parameters opens it.
   const [showPrompt, setShowPrompt] = useState(false);
@@ -1066,6 +1075,7 @@ function TerminalPageInner({
     [tabs, zoneLayout.assignments, stateTracking.sessionStates],
   );
 
+  const goToPane = useGoToPane();
   const transitionEffects = useTransitionEffects();
   const { handleRestartInZone } = transitionEffects;
 
@@ -1809,6 +1819,7 @@ function TerminalPageInner({
                 }
                 view={sessionPanelView}
                 onViewChange={setSessionPanelView}
+                onShowFinishedOpen={() => setShowFinishedOpen(true)}
               />
             )}
 
@@ -2028,6 +2039,21 @@ function TerminalPageInner({
             click gate when a Resume names a conversation a live process holds,
             or when liveness could not be read. */}
           <ResumeGateHost />
+
+          {showFinishedOpen && (
+            <FinishedOpenDialog
+              pages={pages ?? []}
+              onGoToTab={({ terminalId, page, name }) => {
+                if (goToPane({ terminalId, pageId: page }) === "not-found") {
+                  workflowGen.setNotification({
+                    message: `“${name}” is on a page that this window does not show.`,
+                    type: "error",
+                  });
+                }
+              }}
+              onDismiss={() => setShowFinishedOpen(false)}
+            />
+          )}
 
           <TerminalOverlays onSortZones={handleSortZones} onExport={handleExportOutput} />
 

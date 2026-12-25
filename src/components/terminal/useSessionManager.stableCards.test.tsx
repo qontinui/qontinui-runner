@@ -248,6 +248,7 @@ describe("SessionManagerPanel — a title tick re-renders only the card it chang
       selectedSessionId: null,
       view: "live",
       onViewChange: () => {},
+      onShowFinishedOpen: () => {},
     });
   }
 

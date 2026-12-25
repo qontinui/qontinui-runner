@@ -38,8 +38,6 @@ export interface CloseRequest {
   sessionIds: string[];
   /** A multi-row close: each row can be left out (all included at open). */
   excludable?: boolean;
-  /** Why each row is offered (Ready to close), by row id. */
-  reasons?: Readonly<Record<string, string>>;
 }
 
 /** Drop from an open suggestion list the ones a batch just accepted or dismissed. */
@@ -182,7 +180,7 @@ export function useSessionPanelOrg({
       }),
     [groupRows],
   );
-  /** A close over several rows: the bulk bar's Close, the Ready-to-close review. */
+  /** A close over several rows: the bulk bar's Close. */
   const requestCloseRows = useCallback((request: CloseRequest) => setCloseRequest(request), []);
   const requestClose = useCallback((session: UnifiedSession) => {
     setCloseRequest({
@@ -202,7 +200,6 @@ export function useSessionPanelOrg({
       activity: row.status.activity,
       activityWord: sessionCardStatusDisplay(row.status).activityLabel,
       closable: closableTabId(row) !== null,
-      reason: closeRequest.reasons?.[row.sessionId],
     }));
   }, [closeRequest, allSessions, closableTabId]);
   const rowsOf = useCallback(

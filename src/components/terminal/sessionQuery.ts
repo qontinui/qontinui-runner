@@ -49,20 +49,16 @@
  *
  * ## `is:closable`
  *
- * Served policy `finished-criteria` `session-finished-at-green-not-at-merged`
- * with the plan's vet correction: a session is closable when its work-axis
- * finished marker is set, OR its process exited 0 and every PR it authored is
- * green (landed / closed count; the CI comes from coord's PR twin). Any PR
- * whose `rebase_block_disposition` is `author_acts` is owed work → not
- * closable. A PR with no CI source, or a red one whose attribution is not
- * established, makes the arm UNKNOWN.
+ * The runner's word and nothing else: its row for the session
+ * (`GET /sessions/closing`) names nothing that holds the tab open. False
+ * without a row, UNKNOWN while the list could not be read.
  *
  * Pure: no React, no Tauri.
  */
 
 import type { SessionActivity, SessionLocation } from "./sessionStatusModel";
 import { SESSION_GROUP_COLOR_ROLES } from "./sessionOrgTypes";
-import type { Fact, PrFact, SessionFacts } from "./sessionFacts";
+import type { Fact, SessionFacts } from "./sessionFacts";
 
 // ── Vocabulary ───────────────────────────────────────────────────────────────
 
@@ -602,43 +598,6 @@ function activityIs(f: SessionFacts, values: readonly SessionActivity[]): Verdic
   return onFact(f.activity, (a) => values.includes(a));
 }
 
-/** Every authored PR green-or-done, three-valued; `author_acts` → false. */
-function prsGreen(prs: readonly PrFact[]): Verdict {
-  let unknownReason: string | null = null;
-  for (const pr of prs) {
-    if (pr.authorActs === true) return F;
-    if (pr.ci === "pending") return F;
-    if (pr.ci === "unknown" || pr.ci === "red") {
-      unknownReason ??=
-        pr.ci === "red"
-          ? `PR #${pr.number} red — code-error attribution not established`
-          : `PR #${pr.number} CI unknown${pr.reason ? `: ${pr.reason}` : ""}`;
-    }
-  }
-  return unknownReason ? U(unknownReason) : T;
-}
-
-/** `is:closable` — see the module docs. */
-export function evaluateClosable(f: SessionFacts): Verdict {
-  // Owed work (a conflict only the author can resolve) is never closable,
-  // whatever the finished marker says.
-  if (f.prs.known && f.prs.value.some((p) => p.authorActs === true)) return F;
-  if (f.finished.known && f.finished.value) return T;
-
-  let exitedZero: Verdict;
-  if (!f.activity.known) exitedZero = U(f.activity.reason);
-  else if (f.activity.value === "exited")
-    exitedZero = f.exitCode === 0 ? T : f.exitCode === null ? U("exit code unknown") : F;
-  else exitedZero = F;
-
-  if (exitedZero.value === false) return f.finished.known ? F : U(f.finished.reason);
-  const green = f.prs.known ? prsGreen(f.prs.value) : U(f.prs.reason);
-  if (exitedZero.value === true) return green;
-  // Exit unknown: closable only if both could hold, false if either cannot.
-  if (green.value === false) return f.finished.known ? F : U(f.finished.reason);
-  return exitedZero;
-}
-
 function evaluateIs(f: SessionFacts, value: IsValue, ctx: QueryContext): Verdict {
   switch (value) {
     case "needs-you":
@@ -656,7 +615,7 @@ function evaluateIs(f: SessionFacts, value: IsValue, ctx: QueryContext): Verdict
     case "finished":
       return onFact(f.finished, (b) => b);
     case "closable":
-      return evaluateClosable(f);
+      return onFact(f.closable, (b) => b);
     case "pinned":
       return onFact(f.pinned, (b) => b);
     case "muted":

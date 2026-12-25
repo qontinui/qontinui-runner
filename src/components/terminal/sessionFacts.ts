@@ -13,7 +13,9 @@
  *    unreadable, never "ungrouped" / "not pinned";
  *  - the batched `session_info_list` listing (`useSessionFacts`): repo via the
  *    working dir, branch, the PR ledger, account, the finished marker;
- *  - coord's PR CI state (`coord_pr_ci_states`) for `is:closable`;
+ *  - coord's PR CI state (`coord_pr_ci_states`) for the hover card;
+ *  - the runner's list of finished sessions (`GET /sessions/closing`) for
+ *    `is:closable`;
  *  - the Fleet row (device, coord `session_status`, work-unit slug), when the
  *    session has one.
  *
@@ -26,6 +28,8 @@
  * Pure: no React, no Tauri.
  */
 
+import { nothingHolds, type ClosingList } from "./closing/closingList";
+import type { ReadState } from "./closing/readStore";
 import type { SessionActivity, SessionLocation, SessionStatus } from "./sessionStatusModel";
 import type { SessionGroupColorRole, SessionOrg } from "./sessionOrgTypes";
 import { unseenVerdict, type UnseenVerdict } from "./sessionUnseen";
@@ -52,8 +56,6 @@ export interface PrFact {
   repo: string;
   number: number;
   ci: PrCiState;
-  /** coord `rebase_block_disposition == author_acts`; `null` = not served. */
-  authorActs: boolean | null;
   /** Why `ci` is `unknown`, when it is. */
   reason: string | null;
 }
@@ -88,10 +90,10 @@ export interface SessionFacts {
 
   location: Fact<SessionLocation>;
   activity: Fact<SessionActivity>;
-  /** Exit code for an exited row; `null` when not exited or not known. */
-  exitCode: number | null;
   /** The work-axis finished marker. */
   finished: Fact<boolean>;
+  /** It has finished and the runner sees nothing that holds its tab open. */
+  closable: Fact<boolean>;
 
   pinned: Fact<boolean>;
   muted: Fact<boolean>;
@@ -163,7 +165,6 @@ export interface PrCiRead {
   repo: string;
   number: number;
   state: PrCiState;
-  authorActs: boolean | null;
   reason: string | null;
   confidence: string | null;
   observedAt: number;
@@ -207,6 +208,8 @@ export interface SessionFactsSources {
   info: SessionInfoListView;
   /** CI reads keyed by {@link prCiKey}; `null` = not fetched yet. */
   prCi: ReadonlyMap<string, PrCiRead> | null;
+  /** The runner's list of the finished sessions that are still open. */
+  closing: ReadState<ClosingList>;
   fleet?: SessionFleetSource | null;
   /** This session's tab page here; `null` = no tab here. */
   page: SessionPageFact | null;
@@ -326,11 +329,12 @@ function prFacts(
   if (prs.status !== "ok")
     return unknownFact(`PR ledger unavailable: ${prs.reason ?? "unspecified"}`);
   const byKey = new Map<string, PrFact>();
-  const ci = (repo: string, number: number): Pick<PrFact, "ci" | "authorActs" | "reason"> => {
-    if (prCi === null) return { ci: "unknown", authorActs: null, reason: "PR CI not read yet" };
+  const ci = (repo: string, number: number): Pick<PrFact, "ci" | "reason"> => {
+    if (prCi === null) return { ci: "unknown", reason: "PR CI not read yet" };
     const read = prCi.get(prCiKey(repo, number));
-    if (!read) return { ci: "unknown", authorActs: null, reason: "PR CI not read" };
-    return { ci: read.state, authorActs: read.authorActs, reason: read.reason };
+    return read
+      ? { ci: read.state, reason: read.reason }
+      : { ci: "unknown", reason: "PR CI not read" };
   };
   for (const pr of prs.opened) {
     const ledger: PrCiState | null =
@@ -346,13 +350,10 @@ function prFacts(
     });
   }
   for (const pr of prs.landed) {
-    const k = prCiKey(pr.repo, pr.prNumber);
-    const prev = byKey.get(k);
-    byKey.set(k, {
+    byKey.set(prCiKey(pr.repo, pr.prNumber), {
       repo: pr.repo,
       number: pr.prNumber,
       ci: "landed",
-      authorActs: prev?.authorActs ?? null,
       reason: null,
     });
   }
@@ -380,6 +381,16 @@ export function finishedMarker(info: SessionInfoListView, id: string | null): bo
   const finishedAt = info.byId.get(id)?.body?.lifecycle.finishedAt;
   if (typeof finishedAt === "number") return true;
   return finishedAt === null ? false : null;
+}
+
+/** The runner's word on one session. Without a row it is not a finished one that is open. */
+function closableFact(closing: ReadState<ClosingList>, id: string | null): Fact<boolean> {
+  if (closing.kind === "reading") return unknownFact("the finished sessions are not read yet");
+  if (closing.kind === "unread") return unknownFact("the finished sessions could not be read");
+  const { rows } = closing.value;
+  if (rows === null) return unknownFact("the runner has not looked at its tabs lately");
+  const row = rows.find(({ claudeSessionId }) => claudeSessionId === id);
+  return known(row !== undefined && nothingHolds(row));
 }
 
 /** Build one session's facts. Pure. */
@@ -480,8 +491,8 @@ export function buildSessionFacts(src: SessionFactsSources): SessionFacts {
     ].filter((s) => s.length > 0),
     location,
     activity,
-    exitCode: status.exitCode,
     finished,
+    closable: closableFact(src.closing, src.claudeSessionId),
     ...org,
     unseen,
     account,

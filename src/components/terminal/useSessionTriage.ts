@@ -1,11 +1,10 @@
 /**
  * `useSessionTriage` — the Live view's triage state (plan
  * `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`,
- * Phase 5): the bulk actions over the selection with their per-item outcome,
- * and the Ready-to-close set (`is:closable`) behind the header banner.
+ * Phase 5): the bulk actions over the selection with their per-item outcome.
  *
- * Close never runs here: the bulk bar and the Ready-to-close review both open
- * the D7 confirmation (`SessionCloseDialog`) on their rows.
+ * Close never runs here: the bulk bar opens the D7 confirmation
+ * (`SessionCloseDialog`) on its rows.
  */
 
 import { useCallback, useMemo, useState } from "react";
@@ -22,7 +21,6 @@ import {
   type BulkOutcome,
   type OrgBulkAction,
 } from "./sessionBulkActions";
-import { readyToClose, readyToCloseBanner } from "./sessionReadyToClose";
 import { personActsNow } from "./spawnSource";
 import { isInjectedSession } from "./syntheticTabs";
 import type { CloseRequest } from "./useSessionPanelOrg";
@@ -50,16 +48,8 @@ export function useSessionTriage({
   pageName,
   requestCloseRows,
 }: SessionTriageDeps) {
-  const {
-    allSessions,
-    sessionKeyOf,
-    closableTabId,
-    applyOrgChecked,
-    moveSessionsToPage,
-    resumeSession,
-    refresh,
-    factsById: facts,
-  } = manager;
+  const { allSessions, sessionKeyOf, applyOrgChecked, moveSessionsToPage, resumeSession, refresh } =
+    manager;
 
   const selectedRows = useMemo(
     () => allSessions.filter((s) => selectedIds.has(s.sessionId)),
@@ -177,30 +167,6 @@ export function useSessionTriage({
     });
   }, [selectedRows, requestCloseRows]);
 
-  // ── Ready to close (`is:closable`) ───────────────────────────────────────
-
-  // The manager's facts — the same listing the Live list is filtered by.
-  const ready = useMemo(
-    () =>
-      readyToClose(
-        allSessions,
-        (row) => facts.get(row.sessionId),
-        (row) => closableTabId(row) !== null,
-      ),
-    [allSessions, facts, closableTabId],
-  );
-  const readyBanner = readyToCloseBanner(ready.ready.length, ready.unknownCount);
-
-  const reviewReadyToClose = useCallback(() => {
-    if (ready.ready.length === 0) return;
-    requestCloseRows({
-      heading: `Close ${ready.ready.length} finished session${ready.ready.length === 1 ? "" : "s"}?`,
-      sessionIds: ready.ready.map((r) => r.row.sessionId),
-      excludable: true,
-      reasons: Object.fromEntries(ready.ready.map((r) => [r.row.sessionId, r.reason])),
-    });
-  }, [ready, requestCloseRows]);
-
   return {
     selectedRows,
     running,
@@ -211,8 +177,5 @@ export function useSessionTriage({
     moveToPage,
     resume,
     closeSelected,
-    readyBanner,
-    readyCount: ready.ready.length,
-    reviewReadyToClose,
   };
 }

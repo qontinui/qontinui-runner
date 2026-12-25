@@ -10,7 +10,8 @@ describe("SESSION_ORG_CONTROLS", () => {
       "closeConfirm",
       "forceCloseConfirm",
       "bulkClose",
-      "readyToCloseReview",
+      "finishedOpenClose",
+      "finishedOpenCloseConfirm",
     ] as const) {
       expect(SESSION_ORG_CONTROLS[name].effect, name).toBe("destructive");
     }
