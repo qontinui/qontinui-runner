@@ -51,8 +51,8 @@
 //! ```
 //!
 //! Two guards keep it that way. The raw constructors are `disallowed-methods`
-//! in the repo-root `clippy.toml`, at `deny` (`src-tauri/Cargo.toml`
-//! `[lints.clippy]`), so a new raw builder in lib or bin code fails clippy.
+//! in the repo-root `clippy.toml`, at `deny` (the root `Cargo.toml`
+//! `[workspace.lints.clippy]`), so a new raw builder in lib or bin code fails clippy.
 //! This module holds the one sanctioned call, under an `#[expect]` that
 //! `expect_ratchet.rs` counts as a door rather than as grandfathered debt.
 //! Clippy alone is not enough: not every clippy leg compiles test code,

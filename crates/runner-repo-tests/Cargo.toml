@@ -30,9 +30,9 @@ workspace = true
 
 [dev-dependencies]
 # The runner's LIB (`qontinui_runner_lib`), for `arena_cap_holds`,
-# `qontinui_specs` (its embedded-Postgres test harness) and
-# `qontinui_pr_plan_phase_declaration`. Depending on a package's lib builds
-# none of its bins.
+# `qontinui_specs` (its embedded-Postgres test harness),
+# `qontinui_pr_plan_phase_declaration` and `knowledge_acquisition_integration`
+# (its HTTP client). Depending on a package's lib builds none of its bins.
 qontinui-runner = { path = "../../src-tauri" }
 qontinui-types = { path = "../../../qontinui-schemas/rust" }
 glob-match = "0.2"
