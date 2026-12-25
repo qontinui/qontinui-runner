@@ -2198,9 +2198,66 @@ mod tests {
     /// scan `#[cfg(test)]` code, or a negative assertion matches its OWN string
     /// literals — which is exactly how the first version of this pin failed,
     /// reporting two offenders that were both this test's search patterns.
+    ///
+    /// A file opening `#![cfg(test)]` has no production half at all: an
+    /// extracted test module carries no in-file `#[cfg(test)]` to cut at (plan
+    /// `2026-10-01-oversized-source-files-owe-a-decomposition` Phase 2b).
     fn prod_part(src: &str) -> &str {
-        src.split_once("\n#[cfg(test)]\nmod ")
-            .map_or(src, |(before, _)| before)
+        if crate::source_lex::is_test_only_file(src) {
+            return "";
+        }
+        // Cut at the first INLINE test module only. A braceless
+        // `#[cfg(test)]\nmod x;` declaration is not a test body, and the
+        // production items after it must still be scanned.
+        const MARK: &str = "\n#[cfg(test)]\nmod ";
+        let mut from = 0;
+        while let Some(off) = src.get(from..).and_then(|rest| rest.find(MARK)) {
+            let at = from + off;
+            let item = src.get(at + MARK.len()..).unwrap_or("");
+            let line = item.split('\n').next().unwrap_or("");
+            // A trailing `// …` on the declaration is not part of it.
+            let code = line.split("//").next().unwrap_or("");
+            if !code.trim_end().ends_with(';') {
+                return src.get(..at).unwrap_or("");
+            }
+            from = at + MARK.len();
+        }
+        src
+    }
+
+    /// A braceless `#[cfg(test)] mod x;` declaration does not end the
+    /// production half: code after it is still scanned (the control is an
+    /// inline module, which does).
+    #[test]
+    fn a_braceless_test_mod_declaration_does_not_cut_the_production_part() {
+        let src = "fn a() {}\n#[cfg(test)]\nmod t;\nfn b() { let _ = BlockingSlot::enter(); }\n#[cfg(test)]\nmod tests {\n    fn c() { let _ = BlockingSlot::enter(); }\n}\n";
+        let prod = prod_part(src);
+        assert!(prod.contains("fn b()"), "code after `mod t;` was cut");
+        assert!(!prod.contains("fn c()"), "the inline test module was kept");
+
+        let commented = "#[cfg(test)]\nmod t; // moved\nfn b() {}\n";
+        let commented = format!("fn a() {{}}\n{commented}");
+        assert!(
+            prod_part(&commented).contains("fn b()"),
+            "a trailing comment on `mod t;` cut the code after it"
+        );
+    }
+
+    /// An extracted test module's discarded slot is test code, not an offender
+    /// for [`no_call_site_discards_a_blocking_slot`]; the same line in a
+    /// production file still is (the control).
+    #[test]
+    fn an_extracted_test_only_file_has_no_production_part() {
+        let body = "fn t() {\n    let _ = BlockingSlot::enter();\n}\n";
+        let extracted = format!("#![cfg(test)]\n\nuse super::*;\n\n{body}");
+        assert!(
+            !squeezed_code(prod_part(&extracted)).contains("BlockingSlot::enter"),
+            "a `#![cfg(test)]` file's code was read as production"
+        );
+        assert!(
+            squeezed_code(prod_part(body)).contains("let_=BlockingSlot::enter();"),
+            "control: a production file's discard is still visible to the scan"
+        );
     }
 
     /// Strip whole-line comments, then all whitespace.

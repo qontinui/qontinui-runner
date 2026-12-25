@@ -391,6 +391,30 @@ fn cfg_test_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
     out
 }
 
+/// An extracted test module's coord write sits inside a test range; the same
+/// write in a production file does not (the control).
+#[test]
+fn an_extracted_test_only_file_is_one_test_range() {
+    let body = "fn t() {\n    let r = client.post(&coord_url).json(&b).send();\n}\n";
+    let extracted = format!("#![cfg(test)]\n\nuse super::*;\n\n{body}");
+    let lines: Vec<&str> = extracted.lines().collect();
+    let post = lines
+        .iter()
+        .position(|l| l.contains(".post("))
+        .expect("fixture has a write");
+    assert!(
+        cfg_test_ranges(&lines)
+            .iter()
+            .any(|(a, b)| post >= *a && post <= *b),
+        "a `#![cfg(test)]` file's coord write was read as production"
+    );
+    let lines: Vec<&str> = body.lines().collect();
+    assert!(
+        cfg_test_ranges(&lines).is_empty(),
+        "control: a production file has no test range"
+    );
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
     for entry in entries {

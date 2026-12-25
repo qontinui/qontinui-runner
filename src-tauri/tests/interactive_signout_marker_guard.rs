@@ -52,6 +52,12 @@
 
 use std::path::{Path, PathBuf};
 
+// The shared `is_test_only_file` predicate (plan
+// `2026-10-01-oversized-source-files-owe-a-decomposition` Phase 2b): one
+// definition, compiled into this gate by path rather than copied into it.
+#[path = "../src/source_lex.rs"]
+mod source_lex;
+
 /// Defines `persist_pairing` itself; must stay marker-agnostic so the
 /// background refresher can never clear the marker through it.
 const PERSIST_PAIRING_DEFINITION: &str = "pair.rs";
@@ -255,9 +261,16 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
 /// block-comment continuations) are dropped entirely; inline `/* … */` and
 /// trailing `//` comments are stripped from otherwise-code lines.
 fn production_lines(text: &str) -> Vec<String> {
+    // A file opening `#![cfg(test)]` (an extracted test module) is test code
+    // end to end: it carries no in-file `#[cfg(test)]` region to track.
+    if source_lex::is_test_only_file(text) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut depth: i32 = 0;
     let mut pending_cfg_test = false;
+    let mut first_item_line = false;
+    let mut attr_depth = 0;
     let mut cfg_test_active = false;
     let mut cfg_test_depth: i32 = 0;
 
@@ -270,6 +283,13 @@ fn production_lines(text: &str) -> Vec<String> {
 
         if !is_comment_line && trimmed.starts_with("#[cfg(test)]") {
             pending_cfg_test = true;
+            first_item_line = true;
+            attr_depth = 0;
+        }
+        // Part of an outer attribute, which may span lines, not of the item.
+        let in_attr = pending_cfg_test && (attr_depth > 0 || trimmed.starts_with("#["));
+        if in_attr {
+            attr_depth = source_lex::attr_depth_after(raw, attr_depth);
         }
 
         if !cfg_test_active && !is_comment_line {
@@ -284,6 +304,27 @@ fn production_lines(text: &str) -> Vec<String> {
             cfg_test_active = true;
             cfg_test_depth = depth;
             pending_cfg_test = false;
+        } else if pending_cfg_test
+            && (raw.trim_end().ends_with(';')
+                || raw
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .ends_with(';'))
+        {
+            // A braceless `#[cfg(test)]` item — `mod x;` (what the test-module
+            // extraction leaves in the parent), a `use`, a `const` — ends here.
+            // Left pending, it would latch onto the NEXT braced item, which is
+            // production code.
+            pending_cfg_test = false;
+        } else if pending_cfg_test && !in_attr && !is_comment_line && !raw.trim().is_empty() {
+            // The attributed item's FIRST line. A field, variant or match arm is
+            // complete there; a later comma is a multi-line signature's.
+            if first_item_line && source_lex::first_line_ends_at_comma(raw) {
+                pending_cfg_test = false;
+            }
+            first_item_line = false;
         }
         depth += opens - closes;
         if cfg_test_active && depth <= cfg_test_depth {
@@ -291,6 +332,79 @@ fn production_lines(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// An extracted test module's clear is test code, not a production clearer;
+/// the same line in a production file is still seen (the control).
+#[test]
+fn an_extracted_test_only_file_has_no_production_lines() {
+    let body = "fn t(s: &S) {\n    s.clear_interactive_signed_out();\n}\n";
+    let extracted = format!("#![cfg(test)]\n\nuse super::*;\n\n{body}");
+    assert!(
+        !production_lines(&extracted)
+            .iter()
+            .any(|l| l.contains(CLEAR_CALL)),
+        "a `#![cfg(test)]` file's clear was read as production"
+    );
+    assert!(
+        production_lines(body)
+            .iter()
+            .any(|l| l.contains(CLEAR_CALL)),
+        "control: the scan sees the same clear in a production file"
+    );
+}
+
+/// The parent the extraction leaves behind: `#[cfg(test)]` on a braceless
+/// `mod tests;`. The production item AFTER it is still production.
+#[test]
+fn production_after_an_out_of_line_test_mod_is_still_scanned() {
+    let parent = "#[cfg(test)]\nmod tests;\n\npub fn prod(s: &S) {\n    s.clear_interactive_signed_out();\n}\n";
+    assert!(
+        production_lines(parent)
+            .iter()
+            .any(|l| l.contains(CLEAR_CALL)),
+        "the `#[cfg(test)] mod tests;` line hid the production fn after it"
+    );
+}
+
+/// `#[cfg(test)]` on a struct FIELD ends at that field: the production `impl`
+/// after the struct is still scanned.
+#[test]
+fn production_after_a_test_only_struct_field_is_still_scanned() {
+    let sees_clear = |src: &str| production_lines(src).iter().any(|l| l.contains(CLEAR_CALL));
+    assert!(
+        sees_clear("struct S {\n    #[cfg(test)]\n    attempts: u64,\n}\n\nimpl S {\n    fn prod(&self) {\n        self.clear_interactive_signed_out();\n    }\n}\n"),
+        "the `#[cfg(test)]` field hid the production impl after it"
+    );
+    assert!(
+        !sees_clear(
+            "#[cfg(test)]\nfn t(\n    s: &S,\n) {\n    s.clear_interactive_signed_out();\n}\n"
+        ),
+        "control: a parameter's comma must not end a test fn"
+    );
+    assert!(
+        !sees_clear("#[cfg(test)]\n#[expect(\n    clippy::string_slice,\n    reason = \"r\"\n)]\nfn t(s: &S) {\n    s.clear_interactive_signed_out();\n}\n"),
+        "control: a multi-line attribute must not end a test fn"
+    );
+}
+
+/// The same for a test-only enum variant and a test-only match arm.
+#[test]
+fn production_after_a_test_only_variant_or_arm_is_still_scanned() {
+    let sees_clear = |src: &str| production_lines(src).iter().any(|l| l.contains(CLEAR_CALL));
+    for item in [
+        "    Test,",
+        "    Local(Vec<u8>),",
+        "    #[allow(dead_code)]\n    Test,",
+    ] {
+        let src = format!("enum E {{\n    #[cfg(test)]\n{item}\n}}\n\nfn prod() {{\n    s.clear_interactive_signed_out();\n}}\n");
+        assert!(sees_clear(&src), "`{item}` hid the production fn after it");
+    }
+    let arm = "fn tag(e: E) {\n    match e {\n        #[cfg(test)]\n        E::Test => a(),\n        E::A => {\n            s.clear_interactive_signed_out();\n        }\n    }\n}\n";
+    assert!(
+        sees_clear(arm),
+        "a test-only match arm hid the arm after it"
+    );
 }
 
 /// Remove single-line `/* … */` block comments and a trailing `// …` line

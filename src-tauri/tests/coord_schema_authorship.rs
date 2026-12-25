@@ -45,6 +45,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+// The shared `is_test_only_file` predicate (plan
+// `2026-10-01-oversized-source-files-owe-a-decomposition` Phase 2b): one
+// definition, compiled into this gate by path rather than copied into it.
+#[path = "../src/source_lex.rs"]
+mod source_lex;
+
 /// Frozen baseline: EMPTY for the runner. The runner's production code authors
 /// no `coord.*` schema. Keep it empty; any new entry needs a justification and
 /// a follow-up-plan tracking note.
@@ -130,6 +136,11 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Scan one file's text and return the set of production (non-`#[cfg(test)]`,
 /// non-comment) `coord.*` schema-authoring tokens it contains.
 fn scan_production_ddl(text: &str) -> BTreeSet<String> {
+    // A file opening `#![cfg(test)]` (an extracted test module) is test code
+    // end to end: it carries no in-file `#[cfg(test)]` region to track.
+    if source_lex::is_test_only_file(text) {
+        return BTreeSet::new();
+    }
     let lines: Vec<&str> = text.lines().collect();
     let mut out = BTreeSet::new();
 
@@ -137,6 +148,8 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
     let mut cfg_test_active = false;
     let mut cfg_test_depth: i32 = 0;
     let mut pending_cfg_test = false;
+    let mut first_item_line = false;
+    let mut attr_depth = 0;
     let mut depth: i32 = 0;
 
     for (i, raw) in lines.iter().enumerate() {
@@ -150,6 +163,13 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
         }
         if stripped.starts_with("#[cfg(test)]") {
             pending_cfg_test = true;
+            first_item_line = true;
+            attr_depth = 0;
+        }
+        // Part of an outer attribute, which may span lines, not of the item.
+        let in_attr = pending_cfg_test && (attr_depth > 0 || stripped.starts_with("#["));
+        if in_attr {
+            attr_depth = source_lex::attr_depth_after(line, attr_depth);
         }
 
         let opens = line.matches('{').count() as i32;
@@ -184,6 +204,27 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
             cfg_test_active = true;
             cfg_test_depth = depth;
             pending_cfg_test = false;
+        } else if pending_cfg_test
+            && (line.trim_end().ends_with(';')
+                || line
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .ends_with(';'))
+        {
+            // A braceless `#[cfg(test)]` item — `mod x;` (what the test-module
+            // extraction leaves in the parent), a `use`, a `const` — ends here.
+            // Left pending, it would latch onto the NEXT braced item, which is
+            // production code.
+            pending_cfg_test = false;
+        } else if pending_cfg_test && !in_attr && !is_comment(line) && !line.trim().is_empty() {
+            // The attributed item's FIRST line. A field, variant or match arm is
+            // complete there; a later comma is a multi-line signature's.
+            if first_item_line && source_lex::first_line_ends_at_comma(line) {
+                pending_cfg_test = false;
+            }
+            first_item_line = false;
         }
         if cfg_test_active && new_depth <= cfg_test_depth {
             cfg_test_active = false;
@@ -192,6 +233,73 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
     }
 
     out
+}
+
+/// An extracted test module's DDL is test self-provisioning, not production
+/// authoring; the same line in a production file is still caught (the control).
+#[test]
+fn an_extracted_test_only_file_authors_no_production_ddl() {
+    let body = "fn t() {\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}\n";
+    let extracted = format!("#![cfg(test)]\n\nuse super::*;\n\n{body}");
+    assert!(
+        scan_production_ddl(&extracted).is_empty(),
+        "a `#![cfg(test)]` file's DDL was read as production"
+    );
+    assert_eq!(
+        scan_production_ddl(body),
+        BTreeSet::from(["widgets".to_string()]),
+        "control: the scan sees the same DDL in a production file"
+    );
+}
+
+/// The parent the extraction leaves behind: `#[cfg(test)]` on a braceless
+/// `mod tests;`. The production item AFTER it is still production.
+#[test]
+fn production_after_an_out_of_line_test_mod_is_still_scanned() {
+    let parent = "#[cfg(test)]\nmod tests;\n\npub fn prod() {\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}\n";
+    assert_eq!(
+        scan_production_ddl(parent),
+        BTreeSet::from(["widgets".to_string()]),
+        "the `#[cfg(test)] mod tests;` line hid the production fn after it"
+    );
+}
+
+/// `#[cfg(test)]` on a struct FIELD ends at that field: the production `impl`
+/// after the struct is still scanned.
+#[test]
+fn production_after_a_test_only_struct_field_is_still_scanned() {
+    let src = "struct S {\n    #[cfg(test)]\n    attempts: u64,\n}\n\nimpl S {\n    fn prod() {\n        let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n    }\n}\n";
+    assert_eq!(
+        scan_production_ddl(src),
+        BTreeSet::from(["widgets".to_string()]),
+        "the `#[cfg(test)]` field hid the production impl after it"
+    );
+    let multiline_fn = "#[cfg(test)]\nfn t(\n    a: u8,\n) {\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}\n";
+    assert!(
+        scan_production_ddl(multiline_fn).is_empty(),
+        "control: a parameter's comma must not end a test fn"
+    );
+    let attributed = "#[cfg(test)]\n#[expect(\n    clippy::string_slice,\n    reason = \"r\"\n)]\nfn t() {\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}\n";
+    assert!(
+        scan_production_ddl(attributed).is_empty(),
+        "control: a multi-line attribute must not end a test fn"
+    );
+}
+
+/// The same for a test-only enum variant and a test-only match arm.
+#[test]
+fn production_after_a_test_only_variant_or_arm_is_still_scanned() {
+    let sees_ddl = |src: &str| !scan_production_ddl(src).is_empty();
+    for item in [
+        "    Test,",
+        "    Local(Vec<u8>),",
+        "    #[allow(dead_code)]\n    Test,",
+    ] {
+        let src = format!("enum E {{\n    #[cfg(test)]\n{item}\n}}\n\nfn prod() {{\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}}\n");
+        assert!(sees_ddl(&src), "`{item}` hid the production fn after it");
+    }
+    let arm = "fn tag(e: E) {\n    match e {\n        #[cfg(test)]\n        E::Test => a(),\n        E::A => {\n            let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n        }\n    }\n}\n";
+    assert!(sees_ddl(arm), "a test-only match arm hid the arm after it");
 }
 
 fn is_comment(line: &str) -> bool {
