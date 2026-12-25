@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use session_lifecycle::closing::{
-    Decision, Ms, OffBy, Reason, Step, Switch, LEFT_OPEN, OVER_A_DAY,
+    Decision, Ms, OffBy, Read, Reason, Step, Switch, LEFT_OPEN, OVER_A_DAY,
 };
 use uuid::Uuid;
 
@@ -255,6 +255,35 @@ pub(crate) struct Overview {
     pub counts: Counts,
     /// From the last pass, the oldest finish first.
     pub sessions: Vec<Row>,
+    /// The sessions their users keep, finished or not. A session that has not
+    /// finished has no row in `sessions` that could say it.
+    pub hands_off: Vec<HandsOff>,
+}
+
+/// A tab whose user said "Hands off", or may have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HandsOff {
+    pub terminal_id: String,
+    pub claude_session_id: String,
+    /// `false`: whether its user said so could not be read.
+    pub known: bool,
+}
+
+impl HandsOff {
+    /// `None` for a session its user leaves to the product.
+    pub(super) fn of(terminal_id: &str, claude_session_id: &str, kept: Read<bool>) -> Option<Self> {
+        let known = match kept {
+            Read::Known(false) => return None,
+            Read::Known(true) => true,
+            Read::Unread => false,
+        };
+        Some(HandsOff {
+            terminal_id: terminal_id.to_string(),
+            claude_session_id: claude_session_id.to_string(),
+            known,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +397,17 @@ mod tests {
             row.detail.as_deref(),
             Some("could not be read: coord's word on this session")
         );
+    }
+
+    #[test]
+    fn who_is_kept_is_told_with_and_without_certainty() {
+        assert_eq!(HandsOff::of("t", "c", Read::Known(false)), None);
+        for (kept, known) in [(Read::Known(true), true), (Read::Unread, false)] {
+            assert_eq!(
+                serde_json::to_value(HandsOff::of("t", "c", kept)).unwrap(),
+                json!({"terminalId": "t", "claudeSessionId": "c", "known": known})
+            );
+        }
     }
 
     #[test]

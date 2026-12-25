@@ -53,7 +53,7 @@ use tauri::{AppHandle, Manager};
 
 use self::exempt::Exemptions;
 use self::tabs::Tab;
-use self::view::{Closing, Computer, Counts, Overview};
+use self::view::{Closing, Computer, Counts, HandsOff, Overview};
 use crate::claude_session::coord_register::AiCoordRegistrar;
 use crate::session::session_lifecycle_store::SessionLifecycleStore;
 use crate::session::SessionRegistry;
@@ -121,6 +121,11 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
     // From the records as they are now, not from the last pass.
     let seen = pass::seen(&here).await?;
     let exemptions = Exemptions::read(&here).await;
+    let hands_off = seen.tabs.iter().filter_map(|tab| {
+        let id = tab.claude_session_id();
+        HandsOff::of(&tab.id, id, exemptions.of(id))
+    });
+    let hands_off = hands_off.collect();
     let is_kept = |tab: &Tab| exemptions.of(tab.claude_session_id()) == Read::Known(true);
     let finished = seen.tabs.iter().filter(|tab| !tab.mirror && !is_kept(tab));
     let finished = finished.filter_map(|tab| {
@@ -144,6 +149,7 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         coord_readable: s.coord_readable,
         counts: Counts::of(finished, &s.rows, at),
         sessions: s.rows.values().cloned().collect(),
+        hands_off,
     });
     overview.sessions.sort_by_key(|row| row.finished_at);
     let pages = crate::terminal::layout::page_labels().snapshot();
