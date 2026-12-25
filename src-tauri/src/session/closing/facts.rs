@@ -162,7 +162,10 @@ impl Round {
                 tab.claude_session_id(),
                 tab.home.scope,
                 at,
-                &kept.open_at_finish,
+                ci::Knew {
+                    open: &kept.open_at_finish,
+                    red: &kept.told_red,
+                },
                 kept.waits_for.as_deref(),
                 self.now,
             );

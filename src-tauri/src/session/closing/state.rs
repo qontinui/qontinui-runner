@@ -168,10 +168,19 @@ impl State {
         kept.waits_for = waits_for;
         let judged = kept.judge(facts, open);
         if let Some(why) = judged.0.take_back {
-            let red = kept.waits_for.take().unwrap_or_default().into_iter();
+            let red = kept.waits_for.take().unwrap_or_default();
+            if why == Why::RedResult {
+                kept.told_red.retain(|old| {
+                    let is_new = |new: &Head| new.pull_request == old.pull_request;
+                    !red.iter().any(is_new)
+                });
+                kept.told_red.extend(red.iter().cloned());
+            }
             let to_say = match why {
                 Why::TurnAfterIt | Why::KeptWorking => Some(ToSay::WorkedOn),
-                Why::RedResult => Some(ToSay::RedResult(red.map(|h| h.pull_request).collect())),
+                Why::RedResult => Some(ToSay::RedResult(
+                    red.into_iter().map(|h| h.pull_request).collect(),
+                )),
                 // Nobody reported this one, or the session knows.
                 Why::OlderThanTheSession | Why::QuestionOpen => None,
             };

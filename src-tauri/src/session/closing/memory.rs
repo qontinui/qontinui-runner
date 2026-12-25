@@ -98,6 +98,9 @@ pub struct Kept {
     /// The heads it had pushed that had no CI result at the first look after
     /// the finish. `None`: that look was not made yet.
     pub waits_for: Option<Vec<Head>>,
+    /// The red heads a finish was taken back for. The session was told of them,
+    /// so none of them takes another finish back.
+    pub told_red: Vec<Head>,
     /// When a person last started this tab in the window or typed in it.
     pub person: Option<Ms>,
     /// Coord was told that the tab is gone.
@@ -218,6 +221,7 @@ impl Memory {
                 finish: Some(at),
                 person: kept.person,
                 told: kept.told.take().filter(held),
+                told_red: std::mem::take(&mut kept.told_red),
                 ..Kept::default()
             };
         }
@@ -247,6 +251,7 @@ impl Memory {
                 person: kept.person,
                 ended: kept.ended,
                 left: kept.left.take(),
+                told_red: std::mem::take(&mut kept.told_red),
                 ..Kept::default()
             };
         }

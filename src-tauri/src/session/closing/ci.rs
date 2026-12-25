@@ -6,8 +6,8 @@
 //! result yet, and every pull request whose head could not be read. The tab
 //! waits for those, for two hours at most, and one that comes back red takes the
 //! finish back. Coord may hear of a push a little after the session finished, so
-//! for five minutes more are added, also one that is red by then. A red one the
-//! session was told of when it finished does not count: it finished knowing it.
+//! for some minutes more are added, also one that is red by then. A red one the
+//! session was told of does not count: it finished knowing it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -22,8 +22,12 @@ use crate::auth::TenantScope;
 /// Coord builds this answer from many reads and gives itself 25 seconds.
 const LIMIT: Duration = Duration::from_secs(30);
 const AGAIN: Ms = 90 * SECOND;
-/// After this, coord has heard of every push made before the finish.
-const LATE: Ms = 5 * MINUTE;
+/// After this, coord has heard of every push made before the finish. It gets five
+/// minutes for that, and what is looked at may be two minutes old. No tab closes
+/// earlier than ten minutes after its finish.
+const LATE: Ms = 7 * MINUTE;
+/// How a session is told of a red pull request, after its name.
+pub(super) const FAILED: &str = "has failed a check";
 
 /// Coord's list of the pull requests of a session, or why there is none.
 pub(super) type Reading = Result<Vec<PullRequest>, String>;
@@ -67,14 +71,31 @@ pub(super) enum Checks {
     Unread,
 }
 
+/// What the session knew when it finished.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Knew<'a> {
+    /// What was open at the finish, in words.
+    pub open: &'a [String],
+    /// The red heads the runner told it of when it took a finish back.
+    pub red: &'a [Head],
+}
+
+impl Knew<'_> {
+    fn of(&self, p: &PullRequest) -> bool {
+        let failed = format!("{} {FAILED}", p.name);
+        self.open.iter().any(|open| open.contains(&failed))
+            || (self.red.iter()).any(|head| head.pull_request == p.name && head.sha == p.head)
+    }
+}
+
 /// The first result as of now. The second answer is what the finish waits for
 /// from here on, or what came back red; `None` when the first look could not be
-/// made yet. `open_then`: what was open at the finish, in words.
+/// made yet.
 pub(super) fn first_result(
     claude_session_id: &str,
     tenant: TenantScope,
     finished_at: Ms,
-    open_then: &[String],
+    knew: Knew,
     waits_for: Option<&[Head]>,
     now: Ms,
 ) -> (FirstResult, Option<Vec<Head>>) {
@@ -88,7 +109,7 @@ pub(super) fn first_result(
     let ask = || async move { read(&id, tenant).await };
     let reading = READINGS.answer(claude_session_id, finished_at, AGAIN, now, ask);
     match reading {
-        Some(Ok(pull_requests)) => judge(waits_for, &pull_requests, open_then, late),
+        Some(Ok(pull_requests)) => judge(waits_for, &pull_requests, knew, late),
         Some(Err(_)) | None => (FirstResult::Waiting, before),
     }
 }
@@ -96,30 +117,24 @@ pub(super) fn first_result(
 fn judge(
     waits_for: Option<&[Head]>,
     now: &[PullRequest],
-    open_then: &[String],
+    knew: Knew,
     late: bool,
 ) -> (FirstResult, Option<Vec<Head>>) {
     let open = now.iter().filter(|p| p.open);
-    // Red, nobody carries the repair, and the session was not told so when it
-    // finished.
-    let came_since = |p: &PullRequest| {
-        let named = format!("{} ", p.name);
-        p.owed.contains(&Owed::Repair) && !open_then.iter().any(|open| open.contains(&named))
-    };
+    // Red, nobody carries the repair, and the session does not know it.
+    let is_news = |p: &PullRequest| p.owed.contains(&Owed::Repair) && !knew.of(p);
+    // The same, but whether somebody carries the repair was not read.
+    let may_be_news = |p: &PullRequest| !p.known && !knew.of(p);
     let (mut still, mut red) = (Vec::new(), Vec::new());
     let Some(waits_for) = waits_for else {
         for p in open {
             match p.checks {
                 Checks::Running | Checks::Unread => still.push(noted(p)),
-                Checks::Red if !came_since(p) => {}
-                Checks::Red if late => red.push(noted(p)),
+                Checks::Red if late && is_news(p) => red.push(noted(p)),
                 // What was open when somebody else marked it finished may not
                 // be known yet. The next look decides.
-                Checks::Red => still.push(Head {
-                    pull_request: p.name.clone(),
-                    sha: String::new(),
-                }),
-                Checks::Passed => {}
+                Checks::Red if is_news(p) || may_be_news(p) => still.push(undecided(p)),
+                Checks::Red | Checks::Passed => {}
             }
         }
         return outcome(still, red);
@@ -134,8 +149,8 @@ fn judge(
             // Pushed again: that is not this result.
             _ if !head.sha.is_empty() && head.sha != p.head => {}
             Checks::Running => still.push(noted(p)),
-            Checks::Red if !head.sha.is_empty() || came_since(p) => red.push(noted(p)),
-            Checks::Red if !p.known => still.push(head.clone()),
+            Checks::Red if !head.sha.is_empty() || is_news(p) => red.push(noted(p)),
+            Checks::Red if may_be_news(p) => still.push(head.clone()),
             Checks::Red | Checks::Passed => {}
         }
     }
@@ -145,7 +160,10 @@ fn judge(
         for p in open {
             match p.checks {
                 Checks::Running | Checks::Unread if !is_in(&still, p) => still.push(noted(p)),
-                Checks::Red if came_since(p) && !is_in(&red, p) => red.push(noted(p)),
+                Checks::Red if is_news(p) && !is_in(&red, p) => red.push(noted(p)),
+                Checks::Red if may_be_news(p) && !is_in(&still, p) && !is_in(&red, p) => {
+                    still.push(undecided(p));
+                }
                 _ => {}
             }
         }
@@ -162,6 +180,14 @@ fn noted(p: &PullRequest) -> Head {
             Checks::Unread => String::new(),
             _ => p.head.clone(),
         },
+    }
+}
+
+/// Red, and a later look says whether that counts.
+fn undecided(p: &PullRequest) -> Head {
+    Head {
+        pull_request: p.name.clone(),
+        sha: String::new(),
     }
 }
 
@@ -314,7 +340,7 @@ mod tests {
 
     /// A look in time, at a session that finished with nothing open.
     fn judge(waits_for: Option<&[Head]>, now: &[PullRequest]) -> (FirstResult, Option<Vec<Head>>) {
-        super::judge(waits_for, now, &[], false)
+        super::judge(waits_for, now, Knew::default(), false)
     }
 
     fn to_repair(name: &str, head: &str) -> PullRequest {
@@ -374,10 +400,14 @@ mod tests {
         let now = [to_repair("o/a#1", "aa")];
         let first = |open: &[&str]| {
             let open: Vec<String> = open.iter().map(|o| o.to_string()).collect();
+            let open = Knew {
+                open: &open,
+                red: &[],
+            };
             // In time, the look after the first one says it.
-            let (_, noted) = super::judge(None, &now, &open, false);
-            let in_time = super::judge(noted.as_deref(), &now, &open, false);
-            assert_eq!(in_time, super::judge(None, &now, &open, true));
+            let (_, noted) = super::judge(None, &now, open, false);
+            let in_time = super::judge(noted.as_deref(), &now, open, false);
+            assert_eq!(in_time, super::judge(None, &now, open, true));
             in_time
         };
         let said = "your pull request o/a#1 has failed a check";
@@ -385,12 +415,21 @@ mod tests {
         assert_eq!(first(&[]), red);
         assert_eq!(judge(None, &now).0, FirstResult::Waiting);
         assert_eq!(first(&[of_another]), red);
+        // Named for another reason.
+        assert_eq!(
+            first(&["coord's picture of o/a#1 is old or incomplete"]),
+            red
+        );
+        assert_eq!(
+            first(&["your pull request o/a#1 has no gate on its landing"]),
+            red
+        );
         // The session finished knowing it. So a red result that took a finish
         // back does not do so again after the next one.
         assert_eq!(first(&[said]), nothing);
         // A gate carries the repair.
         let carried = [pr("o/a#1", "aa", Checks::Red)];
-        assert_eq!(super::judge(None, &carried, &[], true), nothing);
+        assert_eq!(super::judge(None, &carried, Knew::default(), true), nothing);
         // The same for one that was unread at the first look.
         let unread = [head("o/a#1", "")];
         assert_eq!(judge(Some(&unread), &now), red);
@@ -420,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn what_coord_hears_of_within_five_minutes_is_waited_for_as_well() {
+    fn what_coord_hears_of_a_little_late_is_waited_for_as_well() {
         let new = [pr("o/a#1", "bb", Checks::Running)];
         let noted = vec![head("o/a#1", "bb")];
         let waits = (FirstResult::Waiting, Some(noted.clone()));
@@ -429,13 +468,13 @@ mod tests {
         assert_eq!(judge(Some(&[head("o/a#1", "aa")]), &new), waits);
         // It is not noted twice.
         assert_eq!(judge(Some(&noted), &new), waits);
-        let late = |waits_for: &[Head]| super::judge(Some(waits_for), &new, &[], true);
+        let late = |waits_for: &[Head]| super::judge(Some(waits_for), &new, Knew::default(), true);
         assert_eq!(late(&[]), (FirstResult::Nothing, Some(vec![])));
         assert_eq!(late(&noted), waits);
     }
 
     #[test]
-    fn what_coord_first_shows_red_within_five_minutes_counts_as_well() {
+    fn what_coord_first_shows_red_a_little_late_counts_as_well() {
         let new = [to_repair("o/a#1", "bb")];
         let red = (FirstResult::Red, Some(vec![head("o/a#1", "bb")]));
         assert_eq!(judge(Some(&[]), &new), red);
@@ -446,8 +485,61 @@ mod tests {
         // One the session finished knowing does not count, nor a later one.
         let nothing = (FirstResult::Nothing, Some(vec![]));
         let said = ["your pull request o/a#1 has failed a check".to_string()];
-        assert_eq!(super::judge(Some(&[]), &new, &said, false), nothing);
-        assert_eq!(super::judge(Some(&[]), &new, &[], true), nothing);
+        let knew = Knew {
+            open: &said,
+            red: &[],
+        };
+        assert_eq!(super::judge(Some(&[]), &new, knew, false), nothing);
+        assert_eq!(
+            super::judge(Some(&[]), &new, Knew::default(), true),
+            nothing
+        );
+    }
+
+    #[test]
+    fn a_red_head_the_runner_told_of_does_not_count_twice() {
+        let red = [head("o/a#1", "aa")];
+        let knew = Knew {
+            open: &[],
+            red: &red,
+        };
+        let nothing = (FirstResult::Nothing, Some(vec![]));
+        let first = |now: PullRequest, late| super::judge(None, &[now], knew, late);
+        let next = |now| super::judge(Some(&[]), &[now], knew, false);
+        for late in [false, true] {
+            assert_eq!(first(to_repair("o/a#1", "aa"), late), nothing);
+        }
+        assert_eq!(next(to_repair("o/a#1", "aa")), nothing);
+        // Pushed again since: that is another result.
+        let again = (FirstResult::Red, Some(vec![head("o/a#1", "bb")]));
+        assert_eq!(first(to_repair("o/a#1", "bb"), true), again);
+        assert_eq!(next(to_repair("o/a#1", "bb")), again);
+    }
+
+    #[test]
+    fn red_with_its_repair_unread_is_looked_at_again() {
+        let unread = PullRequest {
+            known: false,
+            ..pr("o/a#1", "aa", Checks::Red)
+        };
+        let undecided = [head("o/a#1", "")];
+        let waits = (FirstResult::Waiting, Some(undecided.to_vec()));
+        let now = [unread];
+        assert_eq!(judge(None, &now), waits);
+        assert_eq!(super::judge(None, &now, Knew::default(), true), waits);
+        assert_eq!(judge(Some(&[]), &now), waits);
+        assert_eq!(judge(Some(&undecided), &now), waits);
+        let red = (FirstResult::Red, Some(vec![head("o/a#1", "aa")]));
+        assert_eq!(judge(Some(&undecided), &[to_repair("o/a#1", "aa")]), red);
+        // The session knows it already.
+        let told = [head("o/a#1", "aa")];
+        let knew = Knew {
+            open: &[],
+            red: &told,
+        };
+        let nothing = (FirstResult::Nothing, Some(vec![]));
+        assert_eq!(super::judge(None, &now, knew, false), nothing);
+        assert_eq!(super::judge(Some(&undecided), &now, knew, false), nothing);
     }
 
     #[test]
@@ -466,7 +558,10 @@ mod tests {
     #[test]
     fn after_two_hours_nothing_is_waited_for() {
         let noted = [head("o/a#1", "aa")];
-        let at = |waits_for, now| first_result("s", TenantScope::Device, 0, &[], waits_for, now);
+        let at = |waits_for, now| {
+            let knew = Knew::default();
+            first_result("s", TenantScope::Device, 0, knew, waits_for, now)
+        };
         let late = at(Some(&noted), FIRST_RESULT_WAIT);
         assert_eq!(late, (FirstResult::Nothing, Some(noted.to_vec())));
         let none = at(Some(&[]), LATE + 1);

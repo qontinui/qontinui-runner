@@ -290,7 +290,7 @@ fn still_owed(one: &PullRequest, things: &mut Vec<Thing>) {
     for owed in &one.owed {
         let (what, to_do) = match owed {
             Owed::Repair => (
-                "has failed a check",
+                super::ci::FAILED,
                 "Repair it, or register a gate that carries the repair. If it failed without your \
                  doing (a job that never started, or a failure that is on the default branch too), \
                  nothing is to be repaired: report finished again and say so.",

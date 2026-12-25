@@ -194,6 +194,12 @@ fn a_session_is_told_once_why_its_finish_no_longer_counts() {
         Some(ToSay::RedResult(vec!["o/r#1".into()]))
     );
     assert_eq!(s.take_to_say("s"), None);
+    // It stays known through the next finish, and through a report of something
+    // else in between.
+    let told = heads(&["o/r#1"]).unwrap();
+    assert_eq!(s.memory.finished("s", NOW + 5).told_red, told);
+    s.memory.let_go("s");
+    assert_eq!(s.memory.finished("s", NOW + 9).told_red, told);
 
     let mut s = finished();
     let mut later = facts(STANDING, OwnWork::Saved);
