@@ -1,31 +1,23 @@
-//! `classify_child`, ARMED for the `finished_close` arm: which direct children of
-//! a FINISHED session's `claude` are its own MCP shim, and so not background work
+//! `classify_child` over the live process table: which direct children of a
+//! FINISHED session's `claude` are its own MCP shim, and so not background work
 //! (plan `2026-11-04-runner-finished-close-closes-nothing-on-any-box`, Phase 2b;
 //! served `finished-criteria` v11 condition 2).
 //!
-//! Phase 2a ran this beside the census in shadow, and its log on a real Linux and
-//! a real Windows runner showed correct would-admit / would-refuse verdicts
-//! (coord findings under the resource keys `phase-2a-shadow-evidence:linux` and
-//! `phase-2a-shadow-evidence:windows`). Phase 2b arms
-//! it in two places, and ONLY for the `finished_close` arm:
+//! For a finished terminal-hosted session, `has_live_children` does not go by the
+//! 60 s boot-window rule
+//! ([`crate::session::tracking_health::child_signals_work`], which counts a late
+//! non-shell child as work and an early one as infrastructure by its image and
+//! start time alone). [`judge_finished`], applied by
+//! `TrackingHealthReport::replace_boot_window_for_finished`, reads every direct
+//! child: one is not work only when `classify_child` proves it the session's own
+//! shim, or it is a proven stray wait loop. Every other session keeps the window
+//! rule.
 //!
-//! 1. **The census** ([`judge_finished`], applied by
-//!    `TrackingHealthReport::replace_boot_window_for_finished`): for a finished
-//!    terminal-hosted session, `has_live_children` is no longer the 60 s
-//!    boot-window rule ([`crate::session::tracking_health::child_signals_work`],
-//!    which counts a late non-shell child as work and an early one as
-//!    infrastructure by its image and start time alone). It reads every direct
-//!    child: one is not work only when `classify_child` proves it the session's
-//!    own shim, or it is a recorded stray wait loop. Every other session keeps
-//!    the window rule.
-//!    There is ONE census (`wind_down_observer::fresh_pass`, shared by the
-//!    wind-down tick and `/restart-readiness` so the two cannot drift), so the
-//!    replacement shows in both; it is bounded by [`CENSUS_BUDGET`], and a pass
-//!    that does not answer in time reads every child as work.
-//! 2. **The close** ([`shim_children`], through
-//!    `ChildExemption::ShimOrPump`): `graceful_exit`'s any-child refusal, on the
-//!    `finished_close` call only, leaves out a child this judges a shim NOW,
-//!    from a fresh read. Every other `graceful_exit` caller counts every child.
+//! There is ONE census (`wind_down_observer::fresh_pass`, shared by the wind-down
+//! tick and `/restart-readiness` so the two cannot drift), so this shows in both;
+//! it is bounded by [`CENSUS_BUDGET`], and a pass that does not answer in time
+//! reads every child as work. Whether a finished session's tab closes by itself
+//! does not depend on it: `session::closing` goes by Claude Code's own record.
 //!
 //! The reads follow the clause's binding rule: a fresh process table, then the
 //! RAW argv of every member of every finished session's child subtrees, then a
@@ -64,7 +56,7 @@
 //! makes no further read at all: every verdict would be UNKNOWN whatever the
 //! argv read and second walk found.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -87,16 +79,9 @@ const ARGV_BUDGET: Duration = Duration::from_secs(2);
 
 /// What the CENSUS (`tracking_health::compute`, which `/restart-readiness`
 /// shares with the wind-down tick) waits for the classification: a few walks'
-/// worth, not the whole [`PASS_BUDGET`]. Past it every child of a finished
-/// session counts as work for that census, and the next one tries again.
+/// worth, not the budgets of its three reads together. Past it every child of a
+/// finished session counts as work for that census, and the next one tries again.
 const CENSUS_BUDGET: Duration = Duration::from_secs(3);
-
-/// The whole pass is bounded too — its three reads' budgets and a second for
-/// the judgement — so a census never waits longer than this on it.
-const PASS_BUDGET: Duration = WALK_BUDGET
-    .saturating_mul(2)
-    .saturating_add(ARGV_BUDGET)
-    .saturating_add(Duration::from_secs(1));
 
 /// The pass's blocking reads still running on the pool, by [`LiveRead`].
 static LIVE_READS: LiveReads = LiveReads::new();
@@ -340,7 +325,7 @@ pub async fn judge_finished(
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             info!(
-                "finished_close: the in-process process-table read is switched off \
+                "classify_finished: the in-process process-table read is switched off \
                  (QONTINUI_PROCESS_TABLE_IN_PROCESS=0) — classify_child cannot judge a child, \
                  so every child of a finished session counts as work on this runner"
             );
@@ -368,34 +353,6 @@ pub async fn judge_finished(
     )
 }
 
-/// The children of `claude` (one of `children`, its direct children) that
-/// `classify_child` judges the session's own shim NOW: a fresh judgement, made
-/// at the close's own probe. Empty when nothing could be judged — fail closed.
-pub async fn shim_children(claude: u32, children: &[u32]) -> BTreeSet<u32> {
-    if process_tree::in_process_table_read_disabled() || children.is_empty() {
-        return BTreeSet::new();
-    }
-    let Some(judged) = judge_bounded(&[(String::new(), claude)], PASS_BUDGET).await else {
-        return BTreeSet::new();
-    };
-    judged
-        .iter()
-        .flat_map(|(_, verdict)| shim_pids(verdict, children))
-        .collect()
-}
-
-/// PURE: the pids in `children` that `verdict` positively classifies
-/// [`ChildClass::ShimOrPump`]. A verdict whose `claude` could not be bound
-/// carries no child verdicts and so admits none.
-pub fn shim_pids(verdict: &SessionVerdict, children: &[u32]) -> Vec<u32> {
-    verdict
-        .children
-        .iter()
-        .filter(|c| c.class == ChildClass::ShimOrPump && children.contains(&c.pid))
-        .map(|c| c.pid)
-        .collect()
-}
-
 /// The pass gate: may a pass start now? `false` while any blocking read counted
 /// in `live` — necessarily one an earlier pass started and abandoned at its
 /// budget — is still on the pool. A stall is logged at info on its first
@@ -408,14 +365,14 @@ fn admit(live: &LiveReads, stall: &StallLog, now: Instant) -> bool {
         if stall.announce(now) {
             info!(
                 live_reads = reads,
-                "finished_close: {reads} blocking read(s) an earlier classify_child pass started are \
+                "classify_finished: {reads} blocking read(s) an earlier classify_child pass started are \
                  still running past their budget — no pass starts until they return (said again at most \
                  hourly while it lasts)"
             );
         } else {
             debug!(
                 live_reads = reads,
-                "finished_close: blocking reads from an earlier classify_child pass are still running — none started"
+                "classify_finished: blocking reads from an earlier classify_child pass are still running — none started"
             );
         }
         return false;
@@ -448,7 +405,7 @@ async fn judge_bounded(
             info!(
                 finished = sessions.len(),
                 budget_s = budget.as_secs(),
-                "finished_close: classify_child did not finish inside its budget — no verdict this census"
+                "classify_finished: classify_child did not finish inside its budget — no verdict this census"
             );
             None
         }
@@ -465,7 +422,7 @@ fn log_judged(judged: &[(String, SessionVerdict)]) {
             session_id = %session_id,
             claude_pid = verdict.claude_pid,
             children = %detail(verdict),
-            "finished_close: classify_child {} ({})",
+            "classify_finished: classify_child {} ({})",
             verdict.word(),
             verdict.classes()
         );
@@ -474,7 +431,7 @@ fn log_judged(judged: &[(String, SessionVerdict)]) {
     drop(last);
     info!(
         finished = judged.len(),
-        "finished_close: classify_child pass — {}",
+        "classify_finished: classify_child pass — {}",
         pass_tally(judged)
     );
 }
@@ -615,57 +572,6 @@ mod tests {
         let (log, next) = changed(&next, &judged);
         assert_eq!(log, vec![0]);
         assert!(!next.contains_key("b"));
-    }
-
-    fn child(pid: u32, class: ChildClass) -> ChildVerdict {
-        ChildVerdict {
-            pid,
-            class,
-            chain: None,
-            reason: String::new(),
-            stray: None,
-        }
-    }
-
-    /// The close's exemption admits exactly the children the verdict proves a
-    /// shim AND that are direct children asked about; work, unknown, a child
-    /// not asked about and an unbound `claude` admit nothing.
-    #[test]
-    fn only_a_proven_shim_among_the_asked_children_is_admitted() {
-        let verdict = SessionVerdict {
-            claude_pid: 10,
-            admit: false,
-            children: vec![
-                child(11, ChildClass::ShimOrPump),
-                child(12, ChildClass::Work),
-                child(13, ChildClass::Unknown),
-                child(14, ChildClass::ShimOrPump),
-            ],
-            refusal: None,
-            pinned_by_strays: false,
-        };
-        assert_eq!(shim_pids(&verdict, &[11, 12, 13]), vec![11]);
-        assert!(shim_pids(&verdict, &[12, 13]).is_empty());
-        assert!(shim_pids(&verdict, &[]).is_empty());
-        let unbound = SessionVerdict {
-            claude_pid: 10,
-            admit: false,
-            children: Vec::new(),
-            refusal: Some("claude 10 is missing from a table".to_string()),
-            pinned_by_strays: false,
-        };
-        assert!(shim_pids(&unbound, &[11]).is_empty());
-    }
-
-    /// With nothing to ask about, `shim_children` reads nothing and admits
-    /// nothing; so does a pid that is no process at all (no table row, so the
-    /// `claude` cannot be bound).
-    #[tokio::test]
-    async fn shim_children_fails_closed() {
-        assert!(shim_children(10, &[]).await.is_empty());
-        assert!(shim_children(4_000_000_003, &[4_000_000_004])
-            .await
-            .is_empty());
     }
 
     #[test]

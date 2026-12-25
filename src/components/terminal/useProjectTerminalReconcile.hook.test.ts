@@ -59,6 +59,30 @@ function renderReconcile(): ReturnType<typeof useProjectTerminalReconcile> {
 }
 
 describe("useProjectTerminalReconcile moveThem (the hook's own entry)", () => {
+  it("opens every replacement for the person who clicked, however long the reads take", async () => {
+    const fx = effects();
+    session.current = {
+      tabs: [PANE, { ...PANE, id: "pwsh-2" }],
+      ...fx,
+      shellIntegration: {
+        lastPromptMark: (): ShellPromptMark => "prompt_start",
+        announcesCommandStarts: () => true,
+      },
+    };
+    const hook = renderReconcile();
+    const click = { isActive: true };
+    vi.stubGlobal("navigator", { userActivation: click });
+    const moving = hook.moveThem();
+    click.isActive = false;
+    await moving;
+    vi.unstubAllGlobals();
+
+    expect(fx.createTerminal.mock.calls.map((call: unknown[]) => call[3])).toEqual([
+      { label: expect.any(String), queued: 2, startedByPerson: true },
+      { label: expect.any(String), queued: 1, startedByPerson: true },
+    ]);
+  });
+
   beforeEach(() => {
     probeMock.mockReset();
     probeMock.mockResolvedValue(pwshNoChildren);

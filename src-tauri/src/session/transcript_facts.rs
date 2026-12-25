@@ -1,31 +1,23 @@
-//! What a Claude Code transcript says happened AFTER a finish — the newest real
-//! prompt, the newest record that opened a turn, and the newest assistant
-//! line — read from the tail of the NEWEST copy of the session's transcript.
+//! What a Claude Code transcript says happened AFTER a finish — the newest
+//! record that opened a turn, the newest assistant line, and whether the newest
+//! turn has ended — read from the tail of the NEWEST copy of the session's
+//! transcript.
 //!
-//! Plan
-//! `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
-//! D6 and Phase 1. The close guard's revival arm
-//! ([`super::finished_close_guard`]) judges these against coord's finish stamp,
-//! by the one rule `finish_state` already applies in
-//! `scripts/close-finished-sessions.py` (served `finished-criteria` condition
-//! 4: a turn newer than the finish keeps the session open).
+//! The closer of finished sessions (`closing/activity.rs`) holds these against
+//! the time of the finish: a turn newer than the finish keeps the session open
+//! (served `finished-criteria` condition 4).
 //!
 //! ## Why not [`super::transcript_last_turn::last_turn_ms`]
 //!
 //! It returns the time of the last real `user`/`assistant` line. Against that
 //! time the finish turn's own trailing reply reads as a revival, and a turn
 //! opener that is not a prompt (a Session Bus delivery, a `/loop` or
-//! ScheduleWakeup wake, a queued message) is missed. This reader keeps the
-//! three times apart, mirroring `transcript_facts` / `turn_open` /
-//! `opener_class` in that script.
+//! ScheduleWakeup wake, a queued message) is missed. This reader keeps the two
+//! times apart, mirroring `transcript_facts` / `turn_open` in
+//! `scripts/close-finished-sessions.py` (qontinui-claude-config).
 //!
 //! ## What counts
 //!
-//! * **A prompt** (`last_prompt_ms`): a `user` line that is not `isMeta`, not
-//!   `isCompactSummary`, whose content carries no `tool_result`, whose text is
-//!   not empty, and does not start with one of [`NON_PROMPT`]. A built-in
-//!   command Claude Code answers itself (`<command-name>/model` followed by a
-//!   `<local-command-stdout>` record) is taken back off.
 //! * **A turn opener** (`last_turn_open_ms`): any `user` line that opens a turn
 //!   outside a running one — a prompt, a Session Bus delivery (a non-meta
 //!   `<system-reminder>Session Bus …` line), a peer message, a
@@ -33,11 +25,16 @@
 //!   and a `queue-operation` `enqueue` record, which is input queued for the
 //!   session. A `tool_result`, a compaction summary, a line inside a running
 //!   turn, and [`NOT_A_TURN`] lines (a meta `<system-reminder>`, a local
-//!   command's caveat or output, an interrupt) open none. Counting the queue
+//!   command's caveat or output, an interrupt) open none. A built-in command
+//!   Claude Code answers itself (`<command-name>/model` followed by a
+//!   `<local-command-stdout>` record) is taken back off. Counting the queue
 //!   record is the conservative direction: it can only hold a close.
 //! * **Assistant work** (`last_asst_ms`): the newest `assistant` line.
+//! * **The end of the turn** (`turn_ended`): no reply is being written and no
+//!   tool result is still to come. A Stop hook that lets a turn go on continues
+//!   that turn; its text opens none.
 //!
-//! A compaction summary is none of the three: Claude Code compacts an IDLE
+//! A compaction summary is neither: Claude Code compacts an IDLE
 //! session on its own, writing an `isCompactSummary` user line with no turn
 //! around it (finding `2913808f`: one at +3284 s past a finish).
 //!
@@ -52,12 +49,12 @@
 //! `--resume` itself relies on; the first is read.
 //!
 //! Only the tail is read: [`TAIL_WIDE`] first, and [`TAIL_DEEP`] once when that
-//! window does not reach back to the finish stamp. Each window's answer is
+//! window does not reach back to the finish. Each window's answer is
 //! cached per path on the file's [`FileStamp`] — the same `(len, mtime)` key
 //! [`super::transcript_last_turn`] uses — so an unchanged file is never re-read.
 //! [`TranscriptFacts::window_floor_ms`] says how far back a window reached; a
-//! window that reached neither the start of the file nor the stamp cannot rule
-//! a revival out, and the guard reads that as UNKNOWN.
+//! window that reached neither the start of the file nor the finish cannot rule
+//! a turn after it out, and has to be treated as unread.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -65,21 +62,11 @@ use std::sync::{Mutex, OnceLock};
 
 use super::transcript_last_turn::{last_turn_ms, FileStamp, ReadBudget, TurnRead, TAIL_WIDE};
 use crate::agent_worktree::custody::{order_by_newest_turn, TranscriptCopy};
-use qontinui_runner_lib::file_tail::read_tail_lossy;
+use qontinui_runner_lib::file_tail::{read_tail_lossy, read_tail_lossy_before};
 
 /// The second, deeper window, read once when [`TAIL_WIDE`] did not reach back
-/// to the finish stamp.
+/// to the finish.
 pub const TAIL_DEEP: u64 = 16 * 1024 * 1024;
-
-/// User lines that are not a new instruction (`NON_PROMPT` in the script).
-pub const NON_PROMPT: [&str; 6] = [
-    "<task-notification>",
-    "This session is being continued",
-    "<local-command",
-    "Caveat:",
-    "<system-reminder>",
-    "[Request interrupted",
-];
 
 /// User lines that open no turn even outside one (`NOT_A_TURN` in the script);
 /// a `<system-reminder>` one only when it is META — a non-meta one is a Session
@@ -91,18 +78,26 @@ pub const NOT_A_TURN: [&str; 4] = [
     "[Request interrupted",
 ];
 
+/// How a Stop hook's reason stands in the transcript.
+const STOP_HOOK_FEEDBACK: &str = "Stop hook feedback:";
+
 /// The record Claude Code writes after a built-in command it answered itself.
 const LOCAL_OUTPUT: [&str; 2] = ["<local-command-stdout", "<local-command-stderr"];
+
+/// The command that ends Claude Code: no turn, also when nothing could be written
+/// after it any more.
+const EXIT: &str = "<command-name>/exit</command-name>";
 
 /// What one tail window of one transcript established. Every time is unix ms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TranscriptFacts {
-    /// The newest real prompt.
-    pub last_prompt_ms: Option<i64>,
     /// The newest record that opened a turn, of any kind.
     pub last_turn_open_ms: Option<i64>,
     /// The newest assistant line.
     pub last_asst_ms: Option<i64>,
+    /// The newest turn has ended: its last reply says so, or the record Claude
+    /// Code writes at the end of a turn does, or it was interrupted.
+    pub turn_ended: bool,
     /// The oldest timestamp the window held — how far back it reached.
     pub window_floor_ms: Option<i64>,
     /// The window held the whole file, so nothing older exists.
@@ -146,12 +141,17 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
     // A turn is running: records inside it (a tool result, a skill body
     // injected after a Skill call) open none.
     let mut turn_in = false;
-    // What the newest opener / prompt replaced, so a `<command-name>` answered
-    // locally can be taken back off.
-    let mut turn_before: Option<(Option<i64>, String)> = None;
+    // What the newest opener replaced, so a `<command-name>` answered locally
+    // can be taken back off.
+    let mut turn_before: Option<(Option<i64>, String, bool)> = None;
     let mut turn_text = String::new();
-    let mut prompt_before: Option<(Option<i64>, String)> = None;
-    let mut prompt_text = String::new();
+    // Whether the newest turn is still running, and the prompt that opened it
+    // as long as its end has not been written down.
+    let mut running = false;
+    let mut opened_by: Option<String> = None;
+    // The prompt of the newest `user` record. Every record of a turn names the
+    // same one, tool results included.
+    let mut belongs_to: Option<String> = None;
     for line in tail.lines() {
         let Ok(e) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -169,7 +169,13 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
         if kind == "queue-operation" {
             if e.get("operation").and_then(Value::as_str) == Some("enqueue") {
                 f.last_turn_open_ms = Some(f.last_turn_open_ms.map_or(at, |t| t.max(at)));
+                running = true;
             }
+            continue;
+        }
+        if kind == "system" && e.get("subtype").and_then(Value::as_str) == Some("turn_duration") {
+            running = false;
+            opened_by = None;
             continue;
         }
         let Some(message) = e.get("message").filter(|m| m.is_object()) else {
@@ -179,8 +185,11 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
         let flag = |key: &str| e.get(key).and_then(Value::as_bool) == Some(true);
         match kind {
             "assistant" => {
-                prompt_before = None;
-                turn_in = message.get("stop_reason").and_then(Value::as_str) == Some("tool_use");
+                let stop_reason = message.get("stop_reason").and_then(Value::as_str);
+                turn_in = stop_reason == Some("tool_use");
+                // No reason yet: a reply that is still being written.
+                running = matches!(stop_reason, None | Some("tool_use" | "pause_turn"))
+                    && !flag("isApiErrorMessage");
                 turn_before = None;
                 f.last_asst_ms = Some(at);
             }
@@ -192,9 +201,9 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                 });
                 // An attachment the user sent with no text (an image-only
                 // paste, a document) is still the user speaking: it opens a
-                // turn and is a prompt, even though it carries no text block
-                // (review A3; the served script misses it too, so a revival
-                // made that way would otherwise read as no revival).
+                // turn even though it carries no text block (review A3; the
+                // served script misses it too, so a revival made that way
+                // would otherwise read as no revival).
                 let has_attachment = content.and_then(Value::as_array).is_some_and(|blocks| {
                     blocks.iter().any(|b| {
                         !matches!(
@@ -216,50 +225,54 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                 let t = text.trim_start();
                 let meta = flag("isMeta");
                 let compact = flag("isCompactSummary");
+                let prompt_id = e.get("promptId").and_then(Value::as_str);
+                // A Stop hook that lets the turn go on: the rest of that turn,
+                // not a new one.
+                let goes_on = meta
+                    && t.starts_with(STOP_HOOK_FEEDBACK)
+                    && prompt_id.is_some()
+                    && prompt_id == opened_by.as_deref();
+
+                // A tool call that was killed leaves its turn open for ever. What
+                // is typed after it belongs to another prompt, so to another turn.
+                let another = |id: &str| belongs_to.as_deref().is_some_and(|before| before != id);
+                if !meta && !has_tool_result && prompt_id.is_some_and(another) {
+                    turn_in = false;
+                }
+                belongs_to = prompt_id.map(str::to_string).or(belongs_to);
 
                 // Turn openers (`turn_open` in the script).
                 if starts_with_any(t, &LOCAL_OUTPUT) {
-                    if let Some((at_before, text_before)) = turn_before.take() {
+                    if let Some((at_before, text_before, was_running)) = turn_before.take() {
                         if turn_text.starts_with("<command-name>") {
                             f.last_turn_open_ms = at_before;
                             turn_text = text_before;
+                            running = was_running;
                         }
                     }
                 } else if t.starts_with("[Request interrupted") {
                     turn_in = false;
+                    running = false;
+                } else if goes_on || has_tool_result {
+                    running = true;
                 } else {
-                    let not_a_turn = starts_with_any(t, &NOT_A_TURN)
-                        && (meta || !t.starts_with("<system-reminder>"));
+                    let not_a_turn = t.starts_with(EXIT)
+                        || starts_with_any(t, &NOT_A_TURN)
+                            && (meta || !t.starts_with("<system-reminder>"));
                     let empty = t.is_empty() && !has_attachment;
-                    if !(turn_in || empty || compact || not_a_turn || has_tool_result) {
-                        turn_before = Some((f.last_turn_open_ms, turn_text.clone()));
+                    if !(turn_in || empty || compact || not_a_turn) {
+                        turn_before = Some((f.last_turn_open_ms, turn_text.clone(), running));
                         f.last_turn_open_ms = Some(at);
                         turn_text = unwrap_pasted(t).to_string();
+                        opened_by = prompt_id.map(str::to_string);
+                        running = true;
                     }
-                }
-
-                // Prompts (`last_prompt` in the script, minus tool results).
-                if meta || compact || has_tool_result {
-                    continue;
-                }
-                if starts_with_any(t, &LOCAL_OUTPUT) {
-                    if let Some((at_before, text_before)) = prompt_before.take() {
-                        if prompt_text.starts_with("<command-name>") {
-                            f.last_prompt_ms = at_before;
-                            prompt_text = text_before;
-                        }
-                    }
-                } else if (!text.trim().is_empty() || has_attachment)
-                    && !starts_with_any(t, &NON_PROMPT)
-                {
-                    prompt_before = Some((f.last_prompt_ms, prompt_text.clone()));
-                    f.last_prompt_ms = Some(at);
-                    prompt_text = text.trim().to_string();
                 }
             }
             _ => {}
         }
     }
+    f.turn_ended = !running;
     f
 }
 
@@ -326,14 +339,7 @@ pub fn read_facts(path: &Path, stamp: Option<FileStamp>, window: u64) -> Option<
     // Stat again AFTER the read: a file that grew past the window between the
     // two calls was not read whole, whatever the first length said (review A5).
     let len_after = std::fs::metadata(path).ok()?.len();
-    let whole_file = len.max(len_after) <= window;
-    if unread_lines(&tail, whole_file) > 0 {
-        return None;
-    }
-    let facts = facts_from_tail(&tail, whole_file);
-    if whole_file && facts.window_floor_ms.is_none() {
-        return None;
-    }
+    let facts = facts_of_window(&tail, len.max(len_after) <= window)?;
     if let Some(stamp) = stamp {
         if let Ok(mut guard) = cache().lock() {
             if guard.len() >= CACHE_CAP {
@@ -343,6 +349,27 @@ pub fn read_facts(path: &Path, stamp: Option<FileStamp>, window: u64) -> Option<
         }
     }
     Some(facts)
+}
+
+/// `None` when a line of the window is not a dated record, or when a whole file
+/// holds none.
+fn facts_of_window(tail: &str, whole_file: bool) -> Option<TranscriptFacts> {
+    if unread_lines(tail, whole_file) > 0 {
+        return None;
+    }
+    let facts = facts_from_tail(tail, whole_file);
+    (!whole_file || facts.window_floor_ms.is_some()).then_some(facts)
+}
+
+/// The facts of a transcript as it was when it was `len` bytes long, all of them
+/// whole lines. `None` as for [`read_facts`], and when not even the deep window
+/// shows a turn.
+pub fn facts_before(path: &Path, len: u64) -> Option<TranscriptFacts> {
+    [TAIL_WIDE, TAIL_DEEP].into_iter().find_map(|window| {
+        let tail = read_tail_lossy_before(path, len, window)?;
+        facts_of_window(&tail, len <= window)
+            .filter(|facts| facts.last_turn_open_ms.is_some() || facts.last_asst_ms.is_some())
+    })
 }
 
 /// Every copy of `session_id`'s transcript under `roots`
@@ -381,8 +408,8 @@ pub fn find_copies(roots: &[PathBuf], session_id: &str) -> Result<Vec<Transcript
 /// `Err` when there are several copies and one of them cannot be ranked: its
 /// tail was unreadable, or held no turn. That ordering puts such a copy last,
 /// so an unreadable LIVE copy would hand the read to a stale one, whose turns
-/// all predate the finish, and the revival arm would answer ok. One copy needs
-/// no ranking.
+/// all predate the finish, and a session at work again would read as finished.
+/// One copy needs no ranking.
 pub fn newest_copy(mut copies: Vec<TranscriptCopy>) -> Result<Option<TranscriptCopy>, String> {
     let mut budget = ReadBudget::Unbounded;
     if copies.len() > 1 {
@@ -402,54 +429,6 @@ pub fn newest_copy(mut copies: Vec<TranscriptCopy>) -> Result<Option<TranscriptC
         last_turn_ms(&c.path, c.stamp, &mut budget)
     });
     Ok(copies.into_iter().next())
-}
-
-/// The facts of `session_id`'s newest transcript copy under `roots`, from a
-/// window deep enough to reach `stamp_ms` when the file allows it. `Err` names
-/// why no facts could be read: no copy at all, a root that could not be
-/// listed, several copies of which one could not be ranked, or a newest copy
-/// that could not be read as dated records.
-pub fn facts_for_session_in(
-    roots: &[PathBuf],
-    session_id: &str,
-    stamp_ms: Option<i64>,
-    band_ms: i64,
-) -> Result<TranscriptFacts, String> {
-    let copies = find_copies(roots, session_id)?;
-    let count = copies.len();
-    let Some(copy) = newest_copy(copies)? else {
-        return Err(format!(
-            "no transcript for session {session_id} under any of {} account root(s)",
-            roots.len()
-        ));
-    };
-    let unreadable = || {
-        format!(
-            "the newest of {count} transcript cop(ies), {}, could not be read as dated records",
-            copy.path.display()
-        )
-    };
-    let facts = read_facts(&copy.path, copy.stamp, TAIL_WIDE).ok_or_else(unreadable)?;
-    match stamp_ms {
-        Some(stamp) if !facts.reaches(stamp, band_ms) => {
-            read_facts(&copy.path, copy.stamp, TAIL_DEEP).ok_or_else(unreadable)
-        }
-        _ => Ok(facts),
-    }
-}
-
-/// [`facts_for_session_in`] over every Claude config root this machine has.
-pub fn facts_for_session(
-    session_id: &str,
-    stamp_ms: Option<i64>,
-    band_ms: i64,
-) -> Result<TranscriptFacts, String> {
-    facts_for_session_in(
-        &crate::terminal::transcript::find_claude_config_dirs(),
-        session_id,
-        stamp_ms,
-        band_ms,
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -641,9 +620,9 @@ mod tests {
     }
 
     /// Review A3: a user line carrying only an attachment (no text block) is
-    /// the user speaking, so it opens a turn and is the newest prompt.
+    /// the user speaking, so it opens a turn.
     #[test]
-    fn an_attachment_only_user_line_is_a_prompt_and_opens_a_turn() {
+    fn an_attachment_only_user_line_opens_a_turn() {
         let f = facts(&[
             user(0, serde_json::json!("fix the bug"), &[]),
             said(5, "end_turn"),
@@ -654,27 +633,148 @@ mod tests {
             ),
             said(65, "end_turn"),
         ]);
-        assert_eq!(f.last_prompt_ms, Some(t(60)));
         assert_eq!(f.last_turn_open_ms, Some(t(60)));
 
-        // A tool result is still not one.
+        // A tool result opens none.
         let g = facts(&[
             user(0, serde_json::json!("fix the bug"), &[]),
             tool_call(5),
             tool_result(6),
             said(7, "end_turn"),
         ]);
-        assert_eq!(g.last_prompt_ms, Some(t(0)));
         assert_eq!(g.last_turn_open_ms, Some(t(0)));
+    }
+
+    #[test]
+    fn a_turn_ends_with_its_last_reply() {
+        let asked = user(0, serde_json::json!("fix the bug"), &[]);
+        let ended = |rest: &[String]| {
+            let mut lines = vec![asked.clone()];
+            lines.extend_from_slice(rest);
+            facts(&lines).turn_ended
+        };
+        assert!(facts(&[]).turn_ended);
+        assert!(!ended(&[]), "no reply yet");
+        assert!(ended(&[said(5, "end_turn")]));
+        assert!(!ended(&[tool_call(5)]));
+        assert!(!ended(&[tool_call(5), tool_result(6)]));
+        assert!(ended(&[tool_call(5), tool_result(6), said(7, "end_turn")]));
+
+        let record = |sec: i64, kind: &str, more: serde_json::Value| {
+            let mut e = serde_json::json!({"type": kind, "timestamp": at(sec)});
+            e.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            e.to_string()
+        };
+        // Claude Code writes each block of a reply as it comes, the reason with
+        // the last one.
+        let half = record(
+            5,
+            "assistant",
+            serde_json::json!({"message": {"role": "assistant", "stop_reason": null, "content": []}}),
+        );
+        assert!(!ended(&[half]));
+        let limit = record(
+            5,
+            "assistant",
+            serde_json::json!({"isApiErrorMessage": true,
+                "message": {"role": "assistant", "stop_reason": null, "content": []}}),
+        );
+        assert!(ended(&[limit]));
+        let over = record(7, "system", serde_json::json!({"subtype": "turn_duration"}));
+        assert!(ended(&[tool_call(5), over]));
+        let interrupted = user(6, serde_json::json!("[Request interrupted by user]"), &[]);
+        assert!(ended(&[tool_call(5), interrupted]));
+        let queued = record(
+            6,
+            "queue-operation",
+            serde_json::json!({"operation": "enqueue"}),
+        );
+        assert!(!ended(&[said(5, "end_turn"), queued]));
+
+        // A command Claude Code answers itself leaves things as they were.
+        let command = user(
+            8,
+            serde_json::json!("<command-name>/model</command-name>"),
+            &[],
+        );
+        let answer = user(9, serde_json::json!("<local-command-stdout>ok"), &[]);
+        assert!(ended(&[
+            said(5, "end_turn"),
+            command.clone(),
+            answer.clone()
+        ]));
+        assert!(!ended(&[command, answer]));
+    }
+
+    #[test]
+    fn a_stop_hook_that_lets_a_turn_go_on_opens_none() {
+        let of = |sec: i64, prompt_id: &str, text: &str, meta: bool| {
+            serde_json::json!({
+                "type": "user", "timestamp": at(sec), "promptId": prompt_id, "isMeta": meta,
+                "message": {"role": "user", "content": text},
+            })
+            .to_string()
+        };
+        let turn = |feedback_of: &str| {
+            facts(&[
+                of(0, "p1", "fix the bug", false),
+                said(5, "end_turn"),
+                of(6, feedback_of, "Stop hook feedback:\nreport it first", true),
+            ])
+        };
+        let same = turn("p1");
+        assert_eq!(
+            (same.last_turn_open_ms, same.turn_ended),
+            (Some(t(0)), false)
+        );
+        let another = turn("p2");
+        assert_eq!(
+            (another.last_turn_open_ms, another.turn_ended),
+            (Some(t(6)), false)
+        );
+    }
+
+    /// Its `claude` was killed during the call, so no result was ever written.
+    #[test]
+    fn a_prompt_after_a_killed_tool_call_opens_a_turn() {
+        let of = |sec: i64, prompt_id: Option<&str>, meta: bool, content: serde_json::Value| {
+            serde_json::json!({
+                "type": "user", "timestamp": at(sec), "promptId": prompt_id, "isMeta": meta,
+                "message": {"role": "user", "content": content},
+            })
+            .to_string()
+        };
+        let result = serde_json::json!([{"type": "tool_result", "content": "ok"}]);
+        let opened = |later: String| {
+            let records = [
+                of(0, Some("p1"), false, serde_json::json!("fix the bug")),
+                said(5, "tool_use"),
+                of(6, Some("p1"), false, result.clone()),
+                said(7, "tool_use"),
+                later,
+            ];
+            // The window may begin after the prompt that opened the turn.
+            let whole = facts(&records).last_turn_open_ms;
+            (whole, facts(&records[1..]).last_turn_open_ms)
+        };
+        let typed = |id, meta| of(60, id, meta, serde_json::json!("go on"));
+        let new = (Some(t(60)), Some(t(60)));
+        let same = (Some(t(0)), None);
+        assert_eq!(opened(typed(Some("p2"), false)), new);
+        assert_eq!(opened(typed(Some("p1"), false)), same);
+        assert_eq!(opened(typed(Some("p2"), true)), same);
+        assert_eq!(opened(typed(None, false)), same);
     }
 
     const WAKE: &str = "<task-notification>scheduled wake-up</task-notification>";
     const SCHEDULED_WAKE: &str = "Scheduled wake-up: re-run the deploy check.";
 
     /// The script's `turn_cases`, translated: which record opened the newest
-    /// turn, and which is the newest prompt.
+    /// turn.
     #[test]
-    fn turn_openers_and_prompts_match_the_scripts_turn_cases() {
+    fn turn_openers_match_the_scripts_turn_cases() {
         // A wake, a peer message (meta), then a turn that injects a skill body
         // mid-turn: the peer message opened the newest turn.
         let f = facts(&[
@@ -704,7 +804,6 @@ mod tests {
             said(304, "end_turn"),
         ]);
         assert_eq!(f.last_turn_open_ms, Some(t(300)));
-        assert_eq!(f.last_prompt_ms, Some(t(0)));
         assert_eq!(f.last_asst_ms, Some(t(304)));
 
         // Nothing after the prompt opens a turn: a meta reminder, a caveat, a
@@ -733,7 +832,6 @@ mod tests {
             ),
         ]);
         assert_eq!(f.last_turn_open_ms, Some(t(0)));
-        assert_eq!(f.last_prompt_ms, Some(t(0)));
 
         // An interrupted turn ends there, so the wake after it opens one.
         let f = facts(&[
@@ -747,10 +845,9 @@ mod tests {
             user(50, serde_json::json!(WAKE), &[]),
         ]);
         assert_eq!(f.last_turn_open_ms, Some(t(50)));
-        assert_eq!(f.last_prompt_ms, Some(t(0)), "a wake is never a prompt");
 
         // coord's Session Bus delivery is a NON-meta system reminder, and it
-        // opens a turn; it is not a prompt.
+        // opens a turn.
         let f = facts(&[
             user(0, serde_json::json!("fix the bug"), &[]),
             said(5, "end_turn"),
@@ -767,10 +864,8 @@ mod tests {
             said(65, "end_turn"),
         ]);
         assert_eq!(f.last_turn_open_ms, Some(t(60)));
-        assert_eq!(f.last_prompt_ms, Some(t(0)));
 
-        // A session's own scheduled wake is a META record: it opens a turn,
-        // and is never a prompt.
+        // A session's own scheduled wake is a META record: it opens a turn.
         let f = facts(&[
             user(0, serde_json::json!("fix the bug"), &[]),
             said(5, "end_turn"),
@@ -778,12 +873,61 @@ mod tests {
             said(65, "end_turn"),
         ]);
         assert_eq!(f.last_turn_open_ms, Some(t(60)));
-        assert_eq!(f.last_prompt_ms, Some(t(0)));
+    }
+
+    #[test]
+    fn the_command_that_ends_claude_code_opens_no_turn() {
+        let exit = "<command-name>/exit</command-name>\n            <command-message>exit</command-message>";
+        let said_goodbye = "<local-command-stdout>See ya!</local-command-stdout>";
+        let mut lines = vec![
+            user(0, serde_json::json!("go"), &[]),
+            said(5, "end_turn"),
+            user(60, serde_json::json!(exit), &[]),
+        ];
+        for _ in 0..2 {
+            let f = facts(&lines);
+            assert_eq!((f.last_turn_open_ms, f.turn_ended), (Some(t(0)), true));
+            lines.push(user(61, serde_json::json!(said_goodbye), &[]));
+        }
+        // Nor does it end one.
+        let f = facts(&[
+            user(0, serde_json::json!("go"), &[]),
+            user(60, serde_json::json!(exit), &[]),
+        ]);
+        assert!(!f.turn_ended);
+    }
+
+    #[test]
+    fn a_transcript_is_read_as_it_was_before_it_went_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.jsonl");
+        let first = [user(0, serde_json::json!("go"), &[]), said(5, "end_turn")];
+        write(&p, &first);
+        let len = std::fs::metadata(&p).unwrap().len();
+        let mut all = first.to_vec();
+        all.push(user(500, serde_json::json!("and again"), &[]));
+        write(&p, &all);
+        assert!(!read_facts(&p, None, TAIL_WIDE).unwrap().turn_ended);
+        let f = facts_before(&p, len).unwrap();
+        assert_eq!((f.last_turn_open_ms, f.turn_ended), (Some(t(0)), true));
+
+        // One line longer than the first window: the turn is behind it.
+        let long = serde_json::json!({
+            "type": "attachment", "timestamp": at(6), "x": "x".repeat(TAIL_WIDE as usize),
+        });
+        all.insert(2, long.to_string());
+        write(&p, &all);
+        let len = std::fs::metadata(&p).unwrap().len() - all[3].len() as u64 - 1;
+        assert_eq!(facts_before(&p, len).unwrap().last_asst_ms, Some(t(5)));
+        // Nothing at all, or a line that cannot be read, is no answer.
+        assert_eq!(facts_before(&p, 0), None);
+        write(&p, &["{cut off".to_string()]);
+        assert_eq!(facts_before(&p, 9), None);
     }
 
     /// Phase 0 (finding `2913808f`): a compaction summary written while the
-    /// session sat idle — 3284 s after its finish — is neither a prompt nor a
-    /// turn opener nor assistant work.
+    /// session sat idle — 3284 s after its finish — is neither a turn opener nor
+    /// assistant work.
     #[test]
     fn an_idle_compaction_summary_is_not_activity() {
         let f = facts(&[
@@ -795,7 +939,6 @@ mod tests {
                 &["isCompactSummary"],
             ),
         ]);
-        assert_eq!(f.last_prompt_ms, Some(t(0)));
         assert_eq!(f.last_turn_open_ms, Some(t(0)));
         assert_eq!(f.last_asst_ms, Some(t(30)));
     }
@@ -826,7 +969,6 @@ mod tests {
             rec("queue-operation", Some("enqueue"), 90),
         ]);
         assert_eq!(f.last_turn_open_ms, Some(t(90)));
-        assert_eq!(f.last_prompt_ms, Some(t(0)));
     }
 
     #[test]
@@ -895,11 +1037,9 @@ mod tests {
         assert_eq!(copies.len(), 2);
         let newest = newest_copy(copies).unwrap().unwrap();
         assert_eq!(newest.config_dir, live_root);
-        let f = facts_for_session_in(&roots, sid, Some(t(600)), 1000).unwrap();
-        assert_eq!(f.last_prompt_ms, Some(t(4000)));
+        let f = read_facts(&newest.path, newest.stamp, TAIL_WIDE).unwrap();
+        assert_eq!(f.last_turn_open_ms, Some(t(4000)));
 
-        // No copy anywhere is an error, never empty facts.
-        assert!(facts_for_session_in(&roots, "no-such-session", Some(0), 1000).is_err());
         // A root with no `projects` dir holds none — not an error.
         let bare = tmp.path().join(".claude-empty");
         std::fs::create_dir_all(&bare).unwrap();
@@ -913,7 +1053,7 @@ mod tests {
         write(&p, &[user(0, serde_json::json!("go"), &[])]);
         let stamp = std::fs::metadata(&p).ok().map(|m| FileStamp::of(&m));
         let first = read_facts(&p, stamp, TAIL_WIDE).unwrap();
-        assert_eq!(first.last_prompt_ms, Some(t(0)));
+        assert_eq!(first.last_turn_open_ms, Some(t(0)));
         // Same stamp: the cached answer, even if the bytes were swapped under
         // an identical (len, mtime) — which is the cache's stated contract.
         assert_eq!(read_facts(&p, stamp, TAIL_WIDE), Some(first));
@@ -925,10 +1065,8 @@ mod tests {
             ],
         );
         let restamped = std::fs::metadata(&p).ok().map(|m| FileStamp::of(&m));
-        assert_eq!(
-            read_facts(&p, restamped, TAIL_WIDE).unwrap().last_prompt_ms,
-            Some(t(500))
-        );
+        let reread = read_facts(&p, restamped, TAIL_WIDE).unwrap();
+        assert_eq!(reread.last_turn_open_ms, Some(t(500)));
         assert!(read_facts(&tmp.path().join("gone.jsonl"), None, TAIL_WIDE).is_none());
     }
 
@@ -1010,7 +1148,6 @@ mod tests {
         let copies = find_copies(&roots, sid).unwrap();
         assert_eq!(copies.len(), 2);
         assert!(newest_copy(copies).is_err());
-        assert!(facts_for_session_in(&roots, sid, Some(t(600)), 1000).is_err());
         // One copy needs no ranking.
         let only = find_copies(&[a], sid).unwrap();
         assert_eq!(only.len(), 1);

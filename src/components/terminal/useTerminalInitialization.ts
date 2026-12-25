@@ -26,7 +26,7 @@ import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
 import { fetchLiveClaudeSessionIds } from "./liveClaudeSessions";
 import { runClaimedRestoreResume } from "./resumeGate";
 import { createLogger } from "@/lib/logger";
-import type { ResourceGuardSource } from "@/lib/resourceGuard";
+import type { SpawnSource } from "./spawnSource";
 import {
   loadDefaultConfigHome,
   resolveAccountDir,
@@ -1783,7 +1783,7 @@ interface UseTerminalInitializationParams {
   terminalRefs: React.MutableRefObject<Map<string, React.RefObject<TerminalInstanceHandle | null>>>;
   reconnectToExistingSessions: () => Promise<string[] | null>;
   /**
-   * The cold-restore loop passes a `ResourceGuardSource` ("session restore",
+   * The cold-restore loop passes a `SpawnSource` ("session restore",
    * with the records still ahead of it), so a resource-guard refusal mid-restore
    * says what is asking and how many more may follow.
    */
@@ -1791,7 +1791,7 @@ interface UseTerminalInitializationParams {
     title?: string,
     workingDir?: string,
     tenantId?: string,
-    spawnSource?: ResourceGuardSource,
+    spawnSource?: SpawnSource,
   ) => Promise<string | null>;
   createPlanTab: (filePath: string) => string | null;
   /**
@@ -2582,6 +2582,7 @@ export function useTerminalInitialization({
           const tabId = await createTerminal(tabName, rec.workingDir, undefined, {
             label: "session restore",
             queued: openRecords.length - recIndex,
+            startedByPerson: false,
           });
           if (!tabId) continue;
           // Only a tab that will type a resume replaces a dead pane (review

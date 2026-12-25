@@ -176,6 +176,12 @@ export interface FleetSessionsResponse {
   interactivityEventsPresent?: boolean;
   /** The freshness window coord applied, in seconds (a compiled constant). */
   freshForSecs?: number;
+  /**
+   * How finished sessions stand on each computer. Served only when it is asked
+   * for; ABSENT then ⇒ a coord that predates the `leftOpen` filter and ignores
+   * it, so the rows are every session there is.
+   */
+  computers?: unknown[];
 }
 
 export interface FleetSessionsQuery {

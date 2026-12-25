@@ -1,7 +1,9 @@
 //! Shared fixtures for the guard and decide tests: a session that is, in every
 //! axis, a clean finished one the guard clears.
 
-use crate::model::{Dials, HostCaps, ItemKind, ItemState, Owner, WorkItemView};
+use crate::model::{
+    Action, Decision, Dials, HostCaps, ItemKind, ItemState, ObserveWhy, Owner, WorkItemView,
+};
 use crate::state::{
     Activity, Custody, CustodyAxis, Declared, FinishKind, Hosting, Input, Instance, Mode, Observed,
     OwnedAxis, PaneKind, PaneShape, Parked, SelfConts, SessionState, Timestamp, Tri,
@@ -63,6 +65,19 @@ pub fn closable() -> SessionState {
     s.revived = Observed::new(Tri::False, NOW);
     s.coord_finished = Observed::new(Tri::True, NOW);
     s
+}
+
+/// The guard cleared this finished session: it owes nothing, and every conjunct
+/// read `True`. The answer is asked as well as the guard, because the report
+/// rides beside every answer, that of a close already in flight included.
+pub fn clears(d: &Decision) -> bool {
+    let owes_nothing = matches!(
+        d.action,
+        Action::Observe {
+            why: ObserveWhy::NothingOwed
+        }
+    );
+    owes_nothing && !d.guards.is_empty() && d.guards.iter().all(|g| g.value.is_true())
 }
 
 pub fn item(id: &str, kind: ItemKind, state: ItemState) -> WorkItemView {

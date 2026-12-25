@@ -32,8 +32,9 @@
 //!    [`super::dirty::probe_reclaim_dirty`] permits removal. The runner's own
 //!    provisioned scaffolding (`.mcp.json`, `.claude/commands`, `.claude/skills`)
 //!    is then deleted — exactly the `??` entries porcelain lists that
-//!    [`super::dirty::is_scaffolding_path`] accepts — and porcelain must then
-//!    read EMPTY.
+//!    [`super::dirty::is_scaffolding_path`] accepts, and those under `.claude`
+//!    that hold nothing [`super::dirty::somebodys_work`] names — and porcelain
+//!    must then read EMPTY.
 //!
 //! The removal itself is `git worktree remove <path>` WITHOUT `--force`, so
 //! git's own refusal of a dirty tree stays a second, independent guard (D3).
@@ -564,6 +565,7 @@ fn delete_scaffolding(tree: &Path) -> Result<(), KeepReason> {
     let porcelain = git_stdout(tree, PORCELAIN_ALL, "remove_unspawned: scaffolding listing")
         .map_err(KeepReason::Scaffolding)?;
     let mut targets = Vec::new();
+    let mut work_under_claude = None;
     for line in porcelain.lines() {
         let line = line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
@@ -579,9 +581,23 @@ fn delete_scaffolding(tree: &Path) -> Result<(), KeepReason> {
             }
         };
         let entry = super::dirty::unquote(rest.trim());
-        if !super::dirty::is_scaffolding_path(entry) {
+        // git may name a whole folder that it ignores.
+        let folder = entry.trim_end_matches('/');
+        let work = if super::dirty::is_scaffolding_path(entry) {
+            None
+        } else if Path::new(folder).starts_with(".claude") {
+            if work_under_claude.is_none() {
+                work_under_claude = Some(claude_work(tree)?);
+            }
+            let mut all = work_under_claude.iter().flatten();
+            let work = all.find(|file| Path::new(file).starts_with(folder));
+            work.cloned()
+        } else {
+            Some(entry.to_string())
+        };
+        if let Some(work) = work {
             return Err(if ignored {
-                KeepReason::IgnoredContent(entry.to_string())
+                KeepReason::IgnoredContent(work)
             } else {
                 KeepReason::Scaffolding(format!("unexpected porcelain entry {line:?}"))
             });
@@ -612,6 +628,28 @@ fn delete_scaffolding(tree: &Path) -> Result<(), KeepReason> {
         })?;
     }
     Ok(())
+}
+
+/// The files under `.claude` that the runner did not write, ignored ones
+/// included. One that only may be the runner's is taken for it: no child ever
+/// ran in this tree.
+fn claude_work(tree: &Path) -> Result<Vec<String>, KeepReason> {
+    use crate::session::served_residue::{served_files, Git, Ignored, ServedRefs};
+    let listed = git_stdout(
+        tree,
+        &["ls-files", "--others", "-z", "--", ".claude"],
+        "remove_unspawned: what .claude holds",
+    )
+    .map_err(KeepReason::Scaffolding)?;
+    let listed = listed.split('\0').filter(|path| !path.is_empty());
+    let workspace = crate::workspace_paths::runner_workspace_root().into_root();
+    let refs = ServedRefs::under(workspace.as_deref());
+    let served = served_files(tree, &refs, &Git::new(GIT_TIMEOUT), Ignored::Judged);
+    if let Some(why) = served.unjudged {
+        return Err(KeepReason::Scaffolding(why));
+    }
+    let listed = listed.map(str::to_string).collect();
+    Ok(super::dirty::somebodys_work(tree, listed, served).work)
 }
 
 /// After the allocation's last tree is gone: delete the two runner-written

@@ -13,9 +13,7 @@ fn report(s: &SessionState) -> GuardReport {
 #[test]
 fn a_clean_finished_idle_session_clears_every_conjunct() {
     let r = report(&closable());
-    assert!(r.verdict().is_true(), "{:?}", r.first_not_true());
-    assert!(r.close_proof().is_some());
-    assert!(matches!(close_action(&r, NOW), Some(Action::Close { .. })));
+    assert!(r.verdict().is_true(), "{:?}", r.guards);
 }
 
 fn expect_not_true(mut s: SessionState, mutate: impl FnOnce(&mut SessionState), id: GuardId) {
@@ -28,7 +26,6 @@ fn expect_not_true(mut s: SessionState, mutate: impl FnOnce(&mut SessionState), 
         .find(|g| g.id == id)
         .expect("conjunct present");
     assert!(!hit.value.is_true(), "{id:?}: {hit:?}");
-    assert!(close_action(&r, NOW).is_none());
 }
 
 #[test]
@@ -376,124 +373,9 @@ fn interim_narrowing_applies_on_the_interim_host_only() {
         .is_true());
 }
 
-#[test]
-fn cleared_but_for_grace_names_a_pending_grace_only() {
-    let mut s = closable();
-    s.activity = Observed::new(
-        Activity::Idle {
-            since_turn_end: NOW,
-            grace_from: Timestamp(NOW.0 - 5 * MIN),
-        },
-        NOW,
-    );
-    let r = report(&s);
-    assert!(r.cleared_but_for_grace());
-    assert_eq!(r.grace_until, Some(Timestamp(NOW.0 + 5 * MIN)));
-    s.coord_finished = Observed::new(Tri::False, NOW);
-    assert!(!report(&s).cleared_but_for_grace());
-}
-
-/// S1: `Action::Close` has exactly one construction site in the crate's
-/// non-test source. Every `.rs` file under `src/` is scanned (the directory is
-/// walked at test time, so a new file cannot hide a second site). The scan
-/// works on the whole file with comments and string literals blanked, so a
-/// multi-line `Action::Close\n{` is caught, as is `use Action::Close` (an
-/// import that would make a bare `Close { .. }` construction possible).
-/// Pattern uses (`{ .. }`) are not constructions. Test modules (`tests.rs`,
-/// `testkit.rs`, and everything after a `#[cfg(test)]` line) are excluded.
-#[test]
-fn s1_action_close_has_exactly_one_construction_site() {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for e in std::fs::read_dir(dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.is_dir() {
-                walk(&p, out);
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                out.push(p);
-            }
-        }
-    }
-    fn blank(src: &str) -> String {
-        // Blank line comments and string / char literals, keeping newlines.
-        let b: Vec<char> = src.chars().collect();
-        let mut out = String::new();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == '/' && b.get(i + 1) == Some(&'/') {
-                while i < b.len() && b[i] != '\n' {
-                    i += 1;
-                }
-            } else if b[i] == '"' {
-                out.push(' ');
-                i += 1;
-                while i < b.len() && b[i] != '"' {
-                    if b[i] == '\\' {
-                        i += 1;
-                    }
-                    if b.get(i) == Some(&'\n') {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-                i += 1;
-            } else {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-        out
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    walk(&root, &mut files);
-    assert!(files.len() >= 10, "the walk found {} files", files.len());
-    let mut sites = Vec::new();
-    let mut imports = Vec::new();
-    for f in &files {
-        let name = f.strip_prefix(&root).unwrap().display().to_string();
-        if name.ends_with("tests.rs") || name.ends_with("testkit.rs") {
-            continue;
-        }
-        let src = std::fs::read_to_string(f).unwrap();
-        let live = match src.find("#[cfg(test)]") {
-            Some(i) => src.get(..i).unwrap_or(&src),
-            None => &src,
-        };
-        let text = blank(live);
-        let mut rest = text.as_str();
-        let mut offset = 0;
-        while let Some(i) = rest.find("Action::Close") {
-            let abs = offset + i;
-            let after = text.get(abs + "Action::Close".len()..).unwrap_or("");
-            let before = text.get(..abs).unwrap_or("");
-            let line = before.matches('\n').count() + 1;
-            if before.trim_end().ends_with("use") {
-                imports.push(format!("{name}:{line}"));
-            }
-            if let Some(body) = after.trim_start().strip_prefix('{') {
-                if !body.trim_start().starts_with("..") {
-                    sites.push(format!("{name}:{line}"));
-                }
-            }
-            offset = abs + "Action::Close".len();
-            rest = text.get(offset..).unwrap_or("");
-        }
-        // `use Action::*` / `use crate::model::Action::{Close, ..}` forms.
-        if text.contains("Action::*") || text.contains("Action::{") {
-            imports.push(format!("{name}: glob or brace import of Action"));
-        }
-    }
-    assert_eq!(sites.len(), 1, "construction sites: {sites:?}");
-    assert!(sites[0].starts_with("guard.rs"), "{sites:?}");
-    assert!(
-        imports.is_empty(),
-        "imports that hide a construction: {imports:?}"
-    );
-}
-
 /// S2's guard half, driven through `evaluate()` and `decide()`: every single
 /// conjunct's input made Unknown or stale — one at a time — leaves the verdict
-/// not True and the decision not a Close.
+/// not True, in the report and in the one `decide` carries.
 #[test]
 fn an_unknown_or_stale_conjunct_never_clears() {
     let u = || Unk::new("probe", "forced");
@@ -618,36 +500,10 @@ fn an_unknown_or_stale_conjunct_never_clears() {
             "{name}: expected {id:?} to refuse: {:?}",
             r.guards
         );
-        assert!(r.close_proof().is_none(), "{name}");
         let dec = crate::decide::decide(&s, &[done("w")], &dials(), X, NOW);
-        assert!(!dec.action.is_close(), "{name}: {dec:?}");
+        assert!(!clears(&dec), "{name}: {dec:?}");
     }
-    // Control: the unmutated state closes, so every refusal above is the mutation's.
-    assert!(
-        crate::decide::decide(&closable(), &[done("w")], &dials(), X, NOW)
-            .action
-            .is_close()
-    );
-}
-
-#[test]
-fn a_non_closable_pane_in_its_grace_is_not_grace_pending() {
-    let mut s = closable();
-    s.activity = Observed::new(
-        Activity::Idle {
-            since_turn_end: NOW,
-            grace_from: Timestamp(NOW.0 - 5 * MIN),
-        },
-        NOW,
-    );
-    s.pane_kind = PaneKind::Steward;
-    let r = report(&s);
-    assert!(!r.cleared_but_for_grace());
-    let dec = crate::decide::decide(&s, &[done("w")], &dials(), X, NOW);
-    assert!(!matches!(
-        dec.action,
-        Action::Observe {
-            why: crate::model::ObserveWhy::GraceRunning { .. }
-        }
-    ));
+    // Control: the unmutated state clears, so every refusal above is the mutation's.
+    let control = crate::decide::decide(&closable(), &[done("w")], &dials(), X, NOW);
+    assert!(clears(&control), "{control:?}");
 }

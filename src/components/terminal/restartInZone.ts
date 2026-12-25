@@ -6,7 +6,7 @@
  * `useZoneLayout` in a test, in both work modes.
  */
 
-import type { ResourceGuardSource } from "@/lib/resourceGuard";
+import type { SpawnSource } from "./spawnSource";
 import type { CloseTerminalOptions } from "./useTerminalManager";
 
 /**
@@ -49,7 +49,7 @@ export interface RestartInZoneDeps {
     title?: string,
     workingDir?: string,
     tenantId?: string,
-    spawnSource?: ResourceGuardSource,
+    spawnSource?: SpawnSource,
   ) => Promise<string | null>;
   closeTerminal: (tabId: string, options?: CloseTerminalOptions) => void;
 }
@@ -79,10 +79,13 @@ export interface RestartInZoneDeps {
  * once it exists and holds the place. The spawn can legitimately fail, and
  * destroying the operator's scrollback for a replacement that never arrived
  * would lose the only evidence of what went wrong.
+ *
+ * `startedByPerson` is `false` for the window's own restart.
  */
 export async function restartInZone(
   deps: RestartInZoneDeps,
   zoneIdx: number,
+  startedByPerson?: boolean,
 ): Promise<RestartOutcome> {
   const { zoneLayout } = deps;
   const oldTabId = zoneLayout.assignments[zoneIdx];
@@ -100,7 +103,7 @@ export async function restartInZone(
     oldTab?.title ? `${oldTab.title} (2)` : undefined,
     oldTab?.workingDir ?? undefined,
     undefined,
-    { label: "restart in zone" },
+    { label: "restart in zone", startedByPerson },
   );
   if (!tabId) {
     // The replacement never existed, so the old pane was deliberately NOT

@@ -12,9 +12,10 @@
 # version, a pane launch shape
 # (`direct`: the PTY child is `claude`; `bash`: `claude` is a child of the
 # pane's bash) and a pane hosting (`in_process` PTY or a PTY `holder`). `admit`
-# lists the actions that cell was measured safe for:
+# lists what that cell was measured safe for:
 #
-#   close   -- the typed exit (E-CL1, lifecycle plan Phase 4)
+#   close   -- a typed `/exit` ends the session cleanly (E-CL1, lifecycle plan
+#              Phase 4). This host types none; the at-stop verdict asks for it
 #   witness -- the VT composer witness (E-DR1, Phase 5)
 #   paste   -- the registry-gated paste (E-PT1, Phase 6)
 #

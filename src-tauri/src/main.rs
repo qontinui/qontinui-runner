@@ -3743,7 +3743,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // Phase 4: the Session Manager's query facts — one batched info
             // listing (the Tauri twin of `GET /control/sessions/info`), the
             // transcript full-text search behind `text:`, and coord's PR CI
-            // state behind `is:closable`.
+            // state for the hover card.
             commands::session_info_list::session_info_list,
             commands::transcript_search::transcript_search,
             commands::pr_ci_state::coord_pr_ci_states,
@@ -3896,6 +3896,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_set_title,
             commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
+            commands::terminal::terminal_in_front,
+            commands::folder_is_gone::folder_is_gone,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
             commands::terminal_analysis::analyze_change_impact,
@@ -6100,6 +6102,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // that are finished and idle past their grace period with a
                 // graceful `/exit`, so a drained runner actually reaches idle;
                 // on undrain, restart exactly the stewards the drain stopped.
+                // Its tick also runs the closer of finished sessions
+                // (`session::closing`), whether or not a drain is on.
                 // Started after the looping supervisor so the two agree about
                 // which tabs exist, and after the lifecycle store is managed
                 // (it records each outcome there).
@@ -6110,7 +6114,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // Phase 2): a gate continuation idle past grace whose own gate
                 // reads work_completed/work_abandoned gets session_status
                 // finished recorded. Its OWN ticker — it must run on an
-                // undrained box, where the wind-down executor does nothing.
+                // undrained box, where the executor's drain arm does nothing.
                 session::continuation_finish_relay::start();
 
                 // Renderer-memory self-watchdog (plan

@@ -9,7 +9,9 @@
 //! cross-machine respawn receiver — and each refuses an id another holds. A
 //! usage-limit reset-continue (`limit-reset-continue`, in
 //! `terminal::account_migration`) claims here too, for as long as it may type
-//! into the session's pane, so no mover starts under it.
+//! into the session's pane, so no mover starts under it; and so does a person's
+//! order to end a tab (`persons-order`, in `session::closing::anyway`), and the
+//! close of a finished one (`finished-close`, in `session::closing::closer`).
 //!
 //! The lifecycle poll reads it too ([`hold_for_in_flight_respawn`]). While a
 //! respawn is proving its new pane alive (up to 3 minutes, with retries), the

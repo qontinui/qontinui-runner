@@ -92,6 +92,8 @@ export interface LiveRegistryEntry {
   /** Claude Code's self-reported status (`idle` / `busy` / `waiting` / …). */
   status: string;
   runnerManaged: boolean;
+  /** {@link LiveClaudeSession.resumeCommand}. */
+  resumeCommand: string | null;
 }
 
 /**
@@ -304,8 +306,8 @@ export function registryNamesBySessionId(
 }
 
 /**
- * Build the `sessionId → {pid, status, runnerManaged}` lookup the Session
- * Manager's status classifier joins on — the per-session match that replaced
+ * Build the `sessionId → {pid, status, runnerManaged, resumeCommand}` lookup the
+ * Session Manager's status classifier joins on — the per-session match that replaced
  * guessing "external" from a COUNT of unmanaged processes.
  *
  * Several live processes may share one session id; the most recently updated
@@ -332,6 +334,7 @@ export function liveRegistryBySessionId(
       pid: s.pid,
       status: typeof s.status === "string" ? s.status : "",
       runnerManaged: s.runnerManaged,
+      resumeCommand: s.resumeCommand || null,
     });
   }
   return byId;

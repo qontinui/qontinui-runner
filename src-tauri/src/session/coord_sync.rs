@@ -114,8 +114,8 @@
 //! that retry a 429 are `output_chunk` (any 429 whose body `error` is not
 //! `warm_quota_exceeded` or `transcript_sync_disabled` — those two are standing
 //! tenant answers and ACK-drop the chunk) and the session LIFECYCLE kinds
-//! `started` / `state_change` / `closed` / `finished` ([`is_lifecycle_kind`]),
-//! whose loss would leave coord's row wrong for good;
+//! `started` / `state_change` / `closed` / `finished` / `lifecycle_event`
+//! ([`is_lifecycle_kind`]), whose loss would leave coord's row wrong for good;
 //! every other kind treats a 429 as coord refusing the row and ACK-drops it:
 //! its rows move to the `<outbox>.quarantine.jsonl` sidecar with a `warn!`,
 //! and stop being retried. Only a row coord itself took counts as "taking" —
@@ -968,6 +968,10 @@ pub(crate) fn session_outbox_health_json() -> JsonValue {
     // bounds them (plan
     // 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume).
     if let Some(obj) = block.as_object_mut() {
+        obj.insert(
+            "lifecycleEventsDropped".into(),
+            json!(LIFECYCLE_EVENTS_DROPPED.load(Ordering::Relaxed)),
+        );
         let store = super::continuation_outcome_outbox::global();
         obj.insert(
             "continuationOutcomes".into(),
@@ -1335,6 +1339,12 @@ pub(crate) static TRANSPORT_RUNG_DROPPED_404: AtomicU64 = AtomicU64::new(0);
 /// hoisting it out of the function changed nothing about the log cadence.
 pub(crate) static TRANSPORT_RUNG_DROPPED_405: AtomicU64 = AtomicU64::new(0);
 
+/// `lifecycle_event` rows dropped because coord refused them for good (it does
+/// not know the session, or a field) since this process started: closes and holds
+/// that are missing there. `GET /health` serves it as
+/// `sessionOutbox.lifecycleEventsDropped`.
+pub(crate) static LIFECYCLE_EVENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
 /// Rows Ack-dropped on any OTHER 4xx — a status the shared classifier
 /// ([`write_failure_outcome`]) maps to `PermanentFailure`, including a 429,
 /// which this kind does not special-case the way `output_chunk` does. The
@@ -1441,7 +1451,10 @@ pub(crate) static QUARANTINE_ROTATIONS: AtomicU64 = AtomicU64::new(0);
 /// work axis — read by coord's prompting gate and, through
 /// `GET /coord/sessions/work-status`, by this runner's restart-readiness
 /// verdict and drained-runner wind-down; resume offers do NOT read it, they
-/// come from the local lifecycle store). A 429 on one of these is retried
+/// come from the local lifecycle store). With them goes `lifecycle_event`, what
+/// the closer decided about a finished session: coord counts the sessions left
+/// open from it, and a session whose last event was lost is counted wrong until
+/// its tab is gone. A 429 on one of these is retried
 /// rather than ACK-dropped (see `push_record`), because each is a one-shot
 /// fact no later row repeats. `heartbeat` is deliberately NOT
 /// here: the next heartbeat supersedes a dropped one within a tick, and
@@ -1451,6 +1464,7 @@ pub(crate) fn is_lifecycle_kind(kind: &str) -> bool {
         || kind == SessionEventKind::StateChange.as_str()
         || kind == SessionEventKind::Closed.as_str()
         || kind == SessionEventKind::Finished.as_str()
+        || kind == SessionEventKind::LifecycleEvent.as_str()
 }
 
 /// The `error` reasons coord answers an `output_chunk` 429 with that are
@@ -2529,8 +2543,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
             entry.unconfirmed_finish = None;
         }
         // A 429 on a kind that retries it (`output_chunk`, and the lifecycle
-        // kinds of `is_lifecycle_kind`: `started` / `state_change` / `closed`
-        // / `finished`) is coord pacing this runner, not
+        // kinds of `is_lifecycle_kind`) is coord pacing this runner, not
         // refusing the row — it never counts toward quarantine.
         let fail_kind = classify_push_failure(&err, false).0;
         let rate_limited = fail_kind == "rate_limited";
@@ -3394,6 +3407,27 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 .send()
                 .await
         }
+        "lifecycle_event" => {
+            // What the closer decided about a finished session (plan
+            // 2026-12-23-finished-sessions-close-themselves, Phase 4). POST
+            // /sessions/:id/lifecycle-events with the recorded `event`
+            // VERBATIM: coord refuses any field it does not know, so the
+            // credential's `tenant_id` stands beside the event, never in it.
+            //
+            // ⚠️ LOAD-BEARING: without this arm the kind falls to the
+            // catch-all below, which ACKs and drops, and coord could not tell
+            // a computer that closes nothing from one that says nothing. See
+            // `every_session_outbox_kind_has_a_dispatch_arm`.
+            let Some(event) = rec.payload.get("event").filter(|e| e.is_object()) else {
+                return PushOutcome::PermanentFailure(
+                    "lifecycle_event payload carries no `event` object".to_string(),
+                );
+            };
+            let url = format!("{base}/sessions/{}/lifecycle-events", rec.session_id);
+            crate::auth::attach_device_auth_for(inner.http.post(&url).json(event), scope)
+                .send()
+                .await
+        }
         other => {
             // HandoffRequest is Phase 7 — defined now for wire shape, not
             // pushed yet. Quietly ACK so the file doesn't grow.
@@ -3503,6 +3537,33 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             }
             if is_usage_totals_kind(kind) {
                 return usage_totals_failure_outcome(rec, status, resp).await;
+            }
+            if kind == "lifecycle_event"
+                && status.is_client_error()
+                && status != StatusCode::CONFLICT
+            {
+                let detail = resp.text().await.unwrap_or_default();
+                // About this runner's credential or its pace, not about the row:
+                // the next try may pass. As for `launch_consumed_ack`.
+                if matches!(status.as_u16(), 401 | 403 | 408 | 429) {
+                    return PushOutcome::Transport(format!("{status}: {detail}"));
+                }
+                // Coord does not know the session for this computer and
+                // organization, has no such route, or refuses the message. Its
+                // count of closed tabs is then short by this one, so it is
+                // counted and said.
+                let n = LIFECYCLE_EVENTS_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
+                    session = %rec.session_id,
+                    seq = rec.seq,
+                    dropped_total = n,
+                    phase = rec.payload["event"]["phase"].as_str().unwrap_or("?"),
+                    %status,
+                    answer = %snippet(&detail),
+                    "coord_sync: coord refused what the closer decided about this session, so \
+                     it is not recorded there"
+                );
+                return PushOutcome::Acked;
             }
             if is_lifecycle_kind(kind) && status == StatusCode::TOO_MANY_REQUESTS {
                 // A rate-limited lifecycle row is coord PACING this runner,
@@ -4995,7 +5056,7 @@ mod tests {
     /// this drain never sees it), and `HandoffRequest` / `AttachRequest`
     /// (never pushed by the runner — they fall to `push_record`'s ACK-drop
     /// catch-all on purpose).
-    const DRAINED_KINDS: [SessionEventKind; 21] = [
+    const DRAINED_KINDS: [SessionEventKind; 22] = [
         SessionEventKind::Started,
         SessionEventKind::StateChange,
         SessionEventKind::Closed,
@@ -5017,6 +5078,7 @@ mod tests {
         SessionEventKind::LaunchConsumedAck,
         SessionEventKind::UsageTotals,
         SessionEventKind::OperatorTouchClose,
+        SessionEventKind::LifecycleEvent,
     ];
 
     /// SOURCE GUARD: every session-outbox event kind has a dispatch arm.
@@ -5286,6 +5348,13 @@ mod tests {
         usage_status: Option<u16>,
         /// Bodies accepted by `POST /coord/sessions/operator-touch/close`.
         operator_touch_closes: Vec<JsonValue>,
+        /// `(session id, body)` per accepted
+        /// `POST /sessions/:id/lifecycle-events`.
+        lifecycle_events: Vec<(Uuid, JsonValue)>,
+        /// When >0, the next N of them answer 500.
+        lifecycle_events_5xx: usize,
+        /// Answered to the next ones, the last status first, before any is taken.
+        lifecycle_events_refused: Vec<u16>,
     }
 
     impl CoordRecorder {
@@ -5677,6 +5746,25 @@ mod tests {
                             })),
                         )
                             .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/sessions/{id}/lifecycle-events",
+                post(
+                    |AxumState(state): AxumState<Arc<TokMutex<CoordRecorder>>>,
+                     AxumPath(id): AxumPath<Uuid>,
+                     Json(body): Json<JsonValue>| async move {
+                        let mut g = state.lock().await;
+                        if let Some(status) = g.lifecycle_events_refused.pop() {
+                            return AxumStatus::from_u16(status).unwrap();
+                        }
+                        if g.lifecycle_events_5xx > 0 {
+                            g.lifecycle_events_5xx -= 1;
+                            return AxumStatus::INTERNAL_SERVER_ERROR;
+                        }
+                        g.lifecycle_events.push((id, body));
+                        AxumStatus::CREATED
                     },
                 ),
             )
@@ -6292,6 +6380,9 @@ mod tests {
     // The `operator_input` kind's drain tests:
     // `session/coord_sync/tests/operator_input_drain_tests.rs`.
     mod operator_input_drain_tests;
+    // The `lifecycle_event` kind's:
+    // `session/coord_sync/tests/lifecycle_event_drain_tests.rs`.
+    mod lifecycle_event_drain_tests;
 
     /// `operator_touch_close` end-to-end through a real drain, recorded by the
     /// producer itself ([`crate::session::operator_touch_close`]): the close
@@ -12087,6 +12178,8 @@ mod tests {
             SessionEventKind::Closed,
             SessionEventKind::StateChange,
             SessionEventKind::OutputChunk,
+            // Coord counts a close by the order in which these arrive.
+            SessionEventKind::LifecycleEvent,
         ] {
             assert!(!is_best_effort_kind(kind.as_str()), "{kind:?}");
         }

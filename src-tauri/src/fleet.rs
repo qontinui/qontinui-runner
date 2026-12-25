@@ -4765,8 +4765,8 @@ const MAX_DIRTY_FILES_REPORTED: usize = 50;
 /// This roster and `agent_worktree::dirty::RUNNER_SCAFFOLDING` cover the same
 /// artifacts for DIFFERENT questions, and they deliberately DIFFER -- do not
 /// "sync" them. `RUNNER_SCAFFOLDING` asks "may we delete this disposable
-/// worktree?"; this asks "should git stop reporting it?". `.claude` is on that
-/// roster and must NEVER be added here: it is TRACKED in real repos
+/// worktree?"; this asks "should git stop reporting it?". `.claude` itself is on
+/// neither, and must NEVER be added here: it is TRACKED in real repos
 /// (`qontinui-claude-config` carries 119 paths under it), and excluding it
 /// would hide every NEW `.claude/commands/*.md` from `git status` -- an
 /// intended commit silently going missing. Before adding any entry here,

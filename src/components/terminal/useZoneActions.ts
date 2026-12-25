@@ -7,6 +7,7 @@ import type { LayoutRequestSource, TerminalWorkMode } from "./terminalWorkMode";
 import type { UIAction } from "./useUIState";
 import type { TerminalTab } from "./useTerminalManager";
 import type { Metrics } from "./useEventHistory";
+import type { SpawnSource } from "./spawnSource";
 import { getTerminalHotStore } from "./terminalHotStore";
 import { describeThrown } from "@/lib/utils";
 
@@ -41,6 +42,7 @@ interface UseZoneActionsParams {
     title?: string,
     workingDir?: string,
     tenantId?: string,
+    spawnSource?: SpawnSource,
   ) => Promise<string | null>;
   createPlanTab: (filePath: string) => string | null;
   incrementMetric: (key: keyof Metrics, amount?: number) => void;
@@ -124,9 +126,9 @@ export function useZoneActions({
   );
 
   const createAndAssignTerminal = useCallback(
-    async (title?: string, workingDir?: string, tenantId?: string) => {
+    async (title?: string, workingDir?: string, tenantId?: string, spawnSource?: SpawnSource) => {
       incrementMetric("sessionsCreated");
-      const tabId = await createTerminal(title, workingDir, tenantId);
+      const tabId = await createTerminal(title, workingDir, tenantId, spawnSource);
       if (!tabId) return tabId;
 
       const totalTabs = tabs.length + 1;

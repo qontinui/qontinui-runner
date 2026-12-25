@@ -4,9 +4,12 @@
 //! `2026-09-29-quiet-is-measured-by-session-existence-and-machine-wide-so-a-24x7-box-never-gets-one`,
 //! Phase 6.
 //!
-//! **Report-only.** `GET /restart-readiness` renders the aggregate as
-//! `live_claude.by_activity`; nothing reads it into a verdict. An idle session
-//! still dies on a restart, so "idle" here never means "safe to kill".
+//! **The aggregate is report-only.** `GET /restart-readiness` renders it as
+//! `live_claude.by_activity`; nothing reads the four-way [`Activity`] split
+//! into a verdict. An idle session still dies on a restart, so "idle" here
+//! never means "safe to kill". The wind-down verdict reads the RECORD half
+//! only, through [`wind_down_record`] — never the pane-first [`classify`] — and
+//! it treats `waiting` as blocked on a human, not as idle.
 //!
 //! # Two evidence sources, in precedence order
 //!
@@ -43,8 +46,8 @@
 //!    - `busy` / `shell` → `working` iff the session's transcript
 //!      (`<config-dir>/projects/<encoded cwd>/<sessionId>.jsonl`) carries a
 //!      real `user`/`assistant` line within [`ACTIVE_WINDOW_MS`], else
-//!      `stale`. The last [`TRANSCRIPT_TAIL_BYTES`] are read and decoded
-//!      lossily (an invalid UTF-8 byte costs that line, not the read). When
+//!      `stale`. The tail is read by [`super::transcript_last_turn`] (up to
+//!      [`super::transcript_last_turn::TAIL_WIDE`]) and decoded lossily (an invalid UTF-8 byte costs that line, not the read). When
 //!      the transcript cannot be found, or its tail holds no message line
 //!      that parses (one tool result longer than the tail can push every
 //!      message out of it), the record's own `statusUpdatedAt` age stands in
@@ -90,18 +93,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::session::wind_down_observer::TerminalObservation;
-use qontinui_runner_lib::file_tail::read_tail_lossy;
-use qontinui_runner_lib::wind_down::{GridIdle, Sideband, SidebandState};
+use qontinui_runner_lib::wind_down::{
+    GridIdle, RecordStatus, SessionRecord, Sideband, SidebandState,
+};
 
 /// A `busy`/`shell` session counts as `working` only when it exchanged a
 /// message within this window (30 min, the plan's `--active-minutes` default);
 /// a sideband `working` report older than this is not decisive.
 pub const ACTIVE_WINDOW_MS: i64 = 30 * 60 * 1000;
-
-/// How much of a transcript's tail is read to find its last message line.
-/// Only `busy`/`shell` records the pane could not decide pay it (single digits
-/// to low tens on a 250-session box), so it is bounded per request.
-pub const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
 
 /// The window `startedAt - process_start` must fall in for a record to
 /// belong to the live process, where `process_start` is the census snapshot
@@ -188,8 +187,9 @@ pub struct RecordEvidence {
     pub status: String,
     pub status_updated_at_ms: Option<i64>,
     /// Timestamp of the last real `user`/`assistant` transcript line, read
-    /// only for `busy`/`shell` records. `None` when not read, not located, or
-    /// no such line was in the tail.
+    /// only for the statuses the caller's [`RecordDepth`] asks tails for
+    /// ([`RecordDepth::reads_transcript_of`]). `None` when not read, not located, or no such
+    /// line was in the tail.
     pub last_message_ms: Option<i64>,
     /// The record's `sessionId`: which Claude Code session this process is
     /// running now (a `/clear` or `/resume` moves it). `None` when absent.
@@ -288,7 +288,7 @@ pub fn classify_from_pane(
             set_at_ms,
         } if now_ms - set_at_ms <= ACTIVE_WINDOW_MS
     );
-    if recent_sideband_working || observation.grid == GridIdle::Busy {
+    if recent_sideband_working || matches!(observation.grid, GridIdle::Busy { .. }) {
         return Some(Activity::Working);
     }
     let sideband_idle = matches!(
@@ -327,6 +327,36 @@ pub fn classify_from_record(reading: &RecordReading, now_ms: i64) -> Activity {
             }
         }
         _ => Activity::Unknown,
+    }
+}
+
+/// The wind-down verdict's record input (plan
+/// `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`,
+/// D3). Built on [`classify_from_record`] — NEVER [`classify`], which lets the
+/// pane decide first and would re-import the screen heuristic the verdict
+/// stopped trusting for "is it working?".
+///
+/// Only a record whose status is literally `idle` AND that
+/// [`classify_from_record`] calls [`Activity::Idle`] maps to
+/// [`RecordStatus::Idle`]. `waiting` is split out: the activity report counts
+/// it idle, but on Claude Code 2.1.309 it means a permission prompt or an open
+/// question is waiting on a human (its `waitingFor` field says which), and a
+/// session blocked on a human is not finished. Anything that is not a parsed
+/// record is [`RecordStatus::Unknown`].
+pub fn wind_down_record(reading: &RecordReading, now_ms: i64) -> SessionRecord {
+    let RecordReading::Parsed(ev) = reading else {
+        return SessionRecord::UNKNOWN;
+    };
+    let status = match ev.status.as_str() {
+        "idle" if classify_from_record(reading, now_ms) == Activity::Idle => RecordStatus::Idle,
+        "waiting" => RecordStatus::Waiting,
+        "busy" => RecordStatus::Busy,
+        "shell" => RecordStatus::Shell,
+        _ => RecordStatus::Unknown,
+    };
+    SessionRecord {
+        status,
+        last_message_ms: ev.last_message_ms,
     }
 }
 
@@ -447,6 +477,23 @@ pub fn last_message_ms(tail: &str) -> Option<i64> {
     })
 }
 
+/// When `transcript` last had a real message, through the process-wide cache
+/// keyed on the file's `(len, mtime)` ([`super::transcript_last_turn`]). A
+/// finished session's transcript routinely ends in several hundred KB of
+/// attachment records, so the read has to reach well past them; the cache
+/// makes an unchanged transcript free on the next poll. `None` when it cannot
+/// be read or holds no message in reach.
+fn transcript_last_message_ms(transcript: &Path) -> Option<i64> {
+    use super::transcript_last_turn::{last_turn_ms, FileStamp, ReadBudget, TurnRead};
+    let stamp = std::fs::metadata(transcript)
+        .ok()
+        .map(|m| FileStamp::of(&m));
+    match last_turn_ms(transcript, stamp, &mut ReadBudget::Unbounded) {
+        TurnRead::Read(ms) => ms,
+        TurnRead::Deferred | TurnRead::Unreadable => None,
+    }
+}
+
 /// A `<config-dir>/sessions` that exists but could not be listed in full:
 /// `read_dir` failed with anything but `NotFound` (permission denied, an I/O
 /// error, a `sessions` that is not a directory), or the listing broke off
@@ -518,6 +565,29 @@ pub enum RecordDepth {
     /// The record, plus the transcript tail of every `busy`/`shell` record —
     /// what [`classify_from_record`] needs to tell `working` from `stale`.
     Activity,
+    /// The record, plus the transcript tail of every `idle` record — what the
+    /// wind-down verdict needs: an `idle` record closes only once its
+    /// transcript has been quiet for the grace period. Every other status
+    /// already rules a close out, so it pays no tail read.
+    WindDown,
+    /// [`Self::Activity`] and [`Self::WindDown`] in one read — what `GET
+    /// /restart-readiness` asks for, so its one pass serves both the
+    /// wind-down verdict and the activity report.
+    ActivityAndWindDown,
+}
+
+impl RecordDepth {
+    /// Does a record whose status is `status` get its transcript tail read?
+    pub fn reads_transcript_of(self, status: &str) -> bool {
+        let activity = matches!(status, "busy" | "shell");
+        let wind_down = status == "idle";
+        match self {
+            Self::Identity => false,
+            Self::Activity => activity,
+            Self::WindDown => wind_down,
+            Self::ActivityAndWindDown => activity || wind_down,
+        }
+    }
 }
 
 /// What [`read_records`] saw.
@@ -595,6 +665,79 @@ impl UnlistableLog {
             .iter()
             .cloned()
             .collect()
+    }
+}
+
+/// Admits ONE blocking record read at a time per flag: a read that timed out
+/// and was abandoned is still running (a blocking thread cannot be cancelled),
+/// and starting another per poll would leak a thread each time on a hung
+/// filesystem. Clears the flag when dropped — when the read finishes or
+/// unwinds, not when the caller stops waiting for it.
+pub struct InFlightRead(&'static std::sync::atomic::AtomicBool);
+
+impl InFlightRead {
+    /// `None` while another read holding `flag` is still running.
+    pub fn try_acquire(flag: &'static std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for InFlightRead {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Why a bounded record read produced nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordReadMiss {
+    /// An earlier read holding the same flag is still running.
+    InFlight,
+    /// The blocking task failed (panicked or was cancelled).
+    Failed(String),
+    /// The read outlived its deadline; it is abandoned, not cancelled.
+    TimedOut,
+}
+
+impl std::fmt::Display for RecordReadMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InFlight => write!(f, "an earlier session-record read is still in flight"),
+            Self::Failed(e) => write!(f, "the session-record read failed ({e})"),
+            Self::TimedOut => write!(f, "the session-record read exceeded its deadline"),
+        }
+    }
+}
+
+/// Run one blocking record read off the async executor: one at a time per
+/// `flag` ([`InFlightRead`]), bounded by `timeout`. Everything blocking —
+/// config-dir discovery included — belongs inside `read`, so a slow home
+/// directory costs the records, never the caller's deadline. A miss is the
+/// caller's to report as unknown, never as idle.
+pub async fn read_records_bounded<F>(
+    flag: &'static std::sync::atomic::AtomicBool,
+    timeout: std::time::Duration,
+    read: F,
+) -> Result<HashMap<u32, RecordReading>, RecordReadMiss>
+where
+    F: FnOnce() -> HashMap<u32, RecordReading> + Send + 'static,
+{
+    let Some(guard) = InFlightRead::try_acquire(flag) else {
+        return Err(RecordReadMiss::InFlight);
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        // Released when the read ENDS (or unwinds), not when the caller stops
+        // waiting for it.
+        let _guard = guard;
+        read()
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(records)) => Ok(records),
+        Ok(Err(e)) => Err(RecordReadMiss::Failed(e.to_string())),
+        Err(_) => Err(RecordReadMiss::TimedOut),
     }
 }
 
@@ -723,13 +866,11 @@ fn read_one(
             RecordReading::Missing
         };
     };
-    if depth == RecordDepth::Activity && (ev.status == "busy" || ev.status == "shell") {
+    if depth.reads_transcript_of(&ev.status) {
         if let (Some(cwd), Some(session_id)) = (raw.cwd.as_deref(), raw.session_id.as_deref()) {
             let transcript =
                 crate::terminal::transcript::session_transcript_path(dir, cwd, session_id);
-            ev.last_message_ms = read_tail_lossy(&transcript, TRANSCRIPT_TAIL_BYTES)
-                .as_deref()
-                .and_then(last_message_ms);
+            ev.last_message_ms = transcript_last_message_ms(&transcript);
         }
     }
     RecordReading::Parsed(ev)
@@ -1029,7 +1170,13 @@ mod tests {
     }
 
     fn obs(sideband: Sideband, grid: GridIdle) -> TerminalObservation {
-        TerminalObservation { sideband, grid }
+        TerminalObservation {
+            sideband,
+            grid,
+            prompt: qontinui_runner_lib::wind_down::PromptScreen::Ready,
+            screen_quiet_since_ms: Some(1_000),
+            last_input_at_ms: None,
+        }
     }
 
     fn working_since(age_min: i64) -> Sideband {
@@ -1044,6 +1191,11 @@ mod tests {
         set_at_ms: 1,
     };
     const IDLE_GRID: GridIdle = GridIdle::Idle { since_ms: 1 };
+    const BUSY_GRID: GridIdle = GridIdle::Busy {
+        evidence: qontinui_runner_lib::wind_down::GridBusyEvidence::Screen(
+            qontinui_runner_lib::looping_agent::idle::IdleVeto::NoPrompt,
+        ),
+    };
 
     /// No `/proc` in tests: every identity check falls to `startedAt`.
     fn no_proc(_: u32) -> Option<String> {
@@ -1154,7 +1306,7 @@ mod tests {
         );
         assert_eq!(
             classify(
-                Some(&obs(NOT_WORKING, GridIdle::Busy)),
+                Some(&obs(NOT_WORKING, BUSY_GRID)),
                 Some(false),
                 &unknown,
                 NOW
@@ -1164,7 +1316,7 @@ mod tests {
         // A decisive pane beats an idle record.
         assert_eq!(
             classify(
-                Some(&obs(Sideband::NeverReported, GridIdle::Busy)),
+                Some(&obs(Sideband::NeverReported, BUSY_GRID)),
                 None,
                 &parsed("idle", None, None),
                 NOW
@@ -1478,6 +1630,147 @@ mod tests {
         assert_eq!(readings.by_pid[&60], RecordReading::LateStamp);
     }
 
+    /// The wind-down record input (plan
+    /// `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`,
+    /// D3), read from real files the way the verdict reads them: only a
+    /// literal `idle` record is `Idle`, and it carries its transcript's last
+    /// message; `waiting` — for either `waitingFor` value Claude Code 2.1.309
+    /// writes — `busy` and `shell` keep their own status; anything unreadable
+    /// is `Unknown`.
+    #[test]
+    fn wind_down_record_maps_every_status_and_reads_the_idle_transcript() {
+        let root = scratch("wind-down");
+        let dir = root.path().join(".claude");
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        let cwd = "/work/repo";
+        let rec = |pid: u32, body: String| {
+            std::fs::write(dir.join(format!("sessions/{pid}.json")), body).unwrap();
+        };
+        let with = |pid: u32, status: &str, extra: &str| {
+            format!(
+                r#"{{"pid":{pid},"sessionId":"s{pid}","cwd":"{cwd}","status":"{status}","statusUpdatedAt":{}{extra}}}"#,
+                NOW - 600 * MIN
+            )
+        };
+        rec(30, with(30, "idle", ""));
+        rec(
+            31,
+            with(31, "waiting", r#","waitingFor":"permission prompt""#),
+        );
+        rec(32, with(32, "waiting", r#","waitingFor":"input needed""#));
+        rec(33, with(33, "busy", ""));
+        rec(34, with(34, "shell", ""));
+        rec(35, with(35, "napping", ""));
+        rec(36, "{garbage".to_string());
+        rec(37, with(37, "idle", "")); // idle, but no transcript on disk
+        let last = chrono::DateTime::from_timestamp_millis(NOW - 45 * MIN)
+            .unwrap()
+            .to_rfc3339();
+        let transcript = crate::terminal::transcript::session_transcript_path(&dir, cwd, "s30");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!("{{\"type\":\"assistant\",\"timestamp\":\"{last}\"}}\n"),
+        )
+        .unwrap();
+
+        let pids: Vec<LivePid> = (30..=38).map(live).collect();
+        let readings = read_records(&[dir], &pids, &no_proc, RecordDepth::WindDown).by_pid;
+        let record = |pid: u32| wind_down_record(&readings[&pid], NOW);
+        assert_eq!(
+            record(30),
+            SessionRecord {
+                status: RecordStatus::Idle,
+                last_message_ms: Some(NOW - 45 * MIN),
+            }
+        );
+        assert_eq!(record(31).status, RecordStatus::Waiting);
+        assert_eq!(record(32).status, RecordStatus::Waiting);
+        assert_eq!(record(33).status, RecordStatus::Busy);
+        assert_eq!(record(34).status, RecordStatus::Shell);
+        for pid in [35, 36, 38] {
+            assert_eq!(record(pid), SessionRecord::UNKNOWN, "pid {pid}");
+        }
+        // An idle record whose transcript is missing has no message age.
+        assert_eq!(
+            record(37),
+            SessionRecord {
+                status: RecordStatus::Idle,
+                last_message_ms: None,
+            }
+        );
+        // The activity report still never pays an idle record's tail read.
+        let activity = read_records(
+            &[root.path().join(".claude")],
+            &[live(30)],
+            &no_proc,
+            RecordDepth::Activity,
+        )
+        .by_pid;
+        let RecordReading::Parsed(ev) = &activity[&30] else {
+            panic!("{:?}", activity[&30]);
+        };
+        assert_eq!(ev.last_message_ms, None);
+    }
+
+    /// A pid-reused or ambiguous record is never an idle one to the
+    /// wind-down verdict.
+    #[test]
+    fn wind_down_record_of_a_reused_or_ambiguous_pid_is_unknown() {
+        for reading in [
+            RecordReading::PidReused,
+            RecordReading::Ambiguous,
+            RecordReading::Missing,
+            RecordReading::Unparseable,
+        ] {
+            assert_eq!(
+                wind_down_record(&reading, NOW),
+                SessionRecord::UNKNOWN,
+                "{reading:?}"
+            );
+        }
+    }
+
+    /// The bounded reader's three misses — contended, failed, timed out —
+    /// each come back as a miss, never as an empty-but-successful read.
+    #[tokio::test]
+    async fn bounded_record_read_reports_every_miss() {
+        use std::sync::atomic::AtomicBool;
+        static OK: AtomicBool = AtomicBool::new(false);
+        let got = read_records_bounded(&OK, std::time::Duration::from_secs(5), || {
+            [(7, RecordReading::Missing)].into()
+        })
+        .await;
+        assert_eq!(got, Ok([(7, RecordReading::Missing)].into()));
+        assert!(!OK.load(std::sync::atomic::Ordering::SeqCst), "released");
+
+        static HELD: AtomicBool = AtomicBool::new(true);
+        let got =
+            read_records_bounded(&HELD, std::time::Duration::from_secs(5), HashMap::new).await;
+        assert_eq!(got, Err(RecordReadMiss::InFlight));
+
+        static PANICS: AtomicBool = AtomicBool::new(false);
+        let got = read_records_bounded(&PANICS, std::time::Duration::from_secs(5), || {
+            panic!("a record read that unwinds")
+        })
+        .await;
+        assert!(matches!(got, Err(RecordReadMiss::Failed(_))), "{got:?}");
+        assert!(
+            !PANICS.load(std::sync::atomic::Ordering::SeqCst),
+            "released on unwind"
+        );
+
+        static SLOW: AtomicBool = AtomicBool::new(false);
+        let got = read_records_bounded(&SLOW, std::time::Duration::from_millis(20), || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            HashMap::new()
+        })
+        .await;
+        assert_eq!(got, Err(RecordReadMiss::TimedOut));
+        // The abandoned read still holds the flag until it ends.
+        assert!(SLOW.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[test]
     fn busy_record_with_no_transcript_uses_status_age() {
         let root = scratch("no-transcript");
@@ -1697,18 +1990,41 @@ mod tests {
         let mut bytes = b"{\"type\":\"user\",\"timestamp\":\"2026-09-29T10:00:00Z\"}\n".to_vec();
         bytes.extend_from_slice(b"{\"type\":\"assistant\",\"text\":\"\xff\xfe\"}\n");
         std::fs::write(&path, &bytes).unwrap();
-        let tail = read_tail_lossy(&path, TRANSCRIPT_TAIL_BYTES).expect("lossy read");
         assert_eq!(
-            last_message_ms(&tail),
+            transcript_last_message_ms(&path),
             Some(
                 chrono::DateTime::parse_from_rfc3339("2026-09-29T10:00:00Z")
                     .unwrap()
                     .timestamp_millis()
             )
         );
-        // A short tail starting mid-file drops its partial first line.
-        let short = read_tail_lossy(&path, 30).unwrap();
-        assert!(!short.contains("timestamp"), "{short:?}");
+    }
+
+    /// A finished session's last message can sit hundreds of KB from the end,
+    /// behind attachment records. Missing it reads `transcript_age_unknown`, which
+    /// never closes.
+    #[test]
+    fn a_last_message_behind_hundreds_of_kb_of_attachments_is_found() {
+        let root = scratch("deep-tail");
+        let path = root.path().join("t.jsonl");
+        let mut body =
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-09-29T10:00:00Z\"}\n".to_string();
+        let attachment = format!(
+            "{{\"type\":\"attachment\",\"data\":\"{}\"}}\n",
+            "x".repeat(10_000)
+        );
+        for _ in 0..70 {
+            body.push_str(&attachment);
+        }
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(
+            transcript_last_message_ms(&path),
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-09-29T10:00:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
     }
 
     // ---- provider_row_validity -------------------------------------------

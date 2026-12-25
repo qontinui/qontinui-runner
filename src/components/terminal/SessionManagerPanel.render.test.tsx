@@ -17,12 +17,19 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(() => Promise.resolve(null)) }));
-vi.mock("@/lib/runner-api", () => ({ resolvePort: () => 0 }));
+vi.mock("@/lib/runner-api", () => ({
+  resolvePort: () => 0,
+  getApiBase: () => "http://runner",
+  tracedFetch: vi.fn(),
+}));
 vi.mock("./StewardControl", () => ({ StewardControl: () => null }));
 vi.mock("../worktrees/WorktreesPanel", () => ({ WorktreesPanel: () => null }));
 vi.mock("./FleetSessionPicker", () => ({ FleetSessionPicker: () => null }));
 vi.mock("./PastSessionsView", () => ({ PastSessionsView: () => null }));
 
+import { tracedFetch } from "@/lib/runner-api";
+import { aHeldRow, aList, asSent } from "./closing/closing.testkit";
+import { closingList } from "./closing/closingStore";
 import { SessionManagerPanel } from "./SessionManagerPanel";
 import { SESSION_ORG_CONTROLS } from "./sessionOrgControls";
 import { parseQuery } from "./sessionQuery";
@@ -186,6 +193,7 @@ describe("SessionManagerPanel — two-axis status on every card", () => {
         selectedSessionId: null,
         view: "live",
         onViewChange: noopView,
+        onShowFinishedOpen: () => {},
         onScreenTabId: "tab-shown",
       });
     }
@@ -215,6 +223,7 @@ describe("SessionManagerPanel — two-axis status on every card", () => {
         selectedSessionId: null,
         view: "live",
         onViewChange: noopView,
+        onShowFinishedOpen: () => {},
       });
     }
     act(() => root.render(createElement(Page)));
@@ -231,6 +240,7 @@ describe("SessionManagerPanel — two-axis status on every card", () => {
         selectedSessionId: null,
         view: "live",
         onViewChange: noopView,
+        onShowFinishedOpen: () => {},
       });
     }
     act(() => root.render(createElement(Page, { n: 3 })));
@@ -259,6 +269,7 @@ describe("SessionManagerPanel — closing a session from its row", () => {
         selectedSessionId: null,
         view: "live",
         onViewChange: noopView,
+        onShowFinishedOpen: () => {},
         onScreenTabId: "tab-b",
       });
     }
@@ -282,5 +293,31 @@ describe("SessionManagerPanel — closing a session from its row", () => {
     act(() => confirm!.click());
     expect(closeSessions).toHaveBeenCalledTimes(1);
     expect((closeSessions.mock.calls[0] as unknown[][])[0]).toEqual([rows[0]]);
+  });
+});
+
+describe("SessionManagerPanel — finished sessions that are still open", () => {
+  it("says how many there are above the list, and opens the list of them", async () => {
+    vi.mocked(tracedFetch).mockImplementation(async () =>
+      Response.json(asSent(aList({ rows: [aHeldRow()] }))),
+    );
+    await closingList.read();
+    const onShowFinishedOpen = vi.fn();
+    function Page() {
+      return SessionManagerPanel({
+        manager: managerOver([runningTabRow("tab-a", "shell-a")]),
+        selectedSessionId: null,
+        view: "live",
+        onViewChange: noopView,
+        onShowFinishedOpen,
+      });
+    }
+    act(() => root.render(createElement(Page)));
+    expect(container.textContent).toContain("1 finished session is still open, 1 needs you");
+    const show = container.querySelector<HTMLElement>(
+      `[data-ui-bridge-id='${SESSION_ORG_CONTROLS.finishedOpenShow.id}']`,
+    );
+    act(() => show!.click());
+    expect(onShowFinishedOpen).toHaveBeenCalledTimes(1);
   });
 });

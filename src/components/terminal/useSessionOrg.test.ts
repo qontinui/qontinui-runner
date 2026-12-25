@@ -24,10 +24,12 @@ import {
   createSessionOrgClient,
   memberOf,
   tauriSessionOrgTransport,
+  type SessionOrgClient,
   type SessionOrgTransport,
 } from "./useSessionOrg";
 import { applyOpsOptimistic } from "./sessionOrgOptimistic";
 import type {
+  ClosedSession,
   SessionOrg,
   SessionOrgApplyResponse,
   SessionOrgOp,
@@ -449,12 +451,85 @@ describe("useSessionOrg client", () => {
   });
 });
 
+describe("the closed sessions beyond the newest few", () => {
+  const closed = (n: number): ClosedSession => ({
+    sessionKey: `s${n}`,
+    title: `s${n}`,
+    closedAt: n,
+    resumeCmd: null,
+    groupId: null,
+  });
+  /** The newest `most` of the sessions 1 to `last`. */
+  const carrying = (revision: number, last: number, most: number) =>
+    known({
+      ...emptyOrg(revision),
+      recentlyClosed: Array.from({ length: Math.min(last, most) }, (_, i) => closed(last - i)),
+      recentlyClosedTotal: last,
+    });
+  const listed = (client: SessionOrgClient) => {
+    const view = client.getView();
+    return view.phase === "known" ? view.org.recentlyClosed.map((e) => e.closedAt) : view.phase;
+  };
+  const range = (from: number, to: number) =>
+    Array.from({ length: from - to + 1 }, (_, i) => from - i);
+
+  async function started() {
+    const { transport, emit } = fakeTransport(carrying(1, 9, 2));
+    const client = createSessionOrgClient(transport, { answerMs: 20 });
+    client.retain();
+    await flush();
+    expect(listed(client)).toEqual([9, 8]);
+    return { client, emit, get: vi.mocked(transport.get) };
+  }
+
+  it("are read when somebody asks, and stay when the next change carries only the newest", async () => {
+    const { client, emit, get } = await started();
+    get.mockResolvedValueOnce(carrying(1, 9, 5));
+    expect(await client.readClosed(5)).toHaveLength(5);
+    expect(get).toHaveBeenLastCalledWith(5);
+    expect(listed(client)).toEqual(range(9, 5));
+    emit(carrying(2, 10, 2));
+    expect(listed(client)).toEqual(range(10, 5));
+  });
+
+  it("are taken also from an answer that a change has overtaken", async () => {
+    const { client, emit, get } = await started();
+    const answer = deferred<SessionOrgSnapshot>();
+    get.mockReturnValueOnce(answer.promise);
+    const reading = client.readClosed(5);
+    emit(carrying(2, 10, 2));
+    answer.resolve(carrying(1, 9, 5));
+    await reading;
+    expect(listed(client)).toEqual(range(10, 5));
+    const view = client.getView();
+    expect(view.phase === "known" && view.org.revision).toBe(2);
+  });
+
+  it("a read that fails, or is not answered, is said and changes nothing", async () => {
+    const { client, get } = await started();
+    get.mockRejectedValueOnce(new Error("ipc down"));
+    await expect(client.readClosed(5)).rejects.toThrow("ipc down");
+    get.mockReturnValueOnce(new Promise(() => {}));
+    await expect(client.readClosed(5)).rejects.toThrow("no answer from session_org_get");
+    get.mockResolvedValueOnce({
+      status: "unknown",
+      org: null,
+      reason: "unreadable file",
+      preservedAt: null,
+    });
+    await expect(client.readClosed(5)).rejects.toThrow("unreadable file");
+    expect(listed(client)).toEqual([9, 8]);
+  });
+});
+
 describe("tauriSessionOrgTransport", () => {
   it("calls the two commands and the change event by their Rust names", async () => {
     mockInvoke.mockResolvedValue(known(emptyOrg()));
     mockListen.mockResolvedValue(() => undefined);
     await tauriSessionOrgTransport.get();
-    expect(mockInvoke).toHaveBeenLastCalledWith("session_org_get");
+    expect(mockInvoke).toHaveBeenLastCalledWith("session_org_get", {});
+    await tauriSessionOrgTransport.get(125);
+    expect(mockInvoke).toHaveBeenLastCalledWith("session_org_get", { closed: 125 });
     const ops: SessionOrgOp[] = [{ op: "markSeen", sessionKey: "s", at: 1 }];
     await tauriSessionOrgTransport.apply(ops);
     expect(mockInvoke).toHaveBeenLastCalledWith("session_org_apply", { ops });

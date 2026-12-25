@@ -409,13 +409,24 @@ describe("fetchLiveClaudeSessionIds (P1 restore-idempotence liveness source)", (
 });
 
 describe("liveRegistryBySessionId", () => {
-  it("keys each live session id to its pid, status and runnerManaged", () => {
+  it("keys each live session id to its pid, status, runnerManaged and resume line", () => {
+    const line = 'cd "/w" && claude --resume a';
     const byId = liveRegistryBySessionId([
-      mk({ sessionId: "a", pid: 1, status: "busy", runnerManaged: false }),
-      mk({ sessionId: "b", pid: 2, status: "waiting", runnerManaged: true }),
+      mk({ sessionId: "a", pid: 1, status: "busy", runnerManaged: false, resumeCommand: line }),
+      mk({ sessionId: "b", pid: 2, status: "waiting", runnerManaged: true, resumeCommand: null }),
     ]);
-    expect(byId!.get("a")).toEqual({ pid: 1, status: "busy", runnerManaged: false });
-    expect(byId!.get("b")).toEqual({ pid: 2, status: "waiting", runnerManaged: true });
+    expect(byId!.get("a")).toEqual({
+      pid: 1,
+      status: "busy",
+      runnerManaged: false,
+      resumeCommand: line,
+    });
+    expect(byId!.get("b")).toEqual({
+      pid: 2,
+      status: "waiting",
+      runnerManaged: true,
+      resumeCommand: null,
+    });
   });
 
   it("takes the most recently updated process when several share an id", () => {
@@ -590,9 +601,7 @@ describe("extractLiveSessionsWithCompleteness", () => {
     expect(got?.partial).toBe(true);
     expect(got?.rows.map((r) => r.sessionId)).toEqual(["s-1"]);
     // The strict verdict on the same payload is indeterminate.
-    expect(
-      extractLiveSessionsStrict({ sessions: [row], unreadableRecords: ["x (y)"] }),
-    ).toBeNull();
+    expect(extractLiveSessionsStrict({ sessions: [row], unreadableRecords: ["x (y)"] })).toBeNull();
   });
   it("is complete when nothing was missed, and null for a shape it does not know", () => {
     expect(extractLiveSessionsWithCompleteness({ sessions: [row] })?.partial).toBe(false);

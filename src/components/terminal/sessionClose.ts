@@ -54,11 +54,6 @@ export interface CloseTarget {
    * "it has no live tab in this window".
    */
   notClosableReason?: string;
-  /**
-   * Why the row is offered for closing (`Finished · PRs green`, `Exited 0`);
-   * set by the Ready-to-close review, absent for a close the operator asked for.
-   */
-  reason?: string;
 }
 
 /** The tick key: a tick covers one session in ONE activity. */
@@ -124,6 +119,8 @@ export interface CloseItem {
   sessionKey: string;
   /** The resume command recorded with the close; `null` = not resumable. */
   resumeCmd: string | null;
+  /** The last thing the session said; `null` = not known to this window. */
+  lastMessage: string | null;
 }
 
 function seconds(ms: number): string {
@@ -246,6 +243,8 @@ function recordOps(items: readonly CloseItem[], now: number): SessionOrgOp[] {
     title: item.title,
     closedAt: now,
     resumeCmd: item.resumeCmd,
+    closedBy: "person",
+    lastMessage: item.lastMessage,
   }));
 }
 

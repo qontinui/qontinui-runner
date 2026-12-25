@@ -389,7 +389,7 @@ pub fn scan_idle_touches_once() {
 
         let since_ms = match state {
             qontinui_runner_lib::wind_down::GridIdle::Idle { since_ms } => since_ms,
-            qontinui_runner_lib::wind_down::GridIdle::Busy
+            qontinui_runner_lib::wind_down::GridIdle::Busy { .. }
             | qontinui_runner_lib::wind_down::GridIdle::Unknown => continue,
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -559,7 +559,7 @@ fn idle_episode_step(
         return false;
     };
     match state {
-        GridIdle::Busy => {
+        GridIdle::Busy { .. } => {
             l.busy_ticks += 1;
             if l.busy_ticks >= EPISODE_END_BUSY_TICKS {
                 *latch = None;
@@ -617,7 +617,7 @@ fn seed_latch_for_reloaded_open(
     }
     let since_ms = match state {
         GridIdle::Idle { since_ms } => *since_ms,
-        GridIdle::Busy | GridIdle::Unknown => i64::MIN,
+        GridIdle::Busy { .. } | GridIdle::Unknown => i64::MIN,
     };
     *latch = Some(FiredLatch {
         since_ms,
@@ -758,6 +758,11 @@ pub fn on_notification_signal(key: &str, payload: &Value) -> NotificationOutcome
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qontinui_runner_lib::wind_down::{GridBusyEvidence, GridIdle as TestGridIdle};
+
+    const BUSY: TestGridIdle = TestGridIdle::Busy {
+        evidence: GridBusyEvidence::GenerationMoved,
+    };
 
     /// The tick's record decision: an enqueued key is recorded with the
     /// episode it was emitted for, and a disarmed emit records nothing.
@@ -863,16 +868,16 @@ mod tests {
     fn one_busy_tick_ends_nothing() {
         use qontinui_runner_lib::wind_down::GridIdle;
         let mut latch = fired(100);
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &BUSY));
         assert!(latch.is_some());
         // A busy streak must be consecutive: Idle or Unknown resets it.
         assert!(!idle_episode_step(
             &mut latch,
             &GridIdle::Idle { since_ms: 500 }
         ));
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &BUSY));
         assert!(!idle_episode_step(&mut latch, &GridIdle::Unknown));
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &BUSY));
         assert!(latch.is_some());
     }
 
@@ -885,11 +890,11 @@ mod tests {
         };
         use qontinui_runner_lib::wind_down::GridIdle;
         let mut latch = fired(100);
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
-        assert!(idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &BUSY));
+        assert!(idle_episode_step(&mut latch, &BUSY));
         assert!(latch.is_none(), "the latch is released");
         assert!(
-            !idle_episode_step(&mut latch, &GridIdle::Busy),
+            !idle_episode_step(&mut latch, &BUSY),
             "no latch, nothing to end"
         );
 
@@ -958,8 +963,8 @@ mod tests {
         let store = OpenTouchStore::in_memory();
         store.remember(idle_open(uuid::Uuid::new_v4())).unwrap();
         let mut latch = fired(100);
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
-        assert!(idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &BUSY));
+        assert!(idle_episode_step(&mut latch, &BUSY));
         assert_eq!(idle_episode_end_closes(&store, "t1").len(), 1);
         assert!(should_fire_idle_touch(
             latch,
@@ -1018,12 +1023,12 @@ mod tests {
         let mut latch = None;
         // The pane resumed work while the runner was down: Busy on the first
         // tick of the new process.
-        seed_latch_for_reloaded_open(&mut latch, holds, &GridIdle::Busy);
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        seed_latch_for_reloaded_open(&mut latch, holds, &BUSY);
+        assert!(!idle_episode_step(&mut latch, &BUSY));
         // The seed is once per episode: the next tick finds the latch in place.
-        seed_latch_for_reloaded_open(&mut latch, holds, &GridIdle::Busy);
+        seed_latch_for_reloaded_open(&mut latch, holds, &BUSY);
         assert!(
-            idle_episode_step(&mut latch, &GridIdle::Busy),
+            idle_episode_step(&mut latch, &BUSY),
             "two consecutive Busy ticks end the reloaded episode like any other"
         );
         let closes = idle_episode_end_closes(&store, "t1");
@@ -1056,9 +1061,9 @@ mod tests {
             store.holds_live_idle_open("t1")
         ));
         // A single Busy frame between idle readings is a redraw, not an end.
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &BUSY));
         assert!(!idle_episode_step(&mut latch, &idle));
-        assert!(!idle_episode_step(&mut latch, &GridIdle::Busy));
+        assert!(!idle_episode_step(&mut latch, &BUSY));
     }
 
     #[test]

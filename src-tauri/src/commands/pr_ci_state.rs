@@ -1,16 +1,13 @@
 //! `coord_pr_ci_states(prs)` — a batched read of PR CI state from coord's PR
-//! twin, keyed by `(repo, number)`, for the Session Manager's `is:closable`
-//! (plan
+//! twin, keyed by `(repo, number)`, for the Session Manager's hover card (plan
 //! `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`,
 //! D5 and its 2026-10-13 vet correction).
 //!
 //! ## Why coord
 //!
 //! The runner's own PR ledger (`project.session_prs`) carries only
-//! open / closed / merged — no CI. Served policy `finished-criteria`
-//! `session-finished-at-green-not-at-merged` makes "initially green" the bar,
-//! and coord's `coord_pr_status` card is where CI lives: every observed check
-//! for the head, its own `confidence`, and `rebase_block_disposition`. The
+//! open / closed / merged — no CI. Coord's `coord_pr_status` card is where CI
+//! lives: every observed check for the head, and its own `confidence`. The
 //! runner reaches it the way the coord outside observer reaches coord's tool
 //! surface: a device-authed JSON-RPC `tools/call` against
 //! [`resolve_coord_mcp_door`]'s `/mcp` URL — one call per PR, bounded in
@@ -22,13 +19,12 @@
 //! `unknown`. Anything coord could not establish — no checks observed, a card
 //! whose `confidence` is not `fresh`, an explicit "required-check status
 //! unknown" blocker, coord unreachable, a refused call — is `unknown` with a
-//! reason, which the query engine evaluates as UNKNOWN (the row lands in the
-//! "Unknown for this filter" tail) rather than as closable or not. `red` is
-//! not "code error" either: attribution (`finished-criteria`
-//! `a-red-check-is-not-automatically-a-code-error`) is not established here,
-//! so `is:closable` treats red as UNKNOWN too. `authorActs` is
-//! `rebase_block_disposition == author_acts` — owed work, so not closable
-//! (`finished-criteria` `a-textual-conflict-is-owed-not-watched`).
+//! reason, and the hover card shows both. `red` is not "code error" either:
+//! attribution (`finished-criteria`
+//! `a-red-check-is-not-automatically-a-code-error`) is not established here.
+//!
+//! Whether a finished session can close is not judged from this: that is
+//! [`crate::session::closing`], which asks coord about the heads it waits for.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -61,7 +57,7 @@ pub struct PrRef {
     pub number: i64,
 }
 
-/// One PR's CI state as `is:closable` reads it.
+/// One PR's CI state as the hover card shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrCiRead {
@@ -69,9 +65,6 @@ pub struct PrCiRead {
     pub number: i64,
     /// `green` | `pending` | `red` | `landed` | `closed` | `unknown`.
     pub state: String,
-    /// `rebase_block_disposition == author_acts`; `None` when coord served no
-    /// disposition (UNKNOWN, not "coord retries").
-    pub author_acts: Option<bool>,
     /// Why `state` is `unknown`, or what made it `red` / `pending`.
     pub reason: Option<String>,
     /// The card's own `confidence` (`fresh` | `stale` | `unknown`), when read.
@@ -86,7 +79,6 @@ impl PrCiRead {
             repo: pr.repo.clone(),
             number: pr.number,
             state: "unknown".to_string(),
-            author_acts: None,
             reason: Some(reason.into()),
             confidence: None,
             observed_at: chrono::Utc::now().timestamp_millis(),
@@ -115,12 +107,10 @@ const PASSING: &[&str] = &["success", "neutral", "skipped"];
 pub fn classify_card(pr: &PrRef, card: &Value, observed_at: i64) -> PrCiRead {
     let s = |k: &str| card.get(k).and_then(Value::as_str).map(str::to_string);
     let confidence = s("confidence");
-    let author_acts = s("rebase_block_disposition").map(|d| d == "author_acts");
     let read = |state: &str, reason: Option<String>| PrCiRead {
         repo: pr.repo.clone(),
         number: pr.number,
         state: state.to_string(),
-        author_acts,
         reason,
         confidence: confidence.clone(),
         observed_at,
@@ -399,7 +389,6 @@ mod tests {
         json!({
             "pr_state": "open",
             "confidence": "fresh",
-            "rebase_block_disposition": "coord_retries",
             "blockers": [],
             "checks": checks,
         })
@@ -416,7 +405,6 @@ mod tests {
             1,
         );
         assert_eq!(r.state, "green");
-        assert_eq!(r.author_acts, Some(false));
     }
 
     #[test]
@@ -463,17 +451,6 @@ mod tests {
             "closed"
         );
         assert_eq!(classify_card(&pr(), &json!({}), 1).state, "unknown");
-    }
-
-    #[test]
-    fn author_acts_is_carried_and_absent_is_unknown() {
-        let mut card = open_card(vec![check("b", "completed", Some("success"))]);
-        card["rebase_block_disposition"] = json!("author_acts");
-        assert_eq!(classify_card(&pr(), &card, 1).author_acts, Some(true));
-        card.as_object_mut()
-            .unwrap()
-            .remove("rebase_block_disposition");
-        assert_eq!(classify_card(&pr(), &card, 1).author_acts, None);
     }
 
     #[test]

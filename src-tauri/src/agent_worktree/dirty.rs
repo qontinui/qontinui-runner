@@ -7,7 +7,8 @@
 //!
 //! | Path | Written by |
 //! |---|---|
-//! | `.claude/` | agent scaffolding (agents, settings) materialized per session |
+//! | `.claude/commands`, `.claude/skills`, `.claude/agents` | the fleet provisioners, one copy per session |
+//! | `.claude/settings.local.json`, `.claude/scheduled_tasks.lock`, `.claude/worktrees/` | Claude Code itself |
 //! | `.coord-mcp-status` | [`crate::coord_mcp`]'s degraded breadcrumb |
 //! | `.coord-mcp-status.tmp-*` | that breadcrumb's atomic-replace temp file, left only by a crash between its write and its rename |
 //! | `.mcp.json` | the coord-mcp proxy config written at worktree provisioning |
@@ -36,14 +37,42 @@
 //! ## Conservative by construction
 //!
 //! Only **untracked** (`??`) entries are ever ignored, and only when the path
-//! is exactly a scaffolding entry or lives beneath a scaffolding directory. A
+//! is exactly a scaffolding entry or lives beneath a scaffolding directory, or
+//! when the file is one the provisioners wrote. That is told by its content
+//! ([`crate::session::served_residue`]), because a session's own new command or
+//! skill lies in the same folders. Everything else under `.claude/` (a hook, a
+//! plan, a rule) is work: the removal would delete the only copy of it. A
 //! *tracked* modification is always dirty — including one inside `.claude/`
 //! (e.g. ` M .claude/settings.json` in a repo that commits its agent config),
 //! because that is a real edit to a real file. Anything unparseable is dirty.
 
-/// Untracked paths the runner writes into worktrees it provisions. Matched
-/// exactly, or as a directory prefix (`.claude/` covers `.claude/agents/x`).
-pub(crate) const RUNNER_SCAFFOLDING: &[&str] = &[".claude", ".coord-mcp-status", ".mcp.json"];
+use std::path::Path;
+use std::time::Instant;
+
+use crate::session::served_residue::{
+    served_files, Git, Ignored, ServedFiles, ServedRefs, Verdict, SERVED_ROOTS,
+};
+
+/// Untracked paths the runner and Claude Code write into a worktree under a name
+/// of their own. Matched exactly, or as a directory prefix
+/// (`.claude/worktrees` covers `.claude/worktrees/x`). What the provisioners
+/// write is not among them: see [`somebodys_work`].
+pub(crate) const RUNNER_SCAFFOLDING: &[&str] = &[
+    crate::coord_mcp::COORD_MCP_STATUS_FILE,
+    crate::coord_mcp::MCP_JSON_FILE,
+    ".claude/settings.local.json",
+    ".claude/scheduled_tasks.lock",
+    ".claude/worktrees",
+];
+
+/// Folders that may be a link to one all worktrees share. `node_modules` is one
+/// at any depth.
+const SHARED_BY_LINK: &[&str] = &[
+    ".claude",
+    ".claude/commands",
+    ".claude/skills",
+    ".claude/agents",
+];
 
 /// `git status` porcelain arguments for every dirty gate in this module tree:
 /// EVERY untracked file is listed, whatever the repo's
@@ -101,8 +130,7 @@ pub(crate) fn unquote(path: &str) -> &str {
 /// Is `path` runner-written scaffolding?
 ///
 /// Matches the entry itself (`.mcp.json`) or anything beneath a scaffolding
-/// directory (`.claude/agents/foo.md`, and the bare-directory form `.claude/`
-/// git emits when the whole dir is untracked). Deliberately NOT a plain
+/// directory (`.claude/worktrees/x`). Deliberately NOT a plain
 /// `starts_with`, so a sibling like `.mcp.json.bak` stays dirty.
 pub(crate) fn is_scaffolding_path(path: &str) -> bool {
     let p = path.replace('\\', "/");
@@ -128,26 +156,122 @@ fn is_breadcrumb_tmp(p: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
-/// Can this porcelain line be ignored when deciding reclaim-dirtiness?
-fn is_ignorable_line(line: &str) -> bool {
-    let line = line.trim_end_matches(['\r', '\n']);
-    if line.trim().is_empty() {
-        return true;
+/// The untracked files of a worktree that the runner did not put there.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Untracked {
+    pub work: Vec<String>,
+    /// Files that may be the runner's, each with why that cannot be told.
+    pub unsure: Vec<(String, String)>,
+}
+
+/// Which of `untracked` in the worktree at `root` are somebody's work? The one
+/// rule for the removal of worktrees and for closing sessions. `served`: what
+/// [`served_files`] says about the folders the provisioners write to.
+pub(crate) fn somebodys_work(
+    root: &Path,
+    untracked: Vec<String>,
+    served: ServedFiles,
+) -> Untracked {
+    let mut found = Untracked::default();
+    for path in untracked {
+        match &served.unjudged {
+            _ if served.verdicts.contains_key(&path) || is_scaffolding_path(&path) => {}
+            Some(why) if is_provisioned_to(&path) => found.unsure.push((path, why.clone())),
+            _ => found.work.push(path),
+        }
     }
-    // ONLY untracked entries qualify. Tracked changes (" M ", "A  ", "R  ",
-    // conflicts, …) are always real.
-    match line.strip_prefix("?? ") {
-        Some(rest) => is_scaffolding_path(unquote(rest.trim())),
-        None => false,
+    for (path, verdict) in served.verdicts {
+        match verdict {
+            Verdict::Uncommitted(_) => found.work.push(path),
+            Verdict::Unknown(why) => found.unsure.push((path, why)),
+            Verdict::Residue | Verdict::LeftOut => {}
+        }
+    }
+    found.work.retain(|path| !is_shared_by_link(root, path));
+    found
+}
+
+/// Does it lie in one of the folders the provisioners write to?
+fn is_provisioned_to(path: &str) -> bool {
+    let mut roots = SERVED_ROOTS.iter();
+    roots.any(|root| Path::new(path).starts_with(root))
+}
+
+/// Is `path` a link to a folder that lies outside of the worktree? Then no file
+/// is lost with it.
+fn is_shared_by_link(root: &Path, path: &str) -> bool {
+    let named = path.rsplit('/').next() == Some("node_modules");
+    let link = root.join(path);
+    if !(named || SHARED_BY_LINK.contains(&path)) || !link.is_symlink() {
+        return false;
+    }
+    match (std::fs::canonicalize(link), std::fs::canonicalize(root)) {
+        (Ok(target), Ok(root)) => !target.starts_with(root),
+        // It leads nowhere.
+        (Err(_), _) => true,
+        (Ok(_), Err(_)) => false,
     }
 }
 
-/// Reclaim-scoped dirtiness of a `git status --porcelain` payload.
-///
-/// `true` when at least one line represents work that removal would lose.
-/// Pure — the unit-testable core of both call sites.
-pub(crate) fn porcelain_is_dirty(porcelain: &str) -> bool {
-    porcelain.lines().any(|l| !is_ignorable_line(l))
+/// Reclaim-scoped dirtiness of a `git status --porcelain` payload about the
+/// worktree at `root`: is anything in it that removal would lose? What the
+/// provisioners wrote is looked at only when nothing else decides, and only when
+/// git lists it, because that takes more than one question to git.
+pub(crate) fn verdict_of_porcelain(root: &Path, porcelain: &str, until: Instant) -> DirtyVerdict {
+    verdict_of_lines(root, porcelain, || {
+        let workspace = crate::workspace_paths::runner_workspace_root().into_root();
+        let refs = ServedRefs::under(workspace.as_deref());
+        served_files(root, &refs, &Git::until(until), Ignored::LeftOut)
+    })
+}
+
+fn verdict_of_lines(
+    root: &Path,
+    porcelain: &str,
+    served: impl FnOnce() -> ServedFiles,
+) -> DirtyVerdict {
+    let lines = porcelain.lines().filter(|line| !line.trim().is_empty());
+    // ONLY untracked entries can be the runner's. Tracked changes (" M ", "A  ",
+    // "R  ", conflicts, …) are always real, and so is what cannot be parsed.
+    let untracked: Option<Vec<String>> = lines
+        .map(|line| Some(unquote(line.strip_prefix("?? ")?.trim()).replace('\\', "/")))
+        .collect();
+    let Some(untracked) = untracked else {
+        return DirtyVerdict::Dirty;
+    };
+    let (provisioned, others): (Vec<_>, Vec<_>) = untracked
+        .into_iter()
+        .partition(|path| is_provisioned_to(path));
+    if !somebodys_work(root, others, ServedFiles::default())
+        .work
+        .is_empty()
+    {
+        return DirtyVerdict::Dirty;
+    }
+    if provisioned.is_empty() {
+        return DirtyVerdict::Clean;
+    }
+    let mut served = served();
+    // Files git ignores are in there, too, but do not make a worktree dirty.
+    served.verdicts.retain(|path, _| provisioned.contains(path));
+    let unjudged = served.unjudged.clone();
+    let found = somebodys_work(root, provisioned, served);
+    if !found.work.is_empty() {
+        return DirtyVerdict::Dirty;
+    }
+    let unsure = found.unsure.into_iter().next();
+    let unsure = unsure.map(|(file, why)| format!("{file}: {why}"));
+    match unsure.or(unjudged) {
+        Some(why) => {
+            tracing::warn!(
+                path = %root.display(),
+                %why,
+                "whether the runner put a file there cannot be told, so the worktree is not clean"
+            );
+            DirtyVerdict::Unknown
+        }
+        None => DirtyVerdict::Clean,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +316,9 @@ pub(crate) enum DirtyVerdict {
     /// `git status --porcelain` answered and reported real work.
     Dirty,
     /// The probe did not answer: it timed out and was killed, could not be
-    /// spawned, or exited non-zero against a tree that DOES have a `.git`.
+    /// spawned, or exited non-zero against a tree that DOES have a `.git`. Or
+    /// nothing but provisioned files is there, and one of them could not be told
+    /// from a file somebody wrote.
     /// Never "clean" — every caller must treat this as "do not delete".
     Unknown,
 }
@@ -349,18 +475,16 @@ pub(crate) fn probe_git_presence(worktree: &std::path::Path) -> GitPresence {
 /// uncommitted work, so a failed probe there is genuinely
 /// [`DirtyVerdict::Clean`] — the same carve-out [`super::reclaim`]'s backstop
 /// sweep has always made. With a `.git` present, **or with its presence
-/// undetermined**, EVERY degrade is [`DirtyVerdict::Unknown`].
+/// undetermined**, EVERY degrade is [`DirtyVerdict::Unknown`]. What git listed
+/// is judged by `of_porcelain`.
 pub(crate) fn verdict_from_outcome(
     outcome: &crate::process_helpers::ProbeOutcome,
     git_presence: GitPresence,
+    of_porcelain: impl FnOnce(&str) -> DirtyVerdict,
 ) -> DirtyVerdict {
     match outcome {
         crate::process_helpers::ProbeOutcome::Captured(stdout) => {
-            if porcelain_is_dirty(&String::from_utf8_lossy(stdout)) {
-                DirtyVerdict::Dirty
-            } else {
-                DirtyVerdict::Clean
-            }
+            of_porcelain(&String::from_utf8_lossy(stdout))
         }
         crate::process_helpers::ProbeOutcome::Degraded(_)
             if git_presence.permits_clean_carve_out() =>
@@ -409,10 +533,14 @@ pub(crate) fn probe_reclaim_dirty_with(
     timeout: std::time::Duration,
     label: &str,
 ) -> DirtyVerdict {
+    let until = Instant::now() + timeout;
     let git_presence = probe_git_presence(path);
     let outcome = crate::process_helpers::run_probe(cmd, timeout, label);
-    let verdict = verdict_from_outcome(&outcome, git_presence);
-    if verdict == DirtyVerdict::Unknown {
+    let answered = matches!(outcome, crate::process_helpers::ProbeOutcome::Captured(_));
+    let verdict = verdict_from_outcome(&outcome, git_presence, |porcelain| {
+        verdict_of_porcelain(path, porcelain, until)
+    });
+    if verdict == DirtyVerdict::Unknown && !answered {
         // WARN, not debug: this is the arm that REFUSES a delete. If a tree
         // is stuck here forever, the log is where that becomes visible. The
         // `.git` reading is carried because the two arms need different
@@ -437,6 +565,28 @@ pub(crate) fn probe_reclaim_dirty_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The verdict on lines of git about a worktree that is not there, and in
+    /// which `served` says who wrote the provisioned files.
+    fn judged(porcelain: &str, served: &[(&str, Verdict)]) -> DirtyVerdict {
+        let served = served.iter().map(|(path, v)| (path.to_string(), v.clone()));
+        verdict_of_lines(Path::new("/not/there"), porcelain, || ServedFiles {
+            verdicts: served.collect(),
+            unjudged: None,
+        })
+    }
+
+    fn of_lines(porcelain: &str) -> DirtyVerdict {
+        judged(porcelain, &[])
+    }
+
+    fn verdict_from_outcome(outcome: &ProbeOutcome, git_presence: GitPresence) -> DirtyVerdict {
+        super::verdict_from_outcome(outcome, git_presence, of_lines)
+    }
+
+    fn porcelain_is_dirty(porcelain: &str) -> bool {
+        of_lines(porcelain) == DirtyVerdict::Dirty
+    }
 
     /// Edge 9171555e: `status.showUntrackedFiles=no` must not blind the
     /// reclaim probe — an untracked file is work a reclaim would delete.
@@ -463,13 +613,81 @@ mod tests {
     /// The whole point: each scaffolding path alone leaves the tree clean.
     #[test]
     fn runner_scaffolding_alone_is_not_dirty() {
-        assert!(!porcelain_is_dirty("?? .claude/"));
-        assert!(!porcelain_is_dirty("?? .claude/agents/reviewer.md"));
-        assert!(!porcelain_is_dirty("?? .coord-mcp-status"));
-        assert!(!porcelain_is_dirty("?? .mcp.json"));
+        for path in [
+            ".coord-mcp-status",
+            ".mcp.json",
+            ".claude/settings.local.json",
+            ".claude/scheduled_tasks.lock",
+            ".claude/worktrees/x/",
+        ] {
+            assert!(!porcelain_is_dirty(&format!("?? {path}")), "{path}");
+        }
         assert!(!porcelain_is_dirty(
-            "?? .claude/\n?? .coord-mcp-status\n?? .mcp.json\n"
+            "?? .claude/worktrees/x/\n?? .coord-mcp-status\n?? .mcp.json\n"
         ));
+    }
+
+    /// The removal would delete the only copy.
+    #[test]
+    fn other_new_files_beside_the_scaffolding_are_work() {
+        for path in [
+            ".claude/hooks/x.sh",
+            ".claude/plans/p.md",
+            ".claude/rules/r.md",
+            ".claude/settings.json",
+            ".claude/CLAUDE.md",
+            ".claude/",
+        ] {
+            assert!(porcelain_is_dirty(&format!("?? {path}")), "{path}");
+        }
+    }
+
+    /// A provisioned file and a session's own lie side by side.
+    #[test]
+    fn who_wrote_a_provisioned_file_is_told_by_its_content() {
+        let both = "?? .claude/commands/a.md\n?? .claude/agents/b.md\n";
+        let judged = |a, b| {
+            let served = [(".claude/commands/a.md", a), (".claude/agents/b.md", b)];
+            judged(both, &served)
+        };
+        let written = || Verdict::Uncommitted("edited".into());
+        let unsure = || Verdict::Unknown("no checkout".into());
+        assert_eq!(
+            judged(Verdict::Residue, Verdict::LeftOut),
+            DirtyVerdict::Clean
+        );
+        assert_eq!(judged(Verdict::Residue, written()), DirtyVerdict::Dirty);
+        assert_eq!(judged(unsure(), written()), DirtyVerdict::Dirty);
+        assert_eq!(judged(Verdict::Residue, unsure()), DirtyVerdict::Unknown);
+    }
+
+    #[test]
+    fn a_provisioned_file_without_a_verdict_is_neither_clean_nor_work() {
+        let served = || ServedFiles {
+            unjudged: Some("no time was left".into()),
+            ..ServedFiles::default()
+        };
+        let judged = |lines| verdict_of_lines(Path::new("/not/there"), lines, served);
+        assert_eq!(judged("?? .claude/agents/b.md"), DirtyVerdict::Unknown);
+        let both = "?? .claude/agents/b.md\n?? .claude/hooks/b.sh";
+        assert_eq!(judged(both), DirtyVerdict::Dirty);
+        assert_eq!(judged("?? .mcp.json"), DirtyVerdict::Clean);
+    }
+
+    /// With real files and a real git, as the reclaim asks.
+    #[test]
+    fn the_probe_tells_a_sessions_own_command_from_a_provisioned_one() {
+        let repo = repo_with_hidden_untracked_file();
+        std::fs::remove_file(repo.path().join("operator-notes.txt")).unwrap();
+        let commands = repo.path().join(".claude/commands");
+        let ask = || probe_reclaim_dirty(repo.path(), RECLAIM_DIRTY_PROBE_TIMEOUT, "test");
+        std::fs::create_dir_all(&commands).unwrap();
+        let canonical = crate::provenance::command_canonical("a");
+        let provisioned = crate::provenance::with_provenance(&canonical, "# a\n", "builtin", None);
+        std::fs::write(commands.join("a.md"), provisioned).unwrap();
+        assert_eq!(ask(), DirtyVerdict::Clean);
+        std::fs::write(commands.join("mine.md"), "# mine\n").unwrap();
+        assert_eq!(ask(), DirtyVerdict::Dirty);
     }
 
     #[test]
@@ -533,21 +751,23 @@ mod tests {
 
     #[test]
     fn scaffolding_mixed_with_real_work_is_dirty() {
-        assert!(porcelain_is_dirty("?? .claude/\n M src/main.rs"));
+        assert!(porcelain_is_dirty("?? .mcp.json\n M src/main.rs"));
         assert!(porcelain_is_dirty(" M src/main.rs\n?? .mcp.json"));
     }
 
     #[test]
     fn quoted_and_crlf_paths_are_handled() {
         assert!(!porcelain_is_dirty("?? \".coord-mcp-status\""));
-        assert!(!porcelain_is_dirty("?? .claude/\r\n?? .mcp.json\r\n"));
+        assert!(!porcelain_is_dirty(
+            "?? .claude/worktrees/\r\n?? .mcp.json\r\n"
+        ));
         assert!(porcelain_is_dirty("?? \"src/a b.rs\""));
     }
 
     /// Windows-style separators appear in some git configurations.
     #[test]
     fn backslash_separators_are_normalized() {
-        assert!(!porcelain_is_dirty("?? .claude\\agents\\x.md"));
+        assert!(!porcelain_is_dirty("?? .claude\\worktrees\\x"));
     }
 
     /// Anything we cannot parse as an ignorable untracked entry is dirty —
@@ -677,7 +897,7 @@ mod tests {
         );
         assert_eq!(
             verdict_from_outcome(
-                &ProbeOutcome::Captured(b"?? .claude/\n".to_vec()),
+                &ProbeOutcome::Captured(b"?? .mcp.json\n".to_vec()),
                 GitPresence::Present
             ),
             DirtyVerdict::Clean

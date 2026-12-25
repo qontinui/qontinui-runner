@@ -349,17 +349,18 @@ a third lost retry, journal `dropped` with `write_lost`.
 
 ## The close request (Phase 6)
 
-A finished session is closed by the runner's one closer, after its full
-grace and through the close guard. You may ask that closer to judge one
-pane, and that request is the one act on a session you take yourself: it is
-not a verb, and you never retry it. It runs in step 7, after Phase 4's items.
+A finished session's tab is closed by the runner's one closer, once nothing
+holds it and it has been quiet long enough: 10 minutes, or an hour when a
+person used it. You may ask that closer to judge one tab now, and that
+request is the one act on a session you take yourself: it is not a verb, and
+you never retry it. It runs in step 7, after Phase 4's items.
 
 - Your candidates are the journal's executed `finish+close` entries that
   have no `close_judged` yet. Ask about each one once, while its pane is
   still open, in the first later cycle that starts at least 10 minutes (the
-  runner's default grace) after the time on the journal line of the cycle
-  that finished it. The grace counts from the finish, so an earlier request
-  answers `not_a_candidate` and hurries nothing.
+  shorter quiet time) after the time on the journal line of the cycle that
+  finished it. Before that the answer is `not_closed` with the end of the
+  quiet time in `closesAt`: an earlier request hurries nothing.
 - Take the terminal id from
   `GET http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/operator-touches/idle-at-prompt?claude_session_id=<uuid>`:
   the `terminalId` of the entry whose `alive` is true. With no such entry
@@ -367,25 +368,26 @@ not a verb, and you never retry it. It runs in step 7, after Phase 4's items.
   `close_judged` with `no_terminal`.
 - Request
   `POST http://127.0.0.1:$QONTINUI_RUNNER_API_PORT/terminals/<terminal_id>/graceful-exit`.
-  It closes only a pane the arm would close anyway (finished, idle past the
-  full grace, custody clean, obligations watched, and the guard's `Close`),
-  and it types `/exit` only at an empty prompt. One pass can hold the
-  request for minutes (the wait for the close pass, two obligations reads
-  and the exit itself). Give it 4 minutes:
+  It judges the tab by the closer's own rule, also while closing by itself
+  is switched off or paused. It closes the tab only when nothing holds it,
+  and it types `/exit` only at an empty prompt. The wait for a pass under
+  way, the reads and the exit itself can take minutes. Give it 4 minutes:
   `curl -sS --max-time 240 -X POST …` in a Bash call whose timeout is
   above 240000 ms. A request that runs out of that time is `no answer`, not
   `not_closed`: the pass runs on, and it may still close the pane.
-- Journal `close_judged` with the terminal id and the `result` (`closed`,
-  `not_closed`, `not_a_candidate`, `skipped` or `no_census`).
-  `not_a_candidate` means the census found no finished session idle past
-  its grace in that pane. `not_closed` and `not_a_candidate` are answers,
-  not failures. Journal any other answer with its status and error:
+- Journal `close_judged` with the terminal id, the `result` (`closed`,
+  `not_closed`, `not_a_candidate` or `skipped`) and the `reason`, which names
+  what holds the tab. `not_a_candidate` means the pane holds no session that
+  reported finished. `not_closed` and `not_a_candidate` are answers, not
+  failures. Journal any other answer with its status and error:
   - a 404 whose error begins `No route for` (this runner predates the door);
   - a 404 naming the terminal (the pane is gone);
-  - a 409 (another wind-down pass, the tick or a request, held the close pass);
-  - a 503, a 500 (the close pass task failed), or no answer.
+  - a 409 (another pass was under way for half a minute; nothing was judged);
+  - a 503 (the runner is still starting), a 500 (the close failed), or no
+    answer.
 
-  Either way the arm still closes a qualifying pane after its grace.
+  Either way the closer still closes a tab that nothing holds when its quiet
+  time ends, unless closing by itself is switched off or paused.
 
 `spawn` stays draft-only: no door admits an overlord spawn until load-aware
 admission covers `/sessions/spawn` (plan
@@ -398,10 +400,9 @@ Phase 2).
   looping agent.
 - Never act under a pending or unreadable operator question, or under a pending
   overlord escalation: the brief's Part D2 bounds hold for every verb.
-- Never spawn a session and never close one yourself. A finished session is
-  closed by the runner's one closer, after its full grace and through the
-  close guard; the close request (Phase 6) is the one thing you may ask of
-  it. `spawn` stays draft-only (Phase 6).
+- Never spawn a session and never close one yourself. A finished session's
+  tab is closed by the runner's one closer; the close request (Phase 6) is
+  the one thing you may ask of it. `spawn` stays draft-only (Phase 6).
 - Never write an operator label: a label you write is `label_source: agent` and
   can never be the oracle that grades you.
 - Never merge a pull request, never stop, restart or rebuild a runner, never

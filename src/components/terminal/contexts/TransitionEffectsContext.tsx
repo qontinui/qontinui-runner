@@ -23,7 +23,7 @@ type TransitionEffectsReturn = ReturnType<typeof useStateTransitionEffects>;
 export type { RestartOutcome };
 
 export interface TransitionEffectsContextValue extends TransitionEffectsReturn {
-  handleRestartInZone: (zoneIdx: number) => Promise<RestartOutcome>;
+  handleRestartInZone: (zoneIdx: number, startedByPerson?: boolean) => Promise<RestartOutcome>;
   handleRestartInZoneRef: React.MutableRefObject<(zoneIdx: number) => void>;
 }
 
@@ -67,7 +67,7 @@ export function TransitionEffectsProvider({ children }: TransitionEffectsProvide
    */
   const { assignments, replaceTab, setFocusedZone, cosmeticZoneFor } = zoneLayout;
   const handleRestartInZone = useCallback(
-    (zoneIdx: number): Promise<RestartOutcome> =>
+    (zoneIdx: number, startedByPerson?: boolean): Promise<RestartOutcome> =>
       restartInZone(
         {
           zoneLayout: { assignments, replaceTab, setFocusedZone, cosmeticZoneFor },
@@ -79,6 +79,7 @@ export function TransitionEffectsProvider({ children }: TransitionEffectsProvide
           closeTerminal,
         },
         zoneIdx,
+        startedByPerson,
       ),
     [
       assignments,

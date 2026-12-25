@@ -3825,28 +3825,28 @@ pub struct RemoteCreateSettings {
     pub allowed_intent_repos: Vec<String>,
 }
 
-/// Settings → General → Sessions → "Close finished sessions after grace" (plan
-/// `2026-10-03-finished-runner-sessions-close-their-window-without-a-drain`,
-/// D3) — the product off-switch for the wind-down executor's `finished_close`
-/// arm, which graceful-`/exit`s a finished, idle, custody-clean terminal
-/// session after grace without waiting for a drain.
+/// Settings → General → Sessions → "Close the tabs of finished sessions": the
+/// product off-switch for the closer of finished sessions
+/// (`session::closing`), which ends a finished session's tab with `/exit` once
+/// nothing holds it, without waiting for a drain.
 ///
 /// Default **`On`** (served policy `engineering-priorities`
-/// `capability-ships-enabled`). Because the arm acts on the user's behalf —
-/// it closes their windows — the off-switch lives in the product, not only in
-/// the environment. `QONTINUI_FINISHED_SESSION_CLOSE=0` in the runner's spawn
+/// `capability-ships-enabled`). Because the closer acts on the user's behalf —
+/// it closes their tabs — the off-switch lives in the product, not only in the
+/// environment. `QONTINUI_FINISHED_SESSION_CLOSE=0` in the runner's spawn
 /// environment is a machine kill switch that wins over this value, and
-/// `QONTINUI_WIND_DOWN_EXECUTOR=0` still disables the whole executor.
+/// `QONTINUI_WIND_DOWN_EXECUTOR=0` still disables the whole executor, whose
+/// tick runs the closer's pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishedSessionClose {
-    /// Close finished sessions after grace. The default.
+    /// Close a finished session's tab once nothing holds it. The default.
     #[default]
     On,
-    /// Judge every candidate exactly as `On` would, log "would close", and
-    /// close nothing.
+    /// Judge every finished session exactly as `On` would, list it, and close
+    /// nothing.
     Shadow,
-    /// The arm does not run.
+    /// Close no tab by itself. A request for one tab still works.
     Off,
 }
 
@@ -4175,9 +4175,9 @@ pub struct Settings {
     /// where it may land). See [`RemoteCreateSettings`]; default-off.
     #[serde(default)]
     pub remote_create: RemoteCreateSettings,
-    /// Session-lifecycle preferences (the `finished_close` arm's switch). See
-    /// [`SessionsSettings`]. Re-read by the wind-down executor on every tick,
-    /// so a change is live with no runner restart.
+    /// Session-lifecycle preferences (the switch of the closer of finished
+    /// sessions). See [`SessionsSettings`]. Re-read on every pass, so a change
+    /// is live with no runner restart.
     #[serde(default)]
     pub sessions: SessionsSettings,
     /// Ask the cloud memory endpoint (`POST /api/v1/memory/query`) for the
@@ -7617,9 +7617,9 @@ pub fn save_claude_session_permission(
     Ok(stored)
 }
 
-/// The `finished_close` arm's switch as SAVED — not the effective mode, which
-/// the machine kill switch can override (see
-/// `session::finished_close::effective_mode`).
+/// The switch of the closer of finished sessions as SAVED — not the effective
+/// mode, which the machine kill switch can override (see
+/// `session::closing::switch::effective_mode`).
 ///
 /// `Err` when `settings.json` exists but could not be read or parsed: the
 /// `Settings` that load returns is a DEFAULT placeholder, and its default here
@@ -7627,9 +7627,9 @@ pub fn save_claude_session_permission(
 /// back on exactly when the file is damaged. The caller treats `Err` as off.
 /// A genuine first run (no file) is authoritative and yields the default.
 ///
-/// Read through [`read_settings_from_disk`], not [`load_settings`]: the
-/// wind-down executor calls this on every tick, and that door serves a cached
-/// parse and never writes the operator's file as a side effect of reading it.
+/// Read through [`read_settings_from_disk`], not [`load_settings`]: the closer
+/// calls this on every pass, and that door serves a cached parse and never
+/// writes the operator's file as a side effect of reading it.
 pub fn get_finished_session_close() -> Result<FinishedSessionClose, String> {
     let loaded = read_settings_from_disk();
     if loaded.provenance.is_authoritative() {
@@ -7641,7 +7641,7 @@ pub fn get_finished_session_close() -> Result<FinishedSessionClose, String> {
     }
 }
 
-/// Persist the `finished_close` arm's switch.
+/// Persist the switch of the closer of finished sessions.
 pub fn save_finished_session_close(mode: FinishedSessionClose) -> Result<(), String> {
     update_settings(|settings| settings.sessions.finished_session_close = mode)
 }

@@ -58,8 +58,8 @@ pub async fn terminal_graceful_close(
         .graceful_exit(
             &terminal_id,
             graceful_close_deadline(deadline_s),
-            // No `CloseAuthority` exists outside tests yet (close_authority.rs), so a live
-            // `claude` answers `NoCloseAuthority` here until the lifecycle Closer mints one.
+            // This command has no `CloseAuthority` to present (close_authority.rs), so a
+            // live `claude` answers `NoCloseAuthority` here.
             None,
             crate::terminal::graceful_exit::ChildExemptions::none(),
         )

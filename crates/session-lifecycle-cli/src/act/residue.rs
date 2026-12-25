@@ -1,5 +1,9 @@
-//! The T43 residue cell: the interim host was killed between typing `/exit`
-//! and the CR, and on relaunch the composer holds exactly `/exit` (SP-N4).
+//! The T43 residue cell: a host was killed between typing `/exit` and the CR,
+//! and on relaunch the composer holds exactly `/exit` (SP-N4).
+//!
+//! Only a host of an older build types an `/exit`; nothing in this crate can.
+//! What such a host left in a composer is cleared here, by the journal it
+//! wrote.
 //!
 //! The residue is the host's OWN and is cleared and read back empty BEFORE
 //! anything else touches the pane: it is never read as a `Draft`, never
@@ -16,15 +20,14 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::doors::{Lease, PaneDoors};
-use super::exit::EXIT_TEXT;
 use super::journal::{Entry, Journal, JournalError};
 use super::pane_lock::PaneLock;
 use crate::runner::check_terminal_id;
 use crate::witness::classify::State;
-use crate::witness::echo_confirmed;
+use crate::witness::echo::{echo_confirmed, EXIT_COMMAND};
 
 /// One DEL per character of `/exit`.
-const CLEAR_BYTES: &[u8] = &[0x7f; EXIT_TEXT.len()];
+const CLEAR_BYTES: &[u8] = &[0x7f; EXIT_COMMAND.len()];
 
 const TERMINAL_KINDS: &[&str] = &["exit.closed", "exit.residue_cleared", "exit.residue_absent"];
 
@@ -129,8 +132,8 @@ impl<D: PaneDoors, L: Lease> ResidueRun<'_, D, L> {
             };
         }
         // The per-pane lock is taken BEFORE the journal is read and held to
-        // the release: a typed exit still running on this pane holds it, so
-        // its in-flight `/exit` is never cleared from under it.
+        // the release: a host still typing its `/exit` into this pane holds
+        // it, so nothing is cleared from under it.
         let _lock = match PaneLock::acquire(self.journal.dir(), terminal_id) {
             Ok(l) => l,
             Err(r) => {
@@ -236,7 +239,7 @@ impl<D: PaneDoors, L: Lease> ResidueRun<'_, D, L> {
             }
             State::Draft => {}
         }
-        // Exactly our residue, as the exit's own echo read defines it: one
+        // Exactly our residue, as the echo read defines it: one
         // composer whose non-dim text is exactly `/exit`. Anything else is
         // somebody's draft and is never touched.
         let echo = echo_confirmed(&first);
@@ -331,9 +334,7 @@ mod tests {
     use super::*;
     use crate::act::doors::fake::{Composer, Granting, Held, Pane};
     use crate::act::doors::AbsentDoors;
-    use crate::act::exit::{admit_exit, ExitRun, Outcome};
     use crate::act::journal::tests::tmp;
-    use crate::build_id::Admission;
 
     const T: &str = "e5ca254f-4f70-41f2-be1a-e4c5184f749a";
 
@@ -341,31 +342,23 @@ mod tests {
         Journal::at(&tmp(tag), "dev-1").expect("journal")
     }
 
-    /// The T43 setup: a typed exit that was killed between `/exit` and the CR.
-    /// The killed host journaled `exit.typed`, wrote `/exit`, and never
-    /// reached `exit.submitting`.
+    /// What a host journaled of one typed exit, in order.
+    fn journaled(j: &Journal, op: &str, entries: &[(&str, serde_json::Value)]) {
+        for (kind, detail) in entries {
+            j.append(1, kind, op, Some(T), None, detail.clone())
+                .expect("append");
+        }
+    }
+
+    /// The T43 setup: a host typed `/exit` and was killed before the CR. Its
+    /// journal holds the typing and no end of it.
     fn killed_between_exit_and_cr(j: &Journal, p: &Pane) {
-        let i1 = Admission {
-            admitted: true,
-            reason: "r".into(),
-            evidence: None,
-        };
-        let a = admit_exit(T, &i1, &p.read_pane(T).reading).expect("admit");
-        // run the exit to the point of the kill: a pane whose CR write fails
-        // and then the process is "killed" (nothing after it runs)
-        *p.fail_write.borrow_mut() = Some(2);
-        let run = ExitRun {
-            doors: p,
-            lease: &Granting,
-            journal: j,
-        };
-        let out = run.typed_exit(a, "killed-op");
-        assert!(matches!(out, Outcome::Failed { step: 4, .. }), "{out:?}");
-        assert_eq!(
-            *p.composer.borrow(),
-            Composer::Text("/exit".into()),
-            "the residue is on the pane"
+        journaled(
+            j,
+            "killed-op",
+            &[("exit.intent", json!({})), ("exit.typed", json!({}))],
         );
+        *p.composer.borrow_mut() = Composer::Text("/exit".into());
     }
 
     fn run<'a>(p: &'a Pane, j: &'a Journal) -> ResidueRun<'a, Pane, Granting> {
@@ -376,12 +369,15 @@ mod tests {
         }
     }
 
+    fn still_owed(j: &Journal) -> usize {
+        open_typings(&j.read().expect("read").entries, T).len()
+    }
+
     #[test]
     fn t43_the_residue_is_cleared_and_read_back_empty() {
         let p = Pane::new(Composer::Clear);
         let j = journal("t43");
         killed_between_exit_and_cr(&j, &p);
-        let writes_before = p.written().len();
         let r = run(&p, &j).recover(T, "recover-1");
         assert_eq!(
             r,
@@ -391,13 +387,7 @@ mod tests {
         );
         assert_eq!(*p.composer.borrow(), Composer::Clear);
         // only the clearing write; never a CR, never a paste
-        let after = &p.written()[writes_before..];
-        assert_eq!(after, ["\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}"]);
-        assert!(!p
-            .written()
-            .iter()
-            .skip(writes_before)
-            .any(|w| w.contains('\r')));
+        assert_eq!(p.written(), ["\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}"]);
         // and the journal now says it is resolved: a second recovery owes nothing
         assert_eq!(run(&p, &j).recover(T, "recover-2"), Recovery::NothingOwed);
     }
@@ -429,10 +419,12 @@ mod tests {
             let j = journal("t43c");
             killed_between_exit_and_cr(&j, &p);
             *p.composer.borrow_mut() = Composer::Text(text.into());
-            let w = p.written().len();
             let r = run(&p, &j).recover(T, "r");
             assert!(matches!(r, Recovery::LeftInPlace { .. }), "{text:?}: {r:?}");
-            assert_eq!(p.written().len(), w, "{text:?}: no byte may touch a draft");
+            assert!(
+                p.written().is_empty(),
+                "{text:?}: no byte may touch a draft"
+            );
         }
     }
 
@@ -441,13 +433,11 @@ mod tests {
         let p = Pane::new(Composer::Clear);
         let j = journal("t43k");
         killed_between_exit_and_cr(&j, &p);
-        let w = p.written().len();
         // after the two agreeing reads, the user appends text
-        let n = *p.reads.borrow() + 2;
-        *p.change_after_reads.borrow_mut() = Some((n, Composer::Text("/exitx".into())));
+        *p.change_after_reads.borrow_mut() = Some((2, Composer::Text("/exitx".into())));
         let r = run(&p, &j).recover(T, "r");
         assert!(matches!(r, Recovery::LeftInPlace { .. }), "{r:?}");
-        assert_eq!(p.written().len(), w, "no DEL reached the user's text");
+        assert!(p.written().is_empty(), "no DEL reached the user's text");
     }
 
     #[test]
@@ -455,51 +445,54 @@ mod tests {
         let p = Pane::new(Composer::Clear);
         let j = journal("t43l");
         killed_between_exit_and_cr(&j, &p);
-        // one Clear reading (a redraw) between two `/exit` readings
+        // one Clear reading (a redraw) before a `/exit` reading
         *p.composer.borrow_mut() = Composer::Clear;
-        *p.change_after_reads.borrow_mut() =
-            Some((*p.reads.borrow() + 1, Composer::Text("/exit".into())));
+        *p.change_after_reads.borrow_mut() = Some((1, Composer::Text("/exit".into())));
         let r = run(&p, &j).recover(T, "r");
         assert!(matches!(r, Recovery::LeftInPlace { .. }), "{r:?}");
-        assert_eq!(
-            open_typings(&j.read().expect("read").entries, T).len(),
-            1,
-            "still owed"
-        );
+        assert_eq!(still_owed(&j), 1);
+    }
+
+    #[test]
+    fn a_claude_that_changed_before_the_clear_is_never_written_to() {
+        let p = Pane::new(Composer::Clear);
+        let j = journal("t43p");
+        killed_between_exit_and_cr(&j, &p);
+        // the last read before the first byte is the third
+        *p.swap_identity_after_reads.borrow_mut() = Some(3);
+        let r = run(&p, &j).recover(T, "r");
+        assert!(matches!(r, Recovery::LeftInPlace { .. }), "{r:?}");
+        assert!(p.written().is_empty());
+        assert_eq!(still_owed(&j), 1);
+    }
+
+    #[test]
+    fn a_pane_whose_claude_is_gone_is_left_alone() {
+        let p = Pane::new(Composer::Clear);
+        let j = journal("t43q");
+        killed_between_exit_and_cr(&j, &p);
+        *p.alive.borrow_mut() = false;
+        let r = run(&p, &j).recover(T, "r");
+        assert!(matches!(r, Recovery::LeftInPlace { .. }), "{r:?}");
+        assert!(p.written().is_empty());
     }
 
     #[test]
     fn a_delivered_cr_leaves_no_residue_owed() {
         let p = Pane::new(Composer::Clear);
         let j = journal("t43m");
-        let i1 = Admission {
-            admitted: true,
-            reason: "r".into(),
-            evidence: None,
-        };
-        let a = admit_exit(T, &i1, &p.read_pane(T).reading).expect("admit");
-        // the CR lands and empties the composer, but claude stays: step 5
-        // fails with the composer read back Clear
-        *p.cr_exits.borrow_mut() = false;
-        *p.change_after_reads.borrow_mut() = Some((*p.reads.borrow() + 4, Composer::Clear));
-        let out = ExitRun {
-            doors: &p,
-            lease: &Granting,
-            journal: &j,
-        }
-        .typed_exit(a, "op");
-        assert!(
-            matches!(
-                out,
-                Outcome::Failed {
-                    step: 5,
-                    residue_possible: false,
-                    ..
-                }
-            ),
-            "{out:?}"
+        // the CR landed and emptied the composer, but claude stayed
+        journaled(
+            &j,
+            "op",
+            &[
+                ("exit.intent", json!({})),
+                ("exit.typed", json!({})),
+                ("exit.submitting", json!({})),
+                ("exit.failed", json!({"step": 5, "residue_possible": false})),
+            ],
         );
-        assert!(open_typings(&j.read().expect("read").entries, T).is_empty());
+        assert_eq!(still_owed(&j), 0);
         // the user later types `/exit` themselves: not ours to delete
         *p.composer.borrow_mut() = Composer::Text("/exit".into());
         assert_eq!(run(&p, &j).recover(T, "r"), Recovery::NothingOwed);
@@ -507,24 +500,20 @@ mod tests {
 
     #[test]
     fn a_cr_that_did_not_take_leaves_the_residue_owed_and_recover_clears_it() {
-        let p = Pane::new(Composer::Clear);
+        let p = Pane::new(Composer::Text("/exit".into()));
         let j = journal("t43n");
-        let i1 = Admission {
-            admitted: true,
-            reason: "r".into(),
-            evidence: None,
-        };
-        let a = admit_exit(T, &i1, &p.read_pane(T).reading).expect("admit");
-        // the CR is written but does not take: `/exit` stays, claude stays
-        *p.cr_exits.borrow_mut() = false;
-        let out = ExitRun {
-            doors: &p,
-            lease: &Granting,
-            journal: &j,
-        }
-        .typed_exit(a, "op");
-        assert!(matches!(out, Outcome::Failed { step: 5, .. }), "{out:?}");
-        assert_eq!(open_typings(&j.read().expect("read").entries, T).len(), 1);
+        // the CR was written but did not take: `/exit` stays, claude stays
+        journaled(
+            &j,
+            "op",
+            &[
+                ("exit.intent", json!({})),
+                ("exit.typed", json!({})),
+                ("exit.submitting", json!({})),
+                ("exit.failed", json!({"step": 5, "residue_possible": true})),
+            ],
+        );
+        assert_eq!(still_owed(&j), 1);
         assert_eq!(
             run(&p, &j).recover(T, "r"),
             Recovery::Cleared {
@@ -559,20 +548,9 @@ mod tests {
                 std::io::Write::write_all(&mut f, b"not json\n").expect("corrupt");
                 r
             }
-            fn delete(
-                &self,
-                g: &crate::act::doors::Grant,
-                t: &str,
-            ) -> Result<(), crate::runner::DoorError> {
-                self.0.delete(g, t)
-            }
-            fn listed(&self, t: &str) -> Result<bool, crate::runner::DoorError> {
-                self.0.listed(t)
-            }
             fn claude(&self, t: &str) -> crate::act::doors::Claude {
                 self.0.claude(t)
             }
-            fn sleep_ms(&self, _: u64) {}
             fn now_unix(&self) -> i64 {
                 1
             }
@@ -599,12 +577,11 @@ mod tests {
         let j = journal("t43d");
         killed_between_exit_and_cr(&j, &p);
         *p.composer.borrow_mut() = Composer::Unreadable;
-        let w = p.written().len();
         assert!(matches!(
             run(&p, &j).recover(T, "r"),
             Recovery::LeftInPlace { .. }
         ));
-        assert_eq!(p.written().len(), w);
+        assert!(p.written().is_empty());
     }
 
     #[test]
@@ -613,12 +590,11 @@ mod tests {
         let j = journal("t43e");
         killed_between_exit_and_cr(&j, &p);
         *p.composer.borrow_mut() = Composer::Clear;
-        let w = p.written().len();
         assert!(matches!(
             run(&p, &j).recover(T, "r"),
             Recovery::Absent { .. }
         ));
-        assert_eq!(p.written().len(), w);
+        assert!(p.written().is_empty());
         assert_eq!(run(&p, &j).recover(T, "r2"), Recovery::NothingOwed);
     }
 
@@ -628,6 +604,19 @@ mod tests {
         let j = journal("t43f");
         assert_eq!(run(&p, &j).recover(T, "r"), Recovery::NothingOwed);
         assert!(p.written().is_empty());
+    }
+
+    #[test]
+    fn a_clearing_write_that_fails_is_a_failure_and_stays_owed() {
+        let p = Pane::new(Composer::Clear);
+        let j = journal("t43r");
+        killed_between_exit_and_cr(&j, &p);
+        *p.fail_write.borrow_mut() = Some(1);
+        match run(&p, &j).recover(T, "r") {
+            Recovery::Failed { reason } => assert!(reason.contains("clearing write"), "{reason}"),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(still_owed(&j), 1);
     }
 
     #[test]
@@ -649,20 +638,9 @@ mod tests {
             ) -> Result<(), crate::runner::DoorError> {
                 g.covers(t, self.now_unix())
             }
-            fn delete(
-                &self,
-                g: &crate::act::doors::Grant,
-                t: &str,
-            ) -> Result<(), crate::runner::DoorError> {
-                self.0.delete(g, t)
-            }
-            fn listed(&self, t: &str) -> Result<bool, crate::runner::DoorError> {
-                self.0.listed(t)
-            }
             fn claude(&self, t: &str) -> crate::act::doors::Claude {
                 self.0.claude(t)
             }
-            fn sleep_ms(&self, _: u64) {}
             fn now_unix(&self) -> i64 {
                 1
             }
@@ -676,7 +654,7 @@ mod tests {
         .recover(T, "r");
         assert!(matches!(r, Recovery::Failed { .. }), "{r:?}");
         // still owed: the next relaunch tries again
-        assert_eq!(open_typings(&j.read().expect("read").entries, T).len(), 1);
+        assert_eq!(still_owed(&j), 1);
     }
 
     #[test]
@@ -684,7 +662,6 @@ mod tests {
         let p = Pane::new(Composer::Clear);
         let j = journal("t43h");
         killed_between_exit_and_cr(&j, &p);
-        let w = p.written().len();
         for lease_refusal in ["held", "absent"] {
             let r = if lease_refusal == "held" {
                 ResidueRun {
@@ -706,7 +683,7 @@ mod tests {
                 "{r:?}"
             );
         }
-        assert_eq!(p.written().len(), w, "a refused lease writes nothing");
+        assert!(p.written().is_empty(), "a refused lease writes nothing");
         let kinds: Vec<String> = j
             .read()
             .expect("read")
@@ -726,7 +703,6 @@ mod tests {
         let p = Pane::new(Composer::Clear);
         let j = journal("t43exp");
         killed_between_exit_and_cr(&j, &p);
-        let w = p.written().len();
         // the pane's clock reads 1_000: the grant has expired by then
         let r = ResidueRun {
             doors: &p,
@@ -738,8 +714,8 @@ mod tests {
             matches!(r, Recovery::Refused { ref by, ref reason } if by == "lease" && reason.contains("expired")),
             "{r:?}"
         );
-        assert_eq!(p.written().len(), w, "no DEL was written");
-        assert_eq!(open_typings(&j.read().expect("read").entries, T).len(), 1);
+        assert!(p.written().is_empty(), "no DEL was written");
+        assert_eq!(still_owed(&j), 1);
     }
 
     #[test]
@@ -747,14 +723,13 @@ mod tests {
         let p = Pane::new(Composer::Clear);
         let j = journal("t43lock");
         killed_between_exit_and_cr(&j, &p);
-        let w = p.written().len();
         let held = crate::act::pane_lock::PaneLock::acquire(j.dir(), T).expect("held");
         let r = run(&p, &j).recover(T, "r");
         assert!(
             matches!(r, Recovery::Refused { ref by, .. } if by == "lock"),
             "{r:?}"
         );
-        assert_eq!(p.written().len(), w);
+        assert!(p.written().is_empty());
         drop(held);
         assert!(matches!(
             run(&p, &j).recover(T, "r2"),
@@ -764,22 +739,20 @@ mod tests {
 
     #[test]
     fn a_closed_exit_leaves_nothing_owed() {
-        let p = Pane::new(Composer::Clear);
         let j = journal("t43i");
-        let i1 = Admission {
-            admitted: true,
-            reason: "r".into(),
-            evidence: None,
-        };
-        let a = admit_exit(T, &i1, &p.read_pane(T).reading).expect("admit");
-        let out = ExitRun {
-            doors: &p,
-            lease: &Granting,
-            journal: &j,
-        }
-        .typed_exit(a, "ok-op");
-        assert!(matches!(out, Outcome::Closed { .. }));
-        assert!(open_typings(&j.read().expect("read").entries, T).is_empty());
+        journaled(
+            &j,
+            "ok-op",
+            &[
+                ("exit.intent", json!({})),
+                ("exit.typed", json!({})),
+                ("exit.submitting", json!({})),
+                ("exit.claude_gone", json!({})),
+            ],
+        );
+        assert_eq!(still_owed(&j), 1, "the typing alone is owed");
+        journaled(&j, "ok-op", &[("exit.closed", json!({}))]);
+        assert_eq!(still_owed(&j), 0);
     }
 
     #[test]

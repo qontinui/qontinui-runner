@@ -1064,7 +1064,7 @@ class = "repo_layout"
 file = "src/session/served_residue.rs"
 symbol = "Classifier::classify"
 disposition = "fallback_correct"
-note = "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN (custody ProbeFailed), never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
+note = "The served-corpus residue rule reads the qontinui-claude-config checkout under the workspace root as a REFERENCE for agent defs and canonical-stamped helpers. An absent or unresolved checkout makes the file UNKNOWN, never residue, so a published runner with no dev checkout fails closed; the strings are verdict reasons naming that reference."
 reviewed = [
     "\"it equals a version qontinui-claude-config origin/main held and replaced, but this \\",
     "\"it equals neither qontinui-claude-config origin/main nor its checkout's copy\"",
@@ -1155,4 +1155,26 @@ disposition = "fallback_correct"
 note = "Display text of ReplayRefusal::MsysPath (qontinui-runner#3707 review A5). On Windows a persisted absolute MSYS --add-dir (/c/work/lib) is refused instead of being typed into a PowerShell pane that cannot resolve it; the refusal falls back to the default resume (resumePlanFor -> kind: default with this reason logged), so the session still resumes, without that one flag. Nothing here assumes a developer box: it names the shell the pane runs and refuses rather than guesses."
 reviewed = [
     'launch argument {index} (flag --add-dir) is an MSYS path, which a PowerShell \',
+]
+
+# Plan 2026-12-23-finished-sessions-close-themselves Phase 3: what a session
+# started and edited is read from its transcript.
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/session/closing/ledger.rs"
+symbol = "static WORDS"
+disposition = "fallback_correct"
+note = "The names Claude Code gives its own tools, looked for in the lines of a transcript on every OS, never launched or required. In a session without a PowerShell tool that name does not occur, and the others are found as before."
+reviewed = [
+    'r#""name":"(?:Bash|PowerShell|Monitor|Agent|Task|CronDelete|Edit|Write|MultiEdit|NotebookEdit)""#,',
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/session/closing/ledger.rs"
+symbol = "Ledger::calls_in"
+disposition = "fallback_correct"
+note = "The name of the tool in a transcript's tool_use record, compared on every OS, never launched or required: a command given to any of the three shell tools is remembered until its result comes."
+reviewed = [
+    '"Bash" | "PowerShell" | "Monitor" => {',
 ]

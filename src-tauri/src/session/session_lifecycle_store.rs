@@ -310,21 +310,17 @@ pub const WIND_DOWN_NOT_ATTEMPTED: &str = "exit_not_submitted";
 /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). Nothing was
 /// written and nothing was closed. The session is STILL RUNNING.
 ///
-/// What a wind-down close of a live session records when no close authority
-/// was presented: every drain-arm close, and a `finished_close` close the
-/// close guard did not answer `Close` for. A guard `Close` mints its authority
-/// (plan `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
-/// Phase 2) and is not refused here. It is the read-back that the gate is armed
-/// on a box that restarted into it.
+/// What the DRAIN arm records on every live session: it presents no authority.
+/// The closer of finished sessions (`session::closing`) presents one, made from
+/// its own decision, and is not refused here. It is the read-back that the gate
+/// is armed on a box that restarted into it.
 pub const WIND_DOWN_NO_CLOSE_AUTHORITY: &str = "no_close_authority";
 
 /// [`TerminalSessionRecord::wind_down_arm`] — the close was made by the
 /// executor's DRAIN arm: coord held this device drained.
 pub const WIND_DOWN_ARM_DRAIN: &str = "drain";
-/// [`TerminalSessionRecord::wind_down_arm`] — the close was made by the
-/// executor's `finished_close` arm: a finished, idle, custody-clean terminal
-/// session past grace, with no drain involved (plan
-/// `2026-10-03-finished-runner-sessions-close-their-window-without-a-drain`).
+/// [`TerminalSessionRecord::wind_down_arm`] — the close was made by the closer
+/// of finished sessions (`session::closing`), with no drain involved.
 pub const WIND_DOWN_ARM_FINISHED_CLOSE: &str = "finished_close";
 
 /// Restore tier: the session was brought back with `claude --resume` and the
@@ -1033,9 +1029,11 @@ pub struct TerminalSessionRecord {
     /// the sessions this feature exists to preserve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
-    /// What the drained-runner wind-down executor did to this session (plan
-    /// `2026-09-13-drained-runner-never-reaches-idle`, Phase 4). One of the
-    /// SIX `WIND_DOWN_*` words, and they say different things:
+    /// What an automatic close did to this session: the wind-down executor's on
+    /// a drained runner (plan `2026-09-13-drained-runner-never-reaches-idle`,
+    /// Phase 4), or the closer of finished sessions (`session::closing`).
+    /// [`Self::wind_down_arm`] says which. One of the SIX `WIND_DOWN_*` words,
+    /// and they say different things:
     ///
     /// * [`WIND_DOWN_CLOSED`] — `claude` left and the pane was closed;
     /// * [`WIND_DOWN_EXIT_STUCK`] — `claude` outlived the deadline, nothing was
@@ -1069,7 +1067,7 @@ pub struct TerminalSessionRecord {
     /// Unix millis when [`Self::wind_down_outcome`] was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_down_at: Option<i64>,
-    /// WHICH executor arm produced [`Self::wind_down_outcome`]:
+    /// WHICH automatic close produced [`Self::wind_down_outcome`]:
     /// [`WIND_DOWN_ARM_DRAIN`] or [`WIND_DOWN_ARM_FINISHED_CLOSE`]. Written
     /// together with the outcome, so the two always describe the same act.
     /// `None` on a record no arm acted on — and on every outcome recorded
@@ -3464,6 +3462,39 @@ impl SessionLifecycleStore {
         outcome
     }
 
+    /// The session that ended in `terminal_id` was closed on purpose: a restart
+    /// does not bring it back. For a person's order to end a tab, whose own close
+    /// can come second: the window reports a `pty-exit` as soon as the process is
+    /// gone, and that one brings a session back. Leaves an open record alone, and
+    /// one that belongs to another terminal by now.
+    pub fn closed_on_purpose(&self, claude_session_id: &str, terminal_id: &str) {
+        let mut m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on closed_on_purpose");
+                return;
+            }
+        };
+        let changed = match m.get_mut(claude_session_id) {
+            Some(rec)
+                if rec.state == "closed"
+                    && rec.terminal_id == terminal_id
+                    && rec.close_reason.as_deref() != Some(CLOSE_REASON_EXPLICIT) =>
+            {
+                rec.close_reason = Some(CLOSE_REASON_EXPLICIT.to_string());
+                rec.clone()
+            }
+            _ => return,
+        };
+        self.persist(
+            m,
+            &[LifecycleDelta::Upsert {
+                rec: Box::new(changed.clone()),
+            }],
+        );
+        self.snapshot_change(std::iter::once(changed));
+    }
+
     /// Note that `claude_session_id` was NOT resumed because its account is
     /// unknown, and is waiting for the operator to choose one: stamps
     /// [`TerminalSessionRecord::awaiting_account_since`] (the row's current
@@ -4233,21 +4264,7 @@ impl SessionLifecycleStore {
             // for ([`awaiting_account_hold`] also refuses a finished row).
             rec.awaiting_account_since = None;
         } else {
-            if let Some(prev) = rec.finished_at {
-                // Keep the HIGHEST cleared stamp, so two unmark/re-mark cycles
-                // in one millisecond (t, t+1, ...) never come back to t.
-                let mut stamps = self
-                    .unmarked_stamps
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let hwm = stamps.entry(claude_session_id.to_string()).or_insert(prev);
-                *hwm = (*hwm).max(prev);
-            }
-            rec.finished_at = None;
-            rec.finish_reason = None;
-            rec.finish_synced = false;
-            rec.finish_coord_session_id = None;
-            rec.finish_coord_readdressed = false;
+            self.clear_mark(rec);
         }
 
         let changed = rec.clone();
@@ -4272,6 +4289,115 @@ impl SessionLifecycleStore {
             changed: FinishChange::Marker,
             coord,
         })
+    }
+
+    /// Clear `rec`'s finished mark with everything that belongs to it, and
+    /// remember the cleared stamp. Called under the `map` lock.
+    fn clear_mark(&self, rec: &mut TerminalSessionRecord) {
+        if let Some(prev) = rec.finished_at {
+            // Keep the HIGHEST cleared stamp, so two unmark/re-mark cycles
+            // in one millisecond (t, t+1, ...) never come back to t.
+            let mut stamps = self
+                .unmarked_stamps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let hwm = stamps.entry(rec.claude_session_id.clone()).or_insert(prev);
+            *hwm = (*hwm).max(prev);
+        }
+        rec.finished_at = None;
+        rec.finish_reason = None;
+        rec.finish_synced = false;
+        rec.finish_coord_session_id = None;
+        rec.finish_coord_readdressed = false;
+    }
+
+    /// Take over a finish that coord holds and this store does not: the
+    /// session reported it by a door that never reached this store. `at` is
+    /// coord's time for it, `coord_session_id` the row that said so. The mark
+    /// is written as SYNCED, because coord is where it comes from, and the
+    /// finish observer is not called: coord is owed nothing (plan
+    /// `2026-12-23-finished-sessions-close-themselves`, D1).
+    ///
+    /// Answers the record as written, or `None` when nothing was: the session
+    /// is unknown here, or it already holds a mark that is as new.
+    pub fn adopt_finish(
+        &self,
+        claude_session_id: &str,
+        at: i64,
+        coord_session_id: Option<uuid::Uuid>,
+    ) -> Option<TerminalSessionRecord> {
+        let _forward = self
+            .finish_forward
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on adopt_finish");
+                return None;
+            }
+        };
+        let rec = m.get_mut(claude_session_id)?;
+        if rec.finished_at.is_some_and(|held| held >= at) {
+            return None;
+        }
+        // Clears the reason and the row of the mark it replaces, if any.
+        self.clear_mark(rec);
+        rec.finished_at = Some(at);
+        rec.finish_synced = true;
+        rec.finish_coord_session_id = coord_session_id;
+        rec.awaiting_account_since = None;
+        let changed = rec.clone();
+        self.persist(
+            m,
+            &[LifecycleDelta::Upsert {
+                rec: Box::new(changed.clone()),
+            }],
+        );
+        self.snapshot_change(std::iter::once(changed.clone()));
+        Some(changed)
+    }
+
+    /// Clear the finished mark of `finished_at`, then run `tell` with the
+    /// record as it stands, both under `finish_forward`, so that no other
+    /// finish of this session can reach the outbox between the two. The finish
+    /// observer is NOT called: it reports every unmark as `working`, and here
+    /// the caller decides what coord is told, if anything (plan
+    /// `2026-12-23-finished-sessions-close-themselves`, D4). `None` when that
+    /// mark is no longer the one held; `tell` did not run then.
+    ///
+    /// `tell` must not call [`Self::set_finished`] or any other
+    /// `finish_forward` taker (the lock is not re-entrant).
+    pub fn take_finish_back<R>(
+        &self,
+        claude_session_id: &str,
+        finished_at: i64,
+        tell: impl FnOnce(&TerminalSessionRecord) -> R,
+    ) -> Option<R> {
+        let _forward = self
+            .finish_forward
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on take_finish_back");
+                return None;
+            }
+        };
+        let rec = m
+            .get_mut(claude_session_id)
+            .filter(|rec| rec.finished_at == Some(finished_at))?;
+        self.clear_mark(rec);
+        let changed = rec.clone();
+        self.persist(
+            m,
+            &[LifecycleDelta::Upsert {
+                rec: Box::new(changed.clone()),
+            }],
+        );
+        self.snapshot_change(std::iter::once(changed.clone()));
+        Some(tell(&changed))
     }
 
     /// Hand `rec`'s finished-marker state to the finish observer and return
@@ -4570,7 +4696,7 @@ impl SessionLifecycleStore {
         RedirectFinish::Ran(verdict)
     }
 
-    /// Record what the wind-down executor did to this session — one of the
+    /// Record what an automatic close did to this session — one of the
     /// `WIND_DOWN_*` outcome words above — and which arm did it (one of the
     /// `WIND_DOWN_ARM_*` words). No-op when the record is absent.
     ///
@@ -12454,6 +12580,97 @@ mod tests {
             closed.finished_at.is_none(),
             "a crashed/exited session is CLOSED, not FINISHED"
         );
+    }
+
+    /// A finish coord holds and this store does not is taken over with coord's
+    /// own time, as already synced, and nothing is sent. A mark that is as new
+    /// stays; an older one gives way, with its reason and its row.
+    #[test]
+    fn a_finish_coord_already_holds_is_taken_over_and_not_sent_again() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let sent = sent.clone();
+            store.attach_finish_observer(move |_| {
+                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                FinishSync::LocalOnly(LocalOnlyReason::NoCoordSession)
+            });
+        }
+        let row = uuid::Uuid::new_v4();
+        assert!(store.adopt_finish("nobody", 5_000, Some(row)).is_none());
+
+        store.record_open(rec("s"));
+        let taken = store.adopt_finish("s", 5_000, Some(row)).expect("taken");
+        assert_eq!(taken.finished_at, Some(5_000));
+        assert!(taken.finish_synced);
+        assert_eq!(taken.finish_coord_session_id, Some(row));
+        assert_eq!(store.get("s").unwrap().finished_at, Some(5_000));
+        assert!(store.adopt_finish("s", 5_000, Some(row)).is_none());
+        assert!(store.adopt_finish("s", 4_000, Some(row)).is_none());
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // An own mark that is older than what coord says gives way.
+        let own = store.set_finished("s", true, Some("mine".into())).unwrap();
+        let own_at = own.record.finished_at.unwrap();
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let later = store.adopt_finish("s", own_at + 10, None).expect("newer");
+        assert_eq!(later.finished_at, Some(own_at + 10));
+        assert!(later.finish_synced);
+        assert_eq!(later.finish_reason, None);
+        assert_eq!(later.finish_coord_session_id, None);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // It survives a reload like any other mark.
+        drop(store);
+        let again = SessionLifecycleStore::open(&path).unwrap();
+        assert_eq!(again.get("s").unwrap().finished_at, Some(own_at + 10));
+    }
+
+    /// Taking a finish back clears exactly the mark the caller judged, runs the
+    /// caller's own message to coord in the same step, and never the finish
+    /// observer. A mark that has moved since is left alone and nothing is told.
+    #[test]
+    fn a_finish_is_taken_back_only_while_it_is_the_one_that_was_judged() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("t.json")).unwrap();
+        store.record_open(rec("s"));
+        let first = store
+            .set_finished("s", true, Some("done".into()))
+            .unwrap()
+            .record
+            .finished_at
+            .unwrap();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let sent = sent.clone();
+            store.attach_finish_observer(move |_| {
+                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                FinishSync::LocalOnly(LocalOnlyReason::NoCoordSession)
+            });
+        }
+        assert_eq!(store.take_finish_back("s", first + 1, |_| "told"), None);
+        assert_eq!(store.get("s").unwrap().finished_at, Some(first));
+        assert_eq!(store.take_finish_back("nobody", first, |_| "told"), None);
+
+        let told = store.take_finish_back("s", first, |rec| {
+            assert!(store.finish_forward_held());
+            (rec.finished_at, rec.finish_reason.clone())
+        });
+        assert_eq!(told, Some((None, None)));
+        assert_eq!(store.get("s").unwrap().finished_at, None);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // The next mark is stamped past the one taken back, so a late answer
+        // to the old one cannot be read as an answer to the new one.
+        let next = store
+            .set_finished("s", true, None)
+            .unwrap()
+            .record
+            .finished_at
+            .unwrap();
+        assert!(next > first);
     }
 
     /// A second finish that carries a reason is a new declaration: it

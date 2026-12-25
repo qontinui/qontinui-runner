@@ -77,11 +77,15 @@ import { shortTenantId } from "./SpawnTenantPicker";
 import { mintTenantOf } from "./fleetWalker";
 import { RemoteSessionEndFlow, type RemoteEndTarget } from "./RemoteSessionEndFlow";
 import { CloseAllFinishedDialog, type BulkEndItem } from "./CloseAllFinishedDialog";
+import { closeAllButton, nothingToClose, ownToClose, type NotRead } from "./closing/closeAll";
+import { closeOrders, useCloseOrders } from "./closing/closeOrders";
+import type { ClosingRow } from "./closing/closingList";
+import { closingList } from "./closing/closingStore";
+import { useReadState } from "./closing/readStore";
+import { useMinuteClock } from "./closing/useMinuteClock";
 import { useFinishedFleetSessions } from "./useFinishedFleetSessions";
 import {
   closeAllFinishedCandidates,
-  closeAllFinishedLabel,
-  closeAllFinishedTitle,
   endButtonState,
   endedHiddenMessage,
   fleetSessionEndId,
@@ -89,6 +93,7 @@ import {
   FLEET_CLOSE_ALL_FINISHED_ID,
   FLEET_ENDED_HIDDEN_ID,
   FLEET_FINISHED_UNAVAILABLE_ID,
+  FLEET_NOTHING_TO_CLOSE_ID,
   type EndResultView,
 } from "./remoteSessionEndView";
 import { formatRelativeTime } from "../../lib/formatting";
@@ -607,9 +612,20 @@ export function FleetSessionPicker() {
   /** The last end result per row that did NOT end it — kept inline. */
   const [endResults, setEndResults] = useState<Record<string, EndResultView>>({});
   const [endTarget, setEndTarget] = useState<RemoteEndTarget | null>(null);
-  const [bulkItems, setBulkItems] = useState<{ items: BulkEndItem[]; moreExist: boolean } | null>(
-    null,
-  );
+  /** What "Close all finished" asks about: a snapshot of both lists. */
+  const [bulk, setBulk] = useState<{
+    own: ClosingRow[];
+    hostname: string;
+    items: BulkEndItem[];
+    notRead: NotRead;
+    moreExist: boolean;
+    partlyUnread: boolean;
+  } | null>(null);
+  /** Why it asked nothing after the last click; null when it did ask. */
+  const [bulkNothing, setBulkNothing] = useState<string | null>(null);
+  const ownRead = useReadState(closingList);
+  const orders = useCloseOrders();
+  const minute = useMinuteClock();
   const finished = useFinishedFleetSessions(walkTenants);
   const refreshFinished = finished.refresh;
 
@@ -636,6 +652,12 @@ export function FleetSessionPicker() {
         : [],
     [finished.read, endedHere],
   );
+  const closeAll = closeAllButton({
+    own: ownToClose(ownRead.kind === "read" ? ownRead.value : null, orders, minute)?.length ?? null,
+    elsewhere: finished.read.kind === "ok" ? finishedCandidates.length : null,
+    more: finished.read.kind === "ok" && (finished.read.capped || finished.read.partlyUnread),
+    reading: ownRead.kind === "reading" || finished.read.kind === "loading",
+  });
   const endedHiddenNote = endedHiddenMessage(
     sessions.filter((s) => endedHere.has(s.sessionId)).length,
   );
@@ -840,23 +862,35 @@ export function FleetSessionPicker() {
   }, [refresh, refreshFinished]);
 
   /**
-   * Open the bulk confirm over a FRESH read. Paging under the filter is not a
-   * snapshot — a session can become finished mid-walk — so the count on the
-   * button is re-derived at the moment of confirming, and the dialog then runs
-   * over exactly the list it SHOWED (a snapshot in `bulkItems`; nothing is
+   * Open the bulk confirm over FRESH reads of both lists. Paging under the filter
+   * is not a snapshot — a session can become finished mid-walk — so the count on
+   * the button is re-derived at the moment of confirming, and the dialog then
+   * runs over exactly the list it SHOWED (a snapshot in `bulk`; nothing is
    * re-fetched between confirm and run). The client-side finished guard is
    * applied again inside `closeAllFinishedCandidates`.
    */
   const [bulkPreparing, setBulkPreparing] = useState(false);
   const openBulk = useCallback(async () => {
     setBulkPreparing(true);
+    setBulkNothing(null);
     try {
-      const read = await refreshFinished();
-      if (read.kind !== "ok") return;
-      const candidates = closeAllFinishedCandidates(read.sessions, endedHere, read.callerDeviceId);
-      if (candidates.length === 0) return;
-      setBulkItems({
-        moreExist: read.capped,
+      const [list, read] = await Promise.all([closingList.read(), refreshFinished()]);
+      const own = ownToClose(list, closeOrders.all(), Date.now());
+      const notRead = { own: own === null, elsewhere: read.kind !== "ok" };
+      const candidates =
+        read.kind === "ok"
+          ? closeAllFinishedCandidates(read.sessions, endedHere, read.callerDeviceId)
+          : [];
+      if ((own?.length ?? 0) + candidates.length === 0) {
+        setBulkNothing(nothingToClose(notRead));
+        return;
+      }
+      setBulk({
+        own: own ?? [],
+        notRead,
+        hostname: list?.hostname ?? "this computer",
+        moreExist: read.kind === "ok" && read.capped,
+        partlyUnread: read.kind === "ok" && read.partlyUnread,
         items: candidates.map((s) => ({
           sessionId: s.sessionId,
           deviceId: s.deviceId,
@@ -991,24 +1025,20 @@ export function FleetSessionPicker() {
             Clear
           </button>
         )}
-        {/* Close all finished (Phase 5c). The count is REMOTE finished
-            sessions from coord's `session_status=finished` read — never this
-            device's, and never a number when that read failed. */}
+        {/* Close all finished (Phase 5c): this computer's sessions by its own
+            runner's list, the others' by coord's. */}
         <button
           type="button"
           data-ui-bridge-id={FLEET_CLOSE_ALL_FINISHED_ID}
           data-finished-read={finished.read.kind}
-          data-finished-count={finished.read.kind === "ok" ? finishedCandidates.length : ""}
           onClick={() => void openBulk()}
-          disabled={bulkPreparing || finished.read.kind !== "ok" || finishedCandidates.length === 0}
-          aria-disabled={
-            bulkPreparing || finished.read.kind !== "ok" || finishedCandidates.length === 0
-          }
-          title={closeAllFinishedTitle(finished.read, finishedCandidates.length)}
+          disabled={bulkPreparing || closeAll.disabled}
+          aria-disabled={bulkPreparing || closeAll.disabled}
+          title={closeAll.title}
           className="flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded text-[10px] bg-[#e0af68]/15 text-[#e0af68] hover:bg-[#e0af68]/30 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Power className="w-2.5 h-2.5" />
-          {closeAllFinishedLabel(finished.read, finishedCandidates.length)}
+          {closeAll.label}
         </button>
         <button
           data-ui-bridge-id={FLEET_PICKER_REFRESH_ID}
@@ -1024,6 +1054,15 @@ export function FleetSessionPicker() {
         </button>
       </div>
 
+      {bulkNothing !== null && (
+        <p
+          role="status"
+          data-ui-bridge-id={FLEET_NOTHING_TO_CLOSE_ID}
+          className="px-3 py-1 text-[10px] text-[#e0af68] border-b border-[#2a2d3d]"
+        >
+          {bulkNothing}
+        </p>
+      )}
       {(finished.read.kind === "unavailable" || finished.read.kind === "error") && (
         <div
           data-ui-bridge-id={FLEET_FINISHED_UNAVAILABLE_ID}
@@ -1033,9 +1072,8 @@ export function FleetSessionPicker() {
           <AlertTriangle className="w-3 h-3 mt-px shrink-0" />
           <span className="min-w-0 break-words">
             {finished.read.kind === "unavailable"
-              ? "Finished filter unavailable — "
-              : "Could not read finished sessions — "}
-            {finished.read.message}
+              ? finished.read.message
+              : "Which finished sessions are still open on other computers could not be read."}
           </span>
         </div>
       )}
@@ -1794,18 +1832,9 @@ export function FleetSessionPicker() {
           }}
         />
       )}
-      {bulkItems &&
+      {bulk &&
         createPortal(
-          <CloseAllFinishedDialog
-            items={bulkItems.items}
-            moreExist={bulkItems.moreExist}
-            onClose={(results) => {
-              for (const [id, view] of Object.entries(results)) {
-                if (view) recordEnd(id, view);
-              }
-              setBulkItems(null);
-            }}
-          />,
+          <CloseAllFinishedDialog {...bulk} onEnded={recordEnd} onClose={() => setBulk(null)} />,
           document.body,
         )}
     </div>

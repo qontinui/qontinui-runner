@@ -19,7 +19,7 @@ use crate::witness::{read_pane, PaneReading};
 
 /// The pane's `claude`, identified so that a pid reused between two reads is
 /// not mistaken for the same session (TOCTOU).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub claude_pid: u32,
     pub root_pid: u32,
@@ -35,7 +35,7 @@ pub enum Claude {
     Unknown(String),
 }
 
-/// The pane doors one typed exit or residue clear uses.
+/// The pane doors the actuators use. None of them ends a tab.
 pub trait PaneDoors {
     fn read_pane(&self, terminal_id: &str) -> PaneReading;
     /// Write to the pane. Takes the [`Grant`] the lease issued for THIS pane:
@@ -43,12 +43,7 @@ pub trait PaneDoors {
     /// grant for another pane, or one past its `expires_at`, is refused
     /// before any byte is sent ([`Grant::covers`]).
     fn write(&self, grant: &Grant, terminal_id: &str, bytes: &[u8]) -> Result<(), DoorError>;
-    /// Delete the pane; the same [`Grant`] rule as [`PaneDoors::write`].
-    fn delete(&self, grant: &Grant, terminal_id: &str) -> Result<(), DoorError>;
-    /// Whether `GET /terminals` lists the pane as alive.
-    fn listed(&self, terminal_id: &str) -> Result<bool, DoorError>;
     fn claude(&self, terminal_id: &str) -> Claude;
-    fn sleep_ms(&self, ms: u64);
     fn now_unix(&self) -> i64;
 }
 
@@ -178,19 +173,6 @@ impl PaneDoors for HostDoors<'_> {
         self.runner.write_terminal(terminal_id, bytes)
     }
 
-    fn delete(&self, grant: &Grant, terminal_id: &str) -> Result<(), DoorError> {
-        grant.covers(terminal_id, self.now_unix())?;
-        self.runner.delete_terminal(terminal_id)
-    }
-
-    fn listed(&self, terminal_id: &str) -> Result<bool, DoorError> {
-        Ok(self
-            .runner
-            .terminals()?
-            .iter()
-            .any(|r| r.id == terminal_id && r.is_alive))
-    }
-
     fn claude(&self, terminal_id: &str) -> Claude {
         let rows = match self.runner.terminals() {
             Ok(r) => r,
@@ -215,10 +197,6 @@ impl PaneDoors for HostDoors<'_> {
             Err(e) if e.contains("not_running") || e.contains(":0_claude_in_pane") => Claude::Gone,
             Err(e) => Claude::Unknown(e),
         }
-    }
-
-    fn sleep_ms(&self, ms: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 
     fn now_unix(&self) -> i64 {
@@ -247,15 +225,12 @@ pub(crate) mod fake {
 
     pub struct Pane {
         pub composer: RefCell<Composer>,
+        /// Whether the pane runs a `claude`.
         pub alive: RefCell<bool>,
-        pub shell_left: RefCell<bool>,
         pub identity: RefCell<Identity>,
         pub writes: RefCell<Vec<Vec<u8>>>,
-        pub deletes: RefCell<u32>,
         /// Fail the Nth write (1-based), once.
         pub fail_write: RefCell<Option<usize>>,
-        /// Whether a CR submits `/exit` (the composer text clears, claude exits).
-        pub cr_exits: RefCell<bool>,
         /// Swap the claude identity after this many reads.
         pub swap_identity_after_reads: RefCell<Option<usize>>,
         pub reads: RefCell<usize>,
@@ -270,16 +245,13 @@ pub(crate) mod fake {
             Pane {
                 composer: RefCell::new(composer),
                 alive: RefCell::new(true),
-                shell_left: RefCell::new(true),
                 identity: RefCell::new(Identity {
                     claude_pid: 4242,
                     root_pid: 4200,
                     start_ticks: 77,
                 }),
                 writes: RefCell::new(Vec::new()),
-                deletes: RefCell::new(0),
                 fail_write: RefCell::new(None),
-                cr_exits: RefCell::new(true),
                 swap_identity_after_reads: RefCell::new(None),
                 reads: RefCell::new(0),
                 change_after_reads: RefCell::new(None),
@@ -348,43 +320,19 @@ pub(crate) mod fake {
                 return Err(DoorError::Transport("scripted write failure".into()));
             }
             self.writes.borrow_mut().push(bytes.to_vec());
-            let s = String::from_utf8_lossy(bytes).into_owned();
-            if s == "\r" {
-                if *self.cr_exits.borrow()
-                    && matches!(&*self.composer.borrow(), Composer::Text(t) if t == "/exit")
-                {
-                    *self.composer.borrow_mut() = Composer::Unreadable;
-                    *self.alive.borrow_mut() = false;
-                }
-            } else if s.bytes().all(|b| b == 0x7f) {
-                let mut c = self.composer.borrow_mut();
-                if let Composer::Text(t) = &*c {
-                    let keep = t.chars().count().saturating_sub(s.len());
-                    let rest: String = t.chars().take(keep).collect();
-                    *c = if rest.is_empty() {
-                        Composer::Clear
-                    } else {
-                        Composer::Text(rest)
-                    };
-                }
-            } else {
-                let was_clear = matches!(&*self.composer.borrow(), Composer::Clear);
-                if was_clear {
-                    *self.composer.borrow_mut() = Composer::Text(s);
-                }
+            // Each DEL takes one character off the composer's end.
+            let dels = bytes.iter().filter(|b| **b == 0x7f).count();
+            let mut c = self.composer.borrow_mut();
+            if let Composer::Text(t) = &*c {
+                let keep = t.chars().count().saturating_sub(dels);
+                let rest: String = t.chars().take(keep).collect();
+                *c = if rest.is_empty() {
+                    Composer::Clear
+                } else {
+                    Composer::Text(rest)
+                };
             }
             Ok(())
-        }
-
-        fn delete(&self, grant: &Grant, terminal_id: &str) -> Result<(), DoorError> {
-            grant.covers(terminal_id, self.now_unix())?;
-            *self.deletes.borrow_mut() += 1;
-            *self.shell_left.borrow_mut() = false;
-            Ok(())
-        }
-
-        fn listed(&self, _terminal_id: &str) -> Result<bool, DoorError> {
-            Ok(*self.alive.borrow() || *self.shell_left.borrow())
         }
 
         fn claude(&self, _terminal_id: &str) -> Claude {
@@ -399,8 +347,6 @@ pub(crate) mod fake {
                 Claude::Gone
             }
         }
-
-        fn sleep_ms(&self, _ms: u64) {}
 
         fn now_unix(&self) -> i64 {
             *self.now.borrow()
@@ -467,9 +413,7 @@ mod tests {
         assert!(matches!(g.covers(T, 1_000), Err(DoorError::Refused(_))));
         assert!(g.covers(T, 999).is_ok());
         assert!(matches!(p.write(&g, T, b"x"), Err(DoorError::Refused(_))));
-        assert!(matches!(p.delete(&g, T), Err(DoorError::Refused(_))));
         assert!(p.writes.borrow().is_empty(), "no byte was written");
-        assert_eq!(*p.deletes.borrow(), 0, "nothing was deleted");
     }
 
     #[test]
@@ -478,7 +422,6 @@ mod tests {
         let g = Grant::new("lease-1", "other-pane", i64::MAX);
         let e = p.write(&g, T, b"x").expect_err("foreign grant");
         assert!(e.to_string().contains("other-pane"), "{e}");
-        assert!(matches!(p.delete(&g, T), Err(DoorError::Refused(_))));
-        assert!(p.writes.borrow().is_empty() && *p.deletes.borrow() == 0);
+        assert!(p.writes.borrow().is_empty());
     }
 }

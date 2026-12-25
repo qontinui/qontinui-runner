@@ -10,7 +10,7 @@ import {
 } from "./sessionRecordArgs";
 import { createLogger } from "@/lib/logger";
 import { describeThrown } from "@/lib/utils";
-import { spawnWithResourceGuard, type ResourceGuardSource } from "@/lib/resourceGuard";
+import { spawnWithResourceGuard } from "@/lib/resourceGuard";
 import { applyRemoteMark, type RemoteTabIdentity } from "./remoteTabs";
 import { holdPageMoveListener } from "./pageMoveListeners";
 import {
@@ -22,6 +22,7 @@ import {
   type HiddenWorkerState,
 } from "./hiddenWorkerReducer";
 import type { TerminalCloseOutcome } from "./sessionClose";
+import { personBehind, type SpawnSource } from "./spawnSource";
 import { getTerminalHotStore, type TerminalHotStore } from "./terminalHotStore";
 import {
   EMPTY_PENDING_CLOSE_STATE,
@@ -1627,8 +1628,11 @@ export function useTerminalManager(
       title?: string,
       workingDir?: string,
       tenantId?: string,
-      spawnSource?: ResourceGuardSource,
+      spawnSource?: SpawnSource,
     ): Promise<string | null> => {
+      // First of all: a click is forgotten a few seconds later, and the
+      // resource dialog below can stay open longer than that.
+      const startedByPerson = personBehind(spawnSource);
       try {
         const displayTitle = title ?? `Terminal ${nextTitleNum.current++}`;
         // Attended spawn: the first invoke goes without an override. If the
@@ -1663,9 +1667,10 @@ export function useTerminalManager(
               // its coord-session identity doesn't collide with a same-(title,cwd)
               // pane in another window. "main" → omitted (legacy/back-compat key).
               windowLabel: windowLabel !== "main" ? windowLabel : null,
+              startedByPerson,
               resourceOverride,
             }),
-          spawnSource ?? { label: "new terminal" },
+          { label: spawnSource?.label ?? "new terminal", queued: spawnSource?.queued },
         );
 
         if (!result.success || !result.data) return null;

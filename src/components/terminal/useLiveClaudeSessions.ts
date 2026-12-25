@@ -42,7 +42,7 @@ const REGISTRY_POLL_MS = 30_000;
  */
 export interface LiveClaudeSessionsSnapshot {
   read: "pending" | "ok" | "partial" | "failed";
-  /** `sessionId → {pid, status, runnerManaged}`, one entry per live session id. */
+  /** One entry per live session id. */
   bySessionId: ReadonlyMap<string, LiveRegistryEntry>;
   /** `sessionId → window name`, operator-named live sessions only. */
   names: ReadonlyMap<string, string>;
@@ -69,6 +69,8 @@ const EMPTY_SNAPSHOT: LiveClaudeSessionsSnapshot = {
 // names or states for the same session for up to a full poll period.
 
 let current: LiveClaudeSessionsSnapshot = EMPTY_SNAPSHOT;
+/** When the read behind `current` began. */
+let lookedAt: number | null = null;
 const subscribers = new Set<() => void>();
 let refCount = 0;
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -112,6 +114,7 @@ export async function refreshLiveClaudeSessions(): Promise<void> {
   // reads race and the older response can overwrite the newer one.
   if (inFlight) return;
   inFlight = true;
+  const began = Date.now();
   try {
     const res = await invoke<CommandResponse>("terminal_claude_session_list_live");
     const parsed = res?.success ? extractLiveSessionsWithCompleteness(res.data) : null;
@@ -121,6 +124,7 @@ export async function refreshLiveClaudeSessions(): Promise<void> {
       publish({ ...current, read: "failed" });
       return;
     }
+    lookedAt = began;
     publish({
       read: parsed.partial ? "partial" : "ok",
       bySessionId: byId,
@@ -133,6 +137,14 @@ export async function refreshLiveClaudeSessions(): Promise<void> {
   } finally {
     inFlight = false;
   }
+}
+
+/**
+ * When the runner last looked for live sessions and answered. One that closed
+ * later still counts as live in the snapshot. `null`: it has not answered yet.
+ */
+export function lastLookAtLiveSessions(): number | null {
+  return lookedAt;
 }
 
 function subscribe(onStoreChange: () => void): () => void {
@@ -206,7 +218,13 @@ export function sameEntries(
   if (a.size !== b.size) return false;
   for (const [id, e] of a) {
     const o = b.get(id);
-    if (!o || o.pid !== e.pid || o.status !== e.status || o.runnerManaged !== e.runnerManaged) {
+    if (
+      !o ||
+      o.pid !== e.pid ||
+      o.status !== e.status ||
+      o.runnerManaged !== e.runnerManaged ||
+      o.resumeCommand !== e.resumeCommand
+    ) {
       return false;
     }
   }
@@ -223,5 +241,6 @@ function samePids(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
 /** Test-only: reset the module store between tests. */
 export function __resetLiveClaudeSessionsForTest(): void {
   current = EMPTY_SNAPSHOT;
+  lookedAt = null;
   inFlight = false;
 }

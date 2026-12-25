@@ -37,12 +37,13 @@ function mountPage(persisted: unknown, initialTabs: string[], remoteTabs: string
   const labels: Record<number, string> = {};
   const closed: string[] = [];
   const closeOptions: unknown[] = [];
+  const spawnSources: unknown[] = [];
   let spawns = 0;
   const setZoneLabel = vi.fn((zone: number, label: string) => {
     labels[zone] = label;
   });
   /** Restart `zoneIdx`, with `spawned` as the id the replacement gets (or a failed spawn). */
-  async function restart(zoneIdx: number, spawned: string | null) {
+  async function restart(zoneIdx: number, spawned: string | null, startedByPerson?: boolean) {
     const layout = render();
     const deps: RestartInZoneDeps = {
       zoneLayout: layout,
@@ -55,7 +56,8 @@ function mountPage(persisted: unknown, initialTabs: string[], remoteTabs: string
       sessionStates: Object.fromEntries(tabIds.map((id) => [id, "completed"])),
       zoneLabels: { ...labels },
       setZoneLabel,
-      createTerminal: async () => {
+      createTerminal: async (_title, _dir, _tenant, source) => {
+        spawnSources.push(source);
         spawns += 1;
         if (spawned !== null) tabIds = [...tabIds, spawned];
         return spawned;
@@ -66,10 +68,19 @@ function mountPage(persisted: unknown, initialTabs: string[], remoteTabs: string
         tabIds = tabIds.filter((id) => id !== tabId);
       },
     };
-    const outcome = await restartInZone(deps, zoneIdx);
+    const outcome = await restartInZone(deps, zoneIdx, startedByPerson);
     return { outcome, after: render() };
   }
-  return { render, labels, closed, closeOptions, setZoneLabel, restart, spawns: () => spawns };
+  return {
+    render,
+    labels,
+    closed,
+    closeOptions,
+    spawnSources,
+    setZoneLabel,
+    restart,
+    spawns: () => spawns,
+  };
 }
 
 const grid = (layoutId: string, assignments: Record<number, string>, focusedZone = 0) => ({
@@ -81,6 +92,16 @@ const grid = (layoutId: string, assignments: Record<number, string>, focusedZone
 beforeEach(() => harness.reset());
 
 describe("restart in zone", () => {
+  it("says when nobody asked for the new terminal", async () => {
+    const page = mountPage(grid("quad", { 0: "a", 1: "b" }, 0), ["a", "b"]);
+    await page.restart(0, "n", false);
+    await page.restart(1, "m");
+    expect(page.spawnSources).toEqual([
+      { label: "restart in zone", startedByPerson: false },
+      { label: "restart in zone" },
+    ]);
+  });
+
   it("retires the replaced pane immediately, with no Undo window", async () => {
     const page = mountPage(grid("quad", { 0: "a", 1: "b" }, 0), ["a", "b"]);
 

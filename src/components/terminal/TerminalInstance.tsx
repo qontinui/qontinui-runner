@@ -40,6 +40,7 @@ import {
   scrollbackTail,
 } from "./terminalScrollbackParams";
 import { PASTE_TEXT_INVALID, WRITE_TEXT_INVALID, requireTextPayload } from "./terminalTextPayload";
+import { terminalViewAttrs } from "./terminalInFront";
 import { takeSourceVerdict, terminalWriteArgs, type WriteSource } from "./terminalWrite";
 import {
   buildWriteFailure,
@@ -1975,7 +1976,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       // sibling: xterm imperatively appends its own DOM into the inner
       // container div, and mixing React children with foreign nodes in the
       // same parent invites reconciliation surprises.
-      <div className={`relative h-full w-full ${visible ? "" : "hidden"}`}>
+      <div
+        className={`relative h-full w-full ${visible ? "" : "hidden"}`}
+        {...terminalViewAttrs(terminalId)}
+      >
         <div ref={containerRef} className="h-full w-full" style={{ padding: "4px 0 0 4px" }} />
         {findOpen && (
           <TerminalFindBar

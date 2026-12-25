@@ -2651,8 +2651,10 @@ async fn health(
         // to its count (only non-zero kinds; the values sum to the scalar).
         // `usageTotalsDropped4xx` counts usage_totals rows that got a non-429
         // 4xx since process start (ACKed in the usage arm, so never in
-        // `lastFailure`; a 404 is counted but re-sent). A stalled drain used
-        // to be invisible from here.
+        // `lastFailure`; a 404 is counted but re-sent).
+        // `lifecycleEventsDropped` counts what the closer decided about finished
+        // sessions and coord refused for good since process start. A stalled
+        // drain used to be invisible from here.
         "sessionOutbox": crate::session::coord_sync::session_outbox_health_json(),
         // The finish heal (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-
         // that-did-not-move-session-status, Phase 5): boot sweeps and finish
@@ -7698,7 +7700,11 @@ fn coord_mcp_runner_local_call(body: &[u8]) -> Option<(serde_json::Value, serde_
 /// The MCP `tools/call` result for one text payload. A tool that ran and
 /// refused (bad arguments, a schema violation, an unknown subtask) is a
 /// RESULT with `isError: true`, per MCP, not a JSON-RPC protocol error.
-fn coord_mcp_tool_result(id: serde_json::Value, text: String, is_error: bool) -> serde_json::Value {
+pub(crate) fn coord_mcp_tool_result(
+    id: serde_json::Value,
+    text: String,
+    is_error: bool,
+) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -9108,6 +9114,20 @@ async fn coord_mcp_proxy_handler(
             .into_response();
     }
 
+    // A session of this runner that reports finished is judged before coord
+    // hears of it (plan 2026-12-23-finished-sessions-close-themselves, Phase 5):
+    // what is still open is said while the session can act on it. `reported`
+    // hears coord's answer to a report that goes on.
+    use crate::mcp::finish_report;
+    let judged = finish_report::judge(&state.app_handle, nonce.as_deref(), body);
+    let (body, reported) = match judged.await {
+        finish_report::Passed::On(body) => (body, None),
+        finish_report::Passed::Report(body, reported) => (body, Some(reported)),
+        finish_report::Passed::Answered(answer) => {
+            return (axum::http::StatusCode::OK, Json(answer)).into_response();
+        }
+    };
+
     // C3/M2: the tenant whose DEVICE slot supplied the bearer, hoisted out of
     // the `Device` arm so the upstream verdict below can be filed against the
     // right credential. Stays `None` for an AGENT principal, whose bearer is
@@ -9980,6 +10000,10 @@ async fn coord_mcp_proxy_handler(
         coord_mcp_apply_tenant_verdict(nonce.as_deref(), &body, bytes).await
     } else {
         bytes
+    };
+    let bytes = match &reported {
+        Some(reported) => reported.answered(status, bytes),
+        None => bytes,
     };
 
     // The reverse direction, measured on the UNFILTERED upstream answer: names
@@ -14328,10 +14352,10 @@ pub fn create_router(
         // touch keys this runner emitted, per terminal, for the overlord to
         // classify the touch a stop raised. Read-only.
         .merge(crate::mcp::operator_touches::routes())
-        // Phase 6 — `POST /terminals/{id}/graceful-exit`: the finished_close
-        // arm's own pass over one pane, now. It closes only what the tick
-        // would close; `/terminals/*` is a credential door.
-        .merge(crate::mcp::finished_close_door::routes())
+        // Finished sessions close themselves (plan 2026-12-23): the list of those
+        // still open, and one tab judged and closed now. `/terminals/*` is a
+        // credential door.
+        .merge(crate::mcp::closing_door::routes())
         // Section 5b of UI Bridge redesign — `/trace/...` Trace API. Gated
         // on `settings.trace_api.enabled` (default false) because it
         // depends on the Alembic migration `section_5b_01_ui_bridge_causal_columns`

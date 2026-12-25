@@ -66,6 +66,7 @@ import { useTerminalSession } from "./contexts/TerminalSessionContext";
 import { normalizePathForCompare } from "./pathCompare";
 import { probeClaudeInPane, type PaneClaudeProbe } from "./resumeVerification";
 import type { ShellPromptMark } from "./shellIntegrationEvents";
+import { personActsNow } from "./spawnSource";
 import type { TerminalTab } from "./useTerminalManager";
 
 /** The subset of a tab this reconciliation reads. */
@@ -426,6 +427,7 @@ export function useProjectTerminalReconcile(
 
   const moveThem = useCallback(async () => {
     if (!root || !normalizedRoot || moving || outside.length === 0) return;
+    const startedByPerson = personActsNow();
     setMoving(true);
     let outcome: ProjectMoveOutcome;
     try {
@@ -433,7 +435,8 @@ export function useProjectTerminalReconcile(
         probe: (tabId) => probeClaudeInPane(tabId),
         shellMark: lastPromptMark,
         announcesCommandStarts,
-        createTerminal,
+        createTerminal: (title, workingDir, tenantId, spawnSource) =>
+          createTerminal(title, workingDir, tenantId, { ...spawnSource, startedByPerson }),
         // The project move replaces tabs on the operator's behalf, so its
         // closes skip the Undo window (main 53d7f67ee).
         closeTerminal: (id) => closeTerminal(id, { immediate: true }),

@@ -157,6 +157,7 @@ pub mod file_browser; // Safe read-only filesystem browsing for mobile
 pub mod findings;
 pub mod fleet_sessions; // Plan 2026-08-31-remote-session-tabs-in-runner-terminal Phase 2 — read-only discovery of which sessions exist on which fleet device
 pub mod flow; // Flow designer commands
+pub mod folder_is_gone;
 pub mod global_log_sources; // Global log source management
 pub mod helper_tasks; // Helper Task Queue settings + collected answers (plan 2026-06-29)
 pub mod hooks;
@@ -186,7 +187,7 @@ pub mod path_settings; // get/save settings.paths (plans/prompts/workspace/dev-l
 pub mod performance_metrics; // Performance metrics dashboard
 pub mod performance_settings; // Operator-tunable performance caps (many-sessions plan Phase 8)
 pub mod playwright_settings;
-pub mod pr_ci_state; // `coord_pr_ci_states`: batched PR CI state from coord's PR twin for the Session Manager's is:closable (plan 2026-10-13-…-operator-search Phase 4)
+pub mod pr_ci_state; // `coord_pr_ci_states`: batched PR CI state from coord's PR twin for the Session Manager's hover card (plan 2026-10-13-…-operator-search Phase 4)
 pub mod project_logs;
 pub mod project_preview; // Projects dashboard §7.1 — the per-project Preview webview window
 pub mod rag;
@@ -211,7 +212,7 @@ pub mod session_info; // One-shot session-identity projection (durable record �
 pub mod session_info_list; // Batched session-info listing (`session_info_list` + `GET /control/sessions/info`) with per-working-dir branch, plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search Phase 4
 pub mod session_org; // Session Manager organization store commands: session_org_get / session_org_apply (plan 2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search, Phase 2)
 pub mod session_tenant_display; // The ONE derived "which tenant is this session?" answer the session-info surfaces render
-pub mod sessions_settings; // Settings > General > Sessions: the wind-down executor's finished_close switch (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain, D3)
+pub mod sessions_settings; // Settings > General > Sessions: whether finished tabs close by themselves (plan 2026-10-03-finished-runner-sessions-close-their-window-without-a-drain, D3)
 pub mod setup_discovery; // Native (pure-Rust) setup-wizard discovery — no Python interpreter needed
 pub mod setup_wizard; // First-launch setup wizard commands
 pub mod shell_commands; // Shell command management and execution

@@ -147,8 +147,10 @@ function params(
     desktopNotify: false,
     onRefreshSessions: () => {},
     onResumeSession: async () => "resumed" as const,
+    onResumeTarget: async () => "resumed" as const,
     onSelectSession: () => {},
     onFocusSessionTab: () => {},
+    onGoToPane: () => "not-found",
     onCloseSessionTab: () => {},
     ...spies,
   };
@@ -248,6 +250,7 @@ describe("SessionManagerPanel — a title tick re-renders only the card it chang
       selectedSessionId: null,
       view: "live",
       onViewChange: () => {},
+      onShowFinishedOpen: () => {},
     });
   }
 

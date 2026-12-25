@@ -48,14 +48,17 @@
 //! ## The close-authority scan
 //!
 //! `terminal::close_authority::CloseAuthority` is what the graceful-exit
-//! primitive requires before it types into a live `claude`. Today exactly one
-//! constructor exists, `CloseAuthority::for_finished_close`, which consumes the
-//! close guard's `GuardClose` token, and exactly one minter calls it, the
-//! `finished_close` arm's `wind_down_exit`. Phase 93 replaces the guard's body
-//! with the lifecycle Closer's `decide()` and keeps both; from Phase 16 the
-//! relay's operator arm may also join. [`AUTHORIZED_MINTERS`] and
-//! [`AUTHORIZED_CONSTRUCTORS`] hold exactly those entries. The scan is an
-//! ALLOWLIST. Each rule below is RED on production code:
+//! primitive requires before it types into a live `claude`. Two constructors
+//! exist, and exactly one minter calls each:
+//!
+//! * `CloseAuthority::for_finished_close` consumes the `GuardClose` proof of a
+//!   decided close (`session::closing`), and the wind-down executor's
+//!   `wind_down_exit` calls it.
+//! * `CloseAuthority::for_a_persons_order` consumes a `PersonsOrder`, a person's
+//!   order to end one tab they named, and `exit_by_order` calls it.
+//!
+//! [`AUTHORIZED_MINTERS`] and [`AUTHORIZED_CONSTRUCTORS`] hold exactly those
+//! entries. The scan is an ALLOWLIST. Each rule below is RED on production code:
 //!
 //! 1. SHAPE. There is one definition, in its own module, with at least one
 //!    field and every field private. Its derives are `Debug` and nothing else,
@@ -76,8 +79,8 @@
 //!    line, as the `authority: Option<…CloseAuthority>` parameter of one of
 //!    [`AUTHORITY_PARAM_FNS`], or inside an authorized minter. A transmute or a
 //!    zeroed value that names the type is therefore red. Inside an authorized
-//!    minter the only mention is the path of an authorized constructor
-//!    (`CloseAuthority::for_finished_close`), at most once per fn, so a second
+//!    minter the only mention is the path of an authorized constructor (say
+//!    `CloseAuthority::for_finished_close`), at most once per fn, so a second
 //!    mint, or any other use of the type there, is red.
 //! 9. Every call of the primitive passes `None` as its authority. The only
 //!    exceptions are a primitive entry point forwarding its own `authority`
@@ -133,8 +136,14 @@
 //!   - `state::<Arc<TerminalManager>>()`, optionally `.inner()`;
 //!   - `self` inside an `impl … TerminalManager`.
 //!
+//!   `.inner()`, `.as_ref()` and `.clone()` may stand between the first two and
+//!   the call. The path `TerminalManager::close` is seen as a call and as a
+//!   value.
+//!
 //!   A manager bound to an unrelated name is not seen. The call must carry an
 //!   argument, which `TerminalManager::close` always does.
+//! * A kill by process id is no close to this scan, whatever tab the process
+//!   is in.
 //! * A zero-argument `.close()` reads as `TerminalSession::close` only on a
 //!   receiver named `session` or `self`, and only under `terminal/`. The
 //!   session-level entry points are `pub(super)`, callable only from
@@ -238,20 +247,22 @@ const AUTHORITY_FILE: &str = "terminal/close_authority.rs";
 const AUTHORITY_TYPE: &str = "CloseAuthority";
 
 /// Production fns that may CONSTRUCT a close authority (a struct literal, or a
-/// fn returning one), as `(file, fn)`. Exactly one: `for_finished_close`, which
-/// consumes the close guard's `GuardClose` token (plan
-/// `2026-11-16-finished-close-mints-its-close-authority-from-the-served-close-conditions`,
-/// Phase 2). The lifecycle Closer (Phase 93) replaces the guard's body, not this
-/// constructor.
-const AUTHORIZED_CONSTRUCTORS: &[(&str, &str)] =
-    &[("terminal/close_authority.rs", "for_finished_close")];
+/// fn returning one), as `(file, fn)`. Exactly two: `for_finished_close`, which
+/// consumes the `GuardClose` proof of a decided close, and `for_a_persons_order`,
+/// which consumes a person's order about one tab.
+const AUTHORIZED_CONSTRUCTORS: &[(&str, &str)] = &[
+    ("terminal/close_authority.rs", "for_finished_close"),
+    ("terminal/close_authority.rs", "for_a_persons_order"),
+];
 
 /// Production fns that may OBTAIN a close authority by calling a constructor,
-/// as `(file, fn)`. Exactly one: the `finished_close` arm's `wind_down_exit`,
-/// which mints once, immediately before its one `graceful_exit(` call. From
-/// Phase 16 the relay's operator arm may join it, for an end that carries the
-/// relay's `origin: user_session` stamp.
-const AUTHORIZED_MINTERS: &[(&str, &str)] = &[("session/wind_down_executor.rs", "wind_down_exit")];
+/// as `(file, fn)`. Exactly two: `wind_down_exit`, for the closer of finished
+/// sessions, and the `exit_by_order` of a person's order. Each mints once,
+/// immediately before its one `graceful_exit(` call.
+const AUTHORIZED_MINTERS: &[(&str, &str)] = &[
+    ("session/wind_down_executor.rs", "wind_down_exit"),
+    ("session/closing/anyway.rs", "exit_by_order"),
+];
 
 /// The only derive a close authority may carry. Anything else may build or
 /// duplicate one (`Default`, `Clone`, `Copy`, `Deserialize`, …), so the list is
@@ -1135,20 +1146,24 @@ fn close_families() -> Vec<(&'static str, Vec<Pattern>)> {
     // A manager-shaped receiver: `tm`, `mgr`, `manager`, and names built on
     // them with `_` (`close_tm`, `tm_clone`, `graceful_tm`).
     const MGR: &str = r"\b(?:[A-Za-z0-9]+_)*(?:tm|mgr|manager)(?:_[A-Za-z0-9]+)*";
+    // Calls between the receiver and the close that hand the same manager on.
+    const STILL_IT: &str = r"(?:\.\s*(?:inner|as_ref|clone)\s*\(\s*\)\s*)*";
     vec![
         (
             "TerminalManager::close",
             vec![
                 pat(
-                    r"\b[A-Za-z_]*terminal_manager[A-Za-z0-9_]*\s*\.\s*close\s*\(\s*[^)\s]",
+                    &format!(
+                        r"\b[A-Za-z_]*terminal_manager[A-Za-z0-9_]*\s*{STILL_IT}\.\s*close\s*\(\s*[^)\s]"
+                    ),
                     Scope::Anywhere,
                 ),
                 pat(
-                    &format!(r"{MGR}\s*\.\s*close\s*\(\s*[^)\s]"),
+                    &format!(r"{MGR}\s*{STILL_IT}\.\s*close\s*\(\s*[^)\s]"),
                     Scope::Anywhere,
                 ),
                 pat(
-                    &format!(r"{MGR}\s*\.\s*inner\s*\(\s*\)\s*\.\s*close\s*\(\s*[^)\s]"),
+                    r"\bTerminalManager\s*>*\s*::\s*close\s*[(),;]",
                     Scope::Anywhere,
                 ),
                 pat(
@@ -2458,9 +2473,9 @@ fn close_authority_has_no_constructor_outside_test_code() {
 /// The check above finds nothing; this proves it LOOKED. It found the test
 /// constructor, and that it is test-only. It allowed exactly the four entry
 /// points' `authority` parameters. It saw the three forwards between them, it
-/// saw the production callers pass `None`, and it saw exactly one mint, at the
-/// `finished_close` arm's `wind_down_exit`. A scan gone blind to the type
-/// or to the calls fails here instead of passing vacuously.
+/// saw the production callers pass `None`, and it saw exactly two mints, in
+/// `wind_down_exit` and in a person's `exit_by_order`. A scan gone blind to the
+/// type or to the calls fails here instead of passing vacuously.
 #[test]
 fn no_module_but_the_closer_can_obtain_a_close_authority() {
     let prepared = real_tree();
@@ -2518,10 +2533,13 @@ fn no_module_but_the_closer_can_obtain_a_close_authority() {
          the log field's two words, and drive_graceful_exit's let-else"
     );
     assert_eq!(
-        scan.minter_calls,
-        vec!["session/wind_down_executor.rs:wind_down_exit"],
-        "exactly one authorized minter call, at the `finished_close` arm's wind_down_exit — \
-         the scan either went blind to the mint or a second one exists"
+        sorted(&scan.minter_calls),
+        vec![
+            "session/closing/anyway.rs:exit_by_order",
+            "session/wind_down_executor.rs:wind_down_exit",
+        ],
+        "exactly one call in each authorized minter — the scan either went blind to a mint or \
+         another one exists"
     );
     for caller in [
         "mcp/backend_relay.rs:end_admitted_terminal",
@@ -2649,6 +2667,10 @@ fn every_receiver_shape_and_scope_is_found() {
             "impl Holder { fn by_field(&self) { self.terminal_manager.close(id); } }\n\
              fn by_suffix(close_tm: T) { close_tm.close(&id); }\n\
              fn by_inner(tm: S) { tm.inner().close(tid); }\n\
+             fn by_as_ref(manager: S) { manager.as_ref().close(id); }\n\
+             fn by_clone(s: S) { s.terminal_manager.clone().close(id); }\n\
+             fn by_path(m: &M) { TerminalManager::close(m, id); }\n\
+             fn by_value(m: &M) { ids.map(<TerminalManager>::close); }\n\
              fn by_getter(s: &S) { get_terminal_manager(&s).close(id); }\n\
              fn by_state(app: &A) { app.state::<Arc<TerminalManager>>().inner().close(id); }\n\
              fn by_drain(tm: T) { tm.close_all(deadline); }\n\
@@ -2670,13 +2692,17 @@ fn every_receiver_shape_and_scope_is_found() {
     assert_eq!(
         found,
         vec![
+            "mcp/shapes.rs:by_as_ref",
+            "mcp/shapes.rs:by_clone",
             "mcp/shapes.rs:by_drain",
             "mcp/shapes.rs:by_field",
             "mcp/shapes.rs:by_getter",
             "mcp/shapes.rs:by_inner",
+            "mcp/shapes.rs:by_path",
             "mcp/shapes.rs:by_session",
             "mcp/shapes.rs:by_state",
             "mcp/shapes.rs:by_suffix",
+            "mcp/shapes.rs:by_value",
             "mcp/shapes.rs:reap",
             "mcp/shapes.rs:relay_frame",
             "terminal/inner.rs:drop",
@@ -3242,20 +3268,51 @@ fn a_production_mint_outside_the_closer_is_red() {
     ));
 }
 
-/// The sealed type with its ONE production constructor, which takes the close
-/// guard's token by value.
-const SEALED_WITH_CONSTRUCTOR: &str = "use crate::session::finished_close_guard::GuardClose;\n\
+/// The sealed type with its ONE production constructor, which takes the proof
+/// of a decided close by value.
+const SEALED_WITH_CONSTRUCTOR: &str = "use crate::session::closing::GuardClose;\n\
     #[derive(Debug)]\npub struct CloseAuthority {\n    _sealed: (),\n}\n\
     impl CloseAuthority {\n    pub(crate) fn for_finished_close(_proof: GuardClose) -> Self {\n        Self { _sealed: () }\n    }\n}\n";
 
-/// The `finished_close` arm's one authorized shape: it mints once, as the
-/// argument of its one call of the primitive.
+/// The minter's one authorized shape: it mints once, as the argument of its one
+/// call of the primitive.
 const THE_MINTER: &str = "use crate::terminal::close_authority::CloseAuthority;\n\
     pub(crate) async fn wind_down_exit(m: &M, guard: Option<GuardClose>) {\n    \
     m.graceful_exit(id, d, guard.map(CloseAuthority::for_finished_close)).await;\n}\n";
 
-/// The control for the three reds below: the one constructor and the one
-/// minter, minting once, are green, and the scan SAW the mint.
+/// A person's order mints in its one fn. Its constructor called from another
+/// fn, or from a fn of that name in another file, is red, whoever holds an
+/// order.
+#[test]
+fn a_persons_order_is_minted_in_one_fn() {
+    const SEALED_FOR_AN_ORDER: &str = "use crate::session::closing::anyway::PersonsOrder;\n\
+        #[derive(Debug)]\npub struct CloseAuthority {\n    _sealed: (),\n}\n\
+        impl CloseAuthority {\n    pub(crate) fn for_a_persons_order(_proof: PersonsOrder) -> Self {\n        Self { _sealed: () }\n    }\n}\n";
+    const CALLS_IT: &str = "(m: &M, order: PersonsOrder) {\n    \
+        m.graceful_exit(id, d, Some(CloseAuthority::for_a_persons_order(order))).await;\n}\n";
+    let minter = format!("pub(crate) async fn exit_by_order{CALLS_IT}");
+    let order = "session/closing/anyway.rs";
+
+    let prepared = authority_tree(SEALED_FOR_AN_ORDER, &[(order, &minter)]);
+    assert_eq!(close_authority_violations(&prepared), Vec::<String>::new());
+    assert_eq!(
+        close_authority_scan(&prepared).minter_calls,
+        vec!["session/closing/anyway.rs:exit_by_order"]
+    );
+
+    let beside = format!("{minter}pub(crate) async fn end_by_its_x{CALLS_IT}");
+    assert_red(
+        &authority_tree(SEALED_FOR_AN_ORDER, &[(order, &beside)]),
+        &["(end_by_its_x) calls `CloseAuthority::for_a_persons_order`"],
+    );
+    assert_red(
+        &authority_tree(SEALED_FOR_AN_ORDER, &[("mcp/closing_door.rs", &minter)]),
+        &["mcp/closing_door.rs:2 (exit_by_order) calls `CloseAuthority::for_a_persons_order`"],
+    );
+}
+
+/// The control for the three reds below: a constructor and its one minter,
+/// minting once, are green, and the scan SAW the mint.
 #[test]
 fn the_one_constructor_and_the_one_minter_are_green() {
     let prepared = authority_tree(
@@ -3302,12 +3359,12 @@ fn a_second_minter_call_is_red() {
         &authority_tree(
             SEALED_WITH_CONSTRUCTOR,
             &[(
-                "session/finished_close.rs",
+                "session/closing/closer.rs",
                 "use crate::terminal::close_authority::CloseAuthority;\n\
                  pub(crate) fn sneak(g: GuardClose) { let _a = CloseAuthority::for_finished_close(g); }\n",
             )],
         ),
-        &["session/finished_close.rs:2 (sneak) calls `CloseAuthority::for_finished_close`"],
+        &["session/closing/closer.rs:2 (sneak) calls `CloseAuthority::for_finished_close`"],
     );
     // A same-named fn in another file is not the authorized minter.
     assert_red(
@@ -3316,10 +3373,9 @@ fn a_second_minter_call_is_red() {
     );
 }
 
-/// `close_batch` and the `CloseEffects` trait carry the `GuardClose` token
-/// only. A `CloseAuthority` there, as a parameter, a return type or a local,
-/// is red: the authority is minted at the one call of the primitive and
-/// nowhere upstream.
+/// The drain arm's `close_batch` and its `CloseEffects` trait carry no
+/// authority. One there, as a parameter, a return type or a local, is red: it is
+/// minted at the one call of the primitive and nowhere upstream.
 #[test]
 fn a_close_authority_in_close_batch_or_the_trait_is_red() {
     assert_red(

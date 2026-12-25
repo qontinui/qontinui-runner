@@ -43,6 +43,8 @@ interface Backend {
   registry: RegistryRow[] | "fail";
   externalPids: number[] | "degraded";
   finished?: Record<string, boolean>;
+  /** Who wrote the last message of these sessions; the session itself when not said. */
+  lastMessageOf?: Record<string, "user">;
 }
 
 let container: HTMLDivElement;
@@ -161,7 +163,7 @@ function serve(backend: Backend) {
             session_id: id,
             config_dir: "",
             project_path: "",
-            last_message_type: "assistant",
+            last_message_type: backend.lastMessageOf?.[id] ?? "assistant",
             last_message_timestamp: new Date().toISOString(),
             last_message_preview: `digest of ${id}`,
             last_assistant_had_tool_use: false,
@@ -187,7 +189,7 @@ async function mount(
   opts: {
     tabs?: TerminalTab[];
     visible?: string[];
-    onCloseSessionTab?: (tabId: string) => void;
+    onCloseSessionTab?: (tabId: string) => unknown;
   } = {},
 ): Promise<() => UseSessionManagerReturn> {
   let manager: UseSessionManagerReturn | null = null;
@@ -202,8 +204,10 @@ async function mount(
       desktopNotify: false,
       onRefreshSessions: () => {},
       onResumeSession: async () => "resumed",
+      onResumeTarget: async () => "resumed",
       onSelectSession: () => {},
       onFocusSessionTab: () => {},
+      onGoToPane: () => "not-found",
       visibleTabIds: visible,
       onCloseSessionTab: opts.onCloseSessionTab as never,
     });
@@ -371,5 +375,29 @@ describe("useSessionManager → sessionStatusModel wiring", () => {
       expect((await get().closeSessions([gone]))[0].state).toBe("closed");
     });
     expect(onCloseSessionTab).toHaveBeenCalledWith("t-still-hosted");
+  });
+
+  it("a close by hand is recorded as a person's, with the last thing the session said", async () => {
+    serve({ registry: [], externalPids: [], lastMessageOf: { "s-asked": "user" } });
+    const tab = (id: string): TerminalTab => ({
+      id: `t-${id}`,
+      title: id,
+      pid: 1,
+      isAlive: true,
+      exitCode: null,
+      claudeSessionId: id,
+    });
+    const get = await mount([transcript("s-said"), transcript("s-asked", 1)], {
+      tabs: [tab("s-said"), tab("s-asked")],
+      onCloseSessionTab: async () => ({ kind: "killed" }),
+    });
+    await act(async () => {
+      await get().forceCloseSessions(get().sessions);
+    });
+    const [, args] = invokeMock.mock.calls.find(([cmd]) => cmd === "session_org_apply")!;
+    expect((args as { ops: unknown[] }).ops).toMatchObject([
+      { sessionKey: "s-said", closedBy: "person", lastMessage: "digest of s-said" },
+      { sessionKey: "s-asked", closedBy: "person", lastMessage: null },
+    ]);
   });
 });
