@@ -185,7 +185,7 @@ cargo_build_jobs = 1
 #
 # - ci.yml's `test` job checks out with `fetch-depth: 0` + `filter: blob:none`
 #   so the workspace-assumption roster's SWAP RULE
-#   (crates/runner-repo-tests/tests/workspace_assumptions_are_enumerated.rs, merge_base_roster)
+#   (crates/runner-repo-tests/tests/repo_lints/workspace_assumptions_are_enumerated.rs, merge_base_roster)
 #   can read the roster at `merge-base HEAD origin/main`. This lane fetches only
 #   the candidate ref (src-tauri/src/ci_node/checkout.rs), which updates no
 #   remote-tracking ref, so its base is whatever `origin/main` (else local
@@ -312,7 +312,7 @@ name = "rust-fmt"
 # A bare `cargo fmt` from src-tauri reaches only `qontinui-runner`; the moved
 # integration tests are their own package (plan
 # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).
-# Pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+# Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
 command = ["cargo", "fmt", "-p", "qontinui-runner", "-p", "runner-repo-tests", "--", "--check"]
 working_dir = "src-tauri"
 
@@ -383,7 +383,7 @@ timeout_secs = 7200
 # half avoids even that by building tests and bins in ONE invocation; this
 # manifest has no shell to pipe that through.
 # Plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
-# Phase 4; pinned by crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+# Phase 4; pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
 name = "rust-test-bins"
 command = ["cargo", "build", "-p", "qontinui-runner", "--bin", "mock_claude_cli", "--bin", "qontinui-pr", "--bin", "qontinui_specs"]
 working_dir = "src-tauri"
@@ -403,7 +403,7 @@ name = "rust-test"
 # so a bare `cargo test` here would silently drop all of them --
 # `coord_schema_authorship` included, a policy-named invariant that must run on
 # every lane. Pinned by
-# crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs.
+# crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
 command = ["cargo", "test", "-p", "qontinui-runner", "-p", "runner-repo-tests"]
 working_dir = "src-tauri"
 # Skip keychain-backed auth paths in CI (ci.yml parity — keychain prompts

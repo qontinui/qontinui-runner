@@ -56,7 +56,7 @@
 //! — no ROUTE (the invoke route included) is served before the flag is set —
 //! still reduces to the order checked here.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 

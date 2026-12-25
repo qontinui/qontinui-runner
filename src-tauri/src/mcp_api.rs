@@ -11850,11 +11850,11 @@ async fn forward_coord_write(
     });
 
     // Verb-shaped on purpose — NOT `client.request(method, url)`:
-    // tests/coord_auth_pin.rs finds coord writes by builder verb (`.post(` /
+    // tests/repo_lints/coord_auth_pin.rs finds coord writes by builder verb (`.post(` /
     // `.delete(`), so a `.request(`-built write is invisible to that coverage
     // readout. Two annotated sites, one executes.
     // `.bearer_auth(` stays ON THE VERB LINE in both arms, not hoisted to the
-    // shared builder below: `tests/coord_auth_pin.rs` only scores a `.post(` /
+    // shared builder below: `tests/repo_lints/coord_auth_pin.rs` only scores a `.post(` /
     // `.delete(` as a reqwest write when a builder token sits in its window,
     // and the egress guard between the branch and the builder pushes the
     // nearest one out of reach — which reads as an UNANNOTATED coord write.

@@ -2024,7 +2024,7 @@ fn coord_reachable_check() -> (bool, String) {
     // the check exists to diagnose, and would bill a diagnostic probe to the
     // data-plane coverage counter.
     //
-    // KEEP THIS COMMENT ADJACENT TO THE BUILDER. `tests/coord_auth_pin.rs` scans
+    // KEEP THIS COMMENT ADJACENT TO THE BUILDER. `tests/repo_lints/coord_auth_pin.rs` scans
     // a window around the write site for the marker, so an annotation that
     // drifts more than a few lines above reads as ABSENT and fails the pin —
     // which is exactly what happened when the credential selection above was
@@ -2428,7 +2428,7 @@ fn read_coord_tenant_bindings() -> (Option<Option<Vec<uuid::Uuid>>>, String) {
         Ok(c) => c,
         Err(e) => return (None, format!("could not build HTTP client: {e}")),
     };
-    // A READ, not a write, so it is outside `tests/coord_auth_pin.rs`'s
+    // A READ, not a write, so it is outside `tests/repo_lints/coord_auth_pin.rs`'s
     // write-verb scan; the bearer is attached by hand for the same reason
     // `coord_reachable_check` attaches its own — the doctor reports on the
     // raw credential chain and must say which slot answered.

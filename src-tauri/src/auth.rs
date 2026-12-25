@@ -356,7 +356,7 @@ fn keychain_enabled_env() -> bool {
 /// marks the linked lib's copy too); never set in a shipped runner.
 /// Integration tests (`tests/*.rs`) and the auxiliary `src/bin/*` test binaries
 /// carry no hook; none of them reaches the keychain today, and
-/// `tests/keychain_call_sites_are_enumerated.rs` keeps new keychain call sites
+/// `tests/repo_lints/keychain_call_sites_are_enumerated.rs` keeps new keychain call sites
 /// from appearing unnoticed. While it is set, [`AuthManager::keychain_enabled`]
 /// answers `false` for every instance not built by
 /// [`AuthManager::with_storage_force_keychain`], and

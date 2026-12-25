@@ -83,7 +83,7 @@
 //!   add it to [`EXPECTED_EXEMPTIONS`]. The reason lives at the site, not in
 //!   this file, so it cannot drift from the code it excuses.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -678,7 +678,7 @@ fn every_coord_write_is_authenticated_or_annotated() {
         "coord-bound HTTP write(s) neither routed through `auth::attach_device_auth*` \
          nor annotated `coord-auth-exempt(<kind>): <reason>`:\n{}\n\n\
          Wrap the builder, or annotate the site AND add it to EXPECTED_EXEMPTIONS \
-         in tests/coord_auth_pin.rs. A writer that skips the helper is invisible to \
+         in tests/repo_lints/coord_auth_pin.rs. A writer that skips the helper is invisible to \
          the DATA_PLANE_TOTAL/AUTHED coverage readout — it reads as 100% while that \
          writer publishes anonymously.",
         unaccounted
@@ -718,7 +718,7 @@ fn every_coord_write_is_authenticated_or_annotated() {
         "the coord-auth exemption inventory changed.\n\
          Each exemption is a PERMANENT hole in the coverage readout, so the set is \
          reviewed rather than merged: update EXPECTED_EXEMPTIONS in \
-         tests/coord_auth_pin.rs deliberately, and state the reason at the call site.\n\
+         tests/repo_lints/coord_auth_pin.rs deliberately, and state the reason at the call site.\n\
          found:    {found_exemptions:#?}\n\
          expected: {expected:#?}"
     );
@@ -1269,7 +1269,7 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
         found, expected,
         "the tenant-scope classification changed. This is a REVIEW prompt, not a nuisance: a \
          site moving between classes changes which tenant its writes land under. Update \
-         EXPECTED_TENANT_SCOPES in tests/coord_auth_pin.rs — and if a site joined `device`, \
+         EXPECTED_TENANT_SCOPES in tests/repo_lints/coord_auth_pin.rs — and if a site joined `device`, \
          confirm its coord route really has no tenant dimension before you do."
     );
 

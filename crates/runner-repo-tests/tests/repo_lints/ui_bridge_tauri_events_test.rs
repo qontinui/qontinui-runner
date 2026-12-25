@@ -35,7 +35,7 @@
 //!    validates `ALL_EVENT_NAMES` against every `AppEvent` variant's
 //!    `event_name()` arm at runtime. This test is `#[ignore]` by default
 //!    because it triggers a (cached) bin-crate compile; run with
-//!    `cargo test -p runner-repo-tests --test ui_bridge_tauri_events_test -- --ignored`
+//!    `cargo test -p runner-repo-tests --test repo_lints ui_bridge_tauri_events_test -- --ignored`
 //!    to include it.
 //!
 //! The user's end-to-end success criterion — click Connect in the
@@ -44,7 +44,7 @@
 //! manual test phase; that path needs a live Tauri environment which
 //! integration tests intentionally avoid.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -256,7 +256,7 @@ fn accessibility_connect_emits_events() {
 // `cargo test` on the crate as a whole in CI which already exercises
 // this path. Keep this test as a documented entry point:
 //
-//   cargo test -p runner-repo-tests --test ui_bridge_tauri_events_test -- --ignored
+//   cargo test -p runner-repo-tests --test repo_lints ui_bridge_tauri_events_test -- --ignored
 // ---------------------------------------------------------------------------
 
 #[test]

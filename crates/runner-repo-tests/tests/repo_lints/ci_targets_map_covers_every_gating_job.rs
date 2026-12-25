@@ -68,9 +68,9 @@
 //! run". That is conservative, because an unrecognised condition demands a
 //! target rather than excusing one.
 //!
-//! Sibling precedent: `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs`.
+//! Sibling precedent: `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs`.
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
