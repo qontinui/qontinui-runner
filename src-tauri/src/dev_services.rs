@@ -48,6 +48,9 @@ const BACKEND_SERVICE_ID_SUFFIX: &str = "dev-backend";
 const FRONTEND_SERVICE_ID_SUFFIX: &str = "dev-frontend";
 const EMBEDDING_SERVICE_ID_SUFFIX: &str = "dev-embedding";
 
+/// The port the embedding service listens on.
+pub(crate) const EMBEDDING_PORT: u16 = 8001;
+
 /// Names a dev-service default used to carry, each with the id suffix of the
 /// default that carried it. A stored entry still wearing one was named by the
 /// runner, not by the user, so `upgrade_and_dedupe_configs` matches it to that
@@ -247,7 +250,7 @@ pub fn get_default_dev_services(workspace: &Path) -> Vec<ProcessConfig> {
                 .to_string_lossy()
                 .to_string(),
             env: HashMap::new(),
-            health_port: Some(8001),
+            health_port: Some(EMBEDDING_PORT),
             parser: ParserType::Python,
             auto_start: true,
             category: "infrastructure".to_string(),
