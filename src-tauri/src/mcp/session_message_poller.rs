@@ -1198,8 +1198,8 @@ enum GateMiss {
     /// `pty_never_idle`.
     QueuedNotice,
     /// Queued notice: the transcript could not show the whole queue since the
-    /// process start, or holds a queue operation no fixture measures. Counted
-    /// as `pty_never_idle`.
+    /// process start: a queue operation no fixture measures, or a prompt taken
+    /// off the queue that no record put there. Counted as `pty_never_idle`.
     QueuedNoticeUnknown,
     /// Activity: the outermost `claude` has a child process that signals work
     /// (`tracking_health::child_signals_work_in`). Counted as `pty_never_idle`.
@@ -1270,8 +1270,9 @@ impl GateMiss {
 
 /// Is the paste arm measured for this pane? E-PT1 measured `claude` in a pane
 /// the runner hosts itself, on Linux and on Windows (ConPTY; Claude Code
-/// 2.1.357, both typed into a shell and spawned as the pane's own process). A
-/// pane on Windows that is hosted by an out-of-process PTY holder, or whose
+/// 2.1.357, both typed into a shell and spawned as the pane's own process;
+/// records `E-PT1.md` and `E-PT1-windows.md`). Linux admits a pane hosted by a
+/// PTY holder too, without a measurement of that host. A pane on Windows that is hosted by an out-of-process PTY holder, or whose
 /// host is not recorded, is not measured: the arm refuses it there with
 /// [`GateMiss::PlatformUnmeasured`] and the message stays pending and surfaced
 /// [plan Phase 6: "not measured stays off"].
@@ -5377,6 +5378,27 @@ mod tests {
                 admitted,
                 "windows {windows}, host {host:?}"
             );
+        }
+    }
+
+    /// `paste_gate` needs a live terminal, so what it feeds the two Windows
+    /// checks is pinned here by source: a constant in either place passes every
+    /// other test and reopens the arm where E-PT1 did not measure it.
+    #[test]
+    fn the_paste_gate_reads_the_host_and_the_process_table() {
+        let src = include_str!("session_message_poller.rs");
+        let gate = src
+            .split_once("async fn paste_gate(")
+            .and_then(|(_, rest)| rest.split_once("async fn "))
+            .map_or(src, |(gate, _)| gate)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for call in [
+            "paste_arm_measured(cfg!(windows), term.holder_state())",
+            "pid_reads_its_terminal(pid, root, look.snapshot())",
+        ] {
+            assert_eq!(gate.matches(call).count(), 1, "{call}");
         }
     }
 

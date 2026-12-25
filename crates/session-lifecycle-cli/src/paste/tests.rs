@@ -129,6 +129,10 @@ fn assertions(m: Mutations) -> Vec<String> {
         "queue no start refuses",
         !c_queued(Some(balanced.as_path()), None, now, m).ok,
     );
+    ok(
+        "queue taken but never enqueued refuses",
+        !c_queued(Some(balanced.as_path()), Some(ms(&t("00:11"))), now, m).ok,
+    );
     // activity
     let stop_ok = stop(
         ms(&t("00:03")),

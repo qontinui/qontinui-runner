@@ -254,7 +254,10 @@ pub fn c_queued(
         return Conj::unknown("unreadable_transcript");
     };
     match queue_balance(&text, start_ms, now_ms, m) {
-        (Some(bal), c, _) => Conj::new(bal <= 0, format!("unbalanced={} {c:?}", bal.max(0))),
+        (Some(bal), c, _) if bal < 0 => {
+            Conj::unknown(format!("taken_but_never_enqueued={} {c:?}", -bal))
+        }
+        (Some(bal), c, _) => Conj::new(bal == 0, format!("unbalanced={bal} {c:?}")),
         (None, c, why) => Conj::unknown(format!("unreadable {c:?} {}", why.unwrap_or_default())),
     }
 }
