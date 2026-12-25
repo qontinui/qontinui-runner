@@ -2,12 +2,12 @@ use super::*;
 use crate::session::in_flight::is_in_flight;
 use crate::session::session_lifecycle_store::{test_open_record, ORIGIN_AUTHORITATIVE};
 use crate::terminal::session::tests::{
-    bare_shell_pane, live_claude_pane, live_claude_pane_with_child, ScriptedPane,
+    bare_shell_pane, live_claude_pane, live_claude_pane_with_child, npm_claude_pane, ScriptedPane,
 };
 use crate::terminal::types::RemoteTabIdentity;
 
 /// A runner with one tab and the session in it.
-struct OneTab {
+pub(crate) struct OneTab {
     manager: Arc<TerminalManager>,
     records: Arc<SessionLifecycleStore>,
     pane: ScriptedPane,
@@ -17,7 +17,7 @@ struct OneTab {
 }
 
 impl OneTab {
-    fn with(pane: ScriptedPane) -> Self {
+    pub(crate) fn with(pane: ScriptedPane) -> Self {
         let folder = tempfile::tempdir().unwrap();
         // Which tabs are ending and which sessions are moving is known to the
         // whole process, so no two tests may use the same ids.
@@ -41,13 +41,25 @@ impl OneTab {
         }
     }
 
-    async fn order(&self, order: Order) -> Answer {
+    /// Where a session of its own runs in the tab, this one belongs there.
+    fn of_session(mut self, session: &str) -> Self {
+        self.records.record_open(TerminalSessionRecord {
+            terminal_id: self.id.clone(),
+            origin: Some(ORIGIN_AUTHORITATIVE.to_string()),
+            confirmed_at: Some(1),
+            ..test_open_record(session)
+        });
+        self.session = session.to_string();
+        self
+    }
+
+    pub(crate) async fn order(&self, order: Order) -> Answer {
         let session = Some(self.session.as_str());
         carry_out(&self.manager, &self.records, &self.id, session, order).await
     }
 
     /// Claude Code leaves as soon as `now` holds.
-    async fn leaves_when(&self, now: impl Fn(&ScriptedPane) -> bool) {
+    pub(crate) async fn leaves_when(&self, now: impl Fn(&ScriptedPane) -> bool) {
         for _ in 0..3_000 {
             if now(&self.pane) {
                 return self.pane.claude_leaves();
@@ -57,7 +69,7 @@ impl OneTab {
         panic!("Claude Code was never made to leave");
     }
 
-    fn is_there(&self) -> bool {
+    pub(crate) fn is_there(&self) -> bool {
         self.manager.get(&self.id).is_some()
     }
 
@@ -66,13 +78,13 @@ impl OneTab {
         self.records.get(&self.session).unwrap().close_reason
     }
 
-    fn was_left_alone(&self) -> bool {
+    pub(crate) fn was_left_alone(&self) -> bool {
         let untouched = self.pane.typed().is_empty() && self.pane.kills() == 0;
         untouched && self.is_there() && self.closed_for().is_none()
     }
 }
 
-fn exit_typed(pane: &ScriptedPane) -> bool {
+pub(crate) fn exit_typed(pane: &ScriptedPane) -> bool {
     pane.typed().ends_with(b"/exit\r")
 }
 
@@ -156,6 +168,30 @@ async fn a_tab_without_claude_code_is_taken_away() {
     }
 }
 
+/// Windows still knows under which shell it was started.
+#[tokio::test(start_paused = true)]
+async fn claude_code_that_outlived_its_shell_is_not_called_closed() {
+    let pane = live_claude_pane();
+    pane.session.set_alive_for_test(false);
+    let tab = OneTab::with(pane);
+    let answer = tab.order(Order::Exit).await;
+    assert_eq!(answer, Answer::LivesOn(tab.pane.claude_pids.clone()));
+    assert!(!tab.is_there());
+}
+
+/// Claude Code's own record names it. The tab's is older.
+#[tokio::test(start_paused = true)]
+async fn another_session_in_the_tab_is_not_ended() {
+    for order in [Order::Exit, Order::Anyway] {
+        let tab = OneTab::with(npm_claude_pane());
+        let answer = tab.order(order).await;
+        assert_eq!(answer, Answer::Refused(Refusal::SessionChanged));
+        assert!(tab.was_left_alone());
+    }
+    let tab = OneTab::with(npm_claude_pane()).of_session("npm-session");
+    assert!(tab.order(Order::Anyway).await.tab_is_gone());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_tab_that_belongs_to_no_session_ends_as_well() {
     let tab = OneTab::with(live_claude_pane());
@@ -173,6 +209,68 @@ async fn what_lives_on_is_named() {
     assert_eq!(answer, Answer::LivesOn(tab.pane.claude_pids.clone()));
     assert!(answer.tab_is_gone() && !tab.is_there());
     assert_eq!(tab.closed_for(), on_purpose());
+}
+
+#[tokio::test(start_paused = true)]
+async fn whether_it_lives_on_may_be_unreadable() {
+    let tab = OneTab::with(live_claude_pane());
+    let answer = end_by_its_x(&tab.manager, &tab.id, None).await;
+    assert!(matches!(answer, Answer::Unread(_)), "{answer:?}");
+    assert!(answer.tab_is_gone() && !tab.is_there());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_that_failed_is_made_once_more() {
+    let unread = || ClaudeProbe::Unreadable("no table".into());
+    let pane = live_claude_pane();
+    let readable = probe_claude_under(pane.session.child_pid(), Vec::new()).await;
+    assert_ne!(readable, unread());
+    for (looks, comes_to, made) in [
+        ([unread(), readable.clone()], readable.clone(), 2),
+        ([unread(), unread()], unread(), 2),
+        ([readable.clone(), unread()], readable.clone(), 1),
+    ] {
+        let next = std::cell::Cell::new(0);
+        let look = || {
+            let look = looks[next.get()].clone();
+            next.set(next.get() + 1);
+            async move { look }
+        };
+        assert_eq!(look_twice(look).await, comes_to);
+        assert_eq!(next.get(), made);
+    }
+}
+
+#[test]
+fn a_tab_is_away_only_when_somebody_took_it() {
+    let failed = |why: &str| Err(why.to_string());
+    assert_eq!(is_away(Ok(()), false), Ok(()));
+    assert!(is_away(Ok(()), true).is_err());
+    let gone_already = failed("Terminal session not found: t");
+    assert_eq!(is_away(gone_already, false), Ok(()));
+    // Nobody can see it then, and it is there.
+    let unread = failed("Sessions lock poisoned: PoisonError");
+    assert_eq!(is_away(unread.clone(), false), unread);
+}
+
+/// The end was written down before it was tried.
+#[tokio::test]
+async fn a_session_whose_tab_did_not_go_comes_back_with_the_next_start() {
+    let tab = OneTab::with(live_claude_pane());
+    let before = tab.records.get(&tab.session);
+    let session = Some(tab.session.as_str());
+    write_on_purpose(&tab.manager, &tab.records, &tab.id, session)
+        .await
+        .unwrap();
+    let closed = tab.records.get(&tab.session);
+    assert!(!tabs::is_open(closed.as_ref().unwrap()));
+    // One that was closed before the order stays so.
+    open_again(&tab.records, closed).await;
+    assert_eq!(tab.closed_for(), on_purpose());
+    open_again(&tab.records, before).await;
+    let now = tab.records.get(&tab.session).unwrap();
+    assert!(tabs::is_open(&now));
+    assert_eq!((now.close_reason, now.terminal_id), (None, tab.id.clone()));
 }
 
 #[tokio::test(start_paused = true)]

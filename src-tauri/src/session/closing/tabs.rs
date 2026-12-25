@@ -53,6 +53,8 @@ pub(super) struct Seen {
     /// Every session the closer remembers, with its record if there still is
     /// one.
     pub remembered: Vec<(String, Option<TerminalSessionRecord>)>,
+    /// The tabs whose session has ended and in whose shell somebody typed since.
+    taken_over: HashSet<String>,
 }
 
 /// Blocks: the records are behind a lock, and finding the organisation of a
@@ -79,14 +81,18 @@ pub(super) fn see(here: &Here) -> Result<Seen, String> {
             *newest = record;
         }
     }
+    let mut taken_over = HashSet::new();
     let tabs = sessions
         .into_iter()
         .filter_map(|(id, session)| {
             let open = here.store.latest_open_on_terminal(&id, "");
             let record = open.or_else(|| {
                 let left_over = ended.get(id.as_str())?;
-                still_its_tab(left_over.closed_at, session.last_input_at_ms())
-                    .then(|| (*left_over).clone())
+                if still_its_tab(left_over.closed_at, session.last_input_at_ms()) {
+                    return Some((*left_over).clone());
+                }
+                taken_over.insert(id.clone());
+                None
             })?;
             Some(Tab {
                 home: home(here, &record),
@@ -102,7 +108,11 @@ pub(super) fn see(here: &Here) -> Result<Seen, String> {
         .iter()
         .map(|id| (id.clone(), record_of(id).cloned()))
         .collect();
-    Ok(Seen { tabs, remembered })
+    Ok(Seen {
+        tabs,
+        remembered,
+        taken_over,
+    })
 }
 
 /// Does the tab `id` show a session of another computer?
@@ -112,18 +122,19 @@ pub(super) fn is_mirror(manager: &TerminalManager, id: &str) -> bool {
 
 /// The tab with the session in it that coord keeps under `named`; several when
 /// it was opened more than once.
-pub(super) fn tabs_with(here: &Here, tabs: &[Tab], named: Uuid) -> Vec<String> {
+pub(super) fn tabs_with(here: &Here, seen: &Seen, named: Uuid) -> Vec<String> {
     let registrar = here.registrar.as_ref();
     let registered = registrar.and_then(|r| r.task_run_id_for(&named));
     let mut panes = here.manager.sessions_snapshot();
     panes.retain(|(id, pane)| {
         InTab {
-            now: tabs.iter().find(|tab| tab.id == *id).map(|tab| {
+            now: seen.tabs.iter().find(|tab| tab.id == *id).map(|tab| {
                 let row = tab.home.subject.map(|about| about.session_id);
                 (tab.claude_session_id(), row)
             }),
             opened_for: pane.pinned_session_id(),
             panes_row: pane.coord_session_id(),
+            taken_over: seen.taken_over.contains(id),
         }
         .holds(named, registered.as_deref())
     });
@@ -137,6 +148,8 @@ struct InTab<'a> {
     /// The session it was opened for, and the row coord got for the tab then.
     opened_for: &'a str,
     panes_row: Option<Uuid>,
+    /// Its session has ended, and somebody works in the shell that was left.
+    taken_over: bool,
 }
 
 impl InTab<'_> {
@@ -152,7 +165,7 @@ impl InTab<'_> {
                     || registered == Some(session)
                     || (opened_with_it && session == self.opened_for)
             }
-            None => opened_with_it,
+            None => opened_with_it && !self.taken_over,
         }
     }
 }
@@ -183,6 +196,7 @@ mod tests {
             now: Some(("second", Some(second))),
             opened_for: "first",
             panes_row: Some(first),
+            taken_over: false,
         };
         assert!(tab.holds(second, None));
         assert!(tab.holds(other, Some("second")));
@@ -197,5 +211,11 @@ mod tests {
         let a_shell = InTab { now: None, ..tab };
         assert!(a_shell.holds(first, None));
         assert!(!a_shell.holds(other, Some("first")));
+        // Whoever works in it did not order its end.
+        let theirs = InTab {
+            taken_over: true,
+            ..a_shell
+        };
+        assert!(!theirs.holds(first, None));
     }
 }

@@ -8,6 +8,9 @@
 //! record says that it was closed on purpose, so that a restart does not bring it
 //! back, and coord's rows of the session are closed.
 
+mod as_seen;
+
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +20,7 @@ use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+pub(crate) use self::as_seen::AsSeen;
 use super::events;
 use super::recently_closed::{self, Gone};
 use super::{pass, state, tabs, Here};
@@ -28,7 +32,8 @@ use crate::session::session_lifecycle_store::{
 };
 use crate::terminal::close_authority::CloseAuthority;
 use crate::terminal::graceful_exit::{
-    probe_claude_under, ChildExemptions, ClaudeProbe, GracefulExitOutcome, DEFAULT_DEADLINE,
+    pane_holds, probe_claude_under, ChildExemptions, ClaudeProbe, GracefulExitOutcome, PaneHolds,
+    DEFAULT_DEADLINE,
 };
 use crate::terminal::session::TerminalSession;
 use crate::terminal::TerminalManager;
@@ -107,6 +112,9 @@ pub(crate) enum Refusal {
     BeingMoved,
     /// Somebody else is ending the tab right now.
     UnderWay,
+    /// Another session is in the tab than the one the order means, or it has
+    /// worked again since.
+    SessionChanged,
 }
 
 impl Answer {
@@ -126,8 +134,14 @@ pub(crate) struct PersonsOrder {
 }
 
 /// Carry out a person's order about one tab. Every caller is a door of such an
-/// order and stands in `runner_close_sites.txt`.
-pub(crate) async fn end_by_order(app: &AppHandle, named: Named, order: Order) -> Reply {
+/// order and stands in `runner_close_sites.txt`. `as_seen`: what the person had
+/// before them.
+pub(crate) async fn end_by_order(
+    app: &AppHandle,
+    named: Named,
+    as_seen: AsSeen,
+    order: Order,
+) -> Reply {
     let refused = |refusal| Reply {
         terminal_id: None,
         claude_session_id: None,
@@ -141,7 +155,7 @@ pub(crate) async fn end_by_order(app: &AppHandle, named: Named, order: Order) ->
     };
     let found = match named {
         Named::Tab(id) => vec![id],
-        Named::Session(row) => tabs::tabs_with(&here, &seen.tabs, row),
+        Named::Session(row) => tabs::tabs_with(&here, &seen, row),
     };
     let id = match &found[..] {
         [id] => id.clone(),
@@ -149,14 +163,19 @@ pub(crate) async fn end_by_order(app: &AppHandle, named: Named, order: Order) ->
         _ => return refused(Refusal::SeveralTabs),
     };
     let mut tabs = seen.tabs.into_iter();
-    let record = tabs.find(|tab| tab.id == id).map(|tab| tab.record);
+    let tab = tabs.find(|tab| tab.id == id);
+    let still = as_seen.still(&here, tab.as_ref()).await;
+    let record = tab.map(|tab| tab.record);
     let session = record.as_ref().map(|r| r.claude_session_id.clone());
     // Read before the end: it goes with the tab.
     let row = here
         .manager
         .get(&id)
         .and_then(|pane| pane.coord_session_id());
-    let answer = carry_out(&here.manager, &here.store, &id, session.as_deref(), order).await;
+    let answer = match still {
+        Ok(()) => carry_out(&here.manager, &here.store, &id, session.as_deref(), order).await,
+        Err(refusal) => Answer::Refused(refusal),
+    };
     info!(
         tab = %id,
         session = session.as_deref().unwrap_or("-"),
@@ -196,6 +215,10 @@ async fn carry_out(
     let Ok(_held) = claim.transpose() else {
         return Answer::Refused(Refusal::BeingMoved);
     };
+    if runs_another(&pane, session).await {
+        return Answer::Refused(Refusal::SessionChanged);
+    }
+    let before = session.and_then(|session| store.get(session));
     if order == Order::Anyway {
         // Before anything ends, as with the X: a runner that stops in between does
         // not bring the session back.
@@ -208,8 +231,38 @@ async fn carry_out(
         // `/exit` alone may be refused, so there it is written only now. And while
         // Claude Code still ran, something may have opened the record again.
         let _ = write_on_purpose(manager, store, id, session).await;
+    } else if order == Order::Anyway {
+        open_again(store, before).await;
     }
     answer
+}
+
+/// Does Claude Code itself say that it runs another session in this tab than
+/// `session`? What cannot be read says nothing, as in row 1 of the rule.
+async fn runs_another(pane: &TerminalSession, session: Option<&str>) -> bool {
+    let root = pane.child_pid().filter(|_| !pane.has_really_exited());
+    let Some((root, session)) = root.zip(session) else {
+        return false;
+    };
+    match pane_holds(root).await {
+        Ok(PaneHolds::Claude(claude)) => {
+            let runs = claude.record.ok().and_then(|record| record.session_id);
+            runs.is_some_and(|runs| !runs.eq_ignore_ascii_case(session))
+        }
+        Ok(PaneHolds::NoClaude { .. }) | Err(_) => false,
+    }
+}
+
+/// The tab did not go, so the next start has to bring its session back. `before`:
+/// its record before the end was written on it.
+async fn open_again(store: &Arc<SessionLifecycleStore>, before: Option<TerminalSessionRecord>) {
+    let Some(before) = before.filter(tabs::is_open) else {
+        return;
+    };
+    let store = store.clone();
+    if let Err(e) = spawn_blocking_tracked(move || store.record_open(before)).await {
+        warn!(error = %e, "closing: the record of a session that goes on was not opened again");
+    }
 }
 
 /// Write on the session's record that it was closed on purpose. An error is why
@@ -260,11 +313,11 @@ async fn end_the_tab(
         Order::Exit => DEFAULT_DEADLINE,
         Order::Anyway => EXIT_WITHIN,
     };
-    let typed = match pane.has_really_exited() {
-        true => Ok(GracefulExitOutcome::NoLiveClaude),
-        false => exit_by_order(manager, id, patience).await,
-    };
-    match typed {
+    if pane.has_really_exited() {
+        // Its Claude Code may have outlived the shell.
+        return end_by_its_x(manager, id, pane.child_pid()).await;
+    }
+    match exit_by_order(manager, id, patience).await {
         Ok(GracefulExitOutcome::Exited { .. }) => Answer::Ended(Way::Exit),
         Ok(GracefulExitOutcome::CloseOutcomeUnknown { .. }) if manager.get(id).is_none() => {
             Answer::Ended(Way::Exit)
@@ -273,6 +326,10 @@ async fn end_the_tab(
             Ok(()) => Answer::Ended(Way::Empty),
             Err(why) => Answer::StillThere(Err(why)),
         },
+        // Somebody else took it away meanwhile.
+        Err(_) if order == Order::Exit && manager.get(id).is_none() => {
+            Answer::Refused(Refusal::NoTab)
+        }
         typed if order == Order::Exit => Answer::StillThere(typed),
         typed => {
             info!(tab = %id, ?typed, "closing: /exit did not end it, so it goes by its X");
@@ -308,12 +365,31 @@ async fn take_away(manager: &Arc<TerminalManager>, id: &str) -> Result<(), Strin
         move || manager.close(&id)
     };
     let closed = spawn_blocking_tracked(close).await;
-    if manager.get(id).is_none() {
-        return Ok(());
+    let is_there = manager.get(id).is_some();
+    is_away(
+        closed.map_err(|e| e.to_string()).and_then(|closed| closed),
+        is_there,
+    )
+}
+
+/// The manager also has no tab to show when its list cannot be read, and then the
+/// close has failed for another reason than that the tab was gone already.
+fn is_away(closed: Result<(), String>, is_there: bool) -> Result<(), String> {
+    match closed {
+        Ok(()) if is_there => Err("the tab is still there".to_string()),
+        Err(why) if is_there || why.contains("poisoned") => Err(why),
+        Ok(()) | Err(_) => Ok(()),
     }
-    match closed.map_err(|e| e.to_string()).and_then(|closed| closed) {
-        Ok(()) => Err("the tab is still there".to_string()),
-        Err(why) => Err(why),
+}
+
+/// A look at the processes that failed is made once more.
+async fn look_twice<F: Future<Output = ClaudeProbe>>(look: impl Fn() -> F) -> ClaudeProbe {
+    match look().await {
+        ClaudeProbe::Unreadable(_) => {
+            sleep(LOOK_EVERY).await;
+            look().await
+        }
+        readable => readable,
     }
 }
 
@@ -321,7 +397,7 @@ async fn take_away(manager: &Arc<TerminalManager>, id: &str) -> Result<(), Strin
 /// with it.
 async fn end_by_its_x(manager: &Arc<TerminalManager>, id: &str, root: Option<u32>) -> Answer {
     // By process id and start time: once the tab is gone they are nobody's children.
-    let before = probe_claude_under(root, Vec::new()).await;
+    let before = look_twice(|| probe_claude_under(root, Vec::new())).await;
     if let Err(why) = take_away(manager, id).await {
         return Answer::StillThere(Err(why));
     }
@@ -342,7 +418,10 @@ async fn end_by_its_x(manager: &Arc<TerminalManager>, id: &str, root: Option<u32
             ClaudeProbe::Unreadable(why) => Answer::Unread(why),
         };
         if left == Answer::LivesOn(Vec::new()) {
-            return Answer::Ended(Way::Killed);
+            return Answer::Ended(match were_there.is_empty() {
+                true => Way::Empty,
+                false => Way::Killed,
+            });
         }
         if Instant::now() >= until {
             return left;
@@ -378,4 +457,4 @@ async fn say_so(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

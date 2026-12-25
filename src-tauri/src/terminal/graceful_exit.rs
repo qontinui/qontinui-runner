@@ -28,10 +28,12 @@
 //!    **Then check the close authority.** A live `claude` has been found and
 //!    nothing has been typed yet. A caller that presents no
 //!    [`CloseAuthority`] is refused `NoCloseAuthority` here (plan
-//!    `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). The one
-//!    production minter is the wind-down executor's `finished_close` arm, from
-//!    a guard `Close`; every other production call that finds a live `claude`
-//!    ends here — see [`crate::terminal::close_authority`].
+//!    `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). There are
+//!    two production minters: the wind-down executor's `finished_close` arm,
+//!    from a guard `Close`, and a person's order about one tab
+//!    ([`crate::session::closing::anyway`]). Every other production call that
+//!    finds a live `claude` ends here — see
+//!    [`crate::terminal::close_authority`].
 //!
 //!    Past the authority: more than one `claude` (a nested one would not
 //!    leave with `/exit`), or a `claude` with child processes attached →
@@ -2354,6 +2356,24 @@ pub async fn probe_claude_under_exempting(
     #[cfg(not(test))]
     let look = PaneLook::take_fresh(&[root]).await;
     look.probe_exempting(root, &tracked, exempt).await
+}
+
+/// What the pane rooted at `root_pid` holds now ([`PaneLook::panes`]), over a
+/// process table read after this call.
+pub(crate) async fn pane_holds(root_pid: u32) -> Result<PaneHolds, String> {
+    #[cfg(test)]
+    let look = match fake_process_table::probe(root_pid, &[], &ChildExemptions::none()).await {
+        Some(fake_process_table::Scripted::View(_)) => {
+            return Err("a scripted view has no session records".to_string());
+        }
+        Some(fake_process_table::Scripted::Table(look)) => look,
+        None => PaneLook::take_fresh(&[root_pid]).await,
+    };
+    #[cfg(not(test))]
+    let look = PaneLook::take_fresh(&[root_pid]).await;
+    let mut panes = look.panes(&[root_pid]).await;
+    let holds = panes.remove(&root_pid);
+    holds.unwrap_or_else(|| Err("this look does not cover the pane".to_string()))
 }
 
 // ---------------------------------------------------------------------------

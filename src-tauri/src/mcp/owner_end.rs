@@ -14,7 +14,7 @@ use super::remote_terminal::{
     graceful_end_step, parse_remote_block, terminal_ended_frame, EndOutcome, EndVerdict,
     GracefulEndStep, END_ALREADY_RUNNING,
 };
-use crate::session::closing::anyway::{end_by_order, Answer, Named, Order, Refusal, Way};
+use crate::session::closing::anyway::{end_by_order, Answer, AsSeen, Named, Order, Refusal, Way};
 use crate::terminal::input_funnel::RelayInputProvenance;
 
 /// Carry out the end that the session's owner ordered with this frame, and answer
@@ -26,7 +26,9 @@ pub(crate) async fn end_for_its_owner(app: &AppHandle, data: &Value) -> Option<V
         return Some(terminal_ended_frame(data, None, None, &refused(why)));
     };
     // A tab named beside the session is not read: the session says which one it is.
-    let reply = end_by_order(app, Named::Session(session), order).await;
+    // The page names no finish, so the order means the session as it is now.
+    let named = Named::Session(session);
+    let reply = end_by_order(app, named, AsSeen::default(), order).await;
     Some(terminal_ended_frame(
         data,
         Some(session),
@@ -81,6 +83,10 @@ fn verdict_of(answer: &Answer) -> EndVerdict {
             ),
             reason: None,
         },
+        Answer::StillThere(Err(why)) => not_ended(
+            EndOutcome::StillRunning,
+            format!("tab_not_closed: the tab is still there: {why}"),
+        ),
         Answer::StillThere(exit) => match graceful_end_step(exit) {
             GracefulEndStep::Verdict(verdict) => verdict,
             GracefulEndStep::CloseBareShell => not_ended(
@@ -119,6 +125,9 @@ fn verdict_of(answer: &Answer) -> EndVerdict {
             Refusal::BeingMoved => {
                 refused("being_moved: the session is being moved to another account or tab")
             }
+            Refusal::SessionChanged => {
+                refused("session_changed: another session runs in its tab there now")
+            }
         },
     }
 }
@@ -126,7 +135,9 @@ fn verdict_of(answer: &Answer) -> EndVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::closing::anyway::tests::{exit_typed, OneTab};
     use crate::terminal::graceful_exit::GracefulExitOutcome;
+    use crate::terminal::session::tests::live_claude_pane;
     use serde_json::json;
 
     /// What the web backend sends for "Close anyway".
@@ -183,6 +194,27 @@ mod tests {
         }
     }
 
+    /// The whole way from the frame to the tab, but for finding the tab.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_owners_frame_ends_a_tab() {
+        let tab = OneTab::with(live_claude_pane());
+        for nobodys in [
+            with("origin", Value::Null),
+            with("remote", json!({"grant_jti": "g1"})),
+        ] {
+            if let Some(order) = order_in(&nobodys) {
+                tab.order(order).await;
+            }
+            assert!(tab.was_left_alone(), "{nobodys}");
+        }
+        let order = order_in(&from_the_page()).unwrap();
+        let (answer, ()) = tokio::join!(tab.order(order), tab.leaves_when(exit_typed));
+        assert!(!tab.is_there());
+        let verdict = verdict_of(&answer);
+        assert_eq!(verdict.outcome, EndOutcome::Ended);
+        assert_eq!(verdict.via.as_deref(), Some("graceful"));
+    }
+
     #[test]
     fn an_order_without_a_session_names_nothing() {
         for session in [Value::Null, json!(""), json!("tab-3"), json!(7)] {
@@ -229,8 +261,8 @@ mod tests {
             is(EndOutcome::Unknown, "tab_not_closed")
         );
         assert_eq!(
-            there(Err("the tab is still there".into())).0,
-            EndOutcome::Unknown
+            there(Err("the list of tabs is poisoned".into())),
+            is(EndOutcome::StillRunning, "tab_not_closed")
         );
 
         for (refusal, outcome, code) in [
@@ -249,6 +281,11 @@ mod tests {
                 "other_computer",
             ),
             (Refusal::BeingMoved, EndOutcome::Refused, "being_moved"),
+            (
+                Refusal::SessionChanged,
+                EndOutcome::Refused,
+                "session_changed",
+            ),
         ] {
             assert_eq!(said(Answer::Refused(refusal)), is(outcome, code));
         }

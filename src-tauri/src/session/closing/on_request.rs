@@ -10,7 +10,7 @@ use session_lifecycle::closing::{Decision, Ms, Reason, Step};
 use tauri::AppHandle;
 use tracing::info;
 
-use super::anyway::{self, end_by_order, Answer, Named, Order, Refusal};
+use super::anyway::{self, end_by_order, Answer, AsSeen, Named, Order, Refusal};
 use super::closer::Ending;
 use super::pass::{close, rows_of, seen, settle, By, Came, Undecided};
 use super::Here;
@@ -162,6 +162,7 @@ impl CloseNowReply {
                     Refusal::OtherComputer => (NotACandidate, Some("other_computer")),
                     Refusal::BeingMoved => (NotACandidate, Some("elsewhere")),
                     Refusal::UnderWay => (Busy, None),
+                    Refusal::SessionChanged => (NotACandidate, Some("session_changed")),
                 };
                 (result, reason, None)
             }
@@ -185,10 +186,15 @@ fn custody(decision: &Decision) -> Option<&'static str> {
     }
 }
 
-/// Close the tab because a person ordered it, whatever holds it.
-pub(crate) async fn close_anyway(app: &AppHandle, terminal_id: &str) -> CloseNowReply {
+/// Close the tab because a person ordered it, whatever holds it. `as_seen`: what
+/// they had before them.
+pub(crate) async fn close_anyway(
+    app: &AppHandle,
+    terminal_id: &str,
+    as_seen: AsSeen,
+) -> CloseNowReply {
     let named = Named::Tab(terminal_id.to_string());
-    let came = end_by_order(app, named, Order::Anyway).await;
+    let came = end_by_order(app, named, as_seen, Order::Anyway).await;
     CloseNowReply::of_an_order(terminal_id, came)
 }
 
@@ -328,6 +334,11 @@ mod tests {
             ),
             (Refusal::BeingMoved, NotACandidate, Some("elsewhere")),
             (Refusal::UnderWay, Busy, None),
+            (
+                Refusal::SessionChanged,
+                NotACandidate,
+                Some("session_changed"),
+            ),
         ] {
             assert_eq!(said(Answer::Refused(refusal)), (result, reason, None));
         }

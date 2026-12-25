@@ -7,7 +7,10 @@
 //!   nothing holds it. The same nine rows as on the closer's own pass; it
 //!   changes when a tab is judged, never whether it qualifies. With
 //!   `{"anyway": true}` it is a person's order: the tab ends, whatever holds it
-//!   ([`crate::session::closing::anyway`]).
+//!   ([`crate::session::closing::anyway`]). `claudeSessionId` and `finishedAt`
+//!   beside it say which session the person saw there, and when it had finished.
+//!   Another one, or one that has worked again since, is not ended
+//!   (`session_changed`).
 //! - `POST /sessions/closing/unpause`: closing by itself goes on after a close
 //!   that ended something, once a finding names the cause.
 //! - `GET /sessions/{id}/finish-check`: what a session still has open, and what
@@ -29,6 +32,7 @@ use tauri::Manager;
 use uuid::Uuid;
 
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
+use crate::session::closing::anyway::AsSeen;
 use crate::session::closing::finish_check::{check, FinishCheck, NotChecked};
 use crate::session::closing::on_request::{close_anyway, close_now, CloseNowReply, CloseNowResult};
 use crate::session::closing::pause::Pause;
@@ -101,10 +105,14 @@ fn finding_of(body: &Unpause) -> Option<Uuid> {
 
 /// What is asked about a tab. Nothing said: judge it.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct CloseTab {
     /// A person's order to end it, whatever holds it.
     anyway: bool,
+    /// Which session they saw in it, and when that had finished. A command says
+    /// neither.
+    claude_session_id: Option<String>,
+    finished_at: Option<i64>,
 }
 
 /// A body that cannot be read is refused: it may have been an order, and judging
@@ -126,7 +134,11 @@ async fn close_tab(
     Path(terminal_id): Path<String>,
     body: Bytes,
 ) -> Result<Json<ApiResponse<CloseNowReply>>, HandlerError> {
-    let CloseTab { anyway } = asked(&body)?;
+    let CloseTab {
+        anyway,
+        claude_session_id,
+        finished_at,
+    } = asked(&body)?;
     let manager = state
         .app_handle
         .try_state::<Arc<TerminalManager>>()
@@ -137,7 +149,11 @@ async fn close_tab(
     let app = state.app_handle.clone();
     let closing = async move {
         if anyway {
-            close_anyway(&app, &terminal_id).await
+            let as_seen = AsSeen {
+                claude_session_id,
+                finished_at,
+            };
+            close_anyway(&app, &terminal_id, as_seen).await
         } else {
             close_now(&app, &terminal_id).await
         }
@@ -219,12 +235,17 @@ mod tests {
             assert_eq!(anyway(judge), Some(false), "{judge:?}");
         }
         assert_eq!(anyway(r#"{"anyway": true}"#), Some(true));
+        let whole = r#"{"anyway": true, "claudeSessionId": "s", "finishedAt": 5}"#;
+        let whole = asked(whole.as_bytes()).ok().unwrap();
+        assert_eq!(whole.claude_session_id.as_deref(), Some("s"));
+        assert_eq!(whole.finished_at, Some(5));
         for neither in [
             "{",
             "null",
             "true",
             r#"{"anyway": "true"}"#,
             r#"{"anyway": 1}"#,
+            r#"{"anyway": true, "finishedAt": "yesterday"}"#,
         ] {
             assert_eq!(anyway(neither), None, "{neither:?}");
         }
