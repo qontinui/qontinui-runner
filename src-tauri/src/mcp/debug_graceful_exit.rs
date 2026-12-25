@@ -23,7 +23,7 @@
 //!
 //! Plan `2026-10-28-one-session-lifecycle-authority`, Phase 14: the primitive
 //! now requires a close authority once it finds a live `claude`, and this door
-//! has none to present, because only the lifecycle Closer will mint one. On a
+//! has none to present: only the closer and a person's order mint one. On a
 //! pane holding a live `claude` it therefore answers `no_close_authority` with
 //! nothing typed. On a pane with none it answers `no_live_claude`, as before.
 

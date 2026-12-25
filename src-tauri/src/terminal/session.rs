@@ -7640,7 +7640,8 @@ pub(crate) mod tests {
     }
 
     /// One live `claude` whose ONLY direct child is `child`, and no session
-    /// record: refused, whatever the caller asks for. See [`ScriptedPane`].
+    /// record: refused, unless the caller vouches that its transcript has ended.
+    /// See [`ScriptedPane`].
     pub(crate) fn live_claude_pane_with_child(child: u32) -> ScriptedPane {
         claude_pane("test", (CLAUDE_ID.pid, "claude"), false, &[(child, "bash")])
     }

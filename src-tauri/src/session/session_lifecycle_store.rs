@@ -12634,7 +12634,7 @@ mod tests {
     #[test]
     fn a_finish_is_taken_back_only_while_it_is_the_one_that_was_judged() {
         let dir = tempdir().unwrap();
-        let store = SessionLifecycleStore::open(&dir.path().join("t.json")).unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("t.json")).unwrap();
         store.record_open(rec("s"));
         let first = store
             .set_finished("s", true, Some("done".into()))

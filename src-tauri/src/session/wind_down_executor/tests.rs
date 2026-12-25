@@ -1526,7 +1526,7 @@ fn the_wind_down_outcome_is_recorded_on_the_record_it_names() {
     use crate::session::session_lifecycle_store::SessionLifecycleStore;
 
     let dir = tempfile::tempdir().unwrap();
-    let store = SessionLifecycleStore::open(&dir.path().join("terminal-sessions.json")).unwrap();
+    let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
     // An absent record is a no-op, not an error and not a new row.
     store.set_wind_down_outcome("missing", WIND_DOWN_CLOSED, WIND_DOWN_ARM_DRAIN, 10);
     assert!(store.get("missing").is_none());

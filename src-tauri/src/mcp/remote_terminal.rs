@@ -1633,12 +1633,12 @@ pub fn graceful_end_step(
         )),
         Ok(G::Refused { reason, .. }) => refused(format!("refused: {reason}")),
         // R0a: a live `claude` is in the pane and a relay end carries no close
-        // authority (only the lifecycle Closer will mint one), so the primitive
+        // authority (only the closer and a person's order mint one), so the primitive
         // refused before typing anything. NOT `CloseBareShell`: the pane holds
         // a live session, so the bare-shell close must never follow.
         Ok(G::NoCloseAuthority { claude_pids }) => refused(format!(
-            "no_close_authority: a graceful end needs a close authority, which only the \
-             lifecycle Closer will mint (plan Phase 93); the session was left running (live \
+            "no_close_authority: a graceful end needs a close authority, which this door \
+             does not have; the session was left running (live \
              claude pids {}, nothing typed)",
             pids(claude_pids)
         )),

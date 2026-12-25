@@ -1571,7 +1571,7 @@ pub fn stops_at_boundary(at: Option<&str>) -> bool {
 /// authority, answered as the stop route's body.
 ///
 /// No authority, because a steward stop is an HTTP door any local process
-/// reaches, and only the lifecycle Closer will mint one (plan
+/// reaches, and only the closer and a person's order mint one (plan
 /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). So while the
 /// steward's `claude` is in the pane, this is refused `no_close_authority`
 /// before a byte is typed. The answer is `stopped: false` with that outcome,
