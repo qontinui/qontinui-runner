@@ -78,7 +78,8 @@
 //!    - **Local embedding service unavailable** — the embed call errors, and so
 //!      does a second try with the preflight text. Every kind needs a vector, so
 //!      the tick ENDS for every tenant. When the second try works, only that one
-//!      job is left behind; two such jobs in a row end the tick all the same.
+//!      job is left behind; two such jobs, with no embedding
+//!      job succeeding in between, end the tick all the same.
 //!    - **Local embedding service off-spec** — it ANSWERS, but with a vector
 //!      that is not [`EMBEDDING_DIM`] wide, so it is not in the space
 //!      [`EMBEDDING_MODEL_TAG`] names. Posting it would tag a foreign space as
@@ -692,7 +693,8 @@ impl MemoryJobPoller {
     /// same bearer: the backend applies a result to the tenant that presents it.
     ///
     /// `last_embed_failed` spans the tick: one job that cannot be embedded is
-    /// left behind, two in a row mean this machine cannot embed real jobs.
+    /// left behind; two, with no embedding job succeeding in between, mean this
+    /// machine cannot embed real jobs.
     async fn serve_batch(
         &self,
         client: &reqwest::Client,
@@ -759,7 +761,7 @@ impl MemoryJobPoller {
                 Err(JobHalt::NoEmbedder(reason)) => {
                     // The embedding service answers a text it cannot handle the
                     // way it answers when it is broken, so one bad job must not
-                    // cost every tenant its tick. A second failure in a row is
+                    // cost every tenant its tick. A second failure is
                     // the machine: the preflight text is short, and real jobs
                     // can fail while it still works.
                     let leave_only_this = !*last_embed_failed && self.preflight().await.is_ok();
@@ -780,7 +782,8 @@ impl MemoryJobPoller {
                 }
             };
 
-            if !matches!(body, ResultBody::Failure(_)) {
+            // Not reset by a synthesis: it embeds through another route.
+            if matches!(body, ResultBody::Embedding(_)) {
                 *last_embed_failed = false;
             }
             self.post_result(client, base, bearer, &job.job_id, body)
@@ -2484,15 +2487,22 @@ mod tests {
                         &TENANT_A,
                         vec![vec![embed_job("a1", &["poison"]), embed_job("a2", &["x"])]],
                     )
-                    .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]]),
+                    .queue(&TENANT_B, vec![vec![embed_job("b1", &["y"])]])
+                    .queue(&TENANT_C, vec![vec![embed_job("c1", &["poison"])]]),
             )
             .await;
-            let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth())
+            let p = bound_poller(&[TENANT_A, TENANT_B, TENANT_C], ok_synth())
                 .await
                 .with_embedder(EmbeddingClient::with_url(&url));
             let report = p.poll_once(&reqwest::Client::new(), &base).await;
 
-            assert_eq!(report.outcome, PollOutcome::Processed(2));
+            assert_eq!(*outcome_of(&report, TENANT_A), PollOutcome::Processed(1));
+            assert_eq!(*outcome_of(&report, TENANT_B), PollOutcome::Processed(1));
+            assert_eq!(
+                *outcome_of(&report, TENANT_C),
+                PollOutcome::Disabled(DISABLED_NO_EMBEDDER),
+                "its only job was left behind: that is not idle"
+            );
             assert_eq!(
                 web.lock().await.posted(),
                 [(jwt(&TENANT_A), "a2"), (jwt(&TENANT_B), "b1")]
@@ -2500,7 +2510,7 @@ mod tests {
         }
 
         /// The short preflight text embeds and real jobs do not, as when the batch
-        /// route fails on its own. Two in a row end the tick, so a machine in that
+        /// route fails on its own. Two of them end the tick, so a machine in that
         /// state does not lease every tenant's queue.
         #[tokio::test(flavor = "multi_thread")]
         async fn real_jobs_that_keep_failing_end_the_tick_though_the_preflight_works() {
@@ -2521,12 +2531,15 @@ mod tests {
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
-            let one = |id: &str| vec![embed_job(id, &["x"])];
-            let (base, web) = spawn_tenant_web(
-                TenantWeb::default()
-                    .queue(&TENANT_A, vec![one("a1"), one("a2"), one("a3")])
-                    .queue(&TENANT_B, vec![one("b1"), one("b2")]),
-            )
+            // The synthesis embeds through the route that works.
+            let (base, web) = spawn_tenant_web(TenantWeb::default().queue(
+                &TENANT_A,
+                vec![
+                    vec![embed_job("a1", &["x"]), synth_job("a2", &["x"])],
+                    vec![embed_job("a3", &["x"])],
+                    vec![embed_job("a4", &["x"])],
+                ],
+            ))
             .await;
             let p = bound_poller(&[TENANT_A, TENANT_B], ok_synth())
                 .await
@@ -2535,24 +2548,9 @@ mod tests {
 
             assert_eq!(report.outcome, PollOutcome::Disabled(DISABLED_NO_EMBEDDER));
             let web = web.lock().await;
-            assert_eq!(web.claimed_by(&TENANT_A), 1);
-            assert_eq!(web.claimed_by(&TENANT_B), 1);
-            assert!(web.results.is_empty());
-        }
-
-        /// The only job there was could not be embedded: that is not `idle`.
-        #[test]
-        fn a_tenant_whose_only_job_could_not_be_embedded_is_not_idle() {
-            let mut lane = Lane {
-                tenant: Some(TENANT_A),
-                processed: 0,
-                left_synthesis: false,
-                unembedded: Some(DISABLED_NO_EMBEDDER),
-                ended: None,
-            };
-            assert_eq!(lane.drained(), PollOutcome::Disabled(DISABLED_NO_EMBEDDER));
-            lane.processed = 1;
-            assert_eq!(lane.drained(), PollOutcome::Processed(1));
+            assert_eq!(web.claimed_by(&TENANT_A), 2, "a4 is never leased");
+            assert_eq!(web.claimed_by(&TENANT_B), 1, "between the two failures");
+            assert_eq!(web.posted(), [(jwt(&TENANT_A), "a2")]);
         }
 
         /// A poller working through a backlog shows it, instead of the state it was
