@@ -321,8 +321,9 @@ pub fn build_outcome_alert(
                 sessions,
             ),
         )
-    } else if result.no_verification_steps {
-        // Nothing was checked. That is unknown, not a failed check, so it
+    } else if result.no_verification_steps || result.cost_stop_reason.is_some() {
+        // Nothing was checked, or a cost stop left the last fix unchecked.
+        // That is unknown, not a failed check, so it
         // renders as a warning and is named from `summary()`.
         (
             "warning",
@@ -827,6 +828,7 @@ mod outcome_alert_tests {
             total_cost_usd: None,
             fix_attempts_exhausted: false,
             no_verification_steps,
+            cost_stop_reason: None,
             files_modified: Vec::new(),
             fix_attempts: 0,
             ci_auto_resumes: 0,
@@ -848,6 +850,19 @@ mod outcome_alert_tests {
         assert_eq!(
             message,
             "NOTHING VERIFIED after 1 iteration(s) - no required verification step ran, so the result is unknown, not passed"
+        );
+        assert_eq!(alert["severity"], "warning");
+    }
+
+    /// A cost stop names the cost, not a failed verification.
+    #[test]
+    fn a_cost_stop_is_not_announced_as_failed() {
+        let mut result = loop_exit(false, false);
+        result.cost_stop_reason = Some("over budget".to_string());
+        let alert = build_outcome_alert(&result, std::time::Duration::from_secs(5), 0);
+        assert_eq!(
+            alert["message"],
+            "STOPPED FOR COST after 1 iteration(s) - over budget"
         );
         assert_eq!(alert["severity"], "warning");
     }

@@ -21,8 +21,7 @@ use super::{
     build_compressed_iteration_history, build_execution_timing_context, build_llm_metrics,
     decode_journalled_ai_output, execute_prompt_response_mode, extract_and_preread_failure_files,
     get_active_sdk_app_name, journalled_step, preread_previously_edited_files,
-    record_phase_token_usage, record_phase_token_usage_with_cache,
-    record_phase_token_usage_with_target, REFLECTION_MODE_PREAMBLE,
+    record_phase_token_usage, record_phase_token_usage_with_cache, REFLECTION_MODE_PREAMBLE,
 };
 use crate::step_executor::get_parent_task_id;
 
@@ -323,6 +322,9 @@ impl AgenticExecutor {
                             parsed: None,
                             input_tokens: None,
                             output_tokens: None,
+                            cache_creation_tokens: None,
+                            cache_read_tokens: None,
+                            reported_cost_usd: None,
                             tools_used: Vec::new(),
                             tools_rejected: Vec::new(),
                         },
@@ -404,25 +406,28 @@ impl AgenticExecutor {
                                 Some(duration_ms),
                                 resp.cache_creation_tokens,
                                 resp.cache_read_tokens,
+                                None,
                                 target_app.as_deref(),
                                 None,
                             );
                             // Emit realtime cost update event
                             {
-                                let cost_usd = if let (Some(input), Some(output)) =
+                                // No token counts: the cost is UNKNOWN (`None`),
+                                // never a fabricated $0 fed to the budget tracker.
+                                let cost_usd: Option<f64> = if let (Some(input), Some(output)) =
                                     (resp.input_tokens, resp.output_tokens)
                                 {
                                     let cache_create = resp.cache_creation_tokens.unwrap_or(0);
                                     let cache_read = resp.cache_read_tokens.unwrap_or(0);
-                                    crate::ai_pricing::calculate_cost_usd_with_cache(
+                                    Some(crate::ai_pricing::calculate_cost_usd_with_cache(
                                         input,
                                         output,
                                         cache_create,
                                         cache_read,
                                         step_model.as_deref().unwrap_or("claude-sonnet-4-20250514"),
-                                    )
+                                    ))
                                 } else {
-                                    0.0
+                                    None
                                 };
 
                                 let cumulative = self
@@ -441,19 +446,33 @@ impl AgenticExecutor {
                                     resp.output_tokens.unwrap_or(0),
                                     resp.cache_creation_tokens.unwrap_or(0),
                                     resp.cache_read_tokens.unwrap_or(0),
-                                    cost_usd,
+                                    // Display value only; never recorded against the budget.
+                                    cost_usd.unwrap_or(0.0),
                                     cumulative,
                                 );
 
+                                if cost_usd.is_none() {
+                                    warn!(
+                                        "agentic response-mode iteration {}: no token counts — \
+                                         cost UNKNOWN, not recorded in the budget tracker",
+                                        iteration
+                                    );
+                                }
+
                                 // Record cost in budget tracker and check safety limits
                                 let trackers = self.cost_trackers.lock().unwrap().clone();
-                                if let Some(ref trackers) = trackers {
+                                if let Some(trackers) = trackers.as_ref() {
                                     let total_tokens = resp.input_tokens.unwrap_or(0)
                                         + resp.output_tokens.unwrap_or(0);
-                                    let budget_result =
-                                        trackers.budget.record("agentic", total_tokens, cost_usd);
+                                    // An UNKNOWN cost is not recorded (no fabricated $0).
+                                    if let Some(cost_usd) = cost_usd {
+                                        let budget_result = trackers.budget.record(
+                                            "agentic",
+                                            total_tokens,
+                                            cost_usd,
+                                        );
 
-                                    match budget_result {
+                                        match budget_result {
                                         crate::cost_management::budget::BudgetResult::Warning { remaining_fraction, message } => {
                                             warn!("Budget warning ({}% remaining): {}", (remaining_fraction * 100.0) as u32, message);
                                             self.broadcaster.budget_warning(
@@ -471,10 +490,15 @@ impl AgenticExecutor {
                                         }
                                         crate::cost_management::budget::BudgetResult::Ok { .. } => {}
                                     }
+                                    }
 
-                                    // Check circuit breaker
-                                    let cb_result =
-                                        trackers.circuit_breaker.check_single_call(cost_usd);
+                                    // Check circuit breaker. With an UNKNOWN cost, 0.0
+                                    // only consults the tripped flag (0 can neither trip
+                                    // nor warn), so a breaker tripped elsewhere still
+                                    // stops the run.
+                                    let cb_result = trackers
+                                        .circuit_breaker
+                                        .check_single_call(cost_usd.unwrap_or(0.0));
                                     if let crate::cost_management::circuit_breaker::CircuitBreakerResult::Tripped(reason) = &cb_result {
                                         tracing::error!("Cost circuit breaker tripped: {}", reason);
                                         return (AgenticOutcome::BudgetExceeded { reason: reason.clone() }, Vec::new());
@@ -491,8 +515,11 @@ impl AgenticExecutor {
                                         return (AgenticOutcome::BudgetExceeded { reason: reason.clone() }, Vec::new());
                                     }
 
-                                    // Anomaly detection
-                                    if let Ok(mut detector) = trackers.anomaly_detector.lock() {
+                                    // Anomaly detection: only over known costs, so an
+                                    // unknown one does not drag the baseline down.
+                                    if let (Some(cost_usd), Ok(mut detector)) =
+                                        (cost_usd, trackers.anomaly_detector.lock())
+                                    {
                                         if let Some(anomaly) = detector.check(cost_usd) {
                                             warn!(
                                                 "Cost anomaly detected: ${:.4} (z-score: {:.2})",
@@ -598,6 +625,9 @@ impl AgenticExecutor {
                                 parsed: None,
                                 input_tokens: resp.input_tokens,
                                 output_tokens: resp.output_tokens,
+                                cache_creation_tokens: resp.cache_creation_tokens,
+                                cache_read_tokens: resp.cache_read_tokens,
+                                reported_cost_usd: None,
                                 // API-provider path does not surface per-tool
                                 // telemetry (Phase 4); CLI path does.
                                 tools_used: Vec::new(),
@@ -723,6 +753,9 @@ impl AgenticExecutor {
                     parsed,
                     input_tokens: None,
                     output_tokens: None,
+                    cache_creation_tokens: None,
+                    cache_read_tokens: None,
+                    reported_cost_usd: None,
                     tools_used: Vec::new(),
                     tools_rejected: Vec::new(),
                 },
@@ -1418,6 +1451,16 @@ impl AgenticExecutor {
         // partially moved into the outcome variant.
         let session_tools_used = result.tools_used.clone();
         let session_tools_rejected = result.tools_rejected.clone();
+        // Usage is read from the session, not from the outcome: a failed session
+        // with no text becomes `AgenticOutcome::Error`, which has no usage
+        // fields, yet its tokens were still billed.
+        let (session_input_tokens, session_output_tokens) =
+            (result.input_tokens, result.output_tokens);
+        let (session_cache_creation, session_cache_read, session_reported_cost_usd) = (
+            result.cache_creation_tokens,
+            result.cache_read_tokens,
+            result.reported_cost_usd,
+        );
 
         let outcome = if result.success {
             completion_checkpoint.mark_success(Some(result.output.clone()), duration_ms);
@@ -1426,6 +1469,9 @@ impl AgenticExecutor {
                 parsed: parsed_output,
                 input_tokens: result.input_tokens,
                 output_tokens: result.output_tokens,
+                cache_creation_tokens: result.cache_creation_tokens,
+                cache_read_tokens: result.cache_read_tokens,
+                reported_cost_usd: result.reported_cost_usd,
                 tools_used: session_tools_used,
                 tools_rejected: session_tools_rejected,
             }
@@ -1450,6 +1496,9 @@ impl AgenticExecutor {
                 parsed: parsed_output,
                 input_tokens: result.input_tokens,
                 output_tokens: result.output_tokens,
+                cache_creation_tokens: result.cache_creation_tokens,
+                cache_read_tokens: result.cache_read_tokens,
+                reported_cost_usd: result.reported_cost_usd,
                 tools_used: session_tools_used,
                 tools_rejected: session_tools_rejected,
             }
@@ -1460,7 +1509,6 @@ impl AgenticExecutor {
         }
 
         // Record token usage for the main AI session and build LLM metrics
-        let (session_input_tokens, session_output_tokens) = outcome.token_usage();
         // Set when the budget is exceeded or the cost circuit breaker trips:
         // the phase stops, but only after the terminal status is written below.
         let mut budget_stop: Option<String> = None;
@@ -1468,7 +1516,7 @@ impl AgenticExecutor {
         let session_provider = config.resolve_provider_for_phase("agentic");
         {
             let target_app = get_active_sdk_app_name(&self.app_state);
-            record_phase_token_usage_with_target(
+            record_phase_token_usage_with_cache(
                 &self.app_state.pg_db,
                 &config.execution_id,
                 "agentic",
@@ -1479,26 +1527,38 @@ impl AgenticExecutor {
                 session_input_tokens,
                 session_output_tokens,
                 Some(duration_ms.max(0) as u64),
+                session_cache_creation,
+                session_cache_read,
+                session_reported_cost_usd,
                 target_app.as_deref(),
                 None,
             );
 
             // Emit realtime cost update for the main AI session
             {
-                let cost_usd = if let (Some(input), Some(output)) =
-                    (session_input_tokens, session_output_tokens)
-                {
-                    crate::ai_pricing::calculate_cost_usd_with_cache(
-                        input,
-                        output,
-                        0,
-                        0,
-                        session_model
-                            .as_deref()
-                            .unwrap_or("claude-sonnet-4-20250514"),
-                    )
-                } else {
-                    0.0
+                // The CLI's reported cost is its list-price figure (a
+                // list-price equivalent, not the user's bill); the cache-aware
+                // price table is the fallback when it is absent. With neither
+                // a reported cost nor token counts the cost is UNKNOWN: `None`,
+                // never a fabricated $0 fed to the budget tracker.
+                let cost_usd: Option<f64> = match (
+                    session_reported_cost_usd,
+                    session_input_tokens,
+                    session_output_tokens,
+                ) {
+                    (Some(reported), _, _) => Some(reported),
+                    (None, Some(input), Some(output)) => {
+                        Some(crate::ai_pricing::calculate_cost_usd_with_cache(
+                            input,
+                            output,
+                            session_cache_creation.unwrap_or(0),
+                            session_cache_read.unwrap_or(0),
+                            session_model
+                                .as_deref()
+                                .unwrap_or("claude-sonnet-4-20250514"),
+                        ))
+                    }
+                    _ => None,
                 };
 
                 // Poison-safe: a panic here would unwind past the terminal
@@ -1517,11 +1577,21 @@ impl AgenticExecutor {
                     Some(iteration),
                     session_input_tokens.unwrap_or(0),
                     session_output_tokens.unwrap_or(0),
-                    0,
-                    0,
-                    cost_usd,
+                    session_cache_creation.unwrap_or(0),
+                    session_cache_read.unwrap_or(0),
+                    // The realtime event's shape has no "unknown"; 0 here is a
+                    // display value only, never recorded against the budget.
+                    cost_usd.unwrap_or(0.0),
                     cumulative,
                 );
+
+                if cost_usd.is_none() {
+                    warn!(
+                        "agentic iteration {}: no reported cost and no token counts — \
+                         cost UNKNOWN, not recorded in the budget tracker",
+                        iteration
+                    );
+                }
 
                 // Record cost in budget tracker and check safety limits
                 let trackers = self
@@ -1532,12 +1602,14 @@ impl AgenticExecutor {
                 if let Some(ref trackers) = trackers {
                     let total_tokens =
                         session_input_tokens.unwrap_or(0) + session_output_tokens.unwrap_or(0);
-                    let budget_result = trackers.budget.record("agentic", total_tokens, cost_usd);
+                    // An UNKNOWN cost is not recorded (no fabricated $0).
+                    let budget_result =
+                        cost_usd.map(|cost| trackers.budget.record("agentic", total_tokens, cost));
 
-                    if let crate::cost_management::budget::BudgetResult::Warning {
+                    if let Some(crate::cost_management::budget::BudgetResult::Warning {
                         remaining_fraction,
                         ref message,
-                    } = budget_result
+                    }) = budget_result
                     {
                         warn!(
                             "Budget warning ({}% remaining): {}",
@@ -1554,19 +1626,25 @@ impl AgenticExecutor {
                     }
 
                     // Budget first, then the circuit breaker (only consulted
-                    // when the budget did not already stop the phase).
-                    budget_stop = budget_stop_decision(&budget_result, || {
-                        trackers.circuit_breaker.check_single_call(cost_usd)
+                    // when the budget did not already stop the phase). This cost
+                    // is a whole multi-turn session, so the breaker's per-call
+                    // limit does not apply to it: the configured budget bounds
+                    // it. A breaker tripped elsewhere still stops the run.
+                    budget_stop = budget_stop_decision(budget_result.as_ref(), || {
+                        trackers.circuit_breaker.check_tripped()
                     });
                     if let Some(ref reason) = budget_stop {
                         tracing::error!("Stopping agentic phase for cost: {}", reason);
                     }
 
-                    // Anomaly detection
+                    // Anomaly detection: only over known costs, so an unknown one
+                    // does not drag the baseline down.
                     if budget_stop.is_some() {
                         // Stopping for cost: skip anomaly bookkeeping, as the
                         // early return here always did.
-                    } else if let Ok(mut detector) = trackers.anomaly_detector.lock() {
+                    } else if let (Some(cost_usd), Ok(mut detector)) =
+                        (cost_usd, trackers.anomaly_detector.lock())
+                    {
                         if let Some(anomaly) = detector.check(cost_usd) {
                             warn!(
                                 "Cost anomaly detected: ${:.4} (z-score: {:.2})",
@@ -1831,12 +1909,12 @@ pub(crate) fn session_phase_for(role: AgenticRole) -> &'static str {
 /// cost circuit breaker. `Some(reason)` stops the phase (its row is written
 /// `failed`); `None` continues.
 pub(crate) fn budget_stop_decision(
-    budget: &crate::cost_management::budget::BudgetResult,
+    budget: Option<&crate::cost_management::budget::BudgetResult>,
     check_breaker: impl FnOnce() -> crate::cost_management::circuit_breaker::CircuitBreakerResult,
 ) -> Option<String> {
     use crate::cost_management::budget::BudgetResult;
     use crate::cost_management::circuit_breaker::CircuitBreakerResult;
-    if let BudgetResult::Exceeded { phase, overage_usd } = budget {
+    if let Some(BudgetResult::Exceeded { phase, overage_usd }) = budget {
         return Some(format!(
             "Budget exceeded in phase {}: ${:.4} over limit",
             phase, overage_usd
@@ -2150,6 +2228,9 @@ mod tests {
                 parsed: None,
                 input_tokens: None,
                 output_tokens: None,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reported_cost_usd: None,
                 tools_used: Vec::new(),
                 tools_rejected: Vec::new(),
             },
@@ -2159,6 +2240,9 @@ mod tests {
                 parsed: None,
                 input_tokens: None,
                 output_tokens: None,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reported_cost_usd: None,
                 tools_used: Vec::new(),
                 tools_rejected: Vec::new(),
             },
@@ -2184,7 +2268,7 @@ mod tests {
             phase: "agentic".to_string(),
             overage_usd: 0.25,
         };
-        let stop = budget_stop_decision(&budget, || {
+        let stop = budget_stop_decision(Some(&budget), || {
             panic!("the breaker must not be consulted once the budget stopped the phase")
         });
         let reason = stop.expect("an exceeded budget stops the phase");
@@ -2211,11 +2295,25 @@ mod tests {
                 message: "close".to_string(),
             },
         ] {
-            let stop = budget_stop_decision(&budget, || {
+            let stop = budget_stop_decision(Some(&budget), || {
                 CircuitBreakerResult::Tripped("single call too expensive".to_string())
             });
             assert_eq!(stop.as_deref(), Some("single call too expensive"));
         }
+    }
+
+    /// An UNKNOWN cost has no budget result, but still consults the breaker.
+    #[test]
+    fn unknown_cost_still_stops_on_a_tripped_breaker() {
+        use crate::cost_management::circuit_breaker::CircuitBreakerResult;
+        let stop = budget_stop_decision(None, || {
+            CircuitBreakerResult::Tripped("Circuit breaker already tripped".to_string())
+        });
+        assert_eq!(stop.as_deref(), Some("Circuit breaker already tripped"));
+        assert_eq!(
+            budget_stop_decision(None, || CircuitBreakerResult::Ok),
+            None
+        );
     }
 
     #[test]
@@ -2225,13 +2323,16 @@ mod tests {
         let ok = BudgetResult::Ok {
             remaining_fraction: 0.5,
         };
-        assert_eq!(budget_stop_decision(&ok, || CircuitBreakerResult::Ok), None);
+        assert_eq!(
+            budget_stop_decision(Some(&ok), || CircuitBreakerResult::Ok),
+            None
+        );
         let warn = BudgetResult::Warning {
             remaining_fraction: 0.1,
             message: "close".to_string(),
         };
         assert_eq!(
-            budget_stop_decision(&warn, || CircuitBreakerResult::Warning(
+            budget_stop_decision(Some(&warn), || CircuitBreakerResult::Warning(
                 "elevated".to_string()
             )),
             None
@@ -2249,6 +2350,9 @@ mod tests {
             parsed: None,
             input_tokens: None,
             output_tokens: None,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reported_cost_usd: None,
             tools_used: Vec::new(),
             tools_rejected: Vec::new(),
         };
