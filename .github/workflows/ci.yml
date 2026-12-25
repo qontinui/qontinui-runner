@@ -1570,7 +1570,8 @@ jobs:
           #     pagefile bump 16→24 GB above (the failed JOBS=2 runs were at
           #     16 GB commit headroom; +8 GB targets exactly that failure
           #     mode). Evidence JOBS=1 is far too conservative today: the
-          #     `Clippy check` and `Build Tauri app` steps in this same job
+          #     `Clippy check` and `Build Tauri app` steps then in this same
+          #     job (on windows both now run in `Clippy (windows)`)
           #     compile the SAME full dep graph at cargo's DEFAULT
           #     parallelism (4 jobs) and have not OOM'd — only this step was
           #     pinned. JOBS=1 also starves rustc's internal codegen
@@ -2526,8 +2527,8 @@ jobs:
         # on no merge candidate. It runs once per OS per candidate, in a
         # required job of that OS, as `Release-profile build of the sidecar
         # bins`: on ubuntu in this job (just above, Linux-gated), on windows in
-        # `Clippy (windows)`, which takes it off this windows leg's critical
-        # path (~4.8 min there). `Clippy (windows)` and `test (windows-latest)`
+        # `Clippy (windows)`, which takes it off the windows test leg's
+        # critical path (~4.8 min there). `Clippy (windows)` and `test (windows-latest)`
         # share `needs`, `if` and `runs-on`, so the two run together on every
         # run and nothing is narrowed. `cargo check --release` was NOT taken in
         # its place: it drops release codegen, the link of the three bins and
@@ -2748,8 +2749,8 @@ jobs:
   # the SDK↔runner contract smoke (moved off `test (windows-latest)`, see the
   # comment at `Build Tauri app (development)` below). The rule that let it:
   # this job must stay more than 10 min under its own `timeout-minutes`, and
-  # the longer of the two windows jobs must get shorter. Projected over the 14
-  # successful ci.yml runs of 2026-12-23..25 by moving each run's own Tauri
+  # the longer of the two windows jobs must get shorter. Projected over the newest
+  # 14 successful ci.yml runs of 2026-12-23..25 by moving each run's own Tauri
   # build and smoke minutes: the longer job drops in every one of them (by
   # 13.4 min at least), and `test (windows-latest)` stays the longer one in 13;
   # in run 51755334210 (clippy step 47.7 min) this job would be ~84 min
@@ -2776,18 +2777,22 @@ jobs:
     if: ${{ !cancelled() }}
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
-    # Sized 2026-12-14 for plan
-    # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 6,
-    # by the method below (a p90 job estimate x 1.5): the worst observed main
-    # `Clippy (windows)` job, 39.1 min (Phase 1 main sample, range 21.8-39.1,
-    # median 32.5), standing in for its p90 at one sample of the new shape,
-    # + 28.3 min `Build Tauri app (development)` + 1.0 min contract smoke
-    # (both run 49298867727) + ~3 min for the restore-only cache, the exe
-    # assert, the PS 5.1 checks and the report = ~71 min; x 1.5 = 106.5,
-    # rounded up to 107. That keeps 36 min of margin over the ~71 min worst
-    # case (the plan's stop rule needs > 10), and 44 min over the one measured
-    # 63.3 min run. ceil(63.28 x 1.5) = 95 was the rule's floor, not the size.
-    # The derivation it replaced, kept so the arithmetic stays checkable:
+    # Sized 2026-12-25 (an observed job estimate x 1.5) for the shape this job
+    # has now: clippy, the release-profile sidecar build (plan
+    # 2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build)
+    # and the Tauri build plus contract smoke (plan
+    # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+    # Phase 6). The longest of the newest 14 successful runs of 2026-12-23..25, which
+    # had the first two, 62.0 min (run 51755334210; p90 46.5, median 39.7),
+    # + 28.3 min `Build Tauri app (development)` (run 49298867727) + 1.1 min
+    # contract smoke + ~3 min for the restore-only cache, the exe assert, the
+    # PS 5.1 checks and the report = ~94.4 min; x 1.5 = 141.6, rounded up to
+    # 142. The plan's stop rule wants more than 10 min over the estimate, so
+    # the pinned floor is 105. No run has had the combined shape yet:
+    # re-derive this from the first ones.
+    #
+    # The older derivation, for clippy alone (it gave 60), kept so the
+    # arithmetic stays checkable:
     #
     # Default-target clippy, 23 successful runs 2026-10-22..10-25 on commits now
     # on main (push and pull_request events; GraphQL check-run timings): job p50
@@ -2800,14 +2805,6 @@ jobs:
     # are free on this public repo, but the longer job holds a windows slot
     # against the org's shared hosted-job concurrency cap for ~13 min more.
     # Previously unbounded, i.e. GitHub's 360-minute default.
-    # Re-sized 2026-12-25 when Phase 6 was replayed onto a main whose copy of
-    # this job already carries the release-profile sidecar build (plan
-    # 2026-12-13-runner-ci-release-profile-evidence-without-the-sidecar-release-build,
-    # which had set 82): the longest of the 14 successful runs of
-    # 2026-12-23..25 with that build in the job, 62.0 min (run 51755334210;
-    # p90 46.5, median 39.7) + the 28.3 min Tauri build + 1.1 min contract
-    # smoke + ~3 min as above = ~94.4 min; x 1.5 = 141.6, rounded up to 142.
-    # The job itself has not run in this combined shape on main yet.
     timeout-minutes: 142
     steps:
       - uses: actions/checkout@v5
@@ -2892,7 +2889,11 @@ jobs:
           # UNMEASURED since Phase 6 (below): this step's post-save now also
           # sees the restored `test` dependencies and the Tauri debug build in
           # target/, so a main save (on a key miss: a Cargo.lock or toolchain
-          # change, or eviction) can be gigabytes larger. Read this entry's size
+          # change, or eviction) can be gigabytes larger. Read 2026-12-25, before
+          # Phase 6: this entry 2.02 GB, the windows `test` entry 1.60 GB, the
+          # repo 10.51 GB. GitHub evicts the least recently used entries first,
+          # and every HOSTED windows run reads both of these (a
+          # self-hosted one reads neither), so a larger save evicts others first. Read this entry's size
           # after the first such main save; if it grew, make this save-if false
           # too or record the accepted size here.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -2920,6 +2921,14 @@ jobs:
           workspaces: ". -> target"
           shared-key: test
           save-if: false
+
+      # The same purge the `test` job runs after its restore (the reasons are at
+      # its step of this name): the exe built below embeds the bundled
+      # PostgreSQL archive, and a restored cache or a persistent self-hosted
+      # target can hold a release other than the pin. Nothing later in this
+      # job would notice, since the smoke boots without a database.
+      - name: Purge cached bundled-PostgreSQL units that do not match the pin
+        run: node scripts/ci/purge-stale-bundled-postgres.mjs
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile

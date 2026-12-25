@@ -3317,8 +3317,12 @@ fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
 ///    it the build codegens every dependency cold) and never saves;
 /// 7. every `steps.<id>.` reference in `clippy-windows` names an id defined in
 ///    that job (an unknown id expands to the empty string, not an error);
-/// 8. `timeout-minutes` stays at or above the plan's stop-rule floor,
-///    ceil(63.28 measured x 1.5) = 95.
+/// 8. `timeout-minutes` stays more than 10 min above the ~94.4 min estimate in
+///    ci.yml's sizing comment (the plan's stop rule), so at or above 105;
+/// 9. no moved step but the self-hosted cleanup carries an `if:` or
+///    `continue-on-error`, either of which would drop its gate silently;
+/// 10. the bundled-PostgreSQL purge runs between the cache restore and the
+///    first compile, as in `test`: the exe built here embeds that archive.
 #[test]
 fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
     const CLIPPY: &str = "Clippy check";
@@ -3330,6 +3334,7 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
     const STOP: &str =
         "Self-hosted Windows: stop the smoke's leftover runner and WebView2 processes";
     const REPORT: &str = "Report this job's resources";
+    const PURGE: &str = "Purge cached bundled-PostgreSQL units that do not match the pin";
     const UBUNTU_ONLY: &str = "matrix.platform == 'ubuntu-22.04'";
 
     let doc = ci_workflow();
@@ -3502,8 +3507,31 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
         .and_then(|v| v.as_u64())
         .expect("`clippy-windows` must carry a literal integer `timeout-minutes`");
     assert!(
-        cap >= 95,
-        "`clippy-windows`' `timeout-minutes` ({cap}) is below the Phase 6 stop-rule floor, \
-         ceil(63.28 measured x 1.5) = 95; re-derive it from the comment above it"
+        cap >= 105,
+        "`clippy-windows`' `timeout-minutes` ({cap}) must stay more than 10 min above the \
+         ~94.4 min estimate in the comment above it; re-derive both together"
+    );
+
+    // 9. No condition or tolerance that could drop a moved gate.
+    for name in [TAURI_BUILD, ASSERT_EXE, EFFECT, SUMMARY, SMOKE] {
+        let step = find_step(&clippy, name);
+        for key in ["if", "continue-on-error"] {
+            assert!(
+                step.get(key).is_none(),
+                "`{name}` in `clippy-windows` must carry no `{key}`: it would drop the gate silently"
+            );
+        }
+    }
+
+    // 10. The purge: after the restore, before the first compile, ungated.
+    let purge = find_step(&clippy, PURGE);
+    assert!(
+        command_lines(purge, PURGE).contains("scripts/ci/purge-stale-bundled-postgres.mjs")
+            && purge.get("if").is_none(),
+        "`{PURGE}` must run its script in `clippy-windows`, with no `if`"
+    );
+    assert!(
+        cache_at < position(&clippy, PURGE) && position(&clippy, PURGE) < position(&clippy, CLIPPY),
+        "`{PURGE}` must run after the `test` cache restore and before `{CLIPPY}`"
     );
 }
