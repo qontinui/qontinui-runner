@@ -172,6 +172,11 @@ pub struct LoopResult {
     /// finalizer skip it.
     #[serde(default)]
     pub no_verification_steps: bool,
+    /// Why the loop stopped for cost (`CompletionReason::CostLimitReached`), or
+    /// `None`. A cost stop comes before the fix is re-verified, so it refutes
+    /// nothing: the compensation rollback and the worktree finalizer skip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_stop_reason: Option<String>,
     /// All unique file paths modified across all iterations (from resource tracker).
     #[serde(default)]
     pub files_modified: Vec<String>,
@@ -218,6 +223,11 @@ impl LoopResult {
             format!(
                 "NOTHING VERIFIED after {} iteration(s) - no required verification step ran, so the result is unknown, not passed",
                 self.iterations_run
+            )
+        } else if let Some(reason) = &self.cost_stop_reason {
+            format!(
+                "STOPPED FOR COST after {} iteration(s) - {}",
+                self.iterations_run, reason
             )
         } else if self.unfixable_errors {
             format!(
@@ -896,6 +906,13 @@ pub enum AgenticOutcome {
         input_tokens: Option<u64>,
         /// Output tokens generated (available for API providers only).
         output_tokens: Option<u64>,
+        /// Prompt-cache write tokens, when the provider reported them.
+        cache_creation_tokens: Option<u64>,
+        /// Prompt-cache read tokens, when the provider reported them.
+        cache_read_tokens: Option<u64>,
+        /// Cost the provider itself reported (Claude CLI `total_cost_usd`).
+        /// `None` = not reported; the recorder estimates instead.
+        reported_cost_usd: Option<f64>,
         /// Blueprint telemetry (Phase 4): de-duplicated tool names used.
         tools_used: Vec<String>,
         /// Blueprint telemetry (Phase 4): tool names rejected by a FailNode policy.
@@ -910,6 +927,13 @@ pub enum AgenticOutcome {
         input_tokens: Option<u64>,
         /// Output tokens generated (available for API providers only).
         output_tokens: Option<u64>,
+        /// Prompt-cache write tokens, when the provider reported them.
+        cache_creation_tokens: Option<u64>,
+        /// Prompt-cache read tokens, when the provider reported them.
+        cache_read_tokens: Option<u64>,
+        /// Cost the provider itself reported (Claude CLI `total_cost_usd`).
+        /// `None` = not reported; the recorder estimates instead.
+        reported_cost_usd: Option<f64>,
         /// Blueprint telemetry (Phase 4): de-duplicated tool names used.
         tools_used: Vec<String>,
         /// Blueprint telemetry (Phase 4): tool names rejected by a FailNode policy.
@@ -1471,6 +1495,7 @@ mod no_verification_steps_tests {
             total_cost_usd: None,
             fix_attempts_exhausted: false,
             no_verification_steps: true,
+            cost_stop_reason: None,
             files_modified: Vec::new(),
             fix_attempts: 0,
             ci_auto_resumes: 0,
