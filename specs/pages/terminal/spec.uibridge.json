@@ -1,5 +1,5 @@
 {
-  "description": "Terminal page -- an integrated multi-page, multi-tab PTY terminal with workflow generation, session transcript browsing, terminal output analysis, findings tracking, and concurrent session file conflict detection. Users can create multiple terminal pages (e.g., Development, Testing, Monitoring), each with its own independent zone layout, terminals, and saved configurations. Within each page, users execute shell commands in multiple concurrent terminal sessions organized in configurable zone layouts. The terminal supports session persistence across restarts (Claude Code session IDs are saved and auto-resumed), zone profiles that capture session assignments, shell integration for structured command history, keyboard shortcuts for efficient tab management, and an advisory file registry that auto-detects file conflicts across sessions, and plan implementation workflow execution from both the UI (Implement/Verify buttons) and CLI (run-plan-implementation.ts script).\n\n# TerminalPage\n\n## Asserting on terminal cell content (Claude Code, vim, htop, etc.)\n\nDOM-search assertions in this spec (`assertionType: \"exists\"` with a\n`textContent` criterion) **only see the runner's own UI chrome** — tab\nbars, buttons, status indicators. They do **not** see what a TUI app\ndraws inside an xterm pane, because xterm.js renders to a canvas /\nWebGL surface that's not in the DOM.\n\nTo assert on terminal cell content, query the server-side cell grid:\n\n| Use case | Endpoint |\n|---|---|\n| Is text \"Welcome\" visible in any terminal? | `GET /ui-bridge/sdk/terminal/search?q=Welcome` |\n| Is text \"Welcome\" in this specific session? | `GET /ui-bridge/sdk/terminal/search?q=Welcome&session_id=<id>` |\n| Get the rendered text rows of a session | `GET /ui-bridge/sdk/terminal/sessions/<id>/buffer` |\n| Get full cell-level grid (fg/bg/attrs/cursor) | `GET /ui-bridge/sdk/terminal/sessions/<id>/grid` |\n| Compact text view for verifier prompts | `GET /ui-bridge/sdk/terminal/sessions/<id>/text` |\n| Diff two sessions row-by-row | `GET /ui-bridge/sdk/terminal/sessions/<a>/diff/<b>` |\n\nFull reference + worked examples:\n[`src/components/terminal/GRID_TESTING.md`](../../../src/components/terminal/GRID_TESTING.md).\nEnd-to-end smoke at `scripts/test-grid-endpoints.sh`.\n\nThe assertions in `spec.uibridge.json` below cover the runner UI\nshell. Cell content lives on the HTTP side because the spec runner's\nDOM-search primitive can't reach it.\n\n## Spec maintenance\n\n- Removed spec state `term-plan-cli-script` (2026-06-02): it asserted on plan-CLI *script output*, not page elements — a category error for a UI-Bridge page spec. The behavior it nominally covered is exercised by the Rust integration test `src-tauri/src/flywheel_e2e_tests.rs`.\n\n## tmux work mode (plan `2026-10-11-runner-terminal-tmux-work-mode`)\n\nStates `tmux-one-session-on-screen` and `tmux-session-manager-navigator`,\ntransitions `enter-tmux-work-mode`, `tmux-swap-session` and\n`exit-tmux-work-mode`.\n\n- **Read the mode from the component, not the DOM.** `POST\n  /ui-bridge/control/component/terminal-page/action/get-terminal-work-mode`\n  returns `{mode, shownTabId, sidebarOpen}`; `set-terminal-work-mode` takes\n  `{mode?: \"grid\" | \"tmux\"}` (omit to toggle). `get-zone-view-state` reads\n  `layoutId: \"single\"` in tmux mode.\n- **\"Exactly one pane visible\"** is observable per tab: only the shown tab's\n  `terminal-input-<tabId>` and `terminal.close-session-<tabId>` have a\n  non-zero rect, and there is no `terminal-zone-header-1`. The most recently\n  shown off-screen panes stay mounted — up to `TMUX_WARM_TAB_LIMIT` (8, the\n  WebGL context cap) besides the shown one; their `terminal-input-<tabId>` is\n  registered with a 0×0 rect, so `registeredAt` is unchanged across a swap\n  between them. A colder session has no `terminal-input-<tabId>` at all until\n  it is shown, when it mounts and replays its scrollback ring.\n- **Maximize is refused in tmux mode.** `maximize-zone` and\n  `toggle-maximize-zone` fail with an error naming the mode rather than\n  reporting `changed: true` for a view tmux already is.\n- **A session manager row closes its session** through\n  `terminal.session-card-close-<sessionId>` (a row with a live tab in this\n  window only) — the way to close an off-screen session without showing it.\n- **Output continuity** is checked by comparing the revealed pane's xterm\n  buffer (`getScrollback` custom action on `terminal-input-<tabId>`) with the\n  server grid (`GET /ui-bridge/sdk/terminal/sessions/<id>/text`), not by a\n  DOM text search.\n- **`GET /ui-bridge/control/snapshot` can time out in this state.** tmux\n  mode opens the session manager, and with a large transcript corpus its\n  Live view registers thousands of elements; measured 2026-10-11 on a temp\n  runner, the snapshot exceeded its 10 s budget (5,596 registered elements)\n  while `POST /ui-bridge/control/find` answered in ~2.4 s and\n  `GET /ui-bridge/control/element/<id>` in < 100 ms. Use those two.\n\n## Session organization (plan `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`)\n\nStates `session-org-*` cover the Session Manager's group lens, group\nheaders (expanded / collapsed), Suggest groups, the query box and chips,\nthe Unknown tail, the search palette, the bulk bar, the Ready-to-close\nbanner, the close and force-close confirmations, Recently closed, the hover\ncard, the unseen dot and rail mode. Every transition carries its declared\n`effect` in the IR (`state-machine.derived.json`); the bundled projection\ndrops `effect` by design (`projectIRToBundledPage`), so read the class from\nthe IR, from this table, or off the element's own `data-effect`.\n\n- **Ids and effects have one source**: `SESSION_ORG_CONTROLS`\n  (`src/components/terminal/sessionOrgControls.ts`) and\n  `SESSION_QUERY_CONTROLS` (`sessionQueryChips.ts`). Every control renders\n  `data-ui-bridge-id` and `data-effect`. Per-row / per-group controls append\n  the id: `terminal.session-org.group-header-<groupId>`,\n  `…group-collapse-<groupId>`, `…group-menu.close-group-<groupId>`,\n  `…rail-item-<sessionId>`, `…unseen-dot-<sessionId>`,\n  `…recently-closed.resume-<sessionKey>`, `…query-chip-<chipKey>`.\n- **Destructive** (an autonomous walk must not fire them): `close`\n  (row menu `session-menu.close`, component `session-org` `close`),\n  `close-group` (`group-menu.close-group`, `session-org` `close-group`),\n  `close-confirm`, `force-close-confirm`, `bulk.close`,\n  `ready-to-close.review`. Close always goes through the confirmation and\n  `graceful_exit`, never a kill (D7).\n- **Write** (reversible org state, or starts a process): every group-menu\n  item but Close group, every session-menu item but Close, the bulk bar's\n  Finish / Add to group / New group / Pin / Unpin / Mute / Snooze / Move to\n  page / Resume, `recently-closed.resume`, group collapse, `query-save-view`,\n  `query-delete-view`, and the component actions `session-org`\n  create/rename/recolor/move/ungroup/delete-group, set-group-collapsed,\n  add-to/remove-from-group, set-pinned, set-muted, snooze, move-to-page;\n  `session-group-suggestions` accept-suggestion / dismiss-suggestion /\n  accept-all; `session-search-palette` activate.\n- **Read**: chips, query input / clear, pickers, saved-view apply, the\n  palette's search / close, Suggest groups (preview only), the rail toggle,\n  the resize handle, the hover card, the unseen dot, bulk Clear, close\n  Cancel, Force close (arms the second confirmation only), the Include and\n  per-session ticks.\n- **Drive org changes through `session-org`, not a drag.** Drag-and-drop\n  is the operator's path; `POST\n  /ui-bridge/control/component/session-org/action/<action>` (or the runner's\n  `GET`/`POST /terminal/session-org`) is the deterministic one, and\n  `list-groups` reads the store back.\n- **Status words are two attributes, not one**: every row carries\n  `data-session-location` and `data-session-activity`; `data-session-unseen`\n  is `true` / `false` / `unknown` / `untracked`. A query row whose facts are\n  unread is listed under the Unknown tail (`data-unknown-reason`), never\n  counted as a non-match.\n- **Hover card and unseen dot have no runnable jsdom test** on a box without\n  `jsdom`; the Phase 8 temp-runner UI Bridge run is their live check.\n- **What the UI Bridge can and cannot drive here** (measured on the Phase 8\n  temp-runner run, 2026-10-14):\n  - Context menus: `rightClick` on a row, and on a group header (which\n    declares `GROUP_HEADER_ACTIONS`), opens the row / group menu. Builds\n    before qontinui-runner `0c8290a10` refused every right-click on the control\n    route. A menu closes when an item is chosen; a bridge `click` elsewhere\n    does not dismiss it (it listens for `mousedown`).\n  - Drag-and-drop is not advertised on rows or headers, so the `drag` action\n    is refused — move sessions with `session-org` `add-to-group` /\n    `move-group`.\n  - Typing into `terminal.session-org.query-input` with `type` / `clear`\n    edits the query (the box keeps its own draft, `sessionQueryDraft.ts`;\n    before that, React restored the old text and the driver's second\n    `onChange` wrote it back). `session-query` `set-query` remains the\n    deterministic door.\n  - The close dialog's buttons are re-registered per phase; after a close the\n    result list's **Done** is `terminal.session-org.close-cancel`.\n  - Recently closed lives in the **Previous** view, not the Live one.\n  - Status of a fixture: an idle `claude` stand-in must draw the `❯` prompt on\n    its cursor row, or `graceful_exit` refuses it (\"not at an empty prompt\")\n    and nothing is closed — by design, never a kill.",
+  "description": "Terminal page -- an integrated multi-page, multi-tab PTY terminal with workflow generation, session transcript browsing, terminal output analysis, findings tracking, and concurrent session file conflict detection. Users can create multiple terminal pages (e.g., Development, Testing, Monitoring), each with its own independent zone layout, terminals, and saved configurations. Within each page, users execute shell commands in multiple concurrent terminal sessions organized in configurable zone layouts. The terminal supports session persistence across restarts (Claude Code session IDs are saved and auto-resumed), zone profiles that capture session assignments, shell integration for structured command history, keyboard shortcuts for efficient tab management, and an advisory file registry that auto-detects file conflicts across sessions, and plan implementation workflow execution from both the UI (Implement/Verify buttons) and CLI (run-plan-implementation.ts script).\n\n# TerminalPage\n\n## Asserting on terminal cell content (Claude Code, vim, htop, etc.)\n\nDOM-search assertions in this spec (`assertionType: \"exists\"` with a\n`textContent` criterion) **only see the runner's own UI chrome** — tab\nbars, buttons, status indicators. They do **not** see what a TUI app\ndraws inside an xterm pane, because xterm.js renders to a canvas /\nWebGL surface that's not in the DOM.\n\nTo assert on terminal cell content, query the server-side cell grid:\n\n| Use case | Endpoint |\n|---|---|\n| Is text \"Welcome\" visible in any terminal? | `GET /ui-bridge/sdk/terminal/search?q=Welcome` |\n| Is text \"Welcome\" in this specific session? | `GET /ui-bridge/sdk/terminal/search?q=Welcome&session_id=<id>` |\n| Get the rendered text rows of a session | `GET /ui-bridge/sdk/terminal/sessions/<id>/buffer` |\n| Get full cell-level grid (fg/bg/attrs/cursor) | `GET /ui-bridge/sdk/terminal/sessions/<id>/grid` |\n| Compact text view for verifier prompts | `GET /ui-bridge/sdk/terminal/sessions/<id>/text` |\n| Diff two sessions row-by-row | `GET /ui-bridge/sdk/terminal/sessions/<a>/diff/<b>` |\n\nFull reference + worked examples:\n[`src/components/terminal/GRID_TESTING.md`](../../../src/components/terminal/GRID_TESTING.md).\nEnd-to-end smoke at `scripts/test-grid-endpoints.sh`.\n\nThe assertions in `spec.uibridge.json` below cover the runner UI\nshell. Cell content lives on the HTTP side because the spec runner's\nDOM-search primitive can't reach it.\n\n## Spec maintenance\n\n- Removed spec state `term-plan-cli-script` (2026-06-02): it asserted on plan-CLI *script output*, not page elements — a category error for a UI-Bridge page spec. The behavior it nominally covered is exercised by the Rust integration test `src-tauri/src/flywheel_e2e_tests.rs`.\n\n## tmux work mode (plan `2026-10-11-runner-terminal-tmux-work-mode`)\n\nStates `tmux-one-session-on-screen` and `tmux-session-manager-navigator`,\ntransitions `enter-tmux-work-mode`, `tmux-swap-session` and\n`exit-tmux-work-mode`.\n\n- **Read the mode from the component, not the DOM.** `POST\n  /ui-bridge/control/component/terminal-page/action/get-terminal-work-mode`\n  returns `{mode, shownTabId, sidebarOpen}`; `set-terminal-work-mode` takes\n  `{mode?: \"grid\" | \"tmux\"}` (omit to toggle). `get-zone-view-state` reads\n  `layoutId: \"single\"` in tmux mode.\n- **\"Exactly one pane visible\"** is observable per tab: only the shown tab's\n  `terminal-input-<tabId>` and `terminal.close-session-<tabId>` have a\n  non-zero rect, and there is no `terminal-zone-header-1`. The most recently\n  shown off-screen panes stay mounted — up to `TMUX_WARM_TAB_LIMIT` (8, the\n  WebGL context cap) besides the shown one; their `terminal-input-<tabId>` is\n  registered with a 0×0 rect, so `registeredAt` is unchanged across a swap\n  between them. A colder session has no `terminal-input-<tabId>` at all until\n  it is shown, when it mounts and replays its scrollback ring.\n- **Maximize is refused in tmux mode.** `maximize-zone` and\n  `toggle-maximize-zone` fail with an error naming the mode rather than\n  reporting `changed: true` for a view tmux already is.\n- **A session manager row closes its session** through\n  `terminal.session-card-close-<sessionId>` (a row with a live tab in this\n  window only) — the way to close an off-screen session without showing it.\n- **Output continuity** is checked by comparing the revealed pane's xterm\n  buffer (`getScrollback` custom action on `terminal-input-<tabId>`) with the\n  server grid (`GET /ui-bridge/sdk/terminal/sessions/<id>/text`), not by a\n  DOM text search.\n- **`GET /ui-bridge/control/snapshot` can time out in this state.** tmux\n  mode opens the session manager, and with a large transcript corpus its\n  Live view registers thousands of elements; measured 2026-10-11 on a temp\n  runner, the snapshot exceeded its 10 s budget (5,596 registered elements)\n  while `POST /ui-bridge/control/find` answered in ~2.4 s and\n  `GET /ui-bridge/control/element/<id>` in < 100 ms. Use those two.\n\n## Session organization (plan `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`)\n\nStates `session-org-*` cover the Session Manager's group lens, group\nheaders (expanded / collapsed), Suggest groups, the query box and chips,\nthe Unknown tail, the search palette, the bulk bar, the finished sessions\nthat are still open (the panel's line, the line above the terminals and the\nlist both of them open), the close and force-close confirmations, Recently\nclosed, the hover card, the unseen dot and rail mode. Every transition\ncarries its declared `effect` in the IR (`state-machine.derived.json`); the\nbundled projection drops `effect` by design (`projectIRToBundledPage`), so\nread the class from the IR, from this table, or off the element's own\n`data-effect`.\n\n- **Ids and effects have one source**: `SESSION_ORG_CONTROLS`\n  (`src/components/terminal/sessionOrgControls.ts`) and\n  `SESSION_QUERY_CONTROLS` (`sessionQueryChips.ts`). Every control renders\n  `data-ui-bridge-id` and `data-effect`. Per-row / per-group controls append\n  the id: `terminal.session-org.group-header-<groupId>`,\n  `…group-collapse-<groupId>`, `…group-menu.close-group-<groupId>`,\n  `…rail-item-<sessionId>`, `…unseen-dot-<sessionId>`,\n  `…recently-closed.resume-<sessionKey>`, `…query-chip-<chipKey>`,\n  `…finished-open.close-anyway-<terminalId>`.\n- **Destructive** (an autonomous walk must not fire them): `close`\n  (row menu `session-menu.close`, component `session-org` `close`),\n  `close-group` (`group-menu.close-group`, `session-org` `close-group`),\n  `close-confirm`, `force-close-confirm`, `bulk.close`,\n  `finished-open.close`, `finished-open.close-confirm`. Close always goes\n  through the confirmation and `graceful_exit`, never a kill (D7); only a\n  finished session that nothing holds is closed without one, and the runner\n  judges it again first (`POST /terminals/{id}/graceful-exit`).\n- **Write** (reversible org state, or starts a process): every group-menu\n  item but Close group, every session-menu item but Close, the bulk bar's\n  Finish / Add to group / New group / Pin / Unpin / Mute / Snooze / Move to\n  page / Resume, `recently-closed.resume`, `pile-line.put-away`, group\n  collapse, `query-save-view`, `query-delete-view`, and the component actions\n  `session-org` create/rename/recolor/move/ungroup/delete-group,\n  set-group-collapsed, add-to/remove-from-group, set-pinned, set-muted, snooze,\n  move-to-page;\n  `session-group-suggestions` accept-suggestion / dismiss-suggestion /\n  accept-all; `session-search-palette` activate.\n- **Read**: chips, query input / clear, pickers, saved-view apply, the\n  palette's search / close, Suggest groups (preview only), the rail toggle,\n  the resize handle, the hover card, the unseen dot, bulk Clear, close\n  Cancel, Force close (arms the second confirmation only), the Include and\n  per-session ticks, `recently-closed.more` / `.message`, both Show them, and\n  `finished-open.close-anyway` (it only asks).\n- **Drive org changes through `session-org`, not a drag.** Drag-and-drop\n  is the operator's path; `POST\n  /ui-bridge/control/component/session-org/action/<action>` (or the runner's\n  `GET`/`POST /terminal/session-org`) is the deterministic one, and\n  `list-groups` reads the store back.\n- **Status words are two attributes, not one**: every row carries\n  `data-session-location` and `data-session-activity`; `data-session-unseen`\n  is `true` / `false` / `unknown` / `untracked`. A query row whose facts are\n  unread is listed under the Unknown tail (`data-unknown-reason`), never\n  counted as a non-match.\n- **Hover card and unseen dot have no runnable jsdom test** on a box without\n  `jsdom`; the Phase 8 temp-runner UI Bridge run is their live check.\n- **What the UI Bridge can and cannot drive here** (measured on the Phase 8\n  temp-runner run, 2026-10-14):\n  - Context menus: `rightClick` on a row, and on a group header (which\n    declares `GROUP_HEADER_ACTIONS`), opens the row / group menu. Builds\n    before qontinui-runner `0c8290a10` refused every right-click on the control\n    route. A menu closes when an item is chosen; a bridge `click` elsewhere\n    does not dismiss it (it listens for `mousedown`).\n  - Drag-and-drop is not advertised on rows or headers, so the `drag` action\n    is refused — move sessions with `session-org` `add-to-group` /\n    `move-group`.\n  - Typing into `terminal.session-org.query-input` with `type` / `clear`\n    edits the query (the box keeps its own draft, `sessionQueryDraft.ts`;\n    before that, React restored the old text and the driver's second\n    `onChange` wrote it back). `session-query` `set-query` remains the\n    deterministic door.\n  - The close dialog's buttons are re-registered per phase; after a close the\n    result list's **Done** is `terminal.session-org.close-cancel`.\n  - Recently closed lives in the **Previous** view, not the Live one.\n  - Status of a fixture: an idle `claude` stand-in must draw the `❯` prompt on\n    its cursor row, or `graceful_exit` refuses it (\"not at an empty prompt\")\n    and nothing is closed — by design, never a kill.",
   "groups": [
     {
       "assertions": [
@@ -1397,7 +1397,7 @@
         }
       ],
       "category": "element-presence",
-      "description": "The query box (D5 grammar: is:, where:, repo:, plan:, group:, title:, text:\"…\", idle>30m, OR, -negation) with one-click chips that toggle a token (Needs you, Working, Idle, No output, Finished, Ready to close, Outside runner, Pinned) and show matched / unknown counts (`data-count`, `data-unknown-count`, `aria-pressed`). The bar's `data-query` and `data-query-ok` mirror the parse. Component `session-query`: get-query / set-query / clear-query / toggle-chip (read), save-view / delete-view (write). Conditional state: the Session Manager is open on its Live view.",
+      "description": "The query box (D5 grammar: is:, where:, repo:, plan:, group:, title:, text:\"…\", idle>30m, OR, -negation) with one-click chips that toggle a token (Needs you, Working, Idle, No output, Finished, Can close, Outside runner, Pinned) and show matched / unknown counts (`data-count`, `data-unknown-count`, `aria-pressed`). The bar's `data-query` and `data-query-ok` mirror the parse. Component `session-query`: get-query / set-query / clear-query / toggle-chip (read), save-view / delete-view (write). Conditional state: the Session Manager is open on its Live view.",
       "id": "session-org-query-bar",
       "metadata": {
         "conditionalOn": "the Session Manager is open on its Live view"
@@ -1531,45 +1531,154 @@
         {
           "assertionType": "exists",
           "category": "element-presence",
-          "description": "The Ready to close banner is shown.",
+          "description": "The line about finished sessions is shown.",
           "enabled": true,
-          "id": "session-org-ready-to-close-elem-0",
+          "id": "session-org-finished-open-elem-0",
           "reviewed": false,
           "severity": "critical",
           "source": "ai-generated",
           "target": {
             "criteria": {
-              "id": "terminal.session-org.ready-to-close"
+              "id": "terminal.session-org.finished-open"
             },
-            "label": "Ready to close banner",
+            "label": "Finished sessions still open",
             "type": "search"
           }
         },
         {
           "assertionType": "exists",
           "category": "element-presence",
-          "description": "Review is offered.",
+          "description": "Show them is offered.",
           "enabled": true,
-          "id": "session-org-ready-to-close-elem-1",
+          "id": "session-org-finished-open-elem-1",
           "reviewed": false,
           "severity": "critical",
           "source": "ai-generated",
           "target": {
             "criteria": {
-              "id": "terminal.session-org.ready-to-close.review"
+              "id": "terminal.session-org.finished-open.show"
             },
-            "label": "Ready to close review",
+            "label": "Show them",
             "type": "search"
           }
         }
       ],
       "category": "element-presence",
-      "description": "When sessions are finished (closable), a banner (`data-ready-count`) offers Review, which opens the close confirmation listing each with why it is finished. Conditional state: at least one live session is finished.",
-      "id": "session-org-ready-to-close",
+      "description": "One line above the session list says how many finished sessions still have their tab open and how many of them need a person (`data-tone` = `asks` / `held` / `quiet`). A session that closes by itself is nobody's task, so the line about it is quiet. The runner alone decides what holds a tab (`GET /sessions/closing`); a list that could not be read is said as such, without Show them. Conditional state: a finished session is still open on this computer, or the list of them could not be read.",
+      "id": "session-org-finished-open",
       "metadata": {
-        "conditionalOn": "at least one live session is finished"
+        "conditionalOn": "a finished session is still open on this computer, or the list of them could not be read"
       },
-      "name": "Ready to Close Banner",
+      "name": "Finished Sessions Still Open (Panel Line)",
+      "source": "ai-generated"
+    },
+    {
+      "assertions": [
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "The list is shown.",
+          "enabled": true,
+          "id": "session-org-finished-open-list-elem-0",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "id": "terminal.session-org.finished-open.list"
+            },
+            "label": "List of finished sessions",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "The list can be closed.",
+          "enabled": true,
+          "id": "session-org-finished-open-list-elem-1",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "id": "terminal.session-org.finished-open.done"
+            },
+            "label": "Close the list",
+            "type": "search"
+          }
+        }
+      ],
+      "category": "element-presence",
+      "description": "A dialog with one line for each finished session whose tab is still open: what holds it, since when, who ends that, and when it closes by itself. A line carries `data-decision` (the runner's `wait`, `list` or `close`) and, after an order to close it, `data-order` (`closing`, `closed`, `gone`, `not_closed` or `unknown`); only the runner's own word is shown as closed. Close (`terminal.session-org.finished-open.close-<terminalId>`, destructive) is there when nothing holds the tab. Close anyway (`….close-anyway-<terminalId>`, read) only names what would end with the tab; Close the tab (`….close-confirm-<terminalId>`, destructive) then sends it. Conditional state: Show them was pressed in the panel or in the line above the terminals.",
+      "id": "session-org-finished-open-list",
+      "metadata": {
+        "conditionalOn": "Show them was pressed in the panel or in the line above the terminals"
+      },
+      "name": "Finished Sessions Still Open (List)",
+      "source": "ai-generated"
+    },
+    {
+      "assertions": [
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "The line is shown.",
+          "enabled": true,
+          "id": "session-org-pile-line-elem-0",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "id": "terminal.session-org.pile-line"
+            },
+            "label": "Old finished sessions",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Show them is offered.",
+          "enabled": true,
+          "id": "session-org-pile-line-elem-1",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "id": "terminal.session-org.pile-line.show"
+            },
+            "label": "Show them",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "The line can be put away until the next day.",
+          "enabled": true,
+          "id": "session-org-pile-line-elem-2",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "id": "terminal.session-org.pile-line.put-away"
+            },
+            "label": "Put the line away",
+            "type": "search"
+          }
+        }
+      ],
+      "category": "element-presence",
+      "description": "One line above the terminals while more than five sessions that finished over a day ago are still open on this computer or on another one of the user, or closing has been paused there for more than a day. It names the worst computer (`data-computer` = `here` or the device id), how many, what holds most of them and what ends that. Nothing is shown about what could not be read. Conditional state: such a computer exists and its line was not put away today.",
+      "id": "session-org-pile-line",
+      "metadata": {
+        "conditionalOn": "such a computer exists and its line was not put away today"
+      },
+      "name": "Old Finished Sessions (Line Above the Terminals)",
       "source": "ai-generated"
     },
     {
@@ -1627,7 +1736,7 @@
         }
       ],
       "category": "element-presence",
-      "description": "Every close path (row, group, bulk, Ready to close) goes through one confirmation that names each session, with a per-session Include tick; Close re-checks each item before acting and ends sessions through graceful_exit, never a kill. A session that is working requires Force close plus its second tick (D7). Conditional state: a close was requested.",
+      "description": "Every close path (row, group, bulk) goes through one confirmation that names each session, with a per-session Include tick; Close re-checks each item before acting and ends sessions through graceful_exit, never a kill. A session that is working requires Force close plus its second tick (D7). Conditional state: a close was requested.",
       "id": "session-org-close-dialog",
       "metadata": {
         "conditionalOn": "a close was requested"
@@ -1685,7 +1794,7 @@
         }
       ],
       "category": "element-presence",
-      "description": "Closed sessions are listed under Recently closed (`data-shown-count`, `data-total-count`) with Resume (`terminal.session-org.recently-closed.resume-<sessionKey>`, write), whose outcome is read back (`data-reopen-state`). Conditional state: a session was closed from this runner.",
+      "description": "The sessions closed in the last 14 days are listed under Recently closed, newest first, a few at first and more on demand (`….recently-closed.more`; `data-shown-count`, `data-total-count`). Each says what closed it and its last message (`….recently-closed.message-<sessionKey>` shows a long one whole), with Resume (`terminal.session-org.recently-closed.resume-<sessionKey>`, write), whose outcome is read back (`data-reopen-state`). Conditional state: a session was closed from this runner.",
       "id": "session-org-recently-closed",
       "metadata": {
         "conditionalOn": "a session was closed from this runner"
@@ -2657,7 +2766,7 @@
         ]
       },
       {
-        "description": "The query box (D5 grammar: is:, where:, repo:, plan:, group:, title:, text:\"…\", idle>30m, OR, -negation) with one-click chips that toggle a token (Needs you, Working, Idle, No output, Finished, Ready to close, Outside runner, Pinned) and show matched / unknown counts (`data-count`, `data-unknown-count`, `aria-pressed`). The bar's `data-query` and `data-query-ok` mirror the parse. Component `session-query`: get-query / set-query / clear-query / toggle-chip (read), save-view / delete-view (write). Conditional state: the Session Manager is open on its Live view.",
+        "description": "The query box (D5 grammar: is:, where:, repo:, plan:, group:, title:, text:\"…\", idle>30m, OR, -negation) with one-click chips that toggle a token (Needs you, Working, Idle, No output, Finished, Can close, Outside runner, Pinned) and show matched / unknown counts (`data-count`, `data-unknown-count`, `aria-pressed`). The bar's `data-query` and `data-query-ok` mirror the parse. Component `session-query`: get-query / set-query / clear-query / toggle-chip (read), save-view / delete-view (write). Conditional state: the Session Manager is open on its Live view.",
         "elements": [
           {
             "id": "terminal.session-org.query-bar"
@@ -2913,31 +3022,31 @@
         ]
       },
       {
-        "description": "When sessions are finished (closable), a banner (`data-ready-count`) offers Review, which opens the close confirmation listing each with why it is finished. Conditional state: at least one live session is finished.",
+        "description": "One line above the session list says how many finished sessions still have their tab open and how many of them need a person (`data-tone` = `asks` / `held` / `quiet`). A session that closes by itself is nobody's task, so the line about it is quiet. The runner alone decides what holds a tab (`GET /sessions/closing`); a list that could not be read is said as such, without Show them. Conditional state: a finished session is still open on this computer, or the list of them could not be read.",
         "elements": [
           {
-            "id": "terminal.session-org.ready-to-close"
+            "id": "terminal.session-org.finished-open"
           },
           {
-            "id": "terminal.session-org.ready-to-close.review"
+            "id": "terminal.session-org.finished-open.show"
           }
         ],
-        "id": "session-org-ready-to-close",
+        "id": "session-org-finished-open",
         "isInitial": false,
-        "name": "Ready to Close Banner",
+        "name": "Finished Sessions Still Open (Panel Line)",
         "transitions": [
           {
             "activateStates": [
-              "session-org-close-dialog"
+              "session-org-finished-open-list"
             ],
             "deactivateStates": [],
-            "id": "session-org-ready-to-close-review",
-            "name": "Review ready-to-close sessions",
+            "id": "session-org-finished-open-show",
+            "name": "Show the finished sessions that are still open",
             "process": [
               {
                 "action": "click",
                 "target": {
-                  "id": "terminal.session-org.ready-to-close.review"
+                  "id": "terminal.session-org.finished-open.show"
                 },
                 "waitAfter": {
                   "timeout": 2000,
@@ -2950,7 +3059,105 @@
         ]
       },
       {
-        "description": "Every close path (row, group, bulk, Ready to close) goes through one confirmation that names each session, with a per-session Include tick; Close re-checks each item before acting and ends sessions through graceful_exit, never a kill. A session that is working requires Force close plus its second tick (D7). Conditional state: a close was requested.",
+        "description": "A dialog with one line for each finished session whose tab is still open: what holds it, since when, who ends that, and when it closes by itself. A line carries `data-decision` (the runner's `wait`, `list` or `close`) and, after an order to close it, `data-order` (`closing`, `closed`, `gone`, `not_closed` or `unknown`); only the runner's own word is shown as closed. Close (`terminal.session-org.finished-open.close-<terminalId>`, destructive) is there when nothing holds the tab. Close anyway (`….close-anyway-<terminalId>`, read) only names what would end with the tab; Close the tab (`….close-confirm-<terminalId>`, destructive) then sends it. Conditional state: Show them was pressed in the panel or in the line above the terminals.",
+        "elements": [
+          {
+            "id": "terminal.session-org.finished-open.list"
+          },
+          {
+            "id": "terminal.session-org.finished-open.done"
+          }
+        ],
+        "id": "session-org-finished-open-list",
+        "isInitial": false,
+        "name": "Finished Sessions Still Open (List)",
+        "transitions": [
+          {
+            "activateStates": [],
+            "deactivateStates": [
+              "session-org-finished-open-list"
+            ],
+            "id": "session-org-finished-open-done",
+            "name": "Close the list of finished sessions",
+            "process": [
+              {
+                "action": "click",
+                "target": {
+                  "id": "terminal.session-org.finished-open.done"
+                },
+                "waitAfter": {
+                  "timeout": 2000,
+                  "type": "idle"
+                }
+              }
+            ],
+            "staysVisible": false
+          }
+        ]
+      },
+      {
+        "description": "One line above the terminals while more than five sessions that finished over a day ago are still open on this computer or on another one of the user, or closing has been paused there for more than a day. It names the worst computer (`data-computer` = `here` or the device id), how many, what holds most of them and what ends that. Nothing is shown about what could not be read. Conditional state: such a computer exists and its line was not put away today.",
+        "elements": [
+          {
+            "id": "terminal.session-org.pile-line"
+          },
+          {
+            "id": "terminal.session-org.pile-line.show"
+          },
+          {
+            "id": "terminal.session-org.pile-line.put-away"
+          }
+        ],
+        "id": "session-org-pile-line",
+        "isInitial": false,
+        "name": "Old Finished Sessions (Line Above the Terminals)",
+        "transitions": [
+          {
+            "activateStates": [
+              "session-org-finished-open-list"
+            ],
+            "deactivateStates": [],
+            "id": "session-org-pile-line-show",
+            "name": "Show the old finished sessions",
+            "process": [
+              {
+                "action": "click",
+                "target": {
+                  "id": "terminal.session-org.pile-line.show"
+                },
+                "waitAfter": {
+                  "timeout": 2000,
+                  "type": "idle"
+                }
+              }
+            ],
+            "staysVisible": true
+          },
+          {
+            "activateStates": [],
+            "deactivateStates": [
+              "session-org-pile-line"
+            ],
+            "id": "session-org-pile-line-put-away",
+            "name": "Put the line away",
+            "process": [
+              {
+                "action": "click",
+                "target": {
+                  "id": "terminal.session-org.pile-line.put-away"
+                },
+                "waitAfter": {
+                  "timeout": 2000,
+                  "type": "idle"
+                }
+              }
+            ],
+            "staysVisible": false
+          }
+        ]
+      },
+      {
+        "description": "Every close path (row, group, bulk) goes through one confirmation that names each session, with a per-session Include tick; Close re-checks each item before acting and ends sessions through graceful_exit, never a kill. A session that is working requires Force close plus its second tick (D7). Conditional state: a close was requested.",
         "elements": [
           {
             "id": "terminal.session-org.close-dialog"
@@ -3071,7 +3278,7 @@
         ]
       },
       {
-        "description": "Closed sessions are listed under Recently closed (`data-shown-count`, `data-total-count`) with Resume (`terminal.session-org.recently-closed.resume-<sessionKey>`, write), whose outcome is read back (`data-reopen-state`). Conditional state: a session was closed from this runner.",
+        "description": "The sessions closed in the last 14 days are listed under Recently closed, newest first, a few at first and more on demand (`….recently-closed.more`; `data-shown-count`, `data-total-count`). Each says what closed it and its last message (`….recently-closed.message-<sessionKey>` shows a long one whole), with Resume (`terminal.session-org.recently-closed.resume-<sessionKey>`, write), whose outcome is read back (`data-reopen-state`). Conditional state: a session was closed from this runner.",
         "elements": [
           {
             "id": "terminal.session-org.recently-closed"

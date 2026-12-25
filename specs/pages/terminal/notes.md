@@ -71,12 +71,14 @@ transitions `enter-tmux-work-mode`, `tmux-swap-session` and
 
 States `session-org-*` cover the Session Manager's group lens, group
 headers (expanded / collapsed), Suggest groups, the query box and chips,
-the Unknown tail, the search palette, the bulk bar, the Ready-to-close
-banner, the close and force-close confirmations, Recently closed, the hover
-card, the unseen dot and rail mode. Every transition carries its declared
-`effect` in the IR (`state-machine.derived.json`); the bundled projection
-drops `effect` by design (`projectIRToBundledPage`), so read the class from
-the IR, from this table, or off the element's own `data-effect`.
+the Unknown tail, the search palette, the bulk bar, the finished sessions
+that are still open (the panel's line, the line above the terminals and the
+list both of them open), the close and force-close confirmations, Recently
+closed, the hover card, the unseen dot and rail mode. Every transition
+carries its declared `effect` in the IR (`state-machine.derived.json`); the
+bundled projection drops `effect` by design (`projectIRToBundledPage`), so
+read the class from the IR, from this table, or off the element's own
+`data-effect`.
 
 - **Ids and effects have one source**: `SESSION_ORG_CONTROLS`
   (`src/components/terminal/sessionOrgControls.ts`) and
@@ -85,27 +87,32 @@ the IR, from this table, or off the element's own `data-effect`.
   the id: `terminal.session-org.group-header-<groupId>`,
   `…group-collapse-<groupId>`, `…group-menu.close-group-<groupId>`,
   `…rail-item-<sessionId>`, `…unseen-dot-<sessionId>`,
-  `…recently-closed.resume-<sessionKey>`, `…query-chip-<chipKey>`.
+  `…recently-closed.resume-<sessionKey>`, `…query-chip-<chipKey>`,
+  `…finished-open.close-anyway-<terminalId>`.
 - **Destructive** (an autonomous walk must not fire them): `close`
   (row menu `session-menu.close`, component `session-org` `close`),
   `close-group` (`group-menu.close-group`, `session-org` `close-group`),
   `close-confirm`, `force-close-confirm`, `bulk.close`,
-  `ready-to-close.review`. Close always goes through the confirmation and
-  `graceful_exit`, never a kill (D7).
+  `finished-open.close`, `finished-open.close-confirm`. Close always goes
+  through the confirmation and `graceful_exit`, never a kill (D7); only a
+  finished session that nothing holds is closed without one, and the runner
+  judges it again first (`POST /terminals/{id}/graceful-exit`).
 - **Write** (reversible org state, or starts a process): every group-menu
   item but Close group, every session-menu item but Close, the bulk bar's
   Finish / Add to group / New group / Pin / Unpin / Mute / Snooze / Move to
-  page / Resume, `recently-closed.resume`, group collapse, `query-save-view`,
-  `query-delete-view`, and the component actions `session-org`
-  create/rename/recolor/move/ungroup/delete-group, set-group-collapsed,
-  add-to/remove-from-group, set-pinned, set-muted, snooze, move-to-page;
+  page / Resume, `recently-closed.resume`, `pile-line.put-away`, group
+  collapse, `query-save-view`, `query-delete-view`, and the component actions
+  `session-org` create/rename/recolor/move/ungroup/delete-group,
+  set-group-collapsed, add-to/remove-from-group, set-pinned, set-muted, snooze,
+  move-to-page;
   `session-group-suggestions` accept-suggestion / dismiss-suggestion /
   accept-all; `session-search-palette` activate.
 - **Read**: chips, query input / clear, pickers, saved-view apply, the
   palette's search / close, Suggest groups (preview only), the rail toggle,
   the resize handle, the hover card, the unseen dot, bulk Clear, close
   Cancel, Force close (arms the second confirmation only), the Include and
-  per-session ticks.
+  per-session ticks, `recently-closed.more` / `.message`, both Show them, and
+  `finished-open.close-anyway` (it only asks).
 - **Drive org changes through `session-org`, not a drag.** Drag-and-drop
   is the operator's path; `POST
   /ui-bridge/control/component/session-org/action/<action>` (or the runner's
