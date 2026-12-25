@@ -29,6 +29,8 @@ import {
   type WorkerProbeEntry,
   type TerminalTab,
   type SessionIdsByTerminal,
+  applyHeldBanners,
+  mergeReconnectedTabs,
 } from "./useTerminalManager";
 import type { TerminalCreatedPayload } from "./useTerminalManager";
 import type { TerminalSessionRecord } from "./types";
@@ -394,7 +396,11 @@ describe("reconcileTabsWithBackend", () => {
 
   it("adds a backend terminal that has no local tab (missed terminal-created)", () => {
     const tabs = [tab("a", old)];
-    const next = reconcileTabsWithBackend(tabs, [createdEvent("a", "p"), createdEvent("b", "p")], NOW);
+    const next = reconcileTabsWithBackend(
+      tabs,
+      [createdEvent("a", "p"), createdEvent("b", "p")],
+      NOW,
+    );
     expect(next.map((t) => t.id)).toEqual(["a", "b"]);
   });
 
@@ -427,7 +433,11 @@ describe("reconcileTabsWithBackend", () => {
 
   it("preserves per-tab state on surviving tabs", () => {
     const tabs = [tab("a", { ...old, claudeSessionId: "sid", taskRunId: "run-1" })];
-    const next = reconcileTabsWithBackend(tabs, [createdEvent("a", "p"), createdEvent("b", "p")], NOW);
+    const next = reconcileTabsWithBackend(
+      tabs,
+      [createdEvent("a", "p"), createdEvent("b", "p")],
+      NOW,
+    );
     expect(next[0]).toBe(tabs[0]);
     expect(next[0].claudeSessionId).toBe("sid");
     expect(next[0].taskRunId).toBe("run-1");
@@ -584,5 +594,104 @@ describe("Conductor worker tabs", () => {
     const now = RESYNC_CREATE_GRACE_MS * 10;
     const next = reconcileTabsWithBackend([worker, stalePty], [], now);
     expect(next.map((t) => t.id)).toEqual(["trid-1"]);
+  });
+});
+
+describe("mergeReconnectedTabs", () => {
+  const tab = (id: string, extra: Partial<TerminalTab> = {}): TerminalTab =>
+    ({ id, title: id, pid: null, isAlive: true, exitCode: null, createdAt: 1, ...extra }) as never;
+  const ids = (tabs: TerminalTab[]) => tabs.map((t) => t.id);
+
+  it("keeps held panes in the backend's order and drops every other dead tab", () => {
+    const next = mergeReconnectedTabs(
+      [tab("dead", { isAlive: false }), tab("held", { isAlive: false, claudeSessionId: "s" })],
+      [tab("a"), tab("c")],
+      [tab("held", { isAlive: false, claudeSessionId: "s" })],
+      ["a", "dead", "held", "c"],
+    );
+    expect(ids(next)).toEqual(["a", "held", "c"]);
+  });
+
+  it("a rebuilt live tab keeps what the backend list does not say", () => {
+    const was = tab("a", {
+      claudeSessionId: "s",
+      claudeConfigDir: "/x",
+      claudeRecordConfigDir: "/x",
+      resumeFailed: true,
+      tenantId: "ten",
+    });
+    const [unconfirmed] = mergeReconnectedTabs([was], [tab("a", { title: "new" })], [], ["a"]);
+    expect(unconfirmed).toMatchObject({ ...was, title: "new" });
+    // Another session runs there now: only the tenant is still true of it.
+    const [other] = mergeReconnectedTabs([was], [tab("a", { claudeSessionId: "s2" })], [], ["a"]);
+    expect(other).toMatchObject({ claudeSessionId: "s2", tenantId: "ten" });
+    expect(other.resumeFailed).toBeUndefined();
+    expect(other.claudeConfigDir).toBeUndefined();
+  });
+
+  it("keeps a held pane's own tab, as dead, filling only a missing session id", () => {
+    const banner = { sessionId: "s", pageId: null, reason: "restore-declined" as const };
+    const fresh = tab("held", { isAlive: false, claudeSessionId: "s" });
+    const [kept] = mergeReconnectedTabs(
+      [tab("held", { relaunchWithheld: banner })],
+      [],
+      [fresh],
+      ["held"],
+    );
+    expect(kept).toMatchObject({ isAlive: false, claudeSessionId: "s", relaunchWithheld: banner });
+  });
+
+  it("keeps the tabs the backend cannot list", () => {
+    const next = mergeReconnectedTabs(
+      [tab("plan-1", { type: "plan" }), tab("worker", { sessionBacked: true })],
+      [tab("a")],
+      [],
+      ["a"],
+    );
+    expect(ids(next)).toEqual(["a", "plan-1", "worker"]);
+  });
+
+  it("leaves the list as it is when nothing is live, held panes added", () => {
+    const next = mergeReconnectedTabs(
+      [tab("plan-1", { type: "plan" })],
+      [],
+      [tab("held", { isAlive: false })],
+      ["held"],
+    );
+    expect(ids(next)).toEqual(["plan-1", "held"]);
+  });
+});
+
+describe("applyHeldBanners", () => {
+  const tab = (extra: Partial<TerminalTab> = {}): TerminalTab =>
+    ({ id: "t", title: "t", isAlive: false, ...extra }) as never;
+  const held = (state: "pending" | "withheld" | "released") => ({
+    t: {
+      sessionId: "s",
+      pageId: "p",
+      state,
+      reason: state === "withheld" ? ("still-hosted" as const) : null,
+    },
+  });
+
+  it("banners a withheld pane whose event this page never heard", () => {
+    expect(applyHeldBanners([tab()], held("withheld"), "moved-to")[0].relaunchWithheld).toEqual({
+      sessionId: "s",
+      pageId: "moved-to",
+      reason: "still-hosted",
+    });
+  });
+
+  it("changes nothing for an undecided pane, a banner already up, or one taken down to relaunch", () => {
+    const up = { sessionId: "s", pageId: "p", reason: "restore-declined" as const };
+    for (const [tabs, h] of [
+      [[tab()], held("pending")],
+      [[tab()], held("released")],
+      [[tab()], {}],
+      [[tab({ relaunchWithheld: up })], held("withheld")],
+      [[tab({ relaunchWithheld: null })], held("withheld")],
+    ] as const) {
+      expect(applyHeldBanners(tabs as TerminalTab[], h, "p")).toBe(tabs);
+    }
   });
 });
