@@ -12,7 +12,7 @@ import {
   type ClosingRow,
   type ClosingSwitch,
 } from "./closingList";
-import { isOver } from "./closeOrders";
+import { hasEnded, isOver } from "./closeOrders";
 import type { OpenTab } from "./openTabs";
 import { CLOSE_ANYWAY, clockTime, sinceWhen } from "./pageWords";
 
@@ -26,6 +26,7 @@ const OUTCOME_COLOR: Record<CloseState["kind"], string> = {
   gone: "text-[#a9b1d6]",
   outlived: "text-[#e0af68]",
   not_closed: "text-[#e0af68]",
+  left_alone: "text-[#e0af68]",
   unknown: "text-[#e0af68]",
 };
 
@@ -125,20 +126,18 @@ export function FinishedOpenRow({
             <p className={`font-medium ${OUTCOME_COLOR[state.kind]}`}>{state.text}</p>
           )}
         </div>
-        {!over && (
+        {!hasEnded(state) && (
           <div className="flex shrink-0 items-center gap-1">
-            {!free && (
-              <button
-                type="button"
-                {...sessionOrgControlAttrs("finishedOpenGoToTab", row.terminalId)}
-                aria-label={`Go to the tab of “${row.name}”`}
-                onClick={() => onGoToTab(row)}
-                className={PLAIN}
-              >
-                Go to the tab
-              </button>
-            )}
-            {(!free || quietEnough) && (
+            <button
+              type="button"
+              {...sessionOrgControlAttrs("finishedOpenGoToTab", row.terminalId)}
+              aria-label={`Go to the tab of “${row.name}”`}
+              onClick={() => onGoToTab(row)}
+              className={PLAIN}
+            >
+              Go to the tab
+            </button>
+            {!over && (!free || quietEnough) && (
               <button
                 // One button for each of the two orders: the UI Bridge knows a
                 // button by its node, and the two are not the same button.

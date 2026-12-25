@@ -4,7 +4,7 @@
  * reads and says it.
  */
 
-import { heldReason, type HeldReason } from "./pageWords";
+import { heldReason, MEMORY_UNREADABLE, type HeldReason } from "./pageWords";
 
 export interface ClosingRow {
   terminalId: string;
@@ -30,7 +30,10 @@ export interface ClosingRow {
 export interface ClosingSwitch {
   /** `on`, `shadow`, `off` or `paused`. */
   state: string;
-  /** What switched it off: `setting`, `machine_switch` or `settings_unreadable`. */
+  /**
+   * What switched it off (`setting`, `machine_switch`, `settings_unreadable`) or
+   * paused it (`false_close`, `memory_unreadable`).
+   */
   source: string | null;
   /** Only a pause says since when. */
   since: number | null;
@@ -50,7 +53,7 @@ export interface ClosingList {
 }
 
 /** The runner looks at its tabs every half minute. */
-const LOOK_IS_OLD_AFTER_MS = 5 * 60_000;
+export const LOOK_IS_OLD_AFTER_MS = 5 * 60_000;
 
 type Json = Record<string, unknown>;
 
@@ -145,10 +148,14 @@ export function isKept(row: ClosingRow): boolean {
   return isLeftAlone(row) && row.reasons.includes("overlord_exempt");
 }
 
+function pausedBy(source: string | null): HeldReason {
+  return heldReason(source === MEMORY_UNREADABLE ? `closing_paused:${source}` : "closing_paused");
+}
+
 /** What stops this computer from closing tabs by itself; null while it does. */
 export function whyNotByItself({ state, source }: ClosingSwitch): HeldReason | null {
   if (state === "on") return null;
-  if (state === "paused") return heldReason("closing_paused");
+  if (state === "paused") return pausedBy(source);
   return heldReason(source === null ? "closing_off" : `closing_off:${source}`);
 }
 
@@ -156,6 +163,7 @@ const OWN_WORK = "own_unsaved_work";
 const OWN_WORK_UNREAD: HeldReason = {
   says: "Whether work in its own worktree exists only there could not be read",
   endedBy: "It ends by itself after two hours.",
+  counted: "whose own worktree could not be read",
   needsPerson: false,
   endsWithTab: null,
 };

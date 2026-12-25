@@ -5,8 +5,14 @@
  */
 
 import { useSyncExternalStore } from "react";
-import { closeOnRequest, type CloseResult, type CloseState } from "./closeOnRequest";
-import type { ClosingList, ClosingRow } from "./closingList";
+import { closeOnRequest, leftAlone, type CloseResult, type CloseState } from "./closeOnRequest";
+import {
+  isKept,
+  isLeftAlone,
+  LOOK_IS_OLD_AFTER_MS,
+  type ClosingList,
+  type ClosingRow,
+} from "./closingList";
 import { closingList } from "./closingStore";
 import { CLOSE_ANYWAY, heldReason } from "./pageWords";
 
@@ -16,6 +22,15 @@ export interface CloseOrder {
   /** The same as the list had it right before the order went out, if it did. */
   checked: ClosingRow | undefined;
   state: CloseState;
+  /** When it was answered. Null while it runs. */
+  settledAt: number | null;
+  /** False when the second look stopped it before the runner heard of it. */
+  sent: boolean;
+  /**
+   * What came of it was read. It is kept only because the runner lists a closed
+   * tab until its next look: without it the tab would read as open again.
+   */
+  read: boolean;
 }
 
 /** The last order for each tab, by the tab's id, the one with the latest news last. */
@@ -31,6 +46,8 @@ export function objectionTo(shown: ClosingRow, fresh: ClosingList | null): Close
   }
   const current = rowOf(shown, fresh);
   if (current === undefined) return { kind: "gone", text: CLOSE_ANYWAY.over };
+  // Such a row carries no reasons, so nothing below would object to it.
+  if (isLeftAlone(current)) return leftAlone(isKept(current) ? "overlord_exempt" : "elsewhere");
   if (!isSameFinish(current, shown)) return { kind: "not_closed", text: CLOSE_ANYWAY.workedAgain };
   // By the sentence, not by the word: two words can stand for the same thing.
   const told = shown.reasons.map((word) => heldReason(word).says);
@@ -65,21 +82,27 @@ export function createCloseOrders({
     orders = next;
     for (const listener of listeners) listener();
   };
-  const say = (row: ClosingRow, state: CloseState, checked?: ClosingRow) => {
+  const say = (order: Omit<CloseOrder, "read">) => {
     const next = new Map(orders);
-    next.delete(row.terminalId);
-    publish(next.set(row.terminalId, { row, checked, state }));
+    next.delete(order.row.terminalId);
+    publish(next.set(order.row.terminalId, { ...order, read: false }));
   };
 
   const carryOut = async (row: ClosingRow, anyway: boolean): Promise<CloseResult> => {
-    say(row, { kind: "closing" });
+    say({ row, checked: undefined, state: { kind: "closing" }, settledAt: null, sent: false });
     const known = list.state();
     const byItself = known.kind === "read" && known.value.closing.state === "on";
     const fresh = anyway ? await list.read() : null;
     const objection = anyway ? objectionTo(row, fresh) : null;
-    const result = objection ?? (await close(row.terminalId, { anyway, byItself }));
+    const result = objection ?? (await close(row, { anyway, byItself }));
     underWay.delete(row.terminalId);
-    say(row, result, rowOf(row, fresh));
+    say({
+      row,
+      checked: rowOf(row, fresh),
+      state: result,
+      settledAt: Date.now(),
+      sent: objection === null,
+    });
     void list.read();
     return result;
   };
@@ -98,8 +121,18 @@ export function createCloseOrders({
       underWay.set(row.terminalId, order);
       return order;
     },
-    forgetSettled: () =>
-      publish(new Map([...orders].filter(([, order]) => order.state.kind === "closing"))),
+    /** For whoever showed the results, once they are put away. */
+    forgetSettled: () => {
+      const now = Date.now();
+      const next = new Map<string, CloseOrder>();
+      for (const [terminalId, order] of orders) {
+        if (order.settledAt === null) next.set(terminalId, order);
+        else if (order.sent && hasEnded(order.state) && isRecent(order, now)) {
+          next.set(terminalId, { ...order, read: true });
+        }
+      }
+      publish(next);
+    },
   };
 }
 
@@ -109,14 +142,25 @@ export function useCloseOrders(): CloseOrders {
   return useSyncExternalStore(closeOrders.subscribe, closeOrders.all, closeOrders.all);
 }
 
+/** Afterwards the runner has looked at the tab again, and its own word is newer. */
+function isRecent({ settledAt }: CloseOrder, now: number): boolean {
+  return settledAt === null || now - settledAt < LOOK_IS_OLD_AFTER_MS;
+}
+
 /**
  * The order that speaks about this session as it is listed now. One given
  * before the session worked and finished again says nothing about it, unless
  * that is what the second look found: then the line says so.
  */
-export function orderFor(orders: CloseOrders, row: ClosingRow): CloseOrder | undefined {
+export function orderFor(
+  orders: CloseOrders,
+  row: ClosingRow,
+  now: number,
+): CloseOrder | undefined {
   const order = orders.get(row.terminalId);
-  if (order === undefined) return undefined;
+  if (order === undefined || !isRecent(order, now)) return undefined;
+  // Not sent because the tab was not listed. It is, so that is wrong by now.
+  if (!order.sent && order.state.kind === "gone") return undefined;
   const speaks =
     order.state.kind === "closing" ||
     isSameFinish(order.row, row) ||
@@ -125,6 +169,11 @@ export function orderFor(orders: CloseOrders, row: ClosingRow): CloseOrder | und
 }
 
 /** Whether the order ended the tab. The runner drops it from its list only on its next look. */
-export function isOver(state: CloseState | undefined): boolean {
+export function hasEnded(state: CloseState | undefined): boolean {
   return state?.kind === "closed" || state?.kind === "gone" || state?.kind === "outlived";
+}
+
+/** Whether there is nothing left to close here: the tab has ended, or it is to be left alone. */
+export function isOver(state: CloseState | undefined): boolean {
+  return hasEnded(state) || state?.kind === "left_alone";
 }

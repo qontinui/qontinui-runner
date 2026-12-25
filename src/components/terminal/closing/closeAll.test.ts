@@ -2,8 +2,15 @@
 
 import { describe, expect, it } from "vitest";
 
-import { aHeldRow, aList, aRow } from "./closing.testkit";
-import { closeAllButton, ownToClose, whereTheyAre, type ToClose } from "./closeAll";
+import { aHeldRow, aList, anOrder, aRow, NOW } from "./closing.testkit";
+import {
+  closeAllButton,
+  nothingToClose,
+  ownToClose,
+  whatWasNotRead,
+  whereTheyAre,
+  type ToClose,
+} from "./closeAll";
 
 describe("this computer's part", () => {
   const free = aRow({ terminalId: "free" });
@@ -11,20 +18,37 @@ describe("this computer's part", () => {
   const mirror = aRow({ terminalId: "mirror", decision: "elsewhere", closesAt: null });
 
   it("is every finished session the runner decides about, held or not", () => {
-    const own = ownToClose(aList({ rows: [free, held, mirror] }), new Map());
+    const own = ownToClose(aList({ rows: [free, held, mirror] }), new Map(), NOW);
     expect(own?.map((row) => row.terminalId)).toEqual(["held", "free"]);
   });
 
   it("is without what an order has just closed", () => {
-    const closed = { row: held, state: { kind: "closed", text: "Closed 14:30." } } as const;
-    const own = ownToClose(aList({ rows: [free, held] }), new Map([["held", closed]]));
+    const closed = anOrder(held, { kind: "closed", text: "Closed 14:30." });
+    const own = ownToClose(aList({ rows: [free, held] }), new Map([["held", closed]]), NOW);
     expect(own?.map((row) => row.terminalId)).toEqual(["free"]);
   });
 
   it("is not known when the list could not be read, or the runner has not looked", () => {
-    expect(ownToClose(null, new Map())).toBeNull();
-    expect(ownToClose(aList({ rows: null, finishedOpen: 4 }), new Map())).toBeNull();
-    expect(ownToClose(aList({ rows: [] }), new Map())).toEqual([]);
+    expect(ownToClose(null, new Map(), NOW)).toBeNull();
+    expect(ownToClose(aList({ rows: null, finishedOpen: 4 }), new Map(), NOW)).toBeNull();
+    expect(ownToClose(aList({ rows: [] }), new Map(), NOW)).toEqual([]);
+  });
+});
+
+describe("a part that could not be read", () => {
+  it.each([
+    [{ own: true, elsewhere: false }, "on this computer could not be read."],
+    [{ own: false, elsewhere: true }, "on other computers could not be read."],
+    [{ own: true, elsewhere: true }, "on this computer or on the others could not be read."],
+  ])("%j is said, and never taken for none", (notRead, words) => {
+    expect(whatWasNotRead(notRead)).toBe(`Which finished sessions are still open ${words}`);
+    expect(nothingToClose(notRead)).toContain(words);
+  });
+
+  it("is said of nothing that was read", () => {
+    const both = { own: false, elsewhere: false };
+    expect(whatWasNotRead(both)).toBeNull();
+    expect(nothingToClose(both)).toBe("There is none left that could be closed from here.");
   });
 });
 
@@ -60,7 +84,11 @@ describe("the button", () => {
   });
 
   it("says zero when both parts were read and there is none", () => {
-    expect(button({})).toMatchObject({ label: "Close all finished (0)", disabled: true });
+    expect(button({})).toEqual({
+      label: "Close all finished (0)",
+      title: "There is none that could be closed from here.",
+      disabled: true,
+    });
   });
 
   it("names only the places where there are any", () => {

@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { ConfirmDialog } from "../ui/ConfirmDialog";
-import { whereTheyAre } from "./closing/closeAll";
+import { whatWasNotRead, whereTheyAre, type NotRead } from "./closing/closeAll";
 import type { CloseResult } from "./closing/closeOnRequest";
 import { closeOrders } from "./closing/closeOrders";
 import type { ClosingRow } from "./closing/closingList";
@@ -63,6 +63,7 @@ const OWN_RESULT: Record<CloseResult["kind"], { label: string; toneClass: string
   gone: { label: "already gone", toneClass: "text-[#565f89]" },
   outlived: { label: "only the tab closed", toneClass: "text-[#e0af68]" },
   not_closed: { label: "not closed", toneClass: "text-[#e0af68]" },
+  left_alone: { label: "left alone", toneClass: "text-[#e0af68]" },
   unknown: { label: "unknown", toneClass: "text-[#f7768e]" },
 };
 
@@ -136,6 +137,8 @@ const ASKED_ELSEWHERE =
   "On other computers these are the ones that finished more than three hours ago. Each is " +
   "asked to exit; one that is busy or stuck is left running.";
 const MORE_EXIST = "There are more there than are listed here: run it again afterwards.";
+const PARTLY_UNREAD =
+  "Not every organisation could be read, so there may be more on other computers.";
 const LIST_IS_LATE =
   "Those that ended on other computers are hidden from the list here. The list itself learns " +
   "of it late, so it may still show them elsewhere until it catches up.";
@@ -148,8 +151,12 @@ export interface CloseAllFinishedDialogProps {
   hostname: string;
   /** The other computers' sessions. */
   items: readonly BulkEndItem[];
+  /** Of these none is in the lists above. */
+  notRead: NotRead;
   /** True when the read of the others hit its bound — more exist than listed. */
   moreExist: boolean;
+  /** One of the organisations could not be read. */
+  partlyUnread: boolean;
   /** One session on another computer was answered for. */
   onEnded: (sessionId: string, result: EndResultView) => void;
   onClose: () => void;
@@ -159,7 +166,9 @@ export function CloseAllFinishedDialog({
   own,
   hostname,
   items,
+  notRead,
   moreExist,
+  partlyUnread,
   onEnded,
   onClose,
 }: CloseAllFinishedDialogProps) {
@@ -223,6 +232,8 @@ export function CloseAllFinishedDialog({
           ...(own.length > 0 ? [JUDGED_HERE] : []),
           ...(items.length > 0 ? [ASKED_ELSEWHERE] : []),
           ...(moreExist ? [MORE_EXIST] : []),
+          ...(partlyUnread ? [PARTLY_UNREAD] : []),
+          ...[whatWasNotRead(notRead)].filter((said) => said !== null),
         ].join(" ")
       : phase === "done" && items.length > 0
         ? LIST_IS_LATE
@@ -242,7 +253,10 @@ export function CloseAllFinishedDialog({
       dialogId={FLEET_CLOSE_ALL_FINISHED_DIALOG_ID}
       confirmId={FLEET_CLOSE_ALL_FINISHED_CONFIRM_ID}
       cancelId={FLEET_CLOSE_ALL_FINISHED_CANCEL_ID}
-      onClose={onClose}
+      onClose={() => {
+        closeOrders.forgetSettled();
+        onClose();
+      }}
       onConfirm={() => void run()}
     >
       <BulkEndResultList items={listed} results={results} showStatus={phase !== "confirm"} />

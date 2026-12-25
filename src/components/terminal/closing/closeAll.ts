@@ -9,9 +9,13 @@ import { openTabs } from "./openTabs";
 import { counted } from "./pageWords";
 
 /** This computer's finished sessions that are still open. Null when they are not known. */
-export function ownToClose(list: ClosingList | null, orders: CloseOrders): ClosingRow[] | null {
+export function ownToClose(
+  list: ClosingList | null,
+  orders: CloseOrders,
+  now: number,
+): ClosingRow[] | null {
   if (list === null || list.rows === null) return null;
-  return openTabs(list, orders)
+  return openTabs(list, orders, now)
     .filter(({ state }) => !isOver(state))
     .map(({ row }) => row);
 }
@@ -21,7 +25,7 @@ export interface ToClose {
   own: number | null;
   /** On the other computers. Null when not known. */
   elsewhere: number | null;
-  /** There are more elsewhere than one read covers. */
+  /** There are, or may be, more elsewhere than were read. */
   more: boolean;
   /** One of the two is being read. */
   reading: boolean;
@@ -34,6 +38,25 @@ export function whereTheyAre(own: number, elsewhere: number): string {
     ...(elsewhere > 0 ? [`${elsewhere} on other computers`] : []),
   ];
   return parts.join(" and ");
+}
+
+/** Which of the two parts could not be read. */
+export interface NotRead {
+  own: boolean;
+  elsewhere: boolean;
+}
+
+/** What is said of a part that could not be read; null when both were. */
+export function whatWasNotRead({ own, elsewhere }: NotRead): string | null {
+  if (!own && !elsewhere) return null;
+  const elsewhereToo = own ? "on this computer or on the others" : "on other computers";
+  const where = elsewhere ? elsewhereToo : "on this computer";
+  return `Which finished sessions are still open ${where} could not be read.`;
+}
+
+/** What is said when there turns out to be nothing to ask about. */
+export function nothingToClose(notRead: NotRead): string {
+  return whatWasNotRead(notRead) ?? "There is none left that could be closed from here.";
 }
 
 /** The button. A part that is not known never reads as "none". */
@@ -56,7 +79,7 @@ export function closeAllButton({ own, elsewhere, more, reading }: ToClose): {
   if (complete) {
     return {
       label: "Close all finished (0)",
-      title: "No finished session is still open.",
+      title: "There is none that could be closed from here.",
       disabled: true,
     };
   }

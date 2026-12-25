@@ -3,11 +3,11 @@
  * one, who ends that, and when it closes by itself.
  */
 
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { sessionOrgControlAttrs } from "../sessionOrgControls";
-import { closeOrders, useCloseOrders, type CloseOrder } from "./closeOrders";
+import { closeOrders, isOver, useCloseOrders, type CloseOrders } from "./closeOrders";
 import {
   isKept,
   isLeftAlone,
@@ -17,7 +17,8 @@ import {
 } from "./closingList";
 import { closingList } from "./closingStore";
 import { FinishedOpenRow } from "./FinishedOpenRow";
-import { openTabs } from "./openTabs";
+import { placeOf, returnFocusTo, type Place } from "./focusReturn";
+import { openTabs, type OpenTab } from "./openTabs";
 import { clockTime, closingIsPaused, counted } from "./pageWords";
 import { useReadState, type ReadState } from "./readStore";
 import { useMinuteClock } from "./useMinuteClock";
@@ -27,7 +28,7 @@ const THIS_COMPUTER = "this computer";
 /** Whether tabs close by themselves here, and if not, who changes that. */
 function howItCloses({ closing, hostname }: ClosingList, now: number): string {
   if (closing.state === "paused") {
-    return closingIsPaused(hostname ?? THIS_COMPUTER, closing.since, now);
+    return closingIsPaused(hostname ?? THIS_COMPUTER, closing, now);
   }
   const stopped = whyNotByItself(closing);
   return stopped === null
@@ -47,7 +48,8 @@ function inPlaceOfRows(
     return "Which finished sessions are still open could not be read. It is tried again every half minute.";
   }
   const { finishedOpen, lastLook, rows } = read.value;
-  if (rows === null) {
+  // The count is right also before the runner has looked at its tabs.
+  if (rows === null && finishedOpen > 0) {
     const looked = clockTime(lastLook, now);
     const when =
       looked === null
@@ -74,18 +76,47 @@ function notListed(alone: readonly ClosingRow[]): string[] {
       : []),
     ...(others > 0
       ? [
-          `Left alone by the runner and not listed: ${counted(others, "finished session")} of another computer, on the move to another account, or kept running on purpose.`,
+          `Left alone by the runner and not listed: ${counted(others, "finished session")}. Another session runs in the tab by now, the session is being moved to another account, or the runner keeps it running on purpose.`,
         ]
       : []),
   ];
 }
 
-/** For a screen reader: what came of the last order. */
-function lastOutcome(orders: Iterable<CloseOrder>): string {
-  const last = [...orders].at(-1);
-  return last === undefined || last.state.kind === "closing"
+/** For a screen reader: what came of the last order, while its line says so too. */
+function lastOutcome(tabs: readonly OpenTab[], orders: CloseOrders): string {
+  const last = [...orders.keys()].at(-1);
+  const tab = tabs.find(({ row }) => row.terminalId === last);
+  return tab?.state === undefined || tab.state.kind === "closing"
     ? ""
-    : `${last.row.name}: ${last.state.text}`;
+    : `${tab.row.name}: ${tab.state.text}`;
+}
+
+/**
+ * A line loses its buttons when its tab closes. The keyboard then goes on to the
+ * next line that has one, and not back to the top of the list.
+ */
+function useFocusStaysInList() {
+  const list = useRef<HTMLUListElement>(null);
+  const done = useRef<HTMLButtonElement>(null);
+  /** The line with the keyboard, and its place in the list. */
+  const at = useRef<{ line: Element; index: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (at.current === null) return;
+    const lines = [...(list.current?.children ?? [])];
+    const index = lines.indexOf(at.current.line);
+    if (index >= 0) at.current.index = index;
+    if (document.activeElement !== document.body) return;
+    const next = lines.slice(at.current.index).map((line) => line.querySelector("button"));
+    (next.find((button) => button !== null) ?? done.current)?.focus();
+  });
+
+  const onFocusCapture = (event: { target: EventTarget }) => {
+    const line = event.target instanceof Element ? event.target.closest("li") : null;
+    const index = line === null ? -1 : [...(list.current?.children ?? [])].indexOf(line);
+    at.current = line === null || index < 0 ? null : { line, index };
+  };
+  return { list, done, onFocusCapture };
 }
 
 interface FinishedOpenDialogProps {
@@ -100,13 +131,21 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
   const now = useMinuteClock();
   const [asked, setAsked] = useState<ClosingRow | null>(null);
   /** Who had the keyboard before, to give it back. */
-  const before = useRef<Element | null>(null);
+  const before = useRef<Place>([]);
+  const { list: lines, done, onFocusCapture } = useFocusStaysInList();
 
   const list = read.kind === "read" ? read.value : null;
   const hostname = list?.hostname ?? THIS_COMPUTER;
-  const tabs = list === null ? [] : openTabs(list, orders);
+  const tabs = list === null ? [] : openTabs(list, orders, now);
   const below = notListed(list?.rows?.filter(isLeftAlone) ?? []);
   const instead = inPlaceOfRows(read, tabs.length, below.length, now);
+
+  // Without its line nobody sees the question. Kept, it would swallow an Escape,
+  // and come back with the line.
+  const canBeAsked = tabs.some(
+    ({ row, state }) => row.terminalId === asked?.terminalId && !isOver(state),
+  );
+  if (asked !== null && !canBeAsked) setAsked(null);
 
   const dismiss = () => {
     closeOrders.forgetSettled();
@@ -120,17 +159,18 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
         <Dialog.Content
           {...sessionOrgControlAttrs("finishedOpenList")}
           onOpenAutoFocus={() => {
-            before.current = document.activeElement;
+            before.current = placeOf(document.activeElement);
           }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            if (before.current instanceof HTMLElement) before.current.focus();
+            returnFocusTo(before.current);
           }}
           onEscapeKeyDown={(event) => {
             if (asked === null) return;
             event.preventDefault();
             setAsked(null);
           }}
+          onFocusCapture={onFocusCapture}
           className="fixed left-1/2 top-1/2 z-50 flex max-h-[80vh] w-[calc(100vw-2rem)] max-w-2xl -translate-x-1/2 -translate-y-1/2 flex-col rounded-lg border border-[#2a2d3d] bg-[#13141f] shadow-xl focus:outline-none"
         >
           <div className="flex items-center gap-2 border-b border-[#2a2d3d] px-3 py-2">
@@ -139,6 +179,7 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
             </Dialog.Title>
             <Dialog.Close
               {...sessionOrgControlAttrs("finishedOpenDone")}
+              ref={done}
               aria-label="Close this list"
               className="rounded p-0.5 text-[#565f89] hover:text-[#c0caf5]"
             >
@@ -149,11 +190,14 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
             {list === null ? "" : howItCloses(list, now)}
           </Dialog.Description>
           <p role="status" className="sr-only">
-            {lastOutcome(orders.values())}
+            {lastOutcome(tabs, orders)}
           </p>
           {instead !== null && <p className="px-3 py-2 text-[11px] text-[#c0caf5]">{instead}</p>}
           {list !== null && tabs.length > 0 && (
-            <ul className="scrollbar-dark mt-1 min-h-0 overflow-y-auto border-t border-[#2a2d3d]">
+            <ul
+              ref={lines}
+              className="scrollbar-dark mt-1 min-h-0 overflow-y-auto border-t border-[#2a2d3d]"
+            >
               {tabs.map((tab) => (
                 <FinishedOpenRow
                   key={tab.row.terminalId}
@@ -167,7 +211,7 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
                   onClose={(row, how) => void closeOrders.give(row, how)}
                   onGoToTab={(row) => {
                     // The tab takes the keyboard, not the one who had it before.
-                    before.current = null;
+                    before.current = [];
                     dismiss();
                     onGoToTab(row);
                   }}

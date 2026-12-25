@@ -5,8 +5,8 @@
  */
 
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
-import { reasonOf } from "./closingList";
-import { clockTime, closedAt, EXIT_FAILED } from "./pageWords";
+import { reasonOf, type ClosingRow } from "./closingList";
+import { clockTime, closedAt, EXIT_FAILED, lowerFirst } from "./pageWords";
 
 export type CloseResult =
   | { kind: "closed"; text: string }
@@ -15,6 +15,8 @@ export type CloseResult =
   /** The tab is gone. Its Claude Code is not, or nobody could tell. */
   | { kind: "outlived"; text: string }
   | { kind: "not_closed"; text: string }
+  /** The tab is there, and the runner no longer decides about it: nor does this window. */
+  | { kind: "left_alone"; text: string }
   /** No answer, or one that does not say: it may or may not have closed. */
   | { kind: "unknown"; text: string };
 
@@ -59,10 +61,19 @@ const OTHER_REASONS: Readonly<Record<string, string>> = {
   no_session: "no finished session belongs to this tab any more",
   other_computer: "it runs on another computer. Close it there",
   elsewhere:
-    "the runner leaves it alone: it runs on another computer, is being moved to another account, is kept running on purpose, or runs another session by now",
-  starting: "the runner is still starting. Try again in a minute",
+    "the runner leaves this tab alone. Another session runs in it by now, its session is being moved to another account, or the runner keeps it running on purpose",
+  several_tabs: "its session is open in more than one tab. Close them there",
+  session_changed:
+    "it has worked again since then, or another session runs in its tab by now. Look again before you close it",
+  starting: "the runner is starting or stopping. Try again in a minute",
   records_unreadable: "the runner could not read its sessions. Try again in a minute",
 };
+
+/** The one thing the word stands for when the tab is to be closed anyway. */
+const BEING_MOVED = "it is being moved to another account or another tab";
+
+/** With one of these the tab is not a finished one of this computer any more. */
+const LEFT_ALONE = ["overlord_exempt", "elsewhere", "other_computer"];
 
 const NO_EXIT = new Set(["exit_refused", "exit_stuck"]);
 
@@ -82,17 +93,30 @@ const MAY_BE_OPEN = "so it may or may not have closed. If it is still open, clos
 
 const notClosed = (text: string): CloseResult => ({ kind: "not_closed", text });
 
+function inWords(word: string, ownWorkIsUnread = false): string {
+  if (Object.hasOwn(OTHER_REASONS, word)) return OTHER_REASONS[word];
+  return lowerFirst(reasonOf(word, ownWorkIsUnread).says);
+}
+
+/** Why a tab is to be left alone, by the word for it. */
+export function leftAlone(word: string): CloseResult {
+  return { kind: "left_alone", text: `Not closed: ${inWords(word)}.` };
+}
+
 function whyNot({ reasons, custody }: Answer): string {
-  const why = reasons.map((word) => {
-    if (Object.hasOwn(OTHER_REASONS, word)) return OTHER_REASONS[word];
-    const { says } = reasonOf(word, custody === "unknown");
-    return `${says.charAt(0).toLowerCase()}${says.slice(1)}`;
-  });
+  const why = reasons.map((word) => inWords(word, custody === "unknown"));
   return [...new Set(why)].join("; ");
 }
 
-/** The runner's answer in words. `byItself`: this computer closes tabs by itself. */
-export function saidOf(answer: Answer | null, byItself: boolean, now: number): CloseResult {
+interface How {
+  /** Close it although something holds it. */
+  anyway: boolean;
+  /** This computer closes tabs by itself. */
+  byItself: boolean;
+}
+
+/** The runner's answer in words. */
+export function saidOf(answer: Answer | null, { anyway, byItself }: How, now: number): CloseResult {
   switch (answer?.result) {
     case "closed":
       return { kind: "closed", text: closedAt(now) };
@@ -107,6 +131,12 @@ export function saidOf(answer: Answer | null, byItself: boolean, now: number): C
   if (left !== null) return { kind: "outlived", text: left };
   if (answer.reasons.some((word) => NO_EXIT.has(word))) {
     return notClosed(`${EXIT_FAILED} Close it in the tab.`);
+  }
+  const alone = answer.reasons.find((word) => LEFT_ALONE.includes(word));
+  if (alone !== undefined) {
+    return anyway && alone === "elsewhere"
+      ? { kind: "left_alone", text: `Not closed: ${BEING_MOVED}.` }
+      : leftAlone(alone);
   }
   const at = clockTime(answer.closesAt, now);
   if (answer.reasons.length > 0) {
@@ -127,38 +157,52 @@ export function saidOf(answer: Answer | null, byItself: boolean, now: number): C
   return notClosed("Not closed: the runner gave no reason.");
 }
 
-/** Every way to get no answer about the tab itself. */
-export function saidWithoutAnswer(status: number | null): CloseResult {
+/** Every way to get no answer about the tab itself. `status` null: none at all. */
+export function saidWithoutAnswer(status: number | null, anyway: boolean): CloseResult {
   switch (status) {
+    case null:
+      return { kind: "unknown", text: `No answer from the runner, ${MAY_BE_OPEN}` };
     case 404:
       return { kind: "gone", text: "The runner has no such tab any more." };
     case 409:
-      return notClosed("Not closed: the runner was busy with other tabs. Try again in a minute.");
+      // Only an order for this very tab can stand in the way of closing it anyway.
+      return notClosed(
+        anyway
+          ? "Not closed by this: somebody else is closing it right now."
+          : "Not closed: the runner was busy with other tabs. Try again in a minute.",
+      );
     case 503:
       return notClosed(`Not closed: ${OTHER_REASONS.starting}.`);
     default:
-      return { kind: "unknown", text: `No answer from the runner, ${MAY_BE_OPEN}` };
+      return status < 500
+        ? notClosed("Not closed: the runner refused it. Close it in the tab.")
+        : { kind: "unknown", text: `The runner could not finish it, ${MAY_BE_OPEN}` };
   }
 }
 
-/** Never throws: every failure has its own words. */
+/**
+ * Never throws: every failure has its own words. An order to close it anyway
+ * names the finish it is about, because the runner's list is up to half a
+ * minute old: when the session has worked since, the runner refuses.
+ */
 export async function closeOnRequest(
-  terminalId: string,
-  { anyway, byItself }: { anyway: boolean; byItself: boolean },
+  { terminalId, claudeSessionId, finishedAt }: ClosingRow,
+  how: How,
 ): Promise<CloseResult> {
+  const { anyway } = how;
   try {
     const response = await tracedFetch(
       `${getApiBase()}/terminals/${encodeURIComponent(terminalId)}/graceful-exit`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(anyway ? { anyway: true } : {}),
+        body: JSON.stringify(anyway ? { anyway, claudeSessionId, finishedAt } : {}),
         signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
       },
     );
-    if (!response.ok) return saidWithoutAnswer(response.status);
-    return saidOf(readAnswer(await response.json()), byItself, Date.now());
+    if (!response.ok) return saidWithoutAnswer(response.status, anyway);
+    return saidOf(readAnswer(await response.json()), how, Date.now());
   } catch {
-    return saidWithoutAnswer(null);
+    return saidWithoutAnswer(null, anyway);
   }
 }

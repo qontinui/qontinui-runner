@@ -57,6 +57,7 @@ export const FLEET_CLOSE_ALL_FINISHED_CANCEL_ID = "terminal.fleet-close-all-fini
 export const FLEET_CLOSE_ALL_FINISHED_RESULTS_ID = "terminal.fleet-close-all-finished-results";
 /** Shown beside the bulk button when the finished read could not be made. */
 export const FLEET_FINISHED_UNAVAILABLE_ID = "terminal.fleet-finished-unavailable";
+export const FLEET_NOTHING_TO_CLOSE_ID = "terminal.fleet-nothing-to-close";
 /** The note naming rows hidden because THIS UI saw them end. */
 export const FLEET_ENDED_HIDDEN_ID = "terminal.fleet-ended-hidden";
 
@@ -319,7 +320,10 @@ export type FinishedFleetRead =
   | {
       kind: "ok";
       sessions: FleetSession[];
+      /** There are more than were read. */
       capped: boolean;
+      /** An organisation could not be read, so there may be more. */
+      partlyUnread: boolean;
       pages: number;
       /** The device coord authenticated this runner as — never null on `ok`. */
       callerDeviceId: string;
@@ -425,10 +429,24 @@ export async function walkFinishedFleetSessions(
     }
     const next = normalizeFleetCursor(page.nextCursor);
     if (next === null) {
-      return { kind: "ok", sessions: [...byId.values()], capped: false, pages, callerDeviceId };
+      return {
+        kind: "ok",
+        sessions: [...byId.values()],
+        capped: false,
+        partlyUnread: false,
+        pages,
+        callerDeviceId,
+      };
     }
     if (fleetCursorStalled(cursor, next) || pages >= maxPages) {
-      return { kind: "ok", sessions: [...byId.values()], capped: true, pages, callerDeviceId };
+      return {
+        kind: "ok",
+        sessions: [...byId.values()],
+        capped: true,
+        partlyUnread: false,
+        pages,
+        callerDeviceId,
+      };
     }
     cursor = next;
   }
@@ -445,8 +463,8 @@ export async function walkFinishedFleetSessions(
  *
  * - One tenant is exactly the single walk.
  * - Several: every `ok` read contributes its rows. A tenant that could not be
- *   read makes the result `capped` (the count becomes a floor, "N+") rather
- *   than being dropped silently; with NO `ok` read the first failure is
+ *   read makes the result `partlyUnread` (the count becomes a floor, "N+")
+ *   rather than being dropped silently; with NO `ok` read the first failure is
  *   returned as is.
  * - Two `ok` reads naming different caller devices make the whole read
  *   `unavailable`: the caller device is how a local session is told from a
@@ -477,7 +495,8 @@ export async function walkFinishedAcrossTenants(
   return {
     kind: "ok",
     sessions: [...byId.values()],
-    capped: oks.some((r) => r.capped) || oks.length < reads.length,
+    capped: oks.some((r) => r.capped),
+    partlyUnread: oks.length < reads.length,
     pages: oks.reduce((n, r) => n + r.pages, 0),
     callerDeviceId,
   };

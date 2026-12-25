@@ -6,11 +6,22 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { aHeldRow, aList, aRow, aRunner, DAY, HOUR, MINUTE, NOW } from "./closing.testkit";
+import {
+  aHeldRow,
+  aList,
+  aRow,
+  aRowLeftAlone,
+  aRunner,
+  DAY,
+  HOUR,
+  MINUTE,
+  NOW,
+} from "./closing.testkit";
 import type { ClosingList, ClosingRow } from "./closingList";
 import { closeOrders } from "./closeOrders";
 import { closingList } from "./closingStore";
 import { anEmptyWindow, settle, type Shown } from "./dom.testkit";
+import { bannerLine } from "./FinishedOpenBanner";
 import { FinishedOpenDialog } from "./FinishedOpenDialog";
 
 const { tracedFetch } = vi.hoisted(() => ({ tracedFetch: vi.fn() }));
@@ -51,19 +62,22 @@ beforeEach(() => {
 });
 afterEach(() => {
   page.leave();
+  // Later than the runner's next look, or the closed tabs of one test stay closed in the next.
+  vi.setSystemTime(NOW + DAY);
   closeOrders.forgetSettled();
   vi.useRealTimers();
   vi.clearAllMocks();
 });
 
 describe("a line, for each decision of the runner", () => {
-  it("wait, for the quiet time: when it closes, and nothing to do", async () => {
+  it("wait, for the quiet time: when it closes, and a way to look before that", async () => {
     await openRows(aRow());
     expect(words()).toBe(
       "Runner fixesfinished 14:25 · on the page “Runner”" +
         "Nothing holds it. It closes by itself at 14:35.",
     );
-    expect(line()?.querySelectorAll("button")).toHaveLength(0);
+    const buttons = [...(line()?.querySelectorAll("button") ?? [])];
+    expect(buttons.map((button) => button.textContent)).toEqual(["Go to the tab"]);
   });
 
   it("close: it can be closed right away", async () => {
@@ -105,9 +119,12 @@ describe("a line, for each decision of the runner", () => {
   });
 
   it("elsewhere: not on a line, and said below", async () => {
-    await openRows(aHeldRow(), aRow({ terminalId: "t2", decision: "elsewhere", closesAt: null }));
+    await openRows(aHeldRow(), aRowLeftAlone({ terminalId: "t2" }));
     expect(line("t2")).toBeNull();
-    expect(page.text()).toContain("Left alone by the runner and not listed: 1 finished session");
+    expect(page.text()).toContain(
+      "Left alone by the runner and not listed: 1 finished session. Another session runs in the " +
+        "tab by now, the session is being moved to another account, or the runner keeps it running on purpose.",
+    );
   });
 
   it("one that its user keeps: not on a line, and said as such", async () => {
@@ -138,7 +155,7 @@ describe("where tabs do not close by themselves", () => {
     const closing = { state: "off", source: "setting", since: null };
     await open(aList({ closing, rows: [aRow()] }));
     expect(page.text()).toContain(
-      "Closing is switched off there, in the saved setting. Only you can switch it on again.",
+      "Closing is switched off in the saved setting. Only you can switch it on again.",
     );
     expect(page.text()).not.toContain("closes by itself");
   });
@@ -157,6 +174,12 @@ describe("without lines", () => {
   it("none is said only when the list was read", async () => {
     await open(aList());
     expect(page.text()).toContain("No finished session is still open.");
+  });
+
+  it("none is said also before the runner has looked at its tabs", async () => {
+    await open(aList({ rows: null, finishedOpen: 0 }));
+    expect(page.text()).toContain("No finished session is still open.");
+    expect(page.text()).not.toContain("0 finished sessions");
   });
 
   it("a failed read is said as one", async () => {
@@ -200,11 +223,7 @@ describe("“Close”", () => {
       { result: "not_closed", closesAt: NOW + MINUTE },
       "Not closed yet: it closes by itself at 14:31.",
     ],
-    [
-      { result: "not_closed", reasons: ["overlord_exempt"] },
-      "Not closed: you pressed “Hands off” for it.",
-    ],
-    [{ result: "skipped", reasons: ["starting"] }, "Not closed: the runner is still starting."],
+    [{ result: "skipped", reasons: ["starting"] }, "Not closed: the runner is starting or"],
     [{ result: "not_a_candidate", reasons: ["not_finished"] }, "Not closed: it does not read as"],
     [{ result: "certainly" }, "it may or may not have closed"],
     [null, "it may or may not have closed"],
@@ -216,6 +235,28 @@ describe("“Close”", () => {
     expect(words()).not.toMatch(/Closed \d/);
     // It is still there, and it can be tried again.
     expect(page.control("finishedOpenClose", "t1")).not.toBeNull();
+  });
+
+  it("does not read as open again once its result was seen, though it is still listed", async () => {
+    await openRows(row);
+    await page.press("finishedOpenClose", "t1");
+    await page.press("finishedOpenDone");
+    const [read, orders] = [closingList.state(), closeOrders.all()];
+    expect(read).toMatchObject({ value: { rows: [{ terminalId: "t1" }] } });
+    expect(bannerLine(read, orders, NOW)).toBeNull();
+    await page.show(null);
+    await open();
+    expect(line()).toBeNull();
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("");
+  });
+
+  it("offers no close where the runner says that the tab is to be left alone", async () => {
+    runner.answer = async () => ({ result: "not_a_candidate", reasons: ["overlord_exempt"] });
+    await openRows(row);
+    await page.press("finishedOpenClose", "t1");
+    expect(words()).toContain("Not closed: its user keeps it open (“Hands off”).");
+    expect(page.control("finishedOpenClose", "t1")).toBeNull();
+    expect(page.control("finishedOpenGoToTab", "t1")).not.toBeNull();
   });
 
   it("is under way until the runner answers, also when the list is closed and opened again", async () => {
@@ -280,7 +321,8 @@ describe("“Close anyway”", () => {
     runner.answer = async () => ({ result: "not_closed", reasons: ["exit_stuck"] });
     await ask(row);
     await page.press("finishedOpenCloseConfirm", "t1");
-    expect(runner.asked).toEqual([["t1", { anyway: true }]]);
+    const { claudeSessionId, finishedAt } = row;
+    expect(runner.asked).toEqual([["t1", { anyway: true, claudeSessionId, finishedAt }]]);
     expect(words()).toContain("Still open: it did not exit when asked. Close it in the tab.");
   });
 
@@ -292,6 +334,41 @@ describe("“Close anyway”", () => {
     expect(words()).toContain(
       "Not closed: something new is in the tab. A dialog is open in the tab.",
     );
+  });
+
+  it.each([
+    [[], "Not closed: the runner leaves this tab alone. Another session runs in it by now"],
+    [["overlord_exempt"], "Not closed: its user keeps it open (“Hands off”)."],
+  ])(
+    "is not sent to a tab that is left alone by then (%j), and says why",
+    async (reasons, text) => {
+      await ask(row);
+      runner.list = aList({ rows: [aRowLeftAlone({ reasons })] });
+      await page.press("finishedOpenCloseConfirm", "t1");
+      expect(runner.asked).toEqual([]);
+      expect(words()).toContain(text);
+      expect(page.control("finishedOpenCloseAnyway", "t1")).toBeNull();
+    },
+  );
+
+  it("can be asked for again when the tab was missing for one look only", async () => {
+    await ask(row);
+    runner.list = aList();
+    await page.press("finishedOpenCloseConfirm", "t1");
+    expect(words()).toContain("No longer left open");
+    await openRows(row);
+    expect(words()).not.toContain("No longer left open");
+    expect(page.control("finishedOpenCloseAnyway", "t1")).not.toBeNull();
+  });
+
+  it("goes away with the line, and does not come back with it", async () => {
+    await ask(row);
+    await openRows();
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await settle(() => document.activeElement?.dispatchEvent(escape));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    await openRows(row);
+    expect(page.control("finishedOpenKeep", "t1")).toBeNull();
   });
 
   it("is not sent when nobody can tell what is in the tab by then", async () => {
@@ -329,6 +406,35 @@ describe("the keyboard", () => {
     await settle(() => vi.advanceTimersByTime(1));
     expect(document.activeElement).toBe(terminal);
     terminal.remove();
+  });
+
+  const due = (terminalId: string) =>
+    aRow({ terminalId, claudeSessionId: terminalId, decision: "close", closesAt: null });
+  const closeByKeyboard = async (terminalId: string) => {
+    page.control("finishedOpenClose", terminalId)?.focus();
+    await page.press("finishedOpenClose", terminalId);
+    await settle(() => vi.advanceTimersByTime(50));
+  };
+
+  it("goes on to the next line when its tab has closed, and to the end after the last", async () => {
+    await openRows(due("t1"), due("t2"), due("t3"));
+    await closeByKeyboard("t2");
+    expect(document.activeElement).toBe(page.control("finishedOpenGoToTab", "t3"));
+    await closeByKeyboard("t3");
+    expect(document.activeElement).toBe(page.control("finishedOpenDone"));
+  });
+
+  it("goes to what is left of the place it came from", async () => {
+    const panel = document.createElement("div");
+    panel.innerHTML = "<p><button>Show them</button></p><button>Refresh</button>";
+    document.body.appendChild(panel);
+    panel.querySelector("button")?.focus();
+    await openRows(aHeldRow());
+    panel.querySelector("p")?.remove();
+    await page.show(null);
+    await settle(() => vi.advanceTimersByTime(1));
+    expect(document.activeElement).toBe(panel.querySelector("button"));
+    panel.remove();
   });
 
   it("goes to the tab when that is what was asked for", async () => {

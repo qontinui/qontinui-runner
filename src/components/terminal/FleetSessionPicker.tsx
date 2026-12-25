@@ -77,11 +77,12 @@ import { shortTenantId } from "./SpawnTenantPicker";
 import { mintTenantOf } from "./fleetWalker";
 import { RemoteSessionEndFlow, type RemoteEndTarget } from "./RemoteSessionEndFlow";
 import { CloseAllFinishedDialog, type BulkEndItem } from "./CloseAllFinishedDialog";
-import { closeAllButton, ownToClose } from "./closing/closeAll";
+import { closeAllButton, nothingToClose, ownToClose, type NotRead } from "./closing/closeAll";
 import { closeOrders, useCloseOrders } from "./closing/closeOrders";
 import type { ClosingRow } from "./closing/closingList";
 import { closingList } from "./closing/closingStore";
 import { useReadState } from "./closing/readStore";
+import { useMinuteClock } from "./closing/useMinuteClock";
 import { useFinishedFleetSessions } from "./useFinishedFleetSessions";
 import {
   closeAllFinishedCandidates,
@@ -92,6 +93,7 @@ import {
   FLEET_CLOSE_ALL_FINISHED_ID,
   FLEET_ENDED_HIDDEN_ID,
   FLEET_FINISHED_UNAVAILABLE_ID,
+  FLEET_NOTHING_TO_CLOSE_ID,
   type EndResultView,
 } from "./remoteSessionEndView";
 import { formatRelativeTime } from "../../lib/formatting";
@@ -615,10 +617,15 @@ export function FleetSessionPicker() {
     own: ClosingRow[];
     hostname: string;
     items: BulkEndItem[];
+    notRead: NotRead;
     moreExist: boolean;
+    partlyUnread: boolean;
   } | null>(null);
+  /** Why it asked nothing after the last click; null when it did ask. */
+  const [bulkNothing, setBulkNothing] = useState<string | null>(null);
   const ownRead = useReadState(closingList);
   const orders = useCloseOrders();
+  const minute = useMinuteClock();
   const finished = useFinishedFleetSessions(walkTenants);
   const refreshFinished = finished.refresh;
 
@@ -646,9 +653,9 @@ export function FleetSessionPicker() {
     [finished.read, endedHere],
   );
   const closeAll = closeAllButton({
-    own: ownToClose(ownRead.kind === "read" ? ownRead.value : null, orders)?.length ?? null,
+    own: ownToClose(ownRead.kind === "read" ? ownRead.value : null, orders, minute)?.length ?? null,
     elsewhere: finished.read.kind === "ok" ? finishedCandidates.length : null,
-    more: finished.read.kind === "ok" && finished.read.capped,
+    more: finished.read.kind === "ok" && (finished.read.capped || finished.read.partlyUnread),
     reading: ownRead.kind === "reading" || finished.read.kind === "loading",
   });
   const endedHiddenNote = endedHiddenMessage(
@@ -865,18 +872,25 @@ export function FleetSessionPicker() {
   const [bulkPreparing, setBulkPreparing] = useState(false);
   const openBulk = useCallback(async () => {
     setBulkPreparing(true);
+    setBulkNothing(null);
     try {
       const [list, read] = await Promise.all([closingList.read(), refreshFinished()]);
-      const own = ownToClose(list, closeOrders.all()) ?? [];
+      const own = ownToClose(list, closeOrders.all(), Date.now());
+      const notRead = { own: own === null, elsewhere: read.kind !== "ok" };
       const candidates =
         read.kind === "ok"
           ? closeAllFinishedCandidates(read.sessions, endedHere, read.callerDeviceId)
           : [];
-      if (own.length + candidates.length === 0) return;
+      if ((own?.length ?? 0) + candidates.length === 0) {
+        setBulkNothing(nothingToClose(notRead));
+        return;
+      }
       setBulk({
-        own,
+        own: own ?? [],
+        notRead,
         hostname: list?.hostname ?? "this computer",
         moreExist: read.kind === "ok" && read.capped,
+        partlyUnread: read.kind === "ok" && read.partlyUnread,
         items: candidates.map((s) => ({
           sessionId: s.sessionId,
           deviceId: s.deviceId,
@@ -1040,6 +1054,15 @@ export function FleetSessionPicker() {
         </button>
       </div>
 
+      {bulkNothing !== null && (
+        <p
+          role="status"
+          data-ui-bridge-id={FLEET_NOTHING_TO_CLOSE_ID}
+          className="px-3 py-1 text-[10px] text-[#e0af68] border-b border-[#2a2d3d]"
+        >
+          {bulkNothing}
+        </p>
+      )}
       {(finished.read.kind === "unavailable" || finished.read.kind === "error") && (
         <div
           data-ui-bridge-id={FLEET_FINISHED_UNAVAILABLE_ID}

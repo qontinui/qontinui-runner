@@ -1,6 +1,6 @@
 /**
- * How many finished sessions are still open on the user's other computers, as
- * each of them last reported it.
+ * How many finished sessions are still open on the other computers of the
+ * organisations this one belongs to, as each of them last reported it.
  */
 
 import { invoke } from "@tauri-apps/api/core";
@@ -69,8 +69,50 @@ export function parseOtherComputers(answer: unknown): OtherComputers {
 /** Only the summary is wanted, so the shortest list of sessions there can be. */
 const ASKED = { leftOpen: true, computers: true, limit: 1 };
 
+/** The organisations this computer belongs to. Null stands for the one it acts for by default. */
+async function organisations(): Promise<(string | null)[]> {
+  const answer: unknown = await invoke("get_active_tenant").catch(() => null);
+  const data = isRecord(answer) && isRecord(answer.data) ? answer.data : {};
+  const ids = Array.isArray(data.candidates) ? data.candidates.map(text) : [];
+  const known = ids.filter((id) => id !== null);
+  return known.length > 1 ? known : [null];
+}
+
+/**
+ * One answer out of one for each organisation. A computer that several of them
+ * know is taken from where its pile is the biggest: how far the numbers overlap
+ * is not known, so they are not added up.
+ */
+function merged(answers: readonly OtherComputers[]): OtherComputers {
+  const byId = new Map<string, OtherComputer>();
+  for (const computer of answers.flatMap(({ computers }) => computers)) {
+    const known = byId.get(computer.deviceId);
+    if (known === undefined || (computer.overADay ?? -1) > (known.overADay ?? -1)) {
+      byId.set(computer.deviceId, computer);
+    }
+  }
+  const callers = answers.map(({ callerDeviceId }) => callerDeviceId);
+  return {
+    callerDeviceId: callers.find((id) => id !== null) ?? null,
+    computers: [...byId.values()],
+  };
+}
+
+/** An organisation that cannot be read does not hide the others. Throws when none can. */
+async function readAll(): Promise<OtherComputers> {
+  const reads = await Promise.allSettled(
+    (await organisations()).map(async (tenant) => {
+      const args = tenant === null ? ASKED : { ...ASKED, tenant };
+      return parseOtherComputers(await invoke("fleet_sessions_list", { args }));
+    }),
+  );
+  const answers = reads.flatMap((read) => (read.status === "fulfilled" ? [read.value] : []));
+  if (answers.length === 0) throw new Error("no organisation's computers could be read");
+  return merged(answers);
+}
+
 export const otherComputers = createReadStore({
-  read: async () => parseOtherComputers(await invoke("fleet_sessions_list", { args: ASKED })),
+  read: readAll,
   everyMs: 10 * 60_000,
   // After a failed read nothing is known about them any more.
   goodForMs: 0,

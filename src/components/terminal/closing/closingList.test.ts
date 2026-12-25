@@ -152,8 +152,8 @@ describe("each decision", () => {
 
 describe("closing that does not work", () => {
   it("holds what nothing else holds", () => {
-    expect(says(aRow(), OFF)).toEqual(["Closing is switched off there, in the saved setting"]);
-    expect(says(aRow(), PAUSED)).toEqual(["Closing is paused there"]);
+    expect(says(aRow(), OFF)).toEqual(["Closing is switched off in the saved setting"]);
+    expect(says(aRow(), PAUSED)).toEqual(["Closing is paused"]);
     expect(says(aHeldRow(), OFF)).toEqual(["There is unsent text in it"]);
   });
 
@@ -161,9 +161,9 @@ describe("closing that does not work", () => {
     expect(whyNotByItself(ON)).toBeNull();
     expect(whyNotByItself({ ...OFF, state: "shadow" })?.says).toBe(whyNotByItself(OFF)?.says);
     expect(whyNotByItself({ ...OFF, source: "settings_unreadable" })?.says).toBe(
-      "Closing has stopped there: the settings file cannot be read",
+      "Closing has stopped: the settings file cannot be read",
     );
-    expect(whyNotByItself({ ...OFF, source: null })?.says).toBe("Closing is off there");
+    expect(whyNotByItself({ ...OFF, source: null })?.says).toBe("Closing is off");
   });
 });
 

@@ -107,7 +107,7 @@ describe("it is there", () => {
     const off = { state: "off", source: "machine_switch", since: null };
     await look(aList({ rows: oldRows(6), closing: off }), null);
     expect(page.text()).toContain(
-      "What holds most of them: closing is switched off there, by that computer's own switch.",
+      "still open on spaceship. Closing is switched off by the computer's own switch.",
     );
   });
 
@@ -136,6 +136,17 @@ describe("with several computers", () => {
       /^12 sessions that finished over a day ago are still open on nawa\..*2 other computers need a look too/,
     );
   });
+});
+
+it("the other computers are one press away, also when this one is the worst", async () => {
+  await look(aList({ rows: oldRows(6) }));
+  expect(page.control("pileLineOthers")).toBeNull();
+  await look(aList({ rows: oldRows(9) }), [nawa({ overADay: 7 })]);
+  expect(page.control("pileLine")?.dataset.computer).toBe("here");
+  expect(page.control("pileLineOthers")?.title).toContain("still open on nawa.");
+  await page.press("pileLineOthers");
+  expect(mocks.openUrl).toHaveBeenCalledWith("https://web.example/admin/coord/unfinished");
+  expect(line.onShowHere).not.toHaveBeenCalled();
 });
 
 describe("“Show them”", () => {
@@ -225,9 +236,9 @@ it("never takes the keyboard from the terminal", async () => {
   const terminal = document.createElement("textarea");
   document.body.appendChild(terminal);
   terminal.focus();
-  await look(aList({ rows: oldRows(6) }));
+  await look(aList({ rows: oldRows(6) }), [nawa()]);
   expect(document.activeElement).toBe(terminal);
-  for (const name of ["pileLineShow", "pileLinePutAway"] as const) {
+  for (const name of ["pileLineShow", "pileLineOthers", "pileLinePutAway"] as const) {
     // A browser moves the focus on the press of the button, unless that is prevented.
     const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
     page.control(name)?.dispatchEvent(press);

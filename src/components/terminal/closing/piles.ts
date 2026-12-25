@@ -1,5 +1,5 @@
 /**
- * The computers of the user where finished sessions have piled up: more than a
+ * The computers where finished sessions have piled up: more than a
  * few that finished over a day ago are still open there, or closing has been
  * paused for more than a day.
  */
@@ -12,6 +12,7 @@ import {
   isOverADay,
   oldPile,
   PILE_OVER,
+  type Pause,
   type PileCause,
 } from "./pageWords";
 import type { ReadState } from "./readStore";
@@ -29,9 +30,11 @@ export interface Pile {
 interface Standing {
   computer: string;
   hostname: string;
+  /** Of the others nobody says whose they are. */
+  own: boolean;
   overADay: number;
   /** Null when closing is not paused. */
-  pausedSince: string | number | null;
+  pause: Pause | null;
   cause: PileCause;
 }
 
@@ -53,14 +56,14 @@ function here(list: ClosingList, now: number): Standing {
   const { closing } = list;
   const paused = closing.state === "paused";
   // One switch holds every tab, so it comes before what else holds some.
-  const switchedOff = paused ? null : whyNotByItself(closing);
+  const stopped = paused ? null : whyNotByItself(closing);
   return {
     computer: HERE,
     hostname: list.hostname ?? "this computer",
+    own: true,
     overADay: list.overADay,
-    pausedSince: paused ? closing.since : null,
-    cause:
-      switchedOff === null ? mostCommonCause(list, now) : { kind: "held", reason: switchedOff },
+    pause: paused ? closing : null,
+    cause: stopped === null ? mostCommonCause(list, now) : { kind: "stopped", reason: stopped },
   };
 }
 
@@ -77,12 +80,13 @@ function causeThere(computer: OtherComputer): PileCause {
 }
 
 function there(computer: OtherComputer): Standing {
-  const { deviceId, hostname, overADay, closing, closingSince } = computer;
+  const { deviceId, hostname, overADay, closing, closingSince, closingSource } = computer;
   return {
     computer: deviceId,
     hostname,
+    own: false,
     overADay: overADay ?? 0,
-    pausedSince: closing === "paused" ? closingSince : null,
+    pause: closing === "paused" ? { since: closingSince, source: closingSource } : null,
     cause: causeThere(computer),
   };
 }
@@ -109,12 +113,12 @@ export function piles(
   }
   return standings
     .sort((a, b) => b.overADay - a.overADay)
-    .flatMap(({ computer, hostname, overADay, pausedSince, cause }) => {
+    .flatMap(({ computer, hostname, own, overADay, pause, cause }) => {
       if (overADay > PILE_OVER) {
-        return [{ computer, says: oldPile(overADay, hostname, cause, now) }];
+        return [{ computer, says: oldPile(overADay, { hostname, own }, cause, now) }];
       }
-      return isOverADay(pausedSince, now)
-        ? [{ computer, says: closingIsPaused(hostname, pausedSince, now) }]
+      return pause !== null && isOverADay(pause.since, now)
+        ? [{ computer, says: closingIsPaused(hostname, pause, now) }]
         : [];
     });
 }

@@ -111,7 +111,7 @@ read the class from the IR, from this table, or off the element's own
   palette's search / close, Suggest groups (preview only), the rail toggle,
   the resize handle, the hover card, the unseen dot, bulk Clear, close
   Cancel, Force close (arms the second confirmation only), the Include and
-  per-session ticks, `recently-closed.more` / `.message`, both Show them, and
+  per-session ticks, `recently-closed.more` / `.message`, both Show them, `pile-line.others`, and
   `finished-open.close-anyway` (it only asks).
 - **Drive org changes through `session-org`, not a drag.** Drag-and-drop
   is the operator's path; `POST

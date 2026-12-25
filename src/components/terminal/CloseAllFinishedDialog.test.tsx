@@ -17,6 +17,7 @@ import { anEmptyWindow, settle, type Shown } from "./closing/dom.testkit";
 import {
   describeEndResult,
   fleetCloseAllFinishedResultId,
+  FLEET_CLOSE_ALL_FINISHED_CANCEL_ID,
   FLEET_CLOSE_ALL_FINISHED_CONFIRM_ID,
   FLEET_CLOSE_ALL_FINISHED_DIALOG_ID,
 } from "./remoteSessionEndView";
@@ -123,21 +124,28 @@ describe("the whole run", () => {
   let runner: ReturnType<typeof aRunner>;
   let page: Shown;
   const onEnded = vi.fn();
+  const onClose = vi.fn();
 
   const byId = (id: string) =>
     document.querySelector<HTMLElement>(`[data-ui-bridge-id="${id}"]`) as HTMLElement;
   const dialog = () => byId(FLEET_CLOSE_ALL_FINISHED_DIALOG_ID).textContent;
   const line = (id: string) => byId(fleetCloseAllFinishedResultId(id)).textContent;
   const confirm = () => settle(() => byId(FLEET_CLOSE_ALL_FINISHED_CONFIRM_ID).click());
-  const ask = (rows: ClosingRow[], items: BulkEndItem[], moreExist = false) =>
+  const ALL_READ = {
+    notRead: { own: false, elsewhere: false },
+    moreExist: false,
+    partlyUnread: false,
+  };
+  const ask = (rows: ClosingRow[], items: BulkEndItem[], read: Partial<typeof ALL_READ> = {}) =>
     page.show(
       <CloseAllFinishedDialog
         own={rows}
         hostname="spaceship"
         items={items}
-        moreExist={moreExist}
+        {...ALL_READ}
+        {...read}
         onEnded={onEnded}
-        onClose={() => {}}
+        onClose={onClose}
       />,
     );
 
@@ -154,7 +162,7 @@ describe("the whole run", () => {
   });
 
   it("lists every session with its computer and sends nothing before it is confirmed", async () => {
-    await ask(own, elsewhere, true);
+    await ask(own, elsewhere, { moreExist: true });
     expect(dialog()).toContain(
       "Close 5 finished sessions: 3 on this computer and 2 on other computers?",
     );
@@ -162,6 +170,28 @@ describe("the whole run", () => {
     expect([line("t1"), line("a")]).toEqual(["spaceship · one", "nawa · plan-a"]);
     expect(runner.asked).toEqual([]);
     expect(mocks.remoteSessionEnd).not.toHaveBeenCalled();
+  });
+
+  it("says which part could not be read, and does not call that more", async () => {
+    await ask([], elsewhere, { notRead: { own: true, elsewhere: false } });
+    expect(dialog()).toContain("Close 2 finished sessions: 2 on other computers?");
+    expect(dialog()).toContain(
+      "Which finished sessions are still open on this computer could not be read.",
+    );
+    await ask(own, elsewhere, { partlyUnread: true });
+    expect(dialog()).toContain("Not every organisation could be read");
+    expect(dialog()).not.toContain("There are more there");
+    expect(dialog()).not.toContain("on this computer could not be read");
+  });
+
+  it("leaves no result behind that would stand in the list later", async () => {
+    runner.answer = async () => ({ result: "not_closed", reasons: ["unsent_text"] });
+    await ask([own[0]], []);
+    await confirm();
+    expect(closeOrders.all().size).toBe(1);
+    await settle(() => byId(FLEET_CLOSE_ALL_FINISHED_CANCEL_ID).click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(closeOrders.all().size).toBe(0);
   });
 
   it("closes this computer's through its runner, one after the other", async () => {

@@ -91,6 +91,7 @@ export const SESSION_ORG_CONTROLS = {
   // panel's own line, and the list that both of them open
   pileLine: control("pile-line", "read"),
   pileLineShow: control("pile-line.show", "read"),
+  pileLineOthers: control("pile-line.others", "read"),
   pileLinePutAway: control("pile-line.put-away", "write"),
   finishedOpen: control("finished-open", "read"),
   finishedOpenShow: control("finished-open.show", "read"),

@@ -1606,7 +1606,7 @@
     {
       "id": "session-org-finished-open-list",
       "name": "Finished Sessions Still Open (List)",
-      "description": "A dialog with one line for each finished session whose tab is still open: what holds it, since when, who ends that, and when it closes by itself. A line carries `data-decision` (the runner's `wait`, `list` or `close`) and, after an order to close it, `data-order` (`closing`, `closed`, `gone`, `not_closed` or `unknown`); only the runner's own word is shown as closed. Close (`terminal.session-org.finished-open.close-<terminalId>`, destructive) is there when nothing holds the tab. Close anyway (`….close-anyway-<terminalId>`, read) only names what would end with the tab; Close the tab (`….close-confirm-<terminalId>`, destructive) then sends it. Conditional state: Show them was pressed in the panel or in the line above the terminals.",
+      "description": "A dialog with one line for each finished session whose tab is still open: what holds it, since when, who ends that, and when it closes by itself. A line carries `data-decision` (the runner's `wait`, `list` or `close`) and, after an order to close it, `data-order` (`closing`, `closed`, `gone`, `outlived`, `not_closed`, `left_alone` or `unknown`); only the runner's own word is shown as closed. Close (`terminal.session-org.finished-open.close-<terminalId>`, destructive) is there when nothing holds the tab. Close anyway (`….close-anyway-<terminalId>`, read) only names what would end with the tab; Close the tab (`….close-confirm-<terminalId>`, destructive) then sends it. Conditional state: Show them was pressed in the panel or in the line above the terminals.",
       "isInitial": false,
       "assertions": [
         {
@@ -1651,7 +1651,7 @@
     {
       "id": "session-org-pile-line",
       "name": "Old Finished Sessions (Line Above the Terminals)",
-      "description": "One line above the terminals while more than five sessions that finished over a day ago are still open on this computer or on another one of the user, or closing has been paused there for more than a day. It names the worst computer (`data-computer` = `here` or the device id), how many, what holds most of them and what ends that. Nothing is shown about what could not be read. Conditional state: such a computer exists and its line was not put away today.",
+      "description": "One line above the terminals while more than five sessions that finished over a day ago are still open on this computer or on another one of the user, or closing has been paused there for more than a day. It names the worst computer (`data-computer` = `here` or the device id), how many, what holds most of them and what ends that. For this computer Show them opens the list, for another one the web page in the browser. When other computers need a look too, a button with their number (`terminal.session-org.pile-line.others`, read) opens the web page. Nothing is shown about what could not be read. Conditional state: such a computer exists and its line was not put away today.",
       "isInitial": false,
       "assertions": [
         {

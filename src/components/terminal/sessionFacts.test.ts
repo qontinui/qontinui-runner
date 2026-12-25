@@ -209,6 +209,12 @@ describe("closable", () => {
     expect(closable({ kind: "unread" }).known).toBe(false);
     expect(read(aList({ rows: null })).known).toBe(false);
   });
+
+  it("is unknown of a tab whose session id is not known", () => {
+    const closing = { kind: "read", value: aList({ rows: [] }) } as const;
+    const facts = buildSessionFacts(sources({ closing, claudeSessionId: null }));
+    expect(facts.closable.known).toBe(false);
+  });
 });
 
 describe("buildSessionFacts", () => {

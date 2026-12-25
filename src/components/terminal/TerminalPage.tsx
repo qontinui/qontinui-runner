@@ -42,6 +42,7 @@ import {
   useZoneMetadata,
   TransitionEffectsProvider,
   useTransitionEffects,
+  usePageSessionGetter,
   UIStateProvider,
   useUIStateCx,
 } from "./contexts";
@@ -1078,6 +1079,7 @@ function TerminalPageInner({
   );
 
   const goToPane = useGoToPane();
+  const getPageSession = usePageSessionGetter();
   const transitionEffects = useTransitionEffects();
   const { handleRestartInZone } = transitionEffects;
 
@@ -2050,12 +2052,14 @@ function TerminalPageInner({
             <FinishedOpenDialog
               pages={pages ?? []}
               onGoToTab={({ terminalId, page, name }) => {
-                if (goToPane({ terminalId, pageId: page }) === "not-found") {
-                  workflowGen.setNotification({
-                    message: `“${name}” is on a page that this window does not show.`,
-                    type: "error",
-                  });
-                }
+                if (goToPane({ terminalId, pageId: page }) === "revealed") return;
+                workflowGen.setNotification({
+                  message:
+                    getPageSession(page) === null
+                      ? `“${name}” is on a page that this window does not show.`
+                      : `“${name}” is not on its page any more: its tab has ended or was moved.`,
+                  type: "error",
+                });
               }}
               onDismiss={() => setShowFinishedOpen(false)}
             />

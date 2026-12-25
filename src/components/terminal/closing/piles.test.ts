@@ -47,8 +47,8 @@ describe("this computer", () => {
       {
         computer: HERE,
         says:
-          "6 sessions that finished over a day ago are still open on spaceship. What holds most " +
-          "of them: there is unsent text in it. Only you can end this, in the tab.",
+          "6 sessions that finished over a day ago are still open on spaceship. Most of them " +
+          "are sessions with unsent text. Only you can end this, in the tab.",
       },
     ]);
     expect(lines(read(aList({ rows: oldRows(5) })))).toEqual([]);
@@ -75,12 +75,20 @@ describe("this computer", () => {
     expect(lines(read(paused(NOW - DAY + HOUR)))).toEqual([]);
   });
 
+  it("a pause because the runner lost its memory says so", () => {
+    const closing = { state: "paused", source: "memory_unreadable", since: NOW - 2 * DAY };
+    expect(lines(read(aList({ rows: oldRows(1), closing })))[0].says).toBe(
+      "Closing has been paused on spaceship since 21 Dec, 14:30, because the runner's memory of " +
+        "its finished sessions could not be read. In a day the hourly job has not lifted the pause.",
+    );
+  });
+
   it("closing that is switched off does not hide the pile: it is named as what holds it", () => {
     const off = { state: "off", source: "setting", since: null };
     const [line] = lines(read(aList({ rows: oldRows(6), closing: off })));
     expect(line.says).toBe(
-      "6 sessions that finished over a day ago are still open on spaceship. What holds most of " +
-        "them: closing is switched off there, in the saved setting. Only you can switch it on again.",
+      "6 sessions that finished over a day ago are still open on spaceship. Closing is switched " +
+        "off in the saved setting. Only you can switch it on again.",
     );
   });
 
@@ -101,7 +109,7 @@ describe("this computer", () => {
       })),
     ];
     expect(lines(read(aList({ rows })))[0].says).toContain(
-      "What holds most of them: it runs a repeating job.",
+      "Most of them are sessions running a repeating job.",
     );
   });
 
@@ -133,7 +141,7 @@ describe("another computer", () => {
     const line = lines(nothingHere, others({ overADay: 12, closing: "not_reported" }))[0];
     expect(line).toEqual({
       computer: "device-nawa",
-      says: "12 sessions that finished over a day ago are still open on nawa. The runner there is too old to close them. Restart it when it suits you.",
+      says: "12 sessions that finished over a day ago are still open on nawa. The runner there is too old to close them. Its owner can restart it.",
     });
   });
 
@@ -146,12 +154,27 @@ describe("another computer", () => {
     };
     expect(lines(nothingHere, others(off))[0].says).toBe(
       "6 sessions that finished over a day ago are still open on nawa. Closing is switched off " +
-        "there since 11:30. Only you can switch it on again.",
+        "there since 11:30. Only its owner can switch it on again.",
     );
   });
 
   it.each([
-    [{ overADayTopReason: "person_present" }, "What holds most of them: somebody typed in"],
+    [
+      { overADayTopReason: "person_present" },
+      "on nawa. Most of them are sessions that somebody used within the last hour. It ends by itself",
+    ],
+    [
+      { overADayTopReason: "unsent_text" },
+      "with unsent text. Only somebody at that computer can end this, in the tab.",
+    ],
+    [
+      { overADayTopReason: "coord_unreadable" },
+      "Most of them are sessions on a runner that has lost contact.",
+    ],
+    [
+      { overADayTopReason: "closing_off:setting" },
+      "held because closing is off. Only its owner can switch it on again.",
+    ],
     [{ overADayTopReason: null }, "No reason was reported."],
     [{ overADayTopReason: undefined }, "What holds most of them could not be read."],
   ])("with %j", (over, words) => {

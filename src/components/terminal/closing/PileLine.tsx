@@ -1,6 +1,6 @@
 /**
  * The line above the terminals about finished sessions that have piled up, on
- * this computer or on another one of the user. There is nothing at all while
+ * this computer or on another one. There is nothing at all while
  * no computer needs a look, and nothing about what could not be read.
  */
 
@@ -36,11 +36,7 @@ export function PileLine({
   );
   if (worst === undefined) return null;
 
-  const show = () => {
-    if (worst.computer === HERE) {
-      onShowHere();
-      return;
-    }
+  const openPage = () => {
     openWebApp("/admin/coord/unfinished").catch((e: unknown) =>
       onFailed(describeThrown(e, "The page in the browser could not be opened")),
     );
@@ -57,18 +53,22 @@ export function PileLine({
         {worst.says}
       </p>
       {rest.length > 0 && (
-        <span
-          className="shrink-0 text-[#c0caf5]/70"
-          title={rest.map(({ says }) => says).join("\n")}
+        <button
+          type="button"
+          {...sessionOrgControlAttrs("pileLineOthers")}
+          title={["Show all computers in the browser", ...rest.map(({ says }) => says)].join("\n")}
+          onMouseDown={keepTheFocus}
+          onClick={openPage}
+          className="shrink-0 rounded px-1.5 py-0.5 text-[#c0caf5]/70 hover:bg-[#e0af68]/15 hover:text-[#c0caf5]"
         >
           {counted(rest.length, "other computer needs", "other computers need")} a look too
-        </span>
+        </button>
       )}
       <button
         type="button"
         {...sessionOrgControlAttrs("pileLineShow")}
         onMouseDown={keepTheFocus}
-        onClick={show}
+        onClick={worst.computer === HERE ? onShowHere : openPage}
         className="shrink-0 rounded px-1.5 py-0.5 font-medium text-[#e0af68] hover:bg-[#e0af68]/15"
       >
         Show them

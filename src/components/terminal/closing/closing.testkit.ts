@@ -1,5 +1,7 @@
 /** Finished sessions and the runner's list of them, for the tests: override what a test is about. */
 
+import type { CloseState } from "./closeOnRequest";
+import type { CloseOrder } from "./closeOrders";
 import type { ClosingList, ClosingRow } from "./closingList";
 
 /** 23 December 2026, half past two in the afternoon, on the clock of the machine. */
@@ -35,6 +37,21 @@ export function aHeldRow(over: Partial<ClosingRow> = {}): ClosingRow {
     finishedAt: NOW - 2 * HOUR,
     ...over,
   });
+}
+
+/** One the runner leaves alone, because another session runs in the tab or it is being moved. */
+export function aRowLeftAlone(over: Partial<ClosingRow> = {}): ClosingRow {
+  return aRow({ decision: "elsewhere", closesAt: null, ...over });
+}
+
+/** An order that was answered just now, or still runs. */
+export function anOrder(
+  row: ClosingRow,
+  state: CloseState,
+  over: Partial<CloseOrder> = {},
+): CloseOrder {
+  const settledAt = state.kind === "closing" ? null : NOW;
+  return { row, checked: undefined, state, settledAt, sent: true, read: false, ...over };
 }
 
 /** `n` sessions that finished two days ago, each with its own tab. */
@@ -97,6 +114,7 @@ export interface CloseAnswer {
   result: string;
   reasons?: string[];
   closesAt?: number;
+  processes?: number[];
 }
 
 /** The runner's two doors for finished sessions, answering as the test says. */
@@ -104,8 +122,10 @@ export function aRunner() {
   const runner = {
     /** Null: the list cannot be read. */
     list: aList() as ClosingList | null,
-    /** Null: the request to close a tab fails. */
-    answer: async (_terminalId: string): Promise<CloseAnswer | null> => ({ result: "closed" }),
+    /** Null: the request to close a tab fails. A number: with this HTTP status. */
+    answer: async (_terminalId: string): Promise<CloseAnswer | number | null> => ({
+      result: "closed",
+    }),
     /** The requests to close a tab: which one, and the body. */
     asked: [] as [terminalId: string, body: unknown][],
     fetch: async (url: string, init?: RequestInit): Promise<Response> => {
@@ -116,6 +136,7 @@ export function aRunner() {
       } else {
         runner.asked.push([terminalId, JSON.parse(String(init?.body))]);
         const answer = await runner.answer(terminalId);
+        if (typeof answer === "number") return new Response(null, { status: answer });
         data = answer && { success: true, data: { terminalId, reasons: [], ...answer } };
       }
       return data ? Response.json(data) : new Response(null, { status: 500 });

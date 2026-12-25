@@ -446,7 +446,7 @@ describe("walkFinishedAcrossTenants — one walk per tenant, each row ending und
       if (tenant === T2) throw "GET /coord/sessions/fleet returned 500";
       return page([row({ sessionId: "a" })]);
     });
-    expect(read.kind === "ok" && read.capped).toBe(true);
+    expect(read).toMatchObject({ kind: "ok", capped: false, partlyUnread: true });
     expect(read.kind === "ok" && read.sessions.length).toBe(1);
   });
 

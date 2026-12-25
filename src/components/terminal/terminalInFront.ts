@@ -4,7 +4,8 @@
  *
  * The runner leaves a finished tab open while somebody is at it. So only a real
  * key press or pointer movement reports, never a timer: a person who has walked
- * away must not keep a tab open.
+ * away must not keep a tab open. Reading or scrolling in a terminal that does not
+ * have the keyboard is not reported.
  */
 
 import { useEffect } from "react";

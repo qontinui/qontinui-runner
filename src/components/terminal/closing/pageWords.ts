@@ -1,8 +1,6 @@
 /**
- * What the window says about finished sessions whose tab is still open.
- *
- * The reader is taken as the computer's owner, so the page's sentences for
- * anybody else are left out.
+ * What the window says about finished sessions whose tab is still open. Whoever
+ * reads it is taken as the owner of this computer, and of no other one.
  */
 // Twin: qontinui-web, …/admin/coord/unfinished/_lib/ (heldReasons, words, firstSentence, closeOutcome). Change a sentence in both.
 
@@ -48,8 +46,12 @@ export function isOverADay(at: string | number | null | undefined, now: number):
 export interface HeldReason {
   /** What the line says about the tab. No full stop. */
   says: string;
-  /** Who ends it, and when. A sentence. */
+  /** Who ends it, and when, for the computer's owner. A sentence. */
   endedBy: string;
+  /** The same for anybody else, where the owner's sentence says "you". */
+  endedByForOthers?: string;
+  /** The same reason for several tabs, read after their number. */
+  counted: string;
   /** It waits for a person: nothing else ends it. */
   needsPerson: boolean;
   /**
@@ -60,10 +62,15 @@ export interface HeldReason {
 }
 
 const HOURLY_JOB = "The hourly job ends this.";
-const IN_THE_TAB = { endedBy: "Only you can end this, in the tab.", needsPerson: true };
+const IN_THE_TAB = {
+  endedBy: "Only you can end this, in the tab.",
+  endedByForOthers: "Only somebody at that computer can end this, in the tab.",
+  needsPerson: true,
+};
 const NO_EXIT: HeldReason = {
   says: "It did not exit when asked",
   endedBy: HOURLY_JOB,
+  counted: "that did not exit when asked",
   needsPerson: false,
   endsWithTab: "Whatever kept it from exiting when it was asked",
 };
@@ -72,117 +79,138 @@ const REASONS: Readonly<Record<string, HeldReason>> = {
   background_work: {
     says: "A command, an agent or a monitor is still running",
     endedBy: "It ends by itself; after three hours the hourly job asks the session about it.",
+    counted: "still running a command, an agent or a monitor",
     needsPerson: false,
     endsWithTab: "The command, agent or monitor that is still running in it",
   },
   wake_up_pending: {
     says: "It has set itself a wake-up",
     endedBy: "It ends by itself, ten minutes after the wake-up.",
+    counted: "with a wake-up set",
     needsPerson: false,
     endsWithTab: "The wake-up it has set itself",
   },
   person_present: {
     says: "Somebody typed in this tab, or had it in front, within the last hour",
     endedBy: "It ends by itself, an hour after that.",
+    counted: "that somebody used within the last hour",
     needsPerson: false,
     endsWithTab: "Whatever somebody is doing in it right now",
   },
   dialog_open: {
     ...IN_THE_TAB,
     says: "A dialog is open in the tab",
+    counted: "with an open dialog",
     endsWithTab: "The open dialog, without an answer",
   },
   unsent_text: {
     ...IN_THE_TAB,
     says: "There is unsent text in it",
+    counted: "with unsent text",
     endsWithTab: "The unsent text",
-  },
-  operator_question_open: {
-    says: "It waits for your answer",
-    endedBy: "Your answer ends it; after a day the hourly job takes it over.",
-    needsPerson: true,
-    endsWithTab: "Its wait for your answer: nothing else would act on it",
   },
   repeating_schedule: {
     says: "It runs a repeating job",
     endedBy: "The hourly job asks the session whether the job is still wanted.",
+    counted: "running a repeating job",
     needsPerson: false,
     endsWithTab: "Its repeating job",
   },
   first_ci_result: {
     says: "Its pull request has no first CI result yet",
     endedBy: "It ends by itself, at most two hours after the finish.",
+    counted: "with no first CI result yet",
     needsPerson: false,
     endsWithTab: "Its wait for the first CI result of its pull request",
   },
   own_unsaved_work: {
     says: "Work in its own worktree exists only there",
     endedBy: HOURLY_JOB,
+    counted: "with work that exists only on that computer",
     needsPerson: false,
     endsWithTab: null,
   },
   finish_taken_back: {
     says: "It went on working after it reported finished",
     endedBy: HOURLY_JOB,
+    counted: "that went on working after the finish",
     needsPerson: false,
     endsWithTab: "Anything it is still doing after its finish",
   },
   activity_unreadable: {
     says: "The runner cannot tell whether it is working",
     endedBy: HOURLY_JOB,
+    counted: "that may still be working: the runner cannot tell",
     needsPerson: false,
     endsWithTab: "Whatever it is doing: the runner cannot tell whether it is working",
   },
   exit_refused: NO_EXIT,
   exit_stuck: NO_EXIT,
   coord_unreadable: {
-    says: "This computer's runner has lost contact",
+    says: "Its runner has lost contact",
     endedBy: HOURLY_JOB,
+    counted: "on a runner that has lost contact",
     needsPerson: false,
     endsWithTab: null,
   },
   overlord_exempt: {
-    says: "You pressed “Hands off” for it",
-    endedBy: "It stays open until you close it or press that again.",
+    says: "Its user keeps it open (“Hands off”)",
+    endedBy: "It stays open until you close it or press “Hands off” again.",
+    endedByForOthers: "It stays open until its user closes it or presses “Hands off” again.",
+    counted: "that their user keeps open",
     needsPerson: false,
     endsWithTab: null,
   },
   overlord_exemption_unreadable: {
-    says: "Whether you pressed “Hands off” for it could not be read",
+    says: "Whether its user pressed “Hands off” for it could not be read",
     endedBy: HOURLY_JOB,
+    counted: "whose “Hands off” could not be read",
     needsPerson: false,
     endsWithTab: null,
   },
   closing_paused: {
-    says: "Closing is paused there",
+    says: "Closing is paused",
     endedBy: "The hourly job ends this, once it has the cause.",
+    counted: "held because closing is paused",
     needsPerson: false,
     endsWithTab: null,
   },
   closing_off: {
-    says: "Closing is off there",
+    says: "Closing is off",
     endedBy: "Unless you switched it off yourself, the hourly job ends this.",
+    endedByForOthers: "Unless its owner switched it off, the hourly job ends this.",
+    counted: "held because closing is off",
     needsPerson: false,
     endsWithTab: null,
   },
 };
 
-const SWITCH_IT_ON = "Only you can switch it on again.";
+const SWITCH_IT_ON = {
+  endedBy: "Only you can switch it on again.",
+  endedByForOthers: "Only its owner can switch it on again.",
+};
 
-/** `closing_off:<source>`: what switched closing off. */
-const OFF_BY: Readonly<Record<string, Partial<HeldReason>>> = {
-  setting: {
-    says: "Closing is switched off there, in the saved setting",
-    endedBy: SWITCH_IT_ON,
+/** What paused closing when it was not a close that ended something. */
+export const MEMORY_UNREADABLE = "memory_unreadable";
+const NO_MEMORY = "the runner's memory of its finished sessions could not be read";
+
+/** `<word>:<source>`: what switched closing off, or paused it. */
+const STOPPED_BY: Readonly<Record<string, Partial<HeldReason>>> = {
+  "closing_off:setting": {
+    ...SWITCH_IT_ON,
+    says: "Closing is switched off in the saved setting",
   },
-  machine_switch: {
-    says: "Closing is switched off there, by that computer's own switch",
-    endedBy: SWITCH_IT_ON,
+  "closing_off:machine_switch": {
+    ...SWITCH_IT_ON,
+    says: "Closing is switched off by the computer's own switch",
   },
-  settings_unreadable: {
-    says: "Closing has stopped there: the settings file cannot be read",
+  "closing_off:settings_unreadable": {
+    says: "Closing has stopped: the settings file cannot be read",
     endedBy: HOURLY_JOB,
+    endedByForOthers: undefined,
+    counted: "held because the settings file there cannot be read",
   },
+  [`closing_paused:${MEMORY_UNREADABLE}`]: { says: `Closing is paused: ${NO_MEMORY}` },
 };
 
 /** A reason word in the words of the page. */
@@ -195,15 +223,19 @@ export function heldReason(word: string): HeldReason {
     return {
       says: `Held by “${word}”`,
       endedBy: "This window does not know that word, so it cannot say who ends it.",
+      counted: `held by “${word}”`,
       needsPerson: false,
       endsWithTab: `Whatever “${word}” stands for: this window does not know that word`,
     };
   }
   if (source === null) return known;
-  if (name === "closing_off" && Object.hasOwn(OFF_BY, source)) {
-    return { ...known, ...OFF_BY[source] };
-  }
+  if (Object.hasOwn(STOPPED_BY, word)) return { ...known, ...STOPPED_BY[word] };
   return { ...known, says: `${known.says} (${source})` };
+}
+
+/** Who ends it, for this reader. `own`: the computer is the reader's. */
+function whoEnds(reason: Pick<HeldReason, "endedBy" | "endedByForOthers">, own: boolean): string {
+  return own ? reason.endedBy : (reason.endedByForOthers ?? reason.endedBy);
 }
 
 // A pile, or a pause, that has lasted for a day
@@ -215,6 +247,8 @@ export const PILE_OVER = 5;
 export type PileCause =
   | { kind: "too_old" }
   | { kind: "switched_off"; since: string | number | null }
+  /** What stops closing for all of them. The page asks the computer's line for it. */
+  | { kind: "stopped"; reason: HeldReason }
   /** What holds most of them. */
   | { kind: "held"; reason: HeldReason }
   /** Nobody reported a reason. */
@@ -223,18 +257,20 @@ export type PileCause =
   /** Nothing holds most of them. The page has no such case: its list is old. */
   | { kind: "closing" };
 
-function lowerFirst(text: string): string {
+export function lowerFirst(text: string): string {
   return text.charAt(0).toLowerCase() + text.slice(1);
 }
 
-function whyPiled(cause: PileCause, now: number): string {
+function whyPiled(cause: PileCause, own: boolean, now: number): string {
   switch (cause.kind) {
     case "too_old":
-      return "The runner there is too old to close them. Restart it when it suits you.";
+      return `The runner there is too old to close them. ${own ? "Restart it when it suits you." : "Its owner can restart it."}`;
     case "switched_off":
-      return `Closing is switched off there ${sinceWhen(cause.since, now)}. ${SWITCH_IT_ON}`;
+      return `Closing is switched off there ${sinceWhen(cause.since, now)}. ${whoEnds(SWITCH_IT_ON, own)}`;
+    case "stopped":
+      return `${cause.reason.says}. ${whoEnds(cause.reason, own)}`;
     case "held":
-      return `What holds most of them: ${lowerFirst(cause.reason.says)}. ${cause.reason.endedBy}`;
+      return `Most of them are sessions ${cause.reason.counted}. ${whoEnds(cause.reason, own)}`;
     case "not_reported":
       return "No reason was reported.";
     case "unread":
@@ -245,17 +281,25 @@ function whyPiled(cause: PileCause, now: number): string {
 }
 
 /** Which computer, how many, what holds most of them, and what ends that. */
-export function oldPile(count: number, hostname: string, cause: PileCause, now: number): string {
-  return `${counted(count, "session")} that finished over a day ago are still open on ${hostname}. ${whyPiled(cause, now)}`;
-}
-
-export function closingIsPaused(
-  hostname: string,
-  since: string | number | null,
+export function oldPile(
+  count: number,
+  { hostname, own }: { hostname: string; own: boolean },
+  cause: PileCause,
   now: number,
 ): string {
+  return `${counted(count, "session")} that finished over a day ago are still open on ${hostname}. ${whyPiled(cause, own, now)}`;
+}
+
+export interface Pause {
+  since: string | number | null;
+  /** What paused it, as the runner names it. */
+  source: string | null;
+}
+
+export function closingIsPaused(hostname: string, { since, source }: Pause, now: number): string {
+  const why = source === MEMORY_UNREADABLE ? NO_MEMORY : "a tab was closed there with work left";
   const long = isOverADay(since, now);
-  const paused = `Closing ${long ? "has been" : "is"} paused on ${hostname} ${sinceWhen(since, now)}, because a tab was closed there with work left.`;
+  const paused = `Closing ${long ? "has been" : "is"} paused on ${hostname} ${sinceWhen(since, now)}, because ${why}.`;
   return long
     ? `${paused} In a day the hourly job has not lifted the pause.`
     : `${paused} The hourly job lifts the pause once it has the cause.`;
@@ -277,7 +321,7 @@ export const CLOSE_ANYWAY = {
   nothingEnds: "Nothing that its runner has reported.",
   confirm: "Close the tab",
   unread: "Not closed: what holds it now could not be read. Look again before you close it.",
-  over: "No longer left open: it has closed, or it went back to work. Nothing was sent.",
+  over: "No longer left open: it has closed, it went back to work, or its user keeps it open now. Nothing was sent.",
   workedAgain: "Not closed: it has worked again since then. Look again before you close it.",
   somethingNew: ({ says }: HeldReason) =>
     `Not closed: something new is in the tab. ${says}. Look again before you close it.`,

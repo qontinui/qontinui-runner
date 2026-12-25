@@ -29,18 +29,24 @@ function rank(row: ClosingRow, closing: ClosingSwitch): number {
 /**
  * What needs a person first, what closes by itself last, each the oldest finish
  * first. A tab with an order keeps the place it had when the order was given,
- * also after it has closed, so that its line can say what came of it.
+ * also when it is not listed any more, so that its line can say what came of it.
  */
-export function openTabs({ rows, closing }: ClosingList, orders: CloseOrders): OpenTab[] {
+export function openTabs(
+  { rows, closing }: ClosingList,
+  orders: CloseOrders,
+  now: number,
+): OpenTab[] {
   const listed = (rows ?? []).filter((row) => !isLeftAlone(row));
   const ids = new Set(listed.map((row) => row.terminalId));
-  const noLongerListed = [...orders.values()]
-    .filter(({ state }) => state.kind === "closing" || isOver(state))
-    .map(({ row }) => row)
-    .filter((row) => !ids.has(row.terminalId));
-  return [...listed, ...noLongerListed]
-    .map((row) => {
-      const order = orderFor(orders, row);
+  const noLongerListed = [...orders.values()].filter(
+    ({ row, state }) => !ids.has(row.terminalId) && (state.kind === "closing" || isOver(state)),
+  );
+  return [
+    ...listed.map((row) => ({ row, order: orderFor(orders, row, now) })),
+    ...noLongerListed.map((order) => ({ row: order.row, order })),
+  ]
+    .filter(({ order }) => order?.read !== true)
+    .map(({ row, order }) => {
       const asPlaced = order?.row ?? row;
       return { row, state: order?.state, asPlaced, rank: rank(asPlaced, closing) };
     })

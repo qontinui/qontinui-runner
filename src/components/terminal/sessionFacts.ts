@@ -389,6 +389,7 @@ function closableFact(closing: ReadState<ClosingList>, id: string | null): Fact<
   if (closing.kind === "unread") return unknownFact("the finished sessions could not be read");
   const { rows } = closing.value;
   if (rows === null) return unknownFact("the runner has not looked at its tabs lately");
+  if (id === null) return unknownFact("its session id is not known");
   const row = rows.find(({ claudeSessionId }) => claudeSessionId === id);
   return known(row !== undefined && nothingHolds(row));
 }

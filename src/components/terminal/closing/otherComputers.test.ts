@@ -81,11 +81,45 @@ describe("the answer", () => {
 });
 
 describe("the read", () => {
+  const ASKED = { leftOpen: true, computers: true, limit: 1 };
+  const asked = () =>
+    invoke.mock.calls.filter(([command]) => command === "fleet_sessions_list").map(([, a]) => a);
+
   it("asks for the summary, with the shortest list of sessions there can be", async () => {
     invoke.mockResolvedValue(answer(NAWA));
     expect((await otherComputers.read())?.computers).toHaveLength(1);
-    expect(invoke).toHaveBeenCalledWith("fleet_sessions_list", {
-      args: { leftOpen: true, computers: true, limit: 1 },
+    expect(asked()).toEqual([{ args: ASKED }]);
+  });
+
+  describe("of a computer that belongs to two organisations", () => {
+    const answers = (byTenant: Record<string, unknown>) =>
+      invoke.mockImplementation(async (command, given) => {
+        if (command === "get_active_tenant")
+          return { success: true, data: { candidates: ["a", "b"] } };
+        const { tenant } = (given as { args: { tenant: string } }).args;
+        if (byTenant[tenant] === undefined) throw "HTTP 401";
+        return byTenant[tenant];
+      });
+
+    it("asks both, and takes a computer that both know from where its pile is the biggest", async () => {
+      const other = { ...NAWA, deviceId: "77", hostname: "nilan", overADay: 7 };
+      answers({ a: answer({ ...NAWA, overADay: 2 }), b: answer(NAWA, other) });
+      const read = await otherComputers.read();
+      expect(asked()).toEqual([
+        { args: { ...ASKED, tenant: "a" } },
+        { args: { ...ASKED, tenant: "b" } },
+      ]);
+      expect(read?.computers.map((c) => [c.hostname, c.overADay])).toEqual([
+        ["nawa", 12],
+        ["nilan", 7],
+      ]);
+    });
+
+    it("is not lost when one of them cannot be read", async () => {
+      answers({ b: answer(NAWA) });
+      expect((await otherComputers.read())?.computers).toHaveLength(1);
+      answers({});
+      expect(await otherComputers.read()).toBeNull();
     });
   });
 

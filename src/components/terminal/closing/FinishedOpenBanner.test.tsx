@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { aHeldRow, aList, aRow, aRunner, NOW } from "./closing.testkit";
+import { aHeldRow, aList, anOrder, aRow, aRunner, NOW } from "./closing.testkit";
 import type { ClosingList } from "./closingList";
 import { closingList } from "./closingStore";
 import { anEmptyWindow, type Shown } from "./dom.testkit";
@@ -13,7 +13,7 @@ const { tracedFetch } = vi.hoisted(() => ({ tracedFetch: vi.fn() }));
 vi.mock("@/lib/runner-api", () => ({ getApiBase: () => "http://runner", tracedFetch }));
 
 const line = (list: ClosingList, orders = new Map()) =>
-  bannerLine({ kind: "read", value: list }, orders);
+  bannerLine({ kind: "read", value: list }, orders, NOW);
 
 const free = aRow({ terminalId: "free" });
 const held = aHeldRow({ terminalId: "held", reasons: ["background_work"] });
@@ -63,11 +63,11 @@ describe("the line", () => {
 
   it("is not there when none is open, nor while the first read runs", () => {
     expect(line(aList())).toBeNull();
-    expect(bannerLine({ kind: "reading" }, new Map())).toBeNull();
+    expect(bannerLine({ kind: "reading" }, new Map(), NOW)).toBeNull();
   });
 
   it("does not count a tab that was closed just now", () => {
-    const orders = new Map([["held", { row: held, state: { kind: "closed", text: "Closed." } }]]);
+    const orders = new Map([["held", anOrder(held, { kind: "closed", text: "Closed." })]]);
     expect(line(aList({ rows: [held] }), orders)).toBeNull();
   });
 });

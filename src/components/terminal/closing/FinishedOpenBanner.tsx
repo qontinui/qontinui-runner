@@ -13,6 +13,7 @@ import { closingList } from "./closingStore";
 import { countOpen, openTabs } from "./openTabs";
 import { counted } from "./pageWords";
 import { useReadState, type ReadState } from "./readStore";
+import { useMinuteClock } from "./useMinuteClock";
 
 export interface BannerLine {
   text: string;
@@ -22,7 +23,11 @@ export interface BannerLine {
 }
 
 /** Null when there is nothing to say. A failed read is not "none". */
-export function bannerLine(read: ReadState<ClosingList>, orders: CloseOrders): BannerLine | null {
+export function bannerLine(
+  read: ReadState<ClosingList>,
+  orders: CloseOrders,
+  now: number,
+): BannerLine | null {
   if (read.kind === "reading") return null;
   if (read.kind === "unread") {
     return {
@@ -35,7 +40,7 @@ export function bannerLine(read: ReadState<ClosingList>, orders: CloseOrders): B
   const { open, held, needPerson } =
     rows === null
       ? { open: finishedOpen, held: finishedOpen, needPerson: 0 }
-      : countOpen(openTabs(read.value, orders), closing);
+      : countOpen(openTabs(read.value, orders, now), closing);
   if (open === 0) return null;
   const sessions = counted(open, "finished session");
   if (held === 0) {
@@ -60,7 +65,7 @@ const TONE: Record<BannerLine["tone"], string> = {
 };
 
 export function FinishedOpenBanner({ onShow }: { onShow: () => void }) {
-  const line = bannerLine(useReadState(closingList), useCloseOrders());
+  const line = bannerLine(useReadState(closingList), useCloseOrders(), useMinuteClock());
   if (line === null) return null;
   const Icon = line.tone === "asks" ? AlertTriangle : CheckCircle2;
   return (

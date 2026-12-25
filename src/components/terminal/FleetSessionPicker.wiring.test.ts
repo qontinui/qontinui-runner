@@ -760,3 +760,17 @@ describe("the merged view shows every tenant's rows and every tenant's failure",
     expect(SOURCE).toContain("tenants: merged ? servedTenants.length : undefined,");
   });
 });
+
+describe("“Close all finished” says which part it could not read", () => {
+  it("a part that was not read is told to the dialog, not taken for an empty one", () => {
+    expect(SOURCE).toContain('{ own: own === null, elsewhere: read.kind !== "ok" }');
+    expect(SOURCE).toMatch(/own: own \?\? \[\],\s+notRead,/);
+    expect(SOURCE).toContain('partlyUnread: read.kind === "ok" && read.partlyUnread,');
+    expect(SOURCE).toMatch(/<CloseAllFinishedDialog\s+\{\.\.\.bulk\}/);
+  });
+
+  it("a press that finds nothing to ask about is answered", () => {
+    expect(SOURCE).toContain("setBulkNothing(nothingToClose(notRead));");
+    expect(SOURCE).toMatch(/role="status"\s+data-ui-bridge-id=\{FLEET_NOTHING_TO_CLOSE_ID\}/);
+  });
+});
