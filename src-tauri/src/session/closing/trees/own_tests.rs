@@ -28,7 +28,7 @@ fn nothing() -> Sources {
 fn ended_turns_in(trees: &[&Path]) -> Result<Recorded, String> {
     Ok(Recorded {
         trees: trees.iter().map(|tree| tree.to_path_buf()).collect(),
-        unread: Vec::new(),
+        ..Recorded::default()
     })
 }
 
@@ -212,7 +212,14 @@ async fn sources_that_were_not_read_are_unread_beside_what_the_others_name() {
         isolated: Err("the list is broken".into()),
         recorded: Ok(Recorded {
             trees: vec![tree.path.clone()],
-            unread: vec!["one repository is broken".into()],
+            unread: vec!["one worktree is broken".into()],
+            of_repositories: vec![
+                (
+                    tree.git_dir.parent().unwrap().into(),
+                    "its repository is broken".into(),
+                ),
+                (world.path("else/.git/worktrees"), "another one is".into()),
+            ],
         }),
         folders: Vec::new(),
     };
@@ -221,7 +228,8 @@ async fn sources_that_were_not_read_are_unread_beside_what_the_others_name() {
     let expected = [
         "which worktrees coord gave it: coord answered 503",
         "which worktrees it worked in: the list is broken",
-        "which worktrees it worked in: one repository is broken",
+        "which worktrees it worked in: one worktree is broken",
+        "which worktrees it worked in: its repository is broken",
     ];
     assert_eq!(found.unread, expected);
 

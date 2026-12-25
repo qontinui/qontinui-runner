@@ -4,7 +4,7 @@
 //! There are thousands of worktrees, so all of them are looked through at once,
 //! for all sessions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -12,6 +12,7 @@ use std::time::Instant;
 use session_lifecycle::closing::Ms;
 use tokio::sync::Mutex;
 use tokio::time::timeout_at;
+use tracing::debug;
 
 use super::checkout::is_there;
 use super::own::Layout;
@@ -24,19 +25,25 @@ pub(super) struct Recorded {
     pub trees: Vec<PathBuf>,
     /// What could not be read. There may be more worktrees in it.
     pub unread: Vec<String>,
+    /// The same, by the folder `.git/worktrees` it is in: of nobody knows whom, so
+    /// it counts for those who have a worktree of that repository.
+    pub of_repositories: Vec<(PathBuf, String)>,
 }
 
 #[derive(Debug, Default)]
 struct Looked {
     by_session: HashMap<String, Recorded>,
-    /// What may hold a record of any session.
-    unread: Vec<String>,
+    /// What may hold a record of any session, by the list of worktrees it is in.
+    unread: BTreeMap<PathBuf, Vec<String>>,
 }
 
 impl Looked {
     fn at(&self, session: &str) -> Recorded {
         let mut recorded = self.by_session.get(session).cloned().unwrap_or_default();
-        recorded.unread.extend(in_short(&self.unread));
+        let unread = self.unread.iter();
+        recorded.of_repositories = unread
+            .filter_map(|(list, why)| Some((list.clone(), in_short(why)?)))
+            .collect();
         recorded
     }
 }
@@ -102,17 +109,19 @@ fn sessions_at(place: &Path) -> Result<Vec<String>, String> {
 ///
 /// What cannot be read of one repository says nothing against the others. The
 /// folders worktrees are allocated in are full of leftovers and dead links, and
-/// serve only to find more repositories.
+/// serve only to find more repositories. So one of those that cannot be read is
+/// only logged: a worktree in it is looked at by the name coord has for it.
 fn look_through(layout: &Layout) -> Result<Looked, String> {
     let mut looked = Looked::default();
-    for list in lists_of_worktrees(layout, &mut looked.unread)? {
+    for list in lists_of_worktrees(layout)? {
+        let mut unread = Vec::new();
         let places = entries(&list).unwrap_or_else(|why| {
-            looked.unread.push(why);
+            unread.push(why);
             Vec::new()
         });
         for place in places {
             let sessions = sessions_at(&place).unwrap_or_else(|why| {
-                looked.unread.push(why);
+                unread.push(why);
                 Vec::new()
             });
             if sessions.is_empty() {
@@ -127,6 +136,9 @@ fn look_through(layout: &Layout) -> Result<Looked, String> {
                 }
             }
         }
+        if !unread.is_empty() {
+            looked.unread.insert(list, unread);
+        }
     }
     Ok(looked)
 }
@@ -134,7 +146,7 @@ fn look_through(layout: &Layout) -> Result<Looked, String> {
 /// The folder `.git/worktrees` of every repository that has worktrees, each
 /// once. Most repositories lie in the workspace; one that lies elsewhere is found
 /// through the worktrees allocated for it.
-fn lists_of_worktrees(layout: &Layout, unread: &mut Vec<String>) -> Result<Vec<PathBuf>, String> {
+fn lists_of_worktrees(layout: &Layout) -> Result<Vec<PathBuf>, String> {
     let mut lists = Vec::new();
     let mut named = HashSet::new();
     let mut real = HashSet::new();
@@ -160,7 +172,7 @@ fn lists_of_worktrees(layout: &Layout, unread: &mut Vec<String>) -> Result<Vec<P
             Err(why) => Err(why),
         };
         let allocations = allocations.unwrap_or_else(|why| {
-            unread.push(why);
+            debug!(%why, "closing: the worktrees allocated here were not looked through");
             Vec::new()
         });
         for allocation in allocations {

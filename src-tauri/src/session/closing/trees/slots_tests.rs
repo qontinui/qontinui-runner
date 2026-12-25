@@ -29,6 +29,10 @@ fn trees_of(found: &Looked, session: &str) -> Vec<PathBuf> {
     real
 }
 
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap()
+}
+
 fn real(trees: &[&Checkout]) -> Vec<PathBuf> {
     let mut real: Vec<PathBuf> = trees
         .iter()
@@ -56,7 +60,7 @@ fn the_worktrees_a_session_ended_its_turns_in() {
     assert_eq!(trees_of(&found, "one"), real(&[&a, &b]));
     assert_eq!(trees_of(&found, "two"), real(&[&b]));
     assert_eq!(found.by_session.len(), 2, "{found:?}");
-    assert_eq!(found.unread, Vec::<String>::new());
+    assert!(found.unread.is_empty());
 }
 
 #[test]
@@ -117,12 +121,25 @@ fn what_cannot_be_read_is_unread_for_those_it_may_be_about() {
     assert_eq!(found.at("one").unread.len(), 1);
     assert_eq!(found.at("two").unread, Vec::<String>::new());
 
-    // There may be a record of anybody in it.
+    // It serves only to find more repositories.
     away.roots.push(out_of_reach(&world));
     let found = look_through(&away).unwrap();
     assert_eq!(trees_of(&found, "two"), real(&[&whole]));
-    assert_eq!(found.at("two").unread.len(), 1);
-    assert_eq!(found.at("three").unread.len(), 1);
+    assert_eq!(found.at("two").unread, Vec::<String>::new());
+    assert_eq!(found.at("two").of_repositories, vec![]);
+
+    // There may be a record of anybody who works in this repository.
+    let slots = broken.git_dir.join(CUSTODY_SLOT_DIR);
+    std::fs::remove_dir_all(&slots).unwrap();
+    link(&slots, &slots);
+    let found = look_through(&layout(&world)).unwrap();
+    let list = real_path(broken.git_dir.parent().unwrap());
+    for session in ["two", "three"] {
+        let [(of, _)] = &found.at(session).of_repositories[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!(real_path(of), list);
+    }
 
     // Nor can anybody read a folder of this name.
     let unreadable = Layout {

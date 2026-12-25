@@ -194,8 +194,8 @@ impl Sources {
             Err(why) => found.unread(not_read(why)),
         }
         let recorded = self.recorded.unwrap_or_else(|why| Recorded {
-            trees: Vec::new(),
             unread: vec![why],
+            ..Recorded::default()
         });
         for why in recorded.unread {
             found.unread(not_read(why));
@@ -208,6 +208,11 @@ impl Sources {
         }
         for folder in self.folders.iter().filter(|folder| !folder.is_empty()) {
             found.visited(worktree_around(folder), session, roots);
+        }
+        for (list, why) in recorded.of_repositories {
+            if found.lists.contains(&real(&list)) {
+                found.unread(not_read(why));
+            }
         }
         found.done
     }
@@ -324,6 +329,8 @@ fn branch_of(tree: &Checkout) -> Option<String> {
 struct Settling {
     done: Settled,
     seen: HashSet<PathBuf>,
+    /// The folders `.git/worktrees` they are listed in.
+    lists: HashSet<PathBuf>,
 }
 
 impl Settling {
@@ -376,6 +383,7 @@ impl Settling {
     }
 
     fn is_new(&mut self, tree: &Checkout) -> bool {
+        self.lists.extend(tree.git_dir.parent().map(real));
         self.seen.insert(real(&tree.path))
     }
 
