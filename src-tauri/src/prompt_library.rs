@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::skills::SkillParameter;
+use qontinui_runner_lib::skill_types::SkillParameter;
 
 /// The coord `prompt_documents.kind` this library serves.
 const KIND: &str = "prompt_template";
