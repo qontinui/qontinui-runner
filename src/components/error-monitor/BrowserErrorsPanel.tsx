@@ -2,8 +2,8 @@
  * BrowserErrorsPanel.tsx
  *
  * Collapsible panel that displays browser-side error data from the UI Bridge
- * SDK. Shows health status (healthy/degraded/broken), recent browser errors
- * with severity and source location, and error snapshots.
+ * SDK. Shows health status (healthy/degraded/broken) and recent browser errors
+ * with severity and source location.
  *
  * Fetches from the runner proxy endpoints:
  *   GET /ui-bridge/sdk/console/health
