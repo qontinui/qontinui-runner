@@ -21,6 +21,12 @@ describe("closing a tab anyway, when the list says by then that", () => {
     expect(isNow({ ...shown, reasons: ["unsent_text", "own_unsaved_work"] })).toBeNull();
   });
 
+  it("the same thing holds it, in another word: go ahead", () => {
+    const refused = aHeldRow({ reasons: ["exit_refused"] });
+    const stuck = aList({ rows: [{ ...refused, reasons: ["exit_stuck"] }] });
+    expect(objectionTo(refused, stuck)).toBeNull();
+  });
+
   it("something new is in it that nobody was told about", () => {
     expect(isNow({ ...shown, reasons: ["unsent_text", "background_work"] })).toEqual({
       kind: "not_closed",
@@ -108,6 +114,23 @@ describe("an order", () => {
     await orders.give(row, { anyway: false });
     expect(orderFor(orders.all(), row)?.state).toBe(CLOSED);
     expect(orderFor(orders.all(), { ...row, finishedAt: NOW })).toBeUndefined();
+  });
+
+  it("says why it was not given to the session that the second look found", async () => {
+    const again = { ...row, finishedAt: NOW };
+    read.mockResolvedValue(aList({ rows: [again] }));
+    const orders = newOrders();
+    const result = await orders.give(row, { anyway: true });
+    expect(result).toMatchObject({ text: expect.stringContaining("it has worked again") });
+    expect(orderFor(orders.all(), again)?.state).toBe(result);
+    expect(orderFor(orders.all(), { ...row, finishedAt: NOW + 1 })).toBeUndefined();
+  });
+
+  it("speaks about its tab as long as it is under way", () => {
+    close.mockReturnValue(new Promise(() => {}));
+    const orders = newOrders();
+    void orders.give(row, { anyway: false });
+    expect(orderFor(orders.all(), { ...row, finishedAt: NOW })?.state.kind).toBe("closing");
   });
 
   it("is forgotten when it is settled, not while it runs", async () => {

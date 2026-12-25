@@ -13,6 +13,8 @@ import { CLOSE_ANYWAY, heldReason } from "./pageWords";
 export interface CloseOrder {
   /** The session as it was listed when the order was given. */
   row: ClosingRow;
+  /** The same as the list had it right before the order went out, if it did. */
+  checked: ClosingRow | undefined;
   state: CloseState;
 }
 
@@ -27,16 +29,21 @@ export function objectionTo(shown: ClosingRow, fresh: ClosingList | null): Close
   if (fresh === null || fresh.rows === null) {
     return { kind: "not_closed", text: CLOSE_ANYWAY.unread };
   }
-  const current = fresh.rows.find((row) => row.terminalId === shown.terminalId);
+  const current = rowOf(shown, fresh);
   if (current === undefined) return { kind: "gone", text: CLOSE_ANYWAY.over };
   if (!isSameFinish(current, shown)) return { kind: "not_closed", text: CLOSE_ANYWAY.workedAgain };
+  // By the sentence, not by the word: two words can stand for the same thing.
+  const told = shown.reasons.map((word) => heldReason(word).says);
   const unseen = current.reasons
-    .filter((word) => !shown.reasons.includes(word))
     .map(heldReason)
-    .find((reason) => reason.endsWithTab !== null);
+    .find(({ says, endsWithTab }) => endsWithTab !== null && !told.includes(says));
   return unseen === undefined
     ? null
     : { kind: "not_closed", text: CLOSE_ANYWAY.somethingNew(unseen) };
+}
+
+function rowOf({ terminalId }: ClosingRow, list: ClosingList | null): ClosingRow | undefined {
+  return list?.rows?.find((row) => row.terminalId === terminalId);
 }
 
 function isSameFinish(a: ClosingRow, b: ClosingRow): boolean {
@@ -58,20 +65,21 @@ export function createCloseOrders({
     orders = next;
     for (const listener of listeners) listener();
   };
-  const say = (row: ClosingRow, state: CloseState) => {
+  const say = (row: ClosingRow, state: CloseState, checked?: ClosingRow) => {
     const next = new Map(orders);
     next.delete(row.terminalId);
-    publish(next.set(row.terminalId, { row, state }));
+    publish(next.set(row.terminalId, { row, checked, state }));
   };
 
   const carryOut = async (row: ClosingRow, anyway: boolean): Promise<CloseResult> => {
     say(row, { kind: "closing" });
     const known = list.state();
     const byItself = known.kind === "read" && known.value.closing.state === "on";
-    const objection = anyway ? objectionTo(row, await list.read()) : null;
+    const fresh = anyway ? await list.read() : null;
+    const objection = anyway ? objectionTo(row, fresh) : null;
     const result = objection ?? (await close(row.terminalId, { anyway, byItself }));
     underWay.delete(row.terminalId);
-    say(row, result);
+    say(row, result, rowOf(row, fresh));
     void list.read();
     return result;
   };
@@ -103,11 +111,17 @@ export function useCloseOrders(): CloseOrders {
 
 /**
  * The order that speaks about this session as it is listed now. One given
- * before the session worked and finished again says nothing about it.
+ * before the session worked and finished again says nothing about it, unless
+ * that is what the second look found: then the line says so.
  */
 export function orderFor(orders: CloseOrders, row: ClosingRow): CloseOrder | undefined {
   const order = orders.get(row.terminalId);
-  return order !== undefined && isSameFinish(order.row, row) ? order : undefined;
+  if (order === undefined) return undefined;
+  const speaks =
+    order.state.kind === "closing" ||
+    isSameFinish(order.row, row) ||
+    (order.checked !== undefined && isSameFinish(order.checked, row));
+  return speaks ? order : undefined;
 }
 
 /** Whether the order ended the tab. The runner drops it from its list only on its next look. */
