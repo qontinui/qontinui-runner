@@ -5,7 +5,8 @@
 //! At the first look after the finish the closer notes every head that has no
 //! result yet, and every pull request whose head could not be read. The tab
 //! waits for those, for two hours at most, and one that comes back red takes the
-//! finish back. A head that was red already is not noted: the session finished
+//! finish back. Coord may hear of a push a little after the session finished, so
+//! for five minutes more are added. A head that was red already is not noted: the session finished
 //! knowing it.
 
 use std::sync::LazyLock;
@@ -79,17 +80,16 @@ pub(super) fn first_result(
     now: Ms,
 ) -> (FirstResult, Option<Vec<Head>>) {
     let before = waits_for.map(<[Head]>::to_vec);
-    if now >= finished_at + FIRST_RESULT_WAIT || before.as_ref().is_some_and(Vec::is_empty) {
+    let late = now - finished_at > LATE;
+    let none = late && before.as_ref().is_some_and(Vec::is_empty);
+    if none || now >= finished_at + FIRST_RESULT_WAIT {
         return (FirstResult::Nothing, before);
     }
     let id = claude_session_id.to_string();
     let ask = || async move { read(&id, tenant).await };
     let reading = READINGS.answer(claude_session_id, finished_at, AGAIN, now, ask);
     match reading {
-        Some(Ok(pull_requests)) => {
-            let late = now - finished_at > LATE;
-            judge(waits_for, &pull_requests, open_then, late)
-        }
+        Some(Ok(pull_requests)) => judge(waits_for, &pull_requests, open_then, late),
         Some(Err(_)) | None => (FirstResult::Waiting, before),
     }
 }
@@ -131,6 +131,12 @@ fn judge(
             Checks::Red if !p.known => still.push(head.clone()),
             Checks::Red | Checks::Passed => {}
         }
+    }
+    if !late {
+        let is_noted = |p: &PullRequest| still.iter().any(|head| head.pull_request == p.name);
+        let new = open.filter(|p| matches!(p.checks, Checks::Running | Checks::Unread));
+        let new: Vec<Head> = new.filter(|p| !is_noted(p)).map(noted).collect();
+        still.extend(new);
     }
     outcome(still, red)
 }
@@ -398,6 +404,21 @@ mod tests {
     }
 
     #[test]
+    fn what_coord_hears_of_within_five_minutes_is_waited_for_as_well() {
+        let new = [pr("o/a#1", "bb", Checks::Running)];
+        let noted = vec![head("o/a#1", "bb")];
+        let waits = (FirstResult::Waiting, Some(noted.clone()));
+        assert_eq!(judge(Some(&[]), &new), waits);
+        // Coord knew only the head before the last push.
+        assert_eq!(judge(Some(&[head("o/a#1", "aa")]), &new), waits);
+        // It is not noted twice.
+        assert_eq!(judge(Some(&noted), &new), waits);
+        let late = |waits_for: &[Head]| super::judge(Some(waits_for), &new, &[], true);
+        assert_eq!(late(&[]), (FirstResult::Nothing, Some(vec![])));
+        assert_eq!(late(&noted), waits);
+    }
+
+    #[test]
     fn a_head_that_is_no_longer_there_is_not_waited_for() {
         let noted = [head("o/a#1", "aa")];
         let gone = (FirstResult::Nothing, Some(vec![]));
@@ -416,7 +437,7 @@ mod tests {
         let at = |waits_for, now| first_result("s", TenantScope::Device, 0, &[], waits_for, now);
         let late = at(Some(&noted), FIRST_RESULT_WAIT);
         assert_eq!(late, (FirstResult::Nothing, Some(noted.to_vec())));
-        let none = at(Some(&[]), 5);
+        let none = at(Some(&[]), LATE + 1);
         assert_eq!(none, (FirstResult::Nothing, Some(vec![])));
     }
 
