@@ -178,28 +178,45 @@ fn a_finish_that_does_not_stand_is_taken_back_in_the_memory() {
 
 #[test]
 fn a_session_is_told_once_why_its_finish_no_longer_counts() {
-    let heads = |names: &[&str]| -> Option<Vec<Head>> {
-        let heads = names.iter().map(|name| Head {
-            pull_request: (*name).into(),
-            sha: "aa".into(),
-        });
-        Some(heads.collect())
+    let head = |sha: &str| Head {
+        pull_request: "o/r#1".into(),
+        sha: sha.into(),
+    };
+    let came_back = |sha: &str| {
+        Some(Awaited {
+            heads: vec![head(sha)],
+            complete: false,
+        })
     };
     let mut s = finished();
     let mut red = facts(STANDING, OwnWork::Saved);
     red.first_result = FirstResult::Red;
-    s.judge("s", &red, heads(&["o/r#1"]), true).unwrap();
+    s.judge("s", &red, came_back("aa"), true).unwrap();
+    // It does not know yet. A new finish before it was told is looked at like
+    // the first one.
+    assert_eq!(s.memory.sessions["s"].red_to_say, [head("aa")]);
+    let next = s.memory.finished("s", FINISHED).clone();
+    assert_eq!((next.to_say, next.red_to_say), (None, vec![]));
+    assert_eq!(next.told_red, []);
+    s.judge("s", &red, came_back("aa"), true).unwrap();
     assert_eq!(
         s.take_to_say("s"),
         Some(ToSay::RedResult(vec!["o/r#1".into()]))
     );
     assert_eq!(s.take_to_say("s"), None);
+    // Typing it may still fail.
+    assert_eq!(s.memory.sessions["s"].told_red, []);
+    s.heard("s");
     // It stays known through the next finish, and through a report of something
     // else in between.
-    let told = heads(&["o/r#1"]).unwrap();
-    assert_eq!(s.memory.finished("s", NOW + 5).told_red, told);
+    assert_eq!(s.memory.finished("s", NOW + 5).told_red, [head("aa")]);
     s.memory.let_go("s");
-    assert_eq!(s.memory.finished("s", NOW + 9).told_red, told);
+    assert_eq!(s.memory.finished("s", FINISHED).told_red, [head("aa")]);
+    // The next head takes the place of the one before.
+    s.judge("s", &red, came_back("bb"), true).unwrap();
+    s.take_to_say("s");
+    s.heard("s");
+    assert_eq!(s.memory.sessions["s"].told_red, [head("bb")]);
 
     let mut s = finished();
     let mut later = facts(STANDING, OwnWork::Saved);
@@ -207,8 +224,10 @@ fn a_session_is_told_once_why_its_finish_no_longer_counts() {
         last_turn_opened: Some(FINISHED + 60_000),
         ..Transcript::default()
     });
-    s.judge("s", &later, heads(&["o/r#1"]), true).unwrap();
+    s.judge("s", &later, came_back("aa"), true).unwrap();
     assert_eq!(s.take_to_say("s"), Some(ToSay::WorkedOn));
+    s.heard("s");
+    assert_eq!(s.memory.sessions["s"].told_red, []);
 }
 
 #[test]

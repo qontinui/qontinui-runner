@@ -13,7 +13,7 @@ use session_lifecycle::closing::{Decision, ExitFailed, Facts, Ms, Read, Why, HOU
 use tracing::warn;
 
 use super::events::{to_send, Message};
-use super::memory::{Before, Closed, Head, Left, Memory, Pause, Subject, ToSay, Unsent};
+use super::memory::{Awaited, Before, Closed, Head, Left, Memory, Pause, Subject, ToSay, Unsent};
 use super::reports::Reports;
 use super::standing::{standing, Mark, Row as CoordRow, Said, Standing};
 use super::view;
@@ -158,7 +158,7 @@ impl State {
         &mut self,
         id: &str,
         facts: &Facts,
-        waits_for: Option<Vec<Head>>,
+        waits_for: Option<Awaited>,
         open: bool,
     ) -> Option<(Decision, Option<Event>)> {
         let kept = self.memory.sessions.get_mut(id)?;
@@ -168,23 +168,19 @@ impl State {
         kept.waits_for = waits_for;
         let judged = kept.judge(facts, open);
         if let Some(why) = judged.0.take_back {
-            let red = kept.waits_for.take().unwrap_or_default();
-            if why == Why::RedResult {
-                kept.told_red.retain(|old| {
-                    let is_new = |new: &Head| new.pull_request == old.pull_request;
-                    !red.iter().any(is_new)
-                });
-                kept.told_red.extend(red.iter().cloned());
-            }
-            let to_say = match why {
+            let red = kept.waits_for.take().unwrap_or_default().heads;
+            let kept = self.memory.taken_back(id, facts.now);
+            kept.to_say = match why {
                 Why::TurnAfterIt | Why::KeptWorking => Some(ToSay::WorkedOn),
-                Why::RedResult => Some(ToSay::RedResult(
-                    red.into_iter().map(|h| h.pull_request).collect(),
-                )),
+                Why::RedResult => {
+                    let names = red.iter().map(|head| head.pull_request.clone());
+                    let sentence = ToSay::RedResult(names.collect());
+                    kept.red_to_say = red;
+                    Some(sentence)
+                }
                 // Nobody reported this one, or the session knows.
                 Why::OlderThanTheSession | Why::QuestionOpen => None,
             };
-            self.memory.taken_back(id, facts.now).to_say = to_say;
         }
         Some(judged)
     }
@@ -210,6 +206,18 @@ impl State {
     /// What the session is to be told, if anything. Given out once.
     pub fn take_to_say(&mut self, id: &str) -> Option<ToSay> {
         self.memory.sessions.get_mut(id)?.to_say.take()
+    }
+
+    /// The sentence was typed into its tab: from here on it knows of the red heads
+    /// in it. A new finish in between makes it hear of them once more.
+    pub fn heard(&mut self, id: &str) {
+        let Some(kept) = self.memory.sessions.get_mut(id) else {
+            return;
+        };
+        let red = std::mem::take(&mut kept.red_to_say);
+        let replaced = |old: &Head| red.iter().any(|new| new.pull_request == old.pull_request);
+        kept.told_red.retain(|old| !replaced(old));
+        kept.told_red.extend(red);
     }
 
     /// The closes of this finish that failed.

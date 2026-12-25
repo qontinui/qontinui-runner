@@ -62,9 +62,10 @@ pub(super) async fn tell(here: &Here, tab: &Tab, row: SessionRow) {
         state::save();
         info!(session = %id, tab = %tab.id, ?said, "closing: telling a session that its finish was taken back");
         let caller = PtyWriteCaller::FinishTakenBack;
-        tab.session
-            .submit_prompt(&said.sentence(), caller)
-            .map(|_| ())
+        tab.session.submit_prompt(&said.sentence(), caller)?;
+        state::with(|s| s.heard(&id));
+        state::save();
+        Ok(())
     });
     match typed.await.map_err(|e| e.to_string()).and_then(|t| t) {
         Ok(()) => {}

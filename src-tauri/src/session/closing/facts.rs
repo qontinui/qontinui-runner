@@ -19,7 +19,7 @@ use session_lifecycle::closing::{
 use super::activity::{self, look_up, Activity, Found};
 use super::coord::{self, SessionRow};
 use super::exempt::Exemptions;
-use super::memory::{Head, Kept};
+use super::memory::{Awaited, Kept};
 use super::switch::switch;
 use super::tabs::Tab;
 use super::view::Details;
@@ -49,7 +49,7 @@ pub(super) struct Look {
     pub facts: Facts,
     pub details: Details,
     /// What the finish waits for from here on (row 6), to be kept with it.
-    pub waits_for: Option<Vec<Head>>,
+    pub waits_for: Option<Awaited>,
     /// The file its transcript was read from.
     pub transcript: Option<PathBuf>,
     /// When the `claude` in the tab began, where that is known.
@@ -158,20 +158,11 @@ impl Round {
             Err(why) => details.unread.push(why),
         }
         if let Finish::Standing { at } = finish {
-            let (first_result, waits_for) = ci::first_result(
-                tab.claude_session_id(),
-                tab.home.scope,
-                at,
-                ci::Knew {
-                    open: &kept.open_at_finish,
-                    red: &kept.told_red,
-                },
-                kept.waits_for.as_deref(),
-                self.now,
-            );
+            let (first_result, waits_for) =
+                ci::first_result(tab.claude_session_id(), tab.home.scope, at, kept, self.now);
             facts.first_result = first_result;
             if first_result == FirstResult::Waiting {
-                let heads = waits_for.iter().flatten();
+                let heads = waits_for.iter().flat_map(|waits| &waits.heads);
                 details.waits_for = heads.map(|head| head.pull_request.clone()).collect();
             }
             *kept_heads = waits_for;

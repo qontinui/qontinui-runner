@@ -67,12 +67,28 @@ impl<T: Clone + Send + 'static> Beside<T> {
     where
         F: Future<Output = T> + Send + 'static,
     {
+        let dated = self.dated_answer(key, valid_from, again, now, ask);
+        dated.map(|(_, answer)| answer)
+    }
+
+    /// As [`Self::answer`], with the time at which the reading began.
+    pub fn dated_answer<F>(
+        &self,
+        key: &str,
+        valid_from: Ms,
+        again: Ms,
+        now: Ms,
+        ask: impl FnOnce() -> F,
+    ) -> Option<(Ms, T)>
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
         let mut slots = slots(&self.0);
         let slot = slots.entry(key.to_string()).or_default();
         let latest = slot.latest.as_ref();
         let valid = latest.filter(|latest| (valid_from..=now).contains(&latest.at));
         let due = valid.is_none_or(|latest| now - latest.at >= again);
-        let answer = valid.map(|latest| latest.answer.clone());
+        let answer = valid.map(|latest| (latest.at, latest.answer.clone()));
         if due && !slot.running {
             slot.running = true;
             let turn = slot.begin();

@@ -2,9 +2,10 @@
 //!
 //! A small file of its own beside the runner's record of its sessions. That
 //! record's `finished_at` stays the one truth about a finish; what is kept here
-//! belongs to one finish and goes when a new one comes. Two things outlive it:
-//! that a person used the tab, and a hold coord was told of, because coord
-//! believes in it until it hears that it ended.
+//! belongs to one finish and goes when a new one comes. Three things outlive it:
+//! that a person used the tab, which red heads the session was told of, and a
+//! hold coord was told of, because coord believes in it until it hears that it
+//! ended.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -95,11 +96,12 @@ pub struct Kept {
     /// What the session still has to be told about the finish that was taken
     /// back.
     pub to_say: Option<ToSay>,
-    /// The heads it had pushed that had no CI result at the first look after
-    /// the finish. `None`: that look was not made yet.
-    pub waits_for: Option<Vec<Head>>,
-    /// The red heads a finish was taken back for. The session was told of them,
-    /// so none of them takes another finish back.
+    /// The red heads that sentence names.
+    pub red_to_say: Vec<Head>,
+    /// `None`: the first look after the finish was not made yet.
+    pub waits_for: Option<Awaited>,
+    /// The red heads the session was told of. None of them takes another finish
+    /// back.
     pub told_red: Vec<Head>,
     /// When a person last started this tab in the window or typed in it.
     pub person: Option<Ms>,
@@ -180,6 +182,16 @@ pub struct Said {
     pub reasons: Vec<String>,
 }
 
+/// The heads a session had pushed that had no CI result at the first look after
+/// its finish.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Awaited {
+    pub heads: Vec<Head>,
+    /// Coord was read late enough to know of every push made before the finish.
+    pub complete: bool,
+}
+
 /// A head the session pushed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
@@ -239,6 +251,7 @@ impl Memory {
         kept.held.clear();
         kept.waits_for = None;
         kept.to_say = None;
+        kept.red_to_say.clear();
         kept
     }
 
@@ -481,7 +494,7 @@ mod tests {
         let kept = m.finished("s", NOW);
         kept.coord = AT_COORD;
         kept.held = vec![("background_work".into(), NOW)];
-        kept.waits_for = Some(vec![]);
+        kept.waits_for = Some(Awaited::default());
         kept.told = said(Phase::CloseEligible, &[]);
         // The same finish again changes nothing.
         assert_eq!(m.finished("s", NOW).held.len(), 1);
