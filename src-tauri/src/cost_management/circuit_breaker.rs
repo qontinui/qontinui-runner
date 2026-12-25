@@ -63,6 +63,18 @@ impl CostCircuitBreaker {
         }
     }
 
+    /// Report whether the breaker has already tripped, without judging a cost.
+    ///
+    /// For a cost that is not one AI call (a whole CLI session), which
+    /// `max_single_call_usd` does not describe.
+    pub fn check_tripped(&self) -> CircuitBreakerResult {
+        if self.is_tripped() {
+            CircuitBreakerResult::Tripped("Circuit breaker already tripped".to_string())
+        } else {
+            CircuitBreakerResult::Ok
+        }
+    }
+
     /// Check whether a single AI call cost exceeds the threshold.
     ///
     /// Returns `Tripped` if the cost exceeds `max_single_call_usd`,
@@ -303,6 +315,17 @@ mod tests {
         cb.reset();
         assert!(!cb.is_tripped());
         assert_eq!(cb.consecutive_cache_misses.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn check_tripped_reports_an_earlier_trip_only() {
+        let cb = default_breaker();
+        assert_eq!(cb.check_tripped(), CircuitBreakerResult::Ok);
+        cb.check_single_call(3.0); // trip it
+        assert!(matches!(
+            cb.check_tripped(),
+            CircuitBreakerResult::Tripped(_)
+        ));
     }
 
     #[test]
