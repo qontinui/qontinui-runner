@@ -541,12 +541,9 @@ describe("the restart trigger is the SCOPE, not the callback's identity", () => 
   });
 
   it("leaves `limit` out of the scope fingerprint itself", () => {
-    // `sessionStatus` joined the fingerprint with coord's Phase 4 filter (plan
-    // `2026-09-30-close-remote-sessions-from-the-local-runner`); `limit` still
-    // stays out.
     const fingerprint = /return JSON\.stringify\(\[([^\]]*)\]\);/.exec(codeOf(DISCOVERY))?.[1];
     expect(fingerprint?.replace(/\s+/g, " ").trim()).toBe(
-      "scope.deviceId, scope.state, scope.includeClosed, scope.tenantId, scope.sessionStatus ?? null,",
+      "scope.deviceId, scope.state, scope.includeClosed, scope.tenantId",
     );
   });
 });

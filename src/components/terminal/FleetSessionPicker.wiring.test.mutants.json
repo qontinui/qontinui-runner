@@ -350,16 +350,16 @@
         {
           "label": "fsp-wiring-retired-flag-gone-discovery-dot-truncated",
           "file": "src/components/terminal/fleetDiscovery.ts",
-          "anchor": "  return JSON.stringify([\n    scope.deviceId,",
-          "replace": "  void (scope as { truncated?: boolean }).truncated;\n  return JSON.stringify([\n    scope.deviceId,",
+          "anchor": "  return JSON.stringify([scope.deviceId, scope.state, scope.includeClosed, scope.tenantId]);",
+          "replace": "  void (scope as { truncated?: boolean }).truncated;\n  return JSON.stringify([scope.deviceId, scope.state, scope.includeClosed, scope.tenantId]);",
           "expect_count": 1,
           "rerun": "pnpm vitest run src/components/terminal/FleetSessionPicker.wiring.test.ts -t 'no fleet module reads, declares or fakes'"
         },
         {
           "label": "fsp-wiring-retired-flag-gone-discovery-field-decl",
           "file": "src/components/terminal/fleetDiscovery.ts",
-          "anchor": "  return JSON.stringify([\n    scope.deviceId,",
-          "replace": "  type Retired = {\n    truncated?: boolean;\n  };\n  return JSON.stringify([\n    scope.deviceId,",
+          "anchor": "  return JSON.stringify([scope.deviceId, scope.state, scope.includeClosed, scope.tenantId]);",
+          "replace": "  type Retired = {\n    truncated?: boolean;\n  };\n  return JSON.stringify([scope.deviceId, scope.state, scope.includeClosed, scope.tenantId]);",
           "expect_count": 1,
           "rerun": "pnpm vitest run src/components/terminal/FleetSessionPicker.wiring.test.ts -t 'no fleet module reads, declares or fakes'"
         },
@@ -397,8 +397,8 @@
         {
           "label": "fsp-wiring-page-ladder-deleted-discovery-at-ceiling",
           "file": "src/components/terminal/fleetDiscovery.ts",
-          "anchor": "  return JSON.stringify([\n    scope.deviceId,",
-          "replace": "  void \"at-ceiling\";\n  return JSON.stringify([\n    scope.deviceId,",
+          "anchor": "  return JSON.stringify([scope.deviceId, scope.state, scope.includeClosed, scope.tenantId]);",
+          "replace": "  void \"at-ceiling\";\n  return JSON.stringify([scope.deviceId, scope.state, scope.includeClosed, scope.tenantId]);",
           "expect_count": 1,
           "rerun": "pnpm vitest run src/components/terminal/FleetSessionPicker.wiring.test.ts -t 'the page ladder is deleted'"
         },
@@ -875,8 +875,8 @@
         {
           "label": "fsp-wiring-scope-fingerprint-omits-limit-limit-in-key",
           "file": "src/components/terminal/fleetDiscovery.ts",
-          "anchor": "    scope.sessionStatus ?? null,\n  ]);",
-          "replace": "    scope.sessionStatus ?? null,\n    scope.limit,\n  ]);",
+          "anchor": "scope.includeClosed, scope.tenantId]);",
+          "replace": "scope.includeClosed, scope.tenantId, scope.limit]);",
           "expect_count": 1,
           "rerun": "pnpm vitest run src/components/terminal/FleetSessionPicker.wiring.test.ts -t 'out of the scope fingerprint itself'"
         }
