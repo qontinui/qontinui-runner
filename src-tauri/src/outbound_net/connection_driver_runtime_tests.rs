@@ -108,8 +108,22 @@ async fn get(client: &reqwest::Client, url: &str) -> Result<String, String> {
     }
 }
 
-#[test]
-fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
+/// How many times to rebuild the fixture when a request did not reuse the
+/// pooled connection.
+const FIXTURE_ATTEMPTS: usize = 5;
+
+/// One run of the experiment on fresh runtimes, client and server. `Err` means
+/// the FIXTURE did not hold — a request went out on a new connection, so its
+/// outcome says nothing about the hypothesis — and never that a request's
+/// outcome was wrong: every such assertion panics here.
+///
+/// Reuse is not guaranteed by awaiting the previous body. hyper-util returns a
+/// connection to the pool from a task it spawns on the runtime that polled the
+/// request (`legacy/client.rs`, `on_idle`), so on a loaded host the next
+/// request can start before the connection is back and open its own.
+/// `settled_accepts` makes that unlikely between steps; the caller retries
+/// what is left.
+fn stalled_opener_experiment() -> Result<(), String> {
     let (url, accepts) = keep_alive_server();
     // Control (ii) gets its OWN server, so `accepts` counts only the shared
     // client's connections.
@@ -123,17 +137,21 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
 
     // Open the connection from A, read the body so it returns to the pool.
     assert_eq!(rt_a.block_on(get(&shared, &url)), Ok("ok".into()));
+    settled_accepts(&accepts);
     // Control (i): from B on the pooled connection, A healthy.
     assert_eq!(
         rt_b.block_on(get(&shared, &url)),
         Ok("ok".into()),
         "control (i): a request from B on A's pooled connection succeeds while A is healthy"
     );
-    assert_eq!(
-        settled_accepts(&accepts),
-        1,
-        "fixture error — the second request did not reuse A's pooled connection"
-    );
+    let after_control = settled_accepts(&accepts);
+    if after_control != 1 {
+        rt_a.shutdown_background();
+        rt_b.shutdown_background();
+        return Err(format!(
+            "the second request did not reuse A's pooled connection ({after_control} accepted)"
+        ));
+    }
 
     park_both_workers(rt_a.handle(), Duration::from_secs(6));
 
@@ -147,14 +165,17 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
 
     // The hypothesis: the shared client's pooled connection is driven by A.
     let shared_from_b = rt_b.block_on(get(&shared, &url));
+    let after_hypothesis = settled_accepts(&accepts);
+    rt_a.shutdown_background();
+    rt_b.shutdown_background();
     // Checked FIRST, so a request that went out on a new connection reads as
     // a fixture error rather than as a refuted hypothesis.
-    assert_eq!(
-        settled_accepts(&accepts),
-        1,
-        "fixture error — the request from B opened a NEW connection instead of using A's \
-         pooled one, so its outcome says nothing about the hypothesis"
-    );
+    if after_hypothesis != 1 {
+        return Err(format!(
+            "the request from B opened a NEW connection instead of using A's pooled one \
+             ({after_hypothesis} accepted)"
+        ));
+    }
     assert_eq!(
         shared_from_b,
         Err("timed out after 2s".into()),
@@ -162,7 +183,17 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
          must stall — if this now succeeds, D4's premise (the connection driver lives \
          on the opener's runtime) has changed and the net-rt routing can be revisited"
     );
+    Ok(())
+}
 
-    rt_a.shutdown_background();
-    rt_b.shutdown_background();
+#[test]
+fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
+    let mut fixture_errors = Vec::new();
+    for _ in 0..FIXTURE_ATTEMPTS {
+        match stalled_opener_experiment() {
+            Ok(()) => return,
+            Err(e) => fixture_errors.push(e),
+        }
+    }
+    panic!("fixture error — no attempt kept to one pooled connection: {fixture_errors:#?}");
 }

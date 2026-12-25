@@ -305,6 +305,77 @@ describe("useDesignEvents — style inference and drift", () => {
   });
 });
 
+describe("useDesignEvents — compare and style fingerprint", () => {
+  it("design_compare measures a live side against a stored one, per dimension", async () => {
+    const { send } = setup([registered("save")]);
+
+    const captured = await send("design_style_fingerprint", {
+      side: { live: {} },
+      returnSnapshot: true,
+    });
+    const { snapshot } = captured.data as { snapshot: unknown };
+
+    const response = await send("design_compare", {
+      reference: { snapshot },
+      target: { live: {} },
+    });
+
+    expect(response.success).toBe(true);
+    const data = response.data as {
+      status: string;
+      pairs: unknown[];
+      capture: { reference: unknown; target: unknown };
+    };
+    expect(data.status).toBe("compared");
+    expect(data.pairs).toHaveLength(1);
+    expect(data.capture.reference).toEqual({ source: "stored", snapshots: 1 });
+    expect(data.capture.target).toMatchObject({ source: "live", elementsSampled: 1 });
+  });
+
+  it("design_style_fingerprint answers the live page, and its distance to a prior answer", async () => {
+    // Two boxes with styles: jsdom lays nothing out, and an element with no box
+    // leaves every component unknown, so there would be no distance to read.
+    const styled = (id: string, css: string, y: number) => {
+      const el = mount(id);
+      el.style.cssText = css;
+      el.getBoundingClientRect = () => new DOMRect(10, y, 200, 40);
+      return registered(id, el);
+    };
+    const { send } = setup([
+      styled("title", "font-size: 32px; font-weight: 700; padding: 8px; border-radius: 4px", 10),
+      styled("save", "font-size: 16px; font-weight: 400; padding: 16px; border-radius: 8px", 80),
+    ]);
+
+    const first = await send("design_style_fingerprint", { side: { live: {} } });
+    expect(first.success).toBe(true);
+    const { fingerprint } = first.data as { fingerprint: unknown };
+    expect(first.data).toMatchObject({ capture: { side: { elementsSampled: 2 } } });
+
+    const second = await send("design_style_fingerprint", {
+      side: { live: {} },
+      against: fingerprint,
+    });
+    expect(second.success).toBe(true);
+    expect(second.data).toMatchObject({ capture: { against: { source: "fingerprint" } } });
+    // The page did not change between the two calls.
+    const { distance } = second.data as {
+      distance: { components: { status: string; delta: number | null; equal?: boolean }[] };
+    };
+    const measured = distance.components.filter((c) => c.status === "measured");
+    expect(measured.length).toBeGreaterThan(0);
+    expect(measured.filter((c) => (c.equal ?? c.delta === 0) !== true)).toEqual([]);
+  });
+
+  it.each(["design_compare", "design_style_fingerprint"])(
+    "%s refuses a body with no side as INVALID_REQUEST",
+    async (type) => {
+      const { send } = setup([registered("save")]);
+
+      expect(await send(type, {})).toMatchObject({ success: false, code: "INVALID_REQUEST" });
+    },
+  );
+});
+
 describe("useDesignEvents — inline answers", () => {
   it("design_evaluate_contexts answers the SDK's own context list", async () => {
     const { send } = setup([]);
