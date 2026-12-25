@@ -471,6 +471,30 @@ def _refusal_rs_path() -> Path:
     )
 
 
+class InstallActionTests(unittest.TestCase):
+    """The shared install action, read as text (this suite is stdlib only).
+
+    GitHub loads a composite action only when a job reaches it, which here is
+    the nightly. These are the two mistakes that stop it loading.
+    """
+
+    def setUp(self):
+        path = REPO / ".github/actions/install-published-runner/action.yml"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        self.code = [ln for ln in lines if not ln.lstrip().startswith("#")]
+
+    def test_every_run_step_names_its_shell(self):
+        runs = sum(ln.startswith("      run:") for ln in self.code)
+        shells = sum(ln.startswith("      shell:") for ln in self.code)
+        self.assertGreater(runs, 0)
+        self.assertEqual(runs, shells)
+
+    def test_no_context_a_composite_action_cannot_read(self):
+        text = "\n".join(self.code)
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("timeout-minutes:", text)
+
+
 class NextActionKindTests(unittest.TestCase):
     @unittest.skipIf(
         os.environ.get("CLEAN_ROOM_NIGHTLY") == "1",
@@ -1062,6 +1086,19 @@ class ScenarioTests(unittest.TestCase):
             (steps["unpaired_refusal"].outcome, steps["unpaired_refusal"].reason),
             ("unknown", "refusal_not_observed"),
         )
+
+    def test_a_loaded_box_is_asked_again(self):
+        posts = {}
+        for code in ("machine_loaded", "some_permanent_refusal"):
+            runner = FakeRunner(
+                self.fixture,
+                refusal={"success": False, "code": code},
+                refusal_status=409,
+            )
+            steps, _ = self._run(runner)
+            self.assertEqual(steps["unpaired_refusal"].reason, "refusal_not_observed")
+            posts[code] = sum(m == "POST" and p == "/terminals" for m, p in runner.calls)
+        self.assertGreater(posts["machine_loaded"], posts["some_permanent_refusal"])
 
     def test_a_bad_request_is_not_the_pairing_refusal(self):
         refusal = {

@@ -8,9 +8,12 @@ description: >-
   .github/workflows/published-parity.yml so both measure the same artifact by
   the same rules -- one harness, not two.
 
-# Moved here verbatim from published-parity.yml (plan
+# Moved here from published-parity.yml (plan
 # 2026-09-20-the-published-product-works-without-knowing-a-development-environment-exists,
-# Phase E), with three mechanical changes a composite action forces:
+# Phase E). ONE deliberate behaviour change: the stop step was a single
+# Stop-Process pass and now polls, up to 30s, until three quiet passes with no
+# installed runner and nothing listening on 9876. The rest is verbatim but for
+# three mechanical changes a composite action forces:
 #   * `secrets.GITHUB_TOKEN` -> `github.token` (composite actions cannot read
 #     the secrets context; `github.token` is the same token).
 #   * the install step's `timeout-minutes: 15` is gone: composite steps do not
@@ -87,16 +90,20 @@ runs:
     # file is unparseable and we REFUSE — an unverifiable checksum is not a
     # pass.
     - name: Verify the installer against the release checksums
+      env:
+        # Bound through env, not spliced into the script text: same tag-name
+        # hygiene as the "Resolve the release" step above.
+        TAG: ${{ steps.release.outputs.tag }}
       run: |
         set -euo pipefail
         setup=$(ls published-artifact/Qontinui.Runner_*_x64-setup.exe 2>/dev/null | head -1)
         if [ -z "$setup" ]; then
-          echo "::error::No Qontinui.Runner_*_x64-setup.exe on release ${{ steps.release.outputs.tag }}. Nothing to compare against."
+          echo "::error::No Qontinui.Runner_*_x64-setup.exe on release ${TAG}. Nothing to compare against."
           exit 1
         fi
         sums="published-artifact/checksums-windows-x64.txt"
         if [ ! -f "$sums" ]; then
-          echo "::error::Release ${{ steps.release.outputs.tag }} carries no checksums-windows-x64.txt. Refusing to run an unverified installer."
+          echo "::error::Release ${TAG} carries no checksums-windows-x64.txt. Refusing to run an unverified installer."
           exit 1
         fi
 

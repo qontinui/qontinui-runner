@@ -472,6 +472,21 @@ observes = [
 ]
 
 [[targets]]
+# clean-room-selftest: python3 scripts/tests/test_clean_room.py, stdlib only,
+# plus the qontinui-schemas sibling checked out at the pinned commit.
+name = "clean-room-selftest:selftest"
+observes = [
+  "scripts/clean_room/**",
+  "scripts/tests/test_clean_room.py",
+  "scripts/tests/fixtures/clean_room_fake_runner.py",
+  ".github/workflows/clean-room-selftest.yml",
+  ".github/workflows/published-parity.yml",
+  ".github/sibling-pins.conf",
+  ".github/actions/checkout-sibling/**",
+  ".github/actions/install-published-runner/**",
+]
+
+[[targets]]
 name = "atlas-schema-check"
 observes = ["atlas/**", ".github/workflows/atlas-schema-check.yml"]
 

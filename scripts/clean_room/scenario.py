@@ -153,6 +153,7 @@ NEXT_ACTION_KINDS = frozenset(
         "none_terminal",
         "report_defect",
         "fix_request",
+        "request_access",
         "resnapshot",
         "scroll_into_view",
         "wait_for_enabled",
@@ -160,7 +161,9 @@ NEXT_ACTION_KINDS = frozenset(
     }
 )
 
-DRAIN_CODES = ("drain_unreadable", "device_drained")
+# 409s that can clear on their own, so the probe is sent again: a drain, and the
+# unattended-spawn gate on a loaded box, which answers before the tenant check.
+DRAIN_CODES = ("drain_unreadable", "device_drained", "machine_loaded")
 
 # The tenant-pairing refusal names itself by its code (`tenant_not_paired`),
 # found anywhere in the body (a bare `error` string carries it as a prefix).
