@@ -1065,8 +1065,8 @@ enum GateMiss {
     NoManager,
     /// The manager holds no terminal under that id: the target is not live.
     Gone,
-    /// This platform has no passing E-PT1 cell for the paste arm
-    /// ([`paste_arm_measured_here`]): a paste is not measured safe here, so the
+    /// This kind of pane has no passing E-PT1 cell on this platform
+    /// ([`paste_arm_measured`]): a paste is not measured safe here, so the
     /// message stays pending and surfaced. Counted as `pty_never_idle`.
     PlatformUnmeasured,
     /// Funnel: the composer holds text nobody submitted (an operator's draft,
@@ -1136,8 +1136,8 @@ impl GateMiss {
             GateMiss::NoManager => "TerminalManager unavailable",
             GateMiss::Gone => "terminal gone from TerminalManager",
             GateMiss::PlatformUnmeasured => {
-                "the paste arm is DISABLED on this platform (PASTE_ARM_MEASURED_ON_WINDOWS = false: \
-                 no passing E-PT1 cell); the message waits for a pull"
+                "the paste arm is DISABLED on Windows for a pane this runner does not host itself \
+                 (no passing E-PT1 cell); the message waits for a pull"
             }
             GateMiss::DraftInComposer => "funnel: the composer holds an unsubmitted draft",
             GateMiss::DraftUnknown => "funnel: whether the composer holds a draft is unknown",
@@ -1183,16 +1183,15 @@ impl GateMiss {
     }
 }
 
-/// Whether a later phase has measured the paste arm on Windows. `false`: no
-/// E-PT1 cell has passed on a Windows (ConPTY) leg, so the arm refuses there
-/// with [`GateMiss::PlatformUnmeasured`] and the message stays pending and
-/// surfaced [plan Phase 6: "not measured stays off"]. The phase whose re-run
-/// cell passes on Windows flips this.
-const PASTE_ARM_MEASURED_ON_WINDOWS: bool = false;
-
-/// Is the paste arm measured on the platform this build runs on?
-fn paste_arm_measured_here() -> bool {
-    !cfg!(windows) || PASTE_ARM_MEASURED_ON_WINDOWS
+/// Is the paste arm measured for this pane? E-PT1 measured `claude` in a pane
+/// the runner hosts itself, on Linux and on Windows (ConPTY; Claude Code
+/// 2.1.357, both typed into a shell and spawned as the pane's own process). A
+/// pane on Windows that is hosted by an out-of-process PTY holder, or whose
+/// host is not recorded, is not measured: the arm refuses it there with
+/// [`GateMiss::PlatformUnmeasured`] and the message stays pending and surfaced
+/// [plan Phase 6: "not measured stays off"].
+fn paste_arm_measured(windows: bool, host: Option<&HolderState>) -> bool {
+    !windows || host.is_some_and(|h| !h.holder)
 }
 
 /// The retirement backstop's in-tree marker for the paste arm (plan
@@ -1249,7 +1248,7 @@ impl DraftRead {
 /// why that input could not be read; [`admit`] refuses it as UNKNOWN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GateInputs {
-    /// [`paste_arm_measured_here`].
+    /// [`paste_arm_measured`].
     platform_measured: bool,
     /// The input funnel's draft state.
     draft: DraftRead,
@@ -1287,6 +1286,7 @@ fn funnel_admits(draft: DraftRead) -> Result<(), GateMiss> {
     }
 }
 
+use crate::terminal::daemon_pane_io::HolderState;
 use crate::terminal::graceful_exit::RegistryRecord;
 
 /// Registry conjunct: exactly `idle` admits. Never through
@@ -1506,7 +1506,7 @@ async fn paste_gate(
     let term = tm.get(terminal_id).ok_or(GateMiss::Gone)?;
 
     // In memory first.
-    let platform_measured = paste_arm_measured_here();
+    let platform_measured = paste_arm_measured(cfg!(windows), term.holder_state());
     platform_admits(platform_measured)?;
     let draft = DraftRead::of(&term.draft_state());
     funnel_admits(draft)?;
@@ -5166,15 +5166,30 @@ mod tests {
         assert_eq!(details.len(), misses.len(), "two misses share a detail");
     }
 
-    /// On Windows the arm refuses until a later phase measures it; elsewhere
-    /// it is measured. Flipping the const is the only way to change this.
+    /// On Windows only a pane recorded as hosted by this runner is measured; a
+    /// holder's pane and one with no recorded host are not. Linux is measured.
     #[test]
-    fn the_paste_arm_is_unmeasured_on_windows_only() {
-        assert_eq!(paste_arm_measured_here(), !cfg!(windows));
-        assert_eq!(
-            platform_admits(paste_arm_measured_here()).is_err(),
-            cfg!(windows)
-        );
+    fn on_windows_only_a_pane_this_runner_hosts_is_measured() {
+        let host = |holder| HolderState {
+            holder,
+            upgrade_safe: holder,
+            not_upgrade_safe: None,
+        };
+        let (own, holder) = (host(false), host(true));
+        for (windows, host, admitted) in [
+            (false, Some(&own), true),
+            (false, Some(&holder), true),
+            (false, None, true),
+            (true, Some(&own), true),
+            (true, Some(&holder), false),
+            (true, None, false),
+        ] {
+            assert_eq!(
+                platform_admits(paste_arm_measured(windows, host)).is_ok(),
+                admitted,
+                "windows {windows}, host {host:?}"
+            );
+        }
     }
 
     /// The activity conjunct over a scripted table: a shell child is work, no
