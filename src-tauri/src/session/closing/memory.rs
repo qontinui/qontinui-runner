@@ -10,12 +10,17 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use session_lifecycle::closing::audit::{self, Look};
 use session_lifecycle::closing::tell::{self, Event, Phase, Told};
-use session_lifecycle::closing::{decide, Decision, Facts, Finish, Holds, Ms, Reason, HOUR};
+use session_lifecycle::closing::{
+    decide, Decision, Facts, Finish, Holds, Ms, Reason, HOUR, MINUTE,
+};
 use uuid::Uuid;
 
 /// How long a close is remembered whose two looks were not both made.
 const FORGET_A_CLOSE: Ms = 14 * 24 * HOUR;
+/// How long a look that could not be made waits until it is tried again.
+const TRY_AGAIN: Ms = 10 * MINUTE;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -118,18 +123,23 @@ pub struct Head {
 }
 
 /// A close the closer made.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Closed {
     pub claude_session_id: String,
     pub coord: Option<Subject>,
     pub at: Ms,
+    /// When the `claude` that was closed had begun, where that was known.
+    pub process_started: Option<Ms>,
     /// Its own worktrees at that moment.
-    #[serde(default)]
     pub trees: Vec<PathBuf>,
     /// The two looks after it.
     pub looked_1h: bool,
     pub looked_20h: bool,
+    /// What the looks found that the close had ended.
+    pub left_open: Vec<String>,
+    /// When a look was tried that could not be made.
+    pub tried: Option<Ms>,
 }
 
 impl Memory {
@@ -191,10 +201,58 @@ impl Memory {
         }
     }
 
-    /// Closes whose looks are done, and those nobody will look at any more.
-    pub fn forget_old_closes(&mut self, now: Ms) {
+    /// The looks to make now, `most` of them. Each counts as tried from here on,
+    /// so that one that fails does not come again on every pass, and those that
+    /// were not tried yet go first.
+    pub fn looks_due(&mut self, now: Ms, most: usize) -> Vec<(Closed, Look)> {
+        // Done with, or too old for anybody to learn from.
         self.closes
             .retain(|c| !(c.looked_1h && c.looked_20h) && now - c.at < FORGET_A_CLOSE);
+        let mut due: Vec<(&mut Closed, Look)> = self
+            .closes
+            .iter_mut()
+            .filter(|c| c.tried.is_none_or(|at| now - at >= TRY_AGAIN))
+            .filter_map(|c| audit::due(c.at, c.looked_1h, c.looked_20h, now).map(|look| (c, look)))
+            .collect();
+        due.sort_by_key(|(c, _)| (c.tried, c.at));
+        due.truncate(most);
+        due.into_iter()
+            .map(|(c, look)| {
+                c.tried = Some(now);
+                (c.clone(), look)
+            })
+            .collect()
+    }
+
+    /// A look was made. `open`: what the close had ended. Answers what no look
+    /// at this close found before, so that one false close counts once. It
+    /// pauses closing, unless that is paused already.
+    pub fn looked(
+        &mut self,
+        close: &Closed,
+        look: Look,
+        mut open: Vec<&'static str>,
+        now: Ms,
+    ) -> Vec<&'static str> {
+        let same =
+            |c: &&mut Closed| c.claude_session_id == close.claude_session_id && c.at == close.at;
+        if let Some(kept) = self.closes.iter_mut().find(same) {
+            match look {
+                Look::AfterOneHour => kept.looked_1h = true,
+                Look::AfterTwentyHours => kept.looked_20h = true,
+            }
+            kept.tried = None;
+            open.retain(|word| !kept.left_open.iter().any(|known| known == word));
+            kept.left_open.extend(open.iter().map(|w| (*w).to_string()));
+        }
+        if !open.is_empty() && self.pause.is_none() {
+            self.pause = Some(Pause {
+                since: now,
+                claude_session_id: close.claude_session_id.clone(),
+                reasons: open.iter().map(|w| (*w).to_string()).collect(),
+            });
+        }
+        open
     }
 }
 
@@ -424,8 +482,10 @@ mod tests {
         let text = r#"{"sessions":{
             "s":{"finish":7,"held":[["not_a_reason",1],["dialog_open",2]],"somethingNew":true,
                 "told":{"phase":"held","at":3,"reasons":["not_a_reason","dialog_open"]}},
-            "t":{"told":{"phase":"not_a_phase","at":3}}},"alsoNew":1}"#;
+            "t":{"told":{"phase":"not_a_phase","at":3}}},
+            "closes":[{"claudeSessionId":"s","at":5,"looked1h":true,"new":2}],"alsoNew":1}"#;
         let m: Memory = serde_json::from_str(text).unwrap();
+        assert!(m.closes[0].looked_1h && !m.closes[0].looked_20h);
         let kept = &m.sessions["s"];
         assert_eq!(kept.holds().entries(), [(Reason::DialogOpen, 2)]);
         assert_eq!(kept.was_told().reasons(), ["dialog_open"]);
@@ -477,25 +537,98 @@ mod tests {
         assert!(!m.sessions["s"].has_a_finish());
     }
 
+    /// Closes of the sessions `0`, `1` and so on, at these times.
+    fn closes(at: &[Ms]) -> Memory {
+        let close = |(i, at): (usize, &Ms)| Closed {
+            claude_session_id: i.to_string(),
+            at: *at,
+            ..Closed::default()
+        };
+        Memory {
+            closes: at.iter().enumerate().map(close).collect(),
+            ..Memory::default()
+        }
+    }
+
+    fn whose(due: &[(Closed, Look)]) -> Vec<(&str, Look)> {
+        let whose = due.iter();
+        whose
+            .map(|(close, look)| (close.claude_session_id.as_str(), *look))
+            .collect()
+    }
+
     #[test]
     fn a_close_is_forgotten_once_both_looks_are_made() {
-        let close = |at, looked_1h, looked_20h| Closed {
-            claude_session_id: "s".into(),
-            coord: None,
-            at,
-            trees: vec![],
-            looked_1h,
-            looked_20h,
+        // The runner was down for four days: both looks come late, one by one.
+        let mut m = closes(&[NOW - 96 * HOUR]);
+        for look in [Look::AfterOneHour, Look::AfterTwentyHours] {
+            let due = m.looks_due(NOW, 9);
+            assert_eq!(whose(&due), [("0", look)]);
+            assert_eq!(m.looked(&due[0].0, look, vec![], NOW), [""; 0]);
+        }
+        assert_eq!(m.closes.len(), 1);
+        assert_eq!(m.looks_due(NOW, 9), []);
+        assert_eq!((m.closes.len(), m.pause), (0, None));
+    }
+
+    #[test]
+    fn a_look_that_was_not_made_is_tried_every_ten_minutes_for_two_weeks() {
+        let mut m = closes(&[NOW]);
+        let mut due = |after: Ms| m.looks_due(NOW + after, 9).len();
+        assert_eq!(due(HOUR - 1), 0);
+        assert_eq!(due(HOUR), 1);
+        assert_eq!(due(HOUR + TRY_AGAIN - 1), 0);
+        assert_eq!(due(HOUR + TRY_AGAIN), 1);
+        assert_eq!(due(FORGET_A_CLOSE - 1), 1);
+        assert_eq!(due(FORGET_A_CLOSE + TRY_AGAIN), 0);
+        assert_eq!(m.closes, []);
+    }
+
+    #[test]
+    fn one_that_cannot_be_looked_at_keeps_nobody_waiting() {
+        let mut m = closes(&[NOW - 3 * HOUR, NOW - 2 * HOUR, NOW - HOUR]);
+        let mut due = |after: Ms| {
+            let due = m.looks_due(NOW + after, 1);
+            due[0].0.claude_session_id.clone()
         };
-        let mut m = Memory {
-            closes: vec![
-                close(NOW, true, true),
-                close(NOW - HOUR, true, false),
-                close(NOW - FORGET_A_CLOSE, false, false),
-            ],
-            ..Memory::default()
+        let asked = [0, 1, 2, TRY_AGAIN, TRY_AGAIN + 1].map(&mut due);
+        assert_eq!(asked, ["0", "1", "2", "0", "1"]);
+    }
+
+    #[test]
+    fn a_false_close_pauses_once_and_over_the_file() {
+        let mut m = closes(&[NOW - 30 * HOUR, NOW - HOUR]);
+        let due = m.looks_due(NOW, 9);
+        let (first, second) = (&due[0].0, &due[1].0);
+        let (one, twenty) = (Look::AfterOneHour, Look::AfterTwentyHours);
+        let unsaved = || vec!["own_unsaved_work"];
+        assert_eq!(m.looked(first, one, unsaved(), NOW), ["own_unsaved_work"]);
+        // Another one changes nothing about the pause.
+        assert_eq!(
+            m.looked(second, one, vec!["wake_up_pending"], NOW + 1),
+            ["wake_up_pending"]
+        );
+        let pause = Pause {
+            since: NOW,
+            claude_session_id: "0".into(),
+            reasons: vec!["own_unsaved_work".into()],
         };
-        m.forget_old_closes(NOW);
-        assert_eq!(m.closes, [close(NOW - HOUR, true, false)]);
+        assert_eq!(m.pause, Some(pause));
+
+        let text = serde_json::to_string(&m).unwrap();
+        let mut m: Memory = serde_json::from_str(&text).unwrap();
+        assert!(m.pause.take().is_some());
+        // The second look finds the same: it is made, and says nothing new.
+        let due = m.looks_due(NOW + 2, 9);
+        assert_eq!(whose(&due), [("0", twenty)]);
+        assert_eq!(m.looked(&due[0].0, twenty, unsaved(), NOW + 2), [""; 0]);
+        assert_eq!(m.pause, None);
+        // What it finds besides is said, and pauses.
+        let more = vec!["own_unsaved_work", "operator_question_open"];
+        assert_eq!(
+            m.looked(&due[0].0, twenty, more, NOW + 3),
+            ["operator_question_open"]
+        );
+        assert!(m.pause.is_some());
     }
 }

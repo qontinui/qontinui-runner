@@ -16,6 +16,7 @@
 //! module reads, acts and tells.
 
 mod activity;
+mod as_it_was;
 mod audit;
 mod beside;
 mod ci;
@@ -90,6 +91,12 @@ impl Here {
 
 fn now() -> Ms {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// The time a text like `2026-12-24T10:02:00.000Z` stands for.
+fn in_ms(text: &str) -> Option<Ms> {
+    let time = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(time.timestamp_millis())
 }
 
 /// One pass over every tab. Answers the Claude session ids of the tabs it tried

@@ -218,17 +218,21 @@ fn a_close_is_told_and_waits_for_its_two_looks() {
     let (decision, near) = s.judge("s", &facts, None, true).unwrap();
     assert_eq!(decision.step, Step::Close);
     assert_eq!(near.unwrap().phase.word(), "close_eligible");
-    let trees = vec!["D:/w".into()];
-    let (whose, events) = s.closed("s", &decision, &facts, trees, NOW + 5);
+    let trees: Vec<PathBuf> = vec!["D:/w".into()];
+    let (whose, events) = s.closed("s", &decision, &facts, trees.clone(), Some(7), NOW + 5);
     assert_eq!(whose, about());
     let words: Vec<_> = events.iter().map(|e| e.phase.word()).collect();
     assert_eq!(words, ["closed"]);
     assert!(s.memory.sessions.is_empty());
-    let close = &s.memory.closes[0];
-    assert_eq!(
-        (close.at, close.looked_1h, close.coord),
-        (NOW + 5, false, about())
-    );
+    let close = Closed {
+        claude_session_id: "s".into(),
+        coord: about(),
+        at: NOW + 5,
+        process_started: Some(7),
+        trees,
+        ..Closed::default()
+    };
+    assert_eq!(s.memory.closes, [close]);
     // Its record closes a moment later. That is no news.
     assert_eq!(s.ended("s", Ended::Exited, NOW + 6), None);
 }

@@ -52,6 +52,8 @@ pub(super) struct Look {
     pub waits_for: Option<Vec<Head>>,
     /// The file its transcript was read from.
     pub transcript: Option<PathBuf>,
+    /// When the `claude` in the tab began, where that is known.
+    pub process_started: Option<Ms>,
 }
 
 /// What a session is doing in its tab, for its own finish report (D2).
@@ -123,6 +125,7 @@ impl Round {
             details: Details::default(),
             waits_for: kept.waits_for.clone(),
             transcript: None,
+            process_started: process_started(pane),
         };
         if elsewhere.is_some() {
             return Some(look);
@@ -132,6 +135,7 @@ impl Round {
             details,
             waits_for: kept_heads,
             transcript,
+            process_started,
         } = &mut look;
 
         facts.claude = claude_in(tab.session.has_really_exited(), pane, details);
@@ -149,7 +153,7 @@ impl Round {
             Finish::Standing { at } => Some(at),
             Finish::TakenBack { .. } => None,
         };
-        match self.activity(tab, finished, pane).await {
+        match self.activity(tab, finished, *process_started).await {
             Ok(activity) => {
                 details.running.extend(activity.in_words());
                 details.wake_up = activity.transcript.schedule.wake_up;
@@ -221,7 +225,7 @@ impl Round {
     /// What the session is doing now, whether or not it has finished.
     pub async fn at_work(&self, tab: &Tab) -> AtWork {
         let pane = tab.root().and_then(|root| self.panes.get(&root));
-        let activity = self.activity(tab, None, pane).await;
+        let activity = self.activity(tab, None, process_started(pane)).await;
         let turn_ended = activity.as_ref().ok().map(|a| a.transcript.turn_ended);
         let exited = tab.session.has_really_exited();
         AtWork {
@@ -260,18 +264,10 @@ impl Round {
         &self,
         tab: &Tab,
         finished: Option<Ms>,
-        pane: Option<&Result<PaneHolds, String>>,
+        started: Option<Ms>,
     ) -> Result<Activity, String> {
         let found = self.transcripts.as_ref().map_err(Clone::clone)?;
         let copies = found.get(tab.claude_session_id()).cloned();
-        // A process whose start time is not known counts as older than anything
-        // the transcript shows.
-        let started = match pane {
-            Some(Ok(PaneHolds::Claude(claude))) => {
-                Some(claude.own.started_at * 1000).filter(|at| *at > 0)
-            }
-            _ => None,
-        };
         let now = self.now;
         let read = spawn_blocking_tracked(move || {
             activity::read(copies.unwrap_or_default(), finished, started, now)
@@ -281,6 +277,17 @@ impl Round {
             Ok(Err(e)) => Err(format!("its transcript: {e}")),
             Err(_) => Err("its transcript: reading it took too long".into()),
         }
+    }
+}
+
+/// When the `claude` in the tab began. One whose start is not known counts as
+/// older than anything the transcript shows.
+fn process_started(pane: Option<&Result<PaneHolds, String>>) -> Option<Ms> {
+    match pane {
+        Some(Ok(PaneHolds::Claude(claude))) => {
+            Some(claude.own.started_at * 1000).filter(|at| *at > 0)
+        }
+        _ => None,
     }
 }
 

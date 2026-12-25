@@ -101,6 +101,11 @@ pub fn read_tail_lossy(path: &Path, max: u64) -> Option<String> {
     read_tail_lossy_from(&mut file, len, max).ok()
 }
 
+/// [`read_tail_lossy`] of the file as it was when it was `len` bytes long.
+pub fn read_tail_lossy_before(path: &Path, len: u64, max: u64) -> Option<String> {
+    read_tail_lossy_from(&mut File::open(path).ok()?, len, max).ok()
+}
+
 /// [`read_tail_lossy`] over any seekable source `len` bytes long.
 ///
 /// The window is the only buffer: a mid-file window's partial first line is
@@ -413,6 +418,18 @@ mod tests {
         assert_eq!(tail.total_lines, Some(250));
         assert!(tail.covered_whole_file());
         assert_eq!(tail.file_bytes, text.len() as u64);
+    }
+
+    #[test]
+    fn a_file_is_read_as_it_was_before_it_grew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grown.log");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let before = |len, max| read_tail_lossy_before(&path, len, max).unwrap();
+        assert_eq!(before(8, 100), "one\ntwo\n");
+        assert_eq!(before(8, 5), "two\n");
+        assert_eq!(before(0, 100), "");
+        assert_eq!(read_tail_lossy(&path, 100).unwrap(), "one\ntwo\nthree\n");
     }
 
     #[test]

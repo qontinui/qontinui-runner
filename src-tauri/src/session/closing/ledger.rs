@@ -10,6 +10,7 @@
 //! result of the `TaskStop` that ended it, which writes no notification. A
 //! monitor's notification without a status is one of its events, not its end.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -287,8 +288,26 @@ pub fn read(path: &Path) -> Result<Arc<Ledger>, String> {
     Ok(ledger)
 }
 
-/// Reads whole lines only: the last one may still be in the writing.
+/// The ledger of `path` as it was at `at`, and how many bytes the file had then:
+/// what stands behind the first record that is later was written later too. This
+/// one is not kept, and most of the time goes into the dates, which every line
+/// is asked for. Reads a file: not on the async executor.
+pub fn read_until(path: &Path, at: Ms) -> Result<(u64, Ledger), String> {
+    let later = |line: &[u8]| written_at(line).is_some_and(|written| written > at);
+    read_lines(path, None, later).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn read_on(path: &Path, before: Option<(u64, Arc<Ledger>)>) -> std::io::Result<(u64, Ledger)> {
+    read_lines(path, before, |_| false)
+}
+
+/// Reads whole lines only: the last one may still be in the writing. Ends before
+/// the first line that `is_over` holds for.
+fn read_lines(
+    path: &Path,
+    before: Option<(u64, Arc<Ledger>)>,
+    is_over: impl Fn(&[u8]) -> bool,
+) -> std::io::Result<(u64, Ledger)> {
     let mut file = std::fs::File::open(path)?;
     let (mut read_to, mut ledger) = match before {
         // Shorter than before: another file under the same name.
@@ -303,7 +322,7 @@ fn read_on(path: &Path, before: Option<(u64, Arc<Ledger>)>) -> std::io::Result<(
     loop {
         line.clear();
         let length = lines.read_until(b'\n', &mut line)?;
-        if line.last() != Some(&b'\n') {
+        if line.last() != Some(&b'\n') || is_over(&line) {
             return Ok((read_to, ledger));
         }
         read_to += length as u64;
@@ -317,9 +336,18 @@ fn blocks(record: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn time_of(record: &Value) -> Option<Ms> {
-    let text = record["timestamp"].as_str()?;
-    let time = chrono::DateTime::parse_from_rfc3339(text).ok()?;
-    Some(time.timestamp_millis())
+    super::in_ms(record["timestamp"].as_str()?)
+}
+
+/// The time of a record, without reading the rest of it into memory.
+fn written_at(line: &[u8]) -> Option<Ms> {
+    #[derive(serde::Deserialize)]
+    struct Dated<'a> {
+        #[serde(borrow)]
+        timestamp: Cow<'a, str>,
+    }
+    let dated: Dated = serde_json::from_slice(line).ok()?;
+    super::in_ms(&dated.timestamp)
 }
 
 fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {

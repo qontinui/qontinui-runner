@@ -68,7 +68,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::transcript_last_turn::{last_turn_ms, FileStamp, ReadBudget, TurnRead, TAIL_WIDE};
 use crate::agent_worktree::custody::{order_by_newest_turn, TranscriptCopy};
-use qontinui_runner_lib::file_tail::read_tail_lossy;
+use qontinui_runner_lib::file_tail::{read_tail_lossy, read_tail_lossy_before};
 
 /// The second, deeper window, read once when [`TAIL_WIDE`] did not reach back
 /// to the finish stamp.
@@ -99,6 +99,10 @@ const STOP_HOOK_FEEDBACK: &str = "Stop hook feedback:";
 
 /// The record Claude Code writes after a built-in command it answered itself.
 const LOCAL_OUTPUT: [&str; 2] = ["<local-command-stdout", "<local-command-stderr"];
+
+/// The command that ends Claude Code: no prompt, and no turn, also when nothing
+/// could be written after it any more.
+const EXIT: &str = "<command-name>/exit</command-name>";
 
 /// What one tail window of one transcript established. Every time is unix ms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -262,8 +266,9 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                 } else if goes_on || has_tool_result {
                     running = true;
                 } else {
-                    let not_a_turn = starts_with_any(t, &NOT_A_TURN)
-                        && (meta || !t.starts_with("<system-reminder>"));
+                    let not_a_turn = t.starts_with(EXIT)
+                        || starts_with_any(t, &NOT_A_TURN)
+                            && (meta || !t.starts_with("<system-reminder>"));
                     let empty = t.is_empty() && !has_attachment;
                     if !(turn_in || empty || compact || not_a_turn) {
                         turn_before = Some((f.last_turn_open_ms, turn_text.clone(), running));
@@ -275,7 +280,7 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                 }
 
                 // Prompts (`last_prompt` in the script, minus tool results).
-                if meta || compact || has_tool_result {
+                if meta || compact || has_tool_result || t.starts_with(EXIT) {
                     continue;
                 }
                 if starts_with_any(t, &LOCAL_OUTPUT) {
@@ -363,14 +368,7 @@ pub fn read_facts(path: &Path, stamp: Option<FileStamp>, window: u64) -> Option<
     // Stat again AFTER the read: a file that grew past the window between the
     // two calls was not read whole, whatever the first length said (review A5).
     let len_after = std::fs::metadata(path).ok()?.len();
-    let whole_file = len.max(len_after) <= window;
-    if unread_lines(&tail, whole_file) > 0 {
-        return None;
-    }
-    let facts = facts_from_tail(&tail, whole_file);
-    if whole_file && facts.window_floor_ms.is_none() {
-        return None;
-    }
+    let facts = facts_of_window(&tail, len.max(len_after) <= window)?;
     if let Some(stamp) = stamp {
         if let Ok(mut guard) = cache().lock() {
             if guard.len() >= CACHE_CAP {
@@ -380,6 +378,27 @@ pub fn read_facts(path: &Path, stamp: Option<FileStamp>, window: u64) -> Option<
         }
     }
     Some(facts)
+}
+
+/// `None` when a line of the window is not a dated record, or when a whole file
+/// holds none.
+fn facts_of_window(tail: &str, whole_file: bool) -> Option<TranscriptFacts> {
+    if unread_lines(tail, whole_file) > 0 {
+        return None;
+    }
+    let facts = facts_from_tail(tail, whole_file);
+    (!whole_file || facts.window_floor_ms.is_some()).then_some(facts)
+}
+
+/// The facts of a transcript as it was when it was `len` bytes long, all of them
+/// whole lines. `None` as for [`read_facts`], and when not even the deep window
+/// shows a turn.
+pub fn facts_before(path: &Path, len: u64) -> Option<TranscriptFacts> {
+    [TAIL_WIDE, TAIL_DEEP].into_iter().find_map(|window| {
+        let tail = read_tail_lossy_before(path, len, window)?;
+        facts_of_window(&tail, len <= window)
+            .filter(|facts| facts.last_turn_open_ms.is_some() || facts.last_asst_ms.is_some())
+    })
 }
 
 /// Every copy of `session_id`'s transcript under `roots`
@@ -907,6 +926,57 @@ mod tests {
         ]);
         assert_eq!(f.last_turn_open_ms, Some(t(60)));
         assert_eq!(f.last_prompt_ms, Some(t(0)));
+    }
+
+    #[test]
+    fn the_command_that_ends_claude_code_opens_no_turn() {
+        let exit = "<command-name>/exit</command-name>\n            <command-message>exit</command-message>";
+        let said_goodbye = "<local-command-stdout>See ya!</local-command-stdout>";
+        let mut lines = vec![
+            user(0, serde_json::json!("go"), &[]),
+            said(5, "end_turn"),
+            user(60, serde_json::json!(exit), &[]),
+        ];
+        for _ in 0..2 {
+            let f = facts(&lines);
+            assert_eq!((f.last_turn_open_ms, f.turn_ended), (Some(t(0)), true));
+            assert_eq!(f.last_prompt_ms, Some(t(0)));
+            lines.push(user(61, serde_json::json!(said_goodbye), &[]));
+        }
+        // Nor does it end one.
+        let f = facts(&[
+            user(0, serde_json::json!("go"), &[]),
+            user(60, serde_json::json!(exit), &[]),
+        ]);
+        assert!(!f.turn_ended);
+    }
+
+    #[test]
+    fn a_transcript_is_read_as_it_was_before_it_went_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.jsonl");
+        let first = [user(0, serde_json::json!("go"), &[]), said(5, "end_turn")];
+        write(&p, &first);
+        let len = std::fs::metadata(&p).unwrap().len();
+        let mut all = first.to_vec();
+        all.push(user(500, serde_json::json!("and again"), &[]));
+        write(&p, &all);
+        assert!(!read_facts(&p, None, TAIL_WIDE).unwrap().turn_ended);
+        let f = facts_before(&p, len).unwrap();
+        assert_eq!((f.last_turn_open_ms, f.turn_ended), (Some(t(0)), true));
+
+        // One line longer than the first window: the turn is behind it.
+        let long = serde_json::json!({
+            "type": "attachment", "timestamp": at(6), "x": "x".repeat(TAIL_WIDE as usize),
+        });
+        all.insert(2, long.to_string());
+        write(&p, &all);
+        let len = std::fs::metadata(&p).unwrap().len() - all[3].len() as u64 - 1;
+        assert_eq!(facts_before(&p, len).unwrap().last_asst_ms, Some(t(5)));
+        // Nothing at all, or a line that cannot be read, is no answer.
+        assert_eq!(facts_before(&p, 0), None);
+        write(&p, &["{cut off".to_string()]);
+        assert_eq!(facts_before(&p, 9), None);
     }
 
     /// Phase 0 (finding `2913808f`): a compaction summary written while the

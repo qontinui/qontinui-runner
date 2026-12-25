@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
-use session_lifecycle::closing::Read;
+use session_lifecycle::closing::{Ms, Read};
 use uuid::Uuid;
 
 use super::memory::Subject;
@@ -73,13 +73,19 @@ pub(super) fn home(here: &Here, record: &TerminalSessionRecord) -> Home {
             session_id,
             tenant_id: tenant,
         }),
-        scope: match tenant {
-            Some(_) => TenantScope::for_bound_session(
-                tenant,
-                &crate::auth::device_holds_usable_binding_cached,
-            ),
-            None => TenantScope::Device,
-        },
+        scope: scope_of(tenant),
+    }
+}
+
+/// The credential that reaches the sessions of an organisation. `None`: this
+/// computer's default one. May read the credential store: not on the async
+/// executor.
+pub(super) fn scope_of(tenant: Option<Uuid>) -> TenantScope {
+    match tenant {
+        Some(_) => {
+            TenantScope::for_bound_session(tenant, &crate::auth::device_holds_usable_binding_cached)
+        }
+        None => TenantScope::Device,
     }
 }
 
@@ -152,6 +158,22 @@ pub(super) fn question(row: &SessionRow) -> Read<Option<&str>> {
     match &row.open_operator_question {
         OperatorQuestion::None => Read::Known(None),
         OperatorQuestion::Open { question_id, .. } => Read::Known(Some(question_id)),
+        OperatorQuestion::Unread => Read::Unread,
+    }
+}
+
+/// When the question was asked that is open. One without a time that can be read
+/// is `Unread`, like everything [`question`] cannot read.
+pub(super) fn question_asked(row: &SessionRow) -> Read<Option<Ms>> {
+    let Read::Known(Some(row)) = row else {
+        return Read::Unread;
+    };
+    match &row.open_operator_question {
+        OperatorQuestion::None => Read::Known(None),
+        OperatorQuestion::Open { asked_at, .. } => {
+            let at = asked_at.as_deref().and_then(super::in_ms);
+            at.map_or(Read::Unread, |at| Read::Known(Some(at)))
+        }
         OperatorQuestion::Unread => Read::Unread,
     }
 }
@@ -229,18 +251,29 @@ mod tests {
     fn a_question_is_none_only_when_coord_says_so() {
         let known = |question| Read::Known(Some(row("finished", question)));
         assert_eq!(question(&known(OperatorQuestion::None)), Read::Known(None));
-        let open = OperatorQuestion::Open {
-            question_id: "q".into(),
-            asked_at: None,
+        let open = |asked_at: Option<&str>| {
+            known(OperatorQuestion::Open {
+                question_id: "q".into(),
+                asked_at: asked_at.map(str::to_string),
+            })
         };
-        assert_eq!(question(&known(open)), Read::Known(Some("q")));
+        assert_eq!(question(&open(None)), Read::Known(Some("q")));
         for unread in [
             known(OperatorQuestion::Unread),
             Read::Known(None),
             Read::Unread,
         ] {
             assert_eq!(question(&unread), Read::Unread);
+            assert_eq!(question_asked(&unread), Read::Unread);
         }
+
+        let none = known(OperatorQuestion::None);
+        assert_eq!(question_asked(&none), Read::Known(None));
+        let asked = open(Some("2026-12-24T10:02:00+00:00"));
+        assert_eq!(question_asked(&asked), Read::Known(Some(1_798_106_520_000)));
+        // Open, but nobody knows since when.
+        assert_eq!(question_asked(&open(None)), Read::Unread);
+        assert_eq!(question_asked(&open(Some("yesterday"))), Read::Unread);
     }
 
     #[test]

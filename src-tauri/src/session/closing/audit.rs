@@ -1,6 +1,154 @@
 //! Did a close end something after all (D8)?
+//!
+//! One hour and twenty hours after every close the closer made it looks at the
+//! session once more: at its transcript as it was at the close, at its
+//! worktrees, and at what coord says about its questions. A close that ended
+//! something pauses closing on this computer, because the next one could do the
+//! same. A look that could not read all of this was not made: nothing is said
+//! about it, and it comes again.
 
-use super::Here;
+use std::collections::HashSet;
+use std::time::Duration;
+
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
+use session_lifecycle::closing::audit::{left_open, Found, Look};
+use session_lifecycle::closing::{tell, Ms, Read};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use tracing::{info, warn};
+
+use super::coord::{self, SessionRow};
+use super::events::{self, Message};
+use super::memory::{Closed, Memory};
+use super::trees::{self, Own};
+use super::{activity, as_it_was, pass, state, Here};
+use crate::agent_worktree::custody::TranscriptCopy;
+use crate::terminal::transcript::find_claude_config_dirs;
+
+/// How many closes one round looks at.
+const A_ROUND: usize = 4;
+/// How long one transcript may take.
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// Look again at the sessions that were closed an hour or twenty hours ago.
-pub(super) async fn look_again(_here: &Here) {}
+/// Beside the pass, because git can take minutes, and one round at a time.
+pub(super) fn look_again(here: &Here) {
+    static ROUND: Mutex<()> = Mutex::const_new(());
+    let Ok(round) = ROUND.try_lock() else {
+        return;
+    };
+    let due = state::with(|s| s.memory.looks_due(super::now(), A_ROUND));
+    if due.is_empty() {
+        return;
+    }
+    let here = here.clone();
+    tokio::spawn(async move {
+        let _until_its_end = round;
+        look_at_all(&here, due).await;
+    });
+}
+
+async fn look_at_all(here: &Here, due: Vec<(Closed, Look)>) {
+    let ids = due.iter().map(|(close, _)| close.claude_session_id.clone());
+    let ids: HashSet<String> = ids.collect();
+    let homes = due.iter().map(|(close, _)| {
+        let tenant = close.coord.and_then(|about| about.tenant_id);
+        (close.claude_session_id.clone(), tenant)
+    });
+    let homes: Vec<_> = homes.collect();
+    let read = spawn_blocking_tracked(move || {
+        let transcripts = activity::find(&find_claude_config_dirs(), &ids);
+        let asked = homes.into_iter();
+        let asked = asked.map(|(id, tenant)| (id, coord::scope_of(tenant)));
+        (transcripts, asked.collect::<Vec<_>>())
+    });
+    let (transcripts, asked) = match read.await {
+        Ok(read) => read,
+        Err(e) => {
+            warn!(error = %e, "closing: no closed session was looked at");
+            return;
+        }
+    };
+    let rows = coord::rows(&asked).await;
+    for (close, look) in due {
+        let id = close.claude_session_id.as_str();
+        let found = match &transcripts {
+            Ok(transcripts) => {
+                let copies = transcripts.get(id).cloned().unwrap_or_default();
+                look_at(&close, copies, rows.get(id)).await
+            }
+            Err(why) => Err(why.clone()),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(why) => {
+                info!(session = %id, look = look.word(), %why, "closing: a closed session could not be looked at yet");
+                continue;
+            }
+        };
+        let now = super::now();
+        let message = state::with(|s| keep(&mut s.memory, &close, look, &found, now));
+        if message.event.false_close {
+            warn!(session = %id, reasons = ?message.event.reasons, "closing: this close ended something, so closing is paused on this computer until the cause is recorded");
+        }
+        events::send(here, vec![message]).await;
+        pass::save().await;
+    }
+}
+
+/// What the session had open when it was closed. An error says what could not be
+/// read.
+async fn look_at(
+    close: &Closed,
+    copies: Vec<TranscriptCopy>,
+    row: Option<&SessionRow>,
+) -> Result<Found, String> {
+    let Some(Read::Known(question_asked)) = row.map(coord::question_asked) else {
+        return Err("coord did not say whether a question of it is open".into());
+    };
+    let (closed_at, started) = (close.at, close.process_started);
+    let then = spawn_blocking_tracked(move || as_it_was::read(copies, started, closed_at));
+    let Ok(then) = timeout(LIMIT, then).await else {
+        return Err("its transcript took too long to read".into());
+    };
+    let then = then.map_err(|e| e.to_string())??;
+    let only_here_since = if close.trees.is_empty() {
+        None
+    } else {
+        only_here_since(closed_at, &trees::look_at(close.trees.clone()).await)?
+    };
+    Ok(Found {
+        closed_at,
+        turn_open: then.turn_open,
+        background_open: then.background_open,
+        schedule: then.schedule,
+        question_asked,
+        only_here_since,
+    })
+}
+
+/// Since when there is work only in its worktrees. One tree with such work from
+/// before the close is an answer, also when another cannot be read.
+fn only_here_since(closed_at: Ms, own: &Own) -> Result<Option<Ms>, String> {
+    let oldest = own.only_here.iter().map(|tree| tree.since).min();
+    let answers = oldest.is_some_and(|since| since <= closed_at);
+    match own.unread.first() {
+        Some(why) if !answers => Err(why.clone()),
+        _ => Ok(oldest),
+    }
+}
+
+/// Remember what a look found. Answers what coord is to hear.
+fn keep(memory: &mut Memory, close: &Closed, look: Look, found: &Found, now: Ms) -> Message {
+    let news = memory.looked(close, look, left_open(found), now);
+    Message {
+        about: close.coord,
+        event: tell::looked(look, news),
+        inputs: format!("{found:?}"),
+        at: now,
+    }
+}
+
+#[cfg(test)]
+#[path = "audit_tests.rs"]
+mod tests;

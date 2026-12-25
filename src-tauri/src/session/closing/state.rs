@@ -176,6 +176,7 @@ impl State {
         decision: &Decision,
         facts: &Facts,
         trees: Vec<PathBuf>,
+        process_started: Option<Ms>,
         at: Ms,
     ) -> (Option<Subject>, Vec<Event>) {
         let Some(kept) = self.memory.sessions.remove(id) else {
@@ -186,9 +187,9 @@ impl State {
             claude_session_id: id.to_string(),
             coord: kept.coord,
             at,
+            process_started,
             trees,
-            looked_1h: false,
-            looked_20h: false,
+            ..Closed::default()
         });
         (
             kept.coord,

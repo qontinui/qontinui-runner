@@ -40,7 +40,7 @@ pub(super) async fn over_all_tabs(here: &Here) -> Vec<String> {
     finish_check::take_refused_reports(here, &seen.tabs, &rows).await;
     say_what_ended(here, &seen).await;
     let tried = decide_and_close(here, seen.tabs, rows).await;
-    audit::look_again(here).await;
+    audit::look_again(here);
     state::with(|s| s.last_pass = Some(super::now()));
     save().await;
     tried
@@ -396,7 +396,10 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
         return nothing;
     };
     let Some(Look {
-        mut facts, details, ..
+        mut facts,
+        details,
+        process_started,
+        ..
     }) = round.look(tab, &kept, failed).await
     else {
         return nothing;
@@ -416,7 +419,9 @@ pub(super) async fn close(here: &Here, tab: &Tab, row: SessionRow, by: By) -> Ca
     let ending = closer::end(here, tab, &decision, &facts).await;
     let now = super::now();
     let (about, events) = state::with(|s| match (ending, by) {
-        (Ending::Closed, By::TheRunner) => s.closed(id, &decision, &facts, details.trees, now),
+        (Ending::Closed, By::TheRunner) => {
+            s.closed(id, &decision, &facts, details.trees, process_started, now)
+        }
         (Ending::Closed, By::ARequest) => match s.ended(id, Ended::ByAPerson, now) {
             Some((about, event)) => (Some(about), vec![event]),
             None => (None, Vec::new()),
