@@ -8,10 +8,14 @@
 
 use super::*;
 
+/// One computer, as in a runner: rows are numbered by computer and session, and
+/// with another one each time they would all have the same number.
+const COMPUTER: Uuid = Uuid::from_u128(1);
+
 fn queue_event(outbox: &OutboxWriter, session: Uuid, phase: &str) {
     outbox
         .record(
-            Uuid::new_v4(),
+            COMPUTER,
             session,
             SessionEventKind::LifecycleEvent,
             json!({
@@ -73,14 +77,13 @@ async fn closing_events_arrive_in_order_and_without_the_credential_stamp() {
     .await;
 }
 
-/// A session coord does not know costs its event and nothing else: the row is
-/// dropped and counted, and the session's later rows go on.
+/// A credential that has expired, or a coord that sets the pace, loses no event.
 #[tokio::test]
-async fn an_event_for_a_session_coord_does_not_know_is_dropped_and_counted() {
+async fn an_event_waits_for_a_credential_and_for_coords_pace() {
     let dir = tempfile::tempdir().unwrap();
     let outbox = build_outbox(dir.path());
     let (base, rec) = spawn_fake_coord().await;
-    rec.lock().await.lifecycle_events_unknown = true;
+    rec.lock().await.lifecycle_events_refused = vec![429, 408, 403, 401];
     let coord = CoordSync::new_for_test(
         outbox.clone(),
         base,
@@ -88,13 +91,46 @@ async fn an_event_for_a_session_coord_does_not_know_is_dropped_and_counted() {
         Duration::from_secs(10),
     );
     let _registry = build_registry(coord.clone());
-    let before = LIFECYCLE_EVENTS_DROPPED_404.load(Ordering::Relaxed);
-    queue_event(&outbox, Uuid::new_v4(), "held");
+    let session = Uuid::new_v4();
+    queue_event(&outbox, session, "closed");
+    let _drain = coord.start_drain_task();
+    wait_until(Duration::from_secs(30), || {
+        rec.try_lock()
+            .map(|g| g.lifecycle_events.len() == 1)
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(rec.lock().await.lifecycle_events_refused.is_empty());
+}
+
+/// What coord refuses for good costs that event and nothing else: the row is
+/// dropped and counted, and the session's later rows go on.
+#[tokio::test]
+async fn an_event_coord_refuses_is_dropped_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = build_outbox(dir.path());
+    let (base, rec) = spawn_fake_coord().await;
+    rec.lock().await.lifecycle_events_refused = vec![400, 404];
+    let coord = CoordSync::new_for_test(
+        outbox.clone(),
+        base,
+        Duration::from_millis(50),
+        Duration::from_secs(10),
+    );
+    let _registry = build_registry(coord.clone());
+    let dropped = || session_outbox_health_json()["lifecycleEventsDropped"].as_u64();
+    let before = dropped().unwrap();
+    let session = Uuid::new_v4();
+    for phase in ["held", "waiting", "closed"] {
+        queue_event(&outbox, session, phase);
+    }
     let _drain = coord.start_drain_task();
     wait_until(Duration::from_secs(5), || {
         outbox.pending().map(|p| p.is_empty()).unwrap_or(false)
     })
     .await;
-    assert!(LIFECYCLE_EVENTS_DROPPED_404.load(Ordering::Relaxed) > before);
-    assert!(rec.lock().await.lifecycle_events.is_empty());
+    assert!(dropped().unwrap() >= before + 2);
+    let g = rec.lock().await;
+    assert_eq!(g.lifecycle_events.len(), 1);
+    assert_eq!(g.lifecycle_events[0].1["phase"], "closed");
 }

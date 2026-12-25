@@ -2651,8 +2651,10 @@ async fn health(
         // to its count (only non-zero kinds; the values sum to the scalar).
         // `usageTotalsDropped4xx` counts usage_totals rows that got a non-429
         // 4xx since process start (ACKed in the usage arm, so never in
-        // `lastFailure`; a 404 is counted but re-sent). A stalled drain used
-        // to be invisible from here.
+        // `lastFailure`; a 404 is counted but re-sent).
+        // `lifecycleEventsDropped` counts what the closer decided about finished
+        // sessions and coord refused for good since process start. A stalled
+        // drain used to be invisible from here.
         "sessionOutbox": crate::session::coord_sync::session_outbox_health_json(),
         // The finish heal (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-
         // that-did-not-move-session-status, Phase 5): boot sweeps and finish

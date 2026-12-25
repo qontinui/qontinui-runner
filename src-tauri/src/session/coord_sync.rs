@@ -968,6 +968,10 @@ pub(crate) fn session_outbox_health_json() -> JsonValue {
     // bounds them (plan
     // 2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume).
     if let Some(obj) = block.as_object_mut() {
+        obj.insert(
+            "lifecycleEventsDropped".into(),
+            json!(LIFECYCLE_EVENTS_DROPPED.load(Ordering::Relaxed)),
+        );
         let store = super::continuation_outcome_outbox::global();
         obj.insert(
             "continuationOutcomes".into(),
@@ -1335,9 +1339,11 @@ pub(crate) static TRANSPORT_RUNG_DROPPED_404: AtomicU64 = AtomicU64::new(0);
 /// hoisting it out of the function changed nothing about the log cadence.
 pub(crate) static TRANSPORT_RUNG_DROPPED_405: AtomicU64 = AtomicU64::new(0);
 
-/// `lifecycle_event` rows dropped because coord does not know the session (404)
-/// since this process started: closes and holds that are missing there.
-pub(crate) static LIFECYCLE_EVENTS_DROPPED_404: AtomicU64 = AtomicU64::new(0);
+/// `lifecycle_event` rows dropped because coord refused them for good (it does
+/// not know the session, or a field) since this process started: closes and holds
+/// that are missing there. `GET /health` serves it as
+/// `sessionOutbox.lifecycleEventsDropped`.
+pub(crate) static LIFECYCLE_EVENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Rows Ack-dropped on any OTHER 4xx — a status the shared classifier
 /// ([`write_failure_outcome`]) maps to `PermanentFailure`, including a 429,
@@ -3532,20 +3538,31 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             if is_usage_totals_kind(kind) {
                 return usage_totals_failure_outcome(rec, status, resp).await;
             }
-            if kind == "lifecycle_event" && status == StatusCode::NOT_FOUND {
+            if kind == "lifecycle_event"
+                && status.is_client_error()
+                && status != StatusCode::CONFLICT
+            {
+                let detail = resp.text().await.unwrap_or_default();
+                // About this runner's credential or its pace, not about the row:
+                // the next try may pass. As for `launch_consumed_ack`.
+                if matches!(status.as_u16(), 401 | 403 | 408 | 429) {
+                    return PushOutcome::Transport(format!("{status}: {detail}"));
+                }
                 // Coord does not know the session for this computer and
-                // organization, or has no such route. Its count of closed
-                // tabs is then short by this one, so it is counted and said.
-                let n = LIFECYCLE_EVENTS_DROPPED_404.fetch_add(1, Ordering::Relaxed) + 1;
+                // organization, has no such route, or refuses the message. Its
+                // count of closed tabs is then short by this one, so it is
+                // counted and said.
+                let n = LIFECYCLE_EVENTS_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::warn!(
                     session = %rec.session_id,
                     seq = rec.seq,
                     dropped_total = n,
                     phase = rec.payload["event"]["phase"].as_str().unwrap_or("?"),
-                    "coord_sync: coord does not know this session (404), so what the closer \
-                     decided about it is not recorded there"
+                    %status,
+                    answer = %snippet(&detail),
+                    "coord_sync: coord refused what the closer decided about this session, so \
+                     it is not recorded there"
                 );
-                drain_body(resp).await;
                 return PushOutcome::Acked;
             }
             if is_lifecycle_kind(kind) && status == StatusCode::TOO_MANY_REQUESTS {
@@ -5336,8 +5353,8 @@ mod tests {
         lifecycle_events: Vec<(Uuid, JsonValue)>,
         /// When >0, the next N of them answer 500.
         lifecycle_events_5xx: usize,
-        /// When true, all of them answer 404.
-        lifecycle_events_unknown: bool,
+        /// Answered to the next ones, the last status first, before any is taken.
+        lifecycle_events_refused: Vec<u16>,
     }
 
     impl CoordRecorder {
@@ -5739,8 +5756,8 @@ mod tests {
                      AxumPath(id): AxumPath<Uuid>,
                      Json(body): Json<JsonValue>| async move {
                         let mut g = state.lock().await;
-                        if g.lifecycle_events_unknown {
-                            return AxumStatus::NOT_FOUND;
+                        if let Some(status) = g.lifecycle_events_refused.pop() {
+                            return AxumStatus::from_u16(status).unwrap();
                         }
                         if g.lifecycle_events_5xx > 0 {
                             g.lifecycle_events_5xx -= 1;

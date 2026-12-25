@@ -57,7 +57,6 @@ fn body(message: &Message, journal_id: Uuid) -> Value {
     let event = &message.event;
     let mut body = json!({
         "journal_id": journal_id,
-        "event_kind": if event.false_close { "false_close" } else { "lifecycle" },
         "phase": event.phase.word(),
         "reasons": event.reasons,
         "inputs_digest": hex::encode(Sha256::digest(&message.inputs)),
@@ -67,6 +66,11 @@ fn body(message: &Message, journal_id: Uuid) -> Value {
             .unwrap_or_default()
             .to_rfc3339(),
     });
+    // A coord from before this field refuses every message that has it, and
+    // "lifecycle" is what a message without it is taken for.
+    if event.false_close {
+        body["event_kind"] = json!("false_close");
+    }
     if let Some(rule) = &event.rule {
         body["rule"] = json!(rule);
     }
@@ -101,7 +105,7 @@ mod tests {
         assert_eq!(
             gone,
             json!({
-                "journal_id": id, "event_kind": "lifecycle", "phase": "gone",
+                "journal_id": id, "phase": "gone",
                 "action": "person", "reasons": [], "inputs_digest": digest,
                 "fn_version": "closing/1", "build_sha": env!("QONTINUI_GIT_SHA"),
                 "evaluated_at": "2026-12-24T10:02:00.123+00:00",
@@ -121,6 +125,6 @@ mod tests {
             &message(tell::looked(Look::AfterTwentyHours, vec![])),
             Uuid::nil(),
         );
-        assert_eq!(fine["event_kind"], "lifecycle");
+        assert_eq!(fine.get("event_kind"), None);
     }
 }
