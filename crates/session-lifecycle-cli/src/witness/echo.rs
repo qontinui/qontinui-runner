@@ -1,6 +1,5 @@
-//! The typed exit's echo read (architecture §4.3 step 2): after `/exit` is
-//! written WITHOUT its CR, the composer must show exactly `/exit` before the
-//! CR is sent. Confirmed only on a positive reading:
+//! Whether a composer holds exactly `/exit`, typed and not submitted: what
+//! [`crate::act::residue`] may clear. Confirmed only on a positive reading:
 //!
 //! - the witness reads `Draft` (a composer with non-dim text),
 //! - exactly one composer is on screen, and
@@ -15,7 +14,7 @@ use serde::Serialize;
 
 use super::classify::{Reading, State};
 
-/// The exact text the typed exit writes.
+/// The exact text of an unsubmitted `/exit`.
 pub const EXIT_COMMAND: &str = "/exit";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

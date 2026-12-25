@@ -163,6 +163,17 @@ impl Fake {
     }
 }
 
+impl Fake {
+    /// Work reached the session after its finish, so the finish is to be taken
+    /// back: the one decision that would act on this host, whose continue dial
+    /// is unread.
+    fn revived() -> Fake {
+        let mut fake = Fake::closable();
+        fake.reads.get_mut(SESS).unwrap().extra.revived = Some(Tri::True);
+        fake
+    }
+}
+
 impl RunReads for Fake {
     fn begin_tick(&self, _now_ms: i64) -> Option<String> {
         self.began.set(self.began.get() + 1);
@@ -274,6 +285,12 @@ fn one_tick(cfg: RunConfig, fake: &Fake, sink: &Sink) -> TickReport {
     tick(cfg, "r", 1, NOW_MS, fake, &CoordPosters, sink)
 }
 
+/// Every conjunct of the guard this decision carries read True.
+fn cleared(decision: &Value) -> bool {
+    let guards = decision["decision"]["guards"].as_array().unwrap();
+    !guards.is_empty() && guards.iter().all(|g| g["value"] == json!("true"))
+}
+
 fn strs(v: &Value) -> Vec<String> {
     v.as_array()
         .unwrap()
@@ -288,18 +305,12 @@ fn strs(v: &Value) -> Vec<String> {
 
 #[test]
 fn an_act_worthy_decision_under_act_is_journaled_as_suppressed() {
-    let fake = Fake::closable();
+    let fake = Fake::revived();
     let sink = Sink::default();
     let r = one_tick(act(), &fake, &sink);
     let d = sink.of("run.decision", TERM);
     assert_eq!(d["would_act"], json!(true), "{d:#}");
-    assert!(
-        d["decision"]["action"]
-            .as_str()
-            .unwrap()
-            .starts_with("Close"),
-        "the cell is a close: {d:#}"
-    );
+    assert_eq!(d["decision"]["action"], json!("WithdrawFinish"), "{d:#}");
     assert_eq!(d["suppressed"], json!(ACT_SUPPRESSED));
     assert_eq!(d["act_requested"], json!(true));
     assert_eq!(r.would_act, 1);
@@ -311,6 +322,18 @@ fn an_act_worthy_decision_under_act_is_journaled_as_suppressed() {
         sink.of("run.decision", TERM)["suppressed"],
         json!(SHADOW_ONLY)
     );
+}
+
+#[test]
+fn a_finished_session_that_owes_nothing_clears_and_is_left_alone() {
+    let fake = Fake::closable();
+    let sink = Sink::default();
+    let r = one_tick(act(), &fake, &sink);
+    let d = sink.of("run.decision", TERM);
+    assert!(cleared(&d), "{d:#}");
+    assert_eq!(d["would_act"], json!(false), "{d:#}");
+    assert_eq!(d["suppressed"], json!(null));
+    assert_eq!(r.would_act, 0);
 }
 
 // --- C3 ---------------------------------------------------------------------
@@ -369,7 +392,8 @@ fn a_join_not_made_gets_no_c2_and_no_c3_and_its_decision_says_so() {
     tick(shadow(), "r", 1, NOW_MS, &fake, &c3, &sink);
     assert_eq!(c3.0.get(), 0);
     let d = sink.of("run.decision", TERM);
-    assert_eq!(d["would_act"], json!(false), "UNKNOWN is never True: {d:#}");
+    assert!(!cleared(&d), "UNKNOWN is never True: {d:#}");
+    assert_eq!(d["would_act"], json!(false), "{d:#}");
     assert_eq!(d["reads"]["c2"]["state"], json!("unknown"));
     assert!(strs(&d["unknowns"])
         .iter()
@@ -394,8 +418,8 @@ fn a_session_no_credential_proves_is_named_and_skipped_for_c2_and_c3() {
         .iter()
         .any(|u| u.contains("no staged tenant proves") && u.contains(T1)));
     assert_eq!(d["reads"]["owner"]["state"], json!("unproven"));
-    // The unread C2 is an Unknown item, so nothing closes.
-    assert_eq!(d["would_act"], json!(false), "{d:#}");
+    // The unread C2 is an Unknown item, so the guard does not clear.
+    assert!(!cleared(&d), "{d:#}");
 }
 
 // --- fail closed, per pane --------------------------------------------------
@@ -419,11 +443,12 @@ fn one_panes_failure_does_not_abort_the_tick_for_the_others() {
     assert_eq!(r.with_unknowns, 1);
     assert!(strs(&sink.of("run.decision", TERM)["unknowns"]).is_empty());
     let bad = sink.of("run.decision", TERM2);
+    assert!(!cleared(&bad), "{bad:#}");
     assert_eq!(bad["would_act"], json!(false));
     assert!(strs(&bad["unknowns"])
         .iter()
         .any(|u| u.contains("session row unreadable")));
-    assert_eq!(sink.of("run.decision", TERM)["would_act"], json!(true));
+    assert!(cleared(&sink.of("run.decision", TERM)));
 }
 
 #[test]
@@ -496,6 +521,7 @@ fn an_unreadable_session_list_journals_every_pane_as_unjoined() {
     assert_eq!(r.would_act, 0);
     for t in [TERM, TERM2] {
         let d = sink.of("run.decision", t);
+        assert!(!cleared(&d), "{d:#}");
         assert!(strs(&d["unknowns"])
             .iter()
             .any(|u| u.contains("open session records unreadable")));
@@ -513,6 +539,7 @@ fn every_unknown_read_is_named_and_none_reads_true() {
     let sink = Sink::default();
     one_tick(act(), &fake, &sink);
     let d = sink.of("run.decision", TERM);
+    assert!(!cleared(&d), "{d:#}");
     assert_eq!(d["would_act"], json!(false), "{d:#}");
     let u = strs(&d["unknowns"]);
     for needle in [
@@ -529,7 +556,7 @@ fn every_unknown_read_is_named_and_none_reads_true() {
 }
 
 #[test]
-fn a_foreign_drain_holds_the_close() {
+fn a_foreign_drain_leaves_the_guard_open() {
     let mut fake = Fake::closable();
     fake.drain = DrainRead::Foreign {
         reason: "operator: rebuild".into(),
@@ -538,7 +565,7 @@ fn a_foreign_drain_holds_the_close() {
     let sink = Sink::default();
     one_tick(act(), &fake, &sink);
     let d = sink.of("run.decision", TERM);
-    assert_eq!(d["would_act"], json!(false), "{d:#}");
+    assert!(!cleared(&d), "{d:#}");
 }
 
 #[test]
@@ -611,7 +638,7 @@ fn c2_folds_unserved_fields_to_unknown() {
 }
 
 #[test]
-fn an_unknown_c2_item_holds_the_close() {
+fn an_unknown_c2_item_leaves_the_guard_open() {
     let mut fake = Fake::closable();
     let mut b = clean_c2();
     b["prs"]["items"] = json!([{"item": {"repo": "o/r", "pr_number": 2}, "verdict": "watched"}]);
@@ -619,7 +646,7 @@ fn an_unknown_c2_item_holds_the_close() {
     let sink = Sink::default();
     one_tick(act(), &fake, &sink);
     let d = sink.of("run.decision", TERM);
-    assert_eq!(d["would_act"], json!(false), "{d:#}");
+    assert!(!cleared(&d), "{d:#}");
 }
 
 #[test]
@@ -781,7 +808,7 @@ fn the_journal_is_the_sink_and_holds_the_suppression() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let j = crate::act::journal::Journal::at(&dir, "dev-1").unwrap();
-    let fake = Fake::closable();
+    let fake = Fake::revived();
     tick(act(), "r", 1, NOW_MS, &fake, &CoordPosters, &j);
     let h = j.read().unwrap();
     let kinds: Vec<&str> = h.entries.iter().map(|e| e.kind.as_str()).collect();
@@ -845,7 +872,7 @@ fn real_coord_shape() -> Value {
 }
 
 #[test]
-fn every_real_coord_read_holds_the_close_today() {
+fn every_real_coord_read_leaves_the_guard_open_today() {
     // Everything else about the pane is closable; only C2 is coord's real
     // answer, whose `spawned_followup: not_tracked` is not evidence of absence.
     let mut fake = Fake::closable();
@@ -858,9 +885,9 @@ fn every_real_coord_read_holds_the_close_today() {
     let sink = Sink::default();
     one_tick(act(), &fake, &sink);
     let d = sink.of("run.decision", TERM);
-    assert_eq!(d["would_act"], json!(false), "{d:#}");
+    assert!(!cleared(&d), "{d:#}");
     let u = strs(&d["unknowns"]);
-    // The one C2 UNKNOWN is spawned_followup, and the close guard reads it.
+    // The one C2 UNKNOWN is spawned_followup, and the guard reads it.
     let c2: Vec<&String> = u.iter().filter(|x| x.starts_with("C2 ")).collect();
     assert_eq!(c2.len(), 1, "{u:?}");
     assert!(c2[0].contains("spawned_followup"), "{u:?}");

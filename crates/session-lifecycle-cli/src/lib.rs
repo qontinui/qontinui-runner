@@ -9,8 +9,8 @@
 //! 52 and 54.
 //!
 //! PR 1 of 4 carried, PR 2 added the `adapters`, `paste` and `own_tasks`
-//! modules below, and PR 3 adds the journal, the typed exit, the T43 residue
-//! clear and the remedies under [`act`]. PR 4b adds the coord adapter
+//! modules below, and PR 3 adds the journal, the T43 residue clear and the
+//! remedies under [`act`]. PR 4b adds the coord adapter
 //! ([`coord`]: credentials, the id joins, the lease and the C3 writer) and the
 //! `lease` subcommand. PR 4c adds [`verdict`]: `verdict --at-stop
 //! <prepare_id>`, the close guard over every finished session at a restart's
@@ -25,14 +25,13 @@
 //!   against the compiled-in `allowlist.toml`, the R3 self-retirement verdict,
 //!   and the kernel `HostCaps` built from the match;
 //! - [`runner`] — the blocking client for the runner's GET doors;
-//! - [`witness`] — the VT composer witness and the `/exit` echo read;
+//! - [`witness`] — the VT composer witness, and whether it holds exactly `/exit`;
 //! - [`act`] — the actuators' home, holding for now only the dated backstop
 //!   (architecture §9.5) that fails CI from 2027-02-01 while `act/` exists;
 //!   PR 2 added the registry-gated paste ([`act::paste`]) and PR 3 the
-//!   journal ([`act::journal`]), the typed exit ([`act::exit`]), the residue
-//!   clear ([`act::residue`]), the remedies ([`act::remedy`]) and their seams
-//!   ([`act::doors`]; no census is posted, only read) and the per-pane lock
-//!   ([`act::pane_lock`]);
+//!   journal ([`act::journal`]), the residue clear ([`act::residue`]), the
+//!   remedies ([`act::remedy`]) and their seams ([`act::doors`]; no census is
+//!   posted, only read) and the per-pane lock ([`act::pane_lock`]);
 //! - [`adapters`] (PR 2) — the read-only `/proc` and Claude-file adapters;
 //! - [`paste`] (PR 2) — lane L-c's five-conjunct admission predicate (E-PT1);
 //! - [`own_tasks`] (PR 2) — a session's live background tasks, classified by

@@ -73,6 +73,8 @@ impl HostOs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Admit {
+    /// A typed `/exit` ended the session cleanly there (E-CL1). No action of
+    /// this crate: I1 asks for it where a session's end is judged.
     Close,
     Witness,
     Paste,
