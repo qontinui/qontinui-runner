@@ -144,7 +144,8 @@ describe("an order", () => {
 });
 
 it("only a tab that is gone is over", () => {
-  const kinds = ["closing", "closed", "gone", "not_closed", "unknown"] as const;
-  expect(kinds.filter((kind) => isOver({ kind, text: "" }))).toEqual(["closed", "gone"]);
+  const kinds = ["closing", "closed", "gone", "outlived", "not_closed", "unknown"] as const;
+  const over = kinds.filter((kind) => isOver({ kind, text: "" }));
+  expect(over).toEqual(["closed", "gone", "outlived"]);
   expect(isOver(undefined)).toBe(false);
 });

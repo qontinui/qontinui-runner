@@ -84,6 +84,30 @@ describe("what came of it", () => {
   });
 });
 
+describe("a tab that is gone while its Claude Code may not be", () => {
+  it.each([
+    [
+      ["lives_on"],
+      [1234],
+      "The tab is closed, but its Claude Code still runs (process 1234). End it in the task manager.",
+    ],
+    [
+      ["lives_on"],
+      [12, 34],
+      "The tab is closed, but its Claude Code still runs (processes 12, 34). End it in the task manager.",
+    ],
+    [["lives_on"], undefined, "The tab is closed, but its Claude Code still runs."],
+    [
+      ["process_unread"],
+      undefined,
+      "The tab is closed. Whether its Claude Code still runs could not be read.",
+    ],
+  ])("%j, %j: neither closed nor still open", async (reasons, processes, text) => {
+    answers(kept({ reasons, processes }));
+    expect(await close({ anyway: true })).toEqual({ kind: "outlived", text });
+  });
+});
+
 describe("why it was not closed", () => {
   const says = async (over: Record<string, unknown>, byItself = true) => {
     answers(kept(over));

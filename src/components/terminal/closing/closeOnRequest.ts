@@ -12,6 +12,8 @@ export type CloseResult =
   | { kind: "closed"; text: string }
   /** The runner has no such tab. Who closed it is not known. */
   | { kind: "gone"; text: string }
+  /** The tab is gone. Its Claude Code is not, or nobody could tell. */
+  | { kind: "outlived"; text: string }
   | { kind: "not_closed"; text: string }
   /** No answer, or one that does not say: it may or may not have closed. */
   | { kind: "unknown"; text: string };
@@ -32,18 +34,22 @@ interface Answer {
   /** `unknown`: the session's own worktrees could not be read. */
   custody: unknown;
   windDownOutcome: unknown;
+  /** What still runs of a session whose tab is gone. */
+  processes: number[];
 }
 
 export function readAnswer(body: unknown): Answer | null {
   const data = (body as { data?: Record<string, unknown> } | null)?.data;
   if (typeof data?.result !== "string") return null;
   const reasons = Array.isArray(data.reasons) ? data.reasons : [];
+  const processes = Array.isArray(data.processes) ? data.processes : [];
   return {
     result: data.result,
     reasons: reasons.filter((word): word is string => typeof word === "string"),
     closesAt: typeof data.closesAt === "number" ? data.closesAt : null,
     custody: data.custody,
     windDownOutcome: data.windDownOutcome,
+    processes: processes.filter((id): id is number => typeof id === "number"),
   };
 }
 
@@ -59,6 +65,18 @@ const OTHER_REASONS: Readonly<Record<string, string>> = {
 };
 
 const NO_EXIT = new Set(["exit_refused", "exit_stuck"]);
+
+/** The tab is gone, and that is not yet the end of its session. */
+function outlived({ reasons, processes }: Answer): string | null {
+  if (reasons.includes("process_unread")) {
+    return "The tab is closed. Whether its Claude Code still runs could not be read.";
+  }
+  if (!reasons.includes("lives_on")) return null;
+  const what = processes.length > 1 ? "processes" : "process";
+  return processes.length === 0
+    ? "The tab is closed, but its Claude Code still runs."
+    : `The tab is closed, but its Claude Code still runs (${what} ${processes.join(", ")}). End it in the task manager.`;
+}
 
 const MAY_BE_OPEN = "so it may or may not have closed. If it is still open, close it in the tab.";
 
@@ -85,6 +103,8 @@ export function saidOf(answer: Answer | null, byItself: boolean, now: number): C
     default:
       return { kind: "unknown", text: `The runner's answer could not be read, ${MAY_BE_OPEN}` };
   }
+  const left = outlived(answer);
+  if (left !== null) return { kind: "outlived", text: left };
   if (answer.reasons.some((word) => NO_EXIT.has(word))) {
     return notClosed(`${EXIT_FAILED} Close it in the tab.`);
   }

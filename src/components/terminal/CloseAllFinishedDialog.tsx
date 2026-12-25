@@ -61,6 +61,7 @@ export type BulkEndResults = Record<string, ListedResult | undefined>;
 const OWN_RESULT: Record<CloseResult["kind"], { label: string; toneClass: string }> = {
   closed: { label: "closed", toneClass: "text-[#9ece6a]" },
   gone: { label: "already gone", toneClass: "text-[#565f89]" },
+  outlived: { label: "only the tab closed", toneClass: "text-[#e0af68]" },
   not_closed: { label: "not closed", toneClass: "text-[#e0af68]" },
   unknown: { label: "unknown", toneClass: "text-[#f7768e]" },
 };

@@ -126,5 +126,5 @@ export function orderFor(orders: CloseOrders, row: ClosingRow): CloseOrder | und
 
 /** Whether the order ended the tab. The runner drops it from its list only on its next look. */
 export function isOver(state: CloseState | undefined): boolean {
-  return state?.kind === "closed" || state?.kind === "gone";
+  return state?.kind === "closed" || state?.kind === "gone" || state?.kind === "outlived";
 }

@@ -24,6 +24,7 @@ const OUTCOME_COLOR: Record<CloseState["kind"], string> = {
   closing: "text-[#a9b1d6]",
   closed: "text-[#9ece6a]",
   gone: "text-[#a9b1d6]",
+  outlived: "text-[#e0af68]",
   not_closed: "text-[#e0af68]",
   unknown: "text-[#e0af68]",
 };
