@@ -165,50 +165,6 @@ CREATE TYPE public.dataset_source_enum AS ENUM (
 
 
 --
--- Name: deficiencyseverity; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.deficiencyseverity AS ENUM (
-    'CRITICAL',
-    'HIGH',
-    'MEDIUM',
-    'LOW',
-    'INFO'
-);
-
-
---
--- Name: deficiencystatus; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.deficiencystatus AS ENUM (
-    'NEW',
-    'TRIAGED',
-    'ASSIGNED',
-    'IN_PROGRESS',
-    'RESOLVED',
-    'CLOSED',
-    'WONT_FIX'
-);
-
-
---
--- Name: deficiencytype; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.deficiencytype AS ENUM (
-    'CRASH',
-    'TIMEOUT',
-    'VISUAL',
-    'FUNCTIONAL',
-    'PERFORMANCE',
-    'DATA',
-    'ACCESSIBILITY',
-    'SECURITY'
-);
-
-
---
 -- Name: element_type_enum; Type: TYPE; Schema: public; Owner: -
 --
 
@@ -493,17 +449,6 @@ CREATE TYPE public.review_status_enum AS ENUM (
 
 
 --
--- Name: reviewdecision; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.reviewdecision AS ENUM (
-    'APPROVED',
-    'REJECTED',
-    'NEW_BASELINE'
-);
-
-
---
 -- Name: task_run_status; Type: TYPE; Schema: public; Owner: -
 --
 
@@ -538,45 +483,6 @@ CREATE TYPE public.test_result_status AS ENUM (
     'skipped',
     'error',
     'timeout'
-);
-
-
---
--- Name: testrunstatus; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.testrunstatus AS ENUM (
-    'RUNNING',
-    'COMPLETED',
-    'FAILED',
-    'CANCELLED',
-    'TIMEOUT'
-);
-
-
---
--- Name: testscreenshottype; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.testscreenshottype AS ENUM (
-    'STATE_VERIFICATION',
-    'ACTION_RESULT',
-    'FAILURE',
-    'BEFORE_ACTION',
-    'AFTER_ACTION'
-);
-
-
---
--- Name: transitionexecutionstatus; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.transitionexecutionstatus AS ENUM (
-    'SUCCESS',
-    'FAILED',
-    'TIMEOUT',
-    'SKIPPED',
-    'ERROR'
 );
 
 
@@ -633,19 +539,6 @@ CREATE TYPE public.verification_test_type AS ENUM (
     'python',
     'repo_test',
     'custom'
-);
-
-
---
--- Name: visualcomparisonstatus; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.visualcomparisonstatus AS ENUM (
-    'PASSED',
-    'FAILED',
-    'PENDING_REVIEW',
-    'APPROVED_AS_NEW',
-    'NO_BASELINE'
 );
 
 
@@ -2184,6 +2077,14 @@ CREATE TABLE coord.agent_questions (
     policy_void_responded_at timestamp with time zone,
     policy_void_responded_by text,
     policy_void_proposal_id uuid,
+    multi_pick boolean DEFAULT false NOT NULL,
+    response_picks jsonb,
+    CONSTRAINT ck_agent_questions_multi_pick_options CHECK (((NOT multi_pick) OR (jsonb_typeof(options) = 'array'::text))),
+    CONSTRAINT ck_agent_questions_response_picks CHECK (
+CASE
+    WHEN multi_pick THEN (((response IS NULL) = (response_picks IS NULL)) AND ((response_picks IS NULL) OR (jsonb_typeof(response_picks) = 'array'::text)))
+    ELSE (response_picks IS NULL)
+END),
     CONSTRAINT coord_agent_questions_audience_check CHECK ((audience = ANY (ARRAY['operator'::text, 'agent'::text]))),
     CONSTRAINT coord_agent_questions_effect_kind_check CHECK ((effect_kind = ANY (ARRAY['none'::text, 'clause'::text, 'proposal'::text, 'gate'::text])))
 );
@@ -3266,6 +3167,57 @@ COMMENT ON COLUMN coord.ci_job_observations.steps IS 'Per-step timings of this j
 
 
 --
+-- Name: ci_job_queue_waits; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.ci_job_queue_waits (
+    repo text NOT NULL,
+    job_id bigint NOT NULL,
+    run_id bigint NOT NULL,
+    run_attempt integer DEFAULT 1 NOT NULL,
+    workflow_name text,
+    job_name text,
+    runner_labels text[] DEFAULT '{}'::text[] NOT NULL,
+    pool_key text NOT NULL,
+    self_hosted boolean NOT NULL,
+    job_created_at timestamp with time zone NOT NULL,
+    job_started_at timestamp with time zone NOT NULL,
+    queue_wait_ms bigint NOT NULL,
+    runner_name text,
+    delivery_guid text,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE ci_job_queue_waits; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.ci_job_queue_waits IS 'One row per GitHub Actions job attempt, keyed (repo, job_id, run_attempt): queue wait = job_started_at - job_created_at, taken from the workflow_job in_progress delivery. Written by the coord module ci_job_queue_wait_ingest. Zero rows ever means the App is not subscribed to workflow_job: readers report UNKNOWN, not zero. Plan 2026-11-22-deliveries-become-durable-github-intake-redelivery-sweep-and-jetstream-authority, Phase 1.';
+
+
+--
+-- Name: COLUMN ci_job_queue_waits.pool_key; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_job_queue_waits.pool_key IS 'The runner-label pool the job queued for, derived from runner_labels by coord.';
+
+
+--
+-- Name: COLUMN ci_job_queue_waits.queue_wait_ms; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_job_queue_waits.queue_wait_ms IS 'job_started_at minus job_created_at in milliseconds, from the in_progress workflow_job action.';
+
+
+--
+-- Name: COLUMN ci_job_queue_waits.delivery_guid; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_job_queue_waits.delivery_guid IS 'X-GitHub-Delivery of the delivery this row was derived from. Provenance only, no FK: deliveries are retained 7 days. NULL = unknown.';
+
+
+--
 -- Name: ci_node_directives; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -3942,7 +3894,7 @@ CREATE TABLE coord.claude_account_usage (
     tenant_id uuid NOT NULL,
     device_id uuid NOT NULL,
     account_label text NOT NULL,
-    weekly_utilization double precision DEFAULT 0 NOT NULL,
+    weekly_utilization double precision,
     weekly_resets_at timestamp with time zone,
     session_utilization double precision,
     session_resets_at timestamp with time zone,
@@ -6010,6 +5962,58 @@ COMMENT ON COLUMN coord.displaced_pr_rows.pr_state_observed_at IS 'The archived 
 
 
 --
+-- Name: dossier_head_history; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.dossier_head_history (
+    tenant_id uuid NOT NULL,
+    finding_id uuid NOT NULL,
+    role text NOT NULL,
+    scope text NOT NULL,
+    topic text,
+    resource_keys text[] DEFAULT '{}'::text[] NOT NULL,
+    slug text,
+    supersedes uuid,
+    supersedes_slug text,
+    prior_found boolean,
+    occurred_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    written_by text NOT NULL,
+    recurrence_count integer,
+    prior_recurrence_count integer,
+    count_delta integer,
+    readiness text,
+    first_seen date,
+    last_seen date,
+    evidence_n integer,
+    adjacent_n integer,
+    evidence_added text[],
+    evidence_removed text[],
+    adjacent_added text[],
+    archives_added text[],
+    body_bytes integer,
+    folded_by text,
+    folded_by_changed boolean,
+    posting_session uuid,
+    posting_device uuid,
+    CONSTRAINT ck_dossier_head_history_count_delta_sides CHECK (((count_delta IS NULL) OR ((recurrence_count IS NOT NULL) AND (prior_recurrence_count IS NOT NULL)))),
+    CONSTRAINT ck_dossier_head_history_fold_supersedes CHECK (((role <> 'fold'::text) OR (supersedes IS NOT NULL))),
+    CONSTRAINT ck_dossier_head_history_folded_by_size CHECK (((folded_by IS NULL) OR (octet_length(folded_by) <= 128))),
+    CONSTRAINT ck_dossier_head_history_non_negative CHECK ((((recurrence_count IS NULL) OR (recurrence_count >= 0)) AND ((prior_recurrence_count IS NULL) OR (prior_recurrence_count >= 0)) AND ((evidence_n IS NULL) OR (evidence_n >= 0)) AND ((adjacent_n IS NULL) OR (adjacent_n >= 0)) AND ((body_bytes IS NULL) OR (body_bytes >= 0)))),
+    CONSTRAINT ck_dossier_head_history_open_supersedes_nothing CHECK (((role <> 'open'::text) OR (supersedes IS NULL))),
+    CONSTRAINT ck_dossier_head_history_role CHECK ((role = ANY (ARRAY['open'::text, 'fold'::text, 'retraction'::text]))),
+    CONSTRAINT ck_dossier_head_history_written_by CHECK ((written_by = ANY (ARRAY['post'::text, 'backfill'::text])))
+);
+
+
+--
+-- Name: TABLE dossier_head_history; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.dossier_head_history IS 'One row per dossier head or RETRACTED pointer posted: its delta against the head it supersedes. NEVER SWEPT: it must outlive its coord.findings row, whose retention nothing declares, so it has no foreign key. Plan 2026-12-11-coord-keeps-no-dossier-fold-history (D6).';
+
+
+--
 -- Name: edit_verifications; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -6354,6 +6358,50 @@ CREATE TABLE coord.findings (
     applies_at text DEFAULT 'tenant'::text,
     CONSTRAINT ck_findings_applies_at CHECK (((applies_at IS NOT NULL) AND (applies_at = ANY (ARRAY['fleet'::text, 'tenant'::text, 'user'::text, 'device'::text, 'session'::text]))))
 );
+
+
+--
+-- Name: findings_steward_cycles; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.findings_steward_cycles (
+    tenant_id uuid NOT NULL,
+    journal_finding_id uuid NOT NULL,
+    prior_journal_finding_id uuid,
+    occurred_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    written_by text NOT NULL,
+    cycle_number integer,
+    mode text,
+    read_mode text,
+    converged boolean,
+    converged_by text,
+    population bigint,
+    passes bigint,
+    pulls bigint,
+    cycle_seconds bigint,
+    counts jsonb,
+    counts_dropped_keys text[],
+    held jsonb,
+    fold_heads jsonb,
+    opened jsonb,
+    rolled jsonb,
+    steward_session text,
+    steward_device text,
+    posting_session uuid,
+    parse_problems text[] DEFAULT '{}'::text[] NOT NULL,
+    CONSTRAINT ck_findings_steward_cycles_counts_object CHECK (((counts IS NULL) OR (jsonb_typeof(counts) = 'object'::text))),
+    CONSTRAINT ck_findings_steward_cycles_cycle_number CHECK (((cycle_number IS NULL) OR (cycle_number >= 0))),
+    CONSTRAINT ck_findings_steward_cycles_held_array CHECK (((held IS NULL) OR (jsonb_typeof(held) = 'array'::text))),
+    CONSTRAINT ck_findings_steward_cycles_written_by CHECK ((written_by = ANY (ARRAY['post'::text, 'backfill'::text])))
+);
+
+
+--
+-- Name: TABLE findings_steward_cycles; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.findings_steward_cycles IS 'One row per findings-steward journal post: what the cycle counted. NEVER SWEPT: the journal finding expires after 14 days and this row must outlive it, so it has no foreign key. Plan 2026-12-11-coord-keeps-no-dossier-fold-history (D6).';
 
 
 --
@@ -7583,6 +7631,413 @@ CREATE TABLE coord.hot_file_grammars (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT hot_file_grammars_kind_chk CHECK ((grammar_kind = ANY (ARRAY['cargo_lock'::text, 'alembic_versions'::text, 'pnpm_lock'::text, 'pg_schema_sql'::text, 'tool_registry'::text])))
 );
+
+
+--
+-- Name: improvement_candidates; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.improvement_candidates (
+    candidate_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    identity_key text NOT NULL,
+    lens_id text NOT NULL,
+    title text,
+    statement text NOT NULL,
+    serves text[] DEFAULT '{}'::text[] NOT NULL,
+    subject_ids uuid[] DEFAULT '{}'::uuid[] NOT NULL,
+    origin_run_id uuid NOT NULL,
+    last_run_id uuid NOT NULL,
+    score numeric,
+    score_scale text,
+    citations jsonb,
+    confidence text,
+    effort_class text,
+    state text DEFAULT 'open'::text NOT NULL,
+    state_reason text,
+    decided_by text,
+    decided_at timestamp with time zone,
+    initiative_id uuid,
+    seen_count integer DEFAULT 1 NOT NULL,
+    imported_edge_id uuid,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_improvement_candidates_adopted_has_initiative CHECK (((state <> 'adopted'::text) OR (initiative_id IS NOT NULL))),
+    CONSTRAINT ck_improvement_candidates_citations_json CHECK ((jsonb_typeof(citations) = ANY (ARRAY['object'::text, 'array'::text]))),
+    CONSTRAINT ck_improvement_candidates_decision_attributed CHECK (((state <> ALL (ARRAY['adopted'::text, 'declined'::text])) OR ((decided_by IS NOT NULL) AND (btrim(decided_by) <> ''::text) AND (decided_at IS NOT NULL)))),
+    CONSTRAINT ck_improvement_candidates_declined_has_reason CHECK (((state <> 'declined'::text) OR ((state_reason IS NOT NULL) AND (btrim(state_reason) <> ''::text)))),
+    CONSTRAINT ck_improvement_candidates_identity_key CHECK (((identity_key ~ '^[^/\s]+/[^/\s]+$'::text) AND (split_part(identity_key, '/'::text, 1) = lens_id))),
+    CONSTRAINT ck_improvement_candidates_score_finite CHECK (((score > '-Infinity'::numeric) AND (score < 'Infinity'::numeric))),
+    CONSTRAINT ck_improvement_candidates_seen_count_positive CHECK ((seen_count >= 1)),
+    CONSTRAINT ck_improvement_candidates_state CHECK ((state = ANY (ARRAY['open'::text, 'adopted'::text, 'declined'::text, 'recycled'::text, 'superseded'::text]))),
+    CONSTRAINT ck_improvement_candidates_statement_nonempty CHECK ((btrim(statement) <> ''::text))
+);
+
+
+--
+-- Name: TABLE improvement_candidates; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.improvement_candidates IS 'One improvement candidate per (tenant, lens-id/slug); seeing it again bumps seen_count. Fade is derived on read and never stored. Plan 2026-12-07-scheduled-improvement-scouts-with-measured-outcomes, Phase 7.';
+
+
+--
+-- Name: COLUMN improvement_candidates.identity_key; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_candidates.identity_key IS 'lens_id, a slash, and a slug. The part before the slash equals lens_id.';
+
+
+--
+-- Name: COLUMN improvement_candidates.state; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_candidates.state IS 'open | adopted (needs an initiative) | declined (needs a reason, remembered) | recycled (the lens is asked for more evidence) | superseded.';
+
+
+--
+-- Name: COLUMN improvement_candidates.initiative_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_candidates.initiative_id IS 'The initiative this candidate was adopted into. NULL = no initiative yet.';
+
+
+--
+-- Name: COLUMN improvement_candidates.imported_edge_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_candidates.imported_edge_id IS 'The plan-library follow-up edge this candidate was imported from at the cutover. NULL for a candidate born in the ledger.';
+
+
+--
+-- Name: improvement_initiatives; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.improvement_initiatives (
+    initiative_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    work_unit_slug text NOT NULL,
+    origin text NOT NULL,
+    subject_ids uuid[] DEFAULT '{}'::uuid[] NOT NULL,
+    created_by text NOT NULL,
+    registration_text text,
+    registration jsonb,
+    registration_sha256 text,
+    registered_at timestamp with time zone,
+    amendments jsonb DEFAULT '[]'::jsonb NOT NULL,
+    due_at timestamp with time zone,
+    read_back_gate_id uuid,
+    withdrawn_at timestamp with time zone,
+    withdrawn_reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_improvement_initiatives_amendments_array CHECK ((jsonb_typeof(amendments) = 'array'::text)),
+    CONSTRAINT ck_improvement_initiatives_amendments_need_registration CHECK (((registration_text IS NOT NULL) OR (amendments = '[]'::jsonb))),
+    CONSTRAINT ck_improvement_initiatives_created_by_nonempty CHECK ((btrim(created_by) <> ''::text)),
+    CONSTRAINT ck_improvement_initiatives_origin CHECK ((origin = ANY (ARRAY['adopted'::text, 'legacy'::text]))),
+    CONSTRAINT ck_improvement_initiatives_registration_object CHECK ((jsonb_typeof(registration) = 'object'::text)),
+    CONSTRAINT ck_improvement_initiatives_registration_sha256 CHECK ((registration_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_improvement_initiatives_registration_whole CHECK ((num_nonnulls(registration_text, registration, registration_sha256, registered_at) = ANY (ARRAY[0, 4]))),
+    CONSTRAINT ck_improvement_initiatives_withdrawn_has_reason CHECK ((((withdrawn_at IS NULL) AND (withdrawn_reason IS NULL)) OR ((withdrawn_at IS NOT NULL) AND (withdrawn_reason IS NOT NULL) AND (btrim(withdrawn_reason) <> ''::text)))),
+    CONSTRAINT ck_improvement_initiatives_work_unit_nonempty CHECK ((btrim(work_unit_slug) <> ''::text))
+);
+
+
+--
+-- Name: TABLE improvement_initiatives; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.improvement_initiatives IS 'One row per work unit adopted from a candidate (origin adopted) or matched to a pre-ledger entry (origin legacy). The outcome is derived from the frozen registration and attested readings, never stored. Plan 2026-12-07-scheduled-improvement-scouts-with-measured-outcomes, Phase 7.';
+
+
+--
+-- Name: COLUMN improvement_initiatives.subject_ids; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_initiatives.subject_ids IS 'The coord.improvement_subjects this initiative draws on. Carried here because a legacy initiative has no candidate.';
+
+
+--
+-- Name: COLUMN improvement_initiatives.registration_text; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_initiatives.registration_text IS 'The outcome registration exactly as frozen. The coord write door never rewrites it; the database does not enforce that. NULL = not registered, so the initiative is unmeasured.';
+
+
+--
+-- Name: COLUMN improvement_initiatives.registration_sha256; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_initiatives.registration_sha256 IS 'sha256 of the UTF-8 bytes of registration_text, 64 lowercase hex digits with no prefix.';
+
+
+--
+-- Name: COLUMN improvement_initiatives.amendments; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_initiatives.amendments IS 'Array of later amendments, each with text, digest, at and by. Appended; they never replace the frozen text.';
+
+
+--
+-- Name: COLUMN improvement_initiatives.due_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_initiatives.due_at IS 'When the outcome is due, resolved from the registration. NULL = unknown: not registered, or due relative to a land that has not happened.';
+
+
+--
+-- Name: COLUMN improvement_initiatives.withdrawn_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_initiatives.withdrawn_at IS 'When the initiative was withdrawn, with its reason. NULL = not withdrawn.';
+
+
+--
+-- Name: improvement_runs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.improvement_runs (
+    run_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    fire_id uuid,
+    origin text NOT NULL,
+    mode text NOT NULL,
+    category_id text,
+    lens_id text,
+    taxonomy_ref text,
+    cadence_days integer,
+    rubric jsonb,
+    assignment jsonb,
+    state text NOT NULL,
+    state_reason text,
+    verification text DEFAULT 'unverified'::text NOT NULL,
+    verification_detail jsonb,
+    unknown_reads jsonb,
+    lens_proposals jsonb,
+    counts jsonb,
+    report_slug text,
+    report_artifact_id uuid,
+    journal_finding_id uuid,
+    presentation text,
+    session_id uuid,
+    device_id uuid,
+    provenance jsonb,
+    assigned_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_improvement_runs_assignment_object CHECK ((jsonb_typeof(assignment) = 'object'::text)),
+    CONSTRAINT ck_improvement_runs_cadence_positive CHECK ((cadence_days >= 1)),
+    CONSTRAINT ck_improvement_runs_counts_object CHECK ((jsonb_typeof(counts) = 'object'::text)),
+    CONSTRAINT ck_improvement_runs_lens_nonempty CHECK ((btrim(lens_id) <> ''::text)),
+    CONSTRAINT ck_improvement_runs_lens_proposals_array CHECK ((jsonb_typeof(lens_proposals) = 'array'::text)),
+    CONSTRAINT ck_improvement_runs_mode_nonempty CHECK ((btrim(mode) <> ''::text)),
+    CONSTRAINT ck_improvement_runs_origin CHECK ((origin = ANY (ARRAY['manual'::text, 'placed'::text, 'pilot'::text, 'legacy'::text, 'pending_ingest'::text]))),
+    CONSTRAINT ck_improvement_runs_placed_has_fire CHECK (((origin <> 'placed'::text) OR (fire_id IS NOT NULL))),
+    CONSTRAINT ck_improvement_runs_presentation_nonempty CHECK ((btrim(presentation) <> ''::text)),
+    CONSTRAINT ck_improvement_runs_provenance_object CHECK ((jsonb_typeof(provenance) = 'object'::text)),
+    CONSTRAINT ck_improvement_runs_rubric_json CHECK ((jsonb_typeof(rubric) = ANY (ARRAY['object'::text, 'array'::text]))),
+    CONSTRAINT ck_improvement_runs_state_nonempty CHECK ((btrim(state) <> ''::text)),
+    CONSTRAINT ck_improvement_runs_unknown_reads_array CHECK ((jsonb_typeof(unknown_reads) = 'array'::text)),
+    CONSTRAINT ck_improvement_runs_verification_detail_object CHECK ((jsonb_typeof(verification_detail) = 'object'::text)),
+    CONSTRAINT ck_improvement_runs_verification_nonempty CHECK ((btrim(verification) <> ''::text))
+);
+
+
+--
+-- Name: TABLE improvement_runs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.improvement_runs IS 'One row per improvement run: one survey of one lens. Written by the coord improvement module. A NULL column is UNKNOWN, never zero or none, unless its own comment or the state of the row gives NULL a meaning. Plan 2026-12-07-scheduled-improvement-scouts-with-measured-outcomes, Phase 7.';
+
+
+--
+-- Name: COLUMN improvement_runs.fire_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.fire_id IS 'The recurring-agent fire this run answers; at most one run per (tenant, fire). NULL for a run no schedule placed. Soft link, no foreign key.';
+
+
+--
+-- Name: COLUMN improvement_runs.lens_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.lens_id IS 'Taxonomy lens surveyed, e.g. aspect-authn. NULL for a run with no lens (maintenance, outcome_read).';
+
+
+--
+-- Name: COLUMN improvement_runs.taxonomy_ref; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.taxonomy_ref IS 'The taxonomy document and version the assignment was computed from, e.g. product_intent/continuous-improvement@v3.';
+
+
+--
+-- Name: COLUMN improvement_runs.state; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.state IS 'assigned | recorded | failed | skipped | abandoned. Coord owns the vocabulary, so there is no CHECK on it. A run happened only when it reads recorded.';
+
+
+--
+-- Name: COLUMN improvement_runs.verification; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.verification IS 'unverified | verified | partial | disputed | not_applicable. Coord owns the vocabulary, so there is no CHECK on it. Figures and the independence statement are in verification_detail.';
+
+
+--
+-- Name: COLUMN improvement_runs.unknown_reads; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.unknown_reads IS 'Reads that returned UNKNOWN during the run. [] = the run reported none; NULL = the run did not report.';
+
+
+--
+-- Name: COLUMN improvement_runs.lens_proposals; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.lens_proposals IS 'Lenses the run proposes. Data only: a run never writes the taxonomy. [] = none proposed; NULL = not reported.';
+
+
+--
+-- Name: COLUMN improvement_runs.report_slug; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.report_slug IS 'Plan-library slug of the report body. Soft link: an unreadable body renders UNKNOWN, never empty.';
+
+
+--
+-- Name: COLUMN improvement_runs.assigned_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_runs.assigned_at IS 'When the survey was made. An import sets the historical date; created_at is when the row was written.';
+
+
+--
+-- Name: improvement_subjects; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.improvement_subjects (
+    subject_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    canonical_key text NOT NULL,
+    aliases text[] DEFAULT '{}'::text[] NOT NULL,
+    display_name text,
+    url text,
+    license_spdx text,
+    fingerprint jsonb,
+    fingerprint_at timestamp with time zone,
+    fingerprint_changed_at timestamp with time zone,
+    provenance jsonb,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_improvement_subjects_fingerprint_object CHECK ((jsonb_typeof(fingerprint) = 'object'::text)),
+    CONSTRAINT ck_improvement_subjects_gh_key_lowercase CHECK ((("left"(canonical_key, 3) <> 'gh:'::text) OR (canonical_key = lower(canonical_key)))),
+    CONSTRAINT ck_improvement_subjects_gh_key_owner_name CHECK ((("left"(canonical_key, 3) <> 'gh:'::text) OR (canonical_key ~ '^gh:[^/\s]+/[^/\s]+$'::text))),
+    CONSTRAINT ck_improvement_subjects_key_grammar CHECK ((canonical_key ~ '^(gh|url|std|product|paper|self):\S+$'::text)),
+    CONSTRAINT ck_improvement_subjects_provenance_object CHECK ((jsonb_typeof(provenance) = 'object'::text))
+);
+
+
+--
+-- Name: TABLE improvement_subjects; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.improvement_subjects IS 'One row per outside project, standard, product or paper an improvement run has judged, per tenant. Tenants never share a subject. Plan 2026-12-07-scheduled-improvement-scouts-with-measured-outcomes, Phase 7.';
+
+
+--
+-- Name: COLUMN improvement_subjects.canonical_key; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_subjects.canonical_key IS 'gh: (owner/name, lowercase) | url: | std: | product: | paper: | self: followed by the identity, with no whitespace.';
+
+
+--
+-- Name: COLUMN improvement_subjects.aliases; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_subjects.aliases IS 'Other canonical keys that name the same subject, such as a renamed repository.';
+
+
+--
+-- Name: COLUMN improvement_subjects.fingerprint_changed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_subjects.fingerprint_changed_at IS 'When a maintenance pass last saw a MATERIAL fingerprint change. fingerprint_at is when the fingerprint was last read.';
+
+
+--
+-- Name: improvement_verdicts; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.improvement_verdicts (
+    verdict_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    run_id uuid NOT NULL,
+    subject_id uuid NOT NULL,
+    lens_id text NOT NULL,
+    origin text NOT NULL,
+    ring text NOT NULL,
+    fit_score smallint,
+    relevance text,
+    rationale text,
+    evidence jsonb DEFAULT '[]'::jsonb NOT NULL,
+    cells jsonb,
+    review_by date,
+    legacy_action text,
+    legacy_claim text,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_improvement_verdicts_caution_has_rationale CHECK (((ring <> 'caution'::text) OR ((rationale IS NOT NULL) AND (btrim(rationale) <> ''::text)))),
+    CONSTRAINT ck_improvement_verdicts_cells_array CHECK ((jsonb_typeof(cells) = 'array'::text)),
+    CONSTRAINT ck_improvement_verdicts_evidence_array CHECK ((jsonb_typeof(evidence) = 'array'::text)),
+    CONSTRAINT ck_improvement_verdicts_fit_score_range CHECK (((fit_score >= 0) AND (fit_score <= 10))),
+    CONSTRAINT ck_improvement_verdicts_legacy_fields_only_legacy CHECK (((origin = 'legacy'::text) OR ((legacy_action IS NULL) AND (legacy_claim IS NULL)))),
+    CONSTRAINT ck_improvement_verdicts_lens_nonempty CHECK ((btrim(lens_id) <> ''::text)),
+    CONSTRAINT ck_improvement_verdicts_origin CHECK ((origin = ANY (ARRAY['run'::text, 'legacy'::text]))),
+    CONSTRAINT ck_improvement_verdicts_relevance CHECK ((relevance = ANY (ARRAY['high'::text, 'medium'::text, 'low'::text]))),
+    CONSTRAINT ck_improvement_verdicts_ring CHECK ((ring = ANY (ARRAY['assess'::text, 'caution'::text])))
+);
+
+
+--
+-- Name: TABLE improvement_verdicts; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.improvement_verdicts IS 'One verdict per (run, subject, lens). Append-only by the rule of the coord write door, not enforced by the database: a newer opinion is a new row from a later run. An importer merges the entries one run holds twice for a subject. Plan 2026-12-07-scheduled-improvement-scouts-with-measured-outcomes, Phase 7.';
+
+
+--
+-- Name: COLUMN improvement_verdicts.ring; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_verdicts.ring IS 'assess | caution, the only rings a run may write; caution needs a rationale. TRIAL, ADOPT and ARCHIVE are derived on read and never stored.';
+
+
+--
+-- Name: COLUMN improvement_verdicts.fit_score; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_verdicts.fit_score IS '0 to 10. NULL = unlabelled, never zero.';
+
+
+--
+-- Name: COLUMN improvement_verdicts.relevance; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_verdicts.relevance IS 'high | medium | low. An imported label outside these three is stored as NULL here and keeps its distinction in fit_score, so NULL on origin legacy does not mean the label was missing.';
+
+
+--
+-- Name: COLUMN improvement_verdicts.evidence; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_verdicts.evidence IS 'Array of evidence pins: a source url or file with its commit and lines. Coord refuses an unpinned entry at the write door.';
+
+
+--
+-- Name: COLUMN improvement_verdicts.legacy_claim; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.improvement_verdicts.legacy_claim IS 'What an imported entry claimed about itself, e.g. claimed integrated, unverified. Never evidence of adoption. Only on origin legacy.';
 
 
 --
@@ -9174,8 +9629,32 @@ CREATE TABLE coord.operator_inputs (
     resource_kind text,
     occurred_at timestamp with time zone NOT NULL,
     idempotency_key text NOT NULL,
-    recorded_at timestamp with time zone DEFAULT now() NOT NULL
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    source text DEFAULT 'emitted'::text NOT NULL,
+    session_initiator text,
+    act_class text
 );
+
+
+--
+-- Name: COLUMN operator_inputs.source; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.operator_inputs.source IS 'How the row reached the store: emitted (a live door, when the input happened) or transcript_backfill (derived later from a session transcript). A backfill writer must name it.';
+
+
+--
+-- Name: COLUMN operator_inputs.session_initiator; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.operator_inputs.session_initiator IS 'Who started the session: operator, runner or unknown. NULL = the writer did not report it; read as Unavailable, never as operator.';
+
+
+--
+-- Name: COLUMN operator_inputs.act_class; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.operator_inputs.act_class IS 'Kind of act: work, touch, slash, wake, broadcast, permission or interrupt. NULL = not classified. Never what was typed.';
 
 
 --
@@ -9504,6 +9983,7 @@ CREATE TABLE coord.overlord_interventions (
     recorded_by_agent_id uuid,
     executed boolean,
     label_question_id uuid,
+    label_written boolean,
     CONSTRAINT ck_overlord_interventions_chain_root CHECK (((supersedes IS NULL) = (intervention_id = id))),
     CONSTRAINT ck_overlord_interventions_class_kind_has_label CHECK (((label_kind IS DISTINCT FROM 'class'::text) OR (operator_label IS NOT NULL))),
     CONSTRAINT ck_overlord_interventions_false_finish_not_e CHECK ((NOT ((label_kind = 'false_finish'::text) AND (operator_label = 'E'::text)))),
@@ -9512,6 +9992,7 @@ CREATE TABLE coord.overlord_interventions (
     CONSTRAINT ck_overlord_interventions_label_kind CHECK (((label_kind IS NULL) OR (label_kind = ANY (ARRAY['class'::text, 'false_finish'::text])))),
     CONSTRAINT ck_overlord_interventions_label_question_relayed CHECK (((label_question_id IS NULL) OR (NOT (label_source IS DISTINCT FROM 'operator_relayed'::text)))),
     CONSTRAINT ck_overlord_interventions_label_source CHECK (((label_source IS NULL) OR (label_source = ANY (ARRAY['operator_page'::text, 'operator_relayed'::text, 'recheck_gate'::text, 'agent'::text, 'unknown'::text])))),
+    CONSTRAINT ck_overlord_interventions_label_written_has_source CHECK (((label_written IS NOT TRUE) OR (label_source IS NOT NULL))),
     CONSTRAINT ck_overlord_interventions_legacy_cutoff CHECK (((NOT legacy_class) OR (observed_at < '2026-10-17 22:00:00+00'::timestamp with time zone))),
     CONSTRAINT ck_overlord_interventions_mode CHECK ((mode = ANY (ARRAY['shadow'::text, 'live'::text]))),
     CONSTRAINT ck_overlord_interventions_operator_label CHECK (((operator_label IS NULL) OR (operator_label = ANY (ARRAY['A'::text, 'B'::text, 'E'::text])) OR (legacy_class AND (operator_label = ANY (ARRAY['C'::text, 'D'::text, 'F'::text]))))),
@@ -9527,6 +10008,13 @@ CREATE TABLE coord.overlord_interventions (
 --
 
 COMMENT ON COLUMN coord.overlord_interventions.label_question_id IS 'The coord agent question whose operator answer THIS row relayed as its label (plan 2026-11-02-overlord-one-answer-relays-once-server-side). Set only on the relaying row (label_source = ''operator_relayed''); a successor does not inherit it. Unique per tenant: an answer relays once. operator_relayed rows written before the column existed stay NULL and are dated by recorded_at.';
+
+
+--
+-- Name: COLUMN overlord_interventions.label_written; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.overlord_interventions.label_written IS 'Whether THIS row wrote its own label (plan 2026-11-22-overlord-intervention-label-written-marker). true = this row wrote its label (operator page, agent or relay); false = it inherited its predecessor''s label columns, or wrote none; NULL = unknown: written by a coord build that predates the marker (every row before this revision, and rows written before coord stores it); once plan Phase 2 deploys, coord''s freshness rule counts it as a decision. Never inherited.';
 
 
 --
@@ -12640,6 +13128,31 @@ CREATE TABLE coord.stack_edges (
 
 
 --
+-- Name: stream_consumer_dedup; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.stream_consumer_dedup (
+    consumer text NOT NULL,
+    event_key text NOT NULL,
+    consumed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE stream_consumer_dedup; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.stream_consumer_dedup IS 'Consume-side idempotency keys, one row per (consumer, event_key). Written by the coord module consume_dedup (INSERT ON CONFLICT DO NOTHING before acting) for each JetStream consumer whose authority is jetstream. Retained 24 hours by a coord worker. Plan 2026-11-22-deliveries-become-durable-github-intake-redelivery-sweep-and-jetstream-authority, Phase 1.';
+
+
+--
+-- Name: COLUMN stream_consumer_dedup.event_key; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.stream_consumer_dedup.event_key IS 'Opaque key chosen by the consumer, typically the X-GitHub-Delivery GUID or the stream message id.';
+
+
+--
 -- Name: subproject_members; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -14730,7 +15243,7 @@ CREATE TABLE coord.twin_targets (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     production_url text,
-    CONSTRAINT twin_targets_surface_check CHECK ((surface = ANY (ARRAY['vercel'::text, 'ecs'::text, 'npm'::text])))
+    CONSTRAINT twin_targets_surface_check CHECK ((surface = ANY (ARRAY['vercel'::text, 'ecs'::text, 'npm'::text, 'play'::text, 'eas_update'::text, 'pypi'::text])))
 );
 
 
@@ -14815,6 +15328,64 @@ COMMENT ON COLUMN coord.verification_judge_cases.labelled_by IS 'Operator princi
 
 
 --
+-- Name: verification_runs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.verification_runs (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    client_run_id uuid NOT NULL,
+    device_id uuid,
+    agent_id uuid,
+    session_id uuid,
+    repo text NOT NULL,
+    wrapper text NOT NULL,
+    subcommand text NOT NULL,
+    outcome text NOT NULL,
+    skip_reason text,
+    wait_secs integer,
+    duration_secs integer,
+    memory_shortfall_mb integer,
+    receiver_device_id uuid,
+    tree_sha text,
+    exit_code integer,
+    tests_run integer,
+    observed_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT verification_runs_nonnegative_check CHECK ((((wait_secs IS NULL) OR (wait_secs >= 0)) AND ((duration_secs IS NULL) OR (duration_secs >= 0)) AND ((memory_shortfall_mb IS NULL) OR (memory_shortfall_mb >= 0)) AND ((tests_run IS NULL) OR (tests_run >= 0)))),
+    CONSTRAINT verification_runs_outcome_check CHECK ((outcome = ANY (ARRAY['local'::text, 'local_after_queue'::text, 'offloaded'::text, 'offload_failed_then_local'::text, 'skipped'::text]))),
+    CONSTRAINT verification_runs_receiver_only_when_offloaded_check CHECK (((receiver_device_id IS NULL) OR (outcome = ANY (ARRAY['offloaded'::text, 'offload_failed_then_local'::text])))),
+    CONSTRAINT verification_runs_repo_length_check CHECK (((char_length(repo) >= 1) AND (char_length(repo) <= 200))),
+    CONSTRAINT verification_runs_skip_reason_iff_skipped_check CHECK (((outcome = 'skipped'::text) = (skip_reason IS NOT NULL))),
+    CONSTRAINT verification_runs_skip_reason_length_check CHECK (((skip_reason IS NULL) OR ((char_length(skip_reason) <= 500) AND (btrim(skip_reason) <> ''::text)))),
+    CONSTRAINT verification_runs_subcommand_length_check CHECK (((char_length(subcommand) >= 1) AND (char_length(subcommand) <= 64))),
+    CONSTRAINT verification_runs_tree_sha_shape_check CHECK (((tree_sha IS NULL) OR (tree_sha ~ '^[0-9a-f]{7,64}$'::text))),
+    CONSTRAINT verification_runs_wrapper_check CHECK ((wrapper = ANY (ARRAY['cargo-guard'::text, 'cargo-verify'::text])))
+);
+
+
+--
+-- Name: TABLE verification_runs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.verification_runs IS 'One row per Rust verification-wrapper invocation (cargo-guard.sh / cargo-verify.sh) and how it ended. Owned by coord; append-only.';
+
+
+--
+-- Name: COLUMN verification_runs.outcome; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.verification_runs.outcome IS 'local | local_after_queue | offloaded | offload_failed_then_local | skipped. skipped = the caller declared the verification skipped; skip_reason is required iff skipped.';
+
+
+--
+-- Name: COLUMN verification_runs.tests_run; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.verification_runs.tests_run IS 'Tests the run executed, or NULL when UNKNOWN (no test run, a cache hit, an uncountable output). NULL is never zero.';
+
+
+--
 -- Name: verified_advances; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -14856,6 +15427,115 @@ CREATE SEQUENCE coord.verified_advances_id_seq
 --
 
 ALTER SEQUENCE coord.verified_advances_id_seq OWNED BY coord.verified_advances.id;
+
+
+--
+-- Name: webhook_deliveries; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.webhook_deliveries (
+    id uuid NOT NULL,
+    source text DEFAULT 'github.webhook'::text NOT NULL,
+    source_seq bigint NOT NULL,
+    delivery_guid text NOT NULL,
+    github_delivery_id bigint,
+    event text NOT NULL,
+    action text,
+    repo text,
+    installation_id bigint,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    occurred_at timestamp with time zone,
+    body bytea NOT NULL,
+    body_sha256 text NOT NULL,
+    body_bytes integer NOT NULL,
+    evidence_grade text DEFAULT 'hmac_verified'::text NOT NULL,
+    world_id uuid,
+    coord_build text,
+    attempt_count integer DEFAULT 1 NOT NULL,
+    last_received_at timestamp with time zone DEFAULT now() NOT NULL,
+    ingest_done_at timestamp with time zone,
+    published_at timestamp with time zone,
+    processed_at timestamp with time zone,
+    redelivery_of uuid,
+    sweep_state text
+);
+
+
+--
+-- Name: TABLE webhook_deliveries; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.webhook_deliveries IS 'One row per verified GitHub webhook delivery, keyed by X-GitHub-Delivery GUID. Written by the coord module webhook_intake from POST /webhooks/github after the HMAC passes and before ingest; stamped processed by the same handler; read by the webhook_redelivery sweep. Retained 7 days by the leader-gated worker webhook_intake.retention. Plan 2026-11-22-deliveries-become-durable-github-intake-redelivery-sweep-and-jetstream-authority, Phase 1.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.source_seq; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.source_seq IS 'Identity column: the per-source sequence of the event-ledger envelope. Ordered, not dense: a rolled-back insert leaves a gap.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.delivery_guid; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.delivery_guid IS 'X-GitHub-Delivery header. Unique: the idempotency key. A repeat GUID bumps attempt_count instead of inserting.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.occurred_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.occurred_at IS 'Event time from the payload where the event carries one. NULL = unknown (the headers carry none), never zero.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.evidence_grade; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.evidence_grade IS 'hmac_verified on every row: a row is written only after the signature passes. Text with no CHECK.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.world_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.world_id IS 'NULL means the real world. It is a stated value, not an unset field.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.processed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.processed_at IS 'Stamped when ingest and publish finished. NULL on a row older than the sweep horizon is a stuck delivery.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.redelivery_of; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.redelivery_of IS 'Causation: id of the delivery row this one re-requests, set by the redelivery sweep. NULL for a first delivery.';
+
+
+--
+-- Name: COLUMN webhook_deliveries.sweep_state; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.webhook_deliveries.sweep_state IS 'Written by webhook_redelivery, e.g. redelivered or github_failed_coord_done. Text with no CHECK so a new state is a Rust change rather than a migration. NULL = not swept.';
+
+
+--
+-- Name: webhook_deliveries_source_seq_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.webhook_deliveries ALTER COLUMN source_seq ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.webhook_deliveries_source_seq_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
 
 
 --
@@ -15849,7 +16529,11 @@ CREATE TABLE coord.worktree_volume (
     total_bytes bigint NOT NULL,
     free_bytes bigint NOT NULL,
     observed_at timestamp with time zone DEFAULT now() NOT NULL,
-    read_only boolean
+    read_only boolean,
+    inodes_total bigint,
+    inodes_free bigint,
+    inodes_unknown_reason text,
+    purpose text
 );
 
 
@@ -15858,6 +16542,34 @@ CREATE TABLE coord.worktree_volume (
 --
 
 COMMENT ON COLUMN coord.worktree_volume.read_only IS 'Whether the publisher observed this volume mounted read-only (the runner sysinfo Disk is_read_only). A read-only volume is not graded against the disk floor, since capacity is not the question. Written by coord persist_worktree_census from the census volume read_only field (POST /coord/worktree-census/<device_id>); read by coord load_latest_volumes for the per-volume grade and served on /coord/fleet/volumes (plan 2026-11-03-devops-headroom-grades-read-only-and-esp-volumes-against-the-disk-floor). NULL = the publisher did not say (every runner build predating the field); read as UNKNOWN, never as false.';
+
+
+--
+-- Name: COLUMN worktree_volume.inodes_total; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.worktree_volume.inodes_total IS 'Inode capacity of this volume as its publisher read it (statvfs f_files). Written by coord persist_worktree_census (POST /coord/worktree-census/<device_id>); read by coord load_latest_volumes and served on /coord/fleet/volumes (plan 2026-12-22-devops-inode-exhaustion-on-a-temp-mount-is-invisible-to-fleet-telemetry). NULL = not read; read as UNKNOWN, never as healthy and never as 0. inodes_unknown_reason says why.';
+
+
+--
+-- Name: COLUMN worktree_volume.inodes_free; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.worktree_volume.inodes_free IS 'Free inodes on this volume, from the same read as inodes_total. Written by coord persist_worktree_census (POST /coord/worktree-census/<device_id>); read by coord load_latest_volumes and served on /coord/fleet/volumes (plan 2026-12-22-devops-inode-exhaustion-on-a-temp-mount-is-invisible-to-fleet-telemetry). NULL = not read; read as UNKNOWN, never as healthy and never as 0. inodes_unknown_reason says why.';
+
+
+--
+-- Name: COLUMN worktree_volume.inodes_unknown_reason; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.worktree_volume.inodes_unknown_reason IS 'Why the publisher has no inode pair for this volume, for example no inode ceiling on the filesystem, or a failed read. Written by coord persist_worktree_census (POST /coord/worktree-census/<device_id>); read by coord load_latest_volumes and served on /coord/fleet/volumes (plan 2026-12-22-devops-inode-exhaustion-on-a-temp-mount-is-invisible-to-fleet-telemetry). NULL beside a NULL pair = the publisher did not say (every runner build predating the field); read as UNKNOWN, never as healthy.';
+
+
+--
+-- Name: COLUMN worktree_volume.purpose; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.worktree_volume.purpose IS 'What this volume is for. NULL = an ordinary mounted volume, whether or not it holds worktrees (every row before this column). temp = a temp mount such as /tmp, which coord load_latest_volumes leaves out by default so it cannot change a spawn, placement or disk-floor decision. Written by coord persist_worktree_census (POST /coord/worktree-census/<device_id>); served on /coord/fleet/volumes (plan 2026-12-22-devops-inode-exhaustion-on-a-temp-mount-is-invisible-to-fleet-telemetry).';
 
 
 --
@@ -16017,42 +16729,6 @@ COMMENT ON COLUMN project.action_executions.span_type IS 'Span type: action, llm
 --
 
 COMMENT ON COLUMN project.action_executions.trace_id IS 'Distributed trace correlation ID';
-
-
---
--- Name: action_frames; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.action_frames (
-    id integer NOT NULL,
-    video_capture_session_id integer NOT NULL,
-    snapshot_action_id integer NOT NULL,
-    frame_number integer NOT NULL,
-    timestamp_ms bigint NOT NULL,
-    frame_type character varying(20) NOT NULL,
-    cached_frame_path text,
-    cache_storage_backend character varying(20)
-);
-
-
---
--- Name: action_frames_id_seq; Type: SEQUENCE; Schema: project; Owner: -
---
-
-CREATE SEQUENCE project.action_frames_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
---
--- Name: action_frames_id_seq; Type: SEQUENCE OWNED BY; Schema: project; Owner: -
---
-
-ALTER SEQUENCE project.action_frames_id_seq OWNED BY project.action_frames.id;
 
 
 --
@@ -17155,61 +17831,6 @@ CREATE TABLE project.convergence_snapshots (
     effective_fixes integer NOT NULL,
     snapshot_at timestamp with time zone DEFAULT now() NOT NULL
 );
-
-
---
--- Name: coverage_snapshots; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.coverage_snapshots (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    test_run_id uuid,
-    project_id uuid NOT NULL,
-    workflow_id character varying(255),
-    snapshot_time timestamp with time zone NOT NULL,
-    transitions_covered integer NOT NULL,
-    transitions_total integer NOT NULL,
-    coverage_percentage numeric(5,2) NOT NULL,
-    states_covered integer NOT NULL,
-    states_total integer NOT NULL,
-    state_coverage_percentage numeric(5,2) NOT NULL,
-    paths_discovered integer NOT NULL,
-    unique_paths integer NOT NULL,
-    coverage_map jsonb NOT NULL,
-    state_coverage_map jsonb NOT NULL,
-    uncovered_transitions jsonb NOT NULL,
-    uncovered_states jsonb NOT NULL,
-    snapshot_metadata jsonb NOT NULL,
-    created_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN coverage_snapshots.coverage_map; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.coverage_snapshots.coverage_map IS '{transition_id: execution_count, ...}';
-
-
---
--- Name: COLUMN coverage_snapshots.state_coverage_map; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.coverage_snapshots.state_coverage_map IS '{state_id: visit_count, ...}';
-
-
---
--- Name: COLUMN coverage_snapshots.uncovered_transitions; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.coverage_snapshots.uncovered_transitions IS 'Array of transition IDs';
-
-
---
--- Name: COLUMN coverage_snapshots.uncovered_states; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.coverage_snapshots.uncovered_states IS 'Array of state IDs';
 
 
 --
@@ -18576,40 +19197,6 @@ CREATE TABLE project.flow_versions (
 
 
 --
--- Name: frame_index; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.frame_index (
-    id bigint NOT NULL,
-    video_capture_session_id integer NOT NULL,
-    frame_number integer NOT NULL,
-    timestamp_ms bigint NOT NULL,
-    byte_offset bigint,
-    is_keyframe boolean NOT NULL,
-    frame_hash character varying(64)
-);
-
-
---
--- Name: frame_index_id_seq; Type: SEQUENCE; Schema: project; Owner: -
---
-
-CREATE SEQUENCE project.frame_index_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
---
--- Name: frame_index_id_seq; Type: SEQUENCE OWNED BY; Schema: project; Owner: -
---
-
-ALTER SEQUENCE project.frame_index_id_seq OWNED BY project.frame_index.id;
-
-
---
 -- Name: generation_pipeline_artifacts; Type: TABLE; Schema: project; Owner: -
 --
 
@@ -18749,109 +19336,6 @@ CREATE TABLE project.gui_action_type_configs (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
-
-
---
--- Name: historical_results; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.historical_results (
-    id bigint NOT NULL,
-    snapshot_run_id integer,
-    snapshot_action_id integer,
-    video_capture_session_id integer,
-    pattern_id character varying(255),
-    pattern_name character varying(255),
-    action_type character varying(50) NOT NULL,
-    active_states text[],
-    success boolean NOT NULL,
-    match_count integer,
-    best_match_score numeric(5,4),
-    duration_ms numeric(10,3),
-    match_x integer,
-    match_y integer,
-    match_width integer,
-    match_height integer,
-    frame_timestamp_ms bigint,
-    frame_number integer,
-    result_data_json jsonb NOT NULL,
-    workflow_id integer,
-    project_id uuid,
-    recorded_at timestamp with time zone NOT NULL,
-    created_at timestamp with time zone NOT NULL,
-    test_run_id uuid,
-    sequence_number integer
-);
-
-
---
--- Name: COLUMN historical_results.sequence_number; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.historical_results.sequence_number IS 'Order of recognition within the test run';
-
-
---
--- Name: historical_results_id_seq; Type: SEQUENCE; Schema: project; Owner: -
---
-
-CREATE SEQUENCE project.historical_results_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
---
--- Name: historical_results_id_seq; Type: SEQUENCE OWNED BY; Schema: project; Owner: -
---
-
-ALTER SEQUENCE project.historical_results_id_seq OWNED BY project.historical_results.id;
-
-
---
--- Name: input_events; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.input_events (
-    id bigint NOT NULL,
-    video_capture_session_id integer NOT NULL,
-    timestamp_ms bigint NOT NULL,
-    event_type character varying(50) NOT NULL,
-    mouse_x integer,
-    mouse_y integer,
-    mouse_button smallint,
-    scroll_dx integer,
-    scroll_dy integer,
-    key_code character varying(50),
-    key_name character varying(50),
-    key_char character varying(10),
-    shift_pressed boolean,
-    ctrl_pressed boolean,
-    alt_pressed boolean,
-    meta_pressed boolean,
-    event_data_json jsonb
-);
-
-
---
--- Name: input_events_id_seq; Type: SEQUENCE; Schema: project; Owner: -
---
-
-CREATE SEQUENCE project.input_events_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
---
--- Name: input_events_id_seq; Type: SEQUENCE OWNED BY; Schema: project; Owner: -
---
-
-ALTER SEQUENCE project.input_events_id_seq OWNED BY project.input_events.id;
 
 
 --
@@ -19828,52 +20312,6 @@ CREATE SEQUENCE project.package_versions_id_seq
 --
 
 ALTER SEQUENCE project.package_versions_id_seq OWNED BY project.package_versions.id;
-
-
---
--- Name: path_discoveries; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.path_discoveries (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    test_run_id uuid NOT NULL,
-    path_hash character varying(64) NOT NULL,
-    path_sequence jsonb NOT NULL,
-    path_length integer NOT NULL,
-    unique_states_visited integer NOT NULL,
-    unique_transitions_used integer NOT NULL,
-    discovered_at timestamp with time zone NOT NULL,
-    execution_time_ms integer,
-    success boolean NOT NULL,
-    end_state character varying(255),
-    is_cyclic boolean NOT NULL,
-    cycle_detected_at integer,
-    occurrence_count integer NOT NULL,
-    last_traversed_at timestamp with time zone NOT NULL,
-    path_metadata jsonb NOT NULL,
-    created_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN path_discoveries.path_hash; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.path_discoveries.path_hash IS 'SHA256 of path_sequence for quick lookup';
-
-
---
--- Name: COLUMN path_discoveries.path_sequence; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.path_discoveries.path_sequence IS 'Array of {state: "", transition: ""}';
-
-
---
--- Name: COLUMN path_discoveries.cycle_detected_at; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.path_discoveries.cycle_detected_at IS 'Step number where cycle detected';
 
 
 --
@@ -21666,59 +22104,6 @@ ALTER SEQUENCE project.snapshot_runs_id_seq OWNED BY project.snapshot_runs.id;
 
 
 --
--- Name: software_test_runs; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.software_test_runs (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    project_id uuid NOT NULL,
-    runner_connection_id integer,
-    workflow_id character varying(255),
-    status public.testrunstatus NOT NULL,
-    started_at timestamp with time zone NOT NULL,
-    completed_at timestamp with time zone,
-    total_transitions integer NOT NULL,
-    successful_transitions integer NOT NULL,
-    failed_transitions integer NOT NULL,
-    skipped_transitions integer NOT NULL,
-    coverage_percentage numeric(5,2) NOT NULL,
-    unique_paths_found integer NOT NULL,
-    unique_states_visited integer NOT NULL,
-    configuration_snapshot jsonb NOT NULL,
-    test_mode character varying(50),
-    max_duration_seconds integer NOT NULL,
-    seed_value character varying(255),
-    error_summary text,
-    deficiencies_found integer NOT NULL,
-    runner_metadata jsonb NOT NULL,
-    tags jsonb NOT NULL,
-    created_at timestamp with time zone NOT NULL,
-    updated_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN software_test_runs.workflow_id; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.software_test_runs.workflow_id IS 'Workflow identifier from project configuration';
-
-
---
--- Name: COLUMN software_test_runs.test_mode; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.software_test_runs.test_mode IS 'exploration, regression, coverage, stress';
-
-
---
--- Name: COLUMN software_test_runs.seed_value; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.software_test_runs.seed_value IS 'For reproducible random exploration';
-
-
---
 -- Name: span_events; Type: TABLE; Schema: project; Owner: -
 --
 
@@ -22868,99 +23253,6 @@ CREATE TABLE project.test_associations (
 
 
 --
--- Name: test_deficiencies; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.test_deficiencies (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    test_run_id uuid NOT NULL,
-    transition_execution_id uuid,
-    assigned_to_user_id uuid,
-    severity public.deficiencyseverity NOT NULL,
-    deficiency_type public.deficiencytype NOT NULL,
-    category character varying(100),
-    title character varying(500) NOT NULL,
-    description text NOT NULL,
-    screenshot_urls jsonb NOT NULL,
-    video_url character varying(500),
-    reproduction_steps jsonb NOT NULL,
-    reproduction_rate numeric(5,2),
-    reproducible boolean NOT NULL,
-    environment_info jsonb NOT NULL,
-    preconditions jsonb NOT NULL,
-    status public.deficiencystatus NOT NULL,
-    resolution character varying(100),
-    assigned_at timestamp with time zone,
-    first_seen_at timestamp with time zone NOT NULL,
-    last_seen_at timestamp with time zone NOT NULL,
-    occurrence_count integer NOT NULL,
-    external_ticket_id character varying(255),
-    external_ticket_url character varying(500),
-    tags jsonb NOT NULL,
-    custom_fields jsonb NOT NULL,
-    created_at timestamp with time zone NOT NULL,
-    updated_at timestamp with time zone NOT NULL,
-    resolved_at timestamp with time zone
-);
-
-
---
--- Name: COLUMN test_deficiencies.category; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.category IS 'Custom categorization';
-
-
---
--- Name: COLUMN test_deficiencies.screenshot_urls; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.screenshot_urls IS 'Array of S3 URLs';
-
-
---
--- Name: COLUMN test_deficiencies.reproduction_steps; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.reproduction_steps IS 'Array of step descriptions';
-
-
---
--- Name: COLUMN test_deficiencies.reproduction_rate; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.reproduction_rate IS 'Percentage (0-100)';
-
-
---
--- Name: COLUMN test_deficiencies.environment_info; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.environment_info IS 'OS, browser, screen res, etc.';
-
-
---
--- Name: COLUMN test_deficiencies.preconditions; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.preconditions IS 'Required setup';
-
-
---
--- Name: COLUMN test_deficiencies.resolution; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.resolution IS 'fixed, duplicate, wont_fix, cannot_reproduce';
-
-
---
--- Name: COLUMN test_deficiencies.external_ticket_id; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_deficiencies.external_ticket_id IS 'JIRA, GitHub, etc.';
-
-
---
 -- Name: test_results; Type: TABLE; Schema: project; Owner: -
 --
 
@@ -22982,92 +23274,6 @@ CREATE TABLE project.test_results (
     ai_analysis text,
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
-
-
---
--- Name: test_screenshots; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.test_screenshots (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    test_run_id uuid NOT NULL,
-    transition_execution_id uuid,
-    deficiency_id uuid,
-    screenshot_type public.testscreenshottype NOT NULL,
-    storage_path character varying(1000) NOT NULL,
-    width integer NOT NULL,
-    height integer NOT NULL,
-    captured_at timestamp with time zone NOT NULL,
-    screenshot_metadata jsonb NOT NULL,
-    description text,
-    state_name character varying(500),
-    perceptual_hash character varying(256),
-    created_at timestamp with time zone NOT NULL,
-    updated_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN test_screenshots.screenshot_type; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.screenshot_type IS 'Type of screenshot (state_verification, action_result, etc.)';
-
-
---
--- Name: COLUMN test_screenshots.storage_path; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.storage_path IS 'S3/MinIO storage key';
-
-
---
--- Name: COLUMN test_screenshots.width; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.width IS 'Image width in pixels';
-
-
---
--- Name: COLUMN test_screenshots.height; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.height IS 'Image height in pixels';
-
-
---
--- Name: COLUMN test_screenshots.captured_at; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.captured_at IS 'When the screenshot was captured';
-
-
---
--- Name: COLUMN test_screenshots.screenshot_metadata; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.screenshot_metadata IS 'Additional metadata (confidence scores, match locations, etc.)';
-
-
---
--- Name: COLUMN test_screenshots.description; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.description IS 'Optional description of what the screenshot shows';
-
-
---
--- Name: COLUMN test_screenshots.state_name; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.state_name IS 'State name for matching against visual baselines';
-
-
---
--- Name: COLUMN test_screenshots.perceptual_hash; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.test_screenshots.perceptual_hash IS 'Perceptual hash for quick visual comparison filtering';
 
 
 --
@@ -23226,180 +23432,6 @@ CREATE TABLE project.training_jobs (
     completed_at timestamp with time zone,
     arq_job_id character varying(255)
 );
-
-
---
--- Name: transition_executions; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.transition_executions (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    test_run_id uuid NOT NULL,
-    transition_id character varying(255) NOT NULL,
-    transition_name character varying(500),
-    sequence_number integer NOT NULL,
-    status public.transitionexecutionstatus NOT NULL,
-    started_at timestamp with time zone NOT NULL,
-    completed_at timestamp with time zone,
-    execution_time_ms integer,
-    error_type character varying(100),
-    error_message text,
-    error_stacktrace text,
-    screenshot_urls jsonb NOT NULL,
-    video_url character varying(500),
-    source_state character varying(255),
-    target_state character varying(255),
-    actual_state character varying(255),
-    state_match boolean,
-    input_data jsonb NOT NULL,
-    output_data jsonb NOT NULL,
-    path_sequence jsonb NOT NULL,
-    path_depth integer,
-    action_count integer NOT NULL,
-    retry_count integer NOT NULL,
-    execution_metadata jsonb NOT NULL,
-    created_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN transition_executions.transition_id; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.transition_id IS 'From workflow configuration';
-
-
---
--- Name: COLUMN transition_executions.sequence_number; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.sequence_number IS 'Order within test run';
-
-
---
--- Name: COLUMN transition_executions.execution_time_ms; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.execution_time_ms IS 'Calculated duration in milliseconds';
-
-
---
--- Name: COLUMN transition_executions.screenshot_urls; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.screenshot_urls IS 'Array of S3 URLs';
-
-
---
--- Name: COLUMN transition_executions.actual_state; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.actual_state IS 'Where we actually ended up';
-
-
---
--- Name: COLUMN transition_executions.state_match; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.state_match IS 'Did we reach expected state?';
-
-
---
--- Name: COLUMN transition_executions.input_data; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.input_data IS 'Variables/context at start';
-
-
---
--- Name: COLUMN transition_executions.output_data; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.output_data IS 'Variables/context at end';
-
-
---
--- Name: COLUMN transition_executions.path_sequence; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.path_sequence IS 'Array of state IDs visited';
-
-
---
--- Name: COLUMN transition_executions.path_depth; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_executions.path_depth IS 'How deep in exploration';
-
-
---
--- Name: transition_reliability; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.transition_reliability (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    project_id uuid NOT NULL,
-    workflow_id character varying(255),
-    transition_id character varying(255) NOT NULL,
-    total_executions integer NOT NULL,
-    successful_executions integer NOT NULL,
-    failed_executions integer NOT NULL,
-    timeout_executions integer NOT NULL,
-    success_rate numeric(5,2) NOT NULL,
-    avg_execution_time_ms integer,
-    min_execution_time_ms integer,
-    max_execution_time_ms integer,
-    stddev_execution_time_ms numeric(10,2),
-    first_executed_at timestamp with time zone,
-    last_executed_at timestamp with time zone,
-    last_success_at timestamp with time zone,
-    last_failure_at timestamp with time zone,
-    failure_patterns jsonb NOT NULL,
-    common_errors jsonb NOT NULL,
-    consecutive_successes integer NOT NULL,
-    consecutive_failures integer NOT NULL,
-    is_flaky boolean NOT NULL,
-    flakiness_score numeric(5,2),
-    reliability_metadata jsonb NOT NULL,
-    created_at timestamp with time zone NOT NULL,
-    updated_at timestamp with time zone NOT NULL,
-    last_calculated_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN transition_reliability.success_rate; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_reliability.success_rate IS 'Percentage';
-
-
---
--- Name: COLUMN transition_reliability.failure_patterns; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_reliability.failure_patterns IS '{error_type: count, ...}';
-
-
---
--- Name: COLUMN transition_reliability.common_errors; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_reliability.common_errors IS 'Array of {error: "", count: N}';
-
-
---
--- Name: COLUMN transition_reliability.is_flaky; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_reliability.is_flaky IS 'Auto-calculated';
-
-
---
--- Name: COLUMN transition_reliability.flakiness_score; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.transition_reliability.flakiness_score IS '0-100, higher = more flaky';
 
 
 --
@@ -23984,322 +24016,6 @@ CREATE TABLE project.vga_state_machines (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
-
-
---
--- Name: video_capture_sessions; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.video_capture_sessions (
-    id integer NOT NULL,
-    session_id character varying(36) NOT NULL,
-    started_at timestamp with time zone NOT NULL,
-    ended_at timestamp with time zone,
-    duration_ms bigint,
-    video_width integer NOT NULL,
-    video_height integer NOT NULL,
-    video_fps double precision NOT NULL,
-    video_codec character varying(50) NOT NULL,
-    video_format character varying(10) NOT NULL,
-    total_frames integer,
-    storage_backend character varying(20) NOT NULL,
-    video_path text NOT NULL,
-    video_size_bytes bigint,
-    compressed_video_path text,
-    compressed_video_size_bytes bigint,
-    monitor_id integer,
-    monitor_name character varying(255),
-    monitor_scale_factor double precision,
-    snapshot_run_id integer,
-    workflow_id integer,
-    project_id uuid,
-    created_by uuid,
-    is_complete boolean NOT NULL,
-    is_processed boolean NOT NULL,
-    metadata_json jsonb,
-    tags text[],
-    notes text,
-    created_at timestamp with time zone NOT NULL,
-    updated_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: video_capture_sessions_id_seq; Type: SEQUENCE; Schema: project; Owner: -
---
-
-CREATE SEQUENCE project.video_capture_sessions_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
---
--- Name: video_capture_sessions_id_seq; Type: SEQUENCE OWNED BY; Schema: project; Owner: -
---
-
-ALTER SEQUENCE project.video_capture_sessions_id_seq OWNED BY project.video_capture_sessions.id;
-
-
---
--- Name: visual_baselines; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.visual_baselines (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    project_id uuid NOT NULL,
-    state_name character varying(500) NOT NULL,
-    workflow_id character varying(500),
-    storage_path character varying(1000) NOT NULL,
-    thumbnail_path character varying(1000),
-    width integer NOT NULL,
-    height integer NOT NULL,
-    file_size_bytes integer,
-    perceptual_hash character varying(256),
-    version integer NOT NULL,
-    is_active boolean NOT NULL,
-    approved_by_user_id uuid,
-    approved_at timestamp with time zone,
-    approval_notes text,
-    comparison_settings jsonb NOT NULL,
-    source_test_run_id uuid,
-    source_screenshot_id uuid,
-    created_at timestamp with time zone NOT NULL,
-    updated_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN visual_baselines.state_name; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.state_name IS 'State name used to match screenshots to this baseline';
-
-
---
--- Name: COLUMN visual_baselines.workflow_id; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.workflow_id IS 'Optional workflow ID to scope baseline to specific workflow';
-
-
---
--- Name: COLUMN visual_baselines.storage_path; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.storage_path IS 'S3/MinIO storage path for baseline image';
-
-
---
--- Name: COLUMN visual_baselines.thumbnail_path; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.thumbnail_path IS 'S3/MinIO storage path for thumbnail preview';
-
-
---
--- Name: COLUMN visual_baselines.width; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.width IS 'Image width in pixels';
-
-
---
--- Name: COLUMN visual_baselines.height; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.height IS 'Image height in pixels';
-
-
---
--- Name: COLUMN visual_baselines.file_size_bytes; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.file_size_bytes IS 'File size in bytes';
-
-
---
--- Name: COLUMN visual_baselines.perceptual_hash; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.perceptual_hash IS 'Perceptual hash for quick comparison filtering';
-
-
---
--- Name: COLUMN visual_baselines.version; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.version IS 'Version number of this baseline (incremented on updates)';
-
-
---
--- Name: COLUMN visual_baselines.is_active; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.is_active IS 'Whether this is the active baseline for this state';
-
-
---
--- Name: COLUMN visual_baselines.approved_at; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.approved_at IS 'When the baseline was approved';
-
-
---
--- Name: COLUMN visual_baselines.approval_notes; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.approval_notes IS 'Optional notes explaining the approval';
-
-
---
--- Name: COLUMN visual_baselines.comparison_settings; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.comparison_settings IS 'Comparison configuration:
-        {
-            "algorithm": "ssim" | "pixel_diff" | "perceptual_hash",
-            "threshold": float (0.0-1.0),
-            "ignore_regions": [{"x": int, "y": int, "width": int, "height": int, "name": str}]
-        }';
-
-
---
--- Name: COLUMN visual_baselines.source_test_run_id; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.source_test_run_id IS 'Test run this baseline was created from (if auto-created)';
-
-
---
--- Name: COLUMN visual_baselines.source_screenshot_id; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_baselines.source_screenshot_id IS 'Screenshot this baseline was created from';
-
-
---
--- Name: visual_comparison_results; Type: TABLE; Schema: project; Owner: -
---
-
-CREATE TABLE project.visual_comparison_results (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    test_run_id uuid NOT NULL,
-    baseline_id uuid,
-    screenshot_id uuid NOT NULL,
-    transition_execution_id uuid,
-    state_name character varying(500) NOT NULL,
-    comparison_algorithm character varying(50) NOT NULL,
-    similarity_score double precision NOT NULL,
-    threshold_used double precision NOT NULL,
-    status public.visualcomparisonstatus NOT NULL,
-    diff_image_path character varying(1000),
-    diff_regions jsonb NOT NULL,
-    execution_time_ms integer,
-    reviewed_by_user_id uuid,
-    reviewed_at timestamp with time zone,
-    review_decision public.reviewdecision,
-    review_notes text,
-    deficiency_id uuid,
-    error_message text,
-    created_at timestamp with time zone NOT NULL
-);
-
-
---
--- Name: COLUMN visual_comparison_results.state_name; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.state_name IS 'State name this comparison was for';
-
-
---
--- Name: COLUMN visual_comparison_results.comparison_algorithm; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.comparison_algorithm IS 'Algorithm used: ssim, pixel_diff, or perceptual_hash';
-
-
---
--- Name: COLUMN visual_comparison_results.similarity_score; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.similarity_score IS 'Similarity score from 0.0 to 1.0 (1.0 = identical)';
-
-
---
--- Name: COLUMN visual_comparison_results.threshold_used; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.threshold_used IS 'Threshold that was used for pass/fail determination';
-
-
---
--- Name: COLUMN visual_comparison_results.status; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.status IS 'Result status: passed, failed, pending_review, approved_as_new, no_baseline';
-
-
---
--- Name: COLUMN visual_comparison_results.diff_image_path; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.diff_image_path IS 'S3/MinIO path for diff visualization image';
-
-
---
--- Name: COLUMN visual_comparison_results.diff_regions; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.diff_regions IS 'List of diff regions detected:
-        [{"x": int, "y": int, "width": int, "height": int, "change_percentage": float}]';
-
-
---
--- Name: COLUMN visual_comparison_results.execution_time_ms; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.execution_time_ms IS 'Time taken to perform comparison in milliseconds';
-
-
---
--- Name: COLUMN visual_comparison_results.reviewed_at; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.reviewed_at IS 'When the comparison was reviewed';
-
-
---
--- Name: COLUMN visual_comparison_results.review_decision; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.review_decision IS 'Decision made during review: approved, rejected, new_baseline';
-
-
---
--- Name: COLUMN visual_comparison_results.review_notes; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.review_notes IS 'Notes explaining the review decision';
-
-
---
--- Name: COLUMN visual_comparison_results.deficiency_id; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.deficiency_id IS 'Deficiency created from this failed comparison';
-
-
---
--- Name: COLUMN visual_comparison_results.error_message; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.visual_comparison_results.error_message IS 'Error message if comparison failed to execute';
 
 
 --
@@ -25281,13 +24997,6 @@ ALTER TABLE ONLY coord.worktree_volume ALTER COLUMN id SET DEFAULT nextval('coor
 
 
 --
--- Name: action_frames id; Type: DEFAULT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.action_frames ALTER COLUMN id SET DEFAULT nextval('project.action_frames_id_seq'::regclass);
-
-
---
 -- Name: active_workflows id; Type: DEFAULT; Schema: project; Owner: -
 --
 
@@ -25376,27 +25085,6 @@ ALTER TABLE ONLY project.execution_spans ALTER COLUMN id SET DEFAULT nextval('pr
 --
 
 ALTER TABLE ONLY project.execution_state_snapshots ALTER COLUMN id SET DEFAULT nextval('project.execution_state_snapshots_id_seq'::regclass);
-
-
---
--- Name: frame_index id; Type: DEFAULT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.frame_index ALTER COLUMN id SET DEFAULT nextval('project.frame_index_id_seq'::regclass);
-
-
---
--- Name: historical_results id; Type: DEFAULT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.historical_results ALTER COLUMN id SET DEFAULT nextval('project.historical_results_id_seq'::regclass);
-
-
---
--- Name: input_events id; Type: DEFAULT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.input_events ALTER COLUMN id SET DEFAULT nextval('project.input_events_id_seq'::regclass);
 
 
 --
@@ -25635,13 +25323,6 @@ ALTER TABLE ONLY project.variable_history ALTER COLUMN id SET DEFAULT nextval('p
 --
 
 ALTER TABLE ONLY project.vga_shadow_samples ALTER COLUMN id SET DEFAULT nextval('project.vga_shadow_samples_id_seq'::regclass);
-
-
---
--- Name: video_capture_sessions id; Type: DEFAULT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.video_capture_sessions ALTER COLUMN id SET DEFAULT nextval('project.video_capture_sessions_id_seq'::regclass);
 
 
 --
@@ -26272,6 +25953,14 @@ ALTER TABLE ONLY coord.ci_job_observations
 
 
 --
+-- Name: ci_job_queue_waits ci_job_queue_waits_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.ci_job_queue_waits
+    ADD CONSTRAINT ci_job_queue_waits_pkey PRIMARY KEY (repo, job_id, run_attempt);
+
+
+--
 -- Name: ci_node_directives ci_node_directives_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -26752,6 +26441,14 @@ ALTER TABLE ONLY coord.displaced_pr_rows
 
 
 --
+-- Name: dossier_head_history dossier_head_history_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.dossier_head_history
+    ADD CONSTRAINT dossier_head_history_pkey PRIMARY KEY (tenant_id, finding_id);
+
+
+--
 -- Name: edit_verifications edit_verifications_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -26837,6 +26534,14 @@ ALTER TABLE ONLY coord.expedited_land_requests
 
 ALTER TABLE ONLY coord.findings
     ADD CONSTRAINT findings_pkey PRIMARY KEY (finding_id);
+
+
+--
+-- Name: findings_steward_cycles findings_steward_cycles_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.findings_steward_cycles
+    ADD CONSTRAINT findings_steward_cycles_pkey PRIMARY KEY (tenant_id, journal_finding_id);
 
 
 --
@@ -27077,6 +26782,46 @@ ALTER TABLE ONLY coord.hook_invocations
 
 ALTER TABLE ONLY coord.hot_file_grammars
     ADD CONSTRAINT hot_file_grammars_pk PRIMARY KEY (repo, path);
+
+
+--
+-- Name: improvement_candidates improvement_candidates_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_candidates
+    ADD CONSTRAINT improvement_candidates_pkey PRIMARY KEY (candidate_id);
+
+
+--
+-- Name: improvement_initiatives improvement_initiatives_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_initiatives
+    ADD CONSTRAINT improvement_initiatives_pkey PRIMARY KEY (initiative_id);
+
+
+--
+-- Name: improvement_runs improvement_runs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_runs
+    ADD CONSTRAINT improvement_runs_pkey PRIMARY KEY (run_id);
+
+
+--
+-- Name: improvement_subjects improvement_subjects_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_subjects
+    ADD CONSTRAINT improvement_subjects_pkey PRIMARY KEY (subject_id);
+
+
+--
+-- Name: improvement_verdicts improvement_verdicts_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_verdicts
+    ADD CONSTRAINT improvement_verdicts_pkey PRIMARY KEY (verdict_id);
 
 
 --
@@ -28412,6 +28157,14 @@ ALTER TABLE ONLY coord.stack_edges
 
 
 --
+-- Name: stream_consumer_dedup stream_consumer_dedup_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.stream_consumer_dedup
+    ADD CONSTRAINT stream_consumer_dedup_pkey PRIMARY KEY (consumer, event_key);
+
+
+--
 -- Name: subproject_members subproject_members_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -28846,6 +28599,62 @@ ALTER TABLE ONLY coord.fleet_runtime_policy_versions
 
 
 --
+-- Name: improvement_candidates uq_improvement_candidates_tenant_identity; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_candidates
+    ADD CONSTRAINT uq_improvement_candidates_tenant_identity UNIQUE (tenant_id, identity_key);
+
+
+--
+-- Name: improvement_initiatives uq_improvement_initiatives_tenant_initiative; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_initiatives
+    ADD CONSTRAINT uq_improvement_initiatives_tenant_initiative UNIQUE (tenant_id, initiative_id);
+
+
+--
+-- Name: improvement_initiatives uq_improvement_initiatives_tenant_work_unit; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_initiatives
+    ADD CONSTRAINT uq_improvement_initiatives_tenant_work_unit UNIQUE (tenant_id, work_unit_slug);
+
+
+--
+-- Name: improvement_runs uq_improvement_runs_tenant_run; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_runs
+    ADD CONSTRAINT uq_improvement_runs_tenant_run UNIQUE (tenant_id, run_id);
+
+
+--
+-- Name: improvement_subjects uq_improvement_subjects_tenant_key; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_subjects
+    ADD CONSTRAINT uq_improvement_subjects_tenant_key UNIQUE (tenant_id, canonical_key);
+
+
+--
+-- Name: improvement_subjects uq_improvement_subjects_tenant_subject; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_subjects
+    ADD CONSTRAINT uq_improvement_subjects_tenant_subject UNIQUE (tenant_id, subject_id);
+
+
+--
+-- Name: improvement_verdicts uq_improvement_verdicts_run_subject_lens; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_verdicts
+    ADD CONSTRAINT uq_improvement_verdicts_run_subject_lens UNIQUE (run_id, subject_id, lens_id);
+
+
+--
 -- Name: leader_terms uq_leader_terms_scope_token; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -29134,11 +28943,27 @@ ALTER TABLE ONLY coord.verification_judge_cases
 
 
 --
+-- Name: verification_runs verification_runs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.verification_runs
+    ADD CONSTRAINT verification_runs_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: verified_advances verified_advances_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
 ALTER TABLE ONLY coord.verified_advances
     ADD CONSTRAINT verified_advances_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: webhook_deliveries webhook_deliveries_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.webhook_deliveries
+    ADD CONSTRAINT webhook_deliveries_pkey PRIMARY KEY (id);
 
 
 --
@@ -29367,14 +29192,6 @@ ALTER TABLE ONLY coord.worktrees
 
 ALTER TABLE ONLY project.action_executions
     ADD CONSTRAINT action_executions_pkey PRIMARY KEY (id);
-
-
---
--- Name: action_frames action_frames_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.action_frames
-    ADD CONSTRAINT action_frames_pkey PRIMARY KEY (id);
 
 
 --
@@ -29850,14 +29667,6 @@ ALTER TABLE ONLY project.convergence_snapshots
 
 
 --
--- Name: coverage_snapshots coverage_snapshots_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.coverage_snapshots
-    ADD CONSTRAINT coverage_snapshots_pkey PRIMARY KEY (id);
-
-
---
 -- Name: cross_run_patterns cross_run_patterns_pkey; Type: CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -30234,14 +30043,6 @@ ALTER TABLE ONLY project.flow_versions
 
 
 --
--- Name: frame_index frame_index_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.frame_index
-    ADD CONSTRAINT frame_index_pkey PRIMARY KEY (id);
-
-
---
 -- Name: generation_pipeline_artifacts generation_pipeline_artifacts_pkey; Type: CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -30287,22 +30088,6 @@ ALTER TABLE ONLY project.golden_datasets
 
 ALTER TABLE ONLY project.gui_action_type_configs
     ADD CONSTRAINT gui_action_type_configs_pkey PRIMARY KEY (id);
-
-
---
--- Name: historical_results historical_results_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.historical_results
-    ADD CONSTRAINT historical_results_pkey PRIMARY KEY (id);
-
-
---
--- Name: input_events input_events_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.input_events
-    ADD CONSTRAINT input_events_pkey PRIMARY KEY (id);
 
 
 --
@@ -30655,14 +30440,6 @@ ALTER TABLE ONLY project.package_ratings
 
 ALTER TABLE ONLY project.package_versions
     ADD CONSTRAINT package_versions_pkey PRIMARY KEY (id);
-
-
---
--- Name: path_discoveries path_discoveries_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.path_discoveries
-    ADD CONSTRAINT path_discoveries_pkey PRIMARY KEY (id);
 
 
 --
@@ -31290,14 +31067,6 @@ ALTER TABLE ONLY project.snapshot_runs
 
 
 --
--- Name: software_test_runs software_test_runs_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.software_test_runs
-    ADD CONSTRAINT software_test_runs_pkey PRIMARY KEY (id);
-
-
---
 -- Name: span_events span_events_pkey; Type: CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -31634,27 +31403,11 @@ ALTER TABLE ONLY project.test_associations
 
 
 --
--- Name: test_deficiencies test_deficiencies_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_deficiencies
-    ADD CONSTRAINT test_deficiencies_pkey PRIMARY KEY (id);
-
-
---
 -- Name: test_results test_results_pkey; Type: CONSTRAINT; Schema: project; Owner: -
 --
 
 ALTER TABLE ONLY project.test_results
     ADD CONSTRAINT test_results_pkey PRIMARY KEY (id);
-
-
---
--- Name: test_screenshots test_screenshots_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_screenshots
-    ADD CONSTRAINT test_screenshots_pkey PRIMARY KEY (id);
 
 
 --
@@ -31719,22 +31472,6 @@ ALTER TABLE ONLY project.training_dataset_images
 
 ALTER TABLE ONLY project.training_datasets
     ADD CONSTRAINT training_datasets_pkey PRIMARY KEY (id);
-
-
---
--- Name: transition_executions transition_executions_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.transition_executions
-    ADD CONSTRAINT transition_executions_pkey PRIMARY KEY (id);
-
-
---
--- Name: transition_reliability transition_reliability_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.transition_reliability
-    ADD CONSTRAINT transition_reliability_pkey PRIMARY KEY (id);
 
 
 --
@@ -31850,14 +31587,6 @@ ALTER TABLE ONLY project.unified_workflows
 
 
 --
--- Name: action_frames uq_action_frames_session_action_type; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.action_frames
-    ADD CONSTRAINT uq_action_frames_session_action_type UNIQUE (video_capture_session_id, snapshot_action_id, frame_type);
-
-
---
 -- Name: agent_text_unit_versions uq_agent_text_unit_version; Type: CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -31871,14 +31600,6 @@ ALTER TABLE ONLY project.agent_text_unit_versions
 
 ALTER TABLE ONLY project.finding_category_configs
     ADD CONSTRAINT uq_finding_category_user_slug UNIQUE (user_id, slug);
-
-
---
--- Name: frame_index uq_frame_index_session_frame; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.frame_index
-    ADD CONSTRAINT uq_frame_index_session_frame UNIQUE (video_capture_session_id, frame_number);
 
 
 --
@@ -32039,30 +31760,6 @@ ALTER TABLE ONLY project.vga_shadow_samples
 
 ALTER TABLE ONLY project.vga_state_machines
     ADD CONSTRAINT vga_state_machines_pkey PRIMARY KEY (id);
-
-
---
--- Name: video_capture_sessions video_capture_sessions_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.video_capture_sessions
-    ADD CONSTRAINT video_capture_sessions_pkey PRIMARY KEY (id);
-
-
---
--- Name: visual_baselines visual_baselines_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_baselines
-    ADD CONSTRAINT visual_baselines_pkey PRIMARY KEY (id);
-
-
---
--- Name: visual_comparison_results visual_comparison_results_pkey; Type: CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_comparison_results
-    ADD CONSTRAINT visual_comparison_results_pkey PRIMARY KEY (id);
 
 
 --
@@ -33297,6 +32994,13 @@ CREATE INDEX idx_agent_logs_session_reported ON coord.agent_logs USING btree (te
 
 
 --
+-- Name: idx_agent_logs_spawn_precedence_device; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_agent_logs_spawn_precedence_device ON coord.agent_logs USING btree (tenant_id, device_id, occurred_at DESC) WHERE (event = 'spawn_precedence'::text);
+
+
+--
 -- Name: idx_agent_logs_tenant_id; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -34067,6 +33771,20 @@ CREATE INDEX idx_devices_tenant_id ON coord.devices USING btree (tenant_id);
 
 
 --
+-- Name: idx_dossier_head_history_slug_occurred; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_dossier_head_history_slug_occurred ON coord.dossier_head_history USING btree (tenant_id, slug, occurred_at DESC, finding_id DESC);
+
+
+--
+-- Name: idx_dossier_head_history_tenant_occurred; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_dossier_head_history_tenant_occurred ON coord.dossier_head_history USING btree (tenant_id, occurred_at);
+
+
+--
 -- Name: idx_edit_verifications_correlation_id; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -34216,6 +33934,13 @@ END)) WHERE (kind = 'dossier'::text);
 --
 
 CREATE INDEX idx_findings_resource_keys ON coord.findings USING gin (resource_keys);
+
+
+--
+-- Name: idx_findings_steward_cycles_tenant_occurred; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_findings_steward_cycles_tenant_occurred ON coord.findings_steward_cycles USING btree (tenant_id, occurred_at DESC, journal_finding_id DESC);
 
 
 --
@@ -35864,6 +35589,20 @@ CREATE INDEX idx_subproject_members_live_subproject ON coord.subproject_members 
 
 
 --
+-- Name: idx_subproject_members_rehome_live_session; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_subproject_members_rehome_live_session ON coord.subproject_members USING btree (tenant_id, id) WHERE ((added_by = 'reconciler:rehome'::text) AND (removed_at IS NULL) AND (member_kind = 'session'::text));
+
+
+--
+-- Name: idx_subproject_members_session_added; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_subproject_members_session_added ON coord.subproject_members USING btree (tenant_id, agent_session_id, added_at);
+
+
+--
 -- Name: idx_subproject_members_subproject_history; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -36197,6 +35936,20 @@ CREATE INDEX idx_user_overrides_tenant_recent ON coord.user_overrides USING btre
 --
 
 CREATE INDEX idx_verification_judge_cases_tenant_source_created ON coord.verification_judge_cases USING btree (tenant_id, label_source, created_at);
+
+
+--
+-- Name: idx_verification_runs_observed_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_verification_runs_observed_at ON coord.verification_runs USING btree (observed_at);
+
+
+--
+-- Name: idx_verification_runs_tenant_observed_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_verification_runs_tenant_observed_at ON coord.verification_runs USING btree (tenant_id, observed_at);
 
 
 --
@@ -36634,6 +36387,13 @@ CREATE INDEX ix_ci_job_obs_runner_completed ON coord.ci_job_observations USING b
 
 
 --
+-- Name: ix_ci_job_queue_waits_pool_started; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_ci_job_queue_waits_pool_started ON coord.ci_job_queue_waits USING btree (pool_key, job_started_at);
+
+
+--
 -- Name: ix_ci_runs_inflight; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -36956,6 +36716,48 @@ CREATE INDEX ix_gates_continuation_pending ON coord.gates USING btree (continuat
 
 
 --
+-- Name: ix_improvement_candidates_tenant_state_lens; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_improvement_candidates_tenant_state_lens ON coord.improvement_candidates USING btree (tenant_id, state, lens_id);
+
+
+--
+-- Name: ix_improvement_initiatives_tenant_due; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_improvement_initiatives_tenant_due ON coord.improvement_initiatives USING btree (tenant_id, due_at) WHERE (withdrawn_at IS NULL);
+
+
+--
+-- Name: ix_improvement_runs_tenant_assigned; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_improvement_runs_tenant_assigned ON coord.improvement_runs USING btree (tenant_id, assigned_at DESC);
+
+
+--
+-- Name: ix_improvement_runs_tenant_lens_assigned; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_improvement_runs_tenant_lens_assigned ON coord.improvement_runs USING btree (tenant_id, lens_id, assigned_at DESC);
+
+
+--
+-- Name: ix_improvement_verdicts_tenant_review_by; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_improvement_verdicts_tenant_review_by ON coord.improvement_verdicts USING btree (tenant_id, review_by);
+
+
+--
+-- Name: ix_improvement_verdicts_tenant_subject_recorded; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_improvement_verdicts_tenant_subject_recorded ON coord.improvement_verdicts USING btree (tenant_id, subject_id, recorded_at DESC);
+
+
+--
 -- Name: ix_launch_ledger_open; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -37170,13 +36972,6 @@ CREATE INDEX ix_operator_touch_classifications_touch ON coord.operator_touch_cla
 --
 
 CREATE INDEX ix_operator_touches_tenant_emitted_at ON coord.operator_touches USING btree (tenant_id, emitted_at DESC);
-
-
---
--- Name: ix_operator_touches_tenant_open; Type: INDEX; Schema: coord; Owner: -
---
-
-CREATE INDEX ix_operator_touches_tenant_open ON coord.operator_touches USING btree (tenant_id, emitted_at DESC) WHERE (resolved_at IS NULL);
 
 
 --
@@ -37803,6 +37598,13 @@ CREATE INDEX ix_spawn_requests_tenant_requested ON coord.spawn_requests USING bt
 
 
 --
+-- Name: ix_stream_consumer_dedup_consumed; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_stream_consumer_dedup_consumed ON coord.stream_consumer_dedup USING btree (consumed_at);
+
+
+--
 -- Name: ix_tenant_device_unbinds_device; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -37835,6 +37637,27 @@ CREATE INDEX ix_test_targets_tenant ON coord.test_targets USING btree (tenant_id
 --
 
 CREATE INDEX ix_twin_fidelity_observations_computed_at ON coord.twin_fidelity_observations USING btree (computed_at DESC);
+
+
+--
+-- Name: ix_webhook_deliveries_event_received; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_webhook_deliveries_event_received ON coord.webhook_deliveries USING btree (event, received_at);
+
+
+--
+-- Name: ix_webhook_deliveries_received; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_webhook_deliveries_received ON coord.webhook_deliveries USING btree (received_at);
+
+
+--
+-- Name: ix_webhook_deliveries_unprocessed; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_webhook_deliveries_unprocessed ON coord.webhook_deliveries USING btree (received_at) WHERE (processed_at IS NULL);
 
 
 --
@@ -38251,6 +38074,13 @@ CREATE UNIQUE INDEX uq_verification_judge_cases_verification_source ON coord.ver
 
 
 --
+-- Name: uq_verification_runs_tenant_client_run; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_verification_runs_tenant_client_run ON coord.verification_runs USING btree (tenant_id, client_run_id);
+
+
+--
 -- Name: uq_work_unit_phase_attestations_dedupe; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -38283,6 +38113,20 @@ CREATE UNIQUE INDEX uq_worktree_census_history_open_key ON coord.worktree_census
 --
 
 CREATE UNIQUE INDEX ux_ci_rq_active ON coord.ci_runner_quarantines USING btree (tenant_id, runner_name, routing_label) WHERE (state = 'active'::text);
+
+
+--
+-- Name: ux_improvement_candidates_imported_edge; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_improvement_candidates_imported_edge ON coord.improvement_candidates USING btree (tenant_id, imported_edge_id) WHERE (imported_edge_id IS NOT NULL);
+
+
+--
+-- Name: ux_improvement_runs_tenant_fire; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_improvement_runs_tenant_fire ON coord.improvement_runs USING btree (tenant_id, fire_id) WHERE (fire_id IS NOT NULL);
 
 
 --
@@ -38349,31 +38193,17 @@ CREATE UNIQUE INDEX ux_test_quarantines_active ON coord.test_quarantines USING b
 
 
 --
+-- Name: ux_webhook_deliveries_guid; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_webhook_deliveries_guid ON coord.webhook_deliveries USING btree (delivery_guid);
+
+
+--
 -- Name: verified_advances_repo_advanced_at_idx; Type: INDEX; Schema: coord; Owner: -
 --
 
 CREATE INDEX verified_advances_repo_advanced_at_idx ON coord.verified_advances USING btree (repo, advanced_at DESC);
-
-
---
--- Name: idx_action_frames_action; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_action_frames_action ON project.action_frames USING btree (snapshot_action_id);
-
-
---
--- Name: idx_action_frames_session; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_action_frames_session ON project.action_frames USING btree (video_capture_session_id);
-
-
---
--- Name: idx_action_frames_type; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_action_frames_type ON project.action_frames USING btree (frame_type);
 
 
 --
@@ -39259,27 +39089,6 @@ CREATE INDEX idx_flow_versions_flow_version ON project.flow_versions USING btree
 
 
 --
--- Name: idx_frame_index_keyframes; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_frame_index_keyframes ON project.frame_index USING btree (video_capture_session_id, is_keyframe);
-
-
---
--- Name: idx_frame_index_session_frame; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_frame_index_session_frame ON project.frame_index USING btree (video_capture_session_id, frame_number);
-
-
---
--- Name: idx_frame_index_session_timestamp; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_frame_index_session_timestamp ON project.frame_index USING btree (video_capture_session_id, timestamp_ms);
-
-
---
 -- Name: idx_generation_rules_agent; Type: INDEX; Schema: project; Owner: -
 --
 
@@ -39347,69 +39156,6 @@ CREATE INDEX idx_gpe_task_run ON project.generation_pipeline_events USING btree 
 --
 
 CREATE INDEX idx_gpe_type ON project.generation_pipeline_events USING btree (event_type);
-
-
---
--- Name: idx_historical_action_type_success; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_historical_action_type_success ON project.historical_results USING btree (action_type, success);
-
-
---
--- Name: idx_historical_pattern_states; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_historical_pattern_states ON project.historical_results USING btree (pattern_id, active_states);
-
-
---
--- Name: idx_historical_project_pattern; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_historical_project_pattern ON project.historical_results USING btree (project_id, pattern_id);
-
-
---
--- Name: idx_historical_selection; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_historical_selection ON project.historical_results USING btree (pattern_id, action_type, success, recorded_at);
-
-
---
--- Name: idx_historical_test_run_pattern; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_historical_test_run_pattern ON project.historical_results USING btree (test_run_id, pattern_id);
-
-
---
--- Name: idx_historical_test_run_seq; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_historical_test_run_seq ON project.historical_results USING btree (test_run_id, sequence_number);
-
-
---
--- Name: idx_historical_workflow_pattern; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_historical_workflow_pattern ON project.historical_results USING btree (workflow_id, pattern_id);
-
-
---
--- Name: idx_input_events_session_timestamp; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_input_events_session_timestamp ON project.input_events USING btree (video_capture_session_id, timestamp_ms);
-
-
---
--- Name: idx_input_events_type; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_input_events_type ON project.input_events USING btree (event_type);
 
 
 --
@@ -41611,34 +41357,6 @@ CREATE INDEX idx_vga_sm_target_process ON project.vga_state_machines USING btree
 
 
 --
--- Name: idx_video_capture_sessions_project_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_video_capture_sessions_project_id ON project.video_capture_sessions USING btree (project_id);
-
-
---
--- Name: idx_video_capture_sessions_snapshot_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_video_capture_sessions_snapshot_run_id ON project.video_capture_sessions USING btree (snapshot_run_id);
-
-
---
--- Name: idx_video_capture_sessions_started_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_video_capture_sessions_started_at ON project.video_capture_sessions USING btree (started_at);
-
-
---
--- Name: idx_video_capture_sessions_workflow_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX idx_video_capture_sessions_workflow_id ON project.video_capture_sessions USING btree (workflow_id);
-
-
---
 -- Name: idx_watchers_enabled; Type: INDEX; Schema: project; Owner: -
 --
 
@@ -41874,27 +41592,6 @@ CREATE INDEX ix_action_executions_to_state ON project.action_executions USING bt
 --
 
 CREATE INDEX ix_action_executions_trace_id ON project.action_executions USING btree (trace_id);
-
-
---
--- Name: ix_action_frames_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_action_frames_id ON project.action_frames USING btree (id);
-
-
---
--- Name: ix_action_frames_snapshot_action_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_action_frames_snapshot_action_id ON project.action_frames USING btree (snapshot_action_id);
-
-
---
--- Name: ix_action_frames_video_capture_session_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_action_frames_video_capture_session_id ON project.action_frames USING btree (video_capture_session_id);
 
 
 --
@@ -42231,41 +41928,6 @@ CREATE INDEX ix_conflict_logs_remote_user_id ON project.conflict_logs USING btre
 --
 
 CREATE INDEX ix_conflict_logs_resource_id ON project.conflict_logs USING btree (resource_id);
-
-
---
--- Name: ix_coverage_snapshots_coverage_percentage; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_coverage_snapshots_coverage_percentage ON project.coverage_snapshots USING btree (coverage_percentage);
-
-
---
--- Name: ix_coverage_snapshots_project_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_coverage_snapshots_project_id ON project.coverage_snapshots USING btree (project_id);
-
-
---
--- Name: ix_coverage_snapshots_snapshot_time; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_coverage_snapshots_snapshot_time ON project.coverage_snapshots USING btree (snapshot_time);
-
-
---
--- Name: ix_coverage_snapshots_test_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_coverage_snapshots_test_run_id ON project.coverage_snapshots USING btree (test_run_id);
-
-
---
--- Name: ix_coverage_snapshots_workflow_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_coverage_snapshots_workflow_id ON project.coverage_snapshots USING btree (workflow_id);
 
 
 --
@@ -42906,143 +42568,10 @@ CREATE INDEX ix_finding_category_configs_user_id ON project.finding_category_con
 
 
 --
--- Name: ix_frame_index_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_frame_index_id ON project.frame_index USING btree (id);
-
-
---
--- Name: ix_frame_index_is_keyframe; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_frame_index_is_keyframe ON project.frame_index USING btree (is_keyframe);
-
-
---
--- Name: ix_frame_index_timestamp_ms; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_frame_index_timestamp_ms ON project.frame_index USING btree (timestamp_ms);
-
-
---
--- Name: ix_frame_index_video_capture_session_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_frame_index_video_capture_session_id ON project.frame_index USING btree (video_capture_session_id);
-
-
---
 -- Name: ix_gui_action_type_configs_user_id; Type: INDEX; Schema: project; Owner: -
 --
 
 CREATE INDEX ix_gui_action_type_configs_user_id ON project.gui_action_type_configs USING btree (user_id);
-
-
---
--- Name: ix_historical_results_action_type; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_action_type ON project.historical_results USING btree (action_type);
-
-
---
--- Name: ix_historical_results_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_id ON project.historical_results USING btree (id);
-
-
---
--- Name: ix_historical_results_pattern_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_pattern_id ON project.historical_results USING btree (pattern_id);
-
-
---
--- Name: ix_historical_results_project_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_project_id ON project.historical_results USING btree (project_id);
-
-
---
--- Name: ix_historical_results_recorded_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_recorded_at ON project.historical_results USING btree (recorded_at);
-
-
---
--- Name: ix_historical_results_snapshot_action_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_snapshot_action_id ON project.historical_results USING btree (snapshot_action_id);
-
-
---
--- Name: ix_historical_results_snapshot_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_snapshot_run_id ON project.historical_results USING btree (snapshot_run_id);
-
-
---
--- Name: ix_historical_results_success; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_success ON project.historical_results USING btree (success);
-
-
---
--- Name: ix_historical_results_test_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_test_run_id ON project.historical_results USING btree (test_run_id);
-
-
---
--- Name: ix_historical_results_video_capture_session_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_video_capture_session_id ON project.historical_results USING btree (video_capture_session_id);
-
-
---
--- Name: ix_historical_results_workflow_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_historical_results_workflow_id ON project.historical_results USING btree (workflow_id);
-
-
---
--- Name: ix_input_events_event_type; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_input_events_event_type ON project.input_events USING btree (event_type);
-
-
---
--- Name: ix_input_events_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_input_events_id ON project.input_events USING btree (id);
-
-
---
--- Name: ix_input_events_timestamp_ms; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_input_events_timestamp_ms ON project.input_events USING btree (timestamp_ms);
-
-
---
--- Name: ix_input_events_video_capture_session_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_input_events_video_capture_session_id ON project.input_events USING btree (video_capture_session_id);
 
 
 --
@@ -43309,34 +42838,6 @@ CREATE INDEX ix_package_versions_package_id ON project.package_versions USING bt
 --
 
 CREATE INDEX ix_package_versions_security_scan_status ON project.package_versions USING btree (security_scan_status);
-
-
---
--- Name: ix_path_discoveries_discovered_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_path_discoveries_discovered_at ON project.path_discoveries USING btree (discovered_at);
-
-
---
--- Name: ix_path_discoveries_path_hash; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_path_discoveries_path_hash ON project.path_discoveries USING btree (path_hash);
-
-
---
--- Name: ix_path_discoveries_success; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_path_discoveries_success ON project.path_discoveries USING btree (success);
-
-
---
--- Name: ix_path_discoveries_test_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_path_discoveries_test_run_id ON project.path_discoveries USING btree (test_run_id);
 
 
 --
@@ -43998,41 +43499,6 @@ CREATE INDEX ix_snapshot_runs_workflow_id ON project.snapshot_runs USING btree (
 
 
 --
--- Name: ix_software_test_runs_project_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_software_test_runs_project_id ON project.software_test_runs USING btree (project_id);
-
-
---
--- Name: ix_software_test_runs_runner_connection_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_software_test_runs_runner_connection_id ON project.software_test_runs USING btree (runner_connection_id);
-
-
---
--- Name: ix_software_test_runs_started_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_software_test_runs_started_at ON project.software_test_runs USING btree (started_at);
-
-
---
--- Name: ix_software_test_runs_status; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_software_test_runs_status ON project.software_test_runs USING btree (status);
-
-
---
--- Name: ix_software_test_runs_workflow_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_software_test_runs_workflow_id ON project.software_test_runs USING btree (workflow_id);
-
-
---
 -- Name: ix_state_discovery_results_created_at; Type: INDEX; Schema: project; Owner: -
 --
 
@@ -44128,104 +43594,6 @@ CREATE INDEX ix_template_candidates_session_id ON project.template_candidates US
 --
 
 CREATE INDEX ix_template_candidates_status ON project.template_candidates USING btree (status);
-
-
---
--- Name: ix_test_deficiencies_assigned_to_user_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_deficiencies_assigned_to_user_id ON project.test_deficiencies USING btree (assigned_to_user_id);
-
-
---
--- Name: ix_test_deficiencies_deficiency_type; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_deficiencies_deficiency_type ON project.test_deficiencies USING btree (deficiency_type);
-
-
---
--- Name: ix_test_deficiencies_first_seen_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_deficiencies_first_seen_at ON project.test_deficiencies USING btree (first_seen_at);
-
-
---
--- Name: ix_test_deficiencies_severity; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_deficiencies_severity ON project.test_deficiencies USING btree (severity);
-
-
---
--- Name: ix_test_deficiencies_status; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_deficiencies_status ON project.test_deficiencies USING btree (status);
-
-
---
--- Name: ix_test_deficiencies_test_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_deficiencies_test_run_id ON project.test_deficiencies USING btree (test_run_id);
-
-
---
--- Name: ix_test_deficiencies_transition_execution_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_deficiencies_transition_execution_id ON project.test_deficiencies USING btree (transition_execution_id);
-
-
---
--- Name: ix_test_screenshots_captured_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_screenshots_captured_at ON project.test_screenshots USING btree (captured_at);
-
-
---
--- Name: ix_test_screenshots_deficiency_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_screenshots_deficiency_id ON project.test_screenshots USING btree (deficiency_id);
-
-
---
--- Name: ix_test_screenshots_perceptual_hash; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_screenshots_perceptual_hash ON project.test_screenshots USING btree (perceptual_hash);
-
-
---
--- Name: ix_test_screenshots_screenshot_type; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_screenshots_screenshot_type ON project.test_screenshots USING btree (screenshot_type);
-
-
---
--- Name: ix_test_screenshots_state_name; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_screenshots_state_name ON project.test_screenshots USING btree (state_name);
-
-
---
--- Name: ix_test_screenshots_test_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_screenshots_test_run_id ON project.test_screenshots USING btree (test_run_id);
-
-
---
--- Name: ix_test_screenshots_transition_execution_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_test_screenshots_transition_execution_id ON project.test_screenshots USING btree (transition_execution_id);
 
 
 --
@@ -44341,69 +43709,6 @@ CREATE INDEX ix_training_jobs_user_id ON project.training_jobs USING btree (user
 
 
 --
--- Name: ix_transition_executions_status; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_executions_status ON project.transition_executions USING btree (status);
-
-
---
--- Name: ix_transition_executions_test_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_executions_test_run_id ON project.transition_executions USING btree (test_run_id);
-
-
---
--- Name: ix_transition_executions_transition_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_executions_transition_id ON project.transition_executions USING btree (transition_id);
-
-
---
--- Name: ix_transition_reliability_is_flaky; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_reliability_is_flaky ON project.transition_reliability USING btree (is_flaky);
-
-
---
--- Name: ix_transition_reliability_last_executed_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_reliability_last_executed_at ON project.transition_reliability USING btree (last_executed_at);
-
-
---
--- Name: ix_transition_reliability_project_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_reliability_project_id ON project.transition_reliability USING btree (project_id);
-
-
---
--- Name: ix_transition_reliability_success_rate; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_reliability_success_rate ON project.transition_reliability USING btree (success_rate);
-
-
---
--- Name: ix_transition_reliability_transition_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_reliability_transition_id ON project.transition_reliability USING btree (transition_id);
-
-
---
--- Name: ix_transition_reliability_workflow_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_transition_reliability_workflow_id ON project.transition_reliability USING btree (workflow_id);
-
-
---
 -- Name: ix_tree_events_run_event_type; Type: INDEX; Schema: project; Owner: -
 --
 
@@ -44485,146 +43790,6 @@ CREATE INDEX ix_variable_history_variable_id ON project.variable_history USING b
 --
 
 CREATE INDEX ix_variable_history_workflow_run_id ON project.variable_history USING btree (workflow_run_id);
-
-
---
--- Name: ix_video_capture_sessions_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_video_capture_sessions_id ON project.video_capture_sessions USING btree (id);
-
-
---
--- Name: ix_video_capture_sessions_project_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_video_capture_sessions_project_id ON project.video_capture_sessions USING btree (project_id);
-
-
---
--- Name: ix_video_capture_sessions_session_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE UNIQUE INDEX ix_video_capture_sessions_session_id ON project.video_capture_sessions USING btree (session_id);
-
-
---
--- Name: ix_video_capture_sessions_snapshot_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_video_capture_sessions_snapshot_run_id ON project.video_capture_sessions USING btree (snapshot_run_id);
-
-
---
--- Name: ix_video_capture_sessions_started_at; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_video_capture_sessions_started_at ON project.video_capture_sessions USING btree (started_at);
-
-
---
--- Name: ix_video_capture_sessions_workflow_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_video_capture_sessions_workflow_id ON project.video_capture_sessions USING btree (workflow_id);
-
-
---
--- Name: ix_visual_baselines_approved_by_user_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_baselines_approved_by_user_id ON project.visual_baselines USING btree (approved_by_user_id);
-
-
---
--- Name: ix_visual_baselines_is_active; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_baselines_is_active ON project.visual_baselines USING btree (is_active);
-
-
---
--- Name: ix_visual_baselines_perceptual_hash; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_baselines_perceptual_hash ON project.visual_baselines USING btree (perceptual_hash);
-
-
---
--- Name: ix_visual_baselines_project_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_baselines_project_id ON project.visual_baselines USING btree (project_id);
-
-
---
--- Name: ix_visual_baselines_state_name; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_baselines_state_name ON project.visual_baselines USING btree (state_name);
-
-
---
--- Name: ix_visual_baselines_workflow_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_baselines_workflow_id ON project.visual_baselines USING btree (workflow_id);
-
-
---
--- Name: ix_visual_comparison_results_baseline_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_baseline_id ON project.visual_comparison_results USING btree (baseline_id);
-
-
---
--- Name: ix_visual_comparison_results_deficiency_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_deficiency_id ON project.visual_comparison_results USING btree (deficiency_id);
-
-
---
--- Name: ix_visual_comparison_results_reviewed_by_user_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_reviewed_by_user_id ON project.visual_comparison_results USING btree (reviewed_by_user_id);
-
-
---
--- Name: ix_visual_comparison_results_screenshot_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_screenshot_id ON project.visual_comparison_results USING btree (screenshot_id);
-
-
---
--- Name: ix_visual_comparison_results_state_name; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_state_name ON project.visual_comparison_results USING btree (state_name);
-
-
---
--- Name: ix_visual_comparison_results_status; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_status ON project.visual_comparison_results USING btree (status);
-
-
---
--- Name: ix_visual_comparison_results_test_run_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_test_run_id ON project.visual_comparison_results USING btree (test_run_id);
-
-
---
--- Name: ix_visual_comparison_results_transition_execution_id; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_visual_comparison_results_transition_execution_id ON project.visual_comparison_results USING btree (transition_execution_id);
 
 
 --
@@ -45477,6 +44642,46 @@ ALTER TABLE ONLY coord.expedited_land_requests
 
 ALTER TABLE ONLY coord.fleet_focus_targets
     ADD CONSTRAINT fk_fleet_focus_targets_focus FOREIGN KEY (focus_id) REFERENCES coord.fleet_focus(id) ON DELETE CASCADE;
+
+
+--
+-- Name: improvement_candidates fk_improvement_candidates_initiative; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_candidates
+    ADD CONSTRAINT fk_improvement_candidates_initiative FOREIGN KEY (tenant_id, initiative_id) REFERENCES coord.improvement_initiatives(tenant_id, initiative_id);
+
+
+--
+-- Name: improvement_candidates fk_improvement_candidates_last_run; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_candidates
+    ADD CONSTRAINT fk_improvement_candidates_last_run FOREIGN KEY (tenant_id, last_run_id) REFERENCES coord.improvement_runs(tenant_id, run_id);
+
+
+--
+-- Name: improvement_candidates fk_improvement_candidates_origin_run; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_candidates
+    ADD CONSTRAINT fk_improvement_candidates_origin_run FOREIGN KEY (tenant_id, origin_run_id) REFERENCES coord.improvement_runs(tenant_id, run_id);
+
+
+--
+-- Name: improvement_verdicts fk_improvement_verdicts_run; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_verdicts
+    ADD CONSTRAINT fk_improvement_verdicts_run FOREIGN KEY (tenant_id, run_id) REFERENCES coord.improvement_runs(tenant_id, run_id);
+
+
+--
+-- Name: improvement_verdicts fk_improvement_verdicts_subject; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.improvement_verdicts
+    ADD CONSTRAINT fk_improvement_verdicts_subject FOREIGN KEY (tenant_id, subject_id) REFERENCES coord.improvement_subjects(tenant_id, subject_id);
 
 
 --
@@ -46488,22 +45693,6 @@ ALTER TABLE ONLY project.action_executions
 
 
 --
--- Name: action_frames action_frames_snapshot_action_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.action_frames
-    ADD CONSTRAINT action_frames_snapshot_action_id_fkey FOREIGN KEY (snapshot_action_id) REFERENCES project.snapshot_actions(id) ON DELETE CASCADE;
-
-
---
--- Name: action_frames action_frames_video_capture_session_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.action_frames
-    ADD CONSTRAINT action_frames_video_capture_session_id_fkey FOREIGN KEY (video_capture_session_id) REFERENCES project.video_capture_sessions(id) ON DELETE CASCADE;
-
-
---
 -- Name: activity_logs activity_logs_project_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -46813,22 +46002,6 @@ ALTER TABLE ONLY project.contradiction_resolutions
 
 ALTER TABLE ONLY project.contradiction_resolutions
     ADD CONSTRAINT contradiction_resolutions_winner_id_fkey FOREIGN KEY (winner_id) REFERENCES project.observations(id);
-
-
---
--- Name: coverage_snapshots coverage_snapshots_project_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.coverage_snapshots
-    ADD CONSTRAINT coverage_snapshots_project_id_fkey FOREIGN KEY (project_id) REFERENCES project.projects(id) ON DELETE CASCADE;
-
-
---
--- Name: coverage_snapshots coverage_snapshots_test_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.coverage_snapshots
-    ADD CONSTRAINT coverage_snapshots_test_run_id_fkey FOREIGN KEY (test_run_id) REFERENCES project.software_test_runs(id) ON DELETE CASCADE;
 
 
 --
@@ -47224,14 +46397,6 @@ ALTER TABLE ONLY project.ui_bridge_exploration_sessions
 
 
 --
--- Name: historical_results fk_historical_results_test_run_id; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.historical_results
-    ADD CONSTRAINT fk_historical_results_test_run_id FOREIGN KEY (test_run_id) REFERENCES project.software_test_runs(id) ON DELETE CASCADE;
-
-
---
 -- Name: recording_interactions fk_recording_interactions_transition_id; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -47304,14 +46469,6 @@ ALTER TABLE ONLY project.flow_versions
 
 
 --
--- Name: frame_index frame_index_video_capture_session_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.frame_index
-    ADD CONSTRAINT frame_index_video_capture_session_id_fkey FOREIGN KEY (video_capture_session_id) REFERENCES project.video_capture_sessions(id) ON DELETE CASCADE;
-
-
---
 -- Name: generation_pipeline_events generation_pipeline_events_task_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -47333,46 +46490,6 @@ ALTER TABLE ONLY project.generation_pipeline_events
 
 ALTER TABLE ONLY project.gui_action_type_configs
     ADD CONSTRAINT gui_action_type_configs_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE;
-
-
---
--- Name: historical_results historical_results_project_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.historical_results
-    ADD CONSTRAINT historical_results_project_id_fkey FOREIGN KEY (project_id) REFERENCES project.projects(id) ON DELETE SET NULL;
-
-
---
--- Name: historical_results historical_results_snapshot_action_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.historical_results
-    ADD CONSTRAINT historical_results_snapshot_action_id_fkey FOREIGN KEY (snapshot_action_id) REFERENCES project.snapshot_actions(id) ON DELETE CASCADE;
-
-
---
--- Name: historical_results historical_results_snapshot_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.historical_results
-    ADD CONSTRAINT historical_results_snapshot_run_id_fkey FOREIGN KEY (snapshot_run_id) REFERENCES project.snapshot_runs(id) ON DELETE CASCADE;
-
-
---
--- Name: historical_results historical_results_video_capture_session_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.historical_results
-    ADD CONSTRAINT historical_results_video_capture_session_id_fkey FOREIGN KEY (video_capture_session_id) REFERENCES project.video_capture_sessions(id) ON DELETE SET NULL;
-
-
---
--- Name: input_events input_events_video_capture_session_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.input_events
-    ADD CONSTRAINT input_events_video_capture_session_id_fkey FOREIGN KEY (video_capture_session_id) REFERENCES project.video_capture_sessions(id) ON DELETE CASCADE;
 
 
 --
@@ -47645,14 +46762,6 @@ ALTER TABLE ONLY project.package_ratings
 
 ALTER TABLE ONLY project.package_versions
     ADD CONSTRAINT package_versions_package_id_fkey FOREIGN KEY (package_id) REFERENCES project.code_packages(id) ON DELETE CASCADE;
-
-
---
--- Name: path_discoveries path_discoveries_test_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.path_discoveries
-    ADD CONSTRAINT path_discoveries_test_run_id_fkey FOREIGN KEY (test_run_id) REFERENCES project.software_test_runs(id) ON DELETE CASCADE;
 
 
 --
@@ -48192,22 +47301,6 @@ ALTER TABLE ONLY project.snapshot_runs
 
 
 --
--- Name: software_test_runs software_test_runs_project_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.software_test_runs
-    ADD CONSTRAINT software_test_runs_project_id_fkey FOREIGN KEY (project_id) REFERENCES project.projects(id) ON DELETE CASCADE;
-
-
---
--- Name: software_test_runs software_test_runs_runner_connection_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.software_test_runs
-    ADD CONSTRAINT software_test_runs_runner_connection_id_fkey FOREIGN KEY (runner_connection_id) REFERENCES coord.device_connections(id) ON DELETE SET NULL;
-
-
---
 -- Name: state_machine_states state_machine_states_config_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -48480,30 +47573,6 @@ ALTER TABLE ONLY project.test_associations
 
 
 --
--- Name: test_deficiencies test_deficiencies_assigned_to_user_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_deficiencies
-    ADD CONSTRAINT test_deficiencies_assigned_to_user_id_fkey FOREIGN KEY (assigned_to_user_id) REFERENCES auth.users(id) ON DELETE SET NULL;
-
-
---
--- Name: test_deficiencies test_deficiencies_test_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_deficiencies
-    ADD CONSTRAINT test_deficiencies_test_run_id_fkey FOREIGN KEY (test_run_id) REFERENCES project.software_test_runs(id) ON DELETE CASCADE;
-
-
---
--- Name: test_deficiencies test_deficiencies_transition_execution_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_deficiencies
-    ADD CONSTRAINT test_deficiencies_transition_execution_id_fkey FOREIGN KEY (transition_execution_id) REFERENCES project.transition_executions(id) ON DELETE SET NULL;
-
-
---
 -- Name: test_results test_results_task_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -48517,30 +47586,6 @@ ALTER TABLE ONLY project.test_results
 
 ALTER TABLE ONLY project.test_results
     ADD CONSTRAINT test_results_test_id_fkey FOREIGN KEY (test_id) REFERENCES project.verification_tests(id) ON DELETE CASCADE;
-
-
---
--- Name: test_screenshots test_screenshots_deficiency_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_screenshots
-    ADD CONSTRAINT test_screenshots_deficiency_id_fkey FOREIGN KEY (deficiency_id) REFERENCES project.test_deficiencies(id) ON DELETE CASCADE;
-
-
---
--- Name: test_screenshots test_screenshots_test_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_screenshots
-    ADD CONSTRAINT test_screenshots_test_run_id_fkey FOREIGN KEY (test_run_id) REFERENCES project.software_test_runs(id) ON DELETE CASCADE;
-
-
---
--- Name: test_screenshots test_screenshots_transition_execution_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.test_screenshots
-    ADD CONSTRAINT test_screenshots_transition_execution_id_fkey FOREIGN KEY (transition_execution_id) REFERENCES project.transition_executions(id) ON DELETE CASCADE;
 
 
 --
@@ -48608,22 +47653,6 @@ ALTER TABLE ONLY project.training_datasets
 
 
 --
--- Name: transition_executions transition_executions_test_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.transition_executions
-    ADD CONSTRAINT transition_executions_test_run_id_fkey FOREIGN KEY (test_run_id) REFERENCES project.software_test_runs(id) ON DELETE CASCADE;
-
-
---
--- Name: transition_reliability transition_reliability_project_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.transition_reliability
-    ADD CONSTRAINT transition_reliability_project_id_fkey FOREIGN KEY (project_id) REFERENCES project.projects(id) ON DELETE CASCADE;
-
-
---
 -- Name: ui_bridge_events ui_bridge_events_caused_by_fk; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -48685,110 +47714,6 @@ ALTER TABLE ONLY project.vga_runs
 
 ALTER TABLE ONLY project.vga_shadow_samples
     ADD CONSTRAINT vga_shadow_samples_state_machine_id_fkey FOREIGN KEY (state_machine_id) REFERENCES project.vga_state_machines(id) ON DELETE CASCADE;
-
-
---
--- Name: video_capture_sessions video_capture_sessions_created_by_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.video_capture_sessions
-    ADD CONSTRAINT video_capture_sessions_created_by_fkey FOREIGN KEY (created_by) REFERENCES auth.users(id) ON DELETE SET NULL;
-
-
---
--- Name: video_capture_sessions video_capture_sessions_project_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.video_capture_sessions
-    ADD CONSTRAINT video_capture_sessions_project_id_fkey FOREIGN KEY (project_id) REFERENCES project.projects(id) ON DELETE SET NULL;
-
-
---
--- Name: video_capture_sessions video_capture_sessions_snapshot_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.video_capture_sessions
-    ADD CONSTRAINT video_capture_sessions_snapshot_run_id_fkey FOREIGN KEY (snapshot_run_id) REFERENCES project.snapshot_runs(id) ON DELETE SET NULL;
-
-
---
--- Name: visual_baselines visual_baselines_approved_by_user_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_baselines
-    ADD CONSTRAINT visual_baselines_approved_by_user_id_fkey FOREIGN KEY (approved_by_user_id) REFERENCES auth.users(id) ON DELETE SET NULL;
-
-
---
--- Name: visual_baselines visual_baselines_project_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_baselines
-    ADD CONSTRAINT visual_baselines_project_id_fkey FOREIGN KEY (project_id) REFERENCES project.projects(id) ON DELETE CASCADE;
-
-
---
--- Name: visual_baselines visual_baselines_source_screenshot_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_baselines
-    ADD CONSTRAINT visual_baselines_source_screenshot_id_fkey FOREIGN KEY (source_screenshot_id) REFERENCES project.test_screenshots(id) ON DELETE SET NULL;
-
-
---
--- Name: visual_baselines visual_baselines_source_test_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_baselines
-    ADD CONSTRAINT visual_baselines_source_test_run_id_fkey FOREIGN KEY (source_test_run_id) REFERENCES project.software_test_runs(id) ON DELETE SET NULL;
-
-
---
--- Name: visual_comparison_results visual_comparison_results_baseline_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_comparison_results
-    ADD CONSTRAINT visual_comparison_results_baseline_id_fkey FOREIGN KEY (baseline_id) REFERENCES project.visual_baselines(id) ON DELETE SET NULL;
-
-
---
--- Name: visual_comparison_results visual_comparison_results_deficiency_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_comparison_results
-    ADD CONSTRAINT visual_comparison_results_deficiency_id_fkey FOREIGN KEY (deficiency_id) REFERENCES project.test_deficiencies(id) ON DELETE SET NULL;
-
-
---
--- Name: visual_comparison_results visual_comparison_results_reviewed_by_user_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_comparison_results
-    ADD CONSTRAINT visual_comparison_results_reviewed_by_user_id_fkey FOREIGN KEY (reviewed_by_user_id) REFERENCES auth.users(id) ON DELETE SET NULL;
-
-
---
--- Name: visual_comparison_results visual_comparison_results_screenshot_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_comparison_results
-    ADD CONSTRAINT visual_comparison_results_screenshot_id_fkey FOREIGN KEY (screenshot_id) REFERENCES project.test_screenshots(id) ON DELETE CASCADE;
-
-
---
--- Name: visual_comparison_results visual_comparison_results_test_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_comparison_results
-    ADD CONSTRAINT visual_comparison_results_test_run_id_fkey FOREIGN KEY (test_run_id) REFERENCES project.software_test_runs(id) ON DELETE CASCADE;
-
-
---
--- Name: visual_comparison_results visual_comparison_results_transition_execution_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
---
-
-ALTER TABLE ONLY project.visual_comparison_results
-    ADD CONSTRAINT visual_comparison_results_transition_execution_id_fkey FOREIGN KEY (transition_execution_id) REFERENCES project.transition_executions(id) ON DELETE SET NULL;
 
 
 --
