@@ -278,7 +278,7 @@ pub struct SessionLifecycleInfo {
     /// The WORK-axis finished marker (`/finish-session`), Unix millis; `None`
     /// = not marked finished. Orthogonal to `state`: an `open` session can be
     /// finished and a `closed` one usually is not. The Session Manager's
-    /// `Finished` activity and `is:finished` / `is:closable` read it from here
+    /// `Finished` activity and `is:finished` read it from here
     /// (plan
     /// `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`,
     /// Phases 1 and 4).

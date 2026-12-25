@@ -3743,7 +3743,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // Phase 4: the Session Manager's query facts — one batched info
             // listing (the Tauri twin of `GET /control/sessions/info`), the
             // transcript full-text search behind `text:`, and coord's PR CI
-            // state behind `is:closable`.
+            // state for the hover card.
             commands::session_info_list::session_info_list,
             commands::transcript_search::transcript_search,
             commands::pr_ci_state::coord_pr_ci_states,

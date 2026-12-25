@@ -50,12 +50,12 @@ pub struct FleetSessionsArgs {
     pub device_id: Option<String>,
     /// Restrict to one `coord.sessions.state`.
     pub state: Option<String>,
-    /// Restrict to one WORK-axis `session_status` (`?session_status=`, plan
-    /// `2026-09-30-close-remote-sessions-from-the-local-runner` Phase 4) —
-    /// the "Close all finished" read. Applied by coord in SQL and part of the
-    /// cursor's scope fingerprint there. An older coord ignores the parameter
-    /// and serves an unfiltered page, so the caller re-checks every row's
-    /// `sessionStatus` rather than trusting the filter.
+    /// Restrict to one WORK-axis `session_status` (`?session_status=`), for the
+    /// callers of the UI Bridge's invoke door; the window asks for
+    /// [`Self::left_open`]. Applied by coord in SQL and part of the cursor's
+    /// scope fingerprint there. An older coord ignores the parameter and serves
+    /// an unfiltered page, so the caller re-checks every row's `sessionStatus`
+    /// rather than trusting the filter.
     pub session_status: Option<String>,
     /// Include sessions that have closed. Defaults to false — a picker offering
     /// an attach wants live sessions.
@@ -680,8 +680,7 @@ mod tests {
         );
     }
 
-    /// The work-axis filter reaches coord, trimmed. Without it "Close all
-    /// finished" would be a client filter over whatever page coord served.
+    /// The work-axis filter reaches coord, trimmed.
     #[test]
     fn a_session_status_filter_is_sent_trimmed() {
         let url = build_fleet_url(

@@ -186,7 +186,7 @@ pub mod path_settings; // get/save settings.paths (plans/prompts/workspace/dev-l
 pub mod performance_metrics; // Performance metrics dashboard
 pub mod performance_settings; // Operator-tunable performance caps (many-sessions plan Phase 8)
 pub mod playwright_settings;
-pub mod pr_ci_state; // `coord_pr_ci_states`: batched PR CI state from coord's PR twin for the Session Manager's is:closable (plan 2026-10-13-…-operator-search Phase 4)
+pub mod pr_ci_state; // `coord_pr_ci_states`: batched PR CI state from coord's PR twin for the Session Manager's hover card (plan 2026-10-13-…-operator-search Phase 4)
 pub mod project_logs;
 pub mod project_preview; // Projects dashboard §7.1 — the per-project Preview webview window
 pub mod rag;
