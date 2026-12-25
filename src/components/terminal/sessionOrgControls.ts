@@ -85,7 +85,11 @@ export const SESSION_ORG_CONTROLS = {
   bulkResults: control("bulk-results", "read"),
   recentlyClosed: control("recently-closed", "read"),
   recentlyClosedResume: control("recently-closed.resume", "write"),
-  // Finished sessions that are still open: the panel's line and the list it opens
+  // Finished sessions that are still open: the line above the terminals, the
+  // panel's own line, and the list that both of them open
+  pileLine: control("pile-line", "read"),
+  pileLineShow: control("pile-line.show", "read"),
+  pileLinePutAway: control("pile-line.put-away", "write"),
   finishedOpen: control("finished-open", "read"),
   finishedOpenShow: control("finished-open.show", "read"),
   finishedOpenList: control("finished-open.list", "read"),

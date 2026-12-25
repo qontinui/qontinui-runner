@@ -136,6 +136,8 @@ import { CoordWarningBanner } from "./CoordWarningBanner";
 import { SessionCountBanner } from "./SessionCountBanner";
 import { closingList } from "./closing/closingStore";
 import { FinishedOpenDialog } from "./closing/FinishedOpenDialog";
+import { otherComputers } from "./closing/otherComputers";
+import { PileLine } from "./closing/PileLine";
 import { useReadWhileSeen } from "./closing/readStore";
 import { loadPerfCaps } from "@/lib/perfCaps";
 import { ProjectFolderChip } from "./ProjectFolderChip";
@@ -147,7 +149,7 @@ import { memberOf } from "./useSessionOrg";
 const logger = createLogger("TerminalPage");
 
 /** What this page reads again and again while somebody can see it. */
-const READ_WHILE_SEEN = [closingList];
+const READ_WHILE_SEEN = [closingList, otherComputers];
 
 /**
  * `paramSchema`s hoisted so the REGISTRATION and its guarded HANDLER read the
@@ -1760,6 +1762,10 @@ function TerminalPageInner({
             reads the threshold from the caps store itself, so this page does
             not subscribe to it. */}
           <SessionCountBanner openPaneCount={tabs.length} />
+          <PileLine
+            onShowHere={() => setShowFinishedOpen(true)}
+            onFailed={(message) => workflowGen.setNotification({ message, type: "error" })}
+          />
 
           {uiState.showTimeline && zoneLayout.isMultiZone && (
             <ZoneTimeline
