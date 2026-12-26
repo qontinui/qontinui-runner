@@ -49,6 +49,7 @@ import {
   RESUME_IN_FLIGHT_GRACE_MS,
 } from "./resumeGate";
 import type { SessionOpenArgs } from "./sessionRecordArgs";
+import { captureZoneSessions } from "./zoneProfileStorage";
 
 const HOME = "/home/u/.claude";
 
@@ -77,15 +78,20 @@ const target = {
   provider: "claude",
 };
 
-/** Answer the runner's session records; `null` = the read fails. */
+/** Answer the runner's session records; `null` = they cannot be read. */
 function serveRecords(
   records: readonly { claudeSessionId: string; provider: string }[] | null,
 ): void {
-  vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-    if (cmd !== "terminal_session_list_history") return {};
-    return records === null
-      ? { success: false, message: "store unavailable" }
-      : { success: true, data: { sessions: records } };
+  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd !== "terminal_session_recorded_providers") return {};
+    const { ids } = args as { ids: string[] };
+    return Object.fromEntries(
+      ids.map((id) => {
+        if (records === null) return [id, { state: "unreadable" }];
+        const provider = records.find((r) => r.claudeSessionId === id)?.provider;
+        return [id, provider ? { state: "recorded", provider } : { state: "no_record" }];
+      }),
+    );
   });
 }
 
@@ -116,7 +122,8 @@ describe("resumeInNewTab", () => {
     try {
       for (const [provider, records, want] of [
         ["codex", null, "codex"],
-        ["unknown", null, "unknown"],
+        ["unknown", [], "unknown"],
+        ["unknown", [{ claudeSessionId: target.claudeSessionId, provider: "codex" }], "codex"],
         [undefined, [{ claudeSessionId: target.claudeSessionId, provider: "codex" }], "codex"],
         [undefined, [{ claudeSessionId: "other", provider: "codex" }], LEGACY_SESSION_PROVIDER],
       ] as const) {
@@ -136,12 +143,14 @@ describe("resumeInNewTab", () => {
   it("opens no tab when a row's provider is missing and the runner's records cannot be read", async () => {
     serveRecords(null);
     try {
-      const unread = { ...target, provider: undefined };
-      const want = { kind: "failed", failure: "provider-unknown", tabId: null };
-      const { d, createTerminal } = deps();
-      await expect(resumeInNewTab(d, unread)).resolves.toEqual(want);
-      await expect(forkInNewTab(d, unread, "fork")).resolves.toEqual(want);
-      expect(createTerminal).not.toHaveBeenCalled();
+      for (const provider of [undefined, "unknown"]) {
+        const unread = { ...target, provider };
+        const want = { kind: "failed", failure: "provider-unknown", tabId: null };
+        const { d, createTerminal } = deps();
+        await expect(resumeInNewTab(d, unread)).resolves.toEqual(want);
+        await expect(forkInNewTab(d, unread, "fork")).resolves.toEqual(want);
+        expect(createTerminal).not.toHaveBeenCalled();
+      }
     } finally {
       vi.mocked(invoke).mockImplementation(async () => ({}));
     }
@@ -405,6 +414,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
         {
           terminalRefs: new Map(),
           updateTab,
+          currentTab: () => ({}),
           verify,
           defaultConfigHome: async () => HOME,
           notify: vi.fn(),
@@ -436,6 +446,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
     const profileDeps = {
       terminalRefs: new Map(),
       updateTab,
+      currentTab: () => ({}),
       verify,
       defaultConfigHome: async () => HOME,
       notify: vi.fn(),
@@ -481,6 +492,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
             {
               terminalRefs: new Map(),
               updateTab,
+              currentTab: () => ({}),
               verify,
               defaultConfigHome: async () => HOME,
               notify: vi.fn(),
@@ -504,6 +516,43 @@ describe("the default account's explicit path stays out of tabs and profiles", (
     }
   });
 
+  it.each([
+    ["was closed", undefined],
+    ["now holds another session", { claudeSessionId: "someone-else" }],
+  ])("leaves a tab alone that %s while the resume was being prepared", async (_, now) => {
+    const updateTab = vi.fn();
+    const verify = vi.fn(async () => "verified" as const);
+    const invokeFn = vi.fn(async () => ({}));
+    let tab: { claudeSessionId?: string } | undefined = {};
+    for (const provider of ["claude", null]) {
+      tab = {};
+      const attempt = resumeProfileSession(
+        {
+          terminalRefs: new Map(),
+          updateTab,
+          currentTab: () => tab,
+          verify,
+          // The tab changes under the last read, after the resume started.
+          defaultConfigHome: async () => {
+            tab = now;
+            return HOME;
+          },
+          notify: vi.fn(),
+          invokeFn,
+        },
+        { tabId: "tab-9", claudeSessionId: "abc-123", configDir: HOME, provider, recordOpen },
+      );
+      await expect(attempt).resolves.toEqual({
+        kind: "failed",
+        failure: "tab-changed",
+        tabId: null,
+      });
+    }
+    expect(updateTab).not.toHaveBeenCalled();
+    expect(invokeFn).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
   it("marks the session restore-pending BEFORE the resume is typed, so a failed verification is not closed while the tab sits in Retry", async () => {
     const order: string[] = [];
     const invokeFn = vi.fn(async (cmd: string) => {
@@ -519,6 +568,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
         {
           terminalRefs: new Map(),
           updateTab: vi.fn(),
+          currentTab: () => ({}),
           verify,
           defaultConfigHome: async () => HOME,
           notify: vi.fn(),
@@ -558,6 +608,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
         {
           terminalRefs: new Map(),
           updateTab: vi.fn(),
+          currentTab: () => ({}),
           verify,
           defaultConfigHome: async () => HOME,
           notify,
@@ -693,6 +744,7 @@ describe("a zone session saved without a provider", () => {
             {
               terminalRefs: new Map(),
               updateTab,
+              currentTab: () => ({}),
               verify,
               defaultConfigHome: async () => HOME,
               notify: vi.fn(),
@@ -742,8 +794,9 @@ describe("a zone session saved without a provider", () => {
   });
 
   it.each([
-    ["answers failure", async () => ({ success: false, message: "x" })],
-    ["answers a shape it cannot read", async () => ({ success: true, data: {} })],
+    ["cannot read the record", async () => ({ sid: { state: "unreadable" } })],
+    ["does not answer for the id", async () => ({})],
+    ["answers nothing", async () => null],
     [
       "rejects",
       async () => {
@@ -758,13 +811,19 @@ describe("a zone session saved without a provider", () => {
       const { attempts, updateTab, verify } = await restore([{ claudeSessionId: "sid" }]);
       expect(verify).not.toHaveBeenCalled();
       expect(attempts).toEqual([{ kind: "failed", failure: "provider-unknown", tabId: "tab-9" }]);
-      expect(updateTab).toHaveBeenLastCalledWith("tab-9", {
-        isReconnecting: false,
-        resumeFailed: true,
-      });
-      for (const [, updates] of updateTab.mock.calls) {
-        expect(updates.sessionProvider).toBeUndefined();
-      }
+      expect(updateTab.mock.calls).toEqual([
+        [
+          "tab-9",
+          {
+            claudeSessionId: "sid",
+            claudeConfigDir: undefined,
+            claudeRecordConfigDir: undefined,
+            sessionProvider: undefined,
+            isReconnecting: false,
+            resumeFailed: true,
+          },
+        ],
+      ]);
       warn.mockRestore();
     },
   );
@@ -772,17 +831,38 @@ describe("a zone session saved without a provider", () => {
   it("reads the records once for a whole batch, and not at all when every item names its CLI", async () => {
     serveRecords([]);
     const reads = () =>
-      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "terminal_session_list_history")
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "terminal_session_recorded_providers")
         .length;
     const before = reads();
     await restore([batchItem("a"), batchItem("b")]);
     expect(reads()).toBe(before);
     await restore([{ claudeSessionId: "c" }, { claudeSessionId: "d" }]);
     expect(reads()).toBe(before + 1);
-    // Shells included: an unconfirmed Codex row has no Claude transcript.
-    expect(invoke).toHaveBeenCalledWith("terminal_session_list_history", {
-      opts: { includeShells: true },
+    expect(invoke).toHaveBeenCalledWith("terminal_session_recorded_providers", {
+      ids: ["c", "d"],
     });
+  });
+
+  it("a lookup that failed is not saved as an answer: after a save and a reload the runner's record still decides", async () => {
+    serveRecords(null);
+    const { updateTab } = await restore([{ claudeSessionId: "sid" }]);
+    const parked = { id: "tab-9", ...updateTab.mock.calls[0][1] };
+
+    const saved = JSON.parse(JSON.stringify(captureZoneSessions({ 0: "tab-9" }, [parked])));
+    expect(saved).toMatchObject([{ claudeSessionId: "sid", provider: "unknown" }]);
+
+    clearResumesInFlight();
+    serveRecords([{ claudeSessionId: "sid", provider: "claude" }]);
+    const reloaded = await restore(saved);
+    expect(reloaded.attempts).toEqual([{ kind: "verified", tabId: "tab-9" }]);
+    expect(reloaded.verify).toHaveBeenCalledWith(expect.objectContaining({ provider: "claude" }));
+
+    // No record at all: what was saved is all there is, and it names no CLI.
+    clearResumesInFlight();
+    serveRecords([]);
+    const unrecorded = await restore(saved);
+    expect(unrecorded.attempts).toMatchObject([{ failure: "terminal-only" }]);
+    expect(unrecorded.verify).not.toHaveBeenCalled();
   });
 });
 

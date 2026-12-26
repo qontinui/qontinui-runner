@@ -36,7 +36,7 @@ import {
   typeResumeAndVerify,
   type TypeAndVerifyOptions,
 } from "./resumeVerification";
-import { resolveSavedProvider } from "./savedSessionProvider";
+import { resolveSavedProvider, resolveSavedProviders } from "./savedSessionProvider";
 import {
   buildSessionOpenArgs,
   noteRecordedZone,
@@ -74,6 +74,7 @@ export type ResumeFailure =
   | "invalid-session-id"
   | "needs-account"
   | "provider-unknown"
+  | "tab-changed"
   | "terminal-only"
   | "already-running"
   | "liveness-unknown"
@@ -96,6 +97,8 @@ export function describeResumeFailure(failure: ResumeFailure): string {
       return "account unknown — its account directory cannot be typed safely (not shell-safe, or possibly the unreadable default account)";
     case "provider-unknown":
       return "could not read which CLI it belongs to — nothing was typed, try again";
+    case "tab-changed":
+      return "its tab was closed or now holds another session — nothing was typed";
     case "terminal-only":
       return "the runner does not bring this CLI's conversations back on its own — only its terminal";
     case "already-running":
@@ -466,8 +469,8 @@ export type ProfileResumeSkip = "in-flight" | "skip-alive" | "skip-unknown";
  * `resumeOne` is started, not awaited, and the claim stays held until it
  * settles plus the grace.
  *
- * Each item's provider is settled FIRST (`resolveSavedProvider`, one shared
- * records read, none when every item names its own), so that lookup never sits
+ * Each item's provider is settled FIRST (`resolveSavedProviders`, one records
+ * read for the batch, none when every item names its own), so it never sits
  * between the liveness read and the typing. `resumeOne` is handed the answer;
  * `null` means it could not be read.
  */
@@ -481,9 +484,7 @@ export async function resumeProfileBatch<T extends { claudeSessionId: string; pr
 ): Promise<void> {
   let liveIds: Promise<ReadonlySet<string> | null> | undefined;
   const readOnce = () => (liveIds ??= deps.readLiveIds());
-  const providers = await Promise.all(
-    items.map((item) => resolveSavedProvider(item.provider, item.claudeSessionId)),
-  );
+  const providers = await resolveSavedProviders(items);
   for (const [i, item] of items.entries()) {
     const result = await runClaimedRestoreResume(
       item.claudeSessionId,
@@ -501,6 +502,8 @@ export async function resumeProfileBatch<T extends { claudeSessionId: string; pr
 export interface ResumeProfileSessionDeps {
   terminalRefs: TerminalRefsMap;
   updateTab: ResumeInNewTabDeps["updateTab"];
+  /** The tab as it is NOW, not as the caller captured it; `undefined` once it is closed. */
+  currentTab: (tabId: string) => { claudeSessionId?: string } | undefined;
   /**
    * Surfaces an operator-facing notice — the page's notification, the same
    * one a Previous Sessions resume reports through (`pastSessionResumeTarget` / `resumeClick`).
@@ -537,6 +540,10 @@ export interface ResumeProfileSessionDeps {
  * the zone its terminal and says so through the same note a boot restore shows.
  * A provider that could not be read (`null`) types nothing either: the tab is
  * parked in its Retry, which asks again, and is stamped with no provider.
+ *
+ * The caller chose the tab before several reads, so it is looked up again once
+ * they are done (`tab-changed`): a tab closed or bound to another session in
+ * the meantime is not stamped, and its session is neither marked nor typed.
  */
 export async function resumeProfileSession(
   deps: ResumeProfileSessionDeps,
@@ -554,6 +561,12 @@ export async function resumeProfileSession(
   // Profiles that did not load say nothing about the provider: that case falls
   // through to `runVerifiedResume`, which types nothing and leaves a Retry.
   await loadCliProfiles();
+  const dirs = await resumeAccountDirs(args.configDir, deps.defaultConfigHome);
+  // Nothing is awaited between this check and the stamp below.
+  const tab = deps.currentTab(tabId);
+  if (!tab || (tab.claudeSessionId && tab.claudeSessionId !== claudeSessionId)) {
+    return { kind: "failed", failure: "tab-changed", tabId: null };
+  }
   if (
     provider !== null &&
     cliProfilesLoaded() &&
@@ -562,7 +575,6 @@ export async function resumeProfileSession(
     deps.updateTab(tabId, { restoreTerminalOnly: true });
     return { kind: "failed", failure: "terminal-only", tabId };
   }
-  const dirs = await resumeAccountDirs(args.configDir, deps.defaultConfigHome);
   if (dirs === null) {
     const refused: ResumeAttempt = { kind: "failed", failure: "needs-account", tabId: null };
     await call("terminal_session_mark_awaiting_account", { claudeSessionId }).catch(
@@ -584,6 +596,7 @@ export async function resumeProfileSession(
     claudeConfigDir: dirs.typedDir,
     claudeRecordConfigDir: dirs.recordDir,
     sessionProvider: provider ?? undefined,
+    ...(provider === null && { isReconnecting: false, resumeFailed: true }),
   });
   // `boot: false`: an operator-initiated resume, not a boot restore — the
   // backend sets only the pending marker (never the boot-restore census
@@ -593,7 +606,6 @@ export async function resumeProfileSession(
       console.warn(`[TerminalSession] mark restore-pending failed for ${claudeSessionId}:`, err),
   );
   if (provider === null) {
-    deps.updateTab(tabId, { isReconnecting: false, resumeFailed: true });
     return { kind: "failed", failure: "provider-unknown", tabId };
   }
   const outcome = await (deps.verify ?? runVerifiedResume)({

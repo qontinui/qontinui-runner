@@ -134,7 +134,13 @@ interface CaptureParams {
    * synchronously (NOT via the debounced localStorage snapshot). Optional
    * `configDir` is the Claude config dir captured from the transcript.
    */
-  onSessionIdBound?: (tabId: string, claudeSessionId: string, configDir?: string) => void;
+  onSessionIdBound?: (
+    tabId: string,
+    claudeSessionId: string,
+    configDir: string | undefined,
+    /** The CLI the id belongs to, as stamped on the tab. */
+    provider: string,
+  ) => void;
 }
 
 interface UseTabSessionIdCaptureResult {
@@ -334,7 +340,12 @@ export function useTabSessionIdCapture({
             // Record the OPEN in the durable backend session registry the
             // instant the id is known. Zone-agnostic here — the consumer
             // resolves the zone and fires the synchronous record.
-            onSessionIdBoundRef.current?.(tabId, data.session_id, data.config_dir);
+            onSessionIdBoundRef.current?.(
+              tabId,
+              data.session_id,
+              data.config_dir,
+              TRANSCRIPT_SCAN_PROVIDER,
+            );
             handle.cancelled = true;
             inFlight.current.delete(tabId);
             return;

@@ -921,13 +921,11 @@ function TerminalPageInner({
    * restore hint, the live session is unaffected.
    */
   const recordSessionOpen = useCallback(
-    // Default origin "reconciled": the only caller that omits it is the
-    // transcript-capture hook, whose id IS a freshest-mtime backstop guess.
     (
       tabId: string,
       claudeSessionId: string,
-      configDir?: string,
-      origin: SessionOrigin = "reconciled",
+      configDir: string | undefined,
+      origin: SessionOrigin,
       provider?: string,
     ) => {
       const args = buildSessionOpenArgs({
@@ -977,7 +975,9 @@ function TerminalPageInner({
   const { startCapture: startSessionIdCapture } = useTabSessionIdCapture({
     updateTab,
     tabs,
-    onSessionIdBound: recordSessionOpen,
+    // The captured id IS a freshest-mtime backstop guess, hence "reconciled".
+    onSessionIdBound: (tabId, claudeSessionId, configDir, provider) =>
+      recordSessionOpen(tabId, claudeSessionId, configDir, "reconciled", provider),
   });
 
   // Backend-binder tab stamp: when the continuous reconcile binder identifies
