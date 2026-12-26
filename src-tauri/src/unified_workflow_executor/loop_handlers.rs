@@ -1492,6 +1492,9 @@ impl LoopController {
                             parsed: None,
                             input_tokens: None,
                             output_tokens: None,
+                            cache_creation_tokens: None,
+                            cache_read_tokens: None,
+                            reported_cost_usd: None,
                             tools_used: Vec::new(),
                             tools_rejected: Vec::new(),
                         },
@@ -2283,6 +2286,11 @@ impl LoopController {
             .unwrap_or(false);
         let unfixable_reason = outcome.parsed().and_then(|p| p.unfixable_reason.clone());
 
+        let cost_stop = match outcome {
+            AgenticOutcome::BudgetExceeded { reason } => Some(reason.clone()),
+            _ => None,
+        };
+
         let stopped_before_pause = self.is_task_stopped(&config.execution_id);
 
         // ---- Pre-pause decision (just to short-circuit on stop/unfixable) ---
@@ -2295,6 +2303,7 @@ impl LoopController {
             unfixable_reason: unfixable_reason.clone(),
             stopped_before_pause,
             stopped_after_pause: false, // not yet observed
+            cost_stop: cost_stop.clone(),
         };
         match decide_post_agentic_signals(&pre_pause_snap) {
             PostAgenticSignalsDecision::Unfixable { reason } => {
@@ -2321,6 +2330,21 @@ impl LoopController {
                     reason: CompletionReason::Stopped,
                 };
             }
+            PostAgenticSignalsDecision::CostLimitReached { reason } => {
+                warn!(
+                    "Agentic phase stopped for cost on iteration {} - exiting loop: {}",
+                    ctx.iteration, reason
+                );
+                let cost_msg = format!("\n=== STOPPED FOR COST ===\n{}\n", reason);
+                let _ = self
+                    .app_state
+                    .pg_db
+                    .append_task_output_ex(&config.execution_id, &cost_msg, false, false)
+                    .await;
+                return LoopState::Complete {
+                    reason: CompletionReason::CostLimitReached { reason },
+                };
+            }
             PostAgenticSignalsDecision::ProceedToApproval => { /* fall through */ }
         }
 
@@ -2333,6 +2357,7 @@ impl LoopController {
             unfixable_reason,
             stopped_before_pause: false, // already passed earlier check
             stopped_after_pause: self.is_task_stopped(&config.execution_id),
+            cost_stop,
         };
         match decide_post_agentic_signals(&post_pause_snap) {
             PostAgenticSignalsDecision::Stopped => {
@@ -2341,6 +2366,10 @@ impl LoopController {
                     reason: CompletionReason::Stopped,
                 }
             }
+            PostAgenticSignalsDecision::CostLimitReached { reason } => LoopState::Complete {
+                // Handled before the pause; the input has not changed since.
+                reason: CompletionReason::CostLimitReached { reason },
+            },
             PostAgenticSignalsDecision::Unfixable { .. } => {
                 // Cannot occur — unfixable inputs are unchanged from pre-pause
                 // and we already proved they didn't fire. Defensive arm only.

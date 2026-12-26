@@ -7016,6 +7016,14 @@ const COORD_MCP_DELIBERATE_EXCLUSIONS: &[&str] = &[
 /// door (`security-and-autonomy` content trigger 6 — the denial names an
 /// alternative path, deliberately).
 const COORD_MCP_DELIBERATE_EXCLUSION_DOORS: &[(&str, &str)] = &[
+    // The door the `coord_create_pr` note on `COORD_MCP_DELIBERATE_EXCLUSIONS`
+    // names. The route comes first because the CLI is not deliverable on every
+    // runner (`pr_door_without_personal_login`).
+    (
+        "coord_create_pr",
+        "POST /vcs/pull-requests on this runner's loopback API with your session's coord-mcp \
+         proxy nonce, or `qontinui-pr create`, which calls it",
+    ),
     (
         "coord_request_expedited_land",
         "POST /pr-merge/repos/:repo/pulls/:number/agent/expedite on coord with a device JWT and \
@@ -20166,6 +20174,7 @@ mod coord_mcp_body_gate_tests {
         assert_eq!(d.in_allowlist_on_trunk, None);
         assert!(d.trunk_sha.is_none());
         assert!(d.remedy.starts_with("none"), "{}", d.remedy);
+        assert!(d.remedy.contains("POST /vcs/pull-requests"), "{}", d.remedy);
         // The prefix family counts as deliberate too.
         let d = super::coord_mcp_refusal_cause("coord_onboarding_doctor", None);
         assert_eq!(d.cause, super::CoordMcpRefusalCause::Deliberate);
@@ -20199,7 +20208,7 @@ mod coord_mcp_body_gate_tests {
             "coord_expedited_land_status"
         ));
         // A deliberate exclusion with no sanctioned door keeps the generic text.
-        let d = super::coord_mcp_refusal_cause("coord_create_pr", None);
+        let d = super::coord_mcp_refusal_cause("coord_push_to_branch", None);
         assert!(d.remedy.contains("/mcp directly"), "{}", d.remedy);
         // Every door row names a tool that IS deliberately excluded.
         for (tool, _) in super::COORD_MCP_DELIBERATE_EXCLUSION_DOORS {

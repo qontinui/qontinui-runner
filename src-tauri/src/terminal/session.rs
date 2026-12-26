@@ -1623,13 +1623,14 @@ pub(crate) trait WaiterEffects: Send {
     /// Tier 2 (plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
     /// Phase 6, D11): the pane ended because its PTY HOLDER was lost. Hand
     /// the session it hosted back for a `--resume` relaunch
-    /// ([`crate::terminal::holder_relaunch::on_holder_lost`]).
+    /// ([`crate::terminal::holder_relaunch::on_holder_lost`]). Called while the
+    /// pane still reads alive; the returned decision starts once it does not.
     fn relaunch_after_holder_loss(
         &self,
         terminal_id: &str,
         reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
         loss: crate::terminal::pane_io::HolderLoss,
-    );
+    ) -> Option<crate::terminal::holder_relaunch::StartDecision>;
 }
 
 /// Production [`WaiterEffects`].
@@ -1677,9 +1678,9 @@ impl WaiterEffects for TauriWaiterEffects {
         terminal_id: &str,
         reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
         loss: crate::terminal::pane_io::HolderLoss,
-    ) {
-        // Fire-and-forget; gated inside on no live process still hosting it.
-        crate::terminal::holder_relaunch::on_holder_lost(&self.app, terminal_id, reported, loss);
+    ) -> Option<crate::terminal::holder_relaunch::StartDecision> {
+        // Gated inside on no live process still hosting it.
+        crate::terminal::holder_relaunch::on_holder_lost(&self.app, terminal_id, reported, loss)
     }
 }
 
@@ -1772,6 +1773,18 @@ impl Waiter {
         if let Ok(mut ec) = self.exit_code.lock() {
             *ec = code;
         }
+        // A lost holder's pane is held BEFORE `is_alive` clears, and its
+        // decision starts after: see `holder_relaunch::on_holder_lost`. A pane
+        // the runner itself closed has nothing to relaunch.
+        let start_relaunch = if intent == CloseIntent::RunnerKill {
+            None
+        } else {
+            crate::terminal::holder_relaunch::after_pane_exit(
+                self.io.as_ref(),
+                &self.session_start_report,
+                |loss, reported| effects.relaunch_after_holder_loss(&self.id, reported, loss),
+            )
+        };
         self.alive.store(false, Ordering::SeqCst);
         // A runner-initiated close recorded its intent before its kill — in
         // which case the exit code is the KILL's, not the agent's (see
@@ -1791,11 +1804,9 @@ impl Waiter {
         // runner detached. Hand the session it hosted back for a `--resume`
         // relaunch, gated on no live process still hosting it (or tell the
         // operator why not).
-        crate::terminal::holder_relaunch::after_pane_exit(
-            self.io.as_ref(),
-            &self.session_start_report,
-            |loss, reported| effects.relaunch_after_holder_loss(&self.id, reported, loss),
-        );
+        if let Some(start) = start_relaunch {
+            start();
+        }
 
         // The exit is a failure SIGNAL for the AI session this pane hosted
         // (plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 7).
@@ -8216,7 +8227,9 @@ pub(crate) mod tests {
     /// sleep. Measures the per-request cost for a busy box's worth of panes,
     /// before (the debounced read Phase 1 first shipped: every pane
     /// concurrently through a 600 ms debounce) and after (one tracked snapshot
-    /// per pane).
+    /// per pane). One pass also counts any time a loaded host deschedules it, so
+    /// the bound is on the fastest of several passes; a sleep in the observation
+    /// slows every pass.
     #[tokio::test]
     async fn wind_down_grid_observation_adds_no_debounce_latency() {
         const PANES: usize = 32;
@@ -8244,21 +8257,37 @@ pub(crate) mod tests {
         .await;
         let before_elapsed = before_started.elapsed();
 
-        let after_started = Instant::now();
-        let after: Vec<_> = sessions.iter().map(|s| s.observe_grid_idle()).collect();
-        let after_elapsed = after_started.elapsed();
+        const BOUND: Duration = Duration::from_millis(50);
+        let passes_started = Instant::now();
+        let mut passes = 0;
+        let mut after_elapsed = Duration::MAX;
+        while passes < 20
+            && after_elapsed >= BOUND
+            && (passes == 0 || passes_started.elapsed() < Duration::from_secs(5))
+        {
+            // Every pass is a first observation, so a sleep taken only on a
+            // first observation cannot hide behind a later pass.
+            for s in &sessions {
+                *s.grid_idle_tracker.lock().unwrap() =
+                    qontinui_runner_lib::wind_down::GridIdleTracker::new();
+            }
+            let pass_started = Instant::now();
+            let after: Vec<_> = sessions.iter().map(|s| s.observe_grid_idle()).collect();
+            after_elapsed = after_elapsed.min(pass_started.elapsed());
+            passes += 1;
+            assert!(after
+                .iter()
+                .all(|g| matches!(g, qontinui_runner_lib::wind_down::GridIdle::Idle { .. })));
+        }
 
         eprintln!(
-            "wind-down grid observation for {PANES} panes (200x50): before {before_elapsed:?} (600 ms debounce), after {after_elapsed:?} (single tracked snapshot)"
+            "wind-down grid observation for {PANES} panes (200x50): before {before_elapsed:?} (600 ms debounce), after {after_elapsed:?} (single tracked snapshot, fastest of {passes})"
         );
         assert!(before.iter().all(|&idle| idle));
-        assert!(after
-            .iter()
-            .all(|g| matches!(g, qontinui_runner_lib::wind_down::GridIdle::Idle { .. })));
         assert!(before_elapsed >= Duration::from_millis(600));
         assert!(
-            after_elapsed < Duration::from_millis(50),
-            "observation took {after_elapsed:?}"
+            after_elapsed < BOUND,
+            "the fastest of {passes} observation passes took {after_elapsed:?}"
         );
     }
 
@@ -11890,6 +11919,10 @@ pub(crate) mod tests {
         pub(crate) take_detach: bool,
         /// The holder is gone by the end of the release.
         pub(crate) vanish_on_release: bool,
+        /// The holder was lost under the pane.
+        pub(crate) lost: bool,
+        /// Runs inside `kill`, before the pane settles.
+        pub(crate) on_kill: Option<Box<dyn Fn() + Send + Sync>>,
         pub(crate) kills: std::sync::atomic::AtomicUsize,
         pub(crate) releases: std::sync::atomic::AtomicUsize,
         settled: (Mutex<Option<i32>>, std::sync::Condvar),
@@ -11907,6 +11940,8 @@ pub(crate) mod tests {
                 holder,
                 take_detach: true,
                 vanish_on_release: false,
+                lost: false,
+                on_kill: None,
                 kills: Default::default(),
                 releases: Default::default(),
                 settled: (Mutex::new(None), std::sync::Condvar::new()),
@@ -11946,6 +11981,9 @@ pub(crate) mod tests {
         }
         fn kill(&self, _budget: Duration) -> Result<(), String> {
             self.kills.fetch_add(1, Ordering::SeqCst);
+            if let Some(on_kill) = &self.on_kill {
+                on_kill();
+            }
             self.settle(1);
             Ok(())
         }
@@ -11957,6 +11995,10 @@ pub(crate) mod tests {
         }
         fn credential_scrub(&self) -> crate::terminal::pane_io::CredentialScrub {
             crate::terminal::pane_io::CredentialScrub::NoChildEnv
+        }
+        fn holder_loss(&self) -> Option<crate::terminal::pane_io::HolderLoss> {
+            self.lost
+                .then_some(crate::terminal::pane_io::HolderLoss::Ended)
         }
         fn holder_handoff(&self) -> Option<crate::terminal::pane_io::HolderHandoff> {
             if !self.holder
@@ -12011,8 +12053,9 @@ pub(crate) mod tests {
             _terminal_id: &str,
             _reported: Option<crate::terminal::session_start_sideband::SessionStartReport>,
             _loss: crate::terminal::pane_io::HolderLoss,
-        ) {
+        ) -> Option<crate::terminal::holder_relaunch::StartDecision> {
             self.calls.lock().unwrap().push("holder_relaunch");
+            None
         }
     }
 
@@ -12326,6 +12369,66 @@ pub(crate) mod tests {
                     intent == CloseIntent::RunnerKill
                 );
             }
+        }
+    }
+
+    /// A lost holder's pane is held while it still reads alive, so no
+    /// `terminal_list` sees it dead and unheld (a restore would close it), and
+    /// its decision starts only once it reads dead. One the runner closed is
+    /// not held at all.
+    #[test]
+    fn a_lost_pane_is_held_before_it_reads_dead_and_decided_after() {
+        type Seen = Arc<Mutex<Vec<(&'static str, bool)>>>;
+        struct Order {
+            alive: Arc<AtomicBool>,
+            seen: Seen,
+        }
+        impl WaiterEffects for Order {
+            fn emit_exit(&self, _: &str, _: Option<i32>) {}
+            fn settle_review_notes(&self, _: &str) {}
+            fn push_mobile_exited(&self, _: &str, _: &str, _: Option<i32>) {}
+            fn close_pop_out_if_empty(&self, _: &str, _: Option<i32>) {}
+            fn relaunch_after_holder_loss(
+                &self,
+                _: &str,
+                _: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+                _: crate::terminal::pane_io::HolderLoss,
+            ) -> Option<crate::terminal::holder_relaunch::StartDecision> {
+                let note = |step, alive: &AtomicBool, seen: &Seen| {
+                    seen.lock()
+                        .unwrap()
+                        .push((step, alive.load(Ordering::SeqCst)))
+                };
+                note("held", &self.alive, &self.seen);
+                let (alive, seen) = (self.alive.clone(), self.seen.clone());
+                Some(Box::new(move || note("decided", &alive, &seen)))
+            }
+            fn report_failure(
+                &self,
+                _: &str,
+                _: bool,
+                _: &crate::session::failure_recovery::PtyExit<'_>,
+            ) {
+            }
+        }
+
+        for (intent, expected) in [
+            (CloseIntent::None, vec![("held", true), ("decided", false)]),
+            (CloseIntent::RunnerKill, vec![]),
+        ] {
+            let mut io = FakeHolderIo::holder();
+            io.lost = true;
+            let (session, _closes) = handoff_fixture(Arc::new(io), "lost");
+            intent.store(&session.close_intent);
+            let seen = Seen::default();
+            let effects = Order {
+                alive: session.is_alive.clone(),
+                seen: seen.clone(),
+            };
+
+            session.settle_waiter_for_test(Err("holder gone".into()), &effects);
+
+            assert_eq!(*seen.lock().unwrap(), expected, "intent {intent:?}");
         }
     }
 

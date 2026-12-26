@@ -904,13 +904,20 @@ pub fn terminal_holder_states(
 /// and could permanently mis-bind them (the transcript-poll capture stops once
 /// a tab carries any id). Only confirmed rows are real, correctly-identified
 /// sessions worth lighting up session-scoped UI for.
+///
+/// `heldRelaunchesByTerminal` names the terminals, dead or about to read dead,
+/// that the lost-holder relaunch path owns ([`crate::terminal::holder_relaunch::held_panes`]). A
+/// restore closes a page's dead panes, and closing one of these would cancel
+/// its relaunch or drop its not-relaunched banner.
 #[tauri::command]
 pub fn terminal_list(
     app: tauri::AppHandle,
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
 ) -> Result<CommandResponse, String> {
     // The shared join: each terminal with its spawn name and its CONFIRMED
-    // open record. With no store managed, no terminal has a session id.
+    // open record. With no store managed, no terminal has a session id. Read
+    // BEFORE the holds below: a lost pane with a session to relaunch is held
+    // before it reads dead, so this order never answers it as dead and unheld.
     let store = app.try_state::<Arc<SessionLifecycleStore>>();
     let joined = crate::terminal::layout::join_terminals(
         terminal_manager.list(),
@@ -944,6 +951,17 @@ pub fn terminal_list(
         })
         .collect();
 
+    let held_relaunches_by_terminal: std::collections::HashMap<String, _> =
+        crate::terminal::holder_relaunch::held_panes(|session_id| {
+            store
+                .as_ref()
+                .and_then(|s| s.get(session_id))
+                .map(|rec| rec.terminal_id)
+        })
+        .into_iter()
+        .map(|p| (p.terminal_id.clone(), p))
+        .collect();
+
     let terminals: Vec<&crate::terminal::types::TerminalInfo> =
         joined.iter().map(|j| &j.info).collect();
     Ok(CommandResponse {
@@ -953,6 +971,7 @@ pub fn terminal_list(
             "terminals": terminals,
             "sessionIdsByTerminal": serde_json::Value::Object(session_ids_by_terminal),
             "spawnNamesByTerminal": serde_json::Value::Object(spawn_names_by_terminal),
+            "heldRelaunchesByTerminal": held_relaunches_by_terminal,
         })),
     })
 }

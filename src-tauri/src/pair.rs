@@ -3032,7 +3032,7 @@ mod cli_web_base_tests {
 /// Replace URL userinfo (`scheme://user:pass@host`) with `scheme://***@host`
 /// wherever a URL appears in `text`, so a base carrying credentials is never
 /// echoed into an error message.
-fn redact_url_userinfo(text: &str) -> String {
+pub fn redact_url_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {

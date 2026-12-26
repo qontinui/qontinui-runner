@@ -849,6 +849,8 @@ impl LoopController {
         // before a resume is known only by the latch
         // (`self.stages_checked_nothing`, seeded by `run_inner`).
         let mut first_checked_nothing: Option<(usize, LoopResult)> = None;
+        // Why the run stopped for cost, if it did: later stages never ran.
+        let mut cost_stop: Option<String> = None;
         let mut last_loop_result: Option<LoopResult> = None;
         let mut total_stage_failures: u32 = 0;
         let mut total_iterations_across_stages: u32 = 0;
@@ -1557,8 +1559,16 @@ impl LoopController {
                     }
 
                     // If budget was exceeded, stop the run gracefully
-                    if matches!(&outcome, AgenticOutcome::BudgetExceeded { .. }) {
+                    if let AgenticOutcome::BudgetExceeded { reason } = &outcome {
                         warn!("Stopping run due to budget exceeded");
+                        cost_stop = Some(format!("Stage {}: {}", stage_num, reason));
+                        // No verification loop ran, so without this the run
+                        // would have no result: a plain error alert, criteria
+                        // left pending, and a learning record of 0 iterations.
+                        last_loop_result = Some(LoopResult::stopped_for_cost(
+                            agentic_iteration,
+                            reason.clone(),
+                        ));
                         break;
                     }
 
@@ -1730,11 +1740,19 @@ impl LoopController {
                         .or_else(|| stage.provider.clone())
                         .or_else(|| config.provider_override.clone());
 
+                    // A cost stop still saves its artifacts, but pays for no
+                    // further AI prompt.
+                    let completion_prompt_steps = if loop_result.cost_stop_reason.is_some() {
+                        &[][..]
+                    } else {
+                        &stage.completion_prompt_steps[..]
+                    };
+
                     let (completion_ok, completion_results) = self
                         .completion_executor
                         .run_completion(
                             &stage.completion_automation_steps,
-                            &stage.completion_prompt_steps,
+                            completion_prompt_steps,
                             &config.execution_id,
                             &format!(
                                 "{} > Stage {}: {}",
@@ -1820,7 +1838,19 @@ impl LoopController {
                     total_stage_failures += 1;
                 }
 
+                cost_stop = loop_result
+                    .cost_stop_reason
+                    .as_ref()
+                    .map(|reason| format!("Stage {}: {}", stage_num, reason));
                 last_loop_result = Some(loop_result);
+
+                // The budget is per run, so every later stage would only pay for
+                // a session to be stopped again. The agentic-first path above
+                // ends the run the same way.
+                if cost_stop.is_some() {
+                    warn!("Stopping run: stage {} stopped for cost", stage_num);
+                    break;
+                }
             }
 
             // Mark stage as complete, carrying the live accumulator: this row
@@ -1835,7 +1865,11 @@ impl LoopController {
         }
 
         // ─── Workflow-level Completion ───
-        let overall_passed = workflow_passed(any_stage_passed, self.stages_checked_nothing);
+        let overall_passed = workflow_passed(
+            any_stage_passed,
+            self.stages_checked_nothing,
+            cost_stop.is_some(),
+        );
         let total_iterations = last_loop_result
             .as_ref()
             .map(|r| r.iterations_run)
@@ -2015,6 +2049,8 @@ impl LoopController {
                     Some((stage, lr)) => format!("Stage {}: {}", stage, lr.summary()),
                     None => "A stage before this resume checked nothing (no required verification step ran), or its record could not be read, so the workflow is not verified".to_string(),
                 }
+            } else if let Some(reason) = &cost_stop {
+                format!("Stopped for cost. {}", reason)
             } else if let Some(ref lr) = last_loop_result {
                 if lr.max_iterations_reached {
                     format!(
@@ -2110,7 +2146,7 @@ impl LoopController {
                 self.canvas_manager
                     .lock()
                     .await
-                    .on_workflow_failed("No stages passed verification")
+                    .on_workflow_failed(&fail_reason)
                     .await;
             }
 
@@ -2317,19 +2353,22 @@ impl LoopController {
                 }
             });
 
-            // LLM-as-judge and RAG judge (fire-and-forget via PG)
-            crate::orchestrator::learning_recorder::spawn_llm_judge_if_eligible(
-                self.app_state.pg_db.clone(),
-                judge_task_run_id.clone(),
-                judge_iterations,
-                judge_verification_passed,
-                judge_was_stopped,
-            );
+            // LLM-as-judge and RAG judge (fire-and-forget via PG). Both call an
+            // LLM, so a run stopped for cost skips them.
+            if cost_stop.is_none() {
+                crate::orchestrator::learning_recorder::spawn_llm_judge_if_eligible(
+                    self.app_state.pg_db.clone(),
+                    judge_task_run_id.clone(),
+                    judge_iterations,
+                    judge_verification_passed,
+                    judge_was_stopped,
+                );
 
-            crate::orchestrator::learning_recorder::spawn_rag_judge_if_eligible(
-                self.app_state.pg_db.clone(),
-                judge_task_run_id,
-            );
+                crate::orchestrator::learning_recorder::spawn_rag_judge_if_eligible(
+                    self.app_state.pg_db.clone(),
+                    judge_task_run_id,
+                );
+            }
 
             // ── Online Learning: non-blocking post-run update ──
             {
@@ -3224,6 +3263,9 @@ impl LoopController {
                 parsed: None,
                 input_tokens: None,
                 output_tokens: None,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reported_cost_usd: None,
                 tools_used: Vec::new(),
                 tools_rejected: Vec::new(),
             }
@@ -3625,8 +3667,15 @@ enum StageEntry {
 /// any-fold. That half is outside the absence class and is left alone (plan
 /// 2026-11-06-a-product-workflow-verification-with-nothing-to-check-never-reports-passed,
 /// Phase 1).
-fn workflow_passed(any_stage_passed: bool, any_stage_checked_nothing: bool) -> bool {
-    any_stage_passed && !any_stage_checked_nothing
+///
+/// A cost stop also keeps the run from reporting passed: it ends the stage loop
+/// with stages that never ran.
+fn workflow_passed(
+    any_stage_passed: bool,
+    any_stage_checked_nothing: bool,
+    cost_stopped: bool,
+) -> bool {
+    any_stage_passed && !any_stage_checked_nothing && !cost_stopped
 }
 
 /// The accumulated `any_stage_passed` of the stages this resume point skips.
@@ -4080,15 +4129,17 @@ mod workflow_verdict_tests {
     /// even beside a stage that passed: stage outcomes fold unknown > passed.
     #[test]
     fn a_stage_that_checked_nothing_keeps_the_workflow_from_passing() {
-        assert!(!workflow_passed(true, true));
-        assert!(!workflow_passed(false, true));
+        assert!(!workflow_passed(true, true, false));
+        assert!(!workflow_passed(false, true, false));
     }
 
     /// Without such a stage the verdict is the any-fold, unchanged: one passing
     /// stage passes the workflow, and no passing stage does not.
     #[test]
     fn without_a_stage_that_checked_nothing_the_any_fold_stands() {
-        assert!(workflow_passed(true, false));
-        assert!(!workflow_passed(false, false));
+        assert!(workflow_passed(true, false, false));
+        // A cost stop leaves later stages unrun, so an earlier pass is not enough.
+        assert!(!workflow_passed(true, false, true));
+        assert!(!workflow_passed(false, false, false));
     }
 }
