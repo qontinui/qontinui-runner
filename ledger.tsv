@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-2
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-26T00:12:46Z	open	1						35482f1bffc38160317b6e91631c0b62d7b3be3e	base=main
+2026-12-26T00:19:06Z	acquire	1	2026-12-25-cli-shaped-manifest-sites-remaining-after-the-profile-manifest					35482f1bffc38160317b6e91631c0b62d7b3be3e	session=e4707e2f-8eea-4165-81f6-147643949bcd worktree=/data/qontinui/agent-worktrees/01a2afb0-78d5-7d22-a6f1-1700cc0bdb05/qontinui-runner
