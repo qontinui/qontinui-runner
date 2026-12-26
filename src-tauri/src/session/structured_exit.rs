@@ -94,6 +94,9 @@ pub struct ExitObservation {
     /// The caller that started the session recovers it itself
     /// (`ClaudeSession::mark_recovery_owned_by_caller`).
     pub recovery_owned_by_caller: bool,
+    /// The operator asked to interrupt the last turn, even if the interrupt
+    /// never reached the CLI.
+    pub interrupt_requested: bool,
     /// The classifier recognises `stderr`, or a typed failure frame came just
     /// before the exit (`failure_recovery::structured_exit_is_named`).
     pub failure_is_named: bool,
@@ -104,12 +107,14 @@ pub struct ExitObservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartCause {
     /// A failure with a name of its own (a quota, a rate limit): the turn it
-    /// stopped is tried again.
-    NamedFailure,
+    /// stopped is tried again, unless the operator had stopped it first.
+    NamedFailure { turn_interrupted: bool },
     /// The process died for no stated reason. Only a turn that was running is
     /// continued.
     Crash { turn_in_progress: bool },
 }
+
+const MAY_BE_RUNNING: &str = "its process may still be running";
 
 /// What to report for one exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +131,18 @@ pub enum ExitDecision {
     /// Not a failure, and why.
     Nothing(&'static str),
     Report(ExitReport),
+}
+
+/// The first question every restart asks: `refusal` is the exit's own
+/// ([`ExitReport::refusal`]), `otherwise` whether anything else speaks against it.
+pub fn restart_allowed(
+    refusal: Option<&'static str>,
+    otherwise: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match refusal {
+        Some(why) => Err(why.to_string()),
+        None => otherwise(),
+    }
 }
 
 /// The decision table of the plan's Design decision 2, first matching row wins.
@@ -148,12 +165,19 @@ pub fn decide(seen: &ExitObservation) -> ExitDecision {
         return Nothing("a stop was requested");
     }
 
-    // Row 3: a failure with a name keeps its own policy.
+    let interrupting = either(&[SessionState::Interrupting]);
+    let turn_in_progress = seen.state_before_close == SessionState::Processing;
+
+    // Row 3: a failure with a name keeps its own policy. It still never
+    // restarts beside a process that may be alive (two would share one
+    // conversation), nor runs a turn the operator stopped.
     if seen.failure_is_named {
         return Report(ExitReport {
             signal: FailureSignal::Stderr(seen.stderr.clone()),
-            cause: RestartCause::NamedFailure,
-            refusal: None,
+            cause: RestartCause::NamedFailure {
+                turn_interrupted: interrupting || seen.interrupt_requested,
+            },
+            refusal: (seen.child == ChildExit::WaitFailed).then_some(MAY_BE_RUNNING),
         });
     }
 
@@ -163,7 +187,7 @@ pub fn decide(seen: &ExitObservation) -> ExitDecision {
     }
     let (code, signal) = match seen.child {
         ChildExit::Exited { code, signal } => (code, signal),
-        ChildExit::WaitFailed => return Nothing("its process may still be running"),
+        ChildExit::WaitFailed => return Nothing(MAY_BE_RUNNING),
     };
     if code == Some(0) {
         return Nothing("the process exited normally");
@@ -173,8 +197,9 @@ pub fn decide(seen: &ExitObservation) -> ExitDecision {
         return Nothing("the runner had asked the process to exit");
     }
 
-    // Rows 8 to 11: a crash.
-    let refusal = if either(&[SessionState::Interrupting]) {
+    // Rows 8 to 11: a crash. A turn whose interrupt could not be sent, because
+    // the CLI had just died, was stopped all the same.
+    let refusal = if interrupting || (seen.interrupt_requested && turn_in_progress) {
         Some("its turn had just been interrupted")
     } else if seen.pid_tracking == PidTracking::Unreadable {
         Some("whether it was stopped on purpose could not be read")
@@ -185,9 +210,7 @@ pub fn decide(seen: &ExitObservation) -> ExitDecision {
     };
     Report(ExitReport {
         signal: FailureSignal::Exit { code, signal },
-        cause: RestartCause::Crash {
-            turn_in_progress: seen.state_before_close == SessionState::Processing,
-        },
+        cause: RestartCause::Crash { turn_in_progress },
         refusal,
     })
 }
@@ -226,13 +249,13 @@ mod tests {
             stdin_open: true,
             pid_tracking: PidTracking::Untracked,
             recovery_owned_by_caller: false,
+            interrupt_requested: false,
             failure_is_named: false,
             stderr: String::new(),
         }
     }
 
-    /// The session's restart, counted instead of carried out. `still_wanted`
-    /// answers with the exit's own refusal, as the lane's does.
+    /// The session's restart, counted instead of carried out.
     struct Counting {
         refusal: Option<&'static str>,
         rotations: Arc<Mutex<Vec<bool>>>,
@@ -240,7 +263,7 @@ mod tests {
 
     impl StructuredRestart for Counting {
         fn still_wanted(&self) -> Result<(), String> {
-            self.refusal.map_or(Ok(()), |why| Err(why.to_string()))
+            restart_allowed(self.refusal, || Ok(()))
         }
         fn restart(&self, rotate: bool) -> Result<(), String> {
             self.rotations.lock().unwrap().push(rotate);
@@ -378,6 +401,19 @@ mod tests {
             };
             assert_recorded_only(key, seen, "interrupted");
         }
+        // The interrupt was asked for but never reached the CLI.
+        let unsent = ExitObservation {
+            interrupt_requested: true,
+            ..mid_turn_crash()
+        };
+        assert_recorded_only("se-interrupt-unsent", unsent, "interrupted");
+        // Its turn had ended, so there is nothing to revive.
+        let idle = ExitObservation {
+            interrupt_requested: true,
+            state_before_close: SessionState::Ready,
+            ..mid_turn_crash()
+        };
+        assert_eq!(judge("se-interrupt-earlier", idle).1, [false]);
     }
 
     /// Row 9, for both kinds of caller: the conductor's workers have no pid
@@ -485,7 +521,8 @@ mod tests {
         assert_eq!(failure.expect("recorded").kind, FailureKind::QuotaExhausted);
         assert_eq!(restarts, [true], "on another account, as before");
 
-        // Rows 7, 8 and 9 speak only for a crash with no name.
+        // Rows 7 and 9 speak only for a crash with no name; row 8 keeps the
+        // recovery and only sends no turn.
         for (key, seen) in [
             (
                 "se-quota-stdin",
@@ -511,6 +548,59 @@ mod tests {
         ] {
             assert_eq!(judge(key, seen).1, [true], "{key}");
         }
+
+        for (interrupted, seen) in [
+            (false, quota()),
+            (
+                true,
+                ExitObservation {
+                    state_at_exit: SessionState::Interrupting,
+                    ..quota()
+                },
+            ),
+            (
+                true,
+                ExitObservation {
+                    state_before_close: SessionState::Interrupting,
+                    ..quota()
+                },
+            ),
+            (
+                true,
+                ExitObservation {
+                    interrupt_requested: true,
+                    ..quota()
+                },
+            ),
+        ] {
+            let named = ExitObservation {
+                failure_is_named: true,
+                ..seen
+            };
+            let ExitDecision::Report(report) = decide(&named) else {
+                panic!("a quota exit is reported");
+            };
+            assert_eq!(
+                report.cause,
+                RestartCause::NamedFailure {
+                    turn_interrupted: interrupted
+                }
+            );
+        }
+
+        // The child may be alive: recorded under its name, not restarted.
+        let (failure, restarts) = judge(
+            "se-quota-wait-failed",
+            ExitObservation {
+                child: ChildExit::WaitFailed,
+                ..quota()
+            },
+        );
+        let failure = failure.expect("recorded");
+        assert_eq!(failure.kind, FailureKind::QuotaExhausted);
+        assert_eq!(failure.recovery_policy, RecoveryPolicy::Never);
+        assert!(details(&failure).contains("may still be running"));
+        assert!(restarts.is_empty());
 
         for stopped in [
             ExitObservation {
