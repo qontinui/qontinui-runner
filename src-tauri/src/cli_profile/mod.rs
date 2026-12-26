@@ -43,8 +43,8 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use qontinui_types::cli_session::{
-    AccountIsolation, AutoApprove, CliProfile, GracefulExit, IdentitySource, RestoreTier,
-    ResumeSpec,
+    AccountIsolation, AuthMethod, AutoApprove, CliProfile, GracefulExit, IdentitySource,
+    RestoreTier, ResumeSpec,
 };
 
 /// The placeholder a [`ResumeSpec::ByIdArgv`] template carries where the
@@ -198,6 +198,22 @@ pub fn account_env_var(profile: &CliProfile) -> Option<&str> {
         AccountIsolation::EnvVar { name } => Some(name.as_str()),
         AccountIsolation::HomeDir | AccountIsolation::None | AccountIsolation::Unknown => None,
     }
+}
+
+/// The program to run for `profile` when nothing names a specific binary: its
+/// first declared stem, resolved on `PATH`. The id stands in for a profile that
+/// declares none.
+pub fn default_program(profile: &CliProfile) -> &str {
+    profile.programs.first().unwrap_or(&profile.id)
+}
+
+/// The arguments that start `profile`'s own interactive login
+/// (`claude auth login`), when it declares an [`AuthMethod::CliLogin`].
+pub fn cli_login_args(profile: &CliProfile) -> Option<&[String]> {
+    profile.auth.iter().find_map(|method| match method {
+        AuthMethod::CliLogin { args } => Some(args.as_slice()),
+        AuthMethod::ApiKeyEnv { .. } => None,
+    })
 }
 
 /// Whether `args` show the user choosing `profile`'s session themselves — any
@@ -445,6 +461,22 @@ mod tests {
         let hp = &p.handshake;
         assert!(hp.success.is_empty() && hp.failure.is_empty());
         assert!(hp.success_regex.is_empty() && hp.failure_regex.is_empty());
+    }
+
+    #[test]
+    fn default_program_and_login_come_from_the_profile() {
+        let claude = profile_for(claude::ID).unwrap();
+        assert_eq!(default_program(claude), "claude");
+        assert_eq!(cli_login_args(claude).unwrap(), ["auth", "login"]);
+        let codex = profile_for(codex::ID).unwrap();
+        assert_eq!(default_program(codex), "codex");
+        assert_eq!(cli_login_args(codex).unwrap(), ["login"]);
+
+        let mut bare = codex.clone();
+        bare.auth.clear();
+        bare.programs.clear();
+        assert_eq!(cli_login_args(&bare), None);
+        assert_eq!(default_program(&bare), "codex", "falls back to the id");
     }
 
     #[test]

@@ -14264,7 +14264,7 @@ async fn run_continuation_headless(
             // record (no PTY, no capture_hint).
             let health_pid = child.id();
             if let Some(p) = health_pid {
-                crate::session::tracking_health::register_headless_claude_pid(p);
+                crate::session::tracking_health::register_headless_agent_pid(p);
             }
             report_spawn_complete(agent_id, pid, Some("gate continuation"), None).await;
             let exit = pump_subprocess(
@@ -14275,7 +14275,7 @@ async fn run_continuation_headless(
             )
             .await;
             if let Some(p) = health_pid {
-                crate::session::tracking_health::unregister_headless_claude_pid(p);
+                crate::session::tracking_health::unregister_headless_agent_pid(p);
             }
             match exit {
                 Ok(0) => {
@@ -15301,7 +15301,7 @@ async fn run_agent_subprocess(
                 // no lifecycle record (no PTY, no capture_hint BY DESIGN).
                 let health_pid = child.id();
                 if let Some(p) = health_pid {
-                    crate::session::tracking_health::register_headless_claude_pid(p);
+                    crate::session::tracking_health::register_headless_agent_pid(p);
                 }
                 // First successful spawn = post spawn-complete with pid.
                 // The FIRST SUCCESSFUL spawn's session is the dispatch's session,
@@ -15360,7 +15360,7 @@ async fn run_agent_subprocess(
                         );
                         let _ = child.kill().await;
                         if let Some(p) = health_pid {
-                            crate::session::tracking_health::unregister_headless_claude_pid(p);
+                            crate::session::tracking_health::unregister_headless_agent_pid(p);
                         }
                         final_reason = Some(if launch_was_superseded(payload.agent_id) {
                             COORD_CLOSED_LAUNCH_REASON.to_string()
@@ -15373,7 +15373,7 @@ async fn run_agent_subprocess(
                     }
                 };
                 if let Some(p) = health_pid {
-                    crate::session::tracking_health::unregister_headless_claude_pid(p);
+                    crate::session::tracking_health::unregister_headless_agent_pid(p);
                 }
                 match exit {
                     Ok(0) => {

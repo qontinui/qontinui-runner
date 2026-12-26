@@ -15,6 +15,7 @@
 //! | `resume` | `session/provider_adapter.rs` `ClaudeAdapter::resume_command` (folded into this profile) |
 //! | `account_isolation` | `session/provider_adapter.rs` `ClaudeAdapter::account_isolation` (folded into this profile) |
 //! | `transcript` | `session_archive/discovery.rs` `PROJECTS_SUBDIR` |
+//! | `auth` | `commands/ai_settings.rs` `refresh_claude_cli_auth` (`claude auth login`) |
 //! | event capabilities | Phase 2 probes (`src-tauri/tests/fixtures/cli_protocol/claude/2.1.285/`) |
 //!
 //! | `resume_flag_aliases`, `session_choice_args` | `terminal/session.rs` `explicit_session_id_from`, `bin/qontinui_shim.rs` `user_chose_session` (Phase 5) |
@@ -32,9 +33,9 @@
 use std::sync::LazyLock;
 
 use qontinui_types::cli_session::{
-    AccountIsolation, AutoApprove, CapabilityState, CliProfile, GracefulExit, HandshakePatterns,
-    IdentitySource, InstallCommands, RestoreTier, ResumeSpec, StructuredLane, TranscriptSpec,
-    TrustDialog,
+    AccountIsolation, AuthMethod, AutoApprove, CapabilityState, CliProfile, GracefulExit,
+    HandshakePatterns, IdentitySource, InstallCommands, RestoreTier, ResumeSpec, StructuredLane,
+    TranscriptSpec, TrustDialog,
 };
 
 /// The provider id Claude sessions are recorded under — the same string as the
@@ -224,7 +225,10 @@ fn profile() -> CliProfile {
         rate_limit_event: CapabilityState::Supported,
         // Not lifted from any site yet: recorded as unknown, not guessed.
         trust_dialog: TrustDialog::Unknown,
-        auth: Vec::new(),
+        // Lifted from `commands/ai_settings.rs` `refresh_claude_cli_auth`.
+        auth: vec![AuthMethod::CliLogin {
+            args: strings(&["auth", "login"]),
+        }],
         install: InstallCommands::default(),
         restore_tier: RestoreTier::Full,
         notes: strings(&[
