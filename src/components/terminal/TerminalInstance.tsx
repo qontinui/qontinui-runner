@@ -71,6 +71,12 @@ import { declarePaneTier } from "./terminalVisibilityTiers";
 import { PaneVisibilityService, mountBootstrapPlan } from "./paneVisibilityService";
 import { setWebglSlotVisible } from "./backends/webglContextLru";
 import {
+  LIVE_TERMINAL_SCROLLBACK,
+  paneScrollbackCap,
+  terminalFinished,
+  watchTerminalFinished,
+} from "./finishedPaneScrollback";
+import {
   shellMarksSink,
   type ShellIntegrationEvent,
   type ShellMarksSink,
@@ -165,7 +171,7 @@ const TERMINAL_OPTIONS = {
   fontFamily:
     "'Cascadia Code', 'Fira Code', 'JetBrains Mono', Menlo, Monaco, 'Courier New', monospace",
   lineHeight: 1.2,
-  scrollback: 10000,
+  scrollback: LIVE_TERMINAL_SCROLLBACK,
   // VS Code parity: Alt+click moves the shell cursor to the clicked column
   // (synthesized arrow keys; `terminal.integrated.altClickMovesCursor` is ON
   // by default in VS Code), and double-click word selection uses VS Code's
@@ -204,12 +210,15 @@ const TERMINAL_OPTIONS = {
  * A dead pane never produces more output, but it stays mounted (often
  * indefinitely — see `useTerminalManager.closeTerminal`, the only path that
  * disposes the backend) so the operator can still read its result. At the live
- * `scrollback: 10000` cap each xterm buffer retains ~20MB of cell storage, and
+ * `LIVE_TERMINAL_SCROLLBACK` cap each xterm buffer retains ~20MB of cell storage, and
  * under a heavy multi-session workload these finished panes accumulate until
  * the WebView2 renderer hits its memory ceiling and crashes with
  * "Error code: out of memory". Trimming the buffer to its tail on exit releases
  * the bulk of that storage while keeping the recent output readable (the full
  * scrollback is persisted Rust-side for session restore regardless).
+ *
+ * A hidden pane whose session is finished but still running is trimmed to the
+ * same cap, reversibly: see `finishedPaneScrollback.ts`.
  */
 const DEAD_TERMINAL_SCROLLBACK = 2000;
 
@@ -411,6 +420,26 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
     // One inline notice per exit — automation that retries a write must not
     // paper the dead pane with duplicate banners.
     const refusalNoticeShownRef = useRef(false);
+
+    // The scrollback cap this pane's backend runs at, and the one place that
+    // changes it for a session that is finished but still running.
+    const scrollbackCapRef = useRef(LIVE_TERMINAL_SCROLLBACK);
+    const applyScrollbackCap = useCallback(() => {
+      const backend = backendRef.current;
+      if (!backend) return;
+      const next = paneScrollbackCap(
+        {
+          exited: exitedRef.current !== null,
+          visible: visibleRef.current,
+          finished: terminalFinished(terminalId),
+        },
+        scrollbackCapRef.current,
+        DEAD_TERMINAL_SCROLLBACK,
+      );
+      if (next === null) return;
+      scrollbackCapRef.current = next;
+      backend.setScrollback(next);
+    }, [terminalId]);
 
     /**
      * The single write path to this pane's PTY. Every caller — the imperative
@@ -976,6 +1005,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
 
         backendRef.current = backend;
+        // A fresh backend starts at the live cap, whatever this pane had.
+        scrollbackCapRef.current = LIVE_TERMINAL_SCROLLBACK;
 
         // OSC 633 shell integration. Registered BEFORE anything is written, in
         // replay mode: the mount's ring replay (and the chunks drained behind
@@ -1556,6 +1587,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // accumulator behind the WebView2 "out of memory" crash when many
           // finished sessions stay mounted. See DEAD_TERMINAL_SCROLLBACK.
           backend.setScrollback(DEAD_TERMINAL_SCROLLBACK);
+          scrollbackCapRef.current = DEAD_TERMINAL_SCROLLBACK;
           onExitRef.current?.(payload.exitCode ?? null);
         });
         if (disposed) return;
@@ -1565,6 +1597,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // mounted hidden starts neither, and resyncs from the ring when it is
         // first revealed.
         paneService.markReady();
+        applyScrollbackCap();
         // Seed the WebGL LRU with this pane's real visibility — the backend
         // claims its slot as visible (it has no visibility concept), and the
         // `visible` effect below ran before the backend existed, so a pane
@@ -1943,6 +1976,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       };
     }, [terminalId]);
 
+    // The runner says when this session's work is finished, or resumes.
+    useEffect(
+      () => watchTerminalFinished(terminalId, applyScrollbackCap),
+      [terminalId, applyScrollbackCap],
+    );
+
     /**
      * Drive the visibility tier (Phase 2 / A4). Hidden ⇒ the pane stops its
      * timers, its ResizeObserver and its xterm writes, and the page tap takes
@@ -1969,6 +2008,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       paneServiceRef.current?.setVisible(visible);
       setWebglSlotVisible(terminalId, visible);
     }, [visible, terminalId]);
+
+    // Hiding a finished pane is what lets its buffer be trimmed.
+    useEffect(() => applyScrollbackCap(), [visible, applyScrollbackCap]);
 
     return (
       // Wrapper exists so the find bar can overlay as a React-managed
