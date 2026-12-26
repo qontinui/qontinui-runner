@@ -50,6 +50,11 @@ export const SESSION_ORG_CONTROLS = {
   groupMenuUngroup: control("group-menu.ungroup", "write"),
   groupMenuCloseGroup: control("group-menu.close-group", "destructive"),
   groupMenuDelete: control("group-menu.delete", "write"),
+  // The exit from an unreadable organization file
+  orgRetry: control("org-retry", "read"),
+  orgReset: control("org-reset", "read"),
+  orgResetCancel: control("org-reset.cancel", "read"),
+  orgResetConfirm: control("org-reset.confirm", "destructive"),
   // Session context menu
   sessionMenuNewGroup: control("session-menu.new-group", "write"),
   sessionMenuAddToGroup: control("session-menu.add-to-group", "write"),
