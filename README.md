@@ -53,7 +53,7 @@ Pre-built binaries coming soon. For now, build from source (see instructions bel
 ### Prerequisites
 
 - **Python 3.10+** with qontinui and multistate installed
-- **Node.js 18+** and npm (for building from source)
+- **Node.js 20.19+ or 22.12+** and pnpm (for building from source; `corepack enable` provides the pinned version, and Node 25+ needs `npm install -g corepack` first)
 - **Rust** (for building from source)
 
 ### Quick Start
@@ -62,10 +62,10 @@ Pre-built binaries coming soon. For now, build from source (see instructions bel
 # Install dependencies
 cd multistate && poetry install && cd ..
 cd qontinui && poetry install && cd ..
-cd qontinui-runner && npm install
+cd qontinui-runner && pnpm install
 
 # Run in development mode
-npm run tauri dev
+pnpm run tauri dev
 ```
 
 ### Platform-Specific Setup
@@ -82,8 +82,8 @@ cd qontinui && poetry install && cd ..
 
 # Run the app
 cd qontinui-runner
-npm install
-npm run tauri dev
+pnpm install
+pnpm run tauri dev
 ```
 
 **Note**: WSL is headless and cannot run GUI-automation workflows. Use native Windows for those.
@@ -100,8 +100,8 @@ cd qontinui && poetry install && cd ..
 
 # Run the app
 cd qontinui-runner
-npm install
-npm run tauri dev
+pnpm install
+pnpm run tauri dev
 ```
 
 #### Linux
@@ -119,8 +119,8 @@ cd qontinui && poetry install && cd ..
 
 # Run the app
 cd qontinui-runner
-npm install
-npm run tauri dev
+pnpm install
+pnpm run tauri dev
 ```
 
 ## Usage
@@ -128,7 +128,7 @@ npm run tauri dev
 1. **Start the application**
 
    ```bash
-   npm run tauri dev
+   pnpm run tauri dev
    ```
 
 2. **Start Python Executor**
@@ -166,7 +166,7 @@ qontinui-runner/
 
 ```bash
 # Build for current platform
-npm run tauri build
+pnpm run tauri build
 
 # Output locations:
 # Windows: src-tauri/target/release/bundle/msi/
