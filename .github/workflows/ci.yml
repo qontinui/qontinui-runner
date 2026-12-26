@@ -2552,10 +2552,10 @@ jobs:
       # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
       # Phase 6. The windows Tauri build, the exe assert and the windows
       # contract smoke that runs its exe moved to `clippy-windows`, which runs
-      # in parallel with `test (windows-latest)` and restores this job's
-      # `shared-key: "test"` cache, so the build's dependencies stay warm there
-      # (measured: run 49298867727, 28.3 min, the same as here). The ubuntu
-      # leg keeps its own build (D2). Both contexts are required, so a windows
+      # in parallel with `test (windows-latest)`. Its dependencies come from
+      # that job's own cache and, while the entry still holds them, from this
+      # job's `shared-key: "test"` cache (see the two cache steps there). The
+      # ubuntu leg keeps its own build (D2). Both contexts are required, so a windows
       # Tauri build failure now reds `Clippy (windows)` instead of
       # `test (windows-latest)`; the evidence is the same.
       - name: Build Tauri app (development)
@@ -2848,8 +2848,10 @@ jobs:
     # contract smoke + ~3 min for the restore-only cache, the exe assert, the
     # PS 5.1 checks and the report = ~94.4 min; x 1.5 = 141.6, rounded up to
     # 142. The plan's stop rule wants more than 10 min over the estimate, so
-    # the pinned floor is 105. No run has had the combined shape yet:
-    # re-derive this from the first ones.
+    # the pinned floor is 105. The estimate is a few minutes high: that Tauri
+    # step still ran the sidecar build, which the 62.0 also counts. First run
+    # of the combined shape: 44.5 min, Tauri build 15.0 (run 51785262859,
+    # 2026-12-25). Re-derive this once there are enough of them.
     #
     # The older derivation, for clippy alone (it gave 60), kept so the
     # arithmetic stays checkable:
@@ -2954,8 +2956,10 @@ jobs:
           # repo 10.51 GB. GitHub evicts the least recently used entries first,
           # and every HOSTED windows run reads both of these (a
           # self-hosted one reads neither), so a larger save evicts others first. Read this entry's size
-          # after the first such main save; if it grew, make this save-if false
-          # too or record the accepted size here.
+          # after the first such main save and record the accepted size here.
+          # Do NOT turn this save off to shrink it: since Phase 6 this is the
+          # only entry whose job builds the windows Tauri dependencies, and the
+          # `test` entry restored below loses them at its next save on a new key.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # RESTORE-ONLY: the `test` job's dependency cache, for `Build Tauri app
@@ -2965,7 +2969,14 @@ jobs:
       # codegen, so without this the Tauri build would codegen the whole
       # dependency graph cold. Measured with it (run 49298867727): the build
       # compiled only the workspace, vendored and `tauri*` crates (46
-      # `Compiling` lines) in 28.3 min, as it does inside `test`. The key is
+      # `Compiling` lines) in 28.3 min, as it does inside `test`. That entry was
+      # saved while the windows `test` leg still built Tauri. The leg now builds
+      # only the test binaries, whose tokio carries the dev-dependency feature
+      # `test-util`, so tokio and the crates above it are different units: once
+      # `test` saves under a new key (a Cargo.lock or toolchain change), this
+      # restore no longer covers them and the cache above has to.
+      # published-parity.yml's windows jobs restore only the `test` entry, so
+      # their Tauri build then compiles those crates too. The key is
       # `shared-key: "test"` (rust-cache adds the OS, so this restores the
       # windows leg's entry), and it NEVER saves: `test` already saves that
       # entry from main. Hosted only, like the cache above: a self-hosted
@@ -3007,7 +3018,7 @@ jobs:
       # library was fixed for Windows PowerShell 5.1 in #1460, which landed
       # after this branch was first cut -- this rebuild picks that up.
       - name: Contract-smoke effect-probe verdict (PS 5.1)
-        # `-NoProfile -ExecutionPolicy Bypass` (here and on the two smoke steps
+        # `-NoProfile -ExecutionPolicy Bypass` (here, the summary check and the smoke
         # below). Bypass: a no-op on hosted and on Windows Server (RemoteSigned),
         # but a Windows CLIENT host's default policy (Restricted) refuses `-File`.
         # NoProfile: a self-hosted account persists between jobs, and a profile
