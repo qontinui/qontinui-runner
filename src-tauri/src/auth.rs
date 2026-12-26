@@ -7,7 +7,7 @@
 //! (via the keyring crate) proved unreliable - tokens would be stored successfully
 //! but become unreadable after ~14 minutes, causing unexpected logouts.
 
-use crate::secure_storage::SecureStorage;
+use crate::secure_storage::{CredentialSnapshot, SecureStorage};
 use anyhow::{Context, Result};
 use base64::Engine;
 use keyring::Entry;
@@ -97,25 +97,60 @@ pub(crate) struct TenantMismatch {
     pub returned: Option<Uuid>,
 }
 
-/// Refresh the device-JWT once we're within TTL/3 of expiry.
+/// `Err(`[`TenantMismatch`]`)` when `jwt` claims a tenant other than `expected`.
+/// A claimless token, or no expectation, passes.
+fn refuse_foreign_tenant(jwt: &str, expected: Option<Uuid>) -> Result<()> {
+    let returned = jwt_tenant_claim(jwt);
+    match expected {
+        Some(expected) if returned.is_some_and(|t| t != expected) => {
+            Err(TenantMismatch { expected, returned }.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `Err(`[`TenantMismatch`]`)` unless `jwt` claims exactly `tenant`.
+fn require_tenant_claim(tenant: &Uuid, jwt: &str) -> Result<()> {
+    let returned = jwt_tenant_claim(jwt);
+    if returned == Some(*tenant) {
+        return Ok(());
+    }
+    Err(TenantMismatch {
+        expected: *tenant,
+        returned,
+    }
+    .into())
+}
+
+/// Refresh the device-JWT once we're within TTL/2 of expiry.
 ///
-/// Coord mints 4-hour device-JWTs (14_400s). TTL/3 = 4_800s = 80 min.
+/// Coord mints 4-hour device-JWTs (14_400s). TTL/2 = 7_200s = 120 min.
 /// The refresher loop calls `device_jwt_needs_refresh` to decide whether
 /// to call `pair_with_auth_token` and replace the stored JWT.
+///
+/// TTL/2, not the historical TTL/3 (80 min): the refresh window is the only
+/// time a credential can be renewed, and a coord outage longer than the window
+/// expired the credential outright (plan
+/// `2026-10-09-runner-credential-expires-when-coord-is-down-across-its-only-refresh-window`
+/// — spaceship 2026-10-07 and 2026-10-09). Coord's refresh route
+/// (`tokens::post_refresh_device`) has no minimum-remaining-lifetime check and
+/// no rate limit, so refreshing earlier costs one request per two hours.
 ///
 /// This constant is sized for the DEVICE JWT and nothing else. The Cognito
 /// access token has its own, much shorter TTL and its own threshold —
 /// [`COGNITO_REFRESH_BEFORE_EXPIRY_SECS`]. Reusing this one for Cognito is
-/// the bug fixed below: 4_800s exceeds the Cognito token's entire 3_600s
-/// lifetime, so the staleness predicate was true the instant a refresh
+/// the bug fixed below: this threshold (7_200s; 4_800s when that bug was
+/// found) exceeds the Cognito token's entire 3_600s lifetime, so the
+/// staleness predicate was true the instant a refresh
 /// completed and every auth check paid a fresh `refresh_token` grant.
-pub const REFRESH_BEFORE_EXPIRY_SECS: i64 = 4 * 60 * 60 / 3;
+pub const REFRESH_BEFORE_EXPIRY_SECS: i64 = 4 * 60 * 60 / 2;
 
 /// Refresh the Cognito access token once we're within TTL/3 of expiry.
 ///
 /// Cognito mints 1-hour access tokens (`expires_in: 3600` — see
 /// `cognito::TokenResponse` and its parse tests). TTL/3 = 1_200s = 20 min,
-/// the same one-third convention as [`REFRESH_BEFORE_EXPIRY_SECS`].
+/// a one-third lead (the device JWT's [`REFRESH_BEFORE_EXPIRY_SECS`] has since
+/// widened to one half; Cognito's refresh is not the outage-exposed one).
 ///
 /// The invariant that matters is `COGNITO_REFRESH_BEFORE_EXPIRY_SECS <
 /// COGNITO_ACCESS_TOKEN_TTL_SECS`: a threshold at or above the token's own
@@ -719,13 +754,100 @@ impl AuthManager {
         refresh_token: &str,
         expected_tenant: Option<Uuid>,
     ) -> Result<()> {
-        if let Some(expected) = expected_tenant {
-            let returned = jwt_tenant_claim(access_token);
-            if returned.is_some_and(|t| t != expected) {
-                return Err(TenantMismatch { expected, returned }.into());
-            }
-        }
+        refuse_foreign_tenant(access_token, expected_tenant)?;
         self.store_tokens(access_token, refresh_token)
+    }
+
+    /// The credentials the store holds now, for
+    /// [`Self::store_tokens_expecting_if_unchanged`]. A store that cannot be
+    /// read answers a snapshot nothing can be stored against.
+    pub fn credential_snapshot(&self) -> CredentialSnapshot {
+        self.secure_storage
+            .credential_snapshot()
+            .unwrap_or_else(|e| {
+                debug!("credential snapshot unavailable: {e}");
+                CredentialSnapshot::superseded()
+            })
+    }
+
+    /// The device JWT a background mint may present, with the snapshot its
+    /// write is later compared against. The snapshot is never newer than the
+    /// token, so a sign-out between the two is seen at the write.
+    ///
+    /// The keychain copy ([`Self::get_access_token`]'s fallback) is used only
+    /// when the store holds no token AND the person has not signed out: a
+    /// sign-out clears the store before the keychain, so in between the
+    /// keychain still holds the credential that was just given up.
+    pub fn held_access_token(&self) -> (Option<String>, CredentialSnapshot) {
+        let usable = |t: &str| Some(t.to_string()).filter(|t| !t.trim().is_empty());
+        let held = self.credential_snapshot();
+        if held.access_token().is_some() || held.signed_out() {
+            return (held.access_token().and_then(usable), held);
+        }
+        let fallback = self.get_access_token().ok();
+        // The fallback copies the keychain pair into a store file that did not
+        // exist yet, which is a change of our own making.
+        let now = self.credential_snapshot();
+        if now.access_token().is_some() {
+            return (now.access_token().and_then(usable), now);
+        }
+        (fallback.as_deref().and_then(usable), held)
+    }
+
+    /// [`Self::store_tokens_expecting`] for a mint made in the BACKGROUND: it
+    /// stores only if the store still holds the credentials in `held`, compared
+    /// under the store lock. `Ok(false)` = the person signed out or signed in
+    /// again while the mint was running; nothing was stored, so the sign-out or
+    /// the new credential stands.
+    ///
+    /// The token is mirrored into its tenant's slot in the same write (see
+    /// [`Self::mirror_into_tenant_slot`] for why). `file_under` names the slot
+    /// for a token that carries no `tenant_id` claim.
+    #[track_caller]
+    pub fn store_tokens_expecting_if_unchanged(
+        &self,
+        held: &CredentialSnapshot,
+        access_token: &str,
+        expected_tenant: Option<Uuid>,
+        file_under: Option<Uuid>,
+    ) -> Result<bool> {
+        refuse_foreign_tenant(access_token, expected_tenant)?;
+        let stored = self
+            .secure_storage
+            .store_access_token_if_unchanged(
+                held,
+                access_token,
+                jwt_tenant_claim(access_token).or(file_under),
+            )
+            .context("Failed to store tokens in secure storage")?;
+        if stored {
+            self.back_up_to_keychain(access_token);
+        }
+        Ok(stored)
+    }
+
+    /// Copy a just-stored background mint to the keychain, best effort. The
+    /// keychain is not under the store lock, so a sign-out can clear both
+    /// between the store and this copy; the store is read again afterwards and
+    /// the keychain is made to agree with it.
+    fn back_up_to_keychain(&self, access_token: &str) {
+        if !self.keychain_enabled() {
+            return;
+        }
+        if let Err(e) = self.store_tokens_in_keychain(access_token, "") {
+            debug!("Could not store tokens in keychain (backup): {}", e);
+        }
+        let Ok(now) = self.secure_storage.credential_snapshot() else {
+            return;
+        };
+        let agreed = match now.access_token() {
+            Some(t) if t == access_token => return,
+            Some(t) => self.store_tokens_in_keychain(t, ""),
+            None => self.clear_tokens_from_keychain(),
+        };
+        if let Err(e) = agreed {
+            debug!("Could not bring the keychain backup in line with the store: {e}");
+        }
     }
 
     /// Keep the tenant-keyed slot in step with a write to the legacy
@@ -1121,10 +1243,10 @@ impl AuthManager {
     /// supervised device-JWT refresher re-mints from the Cognito session, and
     /// coord re-verifies on every WS handshake. Gating on freshness here used to
     /// sign the operator out automatically — [`Self::device_jwt_needs_refresh`]
-    /// flips to `true` a full [`REFRESH_BEFORE_EXPIRY_SECS`] (80 min) BEFORE the
-    /// JWT actually expires, so an install with no stored Cognito refresh token
-    /// (legacy pair-code pairing) was reported unauthenticated 80 minutes early
-    /// and dropped to the LoginScreen.
+    /// flips to `true` a full [`REFRESH_BEFORE_EXPIRY_SECS`] (80 min then, 120 min
+    /// now) BEFORE the JWT actually expires, so an install with no stored Cognito
+    /// refresh token (legacy pair-code pairing) was reported unauthenticated 80
+    /// minutes early and dropped to the LoginScreen.
     ///
     /// Also deliberately NOT a `/api/v1/auth/users/me` round-trip: the web
     /// backend's `users/me` can return 401/403 for a federated Cognito identity
@@ -1416,6 +1538,11 @@ impl AuthManager {
     /// refresher loop deciding "should I pair again?". Coord re-verifies
     /// the JWT on every WS handshake; a forged exp at most causes one
     /// extra pair call.
+    ///
+    /// This is a REFRESH-SCHEDULING predicate, not a liveness one: it is true
+    /// for the last [`REFRESH_BEFORE_EXPIRY_SECS`] of a perfectly valid JWT.
+    /// "Does this runner hold a usable device JWT?" is
+    /// [`Self::device_jwt_is_live`].
     pub fn device_jwt_needs_refresh(&self) -> Result<bool> {
         let token = match self.get_access_token() {
             Ok(t) => t,
@@ -1506,6 +1633,28 @@ impl AuthManager {
         Ok(())
     }
 
+    /// Store a refreshed Cognito session, only if the store still holds the
+    /// refresh token that was `presented`, compared under the store lock.
+    /// `Ok(false)` = that session was signed out or replaced meanwhile.
+    pub fn store_oauth_tokens_if_unchanged(
+        &self,
+        presented: &str,
+        access_token: &str,
+        id_token: &str,
+        refresh_token: &str,
+        expires_at: i64,
+    ) -> Result<bool> {
+        self.secure_storage
+            .store_oauth_tokens_if_unchanged(
+                presented,
+                access_token,
+                id_token,
+                refresh_token,
+                expires_at,
+            )
+            .context("Failed to store Cognito tokens in secure storage")
+    }
+
     /// Retrieve the Cognito access token.
     pub fn get_oauth_access_token(&self) -> Result<String> {
         self.secure_storage.get_oauth_access_token()
@@ -1541,14 +1690,37 @@ impl AuthManager {
         self.secure_storage.recovery_holdings()
     }
 
+    /// `Ok(true)` iff the access_token slot holds a decodable device JWT that
+    /// has not EXPIRED (with [`EXPIRY_LEEWAY_SECS`] of skew) — the same test
+    /// [`slot_jwt_is_usable`] applies to tenant slots. `Ok(false)` for an
+    /// absent, opaque or expired token; `Err` when the store cannot be read
+    /// (UNKNOWN, never "no credential").
+    ///
+    /// Keyed on actual expiry, NOT on the refresh threshold: a JWT inside its
+    /// refresh window still authenticates, and during a coord outage that window
+    /// is two hours long (plan
+    /// `2026-10-09-runner-credential-expires-when-coord-is-down-across-its-only-refresh-window`).
+    /// The provisioning gate and the UI-Bridge session surface ask this.
+    pub fn device_jwt_is_live(&self) -> Result<bool> {
+        use crate::secure_storage::StoredTokenRead;
+        match self.probe_access_token() {
+            StoredTokenRead::Present(t) => Ok(slot_jwt_is_usable(&t)),
+            StoredTokenRead::Absent => Ok(false),
+            StoredTokenRead::Unreadable(e) => {
+                Err(anyhow::anyhow!("credential store unreadable: {e}"))
+            }
+        }
+    }
+
     /// `true` iff the Cognito access token is missing OR within
     /// [`COGNITO_REFRESH_BEFORE_EXPIRY_SECS`] of expiry. Used by the device-JWT
     /// refresher to refresh the Cognito token *first* when it's stale (so the
     /// subsequent device re-bind presents a fresh user bearer).
     ///
     /// Deliberately NOT [`REFRESH_BEFORE_EXPIRY_SECS`]: that threshold is
-    /// TTL/3 of coord's 4-hour DEVICE JWT (4_800s), which is longer than the
-    /// Cognito access token lives (3_600s). Borrowing it made this predicate
+    /// TTL/2 of coord's 4-hour DEVICE JWT (7_200s; TTL/3 = 4_800s when this was
+    /// written), which is longer than the Cognito access token lives (3_600s).
+    /// Borrowing it made this predicate
     /// return `true` even 80ms after a successful refresh, so every
     /// `check_auth_status` forced a blocking Cognito `refresh_token` grant —
     /// which then consumed the caller's whole enrichment budget and left the
@@ -1602,15 +1774,42 @@ impl AuthManager {
     /// Phase 7.
     #[track_caller]
     pub fn store_tenant_device_jwt_expecting(&self, tenant_id: &Uuid, jwt: &str) -> Result<()> {
-        let returned = jwt_tenant_claim(jwt);
-        if returned != Some(*tenant_id) {
-            return Err(TenantMismatch {
-                expected: *tenant_id,
-                returned,
-            }
-            .into());
-        }
+        require_tenant_claim(tenant_id, jwt)?;
         self.store_tenant_device_jwt(tenant_id, jwt)
+    }
+
+    /// [`Self::store_tenant_device_jwt_expecting`] for the background seed: it
+    /// stores only if the slot still holds `observed` and the store still holds
+    /// the `presenter`, both compared under the store lock. `Ok(false)` =
+    /// nothing was stored, because a sign-out, a sign-in or another writer came
+    /// first.
+    #[track_caller]
+    pub fn seed_tenant_device_jwt_expecting_if_unchanged(
+        &self,
+        tenant_id: &Uuid,
+        observed: Option<&str>,
+        presenter: &str,
+        jwt: &str,
+    ) -> Result<bool> {
+        require_tenant_claim(tenant_id, jwt)?;
+        self.secure_storage
+            .seed_tenant_device_jwt_if_unchanged(tenant_id, observed, presenter, jwt)
+            .context("Failed to store per-tenant device JWT in secure storage")
+    }
+
+    /// Replace one tenant's device JWT, only if its slot still holds
+    /// `observed`, compared under the store lock. `Ok(false)` = the slot was
+    /// cleared or replaced meanwhile; nothing was stored.
+    #[track_caller]
+    pub fn store_tenant_device_jwt_if_unchanged(
+        &self,
+        tenant_id: &Uuid,
+        observed: &str,
+        jwt: &str,
+    ) -> Result<bool> {
+        self.secure_storage
+            .store_tenant_device_jwt_if_unchanged(tenant_id, observed, jwt)
+            .context("Failed to store per-tenant device JWT in secure storage")
     }
 
     /// Explicit-acquisition variant of [`Self::store_tenant_device_jwt`]:
@@ -4169,7 +4368,7 @@ mod signed_in_verdict_tests {
     /// PRESENCE, not freshness. An expired device JWT is a refresher problem,
     /// never a logout — the old freshness gate (`device_jwt_needs_refresh() ==
     /// Ok(false)`) reported an install with no Cognito refresh token as
-    /// unauthenticated a full 80 minutes before the JWT actually expired, and
+    /// unauthenticated a full 80 minutes (the threshold then) before the JWT actually expired, and
     /// dropped the operator to the LoginScreen.
     #[test]
     fn presence_not_freshness_decides_local_session() {
@@ -6568,7 +6767,7 @@ mod device_jwt_tests {
     fn needs_refresh_when_jwt_within_threshold() {
         let mgr = create_test_auth_manager("needs_refresh_when_jwt_within_threshold");
         let now = chrono::Utc::now().timestamp();
-        // exp 30 minutes from now — well inside the 80-minute refresh threshold.
+        // exp 30 minutes from now — well inside the 120-minute refresh threshold.
         let jwt = synth_jwt(now + 30 * 60);
         mgr.store_tokens(&jwt, "").unwrap();
         assert!(
@@ -6581,13 +6780,34 @@ mod device_jwt_tests {
     fn does_not_need_refresh_when_jwt_fresh() {
         let mgr = create_test_auth_manager("does_not_need_refresh_when_jwt_fresh");
         let now = chrono::Utc::now().timestamp();
-        // exp 3 hours from now — comfortably outside the 80-minute threshold.
+        // exp 3 hours from now — comfortably outside the 120-minute threshold.
         let jwt = synth_jwt(now + 3 * 60 * 60);
         mgr.store_tokens(&jwt, "").unwrap();
         assert!(
             !mgr.device_jwt_needs_refresh().unwrap(),
-            "JWT with >80min until expiry must NOT report needs-refresh"
+            "JWT with >120min until expiry must NOT report needs-refresh"
         );
+    }
+
+    /// Liveness is NOT the refresh threshold: a JWT 100 minutes from expiry is
+    /// inside the TTL/2 refresh window and still LIVE; only a past-`exp`,
+    /// opaque or absent token is not.
+    #[test]
+    fn device_jwt_is_live_keys_on_expiry_not_the_refresh_threshold() {
+        let mgr = no_keychain_auth_manager("device_jwt_is_live_expiry");
+        let now = chrono::Utc::now().timestamp();
+        assert!(!mgr.device_jwt_is_live().unwrap(), "absent is not live");
+        mgr.store_tokens(&synth_jwt(now + 100 * 60), "").unwrap();
+        assert!(mgr.device_jwt_needs_refresh().unwrap());
+        assert!(
+            mgr.device_jwt_is_live().unwrap(),
+            "inside the refresh window is still live"
+        );
+        mgr.store_tokens(&synth_jwt(now - 120), "").unwrap();
+        assert!(!mgr.device_jwt_is_live().unwrap(), "expired is not live");
+        mgr.store_tokens("qontinui_runner_legacy_opaque", "")
+            .unwrap();
+        assert!(!mgr.device_jwt_is_live().unwrap(), "opaque is not live");
     }
 
     #[test]
@@ -6604,21 +6824,52 @@ mod device_jwt_tests {
     }
 
     #[test]
-    fn refresh_threshold_is_ttl_over_three() {
-        // Pin the constant — coord mints 4h JWTs, refresh threshold = TTL/3.
-        assert_eq!(REFRESH_BEFORE_EXPIRY_SECS, 4_800);
+    fn refresh_threshold_is_ttl_over_two() {
+        // Pin the constant — coord mints 4h JWTs, refresh threshold = TTL/2, so
+        // a coord outage of up to two hours inside the window cannot expire the
+        // credential (plan 2026-10-09-runner-credential-expires-when-coord-is-
+        // down-across-its-only-refresh-window, Phase 2 step 4).
+        assert_eq!(REFRESH_BEFORE_EXPIRY_SECS, 7_200);
+        assert_eq!(REFRESH_BEFORE_EXPIRY_SECS, 4 * 60 * 60 / 2);
+    }
+
+    /// As `create_test_auth_manager`, but never touching the OS keychain.
+    fn no_keychain_auth_manager(test_name: &str) -> AuthManager {
+        let temp_dir = crate::test_env::process_scratch_dir("qontinui_test_auth_device_jwt");
+        let storage_path = temp_dir.join(format!("{}.enc", test_name));
+        let _ = fs::remove_file(&storage_path);
+        AuthManager::with_storage_no_keychain(SecureStorage::with_path(storage_path).unwrap())
+    }
+
+    /// The TTL/2 boundary on the predicate itself, not only on the constant:
+    /// a JWT 100 minutes from expiry was "fresh" under TTL/3 and is inside
+    /// the window now; one 130 minutes out is still fresh.
+    #[test]
+    fn needs_refresh_boundary_moves_to_ttl_over_two() {
+        let mgr = no_keychain_auth_manager("needs_refresh_boundary_ttl_over_two");
+        let now = chrono::Utc::now().timestamp();
+        mgr.store_tokens(&synth_jwt(now + 100 * 60), "").unwrap();
+        assert!(
+            mgr.device_jwt_needs_refresh().unwrap(),
+            "100 min left is inside the TTL/2 window"
+        );
+        mgr.store_tokens(&synth_jwt(now + 130 * 60), "").unwrap();
+        assert!(
+            !mgr.device_jwt_needs_refresh().unwrap(),
+            "130 min left is outside the TTL/2 window"
+        );
     }
 
     #[test]
     fn cognito_threshold_is_ttl_over_three() {
-        // Same one-third convention, but against Cognito's 1h access token.
+        // A one-third lead, against Cognito's 1h access token.
         assert_eq!(COGNITO_REFRESH_BEFORE_EXPIRY_SECS, 1_200);
         assert_eq!(COGNITO_ACCESS_TOKEN_TTL_SECS, 3_600);
     }
 
     /// The invariant the whole fix rests on. A threshold at or above the
     /// token's own lifetime makes `cognito_token_needs_refresh` permanently
-    /// true. The device-JWT constant (4_800s) violates it, which is exactly
+    /// true. The device-JWT constant (7_200s) violates it, which is exactly
     /// why Cognito may not borrow it.
     ///
     /// Every operand is a constant, so this is a `const` item: a violation
