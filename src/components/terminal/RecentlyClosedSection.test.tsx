@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { anEmptyWindow, settle, type Shown } from "./closing/dom.testkit";
 import { RecentlyClosedSection } from "./RecentlyClosedSection";
+import { hasNoWayBack } from "./sessionReopen";
 import type { ClosedSession } from "./sessionOrgTypes";
 import type { ReopenResult } from "./useRecentlyClosed";
 
@@ -40,6 +41,7 @@ const show = (entries: ClosedSession[] | null, total = entries?.length ?? null) 
         total,
         unknownReason: entries === null ? "the file could not be read" : null,
         isOpenAgain,
+        hasNoWayBack: (entry) => hasNoWayBack(entry, null),
         readMore,
       }}
       onReopen={onReopen}

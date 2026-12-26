@@ -12,7 +12,10 @@
  * Plus the per-item contract of every other bulk action.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 
 import {
   bulkAddToGroup,
@@ -384,7 +387,7 @@ describe("Shift-range across a collapsed group", () => {
 
 /** `a` is no longer running; its transcript is still listed. */
 const NOT_RUNNING = {
-  row: { source: "transcript", status: { location: "not-running" } },
+  row: { source: "transcript", provider: "claude", status: { location: "not-running" } },
   location: "not-running",
 } as const;
 
@@ -402,6 +405,9 @@ function reopenEffects(over: Partial<ReopenEffects<ReopenRow>>): ReopenEffects<R
 }
 
 describe("reopen after close", () => {
+  beforeEach(() => setCliProfiles(served as ServedCliProfile[]));
+  afterEach(() => resetCliProfiles());
+
   /** Close `a` (in group g) for real through the graceful path into the store. */
   async function closeIntoStore() {
     const store = memoryStore(

@@ -7,6 +7,8 @@ const invoke = vi.hoisted(() => vi.fn<(command: string, args: unknown) => Promis
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import { anEmptyWindow, type Shown } from "./closing/dom.testkit";
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 import type { ReopenRow } from "./sessionReopen";
 import type { ClosedSession, SessionOrg } from "./sessionOrgTypes";
 import {
@@ -30,6 +32,7 @@ const closed = (sessionKey: string, resumable = true): ClosedSession => ({
 const row = (sessionKey: string, source: Row["source"] = "transcript"): Row => ({
   sessionKey,
   source,
+  provider: "claude",
   status: { location: source === "tab" ? "hidden-here" : "not-running" },
   zoneTabId: source === "tab" ? `tab-${sessionKey}` : null,
 });
@@ -78,6 +81,7 @@ const aPersonActs = (isActive: boolean) =>
 
 beforeEach(() => {
   vi.resetAllMocks();
+  setCliProfiles(served as ServedCliProfile[]);
   resume.mockResolvedValue("resumed");
   resumeTarget.mockResolvedValue("resumed");
   invoke.mockResolvedValue(false);
@@ -86,6 +90,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   page.leave();
+  resetCliProfiles();
   vi.unstubAllGlobals();
 });
 

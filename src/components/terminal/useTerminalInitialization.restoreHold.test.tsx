@@ -50,7 +50,6 @@ import { resetCliProfiles } from "./providerAdapter";
 import { useZoneLayout, zoneLayoutStorageKey } from "./useZoneLayout";
 import { useZoneLabelsAndTags } from "./useZoneLabelsAndTags";
 import { useTerminalInitialization } from "./useTerminalInitialization";
-import { upgradeSavedLayout } from "./useSessionPersistence";
 
 const PAGE = "hold-test";
 const NOOP = () => {};
@@ -514,7 +513,7 @@ describe("a restore over a layout saved before it named providers", () => {
       ],
     };
     vi.spyOn(PERSISTENCE, "hasSavedLayout").mockReturnValue(true);
-    vi.spyOn(PERSISTENCE, "getSavedLayout").mockReturnValue(upgradeSavedLayout(old) as never);
+    vi.spyOn(PERSISTENCE, "getSavedLayout").mockReturnValue(old as never);
     const confirmed = { state: "open", origin: "authoritative", confirmedAt: 1 };
     const configDir = "/home/u/.claude-x";
     const resumes: unknown[] = [];

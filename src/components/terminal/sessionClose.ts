@@ -82,6 +82,7 @@ export type GracefulCloseOutcome =
     }
   | { outcome: "refused"; reason: string; claude_pids: number[] }
   | { outcome: "no_live_claude" }
+  | { outcome: "no_close_authority" }
   | { outcome: "probe_unavailable"; detail: string }
   | { outcome: "write_failed"; error: string; claude_pids: number[] }
   | { outcome: "close_refused"; waited_ms: number; claude_pids: number[]; reason: string }
@@ -146,7 +147,16 @@ export function describeGracefulOutcome(raw: unknown): Pick<CloseItemResult, "st
     case "no_live_claude":
       return {
         state: "not-closed",
-        detail: "not closed: no AI CLI was found in this pane — Force close closes the tab",
+        detail:
+          "not closed: no session the runner can end was found in this pane — Force close closes " +
+          "the tab and ends whatever is running in it",
+      };
+    case "no_close_authority":
+      return {
+        state: "not-closed",
+        detail:
+          "not closed: its session is still running, and the runner does not end a running " +
+          "session yet — nothing was typed or killed",
       };
     case "probe_unavailable":
       return {

@@ -7,7 +7,13 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+import { invoke } from "@tauri-apps/api/core";
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 
 import type { ResumeOutcome } from "./resumeGate";
 import type { ClosedSession, MemberOrg, SessionOrg } from "./sessionOrgTypes";
@@ -71,16 +77,20 @@ const recorded = (sessionKey: string): ClosedSession =>
 const listed = (
   location: SessionLocation,
   source: ReopenRow["source"] = "transcript",
-): Whereabouts<ReopenRow> => ({ row: { source, status: { location } }, location });
+  provider = "claude",
+): Whereabouts<ReopenRow> => ({ row: { source, provider, status: { location } }, location });
 
 /** One with its tab on this page. */
 const inATab = (location: SessionLocation = "on-screen"): Whereabouts<ReopenRow> => ({
-  row: { source: "tab", status: { location }, zoneTabId: "t1" },
+  row: { source: "tab", provider: "claude", status: { location }, zoneTabId: "t1" },
   location,
 });
 
 /** A session this window lists neither a tab nor a transcript of. */
 const unlisted = (location: SessionLocation): Whereabouts<ReopenRow> => ({ row: null, location });
+
+beforeEach(() => setCliProfiles(served as ServedCliProfile[]));
+afterEach(() => resetCliProfiles());
 
 describe("groupRestore", () => {
   it("adds it back to the group it closed from", () => {
@@ -121,15 +131,13 @@ describe("planReopen", () => {
   });
 
   it.each([listed, unlisted])(
-    "refuses one running elsewhere, one whose placement is unknown, one with no line",
+    "refuses one running elsewhere, and one whose placement is unknown",
     (where) => {
       expect(planReopen(recorded("a"), where("unknown"), org({}))).toMatchObject({
         kind: "refused",
         reason: expect.stringContaining("unknown"),
       });
       expect(planReopen(recorded("a"), where("outside-runner"), org({})).kind).toBe("refused");
-      const without = closed("a", { resumeCmd: null });
-      expect(planReopen(without, where("not-running"), org({})).kind).toBe("refused");
     },
   );
 
@@ -152,9 +160,9 @@ describe("planReopen", () => {
     expect(plan).toEqual({ kind: "go-to-tab" });
   });
 
-  it("says of one without a line only that there is no way to resume it", () => {
+  it("says of an unlisted one without a line only that there is no way to resume it", () => {
     const without = closed("a", { resumeCmd: null });
-    expect(planReopen(without, listed("not-running"), org({}))).toEqual({
+    expect(planReopen(without, unlisted("not-running"), org({}))).toEqual({
       kind: "refused",
       reason: "the runner recorded no way to resume it",
     });
@@ -173,6 +181,30 @@ describe("planReopen", () => {
     expect(planReopen(entry, listed("not-running"), org({})).kind).toBe("resume");
   });
 
+  it("decides a listed one from its row's own CLI, whatever line the close recorded", () => {
+    const at = (resumeCmd: string | null, provider: string) =>
+      planReopen(
+        closed("a", { resumeCmd }),
+        listed("not-running", "transcript", provider),
+        org({}),
+      );
+    expect(at(null, "claude").kind).toBe("resume");
+    expect(at("claude --resume a", "unknown")).toMatchObject({
+      kind: "refused",
+      reason: expect.stringContaining("no known way to resume"),
+    });
+  });
+
+  it("names the CLI of an unlisted one only when a row says it", () => {
+    const providerOf = (where: Whereabouts<ReopenRow>) => {
+      const plan = planReopen(recorded("a"), where, org({}));
+      return plan.kind === "resume-recorded" ? plan.target.provider : plan;
+    };
+    // Settled later, from the runner's own record of the session.
+    expect(providerOf(unlisted("not-running"))).toBeUndefined();
+    expect(providerOf(listed("not-running", "tab", "codex"))).toBe("codex");
+  });
+
   it("does not guess the folder, and takes no line of another session", () => {
     const refused = { kind: "refused", reason: "the folder it ran in is not known" };
     expect(planReopen(closed("a"), unlisted("not-running"), org({}))).toEqual(refused);
@@ -185,13 +217,14 @@ describe("planReopen", () => {
       fileURLToPath(new URL("../../../src-tauri/src/session/session_ledger.rs", import.meta.url)),
       "utf8",
     );
-    const [writer] = /pub fn resume_command_for\([^]*?\n}/.exec(rust) ?? [""];
+    const [writer] = /\nfn resume_line\([^]*?\n}/.exec(rust) ?? [""];
     const lines = [...writer.matchAll(/"(cd (?:[^"\\]|\\.)*)"/g)].map(([, text]) =>
       text
         .replaceAll('\\"', '"')
         .replace("{dir}", FOLDER)
         .replace("{config}", ACCOUNT)
-        .replace("{session_id}", "a"),
+        .replace("{var}", "CLAUDE_CONFIG_DIR")
+        .replace("{resume}", "claude --resume a"),
     );
     const accounts = lines.map((resumeCmd) => {
       const plan = planReopen(closed("a", { resumeCmd }), unlisted("not-running"), org({}));
@@ -204,14 +237,14 @@ describe("planReopen", () => {
 describe("lastReopenable (Ctrl+Shift+Backspace)", () => {
   const where: Record<string, Whereabouts<ReopenRow>> = {
     open: inATab(),
-    refused: listed("not-running"),
+    refused: listed("not-running", "transcript", "unknown"),
     unlisted: unlisted("not-running"),
     b: listed("not-running"),
   };
   const whereIs = ({ sessionKey }: ClosedSession) => where[sessionKey];
 
   it("takes the newest entry that would resume, passing over open and refused ones", () => {
-    const passedOver = [closed("open"), closed("refused", { resumeCmd: null })];
+    const passedOver = [closed("open"), closed("refused")];
     const entries = [...passedOver, closed("b"), recorded("unlisted")];
     expect(lastReopenable(entries, whereIs, org({}))?.sessionKey).toBe("b");
     const other = [...passedOver, recorded("unlisted"), closed("b")];
@@ -221,6 +254,39 @@ describe("lastReopenable (Ctrl+Shift+Backspace)", () => {
   it("null when nothing can be resumed", () => {
     expect(lastReopenable([closed("open")], whereIs, org({}))).toBeNull();
     expect(lastReopenable([], whereIs, org({}))).toBeNull();
+  });
+});
+
+describe("a listed session closed while the CLI profiles could not be read", () => {
+  const entry = closed("a", { resumeCmd: null, groupId: null });
+  const where = listed("not-running");
+  const effects = () =>
+    ({
+      resume: vi.fn(async () => "resumed" as const),
+      resumeRecorded: vi.fn(),
+      folderOf: vi.fn(() => null),
+      folderIsGone: vi.fn(),
+      focus: vi.fn(),
+      goToTab: vi.fn(),
+      applyOrg: vi.fn(),
+    }) satisfies ReopenEffects<ReopenRow>;
+
+  it("is refused only while they still cannot be, and reopens once they load", async () => {
+    resetCliProfiles();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("ipc down"));
+    const failed = effects();
+    expect(await reopenClosedSession(entry, where, org({}), failed)).toMatchObject({
+      state: "not-done",
+      detail: expect.stringContaining("try again"),
+    });
+    expect(failed.resume).not.toHaveBeenCalled();
+
+    vi.mocked(invoke).mockResolvedValueOnce(served);
+    const loaded = effects();
+    expect((await reopenClosedSession(entry, where, org({}), loaded)).state).toBe("done");
+    expect(loaded.resume.mock.calls).toEqual([[where.row]]);
+    warn.mockRestore();
   });
 });
 

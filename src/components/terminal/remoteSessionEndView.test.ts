@@ -110,7 +110,9 @@ describe("describeEndResult — an unknown is never rendered as ended", () => {
 
   it("only a positive `ended` is ended, and says how", () => {
     expect(describeEndResult(res({ via: "graceful" })).isEnded).toBe(true);
-    expect(describeEndResult(res({ via: "no_live_claude" })).headline).toMatch(/bare shell/);
+    expect(describeEndResult(res({ via: "no_live_claude" })).headline).toMatch(
+      /^No session the runner can end was found/,
+    );
     expect(describeEndResult(res({ via: "force" })).headline).toMatch(/force/);
     expect(describeEndResult(res({})).hidesRow).toBe(true);
   });
@@ -139,6 +141,20 @@ describe("describeEndResult — an unknown is never rendered as ended", () => {
     expect(describeEndResult(res({ outcome: "refused", reason: null })).detail).toMatch(
       /no reason/,
     );
+  });
+
+  it("a `no_close_authority` refusal says nothing was typed, and still offers Force end", () => {
+    const v = describeEndResult(
+      res({
+        outcome: "refused",
+        via: null,
+        reason: "no_close_authority: a graceful end needs a close authority",
+      }),
+    );
+    expect(v.headline).toMatch(/still running/);
+    expect(v.headline).toMatch(/nothing was typed/);
+    expect(v.isEnded).toBe(false);
+    expect(v.offerForce).toBe(true);
   });
 
   it("`still_running` says wedged and offers Force end", () => {

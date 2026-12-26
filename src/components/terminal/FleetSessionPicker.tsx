@@ -1667,8 +1667,7 @@ export function FleetSessionPicker() {
                               aria-disabled={endBtn.disabled}
                               aria-label="End on remote session"
                               title={
-                                endBtn.reason ??
-                                `End this session on ${g.label} (sends its exit command, confirmed first)`
+                                endBtn.reason ?? `End this session on ${g.label} (confirmed first)`
                               }
                               className="flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded text-[10px] bg-[#e0af68]/15 text-[#e0af68] hover:bg-[#e0af68]/30 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                             >
