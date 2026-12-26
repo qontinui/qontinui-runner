@@ -581,9 +581,12 @@ pub const SESSION_START_CHILD_WINDOW_S: i64 = 60;
 ///   server cannot be told from the Bash tool's `bash` running one command,
 ///   so only `cmd` is looked
 ///   through ([`MCP_WRAPPER_SHELL_IMAGES`]);
-/// - an agent CLI serving as a stdio MCP server (`claude mcp serve`) has that
-///   agent's image, so it counts as work for as long as it runs — again, only
-///   argv tells the two apart;
+/// - an agent CLI configured as a stdio MCP server (`claude mcp serve`, or a
+///   native Codex binary) has that agent's image, so it counts as work for as
+///   long as it runs, even when it started at boot: a session with one never
+///   reads idle, so it is not wound down as idle and gets no message that
+///   waits for idleness. That holds for every program a CLI profile claims.
+///   Again, only argv tells such a server from a nested agent;
 /// - an MCP server Claude Code RECONNECTS mid-session starts late and counts
 ///   as work, wrapped or not: the census carries no argv and no record of the
 ///   session's configured MCP servers, so nothing here can tell a reconnected
