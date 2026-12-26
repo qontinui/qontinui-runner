@@ -38,8 +38,9 @@ const CI = `
         #
         # --ignore RUSTSEC-2026-0005: no date on this one.
         run: |
-          # cargo audit --file Cargo.lock --ignore RUSTSEC-1999-0001
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0001 --ignore RUSTSEC-2026-0002 --ignore RUSTSEC-2026-0003
+          cargo install cargo-audit --locked
+          # node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-1999-0001
+          node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 --ignore RUSTSEC-2026-0002 --ignore RUSTSEC-2026-0003
 `;
 
 function report({ ids = [], warnings = {}, ...over } = {}) {
@@ -58,30 +59,34 @@ test("parseIgnores reads the live command line, not a commented-out one", () => 
 });
 
 test("parseIgnores accepts a command with no ignores left", () => {
-  assert.deepEqual(parseIgnores("  cargo audit --file Cargo.lock\n"), []);
+  assert.deepEqual(parseIgnores("  node scripts/ci-cargo-audit-gate.mjs\n"), []);
 });
 
 test("parseIgnores takes only the real command", () => {
-  const ci = "  cargo audit-x --ignore RUSTSEC-1999-0001\n  cargo audit --ignore RUSTSEC-2026-0001\n";
+  const ci = "  node scripts/ci-cargo-audit-gate.mjs-x --ignore RUSTSEC-1999-0001\n  echo node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-1999-0002\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n";
   assert.deepEqual(parseIgnores(ci), ["RUSTSEC-2026-0001"]);
 });
 
 test("parseIgnores refuses anything it cannot read completely", () => {
   const cases = [
     ["run: cargo build\n", /found 0/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001\n  cargo audit --ignore RUSTSEC-2026-0002\n", /found 2/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001 \\\n    --ignore RUSTSEC-2026-0002\n", /continues onto the next line/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001 \\\n    $MORE\n", /cannot read/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001 --ignore=RUSTSEC-2026-0002\n", /cannot read/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001 $MORE\n", /cannot read/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001 # --ignore RUSTSEC-2026-0002\n", /cannot read/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001 || true\n", /cannot read/],
-    ["  cargo audit --ignore RUSTSEC-2026-0001 --ignore GHSA-aaaa-bbbb-cccc\n", /not a RUSTSEC id/],
-    ["  cargo audit --ignore RUSTSEC-2026-12345\n", /not a RUSTSEC id/],
-    ["  cargo audit --ignore\n", /not a RUSTSEC id/],
-    ["  cargo audit --file Cargo.lock\n  --ignore RUSTSEC-2026-0001\n", /continues onto the next line/],
-    ["  cargo audit --file src-tauri/Cargo.lock\n", /cannot read/],
-    ["  cargo audit --file --ignore --ignore RUSTSEC-2026-0001\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0002\n", /found 2/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 \\\n    --ignore RUSTSEC-2026-0002\n", /continues onto the next line/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 \\\n    $MORE\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 --ignore=RUSTSEC-2026-0002\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 $MORE\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 # --ignore RUSTSEC-2026-0002\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 || true\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 --ignore GHSA-aaaa-bbbb-cccc\n", /not a RUSTSEC id/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-12345\n", /not a RUSTSEC id/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore\n", /not a RUSTSEC id/],
+    ["  node scripts/ci-cargo-audit-gate.mjs\n  --ignore RUSTSEC-2026-0001\n", /continues onto the next line/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --file src-tauri/Cargo.lock\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --file --ignore --ignore RUSTSEC-2026-0001\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --file Cargo.lock\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --base HEAD~1 --ignore RUSTSEC-2026-0001\n", /cannot read/],
+    ["  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n  cargo audit --ignore RUSTSEC-2026-0002\n", /raw `cargo audit`/],
+    ["  cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0001\n", /raw `cargo audit`/],
   ];
   for (const [ci, want] of cases) assert.throws(() => parseIgnores(ci), want, ci);
 });
@@ -94,7 +99,7 @@ test("parseReviewDates ties each date to its block, across a wrapped heading", (
 });
 
 test("parseReviewDates refuses a reworded date instead of reading it as no date", () => {
-  const wrap = (text) => `# --ignore RUSTSEC-2026-0001: x.\n${text}\n  cargo audit --ignore RUSTSEC-2026-0001\n`;
+  const wrap = (text) => `# --ignore RUSTSEC-2026-0001: x.\n${text}\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n`;
   for (const text of [
     "# Review by 2026-11-04",
     "# REVIEW BY: 2026-11-04",
@@ -116,15 +121,15 @@ test("parseReviewDates refuses a reworded date instead of reading it as no date"
 
 test("parseReviewDates refuses a date with no heading above it", () => {
   for (const ci of [
-    "# REVIEW BY 2026-11-04\n# --ignore RUSTSEC-2026-0001: x.\n  cargo audit --ignore RUSTSEC-2026-0001\n",
-    "# Ignoring RUSTSEC-2026-0001.\n# REVIEW BY 2026-11-04\n  cargo audit --ignore RUSTSEC-2026-0001\n",
+    "# REVIEW BY 2026-11-04\n# --ignore RUSTSEC-2026-0001: x.\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n",
+    "# Ignoring RUSTSEC-2026-0001.\n# REVIEW BY 2026-11-04\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n",
   ]) {
     assert.throws(() => parseReviewDates(ci), /under a `# --ignore` heading/, ci);
   }
 });
 
 test("parseReviewDates takes ids from the heading only, and needs a word boundary", () => {
-  const ids = (block) => parseReviewDates(`${block}\n  cargo audit --ignore RUSTSEC-2026-0001\n`).map((r) => r.ids);
+  const ids = (block) => parseReviewDates(`${block}\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n`).map((r) => r.ids);
   assert.deepEqual(ids("# --ignore RUSTSEC-2026-0001: see RUSTSEC-2026-0002.\n# REVIEW BY 2026-11-04."), [["RUSTSEC-2026-0001"]]);
   assert.deepEqual(
     ids("# --ignore RUSTSEC-2026-0001: x.\n# quoting # --ignore RUSTSEC-2020-0001 here\n# REVIEW BY 2026-11-04."),
@@ -136,12 +141,12 @@ test("parseReviewDates takes ids from the heading only, and needs a word boundar
 });
 
 test("parseReviewDates treats other wording as prose", () => {
-  const ci = "# --ignore RUSTSEC-2026-0001: x. Disclosed 2026-05-13.\n# Re-assess by 2020-01-01.\n  cargo audit --ignore RUSTSEC-2026-0001\n";
+  const ci = "# --ignore RUSTSEC-2026-0001: x. Disclosed 2026-05-13.\n# Re-assess by 2020-01-01.\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n";
   assert.deepEqual(parseReviewDates(ci), []);
 });
 
 test("parseReviewDates stops at the step boundary, however the step starts", () => {
-  const ci = "# REVIEW BY 2020-01-01\n- run: echo\n- id: audit\n  cargo audit --ignore RUSTSEC-2026-0001\n";
+  const ci = "# REVIEW BY 2020-01-01\n- run: echo\n- id: audit\n  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001\n";
   assert.deepEqual(parseReviewDates(ci), []);
 });
 
@@ -151,11 +156,11 @@ test("parseReviewDates only reads the comments of the step holding the command",
     "- name: audit",
     "# --ignore RUSTSEC-2026-0001: x.",
     '  run: echo "REVIEW BY 2020-01-01"',
-    "  cargo audit --ignore RUSTSEC-2026-0001",
+    "  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001",
     "# a later job, review by anyone, REVIEW BY 2020-01-01",
   ].join("\n");
   assert.deepEqual(parseReviewDates(ci), []);
-  assert.throws(() => parseReviewDates("# REVIEW BY 2026-11-04\n"), /no `cargo audit/);
+  assert.throws(() => parseReviewDates("# REVIEW BY 2026-11-04\n"), /no `node scripts\/ci-cargo-audit-gate\.mjs`/);
 });
 
 test("firedAdvisories counts warnings, and allows a yanked crate with no advisory", () => {
@@ -293,7 +298,7 @@ exit 0
 
 const CLI_CI = `# --ignore RUSTSEC-2026-0001: x.
 # REVIEW BY 2026-11-04.
-  cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0001 --ignore RUSTSEC-2026-0002
+  node scripts/ci-cargo-audit-gate.mjs --ignore RUSTSEC-2026-0001 --ignore RUSTSEC-2026-0002
 `;
 
 // RUSTSEC-2026-0002 fires nowhere, so this input always has a stale ignore.
