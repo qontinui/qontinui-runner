@@ -389,6 +389,11 @@ pub struct AppState {
     pub api_lan_bound: AtomicBool,
     /// Shared PID tracker for spawned AI (Claude CLI) processes.
     /// Shared between AppState (for shutdown cleanup) and ApiState (for stop endpoints).
+    ///
+    /// A path that stops one of these processes on purpose takes its pid out
+    /// BEFORE signalling it. A pid still here when the process exits means
+    /// nobody asked for the exit, so a structured session is recovered as
+    /// crashed (`session::structured_exit`).
     pub ai_pid_tracker: Arc<Mutex<Vec<u32>>>,
     /// In-memory canvas state for A2UI panels.
     /// Agent sends structured JSON panels via HTTP; frontend renders them.

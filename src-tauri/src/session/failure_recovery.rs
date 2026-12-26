@@ -27,7 +27,7 @@
 //! | `migrate_account` | `terminal::account_migration::handle_usage_limit_hint` — its usage probe confirms (Hint → Confirmed) or refutes (clears) the failure before anything moves; a stop that cannot move now is parked (`wait_until_reset`) and re-entered at its reset | the in-place restart on a rotated account ([`StructuredRestart`]) |
 //! | `backoff_then_retry` | none: the CLI's TUI owns its own retry, and the runner holds the account (no rotation) | in-place restart on the SAME account after [`backoff_delay`] |
 //! | `handoff_new_session` | `terminal::context_watcher`'s trigger (its flag, threshold and once-per-session debounce apply) | none: the lane has no handoff machinery, so the failure is stated as manual |
-//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart on the same account, once a failure is recorded: a child that exits with stderr the classifier does not recognise and no typed failure before it records none, and is not restarted |
+//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart on the same account, resuming the CLI's own conversation where this machine holds it. [`super::structured_exit`] decides which exits are crashes; one after an interrupt, or of a session whose caller recovers it, is recorded but stated as manual |
 //! | `never` (and the two unproduced policies) | none | none |
 //!
 //! Every automatic restart is bounded per session over a rolling window:
@@ -79,11 +79,14 @@ pub enum Lane {
 /// Restarts one stream-json session in place. Implemented by the lane itself
 /// (`claude_session::session`), which owns spawn + conversation replay.
 pub trait StructuredRestart: Send + Sync {
-    /// Whether the restart is still wanted, asked AFTER any backoff wait and
-    /// before restarting: `Err(why)` when the session the failure belonged to
-    /// is no longer the one registered under its id (the operator closed it,
-    /// or something replaced it) or the runner is draining. A backoff restart
-    /// that skipped this check resurrected sessions closed during the wait.
+    /// Whether the restart is wanted: `Err(why)` when the exit itself rules
+    /// one out ([`super::structured_exit::ExitReport::refusal`]), when the
+    /// session the failure belonged to is no longer the one registered under
+    /// its id (the operator closed it, or something replaced it), or when the
+    /// runner is draining. Asked before a restart slot is spent, so the first
+    /// announcement already says no restart is coming, and again AFTER any
+    /// backoff wait: a backoff restart that skipped the second check
+    /// resurrected sessions closed during the wait.
     fn still_wanted(&self) -> Result<(), String>;
     /// Restart the session under its existing id. With `rotate_account` the
     /// runner first moves to another account; without it the account stays.
@@ -662,9 +665,14 @@ fn exit_tail_of_structured_failure(
     ) {
         return None;
     }
+    recent_typed_failure(session_id, now)
+}
+
+/// The typed failure a stream-json session's exit at `now` is the tail of.
+fn recent_typed_failure(session_id: &str, now: Instant) -> Option<SessionFailure> {
     with_store(|store| {
         store
-            .get(session_id.as_str())?
+            .get(session_id)?
             .failures
             .iter()
             .filter(|s| s.failure.evidence.source == FailureEvidenceSource::StructuredEvent)
@@ -672,6 +680,20 @@ fn exit_tail_of_structured_failure(
             .max_by_key(|s| (fold_precedence(s.failure.kind), s.seq))
             .map(|s| s.failure.clone())
     })
+}
+
+/// Whether a stream-json session's exit already has a failure with a name: its
+/// `stderr` is one the classifier recognises, or a typed failure frame came
+/// within [`EXIT_FOLD_WINDOW`]. Without one the exit status is all there is.
+pub fn structured_exit_is_named(session_id: &str, provider: &str, stderr: &str) -> bool {
+    let profile = qontinui_runner_lib::cli_profile::profile_for(provider);
+    recent_typed_failure(session_id, Instant::now()).is_some()
+        || classify_for(
+            &FailureSignal::Stderr(stderr.to_string()),
+            provider,
+            profile,
+        )
+        .is_some()
 }
 
 /// Which typed failure a session's exit executes when one turn stated several.
@@ -768,7 +790,10 @@ fn plan_for_with(
             | RecoveryPolicy::WaitUntilReset
             | RecoveryPolicy::LoginThenResume => Plan::Nothing,
         },
-        RecoveryTarget::Structured { session_id, .. } => {
+        RecoveryTarget::Structured {
+            session_id,
+            restart,
+        } => {
             let rotate = match policy {
                 RecoveryPolicy::MigrateAccount => true,
                 RecoveryPolicy::ResumeSameId | RecoveryPolicy::BackoffThenRetry => false,
@@ -781,6 +806,9 @@ fn plan_for_with(
                 | RecoveryPolicy::WaitUntilReset
                 | RecoveryPolicy::LoginThenResume => return Plan::Nothing,
             };
+            if let Err(why) = restart.still_wanted() {
+                return Plan::Declined(why);
+            }
             let Some(attempt) = take_restart_slot(session_id, now) else {
                 return Plan::Declined(format!(
                     "its automatic restart cap ({STRUCTURED_RESTART_CAP} an hour) is spent"
@@ -1225,7 +1253,11 @@ pub(crate) fn pty_exit_signal(
             return FailureSignal::HandshakeTimeout;
         }
     }
-    FailureSignal::Exit { code: exit.code }
+    // The PTY layer folds a signal into the code (`terminal::pane_io`).
+    FailureSignal::Exit {
+        code: exit.code,
+        signal: None,
+    }
 }
 
 /// How many of the exit screen's last non-blank rows a resume-failure marker
@@ -1991,7 +2023,10 @@ mod tests {
             &sink,
             key,
             &restart,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             now,
             &no_sleep,
         )
@@ -2005,7 +2040,10 @@ mod tests {
             &sink,
             key,
             &restart,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             now,
             &no_sleep,
         )
@@ -2031,7 +2069,10 @@ mod tests {
         .unwrap();
         assert!(exit_tail_of_structured_failure(
             &pty(pty_key),
-            &FailureSignal::Exit { code: Some(1) },
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None
+            },
             Instant::now(),
         )
         .is_none());
@@ -2070,7 +2111,10 @@ mod tests {
             &sink,
             key,
             &restart,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             now,
             &|d| slept.lock().unwrap().push(d),
         )
@@ -2109,7 +2153,10 @@ mod tests {
             &sink,
             key,
             &restart,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             later,
             &no_sleep,
         )
@@ -2155,6 +2202,65 @@ mod tests {
         remove_where(key, |_| true);
     }
 
+    /// A crash's exit is judged with the typed failure that came just before it:
+    /// the frame names it, so the exit is its tail and records nothing new. A
+    /// stop after such a frame reports nothing at all, so its deferred restart
+    /// never runs.
+    #[test]
+    fn a_typed_failure_names_the_exit_that_follows_it() {
+        use crate::claude_session::SessionState;
+        use crate::session::structured_exit::{
+            decide, ChildExit, ExitDecision, ExitObservation, PidTracking,
+        };
+        let key = "fr-test-named-exit";
+        assert!(!structured_exit_is_named(key, provider(), "boom"));
+        record_only(
+            key,
+            Lane::Structured,
+            provider(),
+            &structured_frame(Some("rejected"), None),
+        )
+        .expect("recorded");
+        assert!(structured_exit_is_named(key, provider(), "boom"));
+
+        let seen = ExitObservation {
+            child: ChildExit::Exited {
+                code: Some(1),
+                signal: None,
+            },
+            state_at_exit: SessionState::Ready,
+            state_before_close: SessionState::Ready,
+            stdin_open: true,
+            pid_tracking: PidTracking::StillTracked,
+            recovery_owned_by_caller: false,
+            failure_is_named: true,
+            stderr: "boom".into(),
+        };
+        let stopped = ExitObservation {
+            pid_tracking: PidTracking::StopRequested,
+            ..seen.clone()
+        };
+        assert!(matches!(decide(&stopped), ExitDecision::Nothing(_)));
+
+        let ExitDecision::Report(report) = decide(&seen) else {
+            panic!("the exit is reported");
+        };
+        let restart = Counting::new();
+        let failure = report_structured(
+            &Recorder::default(),
+            key,
+            &restart,
+            report.signal,
+            Instant::now(),
+            &no_sleep,
+        )
+        .expect("the frame's failure");
+        assert_eq!(failure.kind, FailureKind::QuotaExhausted);
+        assert_eq!(restart.calls(), [true], "the frame's own policy");
+        assert_eq!(active(key).len(), 1, "one failure, not two");
+        remove_where(key, |_| true);
+    }
+
     /// M3 + U3: every structured restart policy shares one per-session cap.
     /// Past it the failure stays active, announced as manual — never as the
     /// automatic action that is not coming.
@@ -2171,7 +2277,10 @@ mod tests {
                 &sink,
                 key,
                 &restart,
-                FailureSignal::Exit { code: Some(1) },
+                FailureSignal::Exit {
+                    code: Some(1),
+                    signal: None,
+                },
                 now,
                 &no_sleep,
             )
@@ -2185,7 +2294,10 @@ mod tests {
             &sink,
             key,
             &restart,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             now,
             &no_sleep,
         )
@@ -2212,7 +2324,10 @@ mod tests {
             &sink,
             key,
             &restart,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             now,
             &no_sleep,
         )
@@ -2305,7 +2420,10 @@ mod tests {
         let target = || structured("fr-test-arms", restart.clone());
         let failure = |policy| {
             let mut f = classify(
-                &FailureSignal::Exit { code: Some(1) },
+                &FailureSignal::Exit {
+                    code: Some(1),
+                    signal: None,
+                },
                 qontinui_runner_lib::cli_profile::profile_for(provider()).unwrap(),
             )
             .unwrap();
@@ -2452,7 +2570,10 @@ mod tests {
             &pty(old),
             provider(),
             None,
-            &FailureSignal::Exit { code: Some(1) },
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
         )
         .unwrap();
         sink.take();
@@ -2507,7 +2628,10 @@ mod tests {
             &pty(old),
             provider(),
             None,
-            &FailureSignal::Exit { code: Some(1) },
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
         )
         .unwrap();
         sink.take();
@@ -2631,7 +2755,10 @@ mod tests {
             &pty(key),
             provider(),
             None,
-            &FailureSignal::Exit { code: Some(0) }
+            &FailureSignal::Exit {
+                code: Some(0),
+                signal: None
+            }
         )
         .is_none());
         assert!(active(key).is_empty());
@@ -2861,7 +2988,10 @@ mod tests {
         // And the decision says so up front: a codex exit is never planned
         // as a resume, even under a policy that asks for one.
         let mut f = classify(
-            &FailureSignal::Exit { code: Some(1) },
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             qontinui_runner_lib::cli_profile::profile_for(
                 qontinui_runner_lib::cli_profile::claude::ID,
             )
@@ -2903,7 +3033,10 @@ mod tests {
         );
         let record = store.get(&sid).unwrap();
         let f = classify(
-            &FailureSignal::Exit { code: Some(1) },
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
             qontinui_runner_lib::cli_profile::profile_for(
                 qontinui_runner_lib::cli_profile::claude::ID,
             )

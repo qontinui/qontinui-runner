@@ -25,9 +25,14 @@ use crate::findings::{
     Finding, FindingCategoryExt, FindingParser, FindingSeverityExt, ParsedFinding,
 };
 use crate::mcp::shared::{emit_ai_output, AiSessionContext, FindingContext, ProgressContext};
+use crate::session::structured_exit::{
+    decide, last_stderr_line, untrack_exited_pid, ChildExit, ExitDecision, ExitObservation,
+    RestartCause,
+};
 use crate::workflow_state::{ParsedProgress, ProgressParser};
 
 use super::dispatcher;
+use super::restored_conversation::{self, Conversation};
 use super::runner::{cli_session_pin, stream_json_launch_spec, CliPin};
 use super::state::{SessionState, SessionStateTracker};
 use super::writer::StdinWriter;
@@ -59,6 +64,16 @@ pub struct WorktreeInfo {
 /// everything [`ClaudeSession::restart_in_place`] needs, captured by the
 /// waiter thread when the child exits.
 struct StructuredLaneRestart {
+    /// Why the exit is restarted; decides what the restart sends.
+    cause: RestartCause,
+    /// Why this exit must not be restarted at all.
+    refusal: Option<&'static str>,
+    /// The CLI session the dead child ran, which a restart resumes.
+    cli_session_id: String,
+    /// The dead session's queued messages: accepted, never sent to the CLI.
+    unsent_messages: Arc<Mutex<VecDeque<String>>>,
+    /// The caller recovers this session itself; its replacement stays so.
+    recovery_owned_by_caller: bool,
     app: tauri::AppHandle,
     session_id: String,
     session_ctx: Option<AiSessionContext>,
@@ -79,6 +94,9 @@ struct StructuredLaneRestart {
 impl crate::session::failure_recovery::StructuredRestart for StructuredLaneRestart {
     fn still_wanted(&self) -> Result<(), String> {
         use tauri::Manager;
+        if let Some(why) = self.refusal {
+            return Err(why.to_string());
+        }
         let sm = self
             .app
             .try_state::<Arc<crate::claude_session::manager::SessionManager>>()
@@ -87,16 +105,7 @@ impl crate::session::failure_recovery::StructuredRestart for StructuredLaneResta
     }
 
     fn restart(&self, rotate_account: bool) -> Result<(), String> {
-        ClaudeSession::restart_in_place(
-            &self.app,
-            &self.session_id,
-            self.session_ctx.as_ref(),
-            &self.working_dir,
-            self.account.as_ref(),
-            rotate_account,
-            self.permission.clone(),
-            &self.dead_instance,
-        )
+        ClaudeSession::restart_in_place(self, rotate_account)
     }
 }
 
@@ -298,6 +307,8 @@ pub struct ClaudeSession {
     /// `2026-09-20-ai-session-handling-is-claude-shaped-provider-manifest-and-failure-taxonomy`,
     /// Phase 9). Shared with the stdout reader.
     permissions: Arc<super::permission::PermissionBroker>,
+    /// Set by [`Self::mark_recovery_owned_by_caller`]; the waiter reads it.
+    recovery_owned_by_caller: Arc<AtomicBool>,
 }
 
 // SAFETY: ClaudeSession contains a raw Windows handle (RawHandle = *mut c_void) for the stdout
@@ -356,6 +367,7 @@ impl ClaudeSession {
         permission: crate::session::launch_spec::PermissionMode,
     ) -> Result<Self, crate::terminal::spawn_refusal::SpawnFailure> {
         let child_started = std::cell::Cell::new(false);
+        let account_ctx = session_ctx.clone();
         Self::spawn_body(
             working_dir,
             session_id,
@@ -369,8 +381,9 @@ impl ClaudeSession {
             tool_policy,
             cli_session_ctx,
             agent_log_emitter,
-            permission,
+            account_ctx.as_ref(),
             &child_started,
+            permission,
         )
         .map_err(|message| spawn_failure(child_started.get(), message))
     }
@@ -392,12 +405,16 @@ impl ClaudeSession {
         tool_policy: Option<&crate::workflow::dag_schema::ToolPolicy>,
         cli_session_ctx: Option<&crate::claude_session::runner::CliSessionContext>,
         agent_log_emitter: Option<super::coord_register::AgentLogEmitter>,
+        // The ctx the account is read from: the session's own, except where a
+        // session with no ctx (a relay chat) is resumed and its account must
+        // still be named without tagging its output.
+        account_ctx: Option<&AiSessionContext>,
+        child_started: &std::cell::Cell<bool>,
         // Caller-authoritative permission posture. Every autonomous site
         // passes `PermissionMode::BypassPermissions`; only an operator's
         // structured launch from an interactive surface passes `Prompt`
         // (pinned by `permission::tests::every_spawn_site_*`).
         permission: crate::session::launch_spec::PermissionMode,
-        child_started: &std::cell::Cell<bool>,
     ) -> Result<Self, String> {
         info!(
             "Spawning interactive Claude session: {} in {} (permission: {:?})",
@@ -426,7 +443,7 @@ impl ClaudeSession {
         let ai_settings = crate::settings::get_ai_settings();
         let resolved_account = Self::resolve_account(
             &ai_settings.claude_cli,
-            session_ctx.as_ref(),
+            account_ctx,
             crate::ai_provider::pick_best_account,
         );
         let carried_account = Self::carried_account(&resolved_account);
@@ -455,6 +472,9 @@ impl ClaudeSession {
         // the id is in argv where the session census reads it (see
         // `runner::CliPin`).
         let cli_pin = cli_session_pin(cli_session_ctx);
+        let cli_session_id = match &cli_pin {
+            CliPin::Resume(id) | CliPin::New(id) => id.clone(),
+        };
         match &cli_pin {
             CliPin::Resume(id) => info!(
                 "Resuming Claude CLI session {} for interactive session {}",
@@ -1403,22 +1423,20 @@ impl ClaudeSession {
         // Interactive-agent log emitter (Phase 1b) — the waiter emits the
         // terminal `session_closed` line + final flush when the CLI exits.
         let agent_log_emitter_for_waiter = agent_log_emitter.clone();
+        let unsent_messages_for_waiter = pending_messages.clone();
+        let recovery_owned_by_caller = Arc::new(AtomicBool::new(false));
+        let recovery_owned_for_waiter = recovery_owned_by_caller.clone();
 
         thread::spawn(move || {
             // Wait for the child process to exit
-            Self::wait_for_child(child, &session_id_for_waiter);
-            // A deliberate `close()` (or a worktree promotion) force-closes the
-            // state before the child goes; an exit nobody asked for leaves it
-            // open. Only the latter is a failure to recover from.
-            let closed_deliberately = state_for_waiter.get() == SessionState::Closed;
-
-            // Remove PID from tracker
-            if let Some(ref tracker) = pid_tracker_for_waiter {
-                if let Ok(mut pids) = tracker.lock() {
-                    pids.retain(|&p| p != child_pid_for_waiter);
-                    info!("Unregistered AI process PID {}", child_pid_for_waiter);
-                }
-            }
+            let child_exit = Self::wait_for_child(child, &session_id_for_waiter);
+            // What `structured_exit::decide` needs, in this order: each of the
+            // steps below changes what the next one would have read.
+            let state_at_exit = state_for_waiter.get();
+            let stdin_open = writer_for_waiter.is_open();
+            let pid_tracking =
+                untrack_exited_pid(pid_tracker_for_waiter.as_deref(), child_pid_for_waiter);
+            info!("AI process PID {child_pid_for_waiter} exited (tracker: {pid_tracking:?})");
 
             // Close stdin
             writer_for_waiter.close();
@@ -1450,11 +1468,14 @@ impl ClaudeSession {
                 .map(|s| s.clone())
                 .unwrap_or_default();
 
+            // The stdout thread has had time to handle the child's last frames,
+            // so this read says whether a turn was still running.
+            let state_before_close = state_for_waiter.get();
             // Transition to Closed
             state_for_waiter.force_close();
             info!(
-                "Session {} process exited, state -> Closed (deliberate={})",
-                session_id_for_waiter, closed_deliberately
+                "Session {} process exited, state {} -> Closed",
+                session_id_for_waiter, state_before_close
             );
 
             // Review notes sent into this worker are never confirmed from a
@@ -1475,16 +1496,59 @@ impl ClaudeSession {
                 emitter.close();
             }
 
-            // The exit's stderr is a failure SIGNAL, not a decision: the
-            // classifier names the kind and the one recovery table acts on it
-            // (plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 7).
+            // The exit is a failure SIGNAL, not a recovery: `decide` says what
+            // it reports, the classifier names the kind and the one recovery
+            // table acts on it (plan
+            // 2026-09-20-ai-session-handling-is-claude-shaped, Phase 7).
             // A quota or budget exhaustion migrates the account through
             // `restart_in_place(rotate = true)` — this lane's arm of the
             // `migrate_account` policy; a rate limit or an overload restarts
-            // on the SAME account after a bounded backoff. Runs on this
-            // dedicated waiter thread, which is free to wait out that backoff.
-            if !closed_deliberately {
+            // on the SAME account after a bounded backoff; a crash resumes the
+            // same session. Runs on this dedicated waiter thread, which is
+            // free to wait out that backoff.
+            let provider = qontinui_runner_lib::cli_profile::claude::ID;
+            let recovery_owned_by_caller = recovery_owned_for_waiter.load(Ordering::SeqCst);
+            let last_stderr = last_stderr_line(&stderr_output);
+            let decision = decide(&ExitObservation {
+                child: child_exit,
+                state_at_exit,
+                state_before_close,
+                stdin_open,
+                pid_tracking,
+                recovery_owned_by_caller,
+                failure_is_named: crate::session::failure_recovery::structured_exit_is_named(
+                    &session_id_for_waiter,
+                    provider,
+                    &stderr_output,
+                ),
+                stderr: stderr_output,
+            });
+            if child_exit == ChildExit::WaitFailed {
+                warn!(
+                    "Session {session_id_for_waiter}: its process could not be waited for and may \
+                     still be running; it will not be restarted"
+                );
+            }
+            let report = match decision {
+                ExitDecision::Report(report) => Some(report),
+                ExitDecision::Nothing(why) => {
+                    info!(
+                        session_id = %session_id_for_waiter,
+                        exit = ?child_exit,
+                        last_stderr,
+                        why,
+                        "stream-json session exit is not a failure"
+                    );
+                    None
+                }
+            };
+            if let Some(report) = report {
                 let restart = Arc::new(StructuredLaneRestart {
+                    cause: report.cause,
+                    refusal: report.refusal,
+                    cli_session_id,
+                    unsent_messages: unsent_messages_for_waiter,
+                    recovery_owned_by_caller,
                     app: app_handle_for_waiter.clone(),
                     session_id: session_id_for_waiter.clone(),
                     session_ctx: session_ctx_for_waiter.clone(),
@@ -1514,8 +1578,6 @@ impl ClaudeSession {
                         }));
                     }
                 };
-                let signal = crate::session::failure::FailureSignal::Stderr(stderr_output);
-                let provider = qontinui_runner_lib::cli_profile::claude::ID;
                 crate::session::failure_recovery::report_then(
                     crate::session::failure_recovery::RecoveryTarget::Structured {
                         session_id: session_id_for_waiter.clone(),
@@ -1523,10 +1585,12 @@ impl ClaudeSession {
                     },
                     provider,
                     None,
-                    signal,
+                    report.signal,
                     |failure| {
                         warn!(
                             session_id = %session_id_for_waiter,
+                            exit = ?child_exit,
+                            last_stderr,
                             kind = ?failure.kind,
                             policy = ?failure.recovery_policy,
                             "stream-json session exited with a classified failure"
@@ -1621,6 +1685,7 @@ impl ClaudeSession {
             agent_log_emitter,
             permissions,
             account: carried_account,
+            recovery_owned_by_caller,
         })
     }
 
@@ -1709,6 +1774,14 @@ impl ClaudeSession {
         &self.holder_name
     }
 
+    /// The caller recovers this session itself (the conductor fails the
+    /// subtask, a workflow phase retries), so a crash is recorded but the
+    /// runner does not restart it: that would leave a live agent on work its
+    /// caller has already written off. Call it right after [`Self::spawn`].
+    pub fn mark_recovery_owned_by_caller(&self) {
+        self.recovery_owned_by_caller.store(true, Ordering::SeqCst);
+    }
+
     /// Whether a user has interacted with this session.
     pub fn has_user_interacted(&self) -> bool {
         self.user_has_interacted.load(Ordering::Relaxed)
@@ -1768,8 +1841,10 @@ impl ClaudeSession {
     }
 
     /// Send a user message. If Ready, sends immediately. If Processing, queues it.
-    /// Returns true if sent immediately, false if queued.
-    pub fn send_user_message(&self, message: &str) -> Result<bool, String> {
+    /// Returns true if sent immediately, false if queued. Callers go through
+    /// [`super::SessionManager::send_user_message`], which adds the context
+    /// waiting for this session's next message.
+    pub(super) fn send_user_message(&self, message: &str) -> Result<bool, String> {
         let state = self.state_tracker.get();
 
         if !state.can_send_message() {
@@ -2310,6 +2385,9 @@ impl ClaudeSession {
             self.permissions.mode(),
         )
         .map_err(|e| format!("promote_to_worktree: respawn failed: {}", e))?;
+        if self.recovery_owned_by_caller.load(Ordering::SeqCst) {
+            new_session.mark_recovery_owned_by_caller();
+        }
 
         // 8. Replay history, if any, BEFORE swapping into self. This way if the
         //    initial prompt fails we know the in-place swap hasn't happened yet
@@ -2382,37 +2460,30 @@ impl ClaudeSession {
         Some((limited, rotated))
     }
 
-    /// Restart an exited session in place, under the same id, replaying its
-    /// conversation from the DB output log — the structured lane's recovery
-    /// mechanism, driven by `session::failure_recovery`'s table.
+    /// Restart an exited session in place, under the same id, with its
+    /// conversation — the structured lane's recovery mechanism, driven by
+    /// `session::failure_recovery`'s table.
     ///
     /// With `rotate_account` it first moves off the account THIS session ran
     /// under ([`Self::rate_limit_rotation`]: `account`, else the ambient
     /// default it inherited): that is the `migrate_account` policy's
     /// structured-lane arm (quota or budget exhausted), and the respawn carries
     /// the rotated-to account as `Picked`. Without it the session stays on its
-    /// own account, carried the way a worktree promotion carries it
-    /// ([`Self::promotion_session_ctx`]): the `backoff_then_retry` and
-    /// `resume_same_id` arms, because no account switch fixes a rate limit, an
-    /// overload or a lost process.
+    /// own account: the `backoff_then_retry` and `resume_same_id` arms, because
+    /// no account switch fixes a rate limit, an overload or a lost process.
     ///
-    /// Reads conversation history from the DB output_log, spawns a new
-    /// ClaudeSession with a replay prompt, and re-registers it in the
-    /// SessionManager.
-    #[allow(clippy::too_many_arguments)]
-    fn restart_in_place(
-        app_handle: &tauri::AppHandle,
-        session_id: &str,
-        session_ctx: Option<&AiSessionContext>,
-        working_dir: &str,
-        account: Option<&crate::ai_provider::AccountChoice>,
-        rotate_account: bool,
-        permission: crate::session::launch_spec::PermissionMode,
-        dead_instance: &SessionStateTracker,
-    ) -> Result<(), String> {
+    /// On its own account the restart resumes the dead child's CLI session, so
+    /// the CLI id stays the same and chat boot recovery later finds every turn.
+    /// Otherwise it replays the history in the DB output_log
+    /// ([`restored_conversation`]). It re-registers the new ClaudeSession in
+    /// the SessionManager.
+    fn restart_in_place(dead: &StructuredLaneRestart, rotate_account: bool) -> Result<(), String> {
         use crate::ai_provider::{rotate_account_on_rate_limit, AccountChoice};
         use tauri::Manager;
 
+        let app_handle = &dead.app;
+        let session_id = dead.session_id.as_str();
+        let session_ctx = dead.session_ctx.as_ref();
         let sm = app_handle
             .try_state::<Arc<crate::claude_session::manager::SessionManager>>()
             .ok_or("SessionManager not available for restart")?
@@ -2424,10 +2495,10 @@ impl ClaudeSession {
         //    default, that default dir. Never for a restart nobody wants any
         //    more: rotation cools an account and moves the runner's own, so an
         //    abandoned restart must not do it.
-        let ran_under = account.map(AccountChoice::dir);
+        let ran_under = dead.account.as_ref().map(AccountChoice::dir);
         let rotated = rotate_if_still_wanted(
             rotate_account,
-            || Self::restart_still_wanted(&sm, session_id, dead_instance),
+            || Self::restart_still_wanted(&sm, session_id, &dead.dead_instance),
             || {
                 Self::rate_limit_rotation(
                     ran_under,
@@ -2442,13 +2513,41 @@ impl ClaudeSession {
                 session_id, limited
             );
         }
+
+        // 2. Where the conversation comes from.
+        let conversation = restored_conversation::choose(
+            rotate_account,
+            dead.cause,
+            || {
+                crate::terminal::transcript::resume_account_on_this_machine(
+                    crate::terminal::transcript::child_config_dir(ran_under).as_deref(),
+                    &dead.working_dir,
+                    &dead.cli_session_id,
+                    &crate::settings::get_ai_settings().claude_cli,
+                )
+                .into_session_account()
+                .map(|(account, _inherit_ambient)| account)
+            },
+            || {
+                Self::build_replay_from_history(session_id, session_ctx).map_err(
+                    |BuildReplayErr::NoPg| {
+                        "no PG connection for reading conversation history".to_string()
+                    },
+                )
+            },
+        )?;
+
         // The account the respawn carries — never re-read from the shared
-        // resolved dir, which a sibling's pick may already have rewritten. The
-        // rotation is the runner's own choice, so it rides as `Picked`
-        // (credentials re-checked, not reported as a caller pin).
-        let carried = match rotated {
-            Some((_, new_config_dir)) => Some(AccountChoice::Picked(new_config_dir)),
-            None => account.cloned(),
+        // resolved dir, which a sibling's pick may already have rewritten. A
+        // resume must run where its transcript is; a rotation is the runner's
+        // own choice, so it rides as `Picked` (credentials re-checked, not
+        // reported as a caller pin).
+        let cli_session_ctx = conversation.cli_session(&dead.cli_session_id);
+        let resumes = cli_session_ctx.is_some();
+        let carried = match (&conversation, rotated) {
+            (Conversation::Resumed(account), _) => account.clone(),
+            (_, Some((_, new_config_dir))) => Some(AccountChoice::Picked(new_config_dir)),
+            (_, None) => dead.account.clone(),
         };
         let config_dir = carried
             .as_ref()
@@ -2460,25 +2559,24 @@ impl ClaudeSession {
             .unwrap_or(&config_dir)
             .to_string();
         info!(
-            "Session {}: restarting in place on account '{}' (rotated={})",
-            session_id, label, rotate_account
+            "Session {}: restarting in place on account '{}' (rotated={}, resumes CLI session={})",
+            session_id, label, rotate_account, resumes
         );
 
-        // 2. Read conversation history from DB
-        let conversation_context = match Self::build_replay_from_history(session_id, session_ctx) {
-            Ok(replay) => replay,
-            Err(BuildReplayErr::NoPg) => {
-                return Err("no PG connection for reading conversation history".to_string());
-            }
-        };
-
         // 3. Spawn new session
-        //    With no session ctx there is no carrier for the account; the
-        //    restart then takes its own fresh pick, which cannot land on a
-        //    just-cooled account unless every account is.
-        let new_session_ctx = Self::promotion_session_ctx(carried, session_ctx.cloned());
-        let new_session = match Self::spawn(
-            working_dir,
+        //    With no session ctx there is no carrier for the account; a replay
+        //    then takes its own fresh pick, which cannot land on a just-cooled
+        //    account unless every account is. A resume cannot: it finds its
+        //    conversation on one account only, so that one is named here.
+        let account_ctx = match session_ctx {
+            Some(ctx) => Some(ctx.clone()),
+            None if resumes => Some(AiSessionContext::for_session(session_id, session_id)),
+            None => None,
+        };
+        let account_ctx = Self::promotion_session_ctx(carried, account_ctx);
+        let new_session_ctx = session_ctx.and(account_ctx.clone());
+        let new_session = match Self::spawn_body(
+            &dead.working_dir,
             session_id,
             app_handle,
             new_session_ctx,
@@ -2488,13 +2586,15 @@ impl ClaudeSession {
             None, // model_override
             None, // worktree (an in-place restart preserves the original cwd)
             None, // tool_policy (an in-place restart preserves the original policy-less spawn)
-            None, // cli_session_ctx — in-process restart does its own replay; no --resume
+            cli_session_ctx.as_ref(),
             // agent_log_emitter — this associated fn has no `self` handle to the
             // emitter; a restart is a fresh process and the prior waiter
             // already emitted `session_closed`. No-op here.
             None,
+            account_ctx.as_ref(),
+            &std::cell::Cell::new(false), // nothing here was allocated for the child
             // The restarted process keeps the dead one's posture.
-            permission,
+            dead.permission.clone(),
         ) {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -2512,22 +2612,39 @@ impl ClaudeSession {
                 return Err(format!("restart spawn failed: {e}"));
             }
         };
+        if dead.recovery_owned_by_caller {
+            new_session.mark_recovery_owned_by_caller();
+        }
 
         // Swap the dead instance for the new one under the same id — only if
         // the dead instance is STILL what is registered — and only THEN send
-        // the replay. The spawn above waits up to a minute for `initialize`;
+        // anything. The spawn above waits up to a minute for `initialize`;
         // an operator who closed the session in that time must neither find
         // it resurrected nor have it run one more turn.
+        let unsent: Vec<String> = dead
+            .unsent_messages
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default();
+        let delivery = restored_conversation::delivery(&conversation, dead.cause, unsent);
+        let restored = match (&conversation, &delivery.with_next_message) {
+            (Conversation::Empty, _) => "There was no earlier conversation to restore.",
+            (_, Some(_)) => "Its earlier conversation goes in with your next message.",
+            (_, None) => "Conversation context restored.",
+        };
         commit_restart(
             || {
                 sm.replace_if(session_id, new_session.clone(), |current| {
-                    current.is_instance(dead_instance)
+                    current.is_instance(&dead.dead_instance)
                 })
             },
             || {
-                if let Some(ref replay_prompt) = conversation_context {
-                    if let Err(e) = new_session.send_initial_prompt(replay_prompt) {
-                        warn!("Failed to send replay prompt: {}", e);
+                if let Some(context) = delivery.with_next_message {
+                    sm.push_pending_context(session_id, context);
+                }
+                if let Some(prompt) = &delivery.turn {
+                    if let Err(e) = new_session.send_initial_prompt(prompt) {
+                        warn!("Failed to send the restarted session its prompt: {}", e);
                     }
                 }
             },
@@ -2550,10 +2667,7 @@ impl ClaudeSession {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 emit_ai_output(
                     app_handle,
-                    &format!(
-                        "Session restarted on account '{}'. Conversation context restored.",
-                        label
-                    ),
+                    &format!("Session restarted on account '{label}'. {restored}"),
                     "status",
                     None,
                     Some(ctx),
@@ -2640,20 +2754,20 @@ impl ClaudeSession {
         crate::terminal::scrub_credential_env_std(cmd);
     }
 
-    /// Internal: wait for child process to exit.
-    fn wait_for_child(mut child: Child, session_id: &str) {
+    /// Internal: wait for child process to exit, and say how it ended.
+    fn wait_for_child(mut child: Child, session_id: &str) -> ChildExit {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     info!("Session {} child process exited: {:?}", session_id, status);
-                    return;
+                    return status.into();
                 }
                 Ok(None) => {
                     thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => {
                     error!("Session {} error waiting for child: {}", session_id, e);
-                    return;
+                    return ChildExit::WaitFailed;
                 }
             }
         }
@@ -3076,6 +3190,54 @@ mod tests {
         assert!(!before.child_started);
         assert_eq!(before.message, "model gateway refused");
         assert!(super::spawn_failure(true, "init timeout".to_string()).child_started);
+    }
+
+    /// What `structured_exit::decide` judges by is what the child really did.
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_child_says_how_the_child_ended() {
+        use crate::session::structured_exit::ChildExit;
+        let exited = |code, signal| ChildExit::Exited { code, signal };
+        for (script, ended) in [
+            ("exit 0", exited(Some(0), None)),
+            ("exit 3", exited(Some(3), None)),
+            ("kill -9 $$", exited(None, Some(9))),
+        ] {
+            let child = std::process::Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .expect("sh");
+            assert_eq!(
+                super::ClaudeSession::wait_for_child(child, "test"),
+                ended,
+                "{script}"
+            );
+        }
+    }
+
+    /// The waiter reads each observation before the step that would change it.
+    #[test]
+    fn the_waiter_observes_before_it_changes_anything() {
+        let src = include_str!("session.rs");
+        let waiter = src
+            .split_once(concat!("let child_exit = Self::", "wait_for_child("))
+            .expect("the waiter")
+            .1;
+        let steps = [
+            "let state_at_exit",
+            "let stdin_open",
+            "untrack_exited_pid(",
+            "writer_for_waiter.close()",
+            "let state_before_close",
+            "state_for_waiter.force_close()",
+            "recovery_owned_for_waiter.load(",
+            "decide(",
+        ];
+        let at: Vec<usize> = steps
+            .iter()
+            .map(|step| waiter.find(step).unwrap_or_else(|| panic!("{step}")))
+            .collect();
+        assert!(at.is_sorted(), "{steps:?} at {at:?}");
     }
 
     /// `child_started` flips exactly once, in the `Ok` arm of the CLI

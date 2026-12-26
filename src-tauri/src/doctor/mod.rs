@@ -9,7 +9,6 @@
 //!
 //! The Doctor NEVER kills processes. It observes and notifies.
 
-pub mod commands;
 pub mod config;
 pub mod service;
 pub mod strategies;

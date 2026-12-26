@@ -1569,7 +1569,8 @@ mod tests {
     /// `orchestration_loop/ai_session_executor.rs`, which is also the Conductor
     /// worker spawn). `create_ai_session` reaches its spawn through
     /// `open_ai_session(…, AiSessionLaunch::chat())`, which is bypass; the two
-    /// in-place respawns carry the dead session's own posture.
+    /// in-place respawns carry the dead session's own posture (the restart calls
+    /// `spawn_body` itself, as `spawn` does).
     #[test]
     fn every_spawn_site_keeps_its_permission_posture() {
         let expect: &[(&str, &str, &[&str])] = &[
@@ -1586,7 +1587,12 @@ mod tests {
             (
                 "claude_session/session.rs",
                 "Self::spawn(",
-                &["self.permissions.mode()", "permission"],
+                &["self.permissions.mode()"],
+            ),
+            (
+                "claude_session/session.rs",
+                "Self::spawn_body(",
+                &["permission", "dead.permission.clone()"],
             ),
         ];
         for (file, pattern, want) in expect {

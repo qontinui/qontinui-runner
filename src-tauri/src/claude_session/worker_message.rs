@@ -2,7 +2,7 @@
 //! every "say this to that session" path goes through.
 //!
 //! `send_message_to_worker_via_handle` injects through the SDK queue
-//! (`ClaudeSession::send_user_message`, safe by construction when the session
+//! (`SessionManager::send_user_message`, safe by construction when the session
 //! is `Processing`). Callers: the coord session-bus poller
 //! (`mcp::session_message_poller`) and session review (`mcp::session_review`). The
 //! pty-backed `WorkerSession` fallthrough this module used to carry went with
@@ -44,7 +44,7 @@ pub(crate) async fn send_message_to_worker_via_handle(
 
     if let Some(session) = session_manager.get(session_id) {
         // Ok(true) = sent immediately, Ok(false) = queued — both delivered.
-        return match session.send_user_message(message) {
+        return match session_manager.send_user_message(session_id, &session, None, message) {
             Ok(_) => Ok(()),
             Err(e) => {
                 warn!(

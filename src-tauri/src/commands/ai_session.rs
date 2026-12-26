@@ -305,43 +305,17 @@ pub async fn send_user_message(
         }
     }
 
-    // Build the effective message by prepending any pending context (system notes
-    // from workflow generation, etc.) and the first-interaction note if applicable.
-    // Pending context is delivered WITH the next user message rather than as a
-    // standalone message, so Claude doesn't produce an unwanted response turn.
-    let mut prefix_parts: Vec<String> = Vec::new();
-
-    // Drain pending context (system notes queued since last user message)
-    if let Some(pending) = session_manager.drain_pending_context(&task_run_id) {
-        info!(
-            "Prepending pending context to user message for task_run_id={}",
-            task_run_id
-        );
-        prefix_parts.push(pending);
-    }
-
     // First-interaction context switch
-    if !session.has_user_interacted() {
+    let first_interaction = !session.has_user_interacted();
+    if first_interaction {
         info!(
             "First user interaction detected for task_run_id={}, injecting context switch note",
             task_run_id
         );
-        prefix_parts.push(
-            "[SYSTEM NOTE: A user is now watching and interacting with this session. \
-             Please acknowledge their message and respond conversationally while continuing \
-             your work. The user's message follows.]"
-                .to_string(),
-        );
     }
+    let note = first_interaction.then_some(crate::claude_session::manager::FIRST_INTERACTION_NOTE);
 
-    let effective_message = if prefix_parts.is_empty() {
-        message.clone()
-    } else {
-        prefix_parts.push(message.clone());
-        prefix_parts.join("\n\n")
-    };
-
-    match session.send_user_message(&effective_message) {
+    match session_manager.send_user_message(&task_run_id, &session, note, &message) {
         Ok(sent_immediately) => {
             let queued = !sent_immediately;
 

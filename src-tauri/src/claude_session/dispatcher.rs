@@ -1384,7 +1384,10 @@ mod tests {
             target(),
             provider,
             None,
-            FailureSignal::Exit { code: exit_code },
+            FailureSignal::Exit {
+                code: exit_code,
+                signal: None,
+            },
         );
         assert_eq!(on_stderr.unwrap().id, recorded.id);
         assert_eq!(on_exit.unwrap().id, recorded.id);
@@ -1735,7 +1738,10 @@ mod tests {
             },
             provider,
             None,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
         )
         .unwrap();
         assert_eq!(decided.kind, FailureKind::QuotaExhausted);

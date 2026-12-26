@@ -81,10 +81,13 @@ pub enum FailureSignal {
         /// The matched phrase, verbatim.
         phrase: String,
     },
-    /// The CLI process exited. `None` when the exit status could not be read.
+    /// The CLI process exited. Neither field set: the exit status could not be
+    /// read.
     Exit {
         /// The exit code.
         code: Option<i32>,
+        /// The signal that ended the process (Unix), where the lane can see it.
+        signal: Option<i32>,
     },
     /// A resume by id was typed and the CLI's handshake never appeared.
     HandshakeTimeout,
@@ -569,13 +572,14 @@ fn verdict_for(
             };
             Some(hint(kind, FailureEvidenceSource::GridScrape, reason))
         }
-        FailureSignal::Exit { code: Some(0) } => None,
-        FailureSignal::Exit { code } => Some(confirmed(
+        FailureSignal::Exit { code: Some(0), .. } => None,
+        FailureSignal::Exit { code, signal } => Some(confirmed(
             FailureKind::ProcessExited,
             FailureEvidenceSource::ExitStatus,
-            Some(match code {
-                Some(c) => format!("exit code {c}"),
-                None => "exit status unknown".to_string(),
+            Some(match (code, signal) {
+                (_, Some(n)) => format!("killed by signal {n}"),
+                (Some(c), None) => format!("exit code {c}"),
+                (None, None) => "exit status unknown".to_string(),
             }),
         )),
         FailureSignal::HandshakeTimeout => Some(hint(
@@ -659,7 +663,7 @@ fn normalize(text: &str) -> String {
         .to_lowercase()
 }
 
-fn last_nonempty_line(text: &str) -> Option<String> {
+pub(super) fn last_nonempty_line(text: &str) -> Option<String> {
     text.lines()
         .rev()
         .map(str::trim)
@@ -804,7 +808,14 @@ mod tests {
         assert_eq!(structured.evidence.confidence, FailureConfidence::Confirmed);
         assert!(!structured.title.starts_with("May "));
 
-        let exit = classify(&FailureSignal::Exit { code: Some(137) }, p).unwrap();
+        let exit = classify(
+            &FailureSignal::Exit {
+                code: Some(137),
+                signal: None,
+            },
+            p,
+        )
+        .unwrap();
         assert_eq!(exit.kind, FailureKind::ProcessExited);
         assert_eq!(exit.evidence.confidence, FailureConfidence::Confirmed);
     }
@@ -894,7 +905,13 @@ mod tests {
     #[test]
     fn unknown_is_a_kind_and_non_failures_are_none() {
         let p = profile();
-        assert_eq!(kind_of(FailureSignal::Exit { code: Some(0) }), None);
+        assert_eq!(
+            kind_of(FailureSignal::Exit {
+                code: Some(0),
+                signal: None
+            }),
+            None
+        );
         assert_eq!(kind_of(stderr("warning: something harmless")), None);
         assert_eq!(kind_of(stderr("")), None);
         // The per-turn rate-limit event reporting `allowed` (probe Q2).
@@ -936,7 +953,10 @@ mod tests {
         );
         // An exit whose status could not be read is still an exit.
         assert_eq!(
-            kind_of(FailureSignal::Exit { code: None }),
+            kind_of(FailureSignal::Exit {
+                code: None,
+                signal: None
+            }),
             Some(FailureKind::ProcessExited)
         );
         // A structured error with nothing recognisable in it.
@@ -1012,7 +1032,14 @@ mod tests {
     fn resume_same_id_needs_a_resumable_profile() {
         let p = profile();
         assert!(profile_is_resumable(p));
-        let f = classify(&FailureSignal::Exit { code: Some(1) }, p).unwrap();
+        let f = classify(
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
+            p,
+        )
+        .unwrap();
         assert_eq!(f.recovery_policy, RecoveryPolicy::ResumeSameId);
         assert_eq!(
             f.actions,
@@ -1021,7 +1048,14 @@ mod tests {
 
         let mut no_resume = p.clone();
         no_resume.resume = qontinui_types::cli_session::ResumeSpec::Unknown;
-        let f = classify(&FailureSignal::Exit { code: Some(1) }, &no_resume).unwrap();
+        let f = classify(
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
+            &no_resume,
+        )
+        .unwrap();
         assert_eq!(f.recovery_policy, RecoveryPolicy::Never);
         assert_eq!(f.actions, vec![FailureAction::NewSession]);
 
@@ -1037,12 +1071,27 @@ mod tests {
             qontinui_types::cli_session::ResumeSpec::ByIdArgv { .. }
         ));
         assert!(!profile_is_resumable(codex));
-        let f = classify(&FailureSignal::Exit { code: Some(1) }, codex).unwrap();
+        let f = classify(
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
+            codex,
+        )
+        .unwrap();
         assert_eq!(f.recovery_policy, RecoveryPolicy::Never);
         assert_eq!(f.actions, vec![FailureAction::NewSession]);
 
         // An unprofiled provider resumes nothing and interprets no phrase.
-        let f = classify_for(&FailureSignal::Exit { code: Some(1) }, "mystery", None).unwrap();
+        let f = classify_for(
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
+            "mystery",
+            None,
+        )
+        .unwrap();
         assert_eq!(f.recovery_policy, RecoveryPolicy::Never);
         assert_eq!(f.provider, "mystery");
         let f = classify_for(
@@ -1109,7 +1158,14 @@ mod tests {
     /// policy reads `never`, the details say why, the actions stay.
     #[test]
     fn a_declined_recovery_is_stated_as_manual() {
-        let f = classify(&FailureSignal::Exit { code: Some(1) }, profile()).unwrap();
+        let f = classify(
+            &FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
+            profile(),
+        )
+        .unwrap();
         assert_eq!(f.recovery_policy, RecoveryPolicy::ResumeSameId);
         let manual = with_manual_recovery(f.clone(), "its automatic-resume cap is spent");
         assert_eq!(manual.recovery_policy, RecoveryPolicy::Never);
