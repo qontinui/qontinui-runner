@@ -278,6 +278,19 @@ pub fn observe_frame(
     out
 }
 
+/// Whether `msg` belongs to a turn, so the CLI has read the message that
+/// started it. The others can arrive while it is still unread: the answer to an
+/// interrupt, the end of the turn before, an account's rate-limit status.
+fn shows_the_message_was_read(msg: &ClaudeOutputMessage) -> bool {
+    match msg {
+        ClaudeOutputMessage::ControlResponse(_)
+        | ClaudeOutputMessage::RateLimitEvent(_)
+        | ClaudeOutputMessage::Other(_) => false,
+        ClaudeOutputMessage::System(sys) => sys.state != Some(CliSessionState::Idle),
+        _ => true,
+    }
+}
+
 /// Why an unsuccessful `result` is NOT a session failure, or `None` when it
 /// is one. Two turn ends are asked for rather than suffered:
 ///
@@ -493,6 +506,9 @@ pub fn dispatch_line(
         }
     };
 
+    if shows_the_message_was_read(&msg) {
+        turns.first_frame_arrived();
+    }
     let outcome = observe_frame(ledger, &msg, line.len(), state_tracker);
     if let Some(state) = outcome.transitioned_to {
         release_interrupt_at_turn_end(permissions, state);
@@ -500,6 +516,10 @@ pub fn dispatch_line(
     }
     if let Some(ref signal) = outcome.failure {
         report_structured_failure(app_handle, session_ctx, ledger.session_key(), signal);
+    }
+    if outcome.turn_ended && outcome.failure.is_none() {
+        // A turn that ended in a failure stays: its recovery tries it again.
+        turns.turn_finished();
     }
     if outcome.turn_succeeded {
         failure_recovery::clear_on_evidence(ledger.session_key(), Evidence::TurnSucceeded);
@@ -1627,6 +1647,30 @@ mod tests {
             r.failure.is_some(),
             "a real errored turn is still a failure"
         );
+    }
+
+    /// The first frame of a real turn shows its message was read; what can
+    /// arrive before that does not.
+    #[test]
+    fn a_turns_first_frame_shows_its_message_was_read() {
+        for stem in [
+            "plain_turn",
+            "can_use_tool_sdk_allow_with_session_state_events",
+        ] {
+            let text =
+                std::fs::read_to_string(fixture_dir().join(format!("{stem}.ndjson"))).unwrap();
+            let read: Vec<bool> = text
+                .lines()
+                .map(|line| shows_the_message_was_read(&decode_message(line).unwrap()))
+                .collect();
+            assert_eq!(read[..2], [false, true], "{stem}: handshake, then the turn");
+        }
+        for line in [
+            r#"{"type":"system","subtype":"session_state_changed","state":"idle"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+        ] {
+            assert!(!shows_the_message_was_read(&decode_message(line).unwrap()));
+        }
     }
 
     /// M1, from the wire: one turn's `rate_limit_event` reports `rejected`
