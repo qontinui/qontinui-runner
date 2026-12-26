@@ -12,8 +12,8 @@ import {
   saveActiveProfileToDb,
   profileSettingKey,
   activeProfileSettingKey,
+  captureZoneSessions,
   type ZoneProfile,
-  type ZoneSessionInfo,
 } from "./zoneProfileStorage";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 import { useLiveRef } from "./useLiveRef";
@@ -159,21 +159,7 @@ export function ZoneProfilePicker({
     if (!name) return;
     if (profileNames.length >= MAX_PROFILES && !profiles[name]) return;
 
-    // Capture Claude session IDs from current zone assignments
-    const sessions: ZoneSessionInfo[] = [];
-    if (zoneAssignments && tabs) {
-      const tabsById = new Map(tabs.map((t) => [t.id, t]));
-      for (const [zoneIdxStr, tabId] of Object.entries(zoneAssignments)) {
-        const tab = tabsById.get(tabId);
-        if (tab?.claudeSessionId) {
-          sessions.push({
-            zoneIndex: Number(zoneIdxStr),
-            claudeSessionId: tab.claudeSessionId,
-            claudeConfigDir: tab.claudeConfigDir,
-          });
-        }
-      }
-    }
+    const sessions = captureZoneSessions(zoneAssignments ?? {}, tabs ?? []);
 
     const profile: ZoneProfile = {
       layoutId: currentLayoutId,
@@ -288,7 +274,7 @@ export function ZoneProfilePicker({
         // [policy: the-ui-bridge-is-the-instrument].
         description:
           "Capture the current layout, zone assignments, labels, notes, pins, " +
-          "auto-approve patterns and Claude session bindings as a named profile, and " +
+          "auto-approve patterns and AI session bindings as a named profile, and " +
           "make it the page's ACTIVE profile (a later boot re-applies it). " +
           "OVERWRITES an existing profile of the same name without confirmation.",
         paramSchema: PROFILE_NAME_SCHEMA,
@@ -308,21 +294,7 @@ export function ZoneProfilePicker({
           if (profileNames.length >= MAX_PROFILES && !profiles[name]) {
             throw new Error(`Cannot save: maximum of ${MAX_PROFILES} profiles reached`);
           }
-          // Capture Claude session IDs from current zone assignments
-          const sessions: ZoneSessionInfo[] = [];
-          if (zoneAssignments && tabs) {
-            const tabsById = new Map(tabs.map((t) => [t.id, t]));
-            for (const [zoneIdxStr, tabId] of Object.entries(zoneAssignments)) {
-              const tab = tabsById.get(tabId);
-              if (tab?.claudeSessionId) {
-                sessions.push({
-                  zoneIndex: Number(zoneIdxStr),
-                  claudeSessionId: tab.claudeSessionId,
-                  claudeConfigDir: tab.claudeConfigDir,
-                });
-              }
-            }
-          }
+          const sessions = captureZoneSessions(zoneAssignments ?? {}, tabs ?? []);
           const profile: ZoneProfile = {
             layoutId: currentLayoutId,
             labels: { ...zoneLabels },

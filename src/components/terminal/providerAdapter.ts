@@ -33,6 +33,21 @@ import { invoke } from "@tauri-apps/api/core";
 export const LEGACY_SESSION_PROVIDER = "claude";
 
 /**
+ * The provider of a session the transcript scan found: the scan reads Claude
+ * Code transcripts (`find_transcript_config_dirs` over the Claude profile), so
+ * every row and every id it yields is a Claude session's.
+ */
+export const TRANSCRIPT_SCAN_PROVIDER = "claude";
+
+/**
+ * The provider of a tab or session nothing has named one for. No CLI profile
+ * carries this id, so {@link providerDescriptorFor} answers `null` for it and
+ * no resume is ever typed. The runner's `UNKNOWN_PROVIDER`
+ * (`session/session_lifecycle_store.rs`).
+ */
+export const UNKNOWN_SESSION_PROVIDER = "unknown";
+
+/**
  * Declared restore capability of a provider.
  * - `"full"`: the provider deterministically resumes the FULL conversation by
  *   id — restore brings the chat back.

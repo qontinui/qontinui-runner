@@ -80,8 +80,7 @@ import { useZoneLayout } from "../useZoneLayout";
 import { mayRestoreIntoZone } from "../pendingCloseReducer";
 import { type TerminalInstanceHandle } from "../TerminalInstance";
 import { TerminalBridgeProxies } from "../TerminalBridgeProxies";
-import { type ZoneSessionInfo } from "../zoneProfileStorage";
-import { LEGACY_SESSION_PROVIDER } from "../providerAdapter";
+import { zoneSessionProvider, type ZoneSessionInfo } from "../zoneProfileStorage";
 import { fetchLiveClaudeSessionIds } from "../liveClaudeSessions";
 import { buildSessionOpenArgs } from "../sessionRecordArgs";
 import { resumeProfileBatch, resumeProfileSession } from "../resumeInNewTab";
@@ -413,7 +412,7 @@ const PageSessionScope = memo(function PageSessionScope({
   // the other cross-hook setters.
   const notificationSetterRef = useRef<WorkflowGenReturn["setNotification"]>(() => {});
 
-  // Pending Claude sessions to resume after a zone profile load settles.
+  // Pending AI sessions to resume after a zone profile load settles.
   const pendingProfileSessionsRef = useRef<ZoneSessionInfo[] | null>(null);
 
   useEffect(() => {
@@ -489,6 +488,7 @@ const PageSessionScope = memo(function PageSessionScope({
             tabId,
             claudeSessionId: s.claudeSessionId,
             configDir: s.claudeConfigDir,
+            provider: zoneSessionProvider(s),
             pageId,
             origin: "authoritative",
           });
@@ -509,8 +509,7 @@ const PageSessionScope = memo(function PageSessionScope({
               tabId,
               claudeSessionId: s.claudeSessionId,
               configDir: s.claudeConfigDir,
-              // A zone profile saves no provider with its sessions.
-              provider: LEGACY_SESSION_PROVIDER,
+              provider: zoneSessionProvider(s),
               recordOpen,
             },
           )

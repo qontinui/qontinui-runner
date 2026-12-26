@@ -20,6 +20,7 @@
  */
 
 import { resolveDisplayTitle } from "./displayTitle";
+import { UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
 import { isSyntheticTab } from "./syntheticTabs";
 import type { TerminalWorkMode } from "./terminalWorkMode";
 import type { TerminalTab } from "./useTerminalManager";
@@ -99,9 +100,10 @@ export function buildTabRows({
     rows.push({
       source: "tab",
       sessionId: tab.id,
-      // The tab's launch provider; a tab that never named one is a Claude tab,
-      // the same default the transcript rows use.
-      provider: tab.sessionProvider ?? "claude",
+      // Whatever launched, restored or bound a session here stamped its
+      // provider on the tab. A tab with none is a plain shell, or runs a CLI
+      // the runner has not identified: unknown, not assumed to be Claude's.
+      provider: tab.sessionProvider ?? UNKNOWN_SESSION_PROVIDER,
       accountLabel: configDir ? extractAccountLabel(configDir) : "default",
       configDir,
       projectPath,

@@ -63,7 +63,7 @@
           {
             "id": "save-profile",
             "label": "Save Profile",
-            "description": "Capture the current layout, zone assignments, labels, notes, pins, auto-approve patterns and Claude session bindings as a named profile, and make it the page's ACTIVE profile (a later boot re-applies it). OVERWRITES an existing profile of the same name without confirmation.",
+            "description": "Capture the current layout, zone assignments, labels, notes, pins, auto-approve patterns and AI session bindings as a named profile, and make it the page's ACTIVE profile (a later boot re-applies it). OVERWRITES an existing profile of the same name without confirmation.",
             "paramSchema": {
               "name": "string"
             },

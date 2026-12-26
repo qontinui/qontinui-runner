@@ -15,38 +15,52 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { LEGACY_SESSION_PROVIDER, UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
+import type { TerminalTab } from "./useTerminalManager";
 
-/**
- * The provider every {@link ZoneSessionInfo} belongs to. A zone profile's
- * format predates providers — its sessions are Claude Code session ids
- * (`claudeSessionId`), the same assumption the runner's lifecycle store makes
- * for a record saved before it carried a provider (`DEFAULT_PROVIDER`).
- */
-export const ZONE_SESSION_PROVIDER = "claude";
-
-/** A Claude session pinned to a zone index by a saved profile. */
+/** An AI session pinned to a zone index by a saved profile. */
 export interface ZoneSessionInfo {
   zoneIndex: number;
   claudeSessionId: string;
   claudeConfigDir?: string;
+  /**
+   * CLI profile id owning the session. Always written on save; absent only in
+   * a profile saved before the field existed. Read it through
+   * {@link zoneSessionProvider}.
+   */
+  provider?: string;
+}
+
+/** The provider a saved zone session is resumed under. Pure. */
+export function zoneSessionProvider(s: ZoneSessionInfo): string {
+  return s.provider ?? LEGACY_SESSION_PROVIDER;
 }
 
 /**
- * The tab fields a profile resume stamps when it types `s`'s resume line: the
- * session, its account, and its provider — the provider is what a later
- * retry (the failure banner's Resume) resolves the CLI profile from, so a tab
- * without it cannot be retried. Pure.
+ * The sessions a profile saves: one per zone whose tab carries a session id. A
+ * tab nothing named a provider for is saved as `unknown` rather than without
+ * one, so it can never be read back as a pre-provider (legacy) session. Pure.
  */
-export function profileResumeTabFields(s: ZoneSessionInfo): {
-  claudeSessionId: string;
-  claudeConfigDir: string | undefined;
-  sessionProvider: string;
-} {
-  return {
-    claudeSessionId: s.claudeSessionId,
-    claudeConfigDir: s.claudeConfigDir,
-    sessionProvider: ZONE_SESSION_PROVIDER,
-  };
+export function captureZoneSessions(
+  assignments: Readonly<Record<number, string>>,
+  tabs: readonly Pick<
+    TerminalTab,
+    "id" | "claudeSessionId" | "claudeConfigDir" | "sessionProvider"
+  >[],
+): ZoneSessionInfo[] {
+  const tabsById = new Map(tabs.map((t) => [t.id, t]));
+  const sessions: ZoneSessionInfo[] = [];
+  for (const [zoneIndex, tabId] of Object.entries(assignments)) {
+    const tab = tabsById.get(tabId);
+    if (!tab?.claudeSessionId) continue;
+    sessions.push({
+      zoneIndex: Number(zoneIndex),
+      claudeSessionId: tab.claudeSessionId,
+      claudeConfigDir: tab.claudeConfigDir,
+      provider: tab.sessionProvider ?? UNKNOWN_SESSION_PROVIDER,
+    });
+  }
+  return sessions;
 }
 
 export interface ZoneProfile {
@@ -55,7 +69,7 @@ export interface ZoneProfile {
   notes: Record<number, string>;
   pins: number[];
   autoApprovePatterns: string[];
-  /** Claude session IDs per zone (added in later version, may be absent in old profiles) */
+  /** AI sessions per zone (added in later version, may be absent in old profiles) */
   sessions?: ZoneSessionInfo[];
 }
 

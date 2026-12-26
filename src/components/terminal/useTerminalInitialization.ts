@@ -1886,8 +1886,8 @@ interface UseTerminalInitializationParams {
         type?: "terminal" | "plan";
         planFilePath?: string;
         scrollbackPath?: string;
-        isClaudeSession?: boolean;
         claudeSessionId?: string;
+        sessionProvider?: string;
         claudeConfigDir?: string;
         label?: string;
         notes?: string;
@@ -2281,11 +2281,12 @@ export function useTerminalInitialization({
     const pendingRestores: Array<{
       tabId: string;
       scrollbackPath?: string;
-      isClaudeSession?: boolean;
+      /** Whether the drain types this entry's resume (`classifyRestoreAction` said `auto-resume`). */
+      autoResume: boolean;
       claudeSessionId?: string;
       claudeConfigDir?: string;
       /** Which provider owns this session — drives the adapter resume. */
-      provider?: string;
+      provider: string;
       /** Gate identity of a continuation record — re-injected on resume. */
       gate?: ResumeGateIdentity;
       /** How the session is relaunched — the default resume or a replayed argv (Phase 6). */
@@ -2505,6 +2506,8 @@ export function useTerminalInitialization({
           // The explicit path, for the registry record only (a Retry's too).
           const recordDir = account.kind === "resolved" ? account.recordDir : undefined;
           const restoreAction = classifyRestoreAction(rec, defaultHome);
+          // A record written before the field existed is the legacy provider's.
+          const provider = rec.provider ?? LEGACY_SESSION_PROVIDER;
 
           // a) A live reconnected PTY is already running this session (React
           //    remount): match by the record's stable terminalId. Just rebind
@@ -2529,9 +2532,9 @@ export function useTerminalInitialization({
               claudeSessionId: rec.claudeSessionId,
               claudeConfigDir: typedDir,
               claudeRecordConfigDir: recordDir,
-              sessionProvider: rec.provider,
+              sessionProvider: provider,
             });
-            rememberSessionId(tabId, rec.claudeSessionId, typedDir);
+            rememberSessionId(tabId, rec.claudeSessionId, typedDir, provider);
             continue;
           }
 
@@ -2645,7 +2648,7 @@ export function useTerminalInitialization({
             claudeSessionId: rec.claudeSessionId,
             claudeConfigDir: typedDir,
             claudeRecordConfigDir: recordDir,
-            sessionProvider: rec.provider,
+            sessionProvider: provider,
             // Show a "resuming" affordance until the resume lands; cleared in
             // the drain loop after the resume command is written. Phase 4:
             // CONFIRMED authoritative rows of a FULL-tier provider auto-resume
@@ -2667,7 +2670,7 @@ export function useTerminalInitialization({
             // the honest, clutter-free outcome.
             restoreTerminalOnly: restoreAction === "terminal-only" && rec.confirmedAt != null,
           });
-          rememberSessionId(tabId, rec.claudeSessionId, typedDir);
+          rememberSessionId(tabId, rec.claudeSessionId, typedDir, provider);
           // A lost holder's dead pane is closed only NOW, once its replacement
           // exists and holds its zone (review r2, N3).
           const deadPane = deadPaneFor.current.get(rec.claudeSessionId);
@@ -2739,17 +2742,17 @@ export function useTerminalInitialization({
           if (restoreAction !== "skip-invalid") {
             // auto-resume AND terminal-only tabs get their saved scrollback
             // replayed by the drain; ONLY auto-resume entries type a resume
-            // (`isClaudeSession` gates the typing in the drain loop).
+            // (`autoResume` gates the typing in the drain loop).
             pendingRestores.push({
               tabId,
               scrollbackPath:
                 rec.zoneIndex >= 0 ? cosmeticsByZone.get(rec.zoneIndex)?.scrollbackPath : undefined,
-              isClaudeSession: restoreAction === "auto-resume",
+              autoResume: restoreAction === "auto-resume",
               claudeSessionId: rec.claudeSessionId,
               claudeConfigDir: typedDir,
               // Provider selects the served profile's resume command + handshake
               // patterns; a provider with no profile is never resumed.
-              provider: rec.provider,
+              provider,
               // A gate continuation's identity, so the resumed session can
               // still report its work outcome (plan 2026-10-03 D3).
               gate: { gateId: rec.gateId, gateConsumingDeviceId: rec.gateConsumingDeviceId },
@@ -2841,7 +2844,7 @@ export function useTerminalInitialization({
                 }
 
                 if (
-                  restore.isClaudeSession &&
+                  restore.autoResume &&
                   restore.claudeSessionId &&
                   isValidSessionId(restore.claudeSessionId)
                 ) {
@@ -2898,7 +2901,7 @@ export function useTerminalInitialization({
                         tabId: restore.tabId,
                         claudeSessionId,
                         configDir: restore.claudeConfigDir,
-                        provider: restore.provider ?? LEGACY_SESSION_PROVIDER,
+                        provider: restore.provider,
                         gate: restore.gate,
                         resumeArgs: plan.kind === "replay" ? plan.args : undefined,
                         updateTab,

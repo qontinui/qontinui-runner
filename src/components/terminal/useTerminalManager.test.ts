@@ -318,7 +318,7 @@ describe("applyBypassMark", () => {
 // reconnected session, whose `TerminalInfo` carries no session id.
 describe("backfillClaudeSessionIds", () => {
   const map: SessionIdsByTerminal = {
-    "term-1": { claudeSessionId: "sess-1", configDir: "/cfg/1" },
+    "term-1": { claudeSessionId: "sess-1", configDir: "/cfg/1", provider: "codex" },
     "term-2": { claudeSessionId: "sess-2" },
   };
 
@@ -326,6 +326,7 @@ describe("backfillClaudeSessionIds", () => {
     const out = backfillClaudeSessionIds([tab("term-1")], map);
     expect(out[0].claudeSessionId).toBe("sess-1");
     expect(out[0].claudeConfigDir).toBe("/cfg/1");
+    expect(out[0].sessionProvider).toBe("codex");
   });
 
   it("never overwrites a session id already captured live", () => {

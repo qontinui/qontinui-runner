@@ -310,6 +310,8 @@ pub struct IdentityRepair {
     /// The id the record was keyed by before a re-key; `None` for a
     /// `config_dir`-only repair.
     pub rekeyed_from: Option<String>,
+    /// The provider the record holds.
+    pub provider: String,
     /// The value the record held before the repair (`None` = unknown).
     pub from: Option<String>,
     /// The dir the pane's provider row was read from.
@@ -557,6 +559,7 @@ pub fn repair_identities(
                     terminal_id: terminal_id.to_string(),
                     session_id: session_id.to_string(),
                     rekeyed_from: None,
+                    provider: rec.provider.clone(),
                     from: from.map(str::to_string),
                     to: to.to_string(),
                     origin: rec.origin.clone().unwrap_or_default(),
@@ -639,6 +642,7 @@ pub fn repair_identities(
                     terminal_id: terminal_id.to_string(),
                     session_id: new_id.to_string(),
                     rekeyed_from: Some(old_id.to_string()),
+                    provider: rec.provider.clone(),
                     from: from.map(str::to_string),
                     to: to.to_string(),
                     origin: rec.origin.clone().unwrap_or_default(),
@@ -667,6 +671,7 @@ pub fn repair_bound_payloads(repairs: &[IdentityRepair]) -> Vec<SessionBoundPayl
         .map(|r| SessionBoundPayload {
             terminal_id: r.terminal_id.clone(),
             session_id: r.session_id.clone(),
+            provider: r.provider.clone(),
             config_dir: r.to.clone(),
             origin: r.origin.clone(),
             confirmed: r.confirmed,
@@ -740,7 +745,7 @@ mod tests {
     use crate::process_capture::process_tree::ProcessSnapshot;
     use crate::session::claude_activity::ProviderRowValidity;
     use crate::session::session_lifecycle_store::{
-        ORIGIN_AUTHORITATIVE, ORIGIN_OBSERVED, UNZONED_ZONE_INDEX,
+        DEFAULT_PROVIDER, ORIGIN_AUTHORITATIVE, ORIGIN_OBSERVED, UNZONED_ZONE_INDEX,
     };
     use std::path::PathBuf;
     use tempfile::tempdir;
@@ -823,6 +828,7 @@ mod tests {
                 terminal_id: "term-1".to_string(),
                 session_id: "cfgrep-own".to_string(),
                 rekeyed_from: None,
+                provider: DEFAULT_PROVIDER.to_string(),
                 from: Some(ROOT_A.to_string()),
                 to: ROOT_B.to_string(),
                 origin: ORIGIN_AUTHORITATIVE.to_string(),
@@ -931,6 +937,7 @@ mod tests {
                 terminal_id: "term-1".to_string(),
                 session_id: "rekey-live".to_string(),
                 rekeyed_from: Some("rekey-pinned".to_string()),
+                provider: DEFAULT_PROVIDER.to_string(),
                 from: Some(ROOT_A.to_string()),
                 to: ROOT_B.to_string(),
                 origin: ORIGIN_OBSERVED.to_string(),
@@ -1393,6 +1400,7 @@ mod tests {
             terminal_id: "term-1".to_string(),
             session_id: "cfgrep-pay".to_string(),
             rekeyed_from: None,
+            provider: "codex".to_string(),
             from: Some(ROOT_A.to_string()),
             to: ROOT_B.to_string(),
             origin: ORIGIN_AUTHORITATIVE.to_string(),
@@ -1401,6 +1409,7 @@ mod tests {
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0].terminal_id, "term-1");
         assert_eq!(payloads[0].session_id, "cfgrep-pay");
+        assert_eq!(payloads[0].provider, "codex");
         assert_eq!(payloads[0].config_dir, ROOT_B);
         assert!(payloads[0].confirmed);
         assert!(!payloads[0].provider_reported);
