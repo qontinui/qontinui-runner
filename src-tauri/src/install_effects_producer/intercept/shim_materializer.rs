@@ -60,8 +60,25 @@ const READ_BACK_SHIM_CMD: &str =
 /// flag, so the out-of-box session-restore guarantee never rides a default-dark
 /// flag. Each is a CLI profile's program (`qontinui_runner_lib::cli_profile`),
 /// and the profile's identity picks its template ([`identity_bash_template`]):
-/// `claude` pins, `codex` reads back. `gemini` was sunset.
-pub const IDENTITY_TOOLS: &[&str] = &["claude", "codex"];
+/// `claude` pins, `codex` reads back. A profile whose identity is
+/// [`IdentitySource::Unknown`](qontinui_types::cli_session::IdentitySource::Unknown)
+/// has no id for a shim to deliver, so none is materialized for it.
+pub static IDENTITY_TOOLS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| identity_tools_of(qontinui_runner_lib::cli_profile::all()));
+
+/// The programs of every profile whose session identity the runner can obtain.
+fn identity_tools_of(profiles: &[qontinui_types::cli_session::CliProfile]) -> Vec<&str> {
+    profiles
+        .iter()
+        .filter(|p| {
+            !matches!(
+                p.identity,
+                qontinui_types::cli_session::IdentitySource::Unknown
+            )
+        })
+        .flat_map(|p| p.programs.iter().map(String::as_str))
+        .collect()
+}
 
 /// Whether `tool`'s CLI profile reads its session id back rather than taking a
 /// pinned one. A tool with no profile is treated as pinning — the template it
@@ -404,7 +421,7 @@ pub fn materialize_identity(base_dir: &Path) -> Option<PathBuf> {
         );
         return None;
     }
-    for &tool in IDENTITY_TOOLS {
+    for &tool in IDENTITY_TOOLS.iter() {
         if let Err(e) = write_identity_shims_for(&dir, tool) {
             tracing::warn!(
                 error = %e,
@@ -2006,7 +2023,7 @@ mod tests {
                 .starts_with(IDENTITY_DIR_PREFIX),
             "identity dir uses its own prefix"
         );
-        for tool in IDENTITY_TOOLS {
+        for tool in IDENTITY_TOOLS.iter() {
             let f = dir.join(tool);
             assert!(f.exists(), "extensionless {tool} identity shim must exist");
             let body = std::fs::read_to_string(&f).unwrap();
@@ -2147,7 +2164,14 @@ mod tests {
     /// accident.
     #[test]
     fn identity_templates_follow_the_profile_identity() {
-        for tool in IDENTITY_TOOLS {
+        // The family IS the manifest's, minus profiles with no known identity.
+        assert_eq!(*IDENTITY_TOOLS, vec!["claude", "codex"]);
+        let mut profiles = qontinui_runner_lib::cli_profile::all().to_vec();
+        for p in profiles.iter_mut().filter(|p| p.id == "codex") {
+            p.identity = qontinui_types::cli_session::IdentitySource::Unknown;
+        }
+        assert_eq!(identity_tools_of(&profiles), vec!["claude"]);
+        for tool in IDENTITY_TOOLS.iter() {
             assert!(
                 qontinui_runner_lib::cli_profile::profile_for_program(tool).is_some(),
                 "{tool} has no CLI profile"
@@ -2256,7 +2280,7 @@ mod tests {
             again.join(IDENTITY_MARKER).exists(),
             "the returned dir must still be complete after the in-call sweep"
         );
-        for tool in IDENTITY_TOOLS {
+        for tool in IDENTITY_TOOLS.iter() {
             assert!(again.join(tool).exists(), "{tool} shim must survive");
         }
     }
@@ -2558,7 +2582,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = materialize_identity(tmp.path()).expect("identity materialize ok");
-        for tool in IDENTITY_TOOLS {
+        for tool in IDENTITY_TOOLS.iter() {
             let exe = dir.join(format!("{tool}.exe"));
             // Only a pinning tool gets the stub (it cannot serve a read-back one).
             assert_eq!(exe.is_file(), !reads_id_back(tool), "{tool}.exe");
@@ -2633,7 +2657,7 @@ mod tests {
         // stronger delivery assertion is covered by the test above.)
         let tmp = tempfile::tempdir().unwrap();
         let dir = materialize_identity(tmp.path()).expect("identity materialize ok");
-        for tool in IDENTITY_TOOLS {
+        for tool in IDENTITY_TOOLS.iter() {
             assert!(dir.join(tool).is_file());
         }
     }
@@ -5399,7 +5423,7 @@ mod session_cli_tests {
 
         let got = materialize_identity(tmp.path()).expect("the terminal still gets its dir");
         assert_eq!(got, dir);
-        for tool in IDENTITY_TOOLS {
+        for tool in IDENTITY_TOOLS.iter() {
             assert!(dir.join(tool).is_file(), "{tool} shim still written");
         }
         assert!(

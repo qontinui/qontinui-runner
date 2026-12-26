@@ -219,13 +219,16 @@ pub fn inclusive_subtree_pids(root_pid: u32, snapshot: &ProcessSnapshot) -> Vec<
 /// flag text (or a `--session-idX` false prefix) can never be mistaken for a
 /// real id. `None` when no such flag is present or no value is UUID-shaped.
 pub fn parse_session_id_from_cmdline(cmdline: &str) -> Option<String> {
+    use qontinui_runner_lib::cli_profile;
     if cmdline
         .split_whitespace()
         .any(|t| t.trim_matches(|c| c == '"' || c == '\'') == "--fork-session")
     {
-        return find_flag_uuid(cmdline, "--session-id", false);
+        // Claude Code's profile, not a lookup: `--fork-session` is Claude
+        // Code's own flag, and the manifest has no fork field to find it by.
+        return cli_profile::pin_flag(&cli_profile::claude::PROFILE)
+            .and_then(|flag| find_flag_uuid(cmdline, flag, false));
     }
-    use qontinui_runner_lib::cli_profile;
     let flags: Vec<(&str, bool)> = cli_profile::all()
         .iter()
         .flat_map(cli_profile::id_flags)
@@ -320,24 +323,50 @@ pub(crate) fn image_stem(name: &str) -> String {
     }
 }
 
-/// `CLAUDE_CONFIG_DIR` of a live process. Linux only (`/proc/<pid>/environ`);
-/// elsewhere `None`, which is "could not say", never a match. Read by the resume
-/// door (`session::resume_door`) and by the graceful-exit probe's registry
-/// witness, which adds each candidate's own config dir to the discovered ones.
-#[cfg(target_os = "linux")]
+/// The Claude Code config dir a live process was started under. Read by the
+/// resume door (`session::resume_door`) and by the graceful-exit probe's
+/// registry witness, which adds each candidate's own config dir to the
+/// discovered ones.
+///
+/// Claude Code's profile, not a lookup: every caller joins the answer to Claude
+/// Code's own files (its session registry, its transcripts). A reader of
+/// another CLI's account passes that profile to [`account_dir_of_pid`].
 pub(crate) fn config_dir_of_pid(pid: u32) -> Option<String> {
-    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    bytes
-        .split(|b| *b == 0)
-        .filter_map(|kv| std::str::from_utf8(kv).ok())
-        .find_map(|kv| kv.strip_prefix("CLAUDE_CONFIG_DIR=").map(str::to_string))
-        .filter(|s| !s.is_empty())
+    account_dir_of_pid(pid, &qontinui_runner_lib::cli_profile::claude::PROFILE)
+}
+
+/// The account dir a live process was started under, read from the variable
+/// `profile` isolates accounts by. Linux only (`/proc/<pid>/environ`);
+/// elsewhere `None`, which is "could not say", never a match. `None` too for a
+/// profile whose accounts are not selected by a variable.
+#[cfg(target_os = "linux")]
+pub(crate) fn account_dir_of_pid(
+    pid: u32,
+    profile: &qontinui_types::cli_session::CliProfile,
+) -> Option<String> {
+    let var = qontinui_runner_lib::cli_profile::account_env_var(profile)?;
+    environ_value(&std::fs::read(format!("/proc/{pid}/environ")).ok()?, var)
 }
 
 /// See the Linux twin: no portable way to read another process's environment.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn config_dir_of_pid(_pid: u32) -> Option<String> {
+pub(crate) fn account_dir_of_pid(
+    _pid: u32,
+    _profile: &qontinui_types::cli_session::CliProfile,
+) -> Option<String> {
     None
+}
+
+/// The non-empty value of `var` in a raw `/proc/<pid>/environ` buffer
+/// (NUL-separated `KEY=value` entries).
+#[cfg(target_os = "linux")]
+fn environ_value(environ: &[u8], var: &str) -> Option<String> {
+    environ
+        .split(|b| *b == 0)
+        .filter_map(|kv| std::str::from_utf8(kv).ok()?.split_once('='))
+        .find(|(name, _)| *name == var)
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// The images a JS-runtime Claude Code is known to run as: the npm install is
@@ -2202,6 +2231,35 @@ mod tests {
         // Reject: `--resume` IS recognized now, but its value is not UUID-shaped
         // (and no other id-naming flag is present) → still None.
         assert_eq!(parse_session_id_from_cmdline("claude --resume abc"), None);
+    }
+
+    /// Each CLI's account is read from its own variable, out of a real child's
+    /// environment, and never from another CLI's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn account_dir_of_pid_reads_the_profiles_own_variable() {
+        use qontinui_runner_lib::cli_profile;
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CODEX_HOME", "/acct/codex")
+            .spawn()
+            .expect("spawn sleep");
+        let codex = account_dir_of_pid(child.id(), &cli_profile::codex::PROFILE);
+        let claude = config_dir_of_pid(child.id());
+        child.kill().ok();
+        child.wait().ok();
+        assert_eq!(codex.as_deref(), Some("/acct/codex"));
+        assert_eq!(claude, None, "CODEX_HOME is not Claude's account");
+
+        let environ = b"XCODEX_HOME=/no\0CODEX_HOME=/a=b\0EMPTY=\0";
+        assert_eq!(
+            environ_value(environ, "CODEX_HOME").as_deref(),
+            Some("/a=b")
+        );
+        assert_eq!(environ_value(environ, "EMPTY"), None);
+        assert_eq!(environ_value(environ, "ABSENT"), None);
     }
 
     #[test]

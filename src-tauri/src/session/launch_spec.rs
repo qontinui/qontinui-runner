@@ -729,7 +729,7 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                 // without `--fork-session`. The kept one is the flag of the
                 // kind the spec pins with (`--resume`/`-r` for `resume_id`,
                 // `--session-id` for `session_id`), else the first.
-                n if names_session_id(n) => {
+                n if names_session_id(spec.provider, n) => {
                     if !had_placeholder {
                         salvaged.extend(prompt_words_after_choice(unit, pin));
                     } else {
@@ -746,10 +746,11 @@ fn compose_flags(spec: &LaunchSpec, cfg: &LaunchConfig) -> Vec<String> {
                             salvaged.extend(prompt_words_after_choice(unit, pin));
                         } else if let (Some(_), Some(idx)) = (pin, kept_session_unit) {
                             let wants_resume = spec.resume_id.is_some();
-                            let kept_matches = other_units
-                                .get(idx)
-                                .is_some_and(|u| is_resume_flag(&u.name) == wants_resume);
-                            let new_matches = is_resume_flag(&unit.name) == wants_resume;
+                            let kept_matches = other_units.get(idx).is_some_and(|u| {
+                                is_resume_flag(spec.provider, &u.name) == wants_resume
+                            });
+                            let new_matches =
+                                is_resume_flag(spec.provider, &unit.name) == wants_resume;
                             let dropped = if new_matches && !kept_matches {
                                 other_units
                                     .get_mut(idx)
@@ -1082,15 +1083,28 @@ fn pty_verbatim_alias(spec: &LaunchSpec, cfg: &LaunchConfig) -> Option<String> {
         .cloned()
 }
 
-/// Is this template unit a session flag that NAMES an id — `--session-id`,
-/// `--resume`, `-r`, or the `--session-id=…` / `--resume=…` inline form? A
-/// subset of `claude_env::claude_argv_chooses_session`: the members that can
-/// carry a `{sessionId}` placeholder. Case-insensitive, as that set is.
-fn names_session_id(name: &str) -> bool {
-    let t = name.to_ascii_lowercase();
-    matches!(t.as_str(), "--session-id" | "--resume" | "-r")
-        || t.starts_with("--session-id=")
-        || t.starts_with("--resume=")
+/// Which of `profile`'s id flags ([`cli_profile::id_flags`]) this template unit
+/// is, read as whether it RESUMES the id (`Some(true)`) or pins a fresh one
+/// (`Some(false)`); `None` when it names no id. Case-insensitive, and a long
+/// flag also matches its inline `--flag=…` form.
+fn id_flag_kind(profile: &CliProfile, name: &str) -> Option<bool> {
+    let flag_name = match name.split_once('=') {
+        Some((flag, _)) if flag.starts_with("--") => flag,
+        _ => name,
+    };
+    cli_profile::id_flags(profile)
+        .into_iter()
+        .find(|(flag, _)| flag.eq_ignore_ascii_case(flag_name))
+        .map(|(_, resumes)| resumes)
+}
+
+/// Is this template unit a session flag of `profile` that NAMES an id — for
+/// Claude Code `--session-id`, `--resume`, `-r`, or the `--session-id=…` /
+/// `--resume=…` inline form? There, a subset of
+/// `claude_env::claude_argv_chooses_session`: the members that can carry a
+/// `{sessionId}` placeholder.
+fn names_session_id(profile: &CliProfile, name: &str) -> bool {
+    id_flag_kind(profile, name).is_some()
 }
 
 /// How many of a dropped session choice's following template words are its
@@ -1123,10 +1137,10 @@ fn prompt_words_after_choice<'a>(
 }
 
 /// Whether a session-naming flag (see [`names_session_id`]) RESUMES a session
-/// (`--resume`, `-r`, `--resume=…`) rather than starting one under an id.
-fn is_resume_flag(name: &str) -> bool {
-    let t = name.to_ascii_lowercase();
-    t == "--resume" || t == "-r" || t.starts_with("--resume=")
+/// (Claude's `--resume`, `-r`, `--resume=…`) rather than starting one under an
+/// id.
+fn is_resume_flag(profile: &CliProfile, name: &str) -> bool {
+    id_flag_kind(profile, name) == Some(true)
 }
 
 /// Whether `s` is a recognizable invocation of `profile`'s CLI (vs. an opaque
@@ -2368,8 +2382,8 @@ mod tests {
         }
     }
 
-    /// `names_session_id` is a hand-spelled subset of the shared session-choice
-    /// set: every spelling it matches must also be a
+    /// The Claude profile's id flags are a subset of the shared session-choice
+    /// set: every spelling `names_session_id` matches must also be a
     /// `claude_env::claude_argv_chooses_session` match, so the two cannot drift
     /// apart silently (review round 4, A3).
     #[test]
@@ -2383,12 +2397,47 @@ mod tests {
             "--SESSION-ID",
             "--Resume=x",
         ] {
-            assert!(names_session_id(name), "{name}");
+            assert!(names_session_id(&claude::PROFILE, name), "{name}");
             assert!(
                 qontinui_runner_lib::claude_env::claude_argv_chooses_session(&[name]),
                 "{name} names a session id but the shared set does not choose a session"
             );
         }
+    }
+
+    /// The id flags are the launched CLI's own: each Claude spelling reads as a
+    /// pin or a resume, and none of them means anything to Codex, which takes
+    /// its id positionally. A flag another profile declares is matched there.
+    #[test]
+    fn id_flags_are_read_from_the_launched_profile() {
+        let codex = codex();
+        for (name, resumes) in [
+            ("--session-id", false),
+            ("--SESSION-ID=x", false),
+            ("--resume", true),
+            ("--Resume=x", true),
+            ("-r", true),
+        ] {
+            assert_eq!(
+                id_flag_kind(&claude::PROFILE, name),
+                Some(resumes),
+                "{name}"
+            );
+            assert_eq!(is_resume_flag(&claude::PROFILE, name), resumes, "{name}");
+            assert!(!names_session_id(codex, name), "{name} under codex");
+            assert!(!is_resume_flag(codex, name), "{name} under codex");
+        }
+        // A longer flag is not an inline form, a short flag has none, and a
+        // choice that names no id is not an id flag.
+        for name in ["--resumes", "--session-idx=1", "-r=x", "--continue", "-c"] {
+            assert!(!names_session_id(&claude::PROFILE, name), "{name}");
+        }
+
+        let mut other = codex.clone();
+        other.resume_flag_aliases = vec!["--reopen".to_string()];
+        assert!(names_session_id(&other, "--reopen=x"));
+        assert!(is_resume_flag(&other, "--reopen"));
+        assert!(!names_session_id(&other, "--resume"));
     }
 
     #[test]
