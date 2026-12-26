@@ -114,18 +114,49 @@ export function useHealthStream(intervalMs = 3000, skip = false) {
 }
 
 /**
- * Subscribe to all runner events with optional type filter.
+ * Subscribe to runner events of the named types, keeping the latest as state.
  * Replaces the browser WebSocket fallback in useWebSocketEvents.
  *
- * @param filter - Optional array of event type names to receive
+ * Every event RE-RENDERS the calling component. The filter is required because
+ * the unfiltered stream carries every chunk of terminal output. To react to
+ * events without rendering them, use {@link useRunnerEventHandler}.
+ *
+ * @param filter - Event type names to receive (`runner_event_type_name`)
  * @param skip - Skip subscription
  */
-export function useRunnerEvents(filter?: string[], skip = false) {
+export function useRunnerEvents(filter: string[], skip = false) {
   return useSubscription<{
     runnerEvents: RunnerEventData;
   }>(RUNNER_EVENTS_SUBSCRIPTION, {
     variables: { filter },
     skip,
+  });
+}
+
+/**
+ * Call `onEvent` for each runner event of the named types, without rendering
+ * the calling component and without storing the event in the Apollo cache.
+ *
+ * @param filter - Event type names to receive (`runner_event_type_name`)
+ * @param onEvent - Called once per event
+ * @param skip - Skip subscription
+ */
+export function useRunnerEventHandler(
+  filter: string[],
+  onEvent: (event: RunnerEventData) => void,
+  skip = false,
+): void {
+  useSubscription<{
+    runnerEvents: RunnerEventData;
+  }>(RUNNER_EVENTS_SUBSCRIPTION, {
+    variables: { filter },
+    skip,
+    ignoreResults: true,
+    fetchPolicy: "no-cache",
+    onData: ({ data }) => {
+      const event = data.data?.runnerEvents;
+      if (event) onEvent(event);
+    },
   });
 }
 

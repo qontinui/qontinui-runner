@@ -3,39 +3,48 @@
  *
  * Subscribes to runner events via the GraphQL subscription infrastructure
  * and automatically invalidates graph analytics queries when relevant events
- * occur (task completion, finding detection/resolution, workflow generation).
+ * occur (task completion, finding detection/resolution).
  *
  * This supplements the existing polling (staleTime 30s, refetchInterval 60s)
  * with event-driven cache invalidation so the UI updates within seconds of
  * data changes rather than waiting for the next poll cycle.
  *
  * Polling is kept as a fallback until the subscription path is proven reliable.
+ *
+ * It is called at the ROOT of the app, so it must never cause a render. Until
+ * 2026-12-26 it subscribed with no filter and kept each event as hook state:
+ * every chunk of terminal output from every session re-rendered the whole app.
+ * With output arriving faster than the app renders, the backlog grew without
+ * bound, taking gigabytes and a full core until the window stopped painting
+ * (plan `2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-checked`).
  */
 
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useRunnerEvents } from "./graphql/subscriptions";
+import type { RunnerEventData } from "./graphql/subscriptions";
+import { useRunnerEventHandler } from "./graphql/subscriptions";
 import { graphAnalyticsKeys } from "./useGraphAnalytics";
 
-/** Event type names that indicate graph data may have changed. */
-const GRAPH_RELEVANT_TYPENAMES = new Set([
-  "TaskRunUpdateEvent",
-  "FindingDetectedEvent",
-  "FindingResolvedEvent",
-]);
+/** The runner events that can change graph data, by the server's filter names. */
+export const GRAPH_EVENT_FILTER = ["TaskRunUpdate", "FindingDetected", "FindingResolved"];
 
-/** Generic event types (from GenericRunnerEvent.eventType) that affect graph data. */
-const GRAPH_RELEVANT_GENERIC_EVENTS = new Set([
-  "task_run_completed",
-  "reflection_completed",
-  "workflow_generated",
-  "workflow_version_created",
-  "pipeline_phase_completed",
-  "cross_run_pattern_detected",
-]);
+/** Task run statuses after which graph data has changed. */
+const FINAL_TASK_STATUSES = new Set(["completed", "failed", "stopped"]);
 
 /** Debounce window in ms to batch rapid-fire invalidations. */
-const INVALIDATION_DEBOUNCE_MS = 500;
+export const INVALIDATION_DEBOUNCE_MS = 500;
+
+function changesGraphData(event: RunnerEventData): boolean {
+  switch (event.__typename) {
+    case "FindingDetectedEvent":
+    case "FindingResolvedEvent":
+      return true;
+    case "TaskRunUpdateEvent":
+      return FINAL_TASK_STATUSES.has(event.status?.toLowerCase() ?? "");
+    default:
+      return false;
+  }
+}
 
 /**
  * Subscribes to runner events and auto-refreshes graph analytics data
@@ -47,50 +56,22 @@ export function useGraphDataRefresh(skip = false) {
   const queryClient = useQueryClient();
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Subscribe to all runner events (no filter — we filter client-side
-  // to avoid missing new event types added later).
-  const { data } = useRunnerEvents(undefined, skip);
-
-  useEffect(() => {
-    if (!data?.runnerEvents) return;
-
-    const event = data.runnerEvents;
-    let isRelevant = false;
-
-    // Check by GraphQL union typename
-    if (event.__typename && GRAPH_RELEVANT_TYPENAMES.has(event.__typename)) {
-      // For TaskRunUpdateEvent, only invalidate on terminal statuses
-      if (event.__typename === "TaskRunUpdateEvent") {
-        const status = event.status?.toLowerCase();
-        if (status === "completed" || status === "failed" || status === "stopped") {
-          isRelevant = true;
-        }
-      } else {
-        isRelevant = true;
+  const onEvent = useCallback(
+    (event: RunnerEventData) => {
+      if (!changesGraphData(event)) return;
+      // Debounce: if multiple events arrive in quick succession (e.g., a batch
+      // of findings resolved), only invalidate once after the burst settles.
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
       }
-    }
-
-    // Check GenericRunnerEvent.eventType
-    if (
-      event.__typename === "GenericRunnerEvent" &&
-      event.eventType &&
-      GRAPH_RELEVANT_GENERIC_EVENTS.has(event.eventType)
-    ) {
-      isRelevant = true;
-    }
-
-    if (!isRelevant) return;
-
-    // Debounce: if multiple events arrive in quick succession (e.g., a batch
-    // of findings resolved), only invalidate once after the burst settles.
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
-    }
-    debounceRef.current = setTimeout(() => {
-      queryClient.invalidateQueries({ queryKey: graphAnalyticsKeys.all });
-      debounceRef.current = null;
-    }, INVALIDATION_DEBOUNCE_MS);
-  }, [data, queryClient]);
+      debounceRef.current = setTimeout(() => {
+        queryClient.invalidateQueries({ queryKey: graphAnalyticsKeys.all });
+        debounceRef.current = null;
+      }, INVALIDATION_DEBOUNCE_MS);
+    },
+    [queryClient],
+  );
+  useRunnerEventHandler(GRAPH_EVENT_FILTER, onEvent, skip);
 
   // Cleanup timeout on unmount
   useEffect(() => {
