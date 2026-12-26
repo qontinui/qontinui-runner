@@ -11,6 +11,7 @@ function payload(overrides: Partial<SessionBoundPayload> = {}): SessionBoundPayl
   return {
     terminalId: "term-1",
     sessionId: "sess-1",
+    provider: "claude",
     configDir: "C:/claude/.claude-gmail",
     origin: "observed",
     confirmed: true,
@@ -25,6 +26,7 @@ describe("applySessionBound", () => {
     expect(applySessionBound(tabs, payload())).toEqual({
       tabId: "term-1",
       claudeSessionId: "sess-1",
+      sessionProvider: "claude",
       claudeConfigDir: "C:/claude/.claude-gmail",
     });
   });
@@ -64,6 +66,7 @@ describe("applySessionBound", () => {
     ).toEqual({
       tabId: "term-1",
       claudeSessionId: "sess-1",
+      sessionProvider: "claude",
       claudeConfigDir: "C:/claude/.claude-gmail",
     });
   });
@@ -84,6 +87,7 @@ describe("applySessionBound", () => {
     expect(applySessionBound(tabs, { ...adoption, providerReported: true })).toEqual({
       tabId: "term-1",
       claudeSessionId: "resumed-x",
+      sessionProvider: "claude",
       claudeConfigDir: "C:/claude/.claude-gmail",
     });
     expect(applySessionBound(tabs, { ...adoption, providerReported: false })).toBeNull();
@@ -146,7 +150,12 @@ describe("applySessionBound", () => {
 
   it("an agreeing bind is a no-op at every grade, provider-reported or not", () => {
     const tabs = [
-      { id: "term-1", claudeSessionId: "sess-1", claudeConfigDir: "C:/claude/.claude-gmail" },
+      {
+        id: "term-1",
+        claudeSessionId: "sess-1",
+        claudeConfigDir: "C:/claude/.claude-gmail",
+        sessionProvider: "claude",
+      },
     ];
     for (const origin of ["observed", "reconciled", "authoritative"]) {
       expect(applySessionBound(tabs, payload({ origin }))).toBeNull();
@@ -156,12 +165,18 @@ describe("applySessionBound", () => {
 
   it("a same-id payload with a different config dir re-stamps ONLY the config dir", () => {
     const tabs = [
-      { id: "term-1", claudeSessionId: "sess-1", claudeConfigDir: "C:/claude/.claude" },
+      {
+        id: "term-1",
+        claudeSessionId: "sess-1",
+        claudeConfigDir: "C:/claude/.claude",
+        sessionProvider: "claude",
+      },
     ];
     // The runner's config-dir repair: inferred (not provider-reported), same id.
     expect(applySessionBound(tabs, payload({ origin: "authoritative" }))).toEqual({
       tabId: "term-1",
       claudeSessionId: "sess-1",
+      sessionProvider: "claude",
       claudeConfigDir: "C:/claude/.claude-gmail",
     });
     // An unknown ("") config dir is not a correction.
@@ -180,7 +195,7 @@ describe("applySessionBound", () => {
   });
 
   /**
-   * Guards the wire contract with `emit_session_bound_for_open` in
+   * Guards the wire contract with `session_open_bound_payload` in
    * `install_effects_producer/mod.rs`. An omitted field (an older backend, or a
    * serde rename that missed this side) must read as the SAFE value — no
    * correction — rather than silently licensing one.
@@ -190,6 +205,27 @@ describe("applySessionBound", () => {
     const p = payload({ origin: "authoritative" });
     delete (p as { providerReported?: boolean }).providerReported;
     expect(applySessionBound(tabs, p)).toBeNull();
+  });
+
+  it("stamps the RECORDED provider, over whatever CLI the tab was launched as", () => {
+    const bound = payload({ provider: "codex", providerReported: true });
+    for (const tab of [
+      { id: "term-1" },
+      { id: "term-1", sessionProvider: "claude" },
+      { id: "term-1", sessionProvider: "claude", claudeSessionId: "predicted" },
+    ]) {
+      expect(applySessionBound([tab], bound)?.sessionProvider).toBe("codex");
+    }
+  });
+
+  it("a same-id payload fills in a provider the tab lacks, keeping its account", () => {
+    const tabs = [{ id: "term-1", claudeSessionId: "sess-1", claudeConfigDir: "/home/u/.codex" }];
+    expect(applySessionBound(tabs, payload({ provider: "codex", configDir: "" }))).toEqual({
+      tabId: "term-1",
+      claudeSessionId: "sess-1",
+      sessionProvider: "codex",
+      claudeConfigDir: "/home/u/.codex",
+    });
   });
 
   it("malformed payload (missing ids) ⇒ no-op", () => {
@@ -202,11 +238,23 @@ describe("applySessionBound", () => {
 describe("same-id config dir spelling variants", () => {
   it("a respelling of the tab's own config dir does not re-stamp", () => {
     const tabs = [
-      { id: "term-1", claudeSessionId: "sess-a", claudeConfigDir: "C:/claude/.claude-gmail" },
+      {
+        id: "term-1",
+        claudeSessionId: "sess-a",
+        claudeConfigDir: "C:/claude/.claude-gmail",
+        sessionProvider: "claude",
+      },
     ];
-    for (const cd of ["C:\\claude\\.claude-gmail\\", "c:/claude/.claude-gmail/", " C:/claude/.claude-gmail "]) {
+    for (const cd of [
+      "C:\\claude\\.claude-gmail\\",
+      "c:/claude/.claude-gmail/",
+      " C:/claude/.claude-gmail ",
+    ]) {
       expect(
-        applySessionBound(tabs, payload({ terminalId: "term-1", sessionId: "sess-a", configDir: cd })),
+        applySessionBound(
+          tabs,
+          payload({ terminalId: "term-1", sessionId: "sess-a", configDir: cd }),
+        ),
       ).toBeNull();
     }
   });
@@ -218,7 +266,11 @@ describe("same-id config dir spelling variants", () => {
     expect(
       applySessionBound(
         tabs,
-        payload({ terminalId: "term-1", sessionId: "sess-a", configDir: "C:/claude/.claude-paktis" }),
+        payload({
+          terminalId: "term-1",
+          sessionId: "sess-a",
+          configDir: "C:/claude/.claude-paktis",
+        }),
       )?.claudeConfigDir,
     ).toBe("C:/claude/.claude-paktis");
   });

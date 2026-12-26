@@ -32,7 +32,7 @@
  * returns a non-null payload it's already known fresher than the
  * spawn. The frontend just checks the session id isn't already claimed
  * by another tab and then calls
- * `updateTab(tabId, { claudeSessionId, claudeConfigDir })`.
+ * `updateTab(tabId, { claudeSessionId, claudeConfigDir, sessionProvider })`.
  *
  * Concurrency defense: a `claimedSessionIds` ref tracks every session id
  * we've already bound to a tab; the polling loop refuses to claim an
@@ -58,6 +58,7 @@ import type { TerminalTab } from "./useTerminalManager";
 import { createLogger } from "@/lib/logger";
 import { rememberSessionId } from "./lastKnownSessionIds";
 import { samePath } from "./pathCompare";
+import { TRANSCRIPT_SCAN_PROVIDER } from "./providerAdapter";
 
 const logger = createLogger("TabSessionIdCapture");
 
@@ -114,7 +115,12 @@ interface CaptureParams {
     updates: Partial<
       Pick<
         TerminalTab,
-        "isAlive" | "exitCode" | "workingDir" | "claudeSessionId" | "claudeConfigDir"
+        | "isAlive"
+        | "exitCode"
+        | "workingDir"
+        | "claudeSessionId"
+        | "claudeConfigDir"
+        | "sessionProvider"
       >
     >,
   ) => void;
@@ -320,10 +326,11 @@ export function useTabSessionIdCapture({
             updateTab(tabId, {
               claudeSessionId: data.session_id,
               claudeConfigDir: data.config_dir,
+              sessionProvider: TRANSCRIPT_SCAN_PROVIDER,
             });
             // Persist durably so a later state churn / remount that drops the
             // live id off the tab object can still be recovered at save time.
-            rememberSessionId(tabId, data.session_id, data.config_dir);
+            rememberSessionId(tabId, data.session_id, data.config_dir, TRANSCRIPT_SCAN_PROVIDER);
             // Record the OPEN in the durable backend session registry the
             // instant the id is known. Zone-agnostic here — the consumer
             // resolves the zone and fires the synchronous record.

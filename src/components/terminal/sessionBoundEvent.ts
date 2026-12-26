@@ -24,6 +24,8 @@ export interface SessionBoundPayload {
   terminalId: string;
   /** The bound provider session id (registry key). */
   sessionId: string;
+  /** CLI profile id the runner recorded the session under. */
+  provider: string;
   /** Config dir the bind resolved, or "" when not yet known. */
   configDir: string;
   /** Evidence grade: "authoritative" | "observed" | "reconciled". */
@@ -55,6 +57,8 @@ export function configDirCompareKey(configDir: string): string {
 export interface SessionBoundUpdate {
   tabId: string;
   claudeSessionId: string;
+  /** The recorded provider, stamped with every id it belongs to. */
+  sessionProvider: string;
   /** Undefined when the bind didn't resolve a config dir. */
   claudeConfigDir: string | undefined;
 }
@@ -67,11 +71,17 @@ export interface SessionBoundUpdate {
  *
  * Returns `null` (no-op) when:
  *  - no tab matches the payload's terminal id (tab closed / other window),
- *  - the tab already holds the SAME id and the payload carries no config dir,
- *    or the one the tab already holds (nothing to change), or
+ *  - the tab already holds the SAME id under the same provider, and the payload
+ *    carries no config dir or the one the tab already holds (nothing to
+ *    change), or
  *  - the tab holds a DIFFERENT id and the bind is not provider-reported — the
  *    launch-menu pin / resume path stays put, and no runner INFERENCE may
  *    overwrite it.
+ *
+ * The payload's provider is the one the runner RECORDED for the session id, so
+ * it always travels with the id: a tab launched as one CLI that turns out to
+ * host another's session reads as the session it hosts, and a same-id payload
+ * fills in (or corrects) a provider the tab lacks.
  *
  * A payload for the SAME id with a non-empty config dir that differs from the
  * tab's re-stamps ONLY the config dir (the session id is returned unchanged).
@@ -107,7 +117,7 @@ export interface SessionBoundUpdate {
  */
 export function applySessionBound(
   tabs: ReadonlyArray<
-    Pick<TerminalTab, "id"> & { claudeSessionId?: string; claudeConfigDir?: string }
+    Pick<TerminalTab, "id" | "claudeSessionId" | "claudeConfigDir" | "sessionProvider">
   >,
   payload: SessionBoundPayload,
 ): SessionBoundUpdate | null {
@@ -115,23 +125,23 @@ export function applySessionBound(
   const tab = tabs.find((t) => t.id === payload.terminalId);
   if (!tab) return null;
   if (tab.claudeSessionId === payload.sessionId) {
-    if (!payload.configDir) return null;
-    if (
-      tab.claudeConfigDir &&
-      configDirCompareKey(payload.configDir) === configDirCompareKey(tab.claudeConfigDir)
-    ) {
-      return null;
-    }
+    const sameConfigDir =
+      !payload.configDir ||
+      (!!tab.claudeConfigDir &&
+        configDirCompareKey(payload.configDir) === configDirCompareKey(tab.claudeConfigDir));
+    if (sameConfigDir && tab.sessionProvider === payload.provider) return null;
     return {
       tabId: tab.id,
       claudeSessionId: tab.claudeSessionId,
-      claudeConfigDir: payload.configDir,
+      sessionProvider: payload.provider,
+      claudeConfigDir: sameConfigDir ? tab.claudeConfigDir : payload.configDir,
     };
   }
   if (tab.claudeSessionId && payload.providerReported !== true) return null;
   return {
     tabId: tab.id,
     claudeSessionId: payload.sessionId,
+    sessionProvider: payload.provider,
     // An OMITTED config dir is not a claim that there isn't one. The caller
     // applies this update by spread, so passing `undefined` through would
     // ERASE a known account (and persist the erasure to `lastKnownSessionIds`)

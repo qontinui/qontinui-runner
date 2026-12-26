@@ -1518,7 +1518,7 @@ function TerminalPageInner({
             claudeConfigDir: accountDir,
             sessionProvider: provider,
           });
-          rememberSessionId(tabId, pinnedSessionId, accountDir);
+          rememberSessionId(tabId, pinnedSessionId, accountDir, provider);
           recordSessionOpen(tabId, pinnedSessionId, accountDir, "authoritative", provider);
           placement?.onPinned?.(pinnedSessionId);
         } else if (descriptor?.readsIdBack) {

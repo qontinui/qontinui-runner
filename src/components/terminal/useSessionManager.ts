@@ -75,6 +75,7 @@ import {
   type TerminalCloseOutcome,
 } from "./sessionClose";
 import type { ResumeOutcome } from "./resumeGate";
+import { TRANSCRIPT_SCAN_PROVIDER } from "./providerAdapter";
 import { useRecentlyClosed, type UseRecentlyClosedResult } from "./useRecentlyClosed";
 
 export type { SessionGroupBy } from "./sessionGrouping";
@@ -243,11 +244,6 @@ export interface ProbeConflictsRequest {
    */
   hinted_files?: string[];
 }
-
-/** The provider of a session the transcript scan found: the scan reads
- * Claude Code transcripts (`find_transcript_config_dirs` over the Claude
- * profile), so every row it yields is a Claude session. */
-const TRANSCRIPT_SCAN_PROVIDER = "claude";
 
 /**
  * Fields every session-manager row carries, whichever source produced it.

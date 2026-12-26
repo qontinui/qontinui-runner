@@ -224,8 +224,9 @@ export interface TerminalTab {
    */
   claudeRecordConfigDir?: string;
   /**
-   * Provider (CLI profile id) that owns `claudeSessionId`, copied from the
-   * durable record on restore. The operator's "Retry resume" reads it: without
+   * Provider (CLI profile id) that owns `claudeSessionId`: the launch's, or
+   * the durable record's on restore, on reconnect and on a `session-bound`
+   * stamp. The operator's "Retry resume" reads it: without
    * it the retry would have no provider, and a provider-less resume is never
    * typed.
    */
@@ -736,12 +737,12 @@ export function reconcileTabsWithBackend(
   return [...kept, ...added];
 }
 
-/** The `terminal_id -> { claudeSessionId, configDir }` shape `terminal_list`
+/** The `terminal_id -> { claudeSessionId, configDir, provider }` shape `terminal_list`
  * returns as `sessionIdsByTerminal`, derived from the durable lifecycle
  * store. */
 export type SessionIdsByTerminal = Record<
   string,
-  { claudeSessionId?: string; configDir?: string | null }
+  { claudeSessionId?: string; configDir?: string | null; provider?: string }
 >;
 
 /**
@@ -764,7 +765,7 @@ async function remoteIdentityOf(terminalId: string): Promise<RemoteTabIdentity |
 }
 
 /**
- * Attach `claudeSessionId` (and `claudeConfigDir`) to any tab that is
+ * Attach `claudeSessionId` (with its `claudeConfigDir` and provider) to any tab that is
  * MISSING one, from the durable-store index. Pure — the reconnect path and
  * the periodic reconcile both funnel through this.
  *
@@ -786,6 +787,7 @@ export function backfillClaudeSessionIds(
         ...t,
         claudeSessionId: sid.claudeSessionId,
         claudeConfigDir: t.claudeConfigDir ?? sid.configDir ?? undefined,
+        sessionProvider: sid.provider ?? t.sessionProvider,
       };
     }
     return t;
@@ -1419,7 +1421,7 @@ export function useTerminalManager(
       // would otherwise come back with `claudeSessionId: undefined` and any
       // session-scoped UI (e.g. the per-session PR dropdown) would never
       // mount for it. `terminal_list` now returns the durable-store's
-      // `terminal_id -> { claudeSessionId, configDir }` index; attach it at
+      // `terminal_id -> { claudeSessionId, configDir, provider }` index; attach it at
       // tab-build time so reconnected sessions light up immediately, without
       // waiting on the transcript-poll backfill (which only runs for fresh
       // spawns).
@@ -1476,6 +1478,7 @@ export function useTerminalManager(
           isReconnecting: true,
           claudeSessionId: sid?.claudeSessionId,
           claudeConfigDir: sid?.configDir ?? undefined,
+          sessionProvider: sid?.provider,
           remote: remoteById[info.id],
         };
       });

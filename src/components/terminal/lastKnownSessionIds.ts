@@ -24,6 +24,8 @@ const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export interface LastKnownSessionId {
   claudeSessionId: string;
   claudeConfigDir?: string;
+  /** CLI profile id owning the session. Absent only in an entry written before this field existed. */
+  sessionProvider?: string;
   savedAt: number;
 }
 
@@ -42,11 +44,12 @@ export function rememberSessionId(
   tabId: string,
   claudeSessionId: string | undefined,
   claudeConfigDir: string | undefined,
+  sessionProvider: string,
 ): void {
   if (!claudeSessionId) return;
   try {
     const store = readStore();
-    store[tabId] = { claudeSessionId, claudeConfigDir, savedAt: Date.now() };
+    store[tabId] = { claudeSessionId, claudeConfigDir, sessionProvider, savedAt: Date.now() };
     writeStore(store);
   } catch {
     // Best-effort only.
