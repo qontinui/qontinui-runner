@@ -26,8 +26,8 @@ use crate::findings::{
 };
 use crate::mcp::shared::{emit_ai_output, AiSessionContext, FindingContext, ProgressContext};
 use crate::session::structured_exit::{
-    decide, last_stderr_line, untrack_exited_pid, ChildExit, ExitDecision, ExitObservation,
-    RestartCause,
+    decide, last_stderr_line, restart_allowed, untrack_exited_pid, ChildExit, ExitDecision,
+    ExitObservation, RestartCause,
 };
 use crate::workflow_state::{ParsedProgress, ProgressParser};
 
@@ -68,8 +68,8 @@ struct StructuredLaneRestart {
     refusal: Option<&'static str>,
     /// The CLI session the dead child ran, which a restart resumes.
     cli_session_id: String,
-    /// The dead session's queued messages: accepted, never sent to the CLI.
-    unsent_messages: Arc<Mutex<VecDeque<String>>>,
+    /// The dead session's turns, which know what its CLI never got to.
+    turns: Arc<TurnStarter>,
     /// The caller recovers this session itself; its replacement stays so.
     recovery_owned_by_caller: bool,
     app: tauri::AppHandle,
@@ -92,14 +92,13 @@ struct StructuredLaneRestart {
 impl crate::session::failure_recovery::StructuredRestart for StructuredLaneRestart {
     fn still_wanted(&self) -> Result<(), String> {
         use tauri::Manager;
-        if let Some(why) = self.refusal {
-            return Err(why.to_string());
-        }
-        let sm = self
-            .app
-            .try_state::<Arc<crate::claude_session::manager::SessionManager>>()
-            .ok_or("SessionManager not available")?;
-        ClaudeSession::restart_still_wanted(&sm, &self.session_id, &self.dead_instance)
+        restart_allowed(self.refusal, || {
+            let sm = self
+                .app
+                .try_state::<Arc<crate::claude_session::manager::SessionManager>>()
+                .ok_or("SessionManager not available")?;
+            ClaudeSession::restart_still_wanted(&sm, &self.session_id, &self.dead_instance)
+        })
     }
 
     fn restart(&self, rotate_account: bool) -> Result<(), String> {
@@ -119,7 +118,7 @@ fn mark_closed_then_close_input(state: &SessionStateTracker, close_input: impl F
 
 /// Send an interrupt and settle what it overtakes, in this order:
 ///
-/// 1. No turn may start ([`TurnStarter::hold_for_interrupt`]): a message queued
+/// 1. No turn may start ([`TurnStarter::hold`]): a message queued
 ///    behind the interrupted turn would otherwise start the next one before the
 ///    interrupt is written, and the interrupt would stop that one.
 /// 2. The broker stops parking requests and accepting answers.
@@ -134,20 +133,34 @@ fn mark_closed_then_close_input(state: &SessionStateTracker, close_input: impl F
 /// A turn that ends during the write was interrupted, so that is a success. A
 /// failed write puts the state back and releases the broker, unless the turn
 /// ended meanwhile: its end released the broker already, and a second release
-/// could free a later interrupt.
+/// could free a later interrupt. The request itself is remembered either way: a
+/// write fails when the CLI has just died, and the turn must not be resumed.
 fn send_interrupt(
     permissions: &super::permission::PermissionBroker,
     turns: &TurnStarter,
     state: &SessionStateTracker,
     write: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let already = || "Cannot interrupt: this turn is already being interrupted".to_string();
-    let hold = turns.hold_for_interrupt().ok_or_else(already)?;
-    let parked = permissions.begin_interrupt().ok_or_else(already)?;
-    if let Err(e) = state.transition(SessionState::Interrupting) {
-        permissions.end_interrupt();
-        return Err(format!("State transition failed: {}", e));
+    // A dead CLI may be about to be restarted, which must then not continue the
+    // turn the operator has just stopped.
+    let refuse = |now: SessionState| {
+        if now == SessionState::Closed {
+            turns.note_interrupt();
+        }
+        Err(format!("Cannot interrupt in state: {now}"))
+    };
+    let current = state.get();
+    if !current.can_interrupt() {
+        return refuse(current);
     }
+    let already = || "Cannot interrupt: this turn is already being interrupted".to_string();
+    let hold = turns.hold().ok_or_else(already)?;
+    let parked = permissions.begin_interrupt().ok_or_else(already)?;
+    if state.transition(SessionState::Interrupting).is_err() {
+        permissions.end_interrupt();
+        return refuse(state.get());
+    }
+    turns.note_interrupt();
     if let Err(e) = write() {
         if state.revert_unsent_interrupt() {
             permissions.end_interrupt();
@@ -159,7 +172,7 @@ fn send_interrupt(
     Ok(())
 }
 
-/// Internal error type for `build_replay_from_history`.
+/// Internal error type for `stored_conversation`.
 ///
 /// Distinguishes "no history found" (`Ok(None)`) from "PG isn't available"
 /// (`Err(NoPg)`) so that callers like `promote_to_worktree` can decide
@@ -1451,7 +1464,7 @@ impl ClaudeSession {
         // Interactive-agent log emitter (Phase 1b) — the waiter emits the
         // terminal `session_closed` line + final flush when the CLI exits.
         let agent_log_emitter_for_waiter = agent_log_emitter.clone();
-        let unsent_messages_for_waiter = pending_messages.clone();
+        let turns_for_waiter = turns.clone();
         let recovery_owned_by_caller = Arc::new(AtomicBool::new(false));
         let recovery_owned_for_waiter = recovery_owned_by_caller.clone();
 
@@ -1544,6 +1557,7 @@ impl ClaudeSession {
                 stdin_open,
                 pid_tracking,
                 recovery_owned_by_caller,
+                interrupt_requested: turns_for_waiter.take_interrupt_request(),
                 failure_is_named: crate::session::failure_recovery::structured_exit_is_named(
                     &session_id_for_waiter,
                     provider,
@@ -1575,7 +1589,7 @@ impl ClaudeSession {
                     cause: report.cause,
                     refusal: report.refusal,
                     cli_session_id,
-                    unsent_messages: unsent_messages_for_waiter,
+                    turns: turns_for_waiter.clone(),
                     recovery_owned_by_caller,
                     app: app_handle_for_waiter.clone(),
                     session_id: session_id_for_waiter.clone(),
@@ -1625,6 +1639,14 @@ impl ClaudeSession {
                         );
                         announce(failure);
                     },
+                );
+            }
+            // A restart took these. Without one they go nowhere, so say so.
+            let lost = turns_for_waiter.take_undelivered().messages.len();
+            if lost > 0 {
+                warn!(
+                    "Session {session_id_for_waiter} ended with {lost} message(s) its CLI never \
+                     processed"
                 );
             }
         });
@@ -1914,11 +1936,6 @@ impl ClaudeSession {
 
     /// Send an interrupt request.
     pub fn interrupt(&self) -> Result<(), String> {
-        let state = self.state_tracker.get();
-        if !state.can_interrupt() {
-            return Err(format!("Cannot interrupt in state: {}", state));
-        }
-
         let request_id = next_request_id();
         let interrupt_msg = OutgoingControlRequest::interrupt(&request_id);
         send_interrupt(&self.permissions, &self.turns, &self.state_tracker, || {
@@ -2179,22 +2196,22 @@ impl ClaudeSession {
         Ok(())
     }
 
-    /// Read this session's task output log from PG and build a replay prompt.
+    /// Read this session's conversation from its task output log in PG.
     ///
     /// Shared by `restart_in_place` (failure recovery) and
     /// `promote_to_worktree` (worktree promotion) — both kill-and-respawn the
     /// CLI process and need to give the new instance the prior conversation.
     ///
     /// Returns:
-    /// - `Ok(Some(prompt))` — there is history; send this as the initial prompt.
+    /// - `Ok(Some(turns))` — there is history, to replay as the first prompt.
     /// - `Ok(None)` — no `session_ctx`, empty output_log, or no parseable turns.
     /// - `Err(BuildReplayErr::NoPg)` — PG global isn't initialized; caller
     ///   typically aborts the respawn since persistence won't work either way.
-    fn build_replay_from_history(
+    fn stored_conversation(
         session_id: &str,
         session_ctx: Option<&AiSessionContext>,
-    ) -> Result<Option<String>, BuildReplayErr> {
-        use crate::claude_session::resume::{build_replay_prompt, parse_conversation};
+    ) -> Result<Option<Vec<super::resume::ConversationTurn>>, BuildReplayErr> {
+        use crate::claude_session::resume::parse_conversation;
 
         let ctx = match session_ctx {
             Some(c) => c,
@@ -2223,14 +2240,12 @@ impl ClaudeSession {
             return Ok(None);
         }
 
-        let replay = build_replay_prompt(&turns, None);
         info!(
-            "Built replay prompt for session {} ({} turns, {} chars)",
+            "Read the stored conversation of session {} ({} turns)",
             session_id,
-            turns.len(),
-            replay.len()
+            turns.len()
         );
-        Ok(Some(replay))
+        Ok(Some(turns))
     }
 
     /// Promote a running session into an isolated git worktree.
@@ -2321,17 +2336,17 @@ impl ClaudeSession {
         };
 
         // 5. Read prior conversation so the new CLI can replay it.
-        let replay_prompt =
-            match Self::build_replay_from_history(&self.session_id, session_ctx.as_ref()) {
-                Ok(prompt) => prompt,
-                Err(BuildReplayErr::NoPg) => {
-                    warn!(
-                        "promote_to_worktree: no PG; respawning without replay context for {}",
-                        self.session_id
-                    );
-                    None
-                }
-            };
+        let replay_prompt = match Self::stored_conversation(&self.session_id, session_ctx.as_ref())
+        {
+            Ok(turns) => turns.map(|turns| super::resume::build_replay_prompt(&turns, None)),
+            Err(BuildReplayErr::NoPg) => {
+                warn!(
+                    "promote_to_worktree: no PG; respawning without replay context for {}",
+                    self.session_id
+                );
+                None
+            }
+        };
 
         // 6. Kill the existing CLI. cwd is immutable; this is the only way to
         //    move the process into the worktree.
@@ -2512,7 +2527,7 @@ impl ClaudeSession {
                 .map(|(account, _inherit_ambient)| account)
             },
             || {
-                Self::build_replay_from_history(session_id, session_ctx).map_err(
+                Self::stored_conversation(session_id, session_ctx).map_err(
                     |BuildReplayErr::NoPg| {
                         "no PG connection for reading conversation history".to_string()
                     },
@@ -2604,37 +2619,69 @@ impl ClaudeSession {
         // anything. The spawn above waits up to a minute for `initialize`;
         // an operator who closed the session in that time must neither find
         // it resurrected nor have it run one more turn.
-        let unsent: Vec<String> = dead
-            .unsent_messages
-            .lock()
-            .map(|mut queue| queue.drain(..).collect())
-            .unwrap_or_default();
-        let delivery = restored_conversation::delivery(&conversation, dead.cause, unsent);
-        let restored = match (&conversation, &delivery.with_next_message) {
+        //
+        // The new session is reachable as soon as it is swapped in, so its
+        // turns are held until it has been given what the dead one was owed.
+        let hold = new_session
+            .turns
+            .hold()
+            .ok_or("the replacement's turns are already held")?;
+        let undelivered = dead.turns.take_undelivered();
+        let message_count = undelivered.messages.len();
+        let delivery = restored_conversation::delivery(&conversation, dead.cause, undelivered);
+        let waiting = delivery.messages_for_later.as_deref();
+        let restored = match (&conversation, &delivery.history_for_later) {
             (Conversation::Empty, _) => "There was no earlier conversation to restore.",
-            (_, Some(_)) => "Its earlier conversation goes in with your next message.",
-            (_, None) => "Conversation context restored.",
+            (Conversation::Replayed(_), Some(_)) => {
+                "Its earlier conversation goes in with your next message."
+            }
+            _ => "Conversation context restored.",
+        };
+        let kept = if waiting.is_some() {
+            " Messages it had not started on also go in with your next one."
+        } else {
+            ""
         };
         commit_restart(
+            || Self::restart_still_wanted(&sm, session_id, &dead.dead_instance),
             || {
-                sm.replace_if(session_id, new_session.clone(), |current| {
-                    current.is_instance(&dead.dead_instance)
-                })
+                let replaced = sm.replace_if(session_id, new_session.clone(), |current| {
+                    let swap = current.is_instance(&dead.dead_instance);
+                    if swap {
+                        // Here nobody can reach the new session yet, so the first
+                        // message to it takes all of this along.
+                        if matches!(conversation, Conversation::Replayed(_)) {
+                            let history = delivery.history_for_later.clone();
+                            sm.set_waiting_history(session_id, history);
+                        }
+                        if let Some(messages) = waiting {
+                            sm.push_pending_context(session_id, messages.to_string());
+                        }
+                    }
+                    swap
+                })?;
+                // Still the same worktree, so the claim on it must live on.
+                move_parked(&replaced.isolated_edit_ctx, &new_session.isolated_edit_ctx);
+                Ok(())
             },
             || {
-                if let Some(context) = delivery.with_next_message {
-                    sm.push_pending_context(session_id, context);
-                }
                 if let Some(prompt) = &delivery.turn {
-                    if let Err(e) = new_session.send_initial_prompt(prompt) {
+                    if let Err(e) = hold.start(prompt, delivery.if_unread.clone()) {
                         warn!("Failed to send the restarted session its prompt: {}", e);
                     }
                 }
             },
             || {
+                if message_count > 0 {
+                    warn!(
+                        "Session {session_id} was not restarted; {message_count} message(s) its \
+                         CLI never processed are lost"
+                    );
+                }
                 let _ = new_session.close();
             },
         )?;
+        drop(hold);
 
         // Emit state event so frontend knows the session is back
         crate::commands::ai_session::emit_session_state_ex(
@@ -2650,7 +2697,7 @@ impl ClaudeSession {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 emit_ai_output(
                     app_handle,
-                    &format!("Session restarted on account '{label}'. {restored}"),
+                    &format!("Session restarted on account '{label}'. {restored}{kept}"),
                     "status",
                     None,
                     Some(ctx),
@@ -2665,8 +2712,10 @@ impl ClaudeSession {
         Ok(())
     }
 
-    /// Whether a restart of `session_id` is still wanted: the runner is not
-    /// draining, and `sm` still holds the instance whose state tracker is
+    /// Whether a restart of `session_id` is still wanted: the runner is neither
+    /// draining nor quitting (a quit is announced first and drains later, and a
+    /// service stop ends the children in between), and `sm` still holds the
+    /// instance whose state tracker is
     /// `dead_instance` (the one that failed) under that id. `Err(why)` when the
     /// operator closed the session or something already replaced it.
     fn restart_still_wanted(
@@ -2676,7 +2725,7 @@ impl ClaudeSession {
     ) -> Result<(), String> {
         let registered = sm.get(session_id);
         restart_verdict(
-            crate::drain::is_draining(),
+            crate::drain::is_draining() || crate::commands::terminal_windows::is_app_quitting(),
             registered.as_ref().map(|s| &s.state_tracker),
             dead_instance,
         )
@@ -2804,12 +2853,12 @@ pub(crate) fn parked_worktree_paths(
 /// The decision inside [`ClaudeSession::restart_still_wanted`]: `registered`
 /// is the state tracker of whatever `SessionManager` holds under the id now.
 fn restart_verdict(
-    draining: bool,
+    stopping: bool,
     registered: Option<&SessionStateTracker>,
     dead_instance: &SessionStateTracker,
 ) -> Result<(), String> {
-    if draining {
-        return Err("the runner is draining".into());
+    if stopping {
+        return Err("the runner is shutting down".into());
     }
     match registered {
         None => Err("the session was closed".into()),
@@ -2836,16 +2885,26 @@ fn rotate_if_still_wanted<T>(
     }
 }
 
-/// The ordering of a restart's commit: `register` (the CAS) first; `replay`
-/// runs only when it succeeded, `abandon` (close the replacement) when it did
-/// not. Replaying before the CAS let a session closed during the restart
+/// Hand what is parked in `from` over to `to` without dropping it.
+fn move_parked<T>(from: &Mutex<Option<T>>, to: &Mutex<Option<T>>) {
+    let parked = from.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if parked.is_some() {
+        *to.lock().unwrap_or_else(|e| e.into_inner()) = parked;
+    }
+}
+
+/// The ordering of a restart's commit: `still_wanted` is asked again, because
+/// the spawn before it can take a minute; then `register` (the CAS); `replay`
+/// runs only when both succeeded, `abandon` (close the replacement) when either
+/// did not. Replaying before the CAS let a session closed during the restart
 /// spawn run one more turn (review round 2, M2-residual).
 fn commit_restart(
+    still_wanted: impl FnOnce() -> Result<(), String>,
     register: impl FnOnce() -> Result<(), String>,
     replay: impl FnOnce(),
     abandon: impl FnOnce(),
 ) -> Result<(), String> {
-    match register() {
+    match still_wanted().and_then(|()| register()) {
         Ok(()) => {
             replay();
             Ok(())
@@ -3005,6 +3064,28 @@ mod tests {
         }
     }
 
+    /// Stop pressed between the exit and the restart is refused, because there is
+    /// no CLI to interrupt, but the restart then starts no turn. Pressed in an
+    /// idle session it means nothing.
+    #[test]
+    fn an_interrupt_of_a_dead_session_reaches_its_restart() {
+        for dead in [true, false] {
+            let tracker = processing();
+            if dead {
+                tracker.force_close();
+            } else {
+                tracker
+                    .transition(super::super::state::SessionState::Ready)
+                    .unwrap();
+            }
+            let h = harness(&tracker);
+            let (b, _out) = parked_broker();
+            let sent = super::send_interrupt(&b, &h.turns, &tracker, || panic!("no CLI"));
+            assert!(sent.is_err());
+            assert_eq!(h.turns.take_undelivered().interrupted, dead);
+        }
+    }
+
     /// The write fails after the turn ended: the state stays `Ready`, and an
     /// interrupt begun since then keeps the broker.
     #[test]
@@ -3038,7 +3119,7 @@ mod tests {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 super::send_interrupt(&b, &h.turns, &state, write)
             }));
-            assert!(h.turns.hold_for_interrupt().is_some());
+            assert!(h.turns.hold().is_some());
         }
     }
 
@@ -3092,6 +3173,10 @@ mod tests {
         let h = harness(&state);
         let sent = super::send_interrupt(&b, &h.turns, &state, || Err("broken pipe".into()));
         assert!(sent.is_err());
+        assert!(
+            h.turns.take_interrupt_request(),
+            "the operator did stop this turn"
+        );
         assert_eq!(state.get(), SessionState::Processing);
         assert_eq!(b.pending().len(), 1);
         assert!(out.lines().is_empty());
@@ -3124,6 +3209,7 @@ mod tests {
         use std::cell::RefCell;
         let log = RefCell::new(Vec::new());
         let r = super::commit_restart(
+            || Ok(()),
             || {
                 log.borrow_mut().push("cas");
                 Err("closed".into())
@@ -3138,8 +3224,20 @@ mod tests {
             "no turn for a closed session"
         );
 
+        // Not wanted any more once the replacement had started.
+        log.borrow_mut().clear();
+        let stopping = super::commit_restart(
+            || Err("the runner is shutting down".into()),
+            || panic!("must not be registered"),
+            || panic!("must not be sent anything"),
+            || log.borrow_mut().push("abandon"),
+        );
+        assert!(stopping.is_err());
+        assert_eq!(*log.borrow(), vec!["abandon"]);
+
         log.borrow_mut().clear();
         super::commit_restart(
+            || Ok(()),
             || {
                 log.borrow_mut().push("cas");
                 Ok(())
@@ -3160,6 +3258,98 @@ mod tests {
         assert!(super::restart_verdict(false, Some(&other), &dead).is_err());
         assert!(super::restart_verdict(true, Some(&dead.clone()), &dead).is_err());
         assert!(super::restart_verdict(false, Some(&dead.clone()), &dead).is_ok());
+    }
+
+    /// The text of `src` between `start` and the next `end`.
+    fn between<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+        let body = src.split_once(start).unwrap_or_else(|| panic!("{start}")).1;
+        body.split_once(end).unwrap_or_else(|| panic!("{end}")).0
+    }
+
+    /// The restart needs a running app, so its wiring is read from the source:
+    /// each guard the pieces are tested for is really asked, in this order.
+    #[test]
+    fn the_restart_asks_every_guard() {
+        let src = include_str!("session.rs");
+        let wanted = between(
+            src,
+            concat!("fn still_", "wanted(&self) -> Result<(), String> {"),
+            "\n    }\n",
+        );
+        assert!(wanted.contains("restart_allowed(self.refusal, || {"));
+
+        let verdict = between(
+            src,
+            concat!("    fn restart_still_", "wanted("),
+            "\n    }\n",
+        );
+        assert!(verdict.contains("drain::is_draining()"));
+        assert!(verdict.contains("is_app_quitting()"));
+
+        let restart = between(src, concat!("fn restart_in_", "place("), "\n    }\n");
+        let steps = [
+            ".hold()",
+            "take_undelivered()",
+            "commit_restart(",
+            "Self::restart_still_wanted(",
+            "sm.replace_if(",
+            "sm.set_waiting_history(",
+            "sm.push_pending_context(",
+            "move_parked(&replaced.isolated_edit_ctx, &new_session.isolated_edit_ctx)",
+            "hold.start(",
+            "drop(hold)",
+        ];
+        // What the restart reads is noted while the dead session ran.
+        let waiter = between(src, concat!("decide(&Exit", "Observation {"), "});");
+        assert!(waiter.contains("turns_for_waiter.take_interrupt_request()"));
+        let dispatch = between(include_str!("dispatcher.rs"), "fn dispatch_line", "\n}\n");
+        assert!(dispatch.contains("turns.first_frame_arrived();"));
+        assert!(dispatch.contains("turns.turn_finished();"));
+
+        let mut rest = restart;
+        for step in steps {
+            rest = rest
+                .split_once(step)
+                .unwrap_or_else(|| panic!("{step} is missing or out of order"))
+                .1;
+        }
+    }
+
+    /// Both callers that recover a session themselves say so right after the
+    /// spawn, before anything can see the session.
+    #[test]
+    fn callers_that_recover_a_session_say_so_before_it_is_used() {
+        let phase = between(
+            include_str!("runner.rs"),
+            "fn run_claude_session_interactive(",
+            "\n}\n",
+        );
+        let worker = include_str!("../orchestration_loop/ai_session_executor.rs");
+        for (name, body, used) in [
+            ("workflow phase", phase, "send_initial_prompt("),
+            ("conductor worker", worker, ".register(&trid"),
+        ] {
+            let before_use = between(body, "ClaudeSession::spawn(", used);
+            assert!(
+                before_use.contains("session.mark_recovery_owned_by_caller();"),
+                "{name}"
+            );
+        }
+    }
+
+    /// A restarted session keeps its worktree claim: what the dead session had
+    /// parked is moved, never dropped.
+    #[test]
+    fn a_restart_moves_the_parked_worktree_claim() {
+        let claim = Arc::new(());
+        let (dead, new) = (Mutex::new(Some(claim.clone())), Mutex::new(None));
+        super::move_parked(&dead, &new);
+        assert_eq!(Arc::strong_count(&claim), 2, "still held");
+        assert!(dead.lock().unwrap().is_none());
+        assert!(new.lock().unwrap().is_some());
+        // Nothing parked replaces nothing.
+        super::move_parked(&dead, &new);
+        assert!(new.lock().unwrap().is_some());
     }
 
     #[test]
