@@ -2868,7 +2868,7 @@ mod tests {
     fn the_element_action_handler_substitutes_app_copies_only_and_scrubs_before_its_ledgers() {
         let src = include_str!("mcp/sdk_client.rs");
         let handler = src
-            .split("\nasync fn handle_element_action(")
+            .split("async fn handle_element_action(")
             .nth(1)
             .expect("handle_element_action")
             .split("\nasync fn ")
@@ -2882,7 +2882,12 @@ mod tests {
         let dispatch = at("dispatch_app_request_action_typed(");
         let payloads =
             at("element_action_app_payloads(&id, &body, tab_id, active_origin.as_ref())");
-        assert!(at("let active_origin = active_app_origin(&state).await;") < payloads);
+        // The holding session's own app resolves its origin; a NAMED app's
+        // does not, so a placeholder bound for it is refused, never typed.
+        let origin = at("let active_origin = match &named {");
+        assert!(origin < at("Some(_) => None,"));
+        assert!(at("Some(_) => None,") < at("None => active_app_origin(&state).await,"));
+        assert!(at("None => active_app_origin(&state).await,") < payloads);
         assert!(payloads < dispatch);
         // rustfmt wraps the refused arm in a block, so the arm and the refusal
         // it answers with are pinned apart, in order.
