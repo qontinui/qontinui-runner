@@ -14,8 +14,9 @@
 //!   (see [`super::host_sizing`]) — the manifest cannot raise them, and it no
 //!   longer has to smuggle them through argv;
 //! - cargo artifacts go to a persistent per-repo CI target dir
-//!   (`<root>/.ci-target/<repo basename>`) — warm across dispatches, never
-//!   contending with the developer's own `target/`.
+//!   (`<root>/.ci-target/<repo basename>`, or `<repo basename>@<n>` while
+//!   dispatches of one repo overlap, see [`super::target_slot`]) — warm across
+//!   dispatches, never contending with the developer's own `target/`.
 //!
 //! Provisioning happens between the manifest read and the first step, in this
 //! order: tools ([`super::tools`]), siblings ([`super::sibling`]), then
@@ -315,6 +316,41 @@ pub(crate) async fn run_dispatch(
     // path out of this function can delete the JUnit before it is sent.
     let mut workspace = DispatchWorkspace::new(&root, &payload.repo, &payload.dispatch_id);
 
+    // ── Target slot ──
+    //
+    // BEFORE the checkout, and held to the end of this function: see
+    // `target_slot` for why the order matters. Declared ahead of `ci_job` so it
+    // is released only after that has killed any stray build process.
+    let target_slot = match super::target_slot::claim(
+        &root,
+        crate::agent_runtime::local_repo_name(&payload.repo),
+    ) {
+        Ok(slot) => slot,
+        Err(e) => {
+            // A setup fault of this host, not a verdict on the code.
+            sink.push(&format!("[ci-node] no CI target: {e}"));
+            steps_summary.push(StepSummary {
+                name: "[setup] target".to_string(),
+                conclusion: "cancelled".to_string(),
+                duration_secs: 0,
+            });
+            let tail = sink.finish().await;
+            let reported = reporting::post_result(
+                &base,
+                &payload.dispatch_id,
+                "cancelled",
+                &steps_summary,
+                None,
+                &tail,
+                None,
+                None,
+            )
+            .await;
+            workspace.cleanup(reported).await;
+            return;
+        }
+    };
+
     // ── Checkout ──
     sink.push(&format!(
         "[ci-node] fetching {} ({})",
@@ -540,10 +576,12 @@ pub(crate) async fn run_dispatch(
         }
     };
 
-    // Persistent per-repo CI target dir (warm across dispatches).
-    let ci_target_dir = root
-        .join(".ci-target")
-        .join(crate::agent_runtime::local_repo_name(&payload.repo));
+    // Persistent CI target dir (warm across dispatches), this dispatch's alone.
+    let ci_target_dir = target_slot.dir().to_path_buf();
+    sink.push(&format!(
+        "[ci-node] cargo target {}",
+        ci_target_dir.display()
+    ));
 
     let dispatch_env = DispatchEnv::build(
         build_jobs,
