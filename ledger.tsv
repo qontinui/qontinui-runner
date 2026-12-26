@@ -2,3 +2,4 @@
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-26T03:21:13Z	open	1						35482f1bffc38160317b6e91631c0b62d7b3be3e	base=main
 2026-12-26T03:27:27Z	acquire	1	2026-12-26-repair-qontinui-runner-pr-3791					35482f1bffc38160317b6e91631c0b62d7b3be3e	session=618aa4e5-128e-41e0-b017-f7bead28fc33 worktree=/data/qontinui/agent-worktrees/01a2b05d-19a3-7461-86ce-f2f30cf27d2e/qontinui-runner
+2026-12-26T11:39:09Z	release	1	2026-12-26-repair-qontinui-runner-pr-3791	35482f1bffc38160317b6e91631c0b62d7b3be3e	e5c5b435bc4f9e829d28a9d81a0d6fbf181bc3ac	review-arm:618aa4e5-128e-41e0-b017-f7bead28fc33@e5c5b435bc4f9e829d28a9d81a0d6fbf181bc3ac	cargo-verify: verdict=VERIFIED repo=qontinui-runner crate_targets=47 tests_ran=23194 floor=none target_floor=none cargo_exit=0 tree_bracket=stable tree_samples=79	e5c5b435bc4f9e829d28a9d81a0d6fbf181bc3ac	commits=7
