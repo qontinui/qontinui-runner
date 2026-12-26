@@ -187,14 +187,6 @@
     },
     {
       "file": "src-tauri/src/commands/config.rs",
-      "item": "build_ai_resume_command",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "a provider-less resume request defaults to the Claude profile id; profile_for(DEFAULT) once the frontend always sends one"
-    },
-    {
-      "file": "src-tauri/src/commands/config.rs",
       "item": "render_ai_resume_command",
       "pattern": "lit:claude",
       "count": 1,
@@ -386,22 +378,6 @@
       "reason": "test support rendering the Claude identity shim template"
     },
     {
-      "file": "src-tauri/src/install_effects_producer/mod.rs",
-      "item": "post_session_open",
-      "pattern": "DEFAULT_PROVIDER",
-      "count": 2,
-      "class": "M",
-      "reason": "stamps DEFAULT_PROVIDER whatever was launched; takes the provider from the launch / profile_for_program (Phase 5-6)"
-    },
-    {
-      "file": "src-tauri/src/install_effects_producer/mod.rs",
-      "item": "spawn_phantom_turn_watch",
-      "pattern": "DEFAULT_PROVIDER",
-      "count": 2,
-      "class": "M",
-      "reason": "gates the transcript-driven phantom-turn watch to provider==claude; a profile.transcript capability check"
-    },
-    {
       "file": "src-tauri/src/install_effects_producer/shim_beacon_route_tests.rs",
       "item": "INVOKED",
       "pattern": "lit:claude",
@@ -520,22 +496,6 @@
       "count": 1,
       "class": "B",
       "reason": "duplicate-host report pid bookkeeping; field and function names predate the provider seam"
-    },
-    {
-      "file": "src-tauri/src/session/handoff.rs",
-      "item": "<module>",
-      "pattern": "DEFAULT_PROVIDER",
-      "count": 1,
-      "class": "M",
-      "reason": "imports DEFAULT_PROVIDER for a provider stamp/compare in this file; goes with those sites"
-    },
-    {
-      "file": "src-tauri/src/session/handoff.rs",
-      "item": "registry_record_from_restore_payload",
-      "pattern": "DEFAULT_PROVIDER",
-      "count": 1,
-      "class": "M",
-      "reason": "restore payload missing a provider defaults to claude; the payload's provider or profile_for_program"
     },
     {
       "file": "src-tauri/src/session/identity_stamp.rs",
@@ -715,14 +675,6 @@
     },
     {
       "file": "src-tauri/src/session/resume_door.rs",
-      "item": "classify",
-      "pattern": "DEFAULT_PROVIDER",
-      "count": 1,
-      "class": "M",
-      "reason": "resume door refuses non-claude rows (provider_<p>); resuming them needs the row's CliProfile resume argv rather than the claude_session_id relaunch"
-    },
-    {
-      "file": "src-tauri/src/session/resume_door.rs",
       "item": "claude_pids_under",
       "pattern": "ident:is_claude",
       "count": 2,
@@ -744,14 +696,6 @@
       "count": 1,
       "class": "B",
       "reason": "the resume door's live-process duplicate check before a --resume spawn; resume_same_id is Claude-only, same census as graceful-exit"
-    },
-    {
-      "file": "src-tauri/src/session/resume_door.rs",
-      "item": "select_ids",
-      "pattern": "DEFAULT_PROVIDER",
-      "count": 1,
-      "class": "M",
-      "reason": "the bulk resume door selects only claude-provider rows because it relaunches by claude_session_id; a non-claude row would need its CliProfile resume argv (profile_for_program) to be resumable here"
     },
     {
       "file": "src-tauri/src/session/served_residue.rs",
@@ -874,22 +818,6 @@
       "reason": "shutdown-diff note names the account env var; profile.account_isolation"
     },
     {
-      "file": "src-tauri/src/session/session_ledger.rs",
-      "item": "resume_command_for",
-      "pattern": "--resume",
-      "count": 2,
-      "class": "M",
-      "reason": "resume line built from the profile resume spec; the second hit is the doc of the typed form"
-    },
-    {
-      "file": "src-tauri/src/session/session_ledger.rs",
-      "item": "resume_command_for",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "resume line env-prefix; profile.account_isolation"
-    },
-    {
       "file": "src-tauri/src/session/session_lifecycle_store.rs",
       "item": "<module>",
       "pattern": "DEFAULT_PROVIDER",
@@ -912,14 +840,6 @@
       "count": 1,
       "class": "B",
       "reason": "the account gate is Claude-only: the account is CLAUDE_CONFIG_DIR"
-    },
-    {
-      "file": "src-tauri/src/session/session_lifecycle_store.rs",
-      "item": "TerminalSessionRecord::bound_to_pane",
-      "pattern": "DEFAULT_PROVIDER",
-      "count": 1,
-      "class": "M",
-      "reason": "a pane-bound record with no reported provider is stamped DEFAULT_PROVIDER; takes the provider from the launch / profile_for_program"
     },
     {
       "file": "src-tauri/src/session/session_lifecycle_store.rs",
@@ -1096,6 +1016,14 @@
       "count": 1,
       "class": "K",
       "reason": "test fixture: a typed Claude resume line in a pane"
+    },
+    {
+      "file": "src-tauri/src/terminal/account_migration/followup_tests.rs",
+      "item": "post_migration",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "K",
+      "reason": "test fixture: the migrated session under test is a Claude Code session"
     },
     {
       "file": "src-tauri/src/terminal/graceful_exit.rs",
@@ -1418,6 +1346,14 @@
       "reason": "the default Claude Code home, never typed as CLAUDE_CONFIG_DIR"
     },
     {
+      "file": "src/components/terminal/providerAdapter.ts",
+      "item": "LEGACY_SESSION_PROVIDER",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "K",
+      "reason": "rows, tabs and profiles saved before the provider field existed are Claude Code's, the only CLI then hosted; callers holding one pass this by name"
+    },
+    {
       "file": "src/components/terminal/remoteSessionEndView.ts",
       "item": "closeAllFinishedTitle",
       "pattern": "/exit",
@@ -1448,14 +1384,6 @@
       "count": 2,
       "class": "K",
       "reason": "fork is Claude Code's own --fork-session, appended to its --resume line"
-    },
-    {
-      "file": "src/components/terminal/resumeInNewTab.ts",
-      "item": "runVerifiedFork",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "a pre-provider row is a Claude row, the same default the backend renderer applies"
     },
     {
       "file": "src/components/terminal/sessionClose.ts",
@@ -1619,14 +1547,6 @@
     },
     {
       "file": "src/components/terminal/useTerminalInitialization.ts",
-      "item": "buildResumeCmd",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "program compare picks the claude resume shape; profile_for_program"
-    },
-    {
-      "file": "src/components/terminal/useTerminalInitialization.ts",
       "item": "classifyRestoreAction",
       "pattern": "lit:claude",
       "count": 1,
@@ -1640,14 +1560,6 @@
       "count": 1,
       "class": "B",
       "reason": "cold-resume drain-time guard skip message; the guard is behaviour, only the flag name is profile data"
-    },
-    {
-      "file": "src/components/terminal/useTerminalInitialization.ts",
-      "item": "runVerifiedResume",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "a pre-provider row is a Claude row, the same default the backend renderer applies"
     },
     {
       "file": "src/components/terminal/useTerminalInitialization.ts",

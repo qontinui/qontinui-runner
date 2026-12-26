@@ -28,7 +28,7 @@ import { describeThrown } from "@/lib/utils";
 import { loadDefaultConfigHome, resolveAccountDir, typedConfigDir } from "./defaultConfigHome";
 import { rememberSessionId } from "./lastKnownSessionIds";
 import { fetchLiveClaudeSessionRead } from "./liveClaudeSessions";
-import { loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
+import { LEGACY_SESSION_PROVIDER, loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
 import { runClaimedRestoreResume, withForkSession } from "./resumeGate";
 import {
   buildPickerAnswer,
@@ -64,7 +64,7 @@ export interface ResumeTarget {
    * safely is refused here (`needs-account`, see `resolveAccountDir`).
    */
   configDir: string | undefined;
-  /** Provider owning the session (`"claude"` when absent). */
+  /** Provider owning the session (absent = saved before rows carried one: `LEGACY_SESSION_PROVIDER`). */
   provider?: string;
 }
 
@@ -293,7 +293,7 @@ export async function resumeInNewTab(
     tabId,
     claudeSessionId,
     configDir: typedDir,
-    provider: target.provider,
+    provider: target.provider ?? LEGACY_SESSION_PROVIDER,
     updateTab: deps.updateTab,
     defaultConfigHome: deps.defaultConfigHome,
     // Written only on a VERIFIED handshake. `authoritative`: `--resume` names
@@ -338,7 +338,7 @@ export async function runVerifiedFork(params: {
   tabId: string;
   claudeSessionId: string;
   configDir?: string;
-  provider?: string;
+  provider: string;
   updateTab: ResumeInNewTabDeps["updateTab"];
   defaultConfigHome?: () => Promise<string | null>;
   /** Injectable for tests: the backend resume render. */
@@ -349,14 +349,12 @@ export async function runVerifiedFork(params: {
 }): Promise<"verified" | "failed" | "unavailable"> {
   const { terminalRefs, tabId, claudeSessionId, provider, updateTab } = params;
   const policy = getResumeSummaryPolicy();
-  // The fork's resume markers come from the served profile; a row recorded
-  // before providers existed is a Claude row, as in `runVerifiedResume`.
+  // The fork's resume markers come from the served profile.
   await loadCliProfiles();
-  const cli = provider ?? "claude";
-  const descriptor = providerDescriptorFor(cli);
+  const descriptor = providerDescriptorFor(provider);
   if (descriptor === null) {
     console.warn(
-      `[resumeInNewTab] no served CLI profile for ${cli}: ` +
+      `[resumeInNewTab] no served CLI profile for ${provider}: ` +
         `fork of ${claudeSessionId} not typed`,
     );
     updateTab(tabId, { isReconnecting: false });
@@ -422,7 +420,7 @@ export async function forkInNewTab(
     tabId,
     claudeSessionId,
     configDir: dirs.typedDir,
-    provider: target.provider,
+    provider: target.provider ?? LEGACY_SESSION_PROVIDER,
     updateTab: deps.updateTab,
     defaultConfigHome: deps.defaultConfigHome,
   });
@@ -512,6 +510,8 @@ export async function resumeProfileSession(
     tabId: string;
     claudeSessionId: string;
     configDir: string | undefined;
+    /** Provider owning the session. */
+    provider: string;
     recordOpen: SessionOpenArgs;
   },
 ): Promise<ResumeAttempt> {
@@ -551,6 +551,7 @@ export async function resumeProfileSession(
     tabId,
     claudeSessionId,
     configDir: dirs.typedDir,
+    provider: args.provider,
     updateTab: deps.updateTab,
     defaultConfigHome: deps.defaultConfigHome,
     recordOpen: { ...args.recordOpen, configDir: dirs.recordDir },

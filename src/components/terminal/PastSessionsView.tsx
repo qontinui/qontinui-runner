@@ -90,10 +90,27 @@ export function closeReasonLabel(reason: string): string {
   return CLOSE_REASON_LABELS.get(reason) ?? reason;
 }
 
-/** Why a card shows no resume line (`resumeCommand === null`). */
-const NO_RESUME_LINE_TITLE =
-  "No resume line: the session's account (or working directory) is unknown, " +
-  'and a resume under a guessed account fails as "No conversation found"';
+/**
+ * Why a card shows no resume line (`resumeCommand === null`): the account or
+ * the working directory is unknown, or — with both known — the session's CLI
+ * has no resume-by-id line to print (Codex, or a provider with no profile).
+ */
+export function noResumeLine(
+  session: Pick<PastSession, "provider" | "resumeAccount" | "resumeDir">,
+): { label: string; title: string } {
+  if (session.resumeAccount.known && session.resumeDir !== null) {
+    return {
+      label: `no resume line for a ${session.provider} session`,
+      title: `No resume line: the runner has no command that resumes this ${session.provider} session by its id`,
+    };
+  }
+  return {
+    label: "account unknown — no resume line",
+    title:
+      "No resume line: the session's account (or working directory) is unknown, " +
+      'and a resume under a guessed account fails as "No conversation found"',
+  };
+}
 
 /** Stable control id for one card's "Copy command" button. */
 export function pastSessionCopyId(claudeSessionId: string): string {
@@ -351,9 +368,10 @@ function PastSessionCard({
   const resumable = resumeBlocker === null;
   const finishModel = finishButtonModel(session.finished === true, finishOp);
 
-  // `null` = the account (or the working dir) is unknown, so there is no line
-  // to copy — a guessed one would resume under the wrong account.
+  // `null` = there is no line to copy (`noResumeLine` says why) — a guessed
+  // one would resume under the wrong account, or as another CLI.
   const resumeCommand = session.resumeCommand;
+  const noLine = noResumeLine(session);
   const handleCopy = useCallback(() => {
     if (resumeCommand === null) return;
     navigator.clipboard.writeText(resumeCommand).catch(() => {});
@@ -441,9 +459,9 @@ function PastSessionCard({
       {/* Row 3: resume command (mono, copyable reference) */}
       <div
         className="mt-1 ml-3.5 text-[10px] text-[#565f89] font-mono truncate leading-tight"
-        title={resumeCommand ?? NO_RESUME_LINE_TITLE}
+        title={resumeCommand ?? noLine.title}
       >
-        {resumeCommand ?? "account unknown — no resume line"}
+        {resumeCommand ?? noLine.label}
       </div>
 
       {/* Row 4: why Resume is unavailable — never silent */}
@@ -471,11 +489,7 @@ function PastSessionCard({
               ? "bg-[#414868]/20 text-[#414868] cursor-not-allowed"
               : "bg-[#7aa2f7]/15 text-[#7aa2f7] hover:bg-[#7aa2f7]/25"
           }`}
-          title={
-            resumeCommand === null
-              ? NO_RESUME_LINE_TITLE
-              : "Copy the resume command to the clipboard"
-          }
+          title={resumeCommand === null ? noLine.title : "Copy the resume command to the clipboard"}
         >
           {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
           {copied ? "Copied!" : "Copy command"}
