@@ -27,7 +27,7 @@ const WHAT_CLOSED_IT: Readonly<Record<ClosedBy, string>> = {
   // The runner has one door for a click, a command and the page in the browser.
   person: "Closed by hand or by a command",
   restart: "The runner was restarted",
-  exited: "Claude Code left by itself",
+  exited: "The session ended by itself",
 };
 
 const RESULT_COLOR: Record<ReopenResult["state"], string> = {

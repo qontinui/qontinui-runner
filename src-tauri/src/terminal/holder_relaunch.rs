@@ -600,7 +600,7 @@ fn emit_to_webview(app: &AppHandle, emission: &Emission) {
                 terminal_id = %r.terminal_id,
                 session = %r.session_id,
                 "holder relaunch: the pane's PTY holder was lost — its session is handed to the \
-                 restore for a --resume relaunch"
+                 restore to relaunch by resume"
             );
             app.emit(HOLDER_SESSION_RELEASED_EVENT, r)
         }

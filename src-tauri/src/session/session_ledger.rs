@@ -1485,9 +1485,10 @@ pub fn diff(
     let mut note = format!(
         "{} of {} sessions open before the last shutdown came back. {} did not; {} of those \
          name a worktree that may hold uncommitted work, and {} could not be given a resume \
-         line because the account root they ran under is unknown (a --resume under the wrong \
-         CLAUDE_CONFIG_DIR fails as though the session never existed). {} more were marked \
-         finished and {} were closed by the operator since; neither is expected back.",
+         line, because the account directory they ran under is unknown or their CLI has no \
+         verified resume (a resume under the wrong account directory fails as though the \
+         session never existed). {} more were marked finished and {} were \
+         closed by the operator since; neither is expected back.",
         returned.len(),
         returned.len() + missing.len(),
         missing.len(),
@@ -1891,11 +1892,34 @@ mod tests {
         assert!(
             report
                 .note
-                .contains("account root they ran under is unknown"),
+                .contains("account directory they ran under is unknown"),
             "{}",
             report.note
         );
         assert_eq!(report.verdict, VERDICT_MISMATCH);
+    }
+
+    /// A missing session of a CLI with no verified resume gets no line although
+    /// its account is known, so the note may not blame the account alone.
+    #[test]
+    fn the_note_does_not_blame_the_account_for_a_cli_with_no_verified_resume() {
+        let mut e = entry("s1", Some(true), Some("/a/.codex"));
+        e.provider = Some("codex".to_string());
+        let report = diff(
+            Some(&ledger(vec![e])),
+            &[],
+            &none(),
+            ledger(Vec::new()),
+            true,
+        );
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].resume_command, None);
+        assert!(
+            report.note.contains("1 could not be given a resume line")
+                && report.note.contains("their CLI has no verified resume"),
+            "{}",
+            report.note
+        );
     }
 
     /// No prior ledger is UNKNOWN, never `match`. This is the whole reason the

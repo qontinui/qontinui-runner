@@ -195,8 +195,8 @@ export function SessionCloseDialog({
             <div className="px-3 py-2 text-[11px] text-[#e0af68] flex gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>
-                Force close kills each pane&apos;s process tree without typing /exit. Its in-flight
-                context is lost and the transcript&apos;s last turn may not be written.
+                Force close kills each pane&apos;s process tree without sending an exit command. Its
+                in-flight context is lost and the transcript&apos;s last turn may not be written.
               </span>
             </div>
             <TargetList
@@ -231,8 +231,9 @@ export function SessionCloseDialog({
         ) : (
           <Fragment key="confirm">
             <p className="px-3 pt-2 text-[11px] text-[#a9b1d6]">
-              Closing ends each session&apos;s live conversation. Claude is asked to /exit at an
-              empty prompt; nothing is killed. The transcript stays and can be resumed.
+              Closing ends each session&apos;s live conversation. Its CLI is sent its exit command
+              at an empty prompt; one with no known exit command stays open. Nothing is killed. The
+              transcript stays, and can be resumed where the CLI supports it.
             </p>
             <TargetList
               targets={targets}
