@@ -1864,4 +1864,21 @@ mod tests {
             Err(REGISTRY_UNDECIDED)
         );
     }
+
+    /// The pane read sees a Codex process by its image, with no registry
+    /// needed. Partner: a program no CLI profile claims is not listed.
+    #[test]
+    fn a_codex_process_in_the_pane_is_seen() {
+        use crate::terminal::graceful_exit::{PaneLook, RegistryWitness};
+        let under = |image: &str| {
+            let mut snap = npm_pane_table();
+            snap.names.insert(50, image.to_string());
+            claude_pids_under(
+                &PaneLook::over_whole_table(snap, RegistryWitness::unreadable("test")),
+                5,
+            )
+        };
+        assert_eq!(under("codex"), Ok(vec![50]));
+        assert_eq!(under("vim"), Ok(vec![]));
+    }
 }
