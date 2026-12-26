@@ -859,7 +859,18 @@ pub async fn update_scheduler_settings(
 pub async fn get_scheduler_status(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<ApiResponse<crate::scheduler::SchedulerStatus>>, ReadError> {
-    let pg = &state.app_state.pg_db;
+    let service = crate::scheduler_service::get_scheduler_service().await;
+    let status = scheduler_status(&state.app_state.pg_db, service.as_deref()).await?;
+    Ok(Json(ApiResponse::success(status)))
+}
+
+/// The status of the scheduler whose tasks are in `pg`. `service` is the one
+/// running in this process, `None` when this instance runs none (and so runs
+/// no task).
+pub(crate) async fn scheduler_status(
+    pg: &crate::database::pg::PgDb,
+    service: Option<&crate::scheduler_service::SchedulerService>,
+) -> Result<crate::scheduler::SchedulerStatus, ReadError> {
     let tasks = pg
         .get_all_scheduled_tasks()
         .await
@@ -869,15 +880,11 @@ pub async fn get_scheduler_status(
         .await
         .map_err(|e| read_failed("scheduler settings", e))?;
 
-    let running_tasks = tasks
-        .iter()
-        .filter(|t| {
-            t.last_run
-                .as_ref()
-                .map(|r| r.status == crate::scheduler::ScheduledTaskStatus::Running)
-                .unwrap_or(false)
-        })
-        .count() as u32;
+    // The service's own marks: the store leaves `last_run` empty.
+    let running_tasks = match service {
+        Some(service) => service.get_running_tasks().await.len() as u32,
+        None => 0,
+    };
 
     let pending_tasks = tasks.iter().filter(|t| t.enabled).count() as u32;
 
@@ -891,20 +898,23 @@ pub async fn get_scheduler_status(
             next_run: t.next_run.clone().unwrap(),
         });
 
-    let status = crate::scheduler::SchedulerStatus {
+    Ok(crate::scheduler::SchedulerStatus {
         enabled: settings.enabled,
         running_tasks,
         pending_tasks,
         next_task,
-    };
-    Ok(Json(ApiResponse::success(status)))
+    })
 }
 
 /// Manually trigger the missed-run reconciler. Normally `reconcile_missed_runs`
 /// runs once at scheduler startup; this endpoint lets operators / tests fire it
-/// on demand without restarting the runner. Idempotent — running it twice in a
-/// row does nothing the second time, since the first pass already filled any
-/// gaps in `scheduler_history.scheduled_for`.
+/// on demand without restarting the runner.
+///
+/// NOT idempotent: a second call can start a second run. The first call only
+/// ends the search for a slot once a row for it is in
+/// `scheduler_history.scheduled_for`, and for a routine whose last run failed
+/// an older missed slot can still be open after that. A slot that is still
+/// waiting for the ordinary pass is left to it (`scheduler_slots`).
 pub async fn reconcile_now(
     State(_state): State<Arc<ApiState>>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {

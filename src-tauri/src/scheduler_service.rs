@@ -41,8 +41,9 @@ use walkdir::WalkDir;
 // Catch-up context (Phase B)
 // ============================================================================
 
-/// Context threaded through the dispatch path when an execution is launched
-/// by the missed-run reconciler rather than the normal scheduler tick.
+/// Context threaded through the dispatch path when an execution runs late for
+/// a slot: launched by the missed-run reconciler, or by a tick for a slot that
+/// waited across a start of the service (`scheduler_slots`).
 ///
 /// When `Some(_)`, [`SchedulerService::execute_task`] (and its async
 /// launch-and-poll helper) stamp `scheduled_for` and `catch_up_run` on the
@@ -52,6 +53,8 @@ use walkdir::WalkDir;
 pub struct CatchUpContext {
     /// Originally-scheduled slot this execution is "covering" — distinct
     /// from the actual `started_at` (now). Stored in UTC.
+    /// (An `Interval` run that a tick starts for a waiting slot stands for the
+    /// instant it starts.)
     pub scheduled_for: DateTime<Utc>,
 }
 
@@ -275,6 +278,15 @@ pub struct SchedulerService {
     /// was a debug line that also blamed "the coord device drain" while the
     /// drain state was `clear`.
     held_task_ids: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// When this service started ([`Self::start_up`]). In memory only: a slot
+    /// earlier than it waited across a start, so its run is a catch-up
+    /// (`scheduler_slots::late_run_slot`).
+    started_at: std::sync::OnceLock<DateTime<Utc>>,
+    /// Tasks whose catch-ups [`Self::run_catch_ups_in_turn`] is still working
+    /// through. A second reconcile leaves them alone: their open slots are
+    /// missed by the history and already spoken for. `true` once a run of the
+    /// task ended on an account limit, which ends the sequence.
+    catching_up: std::sync::Mutex<std::collections::HashMap<String, bool>>,
 }
 
 /// Where [`SchedulerService`] reads the fire-time `Command` policy from.
@@ -338,6 +350,8 @@ impl SchedulerService {
             next_run_write_stub: None,
             command_policy: production_command_policy(),
             held_task_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            started_at: std::sync::OnceLock::new(),
+            catching_up: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -356,6 +370,8 @@ impl SchedulerService {
             next_run_write_stub: None,
             command_policy: production_command_policy(),
             held_task_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            started_at: std::sync::OnceLock::new(),
+            catching_up: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -414,6 +430,23 @@ impl SchedulerService {
     /// those tasks need to outlive the tick frame they were created in.
     pub async fn start(self: Arc<Self>) {
         info!("Starting scheduler service");
+        self.clone().start_up().await;
+
+        while !self.stop_signal.load(Ordering::SeqCst) {
+            // tick() checks enabled status internally to avoid double-loading state
+            self.clone().tick().await;
+
+            // Wait for next check interval
+            tokio::time::sleep(tokio::time::Duration::from_secs(self.check_interval_secs)).await;
+        }
+
+        info!("Scheduler service stopped");
+    }
+
+    /// What a start does once, before the first pass: note the instant, move
+    /// every `next_run` that is not a waiting slot, reconcile missed runs.
+    pub(crate) async fn start_up(self: Arc<Self>) {
+        self.started_at.get_or_init(Utc::now);
 
         // Update all next_run times on startup
         if let Err(e) = self.update_all_next_runs_db().await {
@@ -426,16 +459,11 @@ impl SchedulerService {
         if let Err(e) = self.clone().reconcile_missed_runs().await {
             error!("Scheduler reconciler failed (non-fatal): {}", e);
         }
+    }
 
-        while !self.stop_signal.load(Ordering::SeqCst) {
-            // tick() checks enabled status internally to avoid double-loading state
-            self.clone().tick().await;
-
-            // Wait for next check interval
-            tokio::time::sleep(tokio::time::Duration::from_secs(self.check_interval_secs)).await;
-        }
-
-        info!("Scheduler service stopped");
+    /// When this service started; `None` before [`Self::start_up`].
+    pub(crate) fn service_started_at(&self) -> Option<DateTime<Utc>> {
+        self.started_at.get().copied()
     }
 
     /// Stop the scheduler gracefully
@@ -455,7 +483,7 @@ impl SchedulerService {
     /// A settings read failure is logged and falls back to local time: the
     /// only alternative is computing no next-run at all, which would silently
     /// stall every task.
-    async fn schedule_zone(&self) -> ScheduleZone {
+    pub(crate) async fn schedule_zone(&self) -> ScheduleZone {
         match self.pg() {
             Ok(pg) => match pg.get_scheduler_settings().await {
                 Ok(settings) => ScheduleZone::from_settings(&settings),
@@ -471,7 +499,9 @@ impl SchedulerService {
         }
     }
 
-    /// Update next_run for all tasks (DB-backed replacement for scheduler::update_all_next_runs)
+    /// Update next_run for all tasks (DB-backed replacement for
+    /// scheduler::update_all_next_runs), except a slot that is waiting and that
+    /// nothing has run for (`scheduler_slots`): that one stays due.
     async fn update_all_next_runs_db(&self) -> Result<(), String> {
         let pg = self.pg()?;
         let tasks = pg.get_all_scheduled_tasks().await?;
@@ -479,6 +509,14 @@ impl SchedulerService {
         let zone = self.schedule_zone().await;
 
         for task in &tasks {
+            if self.keeps_waiting_slot(pg, task, now).await {
+                info!(
+                    "Scheduler: task '{}' keeps its waiting slot {}",
+                    task.name,
+                    task.next_run.as_deref().unwrap_or("unset")
+                );
+                continue;
+            }
             let next = if task.enabled {
                 task_next_run_rfc3339(task, now, zone)
             } else {
@@ -573,7 +611,9 @@ impl SchedulerService {
         // Phase 3): tasks that spawn an AI session are held while autonomous
         // spawns are paused. Nothing about them is recorded — no execution row,
         // no `next_run` change — so they stay due and run on the first tick
-        // after the drain lifts. Tasks that spawn nothing keep running.
+        // after the drain lifts. A restart in between keeps the slot only under
+        // the catch-up policy `run_once` (`scheduler_slots`). Tasks that spawn
+        // nothing keep running.
         let gate =
             crate::coord_drain_state::drain_gate(crate::coord_drain_state::SpawnOrigin::Scheduler);
         let (due_tasks, held) = partition_for_drain(due_tasks, &gate, |task: &ScheduledTask| {
@@ -794,6 +834,11 @@ impl SchedulerService {
         // "Run now" or a finalize that lands during the gate's inline probe
         // wait. The unmarked look above keeps the common case, a slot
         // consumed before the gate, from spending one.
+        //
+        // A slot that waited across a start of this service runs as a catch-up.
+        // Computed before the mark, so nothing awaits between it and the run
+        // but the re-read.
+        let catch_up = self.late_run_context(&task).await;
         let verdict = self
             .mark_and_recheck_slot(&task, || pg.get_scheduled_task(&task.id))
             .await;
@@ -801,7 +846,7 @@ impl SchedulerService {
             return false;
         }
         info!("Scheduler: Executing task '{}'", task.name);
-        self.clone().run_marked_task(task, None).await;
+        self.clone().run_marked_task(task, catch_up).await;
         true
     }
 
@@ -855,17 +900,18 @@ impl SchedulerService {
     /// long-running tasks — async tasks must hand off to a spawned poller
     /// so the next tick can fire on schedule.
     async fn execute_task(self: Arc<Self>, task: ScheduledTask) {
-        self.execute_task_with_context(task, None).await
+        self.execute_task_with_context(task, None).await;
     }
 
     /// Like [`execute_task`] but with an optional [`CatchUpContext`] that
     /// gets stamped onto the resulting [`TaskExecutionRecord`] at insert
-    /// time. Used by the Phase B missed-run reconciler.
+    /// time (the Phase B missed-run reconciler's door). Returns whether the
+    /// run was started: `false` when the task is already running.
     async fn execute_task_with_context(
         self: Arc<Self>,
         task: ScheduledTask,
         catch_up: Option<CatchUpContext>,
-    ) {
+    ) -> bool {
         // Mark as running (stays marked until the spawned poller completes
         // for async workflows; until the sync execute_* returns otherwise).
         // Check-and-insert is one step under one write lock: the tick, a
@@ -876,9 +922,10 @@ impl SchedulerService {
                 "Scheduler: task '{}' is already running; not starting a second run",
                 task.name
             );
-            return;
+            return false;
         }
-        self.run_marked_task(task, catch_up).await
+        self.run_marked_task(task, catch_up).await;
+        true
     }
 
     /// Run a task whose `running_tasks` mark the caller already holds; the
@@ -2000,6 +2047,9 @@ impl SchedulerService {
         mut error: String,
         limited: Option<(&crate::scheduler_limit_relaunch::RelaunchDecision, &str)>,
     ) -> TaskExecutionRecord {
+        if let Some(limited) = self.catching_up().get_mut(task_id) {
+            *limited = true;
+        }
         let decision = limited.map(|(d, _)| d);
         let applied = self.write_next_run_after_limit(task_id, decision).await;
         if let Some((d, dir)) = limited {
@@ -2628,7 +2678,8 @@ After making fixes, run tests if applicable to verify the fixes work."#
 /// otherwise the cron slot stands. Never a guessed cooldown expiry.
 ///
 /// Known gap: neither this override nor the account cooldowns survive a runner
-/// restart. Startup recomputes every `next_run` from the schedule, and the
+/// restart. Startup recomputes a `next_run` that is still ahead from the
+/// schedule (one that has passed may be kept, `scheduler_slots`), and the
 /// cooldowns are in memory, so the first tick after a restart may try the
 /// exhausted pool again. That is bounded (each attempt re-cools its account,
 /// the startup usage probe, `refresh_account_usage_snapshot` in `main.rs`'s
@@ -2983,6 +3034,31 @@ enum CatchUpAction {
     Skip { scheduled_for: DateTime<Utc> },
 }
 
+/// What [`SchedulerService::next_catch_up`] says about a task's next catch-up.
+enum NextCatchUp {
+    Start,
+    /// Not now: a run is under way, the drain gate is closed, the scheduler is
+    /// switched off, or the row could not be read. Ask again after [`CATCH_UP_RECHECK`].
+    Wait,
+    /// Never: the sequence ends, and this is why.
+    End(&'static str),
+}
+
+/// A task's entry in [`SchedulerService::catching_up`], removed on drop.
+struct CatchingUp(Arc<SchedulerService>, String);
+
+impl Drop for CatchingUp {
+    fn drop(&mut self) {
+        self.0.catching_up().remove(&self.1);
+    }
+}
+
+/// How often a waiting catch-up asks again.
+#[cfg(not(test))]
+const CATCH_UP_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const CATCH_UP_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Apply a [`CatchUpPolicy`] to a list of missed slots and return the
 /// concrete actions to take.
 ///
@@ -3040,7 +3116,7 @@ fn plan_catch_up_actions(
 /// we want — the reconciler treats the last successful run's scheduled
 /// timestamp as already-handled and only catches up *future* slots from
 /// that point.
-fn iter_slots_in_window(
+pub(crate) fn iter_slots_in_window(
     schedule: &ScheduleExpression,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
@@ -3205,9 +3281,30 @@ impl SchedulerService {
     ) -> Result<(), String> {
         let pg = self.pg()?;
 
+        // A slot that waits and that nothing has run for stays with the
+        // ordinary pass, which starts it in its turn (`scheduler_slots`). Not
+        // while the task is running: the end of that run moves `next_run`, so
+        // the slot is recorded below instead.
+        if !self.is_task_running(&task.id).await && self.keeps_waiting_slot(pg, task, now).await {
+            debug!(
+                task_id = %task.id,
+                "scheduler reconciler: the waiting slot is left to the next pass"
+            );
+            return Ok(());
+        }
+
+        if self.catching_up().contains_key(&task.id) {
+            debug!(
+                task_id = %task.id,
+                "scheduler reconciler: its catch-ups are already under way"
+            );
+            return Ok(());
+        }
+
         // Coord device drain: a catch-up of an AI-spawning task is autonomous.
-        // Returning before `find_missed_slots` records nothing, so the missed
-        // slots are found again — and enqueued — once the drain lifts.
+        // Returning before `find_missed_slots` records nothing. Nothing runs
+        // this again when the drain lifts: the slots are looked for at the next
+        // start of the service or the next `/scheduler/reconcile-now`.
         if task_spawns_ai_session(&task.task) {
             if let crate::coord_drain_state::DrainGate::Defer { reason, .. } =
                 crate::coord_drain_state::drain_gate_for_work(
@@ -3303,18 +3400,10 @@ impl SchedulerService {
             "scheduler reconciler: catch-up enqueued"
         );
 
+        let mut to_run = Vec::new();
         for action in actions {
             match action {
-                CatchUpAction::Enqueue { scheduled_for } => {
-                    let ctx = CatchUpContext { scheduled_for };
-                    // Spawn the execution in the background so the
-                    // reconciler doesn't block on long-running work.
-                    let svc = self.clone();
-                    let task_clone = task.clone();
-                    tokio::spawn(async move {
-                        svc.execute_task_with_context(task_clone, Some(ctx)).await;
-                    });
-                }
+                CatchUpAction::Enqueue { scheduled_for } => to_run.push(scheduled_for),
                 CatchUpAction::Skip { scheduled_for } => {
                     if let Err(e) = self
                         .insert_missed_runner_down(&task.id, scheduled_for, now)
@@ -3329,8 +3418,141 @@ impl SchedulerService {
                 }
             }
         }
+        if !to_run.is_empty() {
+            // In the background, so the reconciler doesn't block on
+            // long-running work.
+            self.catching_up().insert(task.id.clone(), false);
+            let svc = self.clone();
+            let task = task.clone();
+            tokio::spawn(async move {
+                // Dropped at the end of the sequence, a panic included.
+                let _entry = CatchingUp(svc.clone(), task.id.clone());
+                svc.run_catch_ups_in_turn(task, to_run).await;
+            });
+        }
 
         Ok(())
+    }
+
+    fn catching_up(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, bool>> {
+        self.catching_up.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run one task's catch-ups one after another, oldest first: one run of a
+    /// task is admitted at a time, so side by side all but one would end
+    /// without a row. Each start waits until no run of the task is under way.
+    /// Every start after the first asks the drain gate and re-reads the row,
+    /// because the machine may have been drained and the task edited while the
+    /// run before it was going. With one seat a long backlog holds it most of
+    /// the time: a pass looks for a free seat once a minute.
+    async fn run_catch_ups_in_turn(
+        self: Arc<Self>,
+        task: ScheduledTask,
+        slots: Vec<DateTime<Utc>>,
+    ) {
+        // The reconciler asked the gate and read the row just now.
+        let mut admitted = true;
+        for (done, scheduled_for) in slots.iter().copied().enumerate() {
+            loop {
+                if self.stop_signal.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !admitted {
+                    match self.next_catch_up(&task).await {
+                        NextCatchUp::Start => {}
+                        NextCatchUp::Wait => {
+                            tokio::time::sleep(CATCH_UP_RECHECK).await;
+                            continue;
+                        }
+                        NextCatchUp::End(why) => {
+                            info!(
+                                "Scheduler: {} of {} catch-up runs of task '{}' not started — {}",
+                                slots.len() - done,
+                                slots.len(),
+                                task.name,
+                                why
+                            );
+                            return;
+                        }
+                    }
+                }
+                admitted = false;
+                let ctx = CatchUpContext { scheduled_for };
+                if self
+                    .clone()
+                    .execute_task_with_context(task.clone(), Some(ctx))
+                    .await
+                {
+                    break;
+                }
+                // The only catch-up lost the start to another run of the task,
+                // which covers it. (A task with conditions is here too: its one
+                // admission must not be spent on a second run.)
+                if slots.len() == 1 {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Whether the next catch-up of `task` may start now. A row that cannot be
+    /// read waits: UNKNOWN is not "unchanged".
+    async fn next_catch_up(&self, task: &ScheduledTask) -> NextCatchUp {
+        if self.is_task_running(&task.id).await {
+            return NextCatchUp::Wait;
+        }
+        // Its slots stay missed, for the next reconcile to find: a launch into
+        // an exhausted account would only use one up.
+        if self.catching_up().get(&task.id) == Some(&true) {
+            return NextCatchUp::End("its last run ended on an account limit");
+        }
+        let row = match self.pg() {
+            Ok(pg) => pg.get_scheduled_task(&task.id).await,
+            Err(e) => Err(e),
+        };
+        match row {
+            Ok(None) => return NextCatchUp::End("the task was deleted"),
+            Ok(Some(t)) if !t.enabled => return NextCatchUp::End("the task was disabled"),
+            Ok(Some(t)) if t.modified_at != task.modified_at => {
+                return NextCatchUp::End("the task was edited")
+            }
+            // Going on would lengthen the backoff once per slot.
+            Ok(Some(t)) if t.consecutive_launch_failures > 0 => {
+                return NextCatchUp::End("its last launch failed")
+            }
+            Ok(Some(_)) => {}
+            Err(e) => {
+                warn!(
+                    "Scheduler: task {} could not be re-read before its next catch-up: {e}",
+                    task.id
+                );
+                return NextCatchUp::Wait;
+            }
+        }
+        // A scheduler that was switched off starts nothing, and the slots wait
+        // as a due task's does. An unread setting waits too, and so does a
+        // catch-up while other tasks hold every seat.
+        match self.pg() {
+            Ok(pg) => match pg.get_scheduler_settings().await {
+                Ok(settings)
+                    if settings.enabled
+                        && self.get_running_tasks().await.len()
+                            < settings.max_concurrent as usize => {}
+                _ => return NextCatchUp::Wait,
+            },
+            Err(_) => return NextCatchUp::Wait,
+        }
+        // Last, so that nothing awaits between the gate's answer and the start.
+        if task_spawns_ai_session(&task.task)
+            && !crate::coord_drain_state::drain_gate_for_work(
+                crate::coord_drain_state::SpawnOrigin::Scheduler,
+                &format!("scheduled_task:{}", task.id),
+            )
+            .allows()
+        {
+            return NextCatchUp::Wait;
+        }
+        NextCatchUp::Start
     }
 
     /// Find the most recent successful execution's `scheduled_for` (preferred)
@@ -5188,7 +5410,7 @@ mod tests {
         assert!(before_true.trim_end().ends_with(
             "if verdict != Some(SlotRecheck::Start) {\n            return false;\n        }\n        \
              info!(\"Scheduler: Executing task '{}'\", task.name);\n        \
-             self.clone().run_marked_task(task, None).await;"
+             self.clone().run_marked_task(task, catch_up).await;"
         ));
         assert!(before_true
             .contains(".mark_and_recheck_slot(&task, || pg.get_scheduled_task(&task.id))"));
@@ -5338,7 +5560,7 @@ mod tests {
             .split_once("/// Record a skipped execution")
             .expect("fn ends");
         assert_eq!(
-            arm.matches("self.clone().run_marked_task(task, None).await;")
+            arm.matches("self.clone().run_marked_task(task, catch_up).await;")
                 .count(),
             1
         );
@@ -6286,6 +6508,11 @@ mod stale_snapshot_tests {
         assert!(!probed, "the probe must not run for a consumed slot");
     }
 }
+
+/// A waiting slot survives a start (`scheduler_slots`).
+#[cfg(all(test, unix))]
+#[path = "scheduler_slots_tests.rs"]
+mod waiting_slot_tests;
 
 /// `Command` tasks through the scheduler service (plan
 /// `2026-09-13-move-fleet-scheduling-into-qontinui` Phase 2): the async arm,
