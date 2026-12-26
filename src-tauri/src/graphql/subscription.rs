@@ -339,6 +339,27 @@ fn convert_raw_event_to_runner_event(raw: &serde_json::Value) -> Option<RunnerEv
     // The broadcast channel sends events serialized from AppEvent.
     // The EventBroadcaster wraps them as {"channel": name, "payload": event}
     let payload = raw.get("payload").unwrap_or(raw);
+
+    // Findings are the exception: the Claude session readers send the bare
+    // finding through `broadcast_ws_notification`, so only the channel says
+    // what it is.
+    if payload.get("event_type").is_none() {
+        let finding = || Json(payload.clone());
+        match raw.get("channel").and_then(|v| v.as_str()) {
+            Some("finding_detected") => {
+                return Some(RunnerEvent::FindingDetected(FindingDetectedEvent {
+                    finding: finding(),
+                }))
+            }
+            Some("finding_resolved") => {
+                return Some(RunnerEvent::FindingResolved(FindingResolvedEvent {
+                    finding: finding(),
+                }))
+            }
+            _ => {}
+        }
+    }
+
     let event_type = payload
         .get("event_type")
         .and_then(|v| v.as_str())
@@ -675,5 +696,57 @@ fn convert_raw_event_to_cost_event(raw: &serde_json::Value) -> Option<CostEvent>
             }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The names `useGraphDataRefresh` filters on, against the shapes the
+    /// runner really broadcasts.
+    #[test]
+    fn the_graph_refresh_events_carry_the_names_the_frontend_filters_on() {
+        let hook = include_str!("../../../src/hooks/useGraphDataRefresh.ts");
+        let finding = json!({"id": "f1", "title": "t", "status": "detected"});
+        for (raw, want) in [
+            (
+                json!({"channel": "finding_detected", "payload": finding}),
+                "FindingDetected",
+            ),
+            (
+                json!({"channel": "finding_resolved", "payload": finding}),
+                "FindingResolved",
+            ),
+            (
+                json!({"channel": "task-run-update", "payload": {
+                    "event_type": "TaskRunUpdate",
+                    "data": {"task_run_id": "r1", "status": "completed"},
+                }}),
+                "TaskRunUpdate",
+            ),
+        ] {
+            let event = convert_raw_event_to_runner_event(&raw).expect("an event");
+            assert_eq!(runner_event_type_name(&event), want);
+            assert!(
+                hook.contains(&format!("\"{want}\"")),
+                "{want} is not filtered on"
+            );
+        }
+        let raw = json!({"channel": "finding_detected", "payload": finding});
+        let Some(RunnerEvent::FindingDetected(event)) = convert_raw_event_to_runner_event(&raw)
+        else {
+            panic!("a finding");
+        };
+        assert_eq!(event.finding.0, finding);
+    }
+
+    #[test]
+    fn terminal_output_stays_generic_so_a_filter_can_drop_it() {
+        let raw =
+            json!({"channel": "terminal-output", "payload": {"terminal_id": "t", "data": "x"}});
+        let event = convert_raw_event_to_runner_event(&raw).expect("an event");
+        assert_eq!(runner_event_type_name(&event), "GenericEvent");
     }
 }
