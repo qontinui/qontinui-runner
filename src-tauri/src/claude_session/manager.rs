@@ -8,6 +8,13 @@ use tracing::{debug, info};
 use super::session::ClaudeSession;
 use super::state::SessionState;
 
+/// Goes ahead of the first message a user sends into a session that has been
+/// working on its own.
+pub const FIRST_INTERACTION_NOTE: &str =
+    "[SYSTEM NOTE: A user is now watching and interacting with this session. \
+     Please acknowledge their message and respond conversationally while continuing \
+     your work. The user's message follows.]";
+
 /// Manages active Claude CLI sessions, keyed by task_run_id.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<ClaudeSession>>>,
@@ -323,7 +330,7 @@ impl SessionManager {
 
     /// Drain all pending context for a task_run_id, returning it as a single
     /// string to prepend to the next user message. Returns None if no pending context.
-    pub fn drain_pending_context(&self, task_run_id: &str) -> Option<String> {
+    fn drain_pending_context(&self, task_run_id: &str) -> Option<String> {
         if let Ok(mut guard) = self.pending_context.lock() {
             if let Some(contexts) = guard.remove(task_run_id) {
                 if contexts.is_empty() {
@@ -340,6 +347,50 @@ impl SessionManager {
             }
         }
         None
+    }
+
+    /// Send a user message into `session`, registered as `task_run_id`: the ONE
+    /// way in, so context waiting for the next message always goes with it.
+    /// The text is that context, then `note`, then `message`. Returns true if
+    /// sent at once, false if queued behind the running turn.
+    pub fn send_user_message(
+        &self,
+        task_run_id: &str,
+        session: &ClaudeSession,
+        note: Option<&str>,
+        message: &str,
+    ) -> Result<bool, String> {
+        self.deliver_with_pending_context(task_run_id, note, message, |text| {
+            session.send_user_message(text)
+        })
+    }
+
+    /// [`Self::send_user_message`] with the send passed in. Context that did
+    /// not go out waits for the next message again.
+    fn deliver_with_pending_context(
+        &self,
+        task_run_id: &str,
+        note: Option<&str>,
+        message: &str,
+        send: impl FnOnce(&str) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let pending = self.drain_pending_context(task_run_id);
+        let parts: Vec<&str> = pending
+            .as_deref()
+            .into_iter()
+            .chain(note)
+            .chain([message])
+            .collect();
+        let sent = send(&parts.join("\n\n"));
+        if let (Err(_), Some(context)) = (&sent, pending) {
+            if let Ok(mut guard) = self.pending_context.lock() {
+                guard
+                    .entry(task_run_id.to_string())
+                    .or_default()
+                    .insert(0, context);
+            }
+        }
+        sent
     }
 
     /// Close and remove all active sessions (used during app shutdown or stop-all).
@@ -559,6 +610,31 @@ fn replace_entry_if<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Context parked for a session goes out once, ahead of the message, and
+    /// is not lost when the send fails.
+    #[test]
+    fn a_user_message_carries_the_waiting_context_once() {
+        let sm = SessionManager::new();
+        sm.push_pending_context("s", "earlier conversation".into());
+
+        let refused =
+            sm.deliver_with_pending_context("s", None, "hi", |_| Err("session closed".into()));
+        assert!(refused.is_err());
+
+        let mut sent = Vec::new();
+        for message in ["hello", "again"] {
+            let delivered = sm.deliver_with_pending_context("s", Some("note"), message, |text| {
+                sent.push(text.to_string());
+                Ok(true)
+            });
+            assert_eq!(delivered, Ok(true));
+        }
+        assert_eq!(
+            sent,
+            ["earlier conversation\n\nnote\n\nhello", "note\n\nagain"]
+        );
+    }
 
     fn candidate(task_run_id: &str, path: &str, parked: bool) -> WorkdirCandidate {
         WorkdirCandidate {

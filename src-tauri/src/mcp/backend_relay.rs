@@ -4618,7 +4618,7 @@ async fn handle_chat_message(api_state: &Arc<ApiState>, data: &Value) -> Option<
                 .append_task_output_ex(task_run_id, &msg, false, false)
                 .await;
 
-            match session.send_user_message(content) {
+            match sm.send_user_message(task_run_id, &session, None, content) {
                 Ok(sent_immediately) => Some(serde_json::json!({
                     "type": "chat_message_ack",
                     "success": true,

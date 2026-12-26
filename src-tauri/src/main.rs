@@ -3346,7 +3346,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::discoveries::get_pending_discoveries_cmd,
             commands::discoveries::sync_discoveries,
             commands::doctor::doctor_get_status,
-            doctor::commands::stop_process_by_pid,
+            commands::doctor::stop_process_by_pid,
             commands::durable_execution::get_iteration_commits,
             commands::durable_execution::get_iteration_diffs,
             commands::durable_execution::get_phase_results,
