@@ -38,8 +38,8 @@
 //!   `/proc/<pid>/exe`; only where that link cannot be read (a kernel thread,
 //!   another user's process) is it the kernel's `comm`, which a process may set
 //!   itself: its first word only, at most 15 bytes (see [`proc_image_name`]).
-//! * **Fabricate an empty list.** When enumeration itself fails the whole field
-//!   is `None` — UNKNOWN — never `{"entries": [], "scanned": 0}`.
+//! * **Fabricate an empty list.** When enumeration itself fails, at the start or
+//!   partway through, the whole field is `None` — UNKNOWN — never `{"entries": [], "scanned": 0}`.
 
 use serde::Serialize;
 
@@ -241,7 +241,9 @@ fn windows_creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Opti
 #[cfg(target_os = "windows")]
 fn scan() -> Option<(Vec<ConsumerEntry>, u64, u64)> {
     use std::mem::MaybeUninit;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -256,6 +258,9 @@ fn scan() -> Option<(Vec<ConsumerEntry>, u64, u64)> {
     let mut rows = Vec::new();
     let mut scanned = 0u64;
     let mut unreadable = 0u64;
+    // True only when the walk ended because the list ended. A walk that broke
+    // off early would publish a partial `scanned` as if it were the whole host.
+    let mut complete = false;
 
     let mut pe = MaybeUninit::<PROCESSENTRY32W>::zeroed();
     // SAFETY: writing the size field of our own zeroed buffer.
@@ -283,6 +288,9 @@ fn scan() -> Option<(Vec<ConsumerEntry>, u64, u64)> {
             }
             // SAFETY: as above.
             if unsafe { Process32NextW(snapshot, pe.as_mut_ptr()) } == 0 {
+                // SAFETY: reads this thread's last error, straight after the
+                // call that set it.
+                complete = unsafe { GetLastError() } == ERROR_NO_MORE_FILES;
                 break;
             }
         }
@@ -290,7 +298,7 @@ fn scan() -> Option<(Vec<ConsumerEntry>, u64, u64)> {
 
     // SAFETY: closing the snapshot we opened, exactly once.
     unsafe { CloseHandle(snapshot) };
-    Some((rows, scanned, unreadable))
+    complete.then_some((rows, scanned, unreadable))
 }
 
 // ─── Linux ──────────────────────────────────────────────────────────────────
@@ -419,7 +427,9 @@ fn scan() -> Option<(Vec<ConsumerEntry>, u64, u64)> {
     let mut rows = Vec::new();
     let mut scanned = 0u64;
     let mut unreadable = 0u64;
-    for dent in std::fs::read_dir("/proc").ok()?.flatten() {
+    for dent in std::fs::read_dir("/proc").ok()? {
+        // A walk that breaks off is a failed enumeration, not a short list.
+        let dent = dent.ok()?;
         let Some(pid) = dent
             .file_name()
             .to_str()
