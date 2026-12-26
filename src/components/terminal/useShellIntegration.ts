@@ -3,6 +3,7 @@ import type { ShellIntegrationEvent, ShellPromptMark } from "./shellIntegrationE
 import type { TerminalInstanceHandle } from "./TerminalInstance";
 import type { TranscriptSession } from "./useTranscriptSessions";
 import type { SessionState } from "./useZoneLayout";
+import { TRANSCRIPT_SCAN_PROVIDER } from "./providerAdapter";
 import {
   fetchLiveClaudeHolders,
   liveSessionIdSet,
@@ -519,6 +520,7 @@ export function useShellIntegration({
           workingDir: session.project_path,
           // The transcript was found under `config_dir`, so that IS the account.
           configDir: session.config_dir || undefined,
+          provider: TRANSCRIPT_SCAN_PROVIDER,
         },
         { ...opts, conversationName: session.resume_name },
         () => {

@@ -73,7 +73,8 @@ describe("describeGracefulOutcome", () => {
       "not-closed",
       "the prompt is not empty",
     ],
-    [{ outcome: "no_live_claude" }, "not-closed", "Force close"],
+    [{ outcome: "no_live_claude" }, "not-closed", "no session the runner can end"],
+    [{ outcome: "no_close_authority", claude_pids: [1] }, "not-closed", "still running"],
     [{ outcome: "probe_unavailable", detail: "ps failed" }, "not-closed", "ps failed"],
     [{ outcome: "write_failed", error: "EPIPE", claude_pids: [] }, "not-closed", "EPIPE"],
     [
@@ -98,6 +99,11 @@ describe("describeGracefulOutcome", () => {
     if (!r.detail.startsWith("unrecognised")) {
       expect(r.detail).not.toMatch(/\/exit|\bclaude\b/i);
     }
+  });
+
+  // The probe knows only CLIs with a profile: another one may well be running.
+  it("never claims that no AI CLI was running", () => {
+    expect(describeGracefulOutcome({ outcome: "no_live_claude" }).detail).not.toMatch(/AI CLI/);
   });
 });
 

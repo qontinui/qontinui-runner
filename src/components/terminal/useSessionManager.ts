@@ -1365,8 +1365,9 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
   );
 
   // Both closes record each session's resume command, which comes from its
-  // CLI's served profile: load the profiles first (a no-op once they are), or
-  // a close right after boot would record the session as not resumable.
+  // CLI's served profile: load the profiles first (a no-op once they are). A
+  // failed load records no command to copy; a reopen decides for itself
+  // (`planReopen`).
   const closeSessions = useCallback(
     async (rows: readonly UnifiedSession[]) => {
       await loadCliProfiles();
@@ -1433,10 +1434,12 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     return holder !== undefined && latest.current.onGoToPane(holder) === "revealed";
   }, []);
 
+  // A debug-injected fake has no transcript to resume, so it is never listed.
+  const reopenRows = useMemo(() => allSessions.filter((s) => !isInjectedSession(s)), [allSessions]);
   const { recentlyClosed, reopenClosed, reopenLastClosed } = useRecentlyClosed({
     org,
     readClosed,
-    rows: allSessions,
+    rows: reopenRows,
     keyOf: sessionKeyOf,
     locationOf: locationOfClosed,
     applyOrg: applyOrgRaw,

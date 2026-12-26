@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
 import { createLogger } from "@/lib/logger";
 import { recallSessionId } from "./lastKnownSessionIds";
-import { LEGACY_SESSION_PROVIDER, UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
+import { UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
 import type { CommandResponse } from "./types";
 
 const logger = createLogger("SessionPersistence");
@@ -15,10 +15,10 @@ const logger = createLogger("SessionPersistence");
  * store when the live id was dropped (state churn / capture lag). This is what
  * keeps a tab resumable across a close→reopen even if its in-memory id was lost.
  *
- * An id is always resolved WITH a provider, so an entry saved without one can
- * only predate the field ({@link upgradeSavedLayout}): a live id nothing named
- * a provider for is `unknown`, and a recalled entry that old is the legacy
- * provider's.
+ * A live id nothing named a provider for is `unknown`. A recalled entry written
+ * before the field existed keeps NO provider: its session may be any CLI's, and
+ * only the runner's record can say (`resolveSavedProvider`, for whoever would
+ * resume it).
  */
 function resolveSessionId(tab: {
   id: string;
@@ -38,7 +38,7 @@ function resolveSessionId(tab: {
     return {
       claudeSessionId: recalled.claudeSessionId,
       claudeConfigDir: tab.claudeConfigDir ?? recalled.claudeConfigDir,
-      sessionProvider: recalled.sessionProvider ?? tab.sessionProvider ?? LEGACY_SESSION_PROVIDER,
+      sessionProvider: recalled.sessionProvider ?? tab.sessionProvider,
     };
   }
   return {
@@ -73,8 +73,9 @@ export interface SavedSessionConfig {
   claudeSessionId?: string;
   /**
    * CLI profile id owning `claudeSessionId` (or the tab's launch provider
-   * while its id is not known yet). Always saved beside an id; a stored entry
-   * with an id and none predates the field — see {@link upgradeSavedLayout}.
+   * while its id is not known yet). An entry with an id and none comes from a
+   * build that did not save the field: which CLI it belongs to is not known
+   * here — settle it with `resolveSavedProvider` before resuming it.
    */
   sessionProvider?: string;
   /** Claude config dir */
@@ -114,26 +115,6 @@ const STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 function storageKey(pageId: string): string {
   return pageId === "default" ? BASE_STORAGE_KEY : `page:${pageId}:${BASE_STORAGE_KEY}`;
-}
-
-/**
- * A stored layout as this build reads it.
- *
- * Builds before `sessionProvider` saved a session's id beside an
- * `isClaudeSession` flag that only repeated "has an id". Such an entry keeps
- * its id, account and zone, and reads as {@link LEGACY_SESSION_PROVIDER}'s —
- * the provider that build resumed every saved id under. Every other entry,
- * including one saved with an `unknown` provider, is returned as stored.
- */
-export function upgradeSavedLayout(stored: SavedSessionLayout): SavedSessionLayout {
-  return {
-    ...stored,
-    sessions: stored.sessions.map((s) =>
-      s.claudeSessionId && !s.sessionProvider
-        ? { ...s, sessionProvider: LEGACY_SESSION_PROVIDER }
-        : s,
-    ),
-  };
 }
 
 /**
@@ -367,8 +348,7 @@ export function useSessionPersistence(pageId: string = "default") {
   );
 
   const getSavedLayout = useCallback((): SavedSessionLayout | null => {
-    const stored = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
-    return stored && upgradeSavedLayout(stored);
+    return instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
   }, [key]);
 
   const clearSavedLayout = useCallback(() => {

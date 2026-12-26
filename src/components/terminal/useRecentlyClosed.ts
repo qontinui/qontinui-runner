@@ -11,9 +11,11 @@
 import { useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
+import { loadCliProfiles } from "./providerAdapter";
 import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
 import type { ResumeTarget } from "./resumeInNewTab";
 import {
+  hasNoWayBack,
   lastReopenable,
   reopenClosedSession,
   runsHere,
@@ -38,6 +40,8 @@ export interface RecentlyClosedView {
   unknownReason: string | null;
   /** Whether it runs again in this runner. Then its tab is shown, and nothing resumed. */
   isOpenAgain: (entry: ClosedSession) => boolean;
+  /** Whether nothing is known to resume it by: no listed transcript, line or folder. */
+  hasNoWayBack: (entry: ClosedSession) => boolean;
   /** Reads the newest `most` into `entries`. False when that failed. */
   readMore: (most: number) => Promise<boolean>;
 }
@@ -118,6 +122,7 @@ export function useRecentlyClosed<R extends ReopenRow>({
       total: known?.recentlyClosedTotal ?? null,
       unknownReason: known ? null : unknownReason,
       isOpenAgain: (entry) => runsHere(whereIs(entry)),
+      hasNoWayBack: (entry) => hasNoWayBack(entry, whereIs(entry).row),
       readMore,
     };
   }, [known, unknownReason, whereabouts, readMore]);
@@ -140,6 +145,7 @@ export function useRecentlyClosed<R extends ReopenRow>({
   const reopenLastClosed = useCallback(async (): Promise<ReopenResult | null> => {
     const startedByPerson = personActsNow();
     if (!known) return { state: "unknown", detail: `Not reopened: ${unknownReason}` };
+    await loadCliProfiles();
     const { recentlyClosed: newest, recentlyClosedTotal: total } = known;
     let next = lastReopenable(newest, whereabouts(), known);
     if (next === null && newest.length < total) {

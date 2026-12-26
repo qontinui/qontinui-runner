@@ -12,7 +12,7 @@ import { clockTime } from "./closing/pageWords";
 import { useMinuteClock } from "./closing/useMinuteClock";
 import { sessionOrgControlAttrs } from "./sessionOrgControls";
 import type { ClosedBy, ClosedSession } from "./sessionOrgTypes";
-import { hasNoWayBack, NO_WAY_RECORDED } from "./sessionReopen";
+import { NO_WAY_RECORDED } from "./sessionReopen";
 import type { RecentlyClosedView, ReopenResult } from "./useRecentlyClosed";
 
 /** The store keeps up to two thousand of them, and most visits are about the last few. */
@@ -96,6 +96,7 @@ export function RecentlyClosedSection({ view, onReopen }: RecentlyClosedSectionP
               entry={entry}
               now={now}
               openAgain={view.isOpenAgain(entry)}
+              noWayBack={view.hasNoWayBack(entry)}
               onReopen={onReopen}
             />
           ))}
@@ -129,12 +130,15 @@ function ClosedEntry({
   entry,
   now,
   openAgain,
+  noWayBack,
   onReopen,
 }: {
   entry: ClosedSession;
   now: number;
   /** It runs again in this runner. */
   openAgain: boolean;
+  /** Nothing is known to resume it by. */
+  noWayBack: boolean;
   onReopen: RecentlyClosedSectionProps["onReopen"];
 }) {
   const [result, setResult] = useState<ReopenResult | "pending" | null>(null);
@@ -142,7 +146,7 @@ function ClosedEntry({
   const whatClosedIt = entry.closedBy ? WHAT_CLOSED_IT[entry.closedBy] : undefined;
   const caption = openAgain ? "It is open again" : whatClosedIt;
   const busy = result === "pending";
-  const noWay = !openAgain && hasNoWayBack(entry);
+  const noWay = !openAgain && noWayBack;
   return (
     <li data-session-key={entry.sessionKey} className="px-3 py-1 text-[11px]">
       <div className="flex items-center gap-2 min-w-0">

@@ -92,9 +92,9 @@ export function RemoteSessionEndFlow({
           title="End remote session"
           message={`End ${who}?`}
           description={
-            "This asks that machine to send the session its CLI's exit command and close the " +
-            "terminal. A busy prompt, an unsent draft, or a CLI with no known exit command is " +
-            "refused, not interrupted. Closing the tab only detaches — this ends the session."
+            "This asks that machine to end the session. One that is still running is refused for " +
+            "now: nothing is typed, and you can then choose to force it. A terminal with no " +
+            "session the runner can end is closed. Closing the tab here only detaches."
           }
           variant="warning"
           confirmText="End session"
@@ -214,7 +214,7 @@ export function RemoteTabEndAction({ tab }: { tab: TerminalTab }) {
         data-ui-bridge-id={remoteTabEndId(tab.id)}
         data-ui-bridge-persist="true"
         className="p-1 rounded text-[#565f89] hover:text-[#e0af68] hover:bg-[#e0af68]/10 transition-colors"
-        title={`End this session on ${deviceLabel} (sends its exit command, confirmed first). Close only detaches.`}
+        title={`End this session on ${deviceLabel} (confirmed first). Close only detaches.`}
         aria-label="End on remote session"
       >
         <Power className="w-3 h-3" />

@@ -6,16 +6,22 @@
  *
  * A reopen RESUMES the session in a new tab and puts it back in the group it
  * was closed from (the store recorded that group with the close). It never
- * resumes a session that may still be running — a second `claude --resume` of a
- * live conversation forks it — so of one that is live in this runner the tab is
+ * resumes a session that may still be running — a second resume of a live
+ * conversation forks it — so of one that is live in this runner the tab is
  * shown instead, and one running elsewhere, or whose placement is unknown, is
  * refused with the reason.
  *
- * Pure: no React, no Tauri.
+ * Whether a listed session CAN be resumed is decided from its row's provider
+ * and id when it is reopened, never from the line the close recorded: a close
+ * made while the CLI profiles could not be read recorded none, for good.
+ *
+ * No React. The plan reads the cached CLI profiles, so its callers load them
+ * first.
  */
 
 import { describeThrown } from "@/lib/utils";
 
+import { cliProfilesLoaded, loadCliProfiles, resumeCommandText } from "./providerAdapter";
 import type { ResumeOutcome } from "./resumeGate";
 import type { ResumeTarget } from "./resumeInNewTab";
 import type {
@@ -29,6 +35,8 @@ import type { SessionLocation } from "./sessionStatusModel";
 /** The row fields a reopen reads. */
 export interface ReopenRow {
   source: "transcript" | "tab";
+  /** CLI profile id owning the session. */
+  provider: string;
   status: { location: SessionLocation };
   /** Its tab on this page, if it has one. */
   zoneTabId?: string | null;
@@ -71,24 +79,34 @@ export function runsHere({ location }: Pick<Whereabouts<ReopenRow>, "location">)
 /** Of a session without a resume line. Whether it has a transcript is another question. */
 export const NO_WAY_RECORDED = "the runner recorded no way to resume it";
 
-/** Neither a resume line nor a folder was recorded. */
-export function hasNoWayBack({ resumeCmd, workingDir }: ClosedSession): boolean {
-  return resumeCmd === null && !workingDir;
+/** Why nothing can be resumed while the CLI profiles have not loaded. */
+export const PROFILES_UNREAD =
+  "how its CLI resumes a session could not be read from the runner — try again";
+
+/** Its transcript is not listed, and neither a resume line nor a folder was recorded. */
+export function hasNoWayBack(
+  { resumeCmd, workingDir }: ClosedSession,
+  row: ReopenRow | null,
+): boolean {
+  return row?.source !== "transcript" && resumeCmd === null && !workingDir;
 }
 
 /**
- * The line the runner writes with a closed session (`resume_command_for` in
- * `session_ledger.rs`). It names the folder and the account; without an account
- * it is the default one.
+ * The line the runner writes with a closed session (`resume_line` in
+ * `session_ledger.rs`): the folder, the account in the CLI's own variable
+ * (without one it is the default account), and the CLI's resume command, which
+ * ends in the session's id.
  */
-const RESUME_LINE = /^cd "([^"]+)" && (?:CLAUDE_CONFIG_DIR="([^"]+)" )?claude --resume (\S+)$/;
+const RESUME_LINE = /^cd "([^"]+)" && (?:[A-Z][A-Z0-9_]*="([^"]+)" )?\S.* (\S+)$/;
 
 /**
  * What to resume, by the entry alone. The window lists only the transcripts of
  * the workspace folder and the folders right in it, and a session in a worktree
- * runs deeper.
+ * runs deeper. Which CLI it belongs to was not recorded with the close: without
+ * a row that says it, the resume settles it from the runner's own record
+ * (`resolveSavedProvider`).
  */
-function recordedTarget(entry: ClosedSession): ResumeTarget | null {
+function recordedTarget(entry: ClosedSession, provider: string | undefined): ResumeTarget | null {
   const { sessionKey, title } = entry;
   const [, folder, account, id] = entry.resumeCmd?.match(RESUME_LINE) ?? [];
   // Of a folder that no command line can name, only its name was recorded.
@@ -97,8 +115,8 @@ function recordedTarget(entry: ClosedSession): ResumeTarget | null {
     ? recorded
     : { workingDir: id === sessionKey ? folder : undefined, configDir: account };
   if (!workingDir) return null;
-  const displayName = title || `claude ${sessionKey.slice(0, 8)}`;
-  return { claudeSessionId: sessionKey, displayName, workingDir, configDir };
+  const displayName = title || `session ${sessionKey.slice(0, 8)}`;
+  return { claudeSessionId: sessionKey, displayName, workingDir, configDir, provider };
 }
 
 export function groupRestore(
@@ -125,7 +143,10 @@ export function groupRestore(
   };
 }
 
-/** What reopening `entry` would do. */
+/**
+ * What reopening `entry` would do, given the CLI profiles loaded so far
+ * (`loadCliProfiles`).
+ */
 export function planReopen<R extends ReopenRow>(
   entry: ClosedSession,
   { row, location }: Whereabouts<R>,
@@ -133,7 +154,7 @@ export function planReopen<R extends ReopenRow>(
 ): ReopenPlan<R> {
   if (runsHere({ location }))
     return row?.zoneTabId ? { kind: "focus", row } : { kind: "go-to-tab" };
-  if (hasNoWayBack(entry)) return { kind: "refused", reason: NO_WAY_RECORDED };
+  if (hasNoWayBack(entry, row)) return { kind: "refused", reason: NO_WAY_RECORDED };
   if (location === "unknown") {
     return {
       kind: "refused",
@@ -147,8 +168,14 @@ export function planReopen<R extends ReopenRow>(
     };
   }
   const restore = groupRestore(entry, org);
-  if (row?.source === "transcript") return { kind: "resume", row, ...restore };
-  const target = recordedTarget(entry);
+  if (row?.source === "transcript") {
+    if (!cliProfilesLoaded()) return { kind: "refused", reason: PROFILES_UNREAD };
+    if (resumeCommandText(row.provider, entry.sessionKey) === null) {
+      return { kind: "refused", reason: "its CLI has no known way to resume it" };
+    }
+    return { kind: "resume", row, ...restore };
+  }
+  const target = recordedTarget(entry, row?.provider);
   return target
     ? { kind: "resume-recorded", target, ...restore }
     : { kind: "refused", reason: "the folder it ran in is not known" };
@@ -216,6 +243,7 @@ export async function reopenClosedSession<R extends ReopenRow>(
   org: SessionOrg | null,
   effects: ReopenEffects<R>,
 ): Promise<ReopenResult> {
+  await loadCliProfiles();
   const plan = planReopen(entry, where, org);
   if (plan.kind === "refused") return notReopened(plan.reason);
   let outcome: ResumeOutcome | null;

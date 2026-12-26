@@ -134,8 +134,9 @@ export function bulkEndSummary(items: readonly ListedSession[], results: BulkEnd
 const JUDGED_HERE =
   "This computer's runner looks at each one again and closes only what nothing holds.";
 const ASKED_ELSEWHERE =
-  "On other computers these are the ones that finished more than three hours ago. Each is " +
-  "asked to exit; one that is busy or stuck is left running.";
+  "On other computers these are the ones that finished more than three hours ago. One " +
+  "that is still running is refused for now and left running; a terminal with no session the " +
+  "runner can end is closed.";
 const MORE_EXIST = "There are more there than are listed here: run it again afterwards.";
 const PARTLY_UNREAD =
   "Not every organisation could be read, so there may be more on other computers.";

@@ -11,6 +11,8 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import { anEmptyWindow, settle, type Shown } from "./closing/dom.testkit";
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles } from "./providerAdapter";
 import type { ClosedSession, SessionOrg } from "./sessionOrgTypes";
 import { __resetLiveClaudeSessionsForTest } from "./useLiveClaudeSessions";
 import { useSessionManager, type UseSessionManagerReturn } from "./useSessionManager";
@@ -85,6 +87,7 @@ async function over(window: {
       reason: null,
       preservedAt: null,
     },
+    terminal_cli_profiles: served,
     terminal_claude_session_list_live: { success: true, data: { sessions: window.live ?? [] } },
     transcript_find_external_processes: { success: true, data: { processes: [], stale: false } },
   };
@@ -124,6 +127,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal("fetch", async () => Promise.reject(new Error("no runner in a unit test")));
   __resetLiveClaudeSessionsForTest();
+  resetCliProfiles();
   page = anEmptyWindow();
 });
 afterEach(() => {

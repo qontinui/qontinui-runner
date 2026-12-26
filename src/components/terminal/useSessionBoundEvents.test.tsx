@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 /**
  * The listener half of the `session-bound` channel, end to end: a tab the
- * runner binds carries the provider the runner RECORDED for the session, on the
- * live tab, in the last-known store and in the layout saved from either.
+ * runner binds is saved with the provider the runner RECORDED for the session,
+ * from the live tab and from the last-known store alike. The stamp on the live
+ * tab itself is `useSessionBoundEvents.provider.test.tsx`.
  */
 
 import { act, useEffect } from "react";
@@ -21,7 +22,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { instanceStorage } from "@/lib/instance-storage";
-import { recallSessionId } from "./lastKnownSessionIds";
 import type { SessionBoundPayload } from "./sessionBoundEvent";
 import { SESSION_BOUND_EVENT, useSessionBoundEvents } from "./useSessionBoundEvents";
 import {
@@ -103,26 +103,6 @@ afterEach(() => {
 });
 
 describe("a tab bound by a session hook", () => {
-  it("carries the provider the runner recorded: codex under Codex, not Claude", async () => {
-    await mount([tab()]);
-    act(() => bus.handlers.get(SESSION_BOUND_EVENT)!({ payload: hookBind() }));
-
-    expect(updateTab.mock.calls).toEqual([
-      [
-        "term-1",
-        {
-          claudeSessionId: "sid-codex",
-          claudeConfigDir: "/home/u/.codex",
-          sessionProvider: "codex",
-        },
-      ],
-    ]);
-    expect(recallSessionId("term-1")).toMatchObject({
-      claudeSessionId: "sid-codex",
-      sessionProvider: "codex",
-    });
-  });
-
   it("is saved with that provider, from the live tab and from the last-known id alike", async () => {
     await mount([tab()]);
     act(() => bus.handlers.get(SESSION_BOUND_EVENT)!({ payload: hookBind() }));
@@ -146,7 +126,7 @@ describe("the saved layout's provider", () => {
   });
 
   /** The exact shape the build before `sessionProvider` wrote. */
-  it("reads a layout saved by an older build as the legacy provider's, losing no tab", async () => {
+  it("reads a layout saved by an older build with no tab lost and no provider assumed", async () => {
     await mount([]);
     const old = {
       layoutId: "quad",
@@ -172,21 +152,19 @@ describe("the saved layout's provider", () => {
     expect(persistence.hasSavedLayout()).toBe(true);
     const restored = persistence.getSavedLayout()!;
     expect(restored).toMatchObject({ layoutId: "quad", focusedZone: 1 });
-    expect(restored.sessions).toEqual([
-      { ...old.sessions[0], sessionProvider: "claude" },
-      old.sessions[1],
-      old.sessions[2],
-    ]);
+    // That build could launch Codex, so the bare id is not claimed for any CLI.
+    expect(restored.sessions).toEqual(old.sessions);
   });
 
-  it("recalls an id remembered by an older build under the legacy provider", async () => {
+  it("recalls an id remembered by an older build without assuming its provider", async () => {
     await mount([]);
     instanceStorage.setJSON("qontinui-terminal-last-known-session-ids", {
       "term-1": { claudeSessionId: "sid-old", savedAt: Date.now() },
     });
-    expect(save([tab()])[0]).toMatchObject({
-      claudeSessionId: "sid-old",
-      sessionProvider: "claude",
-    });
+    const [saved] = save([tab()]);
+    expect(saved.claudeSessionId).toBe("sid-old");
+    expect(saved.sessionProvider).toBeUndefined();
+    // The tab's own provider is evidence; its absence is not.
+    expect(save([tab({ sessionProvider: "codex" })])[0].sessionProvider).toBe("codex");
   });
 });

@@ -51,6 +51,7 @@ function Window({ here }: { here: number }) {
       total: all.length,
       unknownReason: null,
       isOpenAgain: () => false,
+      hasNoWayBack: () => false,
       readMore: readOlder,
     },
     reopenClosed,

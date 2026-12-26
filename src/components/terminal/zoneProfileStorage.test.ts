@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LEGACY_SESSION_PROVIDER } from "./providerAdapter";
-import { captureZoneSessions, zoneSessionProvider } from "./zoneProfileStorage";
+import { captureZoneSessions } from "./zoneProfileStorage";
 
 describe("captureZoneSessions", () => {
   const tabs = [
@@ -17,20 +16,9 @@ describe("captureZoneSessions", () => {
     ]);
   });
 
-  it("saves a session nothing named a provider for as unknown, so it never reads back as legacy", () => {
+  it("saves a session nothing named a provider for as unknown, so it never reads back as saved before the field", () => {
     // Through JSON, as `setting_set` stores it: an undefined field would vanish.
     const [saved] = JSON.parse(JSON.stringify(captureZoneSessions({ 1: "t-c" }, tabs)));
-    expect(zoneSessionProvider(saved)).toBe("unknown");
-  });
-});
-
-describe("zoneSessionProvider", () => {
-  it("reads the saved provider, and a profile saved before the field as the legacy provider's", () => {
-    expect(zoneSessionProvider({ zoneIndex: 0, claudeSessionId: "s", provider: "codex" })).toBe(
-      "codex",
-    );
-    expect(zoneSessionProvider({ zoneIndex: 0, claudeSessionId: "s" })).toBe(
-      LEGACY_SESSION_PROVIDER,
-    );
+    expect(saved.provider).toBe("unknown");
   });
 });

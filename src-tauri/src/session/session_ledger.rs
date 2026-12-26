@@ -1485,9 +1485,9 @@ pub fn diff(
     let mut note = format!(
         "{} of {} sessions open before the last shutdown came back. {} did not; {} of those \
          name a worktree that may hold uncommitted work, and {} could not be given a resume \
-         line, because the account directory they ran under is unknown or their CLI has no \
-         verified resume (a resume under the wrong account directory fails as though the \
-         session never existed). {} more were marked finished and {} were \
+         line, because the ledger does not name their CLI, their CLI has no verified resume, \
+         or the account directory they ran under is unknown (a resume under the wrong account \
+         directory fails as though the session never existed). {} more were marked finished and {} were \
          closed by the operator since; neither is expected back.",
         returned.len(),
         returned.len() + missing.len(),
@@ -1917,6 +1917,29 @@ mod tests {
         assert!(
             report.note.contains("1 could not be given a resume line")
                 && report.note.contains("their CLI has no verified resume"),
+            "{}",
+            report.note
+        );
+    }
+
+    /// An entry written before ledgers carried the provider has a known account
+    /// and still no resume line: the note must offer the cause that is true.
+    #[test]
+    fn the_note_covers_an_entry_whose_ledger_names_no_cli() {
+        let mut e = entry("s1", Some(true), Some("/a/.claude-x"));
+        e.provider = None;
+        let report = diff(
+            Some(&ledger(vec![e])),
+            &[],
+            &none(),
+            ledger(Vec::new()),
+            true,
+        );
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].resume_command, None);
+        assert!(
+            report.note.contains("1 could not be given a resume line")
+                && report.note.contains("the ledger does not name their CLI"),
             "{}",
             report.note
         );
