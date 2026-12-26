@@ -100,7 +100,8 @@
 #                        the one definition qontinui-coord's report uses too.
 #                        Pass --build-outcome once per heavy step (the `test`
 #                        job passes both Rust halves and the Tauri debug
-#                        build; clippy-windows its clippy step); they
+#                        build; clippy-windows its clippy step and its
+#                        Tauri debug build); they
 #                        combine as: any `failure` -> failure; else any
 #                        `cancelled` -> cancelled; else any `success` ->
 #                        success (a `skipped` step did not run); else all
