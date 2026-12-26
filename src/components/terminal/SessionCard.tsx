@@ -44,7 +44,7 @@ import {
   type SessionLocation,
   type SessionStatus,
 } from "./sessionStatusModel";
-import { providerLabel } from "./providerAdapter";
+import { providerLabel, resumeTitle } from "./providerAdapter";
 
 interface PromoteToWorktreeData {
   worktree_id: string;
@@ -998,7 +998,7 @@ function SessionCardInner({
               onResume(session);
             }}
             className="p-1 rounded text-[#565f89] hover:text-[#9ece6a] hover:bg-[#9ece6a]/10 transition-colors"
-            title={`Resume: claude --resume ${session.sessionId.slice(0, 8)}...`}
+            title={resumeTitle(session.provider, session.sessionId)}
           >
             <TerminalSquare className="w-3.5 h-3.5" />
           </button>

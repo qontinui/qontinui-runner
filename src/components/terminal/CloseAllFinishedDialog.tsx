@@ -138,8 +138,8 @@ export function CloseAllFinishedDialog({
         : `Done — ${bulkEndSummary(items, results)}`;
   const description =
     phase === "confirm"
-      ? "Each is asked to exit gracefully (/exit). A busy or wedged session is refused and left " +
-        "running — there is no force in bulk." +
+      ? "Each is sent its CLI's exit command. A session that is busy or wedged, or whose CLI has " +
+        "no known exit command, is refused and left running — there is no force in bulk." +
         (moreExist
           ? " More finished sessions exist than this read covered; run it again after."
           : "")

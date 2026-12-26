@@ -92,6 +92,11 @@ describe("describeGracefulOutcome", () => {
     expect(r.state).toBe(state);
     expect(r.detail).toContain(detail);
     if (state !== "closed") expect(r.detail).not.toMatch(/^Closed/);
+    // The pane may run any CLI, so the copy names none and no exit spelling. The
+    // unrecognised arm echoes the raw answer, which is not copy.
+    if (!r.detail.startsWith("unrecognised")) {
+      expect(r.detail).not.toMatch(/\/exit|\bclaude\b/i);
+    }
   });
 });
 

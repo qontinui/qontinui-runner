@@ -137,19 +137,19 @@ export function describeGracefulOutcome(raw: unknown): Pick<CloseItemResult, "st
     case "exited":
       return {
         state: "closed",
-        detail: `Closed — claude exited after ${seconds(o.waited_ms ?? 0)}`,
+        detail: `Closed — the session exited after ${seconds(o.waited_ms ?? 0)}`,
       };
     case "exit_stuck":
       return {
         state: "not-closed",
-        detail: `not closed: claude was still running after ${seconds(o.waited_ms ?? 0)} — nothing was killed`,
+        detail: `not closed: the session was still running after ${seconds(o.waited_ms ?? 0)} — nothing was killed`,
       };
     case "refused":
       return { state: "not-closed", detail: `not closed: ${o.reason ?? "refused"}` };
     case "no_live_claude":
       return {
         state: "not-closed",
-        detail: "not closed: no Claude is running in this pane — Force close closes the tab",
+        detail: "not closed: no AI CLI was found in this pane — Force close closes the tab",
       };
     case "probe_unavailable":
       return {
@@ -159,14 +159,14 @@ export function describeGracefulOutcome(raw: unknown): Pick<CloseItemResult, "st
     case "write_failed":
       return {
         state: "not-closed",
-        detail: `not closed: /exit could not be typed (${o.error ?? "no detail"})`,
+        detail: `not closed: the exit command could not be typed (${o.error ?? "no detail"})`,
       };
     case "close_refused":
       return { state: "not-closed", detail: `not closed: ${o.reason ?? "the close refused"}` };
     case "close_outcome_unknown":
       return {
         state: "unknown",
-        detail: `claude exited, but whether the tab closed is unknown (${o.detail ?? "no detail"})`,
+        detail: `the session exited, but whether the tab closed is unknown (${o.detail ?? "no detail"})`,
       };
     default:
       return { state: "unknown", detail: `unrecognised close outcome: ${JSON.stringify(raw)}` };
@@ -249,7 +249,7 @@ function recordOps(items: readonly CloseItem[], now: number): SessionOrgOp[] {
   }));
 }
 
-/** An exited tab: nothing to /exit and nothing to kill — the tab is removed. */
+/** An exited tab: nothing to ask to exit and nothing to kill — the tab is removed. */
 function removeExited(item: CloseItem, effects: CloseEffects): CloseItemResult {
   if (item.tabId) effects.dropTab(item.tabId);
   return {

@@ -15,6 +15,7 @@ import {
   CALLER_DEVICE_UNKNOWN_MESSAGE,
   closeAllFinishedCandidates,
   closeAllFinishedLabel,
+  closeAllFinishedTitle,
   describeEndResult,
   endButtonState,
   endInvokeFailure,
@@ -110,6 +111,23 @@ describe("describeEndResult — an unknown is never rendered as ended", () => {
     expect(describeEndResult(res({ via: "no_live_claude" })).headline).toMatch(/bare shell/);
     expect(describeEndResult(res({ via: "force" })).headline).toMatch(/force/);
     expect(describeEndResult(res({})).hidesRow).toBe(true);
+  });
+
+  it("names no CLI and no exit spelling — a remote session may run any CLI", () => {
+    const copy = [
+      describeEndResult(res({ via: "graceful" })).headline,
+      describeEndResult(res({ via: "no_live_claude" })).headline,
+      describeEndResult(res({ outcome: "still_running", via: null })).headline,
+      closeAllFinishedTitle(
+        { kind: "ok", sessions: [], capped: false } as unknown as Parameters<
+          typeof closeAllFinishedTitle
+        >[0],
+        2,
+      ),
+    ];
+    expect(copy[0]).toContain("exit command");
+    expect(copy[3]).toContain("exit command");
+    for (const line of copy) expect(line).not.toMatch(/\/exit|\bclaude\b/i);
   });
 
   it("`refused` shows the reason and offers Force end", () => {
