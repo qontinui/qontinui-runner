@@ -11,6 +11,7 @@ import {
   Sparkles,
   Rocket,
 } from "lucide-react";
+import { resumeTitle, TRANSCRIPT_SCAN_PROVIDER } from "./providerAdapter";
 import type { TranscriptMessage, TranscriptSession } from "./useTranscriptSessions";
 
 interface TranscriptContentPanelProps {
@@ -169,7 +170,7 @@ export function TranscriptContentPanel({
             }`}
             title={
               session
-                ? `Resume in terminal: claude --resume ${session.session_id}`
+                ? resumeTitle(TRANSCRIPT_SCAN_PROVIDER, session.session_id)
                 : "Resume session (unavailable — session not loaded)"
             }
           >

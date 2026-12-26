@@ -83,7 +83,7 @@ export function RecentlyClosedSection({ view, onReopen }: RecentlyClosedSectionP
                     disabled={entry.resumeCmd === null || r === "pending"}
                     title={
                       entry.resumeCmd === null
-                        ? "Closed with no resumable transcript"
+                        ? "Closed with no resume command"
                         : "Resume it in a new tab, back in its group"
                     }
                     onClick={() => {

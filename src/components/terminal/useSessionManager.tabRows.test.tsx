@@ -10,6 +10,7 @@
  * page turns into a swap (`onFocusSessionTab` → `requestReveal`).
  */
 
+import { invoke } from "@tauri-apps/api/core";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,6 +35,9 @@ vi.mock("./useLiveClaudeSessions", () => ({
   }),
 }));
 
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles } from "./providerAdapter";
+import type { TerminalCloseOutcome } from "./sessionClose";
 import type { TerminalTab } from "./useTerminalManager";
 import { useSessionManager, type UseSessionManagerReturn } from "./useSessionManager";
 
@@ -136,7 +140,10 @@ describe("useSessionManager — live tabs with no transcript", () => {
 });
 
 describe("useSessionManager — closing a session from its row", () => {
-  function mountManager(tabs: TerminalTab[], onCloseSessionTab?: (tabId: string) => void) {
+  function mountManager(
+    tabs: TerminalTab[],
+    onCloseSessionTab?: (tabId: string) => Promise<TerminalCloseOutcome> | void,
+  ) {
     let manager: UseSessionManagerReturn | null = null;
     function Page() {
       manager = useSessionManager({
@@ -161,23 +168,50 @@ describe("useSessionManager — closing a session from its row", () => {
 
   const shell: TerminalTab = { id: "tab-x", title: "bash", pid: 9, isAlive: true, exitCode: null };
 
-  it("force-closes the row's live tab through the page's close path", () => {
+  it("force-closes the row's live tab through the page's close path", async () => {
     const close = vi.fn();
     const manager = mountManager([shell], close);
     const row = manager.sessions.find((s) => s.zoneTabId === "tab-x")!;
     expect(manager.closableTabId(row)).toBe("tab-x");
-    act(() => void manager.forceCloseSessions([row]));
+    await act(async () => void (await manager.forceCloseSessions([row])));
     expect(close.mock.calls).toEqual([["tab-x"]]);
   });
 
-  it("offers no close for a row with no live tab, nor without a close path", () => {
+  it("offers no close for a row with no live tab, nor without a close path", async () => {
     const close = vi.fn();
     const manager = mountManager([shell], close);
     const row = manager.sessions.find((s) => s.zoneTabId === "tab-x")!;
     const transcriptOnly = { ...row, source: "transcript" as const, zoneTabId: null };
     expect(manager.closableTabId(transcriptOnly as typeof row)).toBeNull();
-    act(() => void manager.forceCloseSessions([transcriptOnly as typeof row]));
+    await act(async () => void (await manager.forceCloseSessions([transcriptOnly as typeof row])));
     expect(close).not.toHaveBeenCalled();
     expect(mountManager([shell]).closableTabId(row)).toBeNull();
+  });
+
+  it.each([
+    ["claude", "claude --resume tab-x"],
+    ["codex", "codex resume tab-x"],
+    ["unknown", null],
+  ])("records a closed %s session with its own CLI's resume command", async (provider, cmd) => {
+    resetCliProfiles();
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockImplementation((name: string) =>
+      Promise.resolve(name === "terminal_cli_profiles" ? served : null),
+    );
+    try {
+      const manager = mountManager([shell], async () => ({ kind: "killed" }));
+      const row = manager.sessions.find((s) => s.zoneTabId === "tab-x")!;
+      const transcriptRow = { ...row, source: "transcript", provider } as unknown as typeof row;
+      await act(async () => void (await manager.forceCloseSessions([transcriptRow])));
+      const recorded = invokeMock.mock.calls
+        .filter(([name]) => name === "session_org_apply")
+        .flatMap(([, args]) => (args as { ops: { op: string; resumeCmd?: string | null }[] }).ops)
+        .filter((op) => op.op === "recordClosed");
+      expect(recorded.map((op) => op.resumeCmd)).toEqual([cmd]);
+    } finally {
+      invokeMock.mockReset();
+      invokeMock.mockImplementation(() => Promise.resolve(null));
+      resetCliProfiles();
+    }
   });
 });

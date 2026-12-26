@@ -809,7 +809,7 @@ pub fn run_reconcile_with_provider<I: TranscriptIndex>(
                             terminal_id = %pty.terminal_id,
                             claude_session = %session_id,
                             confirmed = *confirmed,
-                            "session binder: bound authoritative session from typed --session-id cmdline"
+                            "session binder: bound authoritative session from the session-id flag on its command line"
                         );
                     }
                     BindOrigin::Reconciled => {

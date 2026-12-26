@@ -2040,7 +2040,7 @@ impl SessionTranscriptTailer {
                 "session_transcript_tailer: RUNNING BUT REACHING NO PANE — every watched \
                  transcript lacks a coord session binding, so nothing is being synced. The \
                  watcher binds each transcript itself (transcript_autobind) and the \
-                 claude --resume sniffer binds typed resumes; nothing bound here means \
+                 typed-resume sniffer binds resumes typed into a pane; nothing bound here means \
                  Gate 1 is off, coord is unreadable (autobind_deferred), or registration \
                  is disabled. GET /sessions/transcript-coverage serves these counts."
             );

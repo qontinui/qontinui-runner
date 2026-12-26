@@ -75,7 +75,7 @@ export function planReopen<R extends ReopenRow>(
   org: SessionOrg | null,
 ): ReopenPlan<R> {
   if (entry.resumeCmd === null) {
-    return { kind: "refused", reason: "it closed with no resumable transcript" };
+    return { kind: "refused", reason: "it closed with no resume command" };
   }
   const row = rows.find((r) => r.source === "transcript" && r.sessionId === entry.sessionKey);
   if (!row) return { kind: "refused", reason: "its transcript is not listed on this runner" };

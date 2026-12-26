@@ -21,6 +21,8 @@ import {
   providerLabel,
   providerDescriptorFor,
   resetCliProfiles,
+  resumeCommandText,
+  resumeTitle,
   setCliProfiles,
   type ServedCliProfile,
 } from "./providerAdapter";
@@ -87,6 +89,28 @@ describe("loadCliProfiles", () => {
     expect(await loadCliProfiles()).toBe(false);
     expect(cliProfilesLoaded()).toBe(false);
     warn.mockRestore();
+  });
+});
+
+describe("resumeCommandText / resumeTitle", () => {
+  it("render each CLI's own resume command, never another CLI's", () => {
+    setCliProfiles(profiles);
+    expect(resumeCommandText("claude", "sess-1")).toBe("claude --resume sess-1");
+    expect(resumeTitle("claude", "sess-1")).toBe("Resume: claude --resume sess-1");
+    expect(resumeCommandText("codex", "sess-1")).toBe("codex resume sess-1");
+    expect(resumeTitle("codex", "sess-1")).toBe("Resume: codex resume sess-1");
+  });
+
+  it("name no command for an unknown provider, an unsafe id or an unprimed cache", () => {
+    expect(resumeTitle("claude", "sess-1")).toBe("Resume");
+    setCliProfiles(profiles);
+    for (const [provider, id] of [
+      ["unknown", "sess-1"],
+      ["claude", "a; rm -rf b"],
+    ]) {
+      expect(resumeCommandText(provider, id)).toBeNull();
+      expect(resumeTitle(provider, id)).toBe("Resume");
+    }
   });
 });
 
