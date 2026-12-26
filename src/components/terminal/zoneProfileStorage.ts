@@ -25,8 +25,9 @@ export interface ZoneSessionInfo {
   claudeConfigDir?: string;
   /**
    * CLI profile id owning the session. Always written on save; absent only in
-   * a profile saved before the field existed, whose session may be any CLI's:
-   * `resumeProfileBatch` settles it (`resolveSavedProvider`) before a resume.
+   * a profile saved before the field existed. Absent or `unknown`, the session
+   * may be any CLI's, and `resumeProfileBatch` asks the runner's record
+   * (`resolveSavedProviders`) before a resume.
    */
   provider?: string;
 }
@@ -34,7 +35,8 @@ export interface ZoneSessionInfo {
 /**
  * The sessions a profile saves: one per zone whose tab carries a session id. A
  * tab nothing named a provider for is saved as `unknown` rather than without
- * one, so it can never be read back as a session saved before the field. Pure.
+ * one, so with no record of it either it stays unknown, rather than being taken
+ * for a session saved before the field existed. Pure.
  */
 export function captureZoneSessions(
   assignments: Readonly<Record<number, string>>,

@@ -2811,6 +2811,28 @@ pub fn terminal_session_list_history(
     })
 }
 
+/// Which CLI each of `ids` was recorded under
+/// ([`crate::session::recorded_provider::recorded_providers`]): for a session
+/// id saved in a zone profile or layout without its provider. Answers every id
+/// asked, telling "no record" from "could not be read". Never says what to
+/// restore. Runs off the IPC thread — it may read the snapshot history.
+#[tauri::command]
+pub async fn terminal_session_recorded_providers(
+    store: tauri::State<'_, Arc<SessionLifecycleStore>>,
+    ids: Vec<String>,
+) -> Result<
+    std::collections::HashMap<String, crate::session::recorded_provider::RecordedProvider>,
+    String,
+> {
+    let store = store.inner().clone();
+    spawn_blocking_tracked(move || {
+        let snapshot_path = crate::session::session_lifecycle_store::snapshot_history_path();
+        crate::session::recorded_provider::recorded_providers(&store, &snapshot_path, &ids)
+    })
+    .await
+    .map_err(|e| format!("recorded provider read failed: {e}"))
+}
+
 /// The session roster report — the rebuild-safe ledger's prior generations
 /// diffed against what is back now, plus the current roster (plan
 /// `2026-10-04-runner-session-roster-restore-picker`, Phase 2).

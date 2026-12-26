@@ -392,6 +392,13 @@ const PageSessionScope = memo(function PageSessionScope({
     }
   }, [zoneLayout.focusedTabId, activeId, setActiveId, tabs]);
 
+  // The tabs as of the last render, for async work that must not act on a tab
+  // it captured before its awaits.
+  const currentTabsRef = useRef(tabs);
+  useEffect(() => {
+    currentTabsRef.current = tabs;
+  }, [tabs]);
+
   // Terminal refs map — create refs for new tabs, clean up stale ones.
   const terminalRefs = useRef<Map<string, RefObject<TerminalInstanceHandle | null>>>(new Map());
 
@@ -510,6 +517,7 @@ const PageSessionScope = memo(function PageSessionScope({
             {
               terminalRefs: terminalRefs.current,
               updateTab,
+              currentTab: (id) => currentTabsRef.current.find((t) => t.id === id),
               notify: (message) => notificationSetterRef.current({ message, type: "error" }),
             },
             {

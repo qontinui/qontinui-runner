@@ -19,7 +19,10 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
+
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 
 import {
   PAST_SESSIONS_COHORT_ELEMENT,
@@ -341,13 +344,48 @@ describe("noResumeLine", () => {
   const session = makeSession("s-1", 1, 1);
   const known = { known: true as const, configDir: "/h/.codex" };
 
+  afterEach(() => resetCliProfiles());
+
   it("names the CLI when the account and directory are known, and only then", () => {
-    const codex = { provider: "codex", resumeAccount: known, resumeDir: "/repo" };
+    setCliProfiles(served as ServedCliProfile[]);
+    const codex = {
+      claudeSessionId: "s-1",
+      provider: "codex",
+      resumeAccount: known,
+      resumeDir: "/repo",
+    };
+    expect(noResumeLine(codex).title).toContain("no verified command that resumes this codex");
+    expect(noResumeLine(codex).title).not.toContain("command line");
     expect(noResumeLine(codex).label).toBe("no resume line for a codex session");
     expect(noResumeLine(codex).title).not.toContain("unknown,");
     expect(noResumeLine({ ...codex, resumeDir: null }).label).toContain("account unknown");
     expect(
       noResumeLine({ ...session, resumeAccount: { ...known, known: false } as never }).label,
     ).toContain("account unknown");
+  });
+
+  it("blames the path, not the CLI, when the CLI does resume by id", () => {
+    setCliProfiles(served as ServedCliProfile[]);
+    const claude = {
+      claudeSessionId: "s-1",
+      provider: "claude",
+      resumeAccount: known,
+      resumeDir: "/repo/$cash",
+    };
+    expect(noResumeLine(claude).label).toContain("path cannot be quoted");
+    expect(noResumeLine(claude).title).toContain("cannot be put safely on a command line");
+    expect(noResumeLine(claude).title).not.toContain("by its id");
+  });
+
+  it("claims neither cause alone until the CLI profiles load", () => {
+    const { title } = noResumeLine({
+      claudeSessionId: "s-1",
+      provider: "claude",
+      resumeAccount: known,
+      resumeDir: "/repo/$cash",
+    });
+    expect(title).toContain("either");
+    expect(title).toContain("by its id");
+    expect(title).toContain("cannot be put safely on a command line");
   });
 });
