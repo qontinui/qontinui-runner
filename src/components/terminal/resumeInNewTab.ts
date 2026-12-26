@@ -27,7 +27,12 @@ import { describeThrown } from "@/lib/utils";
 import { loadDefaultConfigHome, resolveAccountDir, typedConfigDir } from "./defaultConfigHome";
 import { rememberSessionId } from "./lastKnownSessionIds";
 import { fetchLiveClaudeSessionRead } from "./liveClaudeSessions";
-import { LEGACY_SESSION_PROVIDER, loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
+import {
+  cliProfilesLoaded,
+  LEGACY_SESSION_PROVIDER,
+  loadCliProfiles,
+  providerDescriptorFor,
+} from "./providerAdapter";
 import { runClaimedRestoreResume, withForkSession } from "./resumeGate";
 import {
   buildPickerAnswer,
@@ -72,6 +77,7 @@ export interface ResumeTarget {
 export type ResumeFailure =
   | "invalid-session-id"
   | "needs-account"
+  | "terminal-only"
   | "already-running"
   | "liveness-unknown"
   | "in-flight"
@@ -91,6 +97,8 @@ export function describeResumeFailure(failure: ResumeFailure): string {
       return "the session id is not shell-safe";
     case "needs-account":
       return "account unknown — its account directory cannot be typed safely (not shell-safe, or possibly the unreadable default account)";
+    case "terminal-only":
+      return "the runner does not bring this CLI's conversations back on its own — only its terminal";
     case "already-running":
       return "already running in another window — a second resume would fork it";
     case "liveness-unknown":
@@ -133,8 +141,10 @@ export interface ResumeInNewTabDeps {
       claudeSessionId?: string;
       claudeConfigDir?: string;
       claudeRecordConfigDir?: string;
+      sessionProvider?: string;
       isReconnecting?: boolean;
       resumeFailed?: boolean;
+      restoreTerminalOnly?: boolean;
     }>,
   ) => void;
   terminalRefs: TerminalRefsMap;
@@ -276,14 +286,16 @@ export async function resumeInNewTab(
   // The tab and the last-known id carry the TYPED form: the default home's
   // explicit path goes to the registry record only (and to the tab's
   // never-typed `claudeRecordConfigDir`, which a Retry records under).
+  const provider = target.provider ?? LEGACY_SESSION_PROVIDER;
   deps.updateTab(tabId, {
     claudeSessionId,
     claudeConfigDir: typedDir,
     claudeRecordConfigDir: recordDir,
+    sessionProvider: provider,
     isReconnecting: true,
   });
   // Durable per-tab id, so a close→reopen of this tab stays resumable.
-  rememberSessionId(tabId, claudeSessionId, typedDir);
+  rememberSessionId(tabId, claudeSessionId, typedDir, provider);
   // The tab has no zone yet: note the honest UNZONED record so the page's
   // re-resolution backstop corrects it once auto-fill places the tab.
   noteRecordedZone(recordedZoneLedgerFor(deps.pageId), claudeSessionId, UNZONED_INDEX);
@@ -293,7 +305,7 @@ export async function resumeInNewTab(
     tabId,
     claudeSessionId,
     configDir: typedDir,
-    provider: target.provider ?? LEGACY_SESSION_PROVIDER,
+    provider,
     updateTab: deps.updateTab,
     defaultConfigHome: deps.defaultConfigHome,
     // Written only on a VERIFIED handshake. `authoritative`: `--resume` names
@@ -307,7 +319,7 @@ export async function resumeInNewTab(
       title: target.displayName,
       terminalId: tabId,
       origin: "authoritative",
-      provider: target.provider,
+      provider,
     },
     // A fresh plain shell: no claude can be in it before the first type.
     verifyOptions: { skipFirstProbe: true },
@@ -503,6 +515,12 @@ export interface ResumeProfileSessionDeps {
  * branch of `runVerifiedResume` clears the marker. An account that cannot be
  * resumed under is not typed: the session is held as awaiting an account (so
  * the poll keeps it open on the roster) and the refusal is surfaced.
+ *
+ * The provider is held to the boot restore's rule (`classifyRestoreAction`),
+ * because a page's active profile is applied at boot with nobody asking for the
+ * resume: only a provider whose profile claims a full restore is typed. Any
+ * other — a terminal-only CLI, or one the runner serves no profile for — leaves
+ * the zone its terminal and says so through the same note a boot restore shows.
  */
 export async function resumeProfileSession(
   deps: ResumeProfileSessionDeps,
@@ -517,6 +535,13 @@ export async function resumeProfileSession(
 ): Promise<ResumeAttempt> {
   const { tabId, claudeSessionId } = args;
   const call = deps.invokeFn ?? ((cmd, cmdArgs) => invoke(cmd, cmdArgs));
+  // Profiles that did not load say nothing about the provider: that case falls
+  // through to `runVerifiedResume`, which types nothing and leaves a Retry.
+  await loadCliProfiles();
+  if (cliProfilesLoaded() && providerDescriptorFor(args.provider)?.restoreTier() !== "full") {
+    deps.updateTab(tabId, { restoreTerminalOnly: true });
+    return { kind: "failed", failure: "terminal-only", tabId };
+  }
   const dirs = await resumeAccountDirs(args.configDir, deps.defaultConfigHome);
   if (dirs === null) {
     const refused: ResumeAttempt = { kind: "failed", failure: "needs-account", tabId: null };
@@ -538,6 +563,7 @@ export async function resumeProfileSession(
     claudeSessionId,
     claudeConfigDir: dirs.typedDir,
     claudeRecordConfigDir: dirs.recordDir,
+    sessionProvider: args.provider,
   });
   // `boot: false`: an operator-initiated resume, not a boot restore — the
   // backend sets only the pending marker (never the boot-restore census

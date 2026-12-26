@@ -1274,6 +1274,14 @@
       "reason": "rows, tabs and profiles saved before the provider field existed are Claude Code's, the only CLI then hosted; callers holding one pass this by name"
     },
     {
+      "file": "src/components/terminal/providerAdapter.ts",
+      "item": "TRANSCRIPT_SCAN_PROVIDER",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "K",
+      "reason": "the session list and the last-resort id capture read the transcript scan, which reads Claude Code transcripts only; a row open in a tab takes the tab's launch provider instead"
+    },
+    {
       "file": "src/components/terminal/remoteSessionEndView.ts",
       "item": "viaSentence",
       "pattern": "/exit",
@@ -1312,14 +1320,6 @@
       "count": 6,
       "class": "B",
       "reason": "graceful-exit outcome pid field on the wire; the name predates the provider seam"
-    },
-    {
-      "file": "src/components/terminal/sessionManagerLiveRows.ts",
-      "item": "buildTabRows",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "a tab that never named a provider is a Claude tab, the transcript rows default"
     },
     {
       "file": "src/components/terminal/sessionManagerLiveRows.ts",
@@ -1390,16 +1390,8 @@
       "item": "SessionLifecycleInfo",
       "pattern": "bypassPermissions",
       "count": 1,
-      "class": "M",
-      "reason": "lifecycle-info field carrying the auto-approve detection (manager.rs -> profile.auto_approve.detect)"
-    },
-    {
-      "file": "src/components/terminal/useSessionManager.ts",
-      "item": "TRANSCRIPT_SCAN_PROVIDER",
-      "pattern": "lit:claude",
-      "count": 1,
       "class": "K",
-      "reason": "the session list is built from the transcript scan, which reads Claude Code transcripts only; a row open in a tab takes the tab's launch provider instead"
+      "reason": "served field name of the runner's session-info payload (the lifecycle record's bypass_permissions posture); Claude Code's permission-mode word is the wire key, no flag is spelled or matched here"
     },
     {
       "file": "src/components/terminal/useSessionManager.ts",
@@ -1408,22 +1400,6 @@
       "count": 1,
       "class": "M",
       "reason": "resume line shown in the close dialog; profile.resume"
-    },
-    {
-      "file": "src/components/terminal/useSessionPersistence.ts",
-      "item": "SavedSessionConfig",
-      "pattern": "ident:is_claude",
-      "count": 1,
-      "class": "M",
-      "reason": "saved-layout isClaudeSession flag; becomes the tab's provider id (profile id)"
-    },
-    {
-      "file": "src/components/terminal/useSessionPersistence.ts",
-      "item": "useSessionPersistence::saveSessionLayout",
-      "pattern": "ident:is_claude",
-      "count": 2,
-      "class": "M",
-      "reason": "saved-layout isClaudeSession flag; becomes the tab's provider id (profile id)"
     },
     {
       "file": "src/components/terminal/useSessionStateTracking.ts",
@@ -1467,14 +1443,6 @@
     },
     {
       "file": "src/components/terminal/useTerminalInitialization.ts",
-      "item": "UseTerminalInitializationParams::getSavedLayout",
-      "pattern": "ident:is_claude",
-      "count": 1,
-      "class": "M",
-      "reason": "saved-layout isClaudeSession flag type; becomes the provider id"
-    },
-    {
-      "file": "src/components/terminal/useTerminalInitialization.ts",
       "item": "classifyRestoreAction",
       "pattern": "lit:claude",
       "count": 1,
@@ -1488,14 +1456,6 @@
       "count": 1,
       "class": "B",
       "reason": "cold-resume drain-time guard skip message; the guard is behaviour, only the flag name is profile data"
-    },
-    {
-      "file": "src/components/terminal/useTerminalInitialization.ts",
-      "item": "useTerminalInitialization",
-      "pattern": "ident:is_claude",
-      "count": 3,
-      "class": "M",
-      "reason": "restore isClaudeSession flag; becomes the provider id"
     },
     {
       "file": "src/components/terminal/useTerminalManager.ts",
@@ -1528,14 +1488,6 @@
       "count": 2,
       "class": "B",
       "reason": "reads the record's provider-neutral permission posture to label a Phase 9 prompting structured session; no CLI flag spelling"
-    },
-    {
-      "file": "src/components/terminal/zoneProfileStorage.ts",
-      "item": "ZONE_SESSION_PROVIDER",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "zone-profile sessions predate providers (claudeSessionId): the provider their resume line is looked up under; becomes a per-session provider field when the zone-profile format gains one (moved from TerminalSessionContext buildResumeCmd, Phase 5)"
     }
   ]
 }

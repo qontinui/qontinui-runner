@@ -166,6 +166,7 @@ describe("resumeInNewTab", () => {
       claudeSessionId: "abc-123",
       claudeConfigDir: "C:/claude/.claude-gmail",
       claudeRecordConfigDir: "C:/claude/.claude-gmail",
+      sessionProvider: "claude",
       isReconnecting: true,
     });
     const call = verify.mock.calls[0][0];
@@ -322,6 +323,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
       claudeSessionId: "abc-123",
       claudeConfigDir: undefined,
       claudeRecordConfigDir: HOME,
+      sessionProvider: "claude",
       isReconnecting: true,
     });
     expect(recallSessionId("tab-1")?.claudeConfigDir).toBeUndefined();
@@ -389,6 +391,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
       claudeSessionId: "abc-123",
       claudeConfigDir: undefined,
       claudeRecordConfigDir: HOME,
+      sessionProvider: "claude",
     });
     const call = verify.mock.calls[0][0];
     expect(call.configDir).toBeUndefined();
@@ -426,6 +429,47 @@ describe("the default account's explicit path stays out of tabs and profiles", (
     ).resolves.toMatchObject({ kind: "failed", failure: "needs-account" });
     expect(verify).toHaveBeenCalledTimes(1);
     warn.mockRestore();
+  });
+
+  /**
+   * A page's active profile is applied at boot, so its sessions follow the boot
+   * restore's tier rule: a CLI whose resume is unproven, or one the runner has
+   * no profile for, gets its terminal back and the honest note, and nothing is
+   * typed.
+   */
+  it("a zone-profile session of a terminal-only or unknown provider is not typed", async () => {
+    setCliProfiles(servedProfiles as unknown as ServedCliProfile[]);
+    try {
+      for (const provider of ["codex", "unknown"]) {
+        const updateTab = vi.fn();
+        const verify = vi.fn(async () => "verified" as const);
+        const invokeFn = vi.fn(async () => ({}));
+        await expect(
+          resumeProfileSession(
+            {
+              terminalRefs: new Map(),
+              updateTab,
+              verify,
+              defaultConfigHome: async () => HOME,
+              notify: vi.fn(),
+              invokeFn,
+            },
+            {
+              tabId: "tab-9",
+              claudeSessionId: "abc-123",
+              configDir: undefined,
+              provider,
+              recordOpen,
+            },
+          ),
+        ).resolves.toEqual({ kind: "failed", failure: "terminal-only", tabId: "tab-9" });
+        expect(verify).not.toHaveBeenCalled();
+        expect(invokeFn).not.toHaveBeenCalled();
+        expect(updateTab.mock.calls).toEqual([["tab-9", { restoreTerminalOnly: true }]]);
+      }
+    } finally {
+      resetCliProfiles();
+    }
   });
 
   it("marks the session restore-pending BEFORE the resume is typed, so a failed verification is not closed while the tab sits in Retry", async () => {
