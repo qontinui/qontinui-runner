@@ -1,8 +1,8 @@
 /**
  * Listener half of the `session-bound` tab-stamp channel (pure core:
  * `sessionBoundEvent.ts`). Subscribes once, keeps a fresh `tabs` ref, and on
- * each backend bind stamps the hosting tab's `claudeSessionId` +
- * `claudeConfigDir` and persists the binding to `lastKnownSessionIds`
+ * each backend bind stamps the hosting tab's `claudeSessionId`,
+ * `sessionProvider` and `claudeConfigDir`, and persists the binding to `lastKnownSessionIds`
  * (localStorage) so a later remount that drops live tab state still recovers
  * the id at save time — the same recovery contract `useTabSessionIdCapture`
  * honors.
@@ -39,7 +39,7 @@ export function useSessionBoundEvents(params: {
   tabs: TerminalTab[];
   updateTab: (
     id: string,
-    updates: Partial<Pick<TerminalTab, "claudeSessionId" | "claudeConfigDir">>,
+    updates: Partial<Pick<TerminalTab, "claudeSessionId" | "claudeConfigDir" | "sessionProvider">>,
   ) => void;
 }): void {
   const { tabs, updateTab } = params;
@@ -71,17 +71,24 @@ export function useSessionBoundEvents(params: {
       updateTabRef.current(update.tabId, {
         claudeSessionId: update.claudeSessionId,
         claudeConfigDir: update.claudeConfigDir,
+        sessionProvider: update.sessionProvider,
       });
-      rememberSessionId(update.tabId, update.claudeSessionId, update.claudeConfigDir);
+      rememberSessionId(
+        update.tabId,
+        update.claudeSessionId,
+        update.claudeConfigDir,
+        update.sessionProvider,
+      );
       const what =
         previousId === update.claudeSessionId
-          ? `re-stamped config dir ${update.claudeConfigDir ?? "<none>"} for ${previousId}`
+          ? `re-stamped provider/config dir for ${previousId}`
           : previousId
             ? `corrected ${previousId} → ${update.claudeSessionId}`
             : `stamped ${update.claudeSessionId}`;
       logger.info(
         `session-bound: ${what} onto tab ${update.tabId} ` +
-          `(origin ${event.payload.origin}, confirmed ${event.payload.confirmed}, ` +
+          `(provider ${update.sessionProvider}, config dir ${update.claudeConfigDir ?? "<none>"}, ` +
+          `origin ${event.payload.origin}, confirmed ${event.payload.confirmed}, ` +
           `providerReported ${event.payload.providerReported === true})`,
       );
     })

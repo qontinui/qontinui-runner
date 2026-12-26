@@ -4,32 +4,48 @@ import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
 import { createLogger } from "@/lib/logger";
 import { recallSessionId } from "./lastKnownSessionIds";
+import { LEGACY_SESSION_PROVIDER, UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
 import type { CommandResponse } from "./types";
 
 const logger = createLogger("SessionPersistence");
 
 /**
- * Resolve the effective Claude session id/config-dir for a tab at save time,
+ * Resolve the effective session id, config dir and provider for a tab at save time,
  * preferring the live tab object but falling back to the durable last-known
  * store when the live id was dropped (state churn / capture lag). This is what
  * keeps a tab resumable across a close→reopen even if its in-memory id was lost.
+ *
+ * An id is always resolved WITH a provider, so an entry saved without one can
+ * only predate the field ({@link upgradeSavedLayout}): a live id nothing named
+ * a provider for is `unknown`, and a recalled entry that old is the legacy
+ * provider's.
  */
 function resolveSessionId(tab: {
   id: string;
   claudeSessionId?: string;
   claudeConfigDir?: string;
-}): { claudeSessionId?: string; claudeConfigDir?: string } {
+  sessionProvider?: string;
+}): { claudeSessionId?: string; claudeConfigDir?: string; sessionProvider?: string } {
   if (tab.claudeSessionId) {
-    return { claudeSessionId: tab.claudeSessionId, claudeConfigDir: tab.claudeConfigDir };
+    return {
+      claudeSessionId: tab.claudeSessionId,
+      claudeConfigDir: tab.claudeConfigDir,
+      sessionProvider: tab.sessionProvider ?? UNKNOWN_SESSION_PROVIDER,
+    };
   }
   const recalled = recallSessionId(tab.id);
   if (recalled) {
     return {
       claudeSessionId: recalled.claudeSessionId,
       claudeConfigDir: tab.claudeConfigDir ?? recalled.claudeConfigDir,
+      sessionProvider: recalled.sessionProvider ?? tab.sessionProvider ?? LEGACY_SESSION_PROVIDER,
     };
   }
-  return { claudeSessionId: undefined, claudeConfigDir: tab.claudeConfigDir };
+  return {
+    claudeSessionId: undefined,
+    claudeConfigDir: tab.claudeConfigDir,
+    sessionProvider: tab.sessionProvider,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -53,10 +69,14 @@ export interface SavedSessionConfig {
   savedAt: number;
   /** Path to saved scrollback file (if any) */
   scrollbackPath?: string;
-  /** Whether this was a Claude Code session */
-  isClaudeSession?: boolean;
-  /** Claude session ID for resume */
+  /** The provider's session id, for resume */
   claudeSessionId?: string;
+  /**
+   * CLI profile id owning `claudeSessionId` (or the tab's launch provider
+   * while its id is not known yet). Always saved beside an id; a stored entry
+   * with an id and none predates the field — see {@link upgradeSavedLayout}.
+   */
+  sessionProvider?: string;
   /** Claude config dir */
   claudeConfigDir?: string;
   /** Tab type: "terminal" (default) or "plan" */
@@ -94,6 +114,26 @@ const STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 function storageKey(pageId: string): string {
   return pageId === "default" ? BASE_STORAGE_KEY : `page:${pageId}:${BASE_STORAGE_KEY}`;
+}
+
+/**
+ * A stored layout as this build reads it.
+ *
+ * Builds before `sessionProvider` saved a session's id beside an
+ * `isClaudeSession` flag that only repeated "has an id". Such an entry keeps
+ * its id, account and zone, and reads as {@link LEGACY_SESSION_PROVIDER}'s —
+ * the provider that build resumed every saved id under. Every other entry,
+ * including one saved with an `unknown` provider, is returned as stored.
+ */
+export function upgradeSavedLayout(stored: SavedSessionLayout): SavedSessionLayout {
+  return {
+    ...stored,
+    sessions: stored.sessions.map((s) =>
+      s.claudeSessionId && !s.sessionProvider
+        ? { ...s, sessionProvider: LEGACY_SESSION_PROVIDER }
+        : s,
+    ),
+  };
 }
 
 /**
@@ -143,6 +183,7 @@ export interface SaveSessionLayoutParams {
     workingDir?: string;
     claudeSessionId?: string;
     claudeConfigDir?: string;
+    sessionProvider?: string;
     type?: "terminal" | "plan";
     planFilePath?: string;
     remote?: RemoteTabIdentity;
@@ -198,8 +239,8 @@ export function useSessionPersistence(pageId: string = "default") {
             notes: zoneNotes[zoneIndex] || undefined,
             pinned: pinnedZones.has(zoneIndex) || undefined,
             savedAt: now,
-            isClaudeSession: !!sid.claudeSessionId,
             claudeSessionId: sid.claudeSessionId,
+            sessionProvider: sid.sessionProvider,
             claudeConfigDir: sid.claudeConfigDir,
             type: tab.type,
             planFilePath: tab.planFilePath,
@@ -216,8 +257,8 @@ export function useSessionPersistence(pageId: string = "default") {
             workingDir: tab.workingDir,
             zoneIndex: -1,
             savedAt: now,
-            isClaudeSession: !!sid.claudeSessionId,
             claudeSessionId: sid.claudeSessionId,
+            sessionProvider: sid.sessionProvider,
             claudeConfigDir: sid.claudeConfigDir,
             type: tab.type,
             planFilePath: tab.planFilePath,
@@ -326,7 +367,8 @@ export function useSessionPersistence(pageId: string = "default") {
   );
 
   const getSavedLayout = useCallback((): SavedSessionLayout | null => {
-    return instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
+    const stored = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
+    return stored && upgradeSavedLayout(stored);
   }, [key]);
 
   const clearSavedLayout = useCallback(() => {

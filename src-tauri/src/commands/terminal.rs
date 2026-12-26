@@ -968,15 +968,9 @@ pub fn terminal_list(
     let session_ids_by_terminal: serde_json::Map<String, serde_json::Value> = joined
         .iter()
         .filter_map(|j| {
-            j.session.as_ref().map(|rec| {
-                (
-                    j.info.id.clone(),
-                    serde_json::json!({
-                        "claudeSessionId": rec.claude_session_id,
-                        "configDir": rec.config_dir,
-                    }),
-                )
-            })
+            j.session
+                .as_ref()
+                .map(|rec| (j.info.id.clone(), session_index_entry(rec)))
         })
         .collect();
 
@@ -1002,6 +996,17 @@ pub fn terminal_list(
             "spawnNamesByTerminal": serde_json::Value::Object(spawn_names_by_terminal),
             "heldRelaunchesByTerminal": held_relaunches_by_terminal,
         })),
+    })
+}
+
+/// One `sessionIdsByTerminal` entry: the session `rec` binds to its terminal,
+/// with the account and the provider the runner recorded for it, so a
+/// reconnected tab is labelled as the CLI it hosts.
+fn session_index_entry(rec: &TerminalSessionRecord) -> serde_json::Value {
+    serde_json::json!({
+        "claudeSessionId": rec.claude_session_id,
+        "configDir": rec.config_dir,
+        "provider": rec.provider,
     })
 }
 
@@ -5815,6 +5820,17 @@ mod tests {
             run: Default::default(),
             gate_dispatched_at: None,
         }
+    }
+
+    /// A `terminal_list` index entry names the provider the record holds, so a
+    /// reconnected Codex tab is not left to a default.
+    #[test]
+    fn a_session_index_entry_carries_the_recorded_provider() {
+        let mut rec = restore_candidate_record("sess-codex");
+        rec.provider = "codex".to_string();
+        let entry = session_index_entry(&rec);
+        assert_eq!(entry["claudeSessionId"], "sess-codex");
+        assert_eq!(entry["provider"], "codex");
     }
 
     /// `RestoreCandidate`'s wire shape: the record's own fields stay FLAT (the

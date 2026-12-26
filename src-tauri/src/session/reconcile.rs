@@ -2056,6 +2056,11 @@ pub async fn read_registry_off_runtime() -> RawRegistry {
 pub struct SessionBoundPayload {
     pub terminal_id: String,
     pub session_id: String,
+    /// The CLI profile id on the session's lifecycle record, which the tab
+    /// carries as its `sessionProvider`. Always read back from what was
+    /// recorded, never named by an emitter: the tab's provider decides which
+    /// CLI's resume line it is later offered.
+    pub provider: String,
     /// Empty string when the bind didn't resolve a config dir (rung-2 cmdline
     /// bind whose transcript hasn't appeared yet, or a migrated session whose
     /// transcript sits under more than one root) — the frontend treats empty
@@ -2090,9 +2095,18 @@ pub struct SessionBoundPayload {
 pub const SESSION_BOUND_EVENT: &str = "session-bound";
 
 /// Project the [`ReconcileAction::Bind`]s of a pass into `session-bound` wire
-/// payloads. Pure — the caller (main.rs poll / boot driver) does the actual
-/// Tauri emit, so this is unit-testable without an AppHandle.
-pub fn session_bound_payloads(actions: &[ReconcileAction]) -> Vec<SessionBoundPayload> {
+/// payloads, each with the provider `store` holds for the bound session. The
+/// caller (main.rs poll / boot driver) does the actual Tauri emit, so this is
+/// unit-testable without an AppHandle.
+///
+/// A bind whose record is gone by now emits nothing: the record was re-keyed
+/// or evicted after the bind (the boot driver emits after its identity
+/// repairs), so the id is no longer the pane's, and the pass that moved it
+/// emits its own payload.
+pub fn session_bound_payloads(
+    store: &SessionLifecycleStore,
+    actions: &[ReconcileAction],
+) -> Vec<SessionBoundPayload> {
     actions
         .iter()
         .filter_map(|a| match a {
@@ -2105,6 +2119,7 @@ pub fn session_bound_payloads(actions: &[ReconcileAction]) -> Vec<SessionBoundPa
             } => Some(SessionBoundPayload {
                 terminal_id: terminal_id.clone(),
                 session_id: session_id.clone(),
+                provider: store.get(session_id)?.provider,
                 config_dir: config_dir.clone(),
                 origin: origin.as_origin_const().to_string(),
                 confirmed: *confirmed,
@@ -2265,6 +2280,16 @@ mod tests {
     /// wire shape, origin as its registry string, non-Bind actions dropped.
     #[test]
     fn session_bound_payloads_projects_binds_only() {
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(&dir.path().join("sessions.json")).unwrap();
+        for (session, terminal, provider) in [
+            ("sess-1", "term-1", DEFAULT_PROVIDER),
+            ("sess-4", "term-4", "codex"),
+        ] {
+            let mut rec = bind_record(&pty(terminal, None, "/w"), session, "", "observed", true, 0);
+            rec.provider = provider.to_string();
+            store.record_open(rec);
+        }
         let actions = vec![
             ReconcileAction::Bind {
                 terminal_id: "term-1".to_string(),
@@ -2272,6 +2297,14 @@ mod tests {
                 config_dir: "C:/cfg".to_string(),
                 origin: BindOrigin::Observed,
                 confirmed: true,
+            },
+            // Re-keyed away before the emit: no record, so no payload.
+            ReconcileAction::Bind {
+                terminal_id: "term-5".to_string(),
+                session_id: "sess-gone".to_string(),
+                config_dir: String::new(),
+                origin: BindOrigin::Authoritative,
+                confirmed: false,
             },
             ReconcileAction::LeaveAlone {
                 terminal_id: "term-2".to_string(),
@@ -2290,8 +2323,11 @@ mod tests {
                 confirmed: false,
             },
         ];
-        let payloads = session_bound_payloads(&actions);
-        assert_eq!(payloads.len(), 2, "only Bind actions project");
+        let payloads = session_bound_payloads(&store, &actions);
+        assert_eq!(payloads.len(), 2, "only recorded Bind actions project");
+        // The provider is the record's, whatever CLI it names.
+        assert_eq!(payloads[0].provider, DEFAULT_PROVIDER);
+        assert_eq!(payloads[1].provider, "codex");
         assert_eq!(payloads[0].terminal_id, "term-1");
         assert_eq!(payloads[0].origin, "observed");
         assert!(payloads[0].confirmed);
@@ -2302,6 +2338,7 @@ mod tests {
         assert!(wire.get("terminalId").is_some(), "camelCase terminalId");
         assert!(wire.get("sessionId").is_some(), "camelCase sessionId");
         assert!(wire.get("configDir").is_some(), "camelCase configDir");
+        assert_eq!(wire["provider"], DEFAULT_PROVIDER);
     }
 
     pub(super) fn pty(id: &str, pid: Option<u32>, wd: &str) -> LivePty {

@@ -104,6 +104,8 @@ pub struct RunningIdAdoption {
     pub session_id: String,
     /// The id that ranked first on the terminal before this write.
     pub from: String,
+    /// The provider the store now holds for the adopted record.
+    pub provider: String,
     /// The account the store now holds for the adopted record (empty = unknown).
     pub config_dir: String,
     /// The record's evidence grade as written.
@@ -296,6 +298,7 @@ pub fn adopt_running_ids(
                     terminal_id: terminal_id.to_string(),
                     session_id: session_id.to_string(),
                     from: from.to_string(),
+                    provider: rec.provider.clone(),
                     config_dir: rec.config_dir.clone().unwrap_or_default(),
                     origin: rec.origin.clone().unwrap_or_default(),
                     confirmed: rec.confirmed_at.is_some(),
@@ -326,6 +329,7 @@ pub fn adoption_bound_payloads(adoptions: &[RunningIdAdoption]) -> Vec<SessionBo
         .map(|a| SessionBoundPayload {
             terminal_id: a.terminal_id.clone(),
             session_id: a.session_id.clone(),
+            provider: a.provider.clone(),
             config_dir: a.config_dir.clone(),
             origin: a.origin.clone(),
             confirmed: a.confirmed,
@@ -463,6 +467,7 @@ mod tests {
                 terminal_id: "term-1".to_string(),
                 session_id: "resume-x".to_string(),
                 from: "resume-p".to_string(),
+                provider: DEFAULT_PROVIDER.to_string(),
                 config_dir: ROOT_B.to_string(),
                 origin: ORIGIN_AUTHORITATIVE.to_string(),
                 confirmed: true,
@@ -1123,6 +1128,7 @@ mod tests {
             terminal_id: "term-1".to_string(),
             session_id: "pay-x".to_string(),
             from: "pay-p".to_string(),
+            provider: "codex".to_string(),
             config_dir: ROOT_B.to_string(),
             origin: ORIGIN_AUTHORITATIVE.to_string(),
             confirmed: true,
@@ -1131,6 +1137,7 @@ mod tests {
         assert_eq!(payloads[0].terminal_id, "term-1");
         assert_eq!(payloads[0].session_id, "pay-x");
         assert_eq!(payloads[0].config_dir, ROOT_B);
+        assert_eq!(payloads[0].provider, "codex");
         assert!(payloads[0].confirmed);
         assert!(payloads[0].provider_reported);
         let wire = serde_json::to_value(&payloads[0]).unwrap();

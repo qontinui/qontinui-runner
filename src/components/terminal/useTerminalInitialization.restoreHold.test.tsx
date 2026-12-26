@@ -44,10 +44,13 @@ vi.mock("@tauri-apps/api/window", () => ({
   getAllWindows: async () => [],
 }));
 
+import servedProfiles from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
 import { instanceStorage } from "@/lib/instance-storage";
+import { resetCliProfiles } from "./providerAdapter";
 import { useZoneLayout, zoneLayoutStorageKey } from "./useZoneLayout";
 import { useZoneLabelsAndTags } from "./useZoneLabelsAndTags";
 import { useTerminalInitialization } from "./useTerminalInitialization";
+import { upgradeSavedLayout } from "./useSessionPersistence";
 
 const PAGE = "hold-test";
 const NOOP = () => {};
@@ -76,6 +79,7 @@ type ScopeValue = {
   setInitialized: (v: boolean) => void;
   tabs: Tab[];
   createTerminal: (...args: unknown[]) => Promise<string>;
+  createPlanTab: () => string;
 };
 type Api = {
   zone: ScopeValue["zone"];
@@ -102,7 +106,7 @@ function Page({ value, pageId = PAGE }: { value: ScopeValue; pageId?: string }) 
     terminalRefs: REFS,
     reconnectToExistingSessions: reconnect,
     createTerminal: value.createTerminal,
-    createPlanTab: value.createTerminal,
+    createPlanTab: value.createPlanTab,
     adoptWorkerTab: NOOP,
     setInitialized: value.setInitialized,
     updateTab: NOOP,
@@ -135,22 +139,28 @@ const Scope = memo(function Scope({
     zone.layoutSwitch,
     tabIds,
   );
+  const createPlanTab = useMemo(
+    () => () => {
+      const id = `tab${nextTab++}`;
+      setTabs((p) => [...p, { id, isAlive: true }]);
+      return id;
+    },
+    [],
+  );
   const createTerminal = useMemo(
     () =>
       async (...args: unknown[]) => {
         spawnSources.push(args[3]);
-        const id = `tab${nextTab++}`;
-        setTabs((p) => [...p, { id, isAlive: true }]);
-        return id;
+        return createPlanTab();
       },
-    [],
+    [createPlanTab],
   );
   useEffect(() => {
     api.current = { zone, tabs, setTabs, createTerminal };
   });
   const value = useMemo(
-    () => ({ zone, labels, setInitialized, tabs, createTerminal }),
-    [zone, labels, tabs, createTerminal],
+    () => ({ zone, labels, setInitialized, tabs, createTerminal, createPlanTab }),
+    [zone, labels, tabs, createTerminal, createPlanTab],
   );
   useEffect(() => {
     register(value);
@@ -476,5 +486,83 @@ describe("restore runs and the trim hold", () => {
 
     finishSecondRead();
     await until("the trim the hold deferred", () => api.current?.zone.layoutId !== "six-pack");
+  }, 30_000);
+});
+
+describe("a restore over a layout saved before it named providers", () => {
+  /**
+   * The upgrade boot: the stored layout has `isClaudeSession` and no
+   * `sessionProvider`. Every session tab comes back from its record, the
+   * auto-resume record (and only that one) has its resume typed, under its own
+   * provider, and the plan tab — which only the layout holds — comes back too.
+   */
+  it("brings back every tab and types only the auto-resume record's resume", async () => {
+    resetCliProfiles();
+    const old = {
+      layoutId: "six-pack",
+      savedAt: Date.now(),
+      focusedZone: 0,
+      sessions: [
+        {
+          title: "rec0",
+          zoneIndex: 0,
+          savedAt: 1,
+          isClaudeSession: true,
+          claudeSessionId: record(1, 0).claudeSessionId,
+        },
+        { title: "plan", zoneIndex: 3, savedAt: 1, type: "plan" as const, planFilePath: "/p.md" },
+      ],
+    };
+    vi.spyOn(PERSISTENCE, "hasSavedLayout").mockReturnValue(true);
+    vi.spyOn(PERSISTENCE, "getSavedLayout").mockReturnValue(upgradeSavedLayout(old) as never);
+    const confirmed = { state: "open", origin: "authoritative", confirmedAt: 1 };
+    const configDir = "/home/u/.claude-x";
+    const resumes: unknown[] = [];
+    let drained = false;
+    fake.invoke = async (cmd, args) => {
+      await settle(5);
+      switch (cmd) {
+        case "terminal_cli_profiles":
+          return servedProfiles;
+        case "claude_default_config_home":
+          return "/home/u/.claude";
+        case "terminal_claude_session_list_live":
+          return { success: true, data: { sessions: [] } };
+        case "terminal_session_list_open":
+          return {
+            success: true,
+            data: {
+              sessions: [
+                { ...record(1, 0), ...confirmed, configDir, provider: "claude" },
+                { ...record(2, 1), ...confirmed, provider: "codex" },
+              ],
+              deferredByDrain: null,
+            },
+          };
+        case "build_ai_resume_command":
+          resumes.push(args);
+          // Refused after it was asked for: nothing needs a real pane.
+          return { success: false, message: "test" };
+        case "terminal_cleanup_scrollback":
+          drained = true;
+          return { success: true };
+        default:
+          return { success: true, data: { settled: true, held: [] } };
+      }
+    };
+    saveLayout("auto");
+    mount();
+    await until("the drain", () => drained);
+    await until("the resume", () => resumes.length > 0);
+    await settle(100);
+
+    expect(api.current?.tabs).toHaveLength(3);
+    expect(Object.keys(api.current?.zone.assignments ?? {}).map(Number)).toEqual([0, 1, 3]);
+    expect(resumes).toHaveLength(1);
+    expect(resumes[0]).toMatchObject({
+      sessionId: record(1, 0).claudeSessionId,
+      provider: "claude",
+      configDir,
+    });
   }, 30_000);
 });

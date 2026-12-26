@@ -96,12 +96,14 @@ describe("useTabSessionIdCapture — capture success durably persists the id", (
     expect(updateTab).toHaveBeenCalledWith("tab-1", {
       claudeSessionId: "session-CAPTURED",
       claudeConfigDir: "C:/claude/.claude-hotmail",
+      sessionProvider: "claude",
     });
     // …and — the actual fix — the durable store is written.
     expect(rememberSessionId).toHaveBeenCalledWith(
       "tab-1",
       "session-CAPTURED",
       "C:/claude/.claude-hotmail",
+      "claude",
     );
   });
 

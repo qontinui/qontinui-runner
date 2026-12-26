@@ -75,7 +75,7 @@ describe("buildTabRows", () => {
       {
         source: "tab",
         sessionId: "t-shell",
-        provider: "claude",
+        provider: "unknown",
         accountLabel: "default",
         configDir: "",
         projectPath: "/work/qontinui-web",
@@ -99,6 +99,18 @@ describe("buildTabRows", () => {
         _transcript: null,
       },
     ]);
+  });
+
+  it("labels a row with the tab's own provider, and never assumes Claude for a tab without one", () => {
+    const rows = buildTabRows({
+      tabs: [
+        tab({ id: "t-codex", sessionProvider: "codex" }),
+        tab({ id: "t-claude", sessionProvider: "claude" }),
+        tab({ id: "t-none", claudeSessionId: "s-1" }),
+      ],
+      representedTabIds: new Set(),
+    });
+    expect(rows.map((r) => r.provider)).toEqual(["codex", "claude", "unknown"]);
   });
 
   it("names a row through the titlebar resolver: registry name, then spawn name, never the cwd", () => {

@@ -463,6 +463,8 @@ fn start_read_back(
             let payload = SessionBoundPayload {
                 terminal_id: terminal_id.clone(),
                 session_id: session_id.to_string(),
+                // The capture records the session under its adapter's provider.
+                provider: provider.to_string(),
                 config_dir: config_dir.to_string(),
                 origin: ORIGIN_AUTHORITATIVE.to_string(),
                 confirmed: true,
@@ -634,12 +636,18 @@ async fn post_session_open(
             // the payload's fields wholesale: an empty one would blank the
             // account the tab already knew and persist the blank to
             // `lastKnownSessionIds`. Mirroring the record keeps the store and
-            // the tab telling the same story.
-            let recorded_config_dir = store
-                .get(&req.session_id)
-                .and_then(|r| r.config_dir)
-                .unwrap_or_default();
-            emit_session_bound_for_open(&state.app_handle, &req, &provider, &recorded_config_dir);
+            // the tab telling the same story. The provider is the record's for
+            // the same reason.
+            if let Some(rec) = store.get(&req.session_id) {
+                emit_session_bound_for_open(&state.app_handle, &req.terminal_id, &rec);
+            } else {
+                warn!(
+                    terminal_id = %req.terminal_id,
+                    session_id = %req.session_id,
+                    "control/session-open: the session has no record after the open \
+                     (tab stamp skipped)"
+                );
+            }
             confirm_coord_harness_session_id(&state, &req);
             spawn_phantom_turn_watch(&state.app_handle, &store, &req, &provider);
             Ok(Json(ApiResponse::success(())))
@@ -792,51 +800,60 @@ fn confirm_coord_harness_session_id(state: &ApiState, req: &SessionOpenRequest) 
 /// [`SESSION_BOUND_EVENT`] was the reconcile poll in `main.rs`, so the strongest
 /// evidence in the system was the one grade that never reached the tab.
 ///
-/// `origin` is [`ORIGIN_AUTHORITATIVE`] and `confirmed` is `true` because that
-/// is precisely what `record_session_open_into` just wrote — the payload
-/// mirrors the record rather than asserting anything of its own.
+/// Fire-and-forget; the payload is [`session_open_bound_payload`].
+fn emit_session_bound_for_open(
+    app_handle: &tauri::AppHandle,
+    terminal_id: &str,
+    rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+) {
+    use crate::session::reconcile::SESSION_BOUND_EVENT;
+    use tauri::Emitter;
+
+    let payload = session_open_bound_payload(terminal_id, rec);
+    if let Err(e) = app_handle.emit(SESSION_BOUND_EVENT, payload) {
+        warn!(
+            terminal_id = %terminal_id,
+            session_id = %rec.claude_session_id,
+            provider = %rec.provider,
+            error = %e,
+            "control/session-open: session-bound emit failed \
+             (tab stamp skipped; registry already durable)"
+        );
+    }
+}
+
+/// The `session-bound` payload for the session a provider's hook reported open
+/// on `terminal_id`, from the record that open left. Pure.
 ///
-/// `recorded_config_dir` is the account the STORE now holds, not the one the
-/// request carried: the hook may omit `config_dir`, and the record keeps a
-/// previously-known account over that omission.
+/// `origin` is [`ORIGIN_AUTHORITATIVE`] and `confirmed` is `true` because that
+/// is precisely what `record_session_open_into` just wrote. The provider and
+/// the account are the STORE's, not the request's: the hook may omit
+/// `config_dir`, and the record keeps a previously-known account over that
+/// omission.
 ///
 /// `provider_reported: true` is the field that actually licenses a correction,
 /// and it is set ONLY here. Grade alone would be the wrong gate: reconcile's
 /// rung-2 bind is `authoritative` too, but its id is lifted from the typed
 /// `--session-id` — the runner's own prediction — so honouring it as a
 /// correction would overwrite a true id with the guess.
-fn emit_session_bound_for_open(
-    app_handle: &tauri::AppHandle,
-    req: &SessionOpenRequest,
-    provider: &str,
-    recorded_config_dir: &str,
-) {
-    use crate::session::reconcile::{SessionBoundPayload, SESSION_BOUND_EVENT};
+fn session_open_bound_payload(
+    terminal_id: &str,
+    rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+) -> crate::session::reconcile::SessionBoundPayload {
     use crate::session::session_lifecycle_store::ORIGIN_AUTHORITATIVE;
-    use tauri::Emitter;
 
-    let payload = SessionBoundPayload {
-        terminal_id: req.terminal_id.clone(),
-        session_id: req.session_id.clone(),
-        // Empty string is the wire contract's "unknown", never a path. This is
-        // the account as RECORDED — see the caller for why not `req`.
-        config_dir: recorded_config_dir.to_string(),
+    crate::session::reconcile::SessionBoundPayload {
+        terminal_id: terminal_id.to_string(),
+        session_id: rec.claude_session_id.clone(),
+        provider: rec.provider.clone(),
+        // Empty string is the wire contract's "unknown", never a path.
+        config_dir: rec.config_dir.clone().unwrap_or_default(),
         origin: ORIGIN_AUTHORITATIVE.to_string(),
         confirmed: true,
         // The provider reported this id about ITSELF. This is the one bind in
         // the runner allowed to correct a tab that already holds a (predicted)
         // id — see `applySessionBound`.
         provider_reported: true,
-    };
-    if let Err(e) = app_handle.emit(SESSION_BOUND_EVENT, payload) {
-        warn!(
-            terminal_id = %req.terminal_id,
-            session_id = %req.session_id,
-            provider = %provider,
-            error = %e,
-            "control/session-open: session-bound emit failed \
-             (tab stamp skipped; registry already durable)"
-        );
     }
 }
 
@@ -2823,6 +2840,44 @@ mod tests {
         );
         assert_eq!(resolve(None, None), None);
         assert_eq!(resolve(Some(""), Some(" ")), None);
+    }
+
+    /// The tab stamp a session-open emits carries the provider the open just
+    /// RECORDED: a Codex hook's tab is Codex's, and a post naming no provider
+    /// stamps the stored record's. A constant provider in the payload fails
+    /// here.
+    #[test]
+    fn a_session_opens_tab_stamp_carries_the_recorded_provider() {
+        use crate::session::session_lifecycle_store::SessionLifecycleStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SessionLifecycleStore::open(&dir.path().join("terminal-sessions.json")).unwrap();
+        let stamp = |terminal: &str, sid: &str, provider: Option<&str>| {
+            let req = SessionOpenRequest {
+                provider: provider.map(str::to_string),
+                config_dir: Some(format!("/home/u/.{sid}")),
+                ..session_open_req(terminal, sid)
+            };
+            let stored = store.get(sid).map(|r| r.provider);
+            let provider = session_open_provider(&req, stored).unwrap();
+            record_session_open_into(&store, &req, &provider, None);
+            session_open_bound_payload(terminal, &store.get(sid).unwrap())
+        };
+        let codex = stamp("term-1", "sid-codex", Some("codex"));
+        assert_eq!(codex.provider, "codex");
+        assert_eq!(codex.terminal_id, "term-1");
+        assert_eq!(codex.session_id, "sid-codex");
+        assert_eq!(codex.config_dir, "/home/u/.sid-codex");
+        assert!(codex.provider_reported);
+        assert_eq!(
+            serde_json::to_value(&codex).unwrap()["provider"],
+            serde_json::json!("codex")
+        );
+        assert_eq!(stamp("term-1", "sid-codex", None).provider, "codex");
+        assert_eq!(
+            stamp("term-2", "sid-claude", Some("claude")).provider,
+            "claude"
+        );
     }
 
     /// The phantom-turn watch reads JSONL transcripts under a config dir:

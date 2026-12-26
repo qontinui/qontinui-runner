@@ -896,8 +896,15 @@ use video_recorder::VideoRecordingService;
 /// (flipping the durability marker from "ephemeral" to durable) without waiting
 /// for a restart. Fire-and-forget: an emit failure is logged and never affects
 /// the registry writes, which happened before the pass returned.
-fn emit_session_bound(handle: &tauri::AppHandle, actions: &[session::reconcile::ReconcileAction]) {
-    emit_session_bound_payloads(handle, session::reconcile::session_bound_payloads(actions));
+fn emit_session_bound(
+    handle: &tauri::AppHandle,
+    store: &session::session_lifecycle_store::SessionLifecycleStore,
+    actions: &[session::reconcile::ReconcileAction],
+) {
+    emit_session_bound_payloads(
+        handle,
+        session::reconcile::session_bound_payloads(store, actions),
+    );
 }
 
 /// Emit already-built `session-bound` payloads (the binds', the config-dir
@@ -5944,7 +5951,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                 "periodic",
                             )
                             .await;
-                            emit_session_bound(&poll_app_handle, &actions);
+                            emit_session_bound(&poll_app_handle, &poll_lifecycle_store, &actions);
                             actions
                         } else {
                             Vec::new()
@@ -6005,7 +6012,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             move || titles_tm.rebind_live_terminal_ids(),
                         )
                         .await;
-                        emit_session_bound(&poll_app_handle, &titles_outcome.rebinds);
+                        emit_session_bound(
+                            &poll_app_handle,
+                            &poll_lifecycle_store,
+                            &titles_outcome.rebinds,
+                        );
 
                         // Identity repair (plan 2026-11-16-boot-reconcile-
                         // reverts-…, D2): write each open record's config_dir
@@ -6148,7 +6159,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         &anchor_argv,
                         &live,
                     );
-                    emit_session_bound(&reconcile_app_handle, &actions);
+                    emit_session_bound(
+                        &reconcile_app_handle,
+                        &reconcile_lifecycle_store,
+                        &actions,
+                    );
                     emit_session_bound_payloads(
                         &reconcile_app_handle,
                         session::reconcile::identity_repair::repair_bound_payloads(&repairs),
