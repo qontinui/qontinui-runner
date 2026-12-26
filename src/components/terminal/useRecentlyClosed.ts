@@ -10,6 +10,7 @@
 
 import { useCallback, useMemo } from "react";
 
+import { loadCliProfiles } from "./providerAdapter";
 import {
   lastReopenable,
   reopenClosedSession,
@@ -75,6 +76,7 @@ export function useRecentlyClosed<R extends ReopenRow>({
 
   const reopenLastClosed = useCallback(async () => {
     if (!known) return null;
+    await loadCliProfiles();
     const next = lastReopenable(known.recentlyClosed, rows, known);
     return next ? run(next.entry) : null;
   }, [known, rows, run]);

@@ -231,9 +231,9 @@ export function SessionCloseDialog({
         ) : (
           <Fragment key="confirm">
             <p className="px-3 pt-2 text-[11px] text-[#a9b1d6]">
-              Closing ends each session&apos;s live conversation. Its CLI is sent its exit command
-              at an empty prompt; one with no known exit command stays open. Nothing is killed. The
-              transcript stays, and can be resumed where the CLI supports it.
+              Closing removes the tab of each session that has exited. One that is still running is
+              refused for now and stays open: nothing is typed or killed, and only Force close ends
+              it. The transcript stays, and can be resumed where the CLI supports it.
             </p>
             <TargetList
               targets={targets}

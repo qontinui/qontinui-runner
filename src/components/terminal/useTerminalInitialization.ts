@@ -822,8 +822,8 @@ export function replacesDeadPane(action: RestoreAction): boolean {
  *
  * A non-Claude provider is rendered there too (review N7): the backend
  * applies the gateway's provider refusal and validates/quotes the session id.
- * `provider` is required: a caller resuming a row saved before rows carried one
- * passes `LEGACY_SESSION_PROVIDER`.
+ * `provider` is required: a caller resuming a row saved without one settles it
+ * with `resolveSavedProvider`.
  */
 export async function buildResumeCmd(
   sessionId: string,
@@ -887,7 +887,7 @@ export async function runVerifiedResume(params: {
   configDir?: string;
   /**
    * Provider owning the session — selects the adapter resume + handshake. A
-   * row saved before rows carried one passes `LEGACY_SESSION_PROVIDER`.
+   * row saved without one is settled first (`resolveSavedProvider`).
    */
   provider: string;
   /** Gate identity of a resumed continuation — re-injected into the resume. */
@@ -2506,7 +2506,8 @@ export function useTerminalInitialization({
           // The explicit path, for the registry record only (a Retry's too).
           const recordDir = account.kind === "resolved" ? account.recordDir : undefined;
           const restoreAction = classifyRestoreAction(rec, defaultHome);
-          // A record written before the field existed is the legacy provider's.
+          // `rec` IS the runner's record, and the runner serves a provider on every
+          // one, so there is nothing further to look up when it is missing.
           const provider = rec.provider ?? LEGACY_SESSION_PROVIDER;
 
           // a) A live reconnected PTY is already running this session (React

@@ -80,12 +80,8 @@ export function RecentlyClosedSection({ view, onReopen }: RecentlyClosedSectionP
                   </span>
                   <button
                     {...sessionOrgControlAttrs("recentlyClosedResume", entry.sessionKey)}
-                    disabled={entry.resumeCmd === null || r === "pending"}
-                    title={
-                      entry.resumeCmd === null
-                        ? "Closed with no resume command"
-                        : "Resume it in a new tab, back in its group"
-                    }
+                    disabled={r === "pending"}
+                    title="Resume it in a new tab, back in its group"
                     onClick={() => {
                       setResults((prev) => ({ ...prev, [entry.sessionKey]: "pending" }));
                       void onReopen(entry).then((res) =>

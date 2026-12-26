@@ -80,7 +80,7 @@ import { useZoneLayout } from "../useZoneLayout";
 import { mayRestoreIntoZone } from "../pendingCloseReducer";
 import { type TerminalInstanceHandle } from "../TerminalInstance";
 import { TerminalBridgeProxies } from "../TerminalBridgeProxies";
-import { zoneSessionProvider, type ZoneSessionInfo } from "../zoneProfileStorage";
+import type { ZoneSessionInfo } from "../zoneProfileStorage";
 import { fetchLiveClaudeSessionIds } from "../liveClaudeSessions";
 import { buildSessionOpenArgs } from "../sessionRecordArgs";
 import { resumeProfileBatch, resumeProfileSession } from "../resumeInNewTab";
@@ -455,7 +455,12 @@ const PageSessionScope = memo(function PageSessionScope({
     // an unreadable registry opens its UNKNOWN form, so a click is no longer
     // taken as intent to fork a conversation the operator could not find.
     void resumeProfileBatch(
-      toResume.map(({ s, tabId }) => ({ s, tabId, claudeSessionId: s.claudeSessionId })),
+      toResume.map(({ s, tabId }) => ({
+        s,
+        tabId,
+        claudeSessionId: s.claudeSessionId,
+        provider: s.provider,
+      })),
       {
         readLiveIds: fetchLiveClaudeSessionIds,
         onSkip: ({ s }, why) =>
@@ -467,7 +472,7 @@ const PageSessionScope = memo(function PageSessionScope({
                   ? "a live Claude process already hosts this id (typing --resume would fork it)"
                   : "live-session registry unreadable — failing closed toward not-respawning"),
           ),
-        resumeOne: ({ s, tabId }) => {
+        resumeOne: ({ s, tabId }, provider) => {
           // The open record for the VERIFIED branch.
           //
           // Built by `buildSessionOpenArgs` rather than by hand, so this writer
@@ -488,7 +493,7 @@ const PageSessionScope = memo(function PageSessionScope({
             tabId,
             claudeSessionId: s.claudeSessionId,
             configDir: s.claudeConfigDir,
-            provider: zoneSessionProvider(s),
+            provider: provider ?? undefined,
             pageId,
             origin: "authoritative",
           });
@@ -509,7 +514,7 @@ const PageSessionScope = memo(function PageSessionScope({
               tabId,
               claudeSessionId: s.claudeSessionId,
               configDir: s.claudeConfigDir,
-              provider: zoneSessionProvider(s),
+              provider,
               recordOpen,
             },
           )

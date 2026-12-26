@@ -15,7 +15,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import { LEGACY_SESSION_PROVIDER, UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
+import { UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
 import type { TerminalTab } from "./useTerminalManager";
 
 /** An AI session pinned to a zone index by a saved profile. */
@@ -25,21 +25,16 @@ export interface ZoneSessionInfo {
   claudeConfigDir?: string;
   /**
    * CLI profile id owning the session. Always written on save; absent only in
-   * a profile saved before the field existed. Read it through
-   * {@link zoneSessionProvider}.
+   * a profile saved before the field existed, whose session may be any CLI's:
+   * `resumeProfileBatch` settles it (`resolveSavedProvider`) before a resume.
    */
   provider?: string;
-}
-
-/** The provider a saved zone session is resumed under. Pure. */
-export function zoneSessionProvider(s: ZoneSessionInfo): string {
-  return s.provider ?? LEGACY_SESSION_PROVIDER;
 }
 
 /**
  * The sessions a profile saves: one per zone whose tab carries a session id. A
  * tab nothing named a provider for is saved as `unknown` rather than without
- * one, so it can never be read back as a pre-provider (legacy) session. Pure.
+ * one, so it can never be read back as a session saved before the field. Pure.
  */
 export function captureZoneSessions(
   assignments: Readonly<Record<number, string>>,

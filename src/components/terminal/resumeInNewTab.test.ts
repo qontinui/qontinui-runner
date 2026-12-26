@@ -77,6 +77,18 @@ const target = {
   provider: "claude",
 };
 
+/** Answer the runner's session records; `null` = the read fails. */
+function serveRecords(
+  records: readonly { claudeSessionId: string; provider: string }[] | null,
+): void {
+  vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    if (cmd !== "terminal_session_list_history") return {};
+    return records === null
+      ? { success: false, message: "store unavailable" }
+      : { success: true, data: { sessions: records } };
+  });
+}
+
 describe("resumeInNewTab", () => {
   it("hands the new tab to onTabCreated, and only a tab that was created", async () => {
     const onTabCreated = vi.fn();
@@ -100,18 +112,38 @@ describe("resumeInNewTab", () => {
     expect(alreadyRunning).not.toHaveBeenCalled();
   });
 
-  it("hands the resume and the fork the target's own provider; a row saved with none is the legacy provider's", async () => {
-    for (const [provider, want] of [
-      ["codex", "codex"],
-      ["unknown", "unknown"],
-      [undefined, LEGACY_SESSION_PROVIDER],
-    ] as const) {
-      const resumed = deps();
-      await resumeInNewTab(resumed.d, { ...target, provider });
-      expect(resumed.verify).toHaveBeenCalledWith(expect.objectContaining({ provider: want }));
-      const verifyFork = vi.fn(async () => "verified" as const);
-      await forkInNewTab(deps({ verifyFork }).d, { ...target, provider }, "fork");
-      expect(verifyFork).toHaveBeenCalledWith(expect.objectContaining({ provider: want }));
+  it("hands the resume and the fork the target's own provider; a row saved with none takes the runner's record's, or the legacy one with no record", async () => {
+    try {
+      for (const [provider, records, want] of [
+        ["codex", null, "codex"],
+        ["unknown", null, "unknown"],
+        [undefined, [{ claudeSessionId: target.claudeSessionId, provider: "codex" }], "codex"],
+        [undefined, [{ claudeSessionId: "other", provider: "codex" }], LEGACY_SESSION_PROVIDER],
+      ] as const) {
+        serveRecords(records);
+        const resumed = deps();
+        await resumeInNewTab(resumed.d, { ...target, provider });
+        expect(resumed.verify).toHaveBeenCalledWith(expect.objectContaining({ provider: want }));
+        const verifyFork = vi.fn(async () => "verified" as const);
+        await forkInNewTab(deps({ verifyFork }).d, { ...target, provider }, "fork");
+        expect(verifyFork).toHaveBeenCalledWith(expect.objectContaining({ provider: want }));
+      }
+    } finally {
+      vi.mocked(invoke).mockImplementation(async () => ({}));
+    }
+  });
+
+  it("opens no tab when a row's provider is missing and the runner's records cannot be read", async () => {
+    serveRecords(null);
+    try {
+      const unread = { ...target, provider: undefined };
+      const want = { kind: "failed", failure: "provider-unknown", tabId: null };
+      const { d, createTerminal } = deps();
+      await expect(resumeInNewTab(d, unread)).resolves.toEqual(want);
+      await expect(forkInNewTab(d, unread, "fork")).resolves.toEqual(want);
+      expect(createTerminal).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(invoke).mockImplementation(async () => ({}));
     }
   });
 
@@ -560,6 +592,12 @@ describe("the default account's explicit path stays out of tabs and profiles", (
  * finding 3): in the seconds after it types `--resume`, before the restored
  * claude writes its registry file, a click would otherwise read the id as free.
  */
+interface BatchItem {
+  claudeSessionId: string;
+  provider?: string;
+}
+const batchItem = (claudeSessionId: string): BatchItem => ({ claudeSessionId, provider: "claude" });
+
 describe("resumeProfileBatch — the zone-profile restore under the in-flight claim", () => {
   beforeEach(() => clearResumesInFlight());
   afterEach(() => vi.useRealTimers());
@@ -567,15 +605,15 @@ describe("resumeProfileBatch — the zone-profile restore under the in-flight cl
   it("a held claim skips that record as in flight; the others type, after ONE registry read", async () => {
     const held = claimResume("held-id")!;
     const readLiveIds = vi.fn(async (): Promise<ReadonlySet<string> | null> => new Set<string>());
-    const resumeOne = vi.fn(async (_item: { claudeSessionId: string }) => {});
+    const resumeOne = vi.fn(async (_item: BatchItem, _provider: string | null) => {});
     const onSkip = vi.fn();
-    await resumeProfileBatch([{ claudeSessionId: "held-id" }, { claudeSessionId: "free-id" }], {
+    await resumeProfileBatch([batchItem("held-id"), batchItem("free-id")], {
       readLiveIds,
       resumeOne,
       onSkip,
     });
-    expect(resumeOne.mock.calls).toEqual([[{ claudeSessionId: "free-id" }]]);
-    expect(onSkip.mock.calls).toEqual([[{ claudeSessionId: "held-id" }, "in-flight"]]);
+    expect(resumeOne.mock.calls).toEqual([[batchItem("free-id"), "claude"]]);
+    expect(onSkip.mock.calls).toEqual([[batchItem("held-id"), "in-flight"]]);
     expect(readLiveIds).toHaveBeenCalledTimes(1);
     held.release();
   });
@@ -584,7 +622,7 @@ describe("resumeProfileBatch — the zone-profile restore under the in-flight cl
     vi.useFakeTimers();
     let finish!: () => void;
     const resumeOne = vi.fn(() => new Promise<void>((r) => (finish = r)));
-    await resumeProfileBatch([{ claudeSessionId: "a" }], {
+    await resumeProfileBatch([batchItem("a")], {
       readLiveIds: async () => new Set<string>(),
       resumeOne,
     });
@@ -601,21 +639,21 @@ describe("resumeProfileBatch — the zone-profile restore under the in-flight cl
   });
 
   it("a live id, and every id under an unreadable registry, is skipped with its claim released at once", async () => {
-    const resumeOne = vi.fn(async (_item: { claudeSessionId: string }) => {});
+    const resumeOne = vi.fn(async (_item: BatchItem, _provider: string | null) => {});
     const onSkip = vi.fn();
-    await resumeProfileBatch([{ claudeSessionId: "live" }, { claudeSessionId: "free" }], {
+    await resumeProfileBatch([batchItem("live"), batchItem("free")], {
       readLiveIds: async () => new Set(["live"]),
       resumeOne,
       onSkip,
     });
-    expect(onSkip.mock.calls).toEqual([[{ claudeSessionId: "live" }, "skip-alive"]]);
-    expect(resumeOne.mock.calls).toEqual([[{ claudeSessionId: "free" }]]);
+    expect(onSkip.mock.calls).toEqual([[batchItem("live"), "skip-alive"]]);
+    expect(resumeOne.mock.calls).toEqual([[batchItem("free"), "claude"]]);
     expect(isResumeInFlight("live")).toBe(false);
 
     clearResumesInFlight();
     onSkip.mockClear();
     resumeOne.mockClear();
-    await resumeProfileBatch([{ claudeSessionId: "x" }, { claudeSessionId: "y" }], {
+    await resumeProfileBatch([batchItem("x"), batchItem("y")], {
       readLiveIds: async () => null,
       resumeOne,
       onSkip,
@@ -624,6 +662,127 @@ describe("resumeProfileBatch — the zone-profile restore under the in-flight cl
     expect(onSkip.mock.calls.map(([, why]) => why)).toEqual(["skip-unknown", "skip-unknown"]);
     expect(isResumeInFlight("x")).toBe(false);
     expect(isResumeInFlight("y")).toBe(false);
+  });
+});
+
+/**
+ * A profile saved before zone sessions named their provider. The build that
+ * wrote it could launch Codex, so the runner's record decides, not the absence.
+ */
+describe("a zone session saved without a provider", () => {
+  beforeEach(() => {
+    clearResumesInFlight();
+    setCliProfiles(servedProfiles as unknown as ServedCliProfile[]);
+  });
+  afterEach(() => {
+    resetCliProfiles();
+    clearResumesInFlight();
+    vi.mocked(invoke).mockImplementation(async () => ({}));
+  });
+
+  /** The profile restore as the page wires it: batch, then one session. */
+  async function restore(items: BatchItem[]) {
+    const updateTab = vi.fn();
+    const verify = vi.fn(async () => "verified" as const);
+    const attempts: unknown[] = [];
+    await resumeProfileBatch(items, {
+      readLiveIds: async () => new Set<string>(),
+      resumeOne: async ({ claudeSessionId }, provider) => {
+        attempts.push(
+          await resumeProfileSession(
+            {
+              terminalRefs: new Map(),
+              updateTab,
+              verify,
+              defaultConfigHome: async () => HOME,
+              notify: vi.fn(),
+              invokeFn: vi.fn(async () => ({})),
+            },
+            {
+              tabId: "tab-9",
+              claudeSessionId,
+              configDir: undefined,
+              provider,
+              recordOpen: {
+                claudeSessionId,
+                configDir: undefined,
+                workingDir: "/r",
+                pageId: "p1",
+                zoneIndex: 0,
+                terminalId: "tab-9",
+              },
+            },
+          ),
+        );
+      },
+    });
+    await vi.waitFor(() => expect(attempts).toHaveLength(items.length));
+    return { attempts, updateTab, verify };
+  }
+
+  it("types nothing when the runner's record says codex", async () => {
+    serveRecords([{ claudeSessionId: "sid", provider: "codex" }]);
+    const { attempts, updateTab, verify } = await restore([{ claudeSessionId: "sid" }]);
+    expect(verify).not.toHaveBeenCalled();
+    expect(attempts).toEqual([{ kind: "failed", failure: "terminal-only", tabId: "tab-9" }]);
+    expect(updateTab.mock.calls).toEqual([["tab-9", { restoreTerminalOnly: true }]]);
+  });
+
+  it("resumes as the legacy provider when the runner has no record of it", async () => {
+    serveRecords([{ claudeSessionId: "someone-else", provider: "codex" }]);
+    const { verify, updateTab } = await restore([{ claudeSessionId: "sid" }]);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: LEGACY_SESSION_PROVIDER }),
+    );
+    expect(updateTab).toHaveBeenCalledWith(
+      "tab-9",
+      expect.objectContaining({ sessionProvider: LEGACY_SESSION_PROVIDER }),
+    );
+  });
+
+  it.each([
+    ["answers failure", async () => ({ success: false, message: "x" })],
+    ["answers a shape it cannot read", async () => ({ success: true, data: {} })],
+    [
+      "rejects",
+      async () => {
+        throw new Error("ipc down");
+      },
+    ],
+  ])(
+    "types nothing, claims no provider and leaves the Retry when the lookup %s",
+    async (_, read) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.mocked(invoke).mockImplementation(read);
+      const { attempts, updateTab, verify } = await restore([{ claudeSessionId: "sid" }]);
+      expect(verify).not.toHaveBeenCalled();
+      expect(attempts).toEqual([{ kind: "failed", failure: "provider-unknown", tabId: "tab-9" }]);
+      expect(updateTab).toHaveBeenLastCalledWith("tab-9", {
+        isReconnecting: false,
+        resumeFailed: true,
+      });
+      for (const [, updates] of updateTab.mock.calls) {
+        expect(updates.sessionProvider).toBeUndefined();
+      }
+      warn.mockRestore();
+    },
+  );
+
+  it("reads the records once for a whole batch, and not at all when every item names its CLI", async () => {
+    serveRecords([]);
+    const reads = () =>
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "terminal_session_list_history")
+        .length;
+    const before = reads();
+    await restore([batchItem("a"), batchItem("b")]);
+    expect(reads()).toBe(before);
+    await restore([{ claudeSessionId: "c" }, { claudeSessionId: "d" }]);
+    expect(reads()).toBe(before + 1);
+    // Shells included: an unconfirmed Codex row has no Claude transcript.
+    expect(invoke).toHaveBeenCalledWith("terminal_session_list_history", {
+      opts: { includeShells: true },
+    });
   });
 });
 
@@ -648,6 +807,11 @@ describe("retryResumeArgs (the SessionFailureBanner Retry)", () => {
       title: "amber-otter",
       terminalId: "tab-1",
     });
+    // The provider settled for the tab is what the open record is written under.
+    expect(
+      retryResumeArgs({ tab, assignments: {}, tabs: [tab], pageId: "p1", provider: "codex" })
+        ?.recordOpen.provider,
+    ).toBe("codex");
   });
 
   it("a tab no resume path set records its own dir, and a tab with no session has no retry", () => {
