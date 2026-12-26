@@ -98,6 +98,7 @@ pub mod permission_accept; // The ONE decision on whether the runner pad answers
 pub mod permission_prompt_capture; // Classify every permission prompt the Notification intake hears into a per-class hourly aggregator (plan 2026-10-14-permission-prompts-are-never-recorded-so-guard-rules-grow-on-anecdote, Phase 2)
 pub mod provider_adapter;
 pub mod reconcile;
+pub mod recorded_provider; // Which CLI a saved session id belongs to, from the registry then the snapshot history (plan 2026-12-25-cli-shaped-manifest-sites-remaining-after-the-profile-manifest, Phase 3)
 pub mod redact;
 pub mod respawn;
 pub mod restore_census; // Pre/post-restart session census — the G6 outcome check behind GET /control/sessions/restore-census

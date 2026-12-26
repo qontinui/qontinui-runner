@@ -1486,8 +1486,9 @@ pub fn diff(
         "{} of {} sessions open before the last shutdown came back. {} did not; {} of those \
          name a worktree that may hold uncommitted work, and {} could not be given a resume \
          line, because the ledger does not name their CLI, their CLI has no verified resume, \
-         or the account directory they ran under is unknown (a resume under the wrong account \
-         directory fails as though the session never existed). {} more were marked finished and {} were \
+         the account directory they ran under is unknown (a resume under the wrong account \
+         directory fails as though the session never existed), their working directory is \
+         unknown, or one of those paths cannot be quoted safely. {} more were marked finished and {} were \
          closed by the operator since; neither is expected back.",
         returned.len(),
         returned.len() + missing.len(),
@@ -1940,6 +1941,32 @@ mod tests {
         assert!(
             report.note.contains("1 could not be given a resume line")
                 && report.note.contains("the ledger does not name their CLI"),
+            "{}",
+            report.note
+        );
+    }
+
+    /// Account and CLI known, and still no line: the working directory is
+    /// missing, or a path cannot go on a command line.
+    #[test]
+    fn the_note_covers_an_unknown_or_unquotable_path() {
+        let mut no_dir = entry("s1", Some(true), Some("/a/.claude-x"));
+        no_dir.working_dir = None;
+        no_dir.worktree_path = None;
+        let mut unquotable = entry("s2", Some(true), Some("/a/.claude-x"));
+        unquotable.working_dir = Some("/repo/$cash".to_string());
+        let report = diff(
+            Some(&ledger(vec![no_dir, unquotable])),
+            &[],
+            &none(),
+            ledger(Vec::new()),
+            true,
+        );
+        assert!(report.missing.iter().all(|m| m.resume_command.is_none()));
+        assert!(
+            report.note.contains("2 could not be given a resume line")
+                && report.note.contains("their working directory is unknown")
+                && report.note.contains("cannot be quoted safely"),
             "{}",
             report.note
         );

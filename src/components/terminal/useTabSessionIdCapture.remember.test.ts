@@ -87,7 +87,8 @@ describe("useTabSessionIdCapture — capture success durably persists the id", (
     const updateTab = vi.fn();
     const tabs = [tab("tab-1", "D:/repo")];
 
-    const { startCapture } = useTabSessionIdCapture({ updateTab, tabs });
+    const onSessionIdBound = vi.fn();
+    const { startCapture } = useTabSessionIdCapture({ updateTab, tabs, onSessionIdBound });
     startCapture("tab-1", "D:/repo", Date.now(), "C:/claude/.claude-hotmail");
 
     await flush();
@@ -105,6 +106,10 @@ describe("useTabSessionIdCapture — capture success durably persists the id", (
       "C:/claude/.claude-hotmail",
       "claude",
     );
+    // The durable record is written under the provider the tab was stamped with.
+    expect(onSessionIdBound.mock.calls).toEqual([
+      ["tab-1", "session-CAPTURED", "C:/claude/.claude-hotmail", "claude"],
+    ]);
   });
 
   it("does NOT persist when the probe returns null (nothing captured yet)", async () => {

@@ -40,8 +40,10 @@
 //! - **NOT a second restore driver.** The restore path (boot restore,
 //!   `restorable_records`, the `terminal_session_*` commands) MUST NOT read
 //!   this file — it is surfaced only as the manual/assistant fallback when
-//!   auto-restore yields nothing. This module deliberately exposes no
-//!   snapshot-read API; do not add one for restore code.
+//!   auto-restore yields nothing. The readers here are for display
+//!   ([`read_all_snapshot_sessions`]) and for one fact about an id the caller
+//!   ALREADY holds, which CLI it belongs to ([`read_snapshot_providers`]).
+//!   Neither says what to restore; do not add one that does.
 //! - **Derived, not competing.** The registry stays the single mutable
 //!   store; this history is a write-only projection of it (no split-brain).
 //!
@@ -59,7 +61,8 @@
 //! This is a **self-description, not a read API**: the fields exist so a human
 //! (or an assistant) reading a months-old line can tell a recoverable session
 //! from a phantom WITHOUT re-deriving disk state that has since changed. The
-//! module invariant above still holds — restore code must not read this file.
+//! module invariant above still holds — what to restore is never read from
+//! this file.
 //! The probe is optional ([`TranscriptProbe`]); unattached, both fields are
 //! omitted from the JSON entirely (`null` ⇒ "not probed", never "false").
 
@@ -305,8 +308,8 @@ struct Inner {
 /// Append-only JSONL writer for session-layout snapshot history. Cheap to
 /// clone-share via `Arc`; all appends serialize through the internal lock.
 ///
-/// Write-only by design — see the module docs: the restore path must never
-/// read this file.
+/// Write-only by design — see the module docs: what to restore is never read
+/// from this file.
 #[derive(Debug)]
 pub struct SnapshotHistory {
     path: PathBuf,
@@ -855,6 +858,82 @@ fn read_latest_sessions(path: &Path) -> std::io::Result<(Vec<SnapshotSession>, u
         }
     }
     Ok((latest.into_values().collect(), parsed))
+}
+
+/// What [`read_snapshot_providers`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SnapshotProviders {
+    /// Each wanted id the history holds → the provider its newest entry names;
+    /// `None` when that entry names none.
+    pub providers: std::collections::HashMap<String, Option<String>>,
+    /// Every line was parsed. When `false`, an id missing from
+    /// [`Self::providers`] may be on a line that was skipped.
+    pub complete: bool,
+}
+
+/// Which CLI each of `wanted` belongs to, by its newest entry in the history.
+///
+/// Answers ONLY that, for ids the caller already holds from elsewhere. It names
+/// no session the caller did not ask about and carries no layout, state or
+/// restorability, so it cannot be used to decide WHAT to restore — the module
+/// invariant [`read_all_snapshot_sessions`] is bound by too.
+///
+/// Unlike that reader it does not fail open, because a caller types a command
+/// on the answer: a missing file holds no entry, any other read error is
+/// `Err`, and a line that does not parse is reported through
+/// [`SnapshotProviders::complete`].
+pub fn read_snapshot_providers(
+    path: &Path,
+    wanted: &std::collections::HashSet<&str>,
+) -> std::io::Result<SnapshotProviders> {
+    use std::io::BufRead;
+
+    #[derive(Deserialize)]
+    struct Line {
+        ts: i64,
+        sessions: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        claude_session_id: String,
+        provider: Option<String>,
+    }
+
+    let mut out = SnapshotProviders {
+        complete: true,
+        ..Default::default()
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    let mut newest: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut reader = std::io::BufReader::new(file);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            return Ok(out);
+        }
+        if raw.trim_ascii().is_empty() {
+            continue;
+        }
+        let Ok(line) = serde_json::from_slice::<Line>(&raw) else {
+            out.complete = false;
+            continue;
+        };
+        for entry in line.sessions {
+            let id = entry.claude_session_id;
+            if !wanted.contains(id.as_str()) || newest.get(&id).is_some_and(|ts| *ts > line.ts) {
+                continue;
+            }
+            newest.insert(id.clone(), line.ts);
+            let provider = entry.provider.filter(|p| !p.trim().is_empty());
+            out.providers.insert(id, provider);
+        }
+    }
 }
 
 // ── Terminal tree-reset reports (P0 tree-reset observability) ────────────────

@@ -3919,6 +3919,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_session_clear_restore_pending,
             commands::terminal::terminal_claude_session_list_live,
             commands::terminal::terminal_session_list_history,
+            commands::terminal::terminal_session_recorded_providers,
             commands::terminal::session_ledger_report,
             commands::terminal::session_ledger_capture,
             commands::terminal::terminal_session_list_open,

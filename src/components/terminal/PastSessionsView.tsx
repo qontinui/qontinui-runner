@@ -8,6 +8,7 @@ import { UnfinishedSessionsSection } from "./UnfinishedSessionsSection";
 import { useSinceRestart } from "./SinceRestartContext";
 import { finishButtonModel, pastSessionFinishId, type FinishOp } from "./sinceRestart";
 import { useFinishOps } from "./useFinishOps";
+import { cliProfilesLoaded, providerDescriptorFor, resumeCommandText } from "./providerAdapter";
 
 /**
  * Max cards rendered per cohort before a "Show N more" expander. A single crash
@@ -91,17 +92,33 @@ export function closeReasonLabel(reason: string): string {
 }
 
 /**
- * Why a card shows no resume line (`resumeCommand === null`): the account or
- * the working directory is unknown, or — with both known — the session's CLI
- * has no resume-by-id line to print (Codex, or a provider with no profile).
+ * Why a card shows no resume line (`resumeCommand === null`), mirroring Rust
+ * `session_ledger::resume_command_for`: the account or the working directory is
+ * unknown; or the session's CLI has no verified resume by id (Codex, or a
+ * provider with no profile); or, with neither true, one of those two paths
+ * cannot be quoted. Until the CLI profiles load, the last two cannot be told
+ * apart, and the card says so.
  */
 export function noResumeLine(
-  session: Pick<PastSession, "provider" | "resumeAccount" | "resumeDir">,
+  session: Pick<PastSession, "claudeSessionId" | "provider" | "resumeAccount" | "resumeDir">,
 ): { label: string; title: string } {
   if (session.resumeAccount.known && session.resumeDir !== null) {
+    const label = `no resume line for a ${session.provider} session`;
+    const noResumeById = `the runner has no verified command that resumes this ${session.provider} session by its id`;
+    const unsafePath =
+      "its working directory or account directory cannot be put safely on a command line";
+    if (!cliProfilesLoaded()) {
+      return { label, title: `No resume line: either ${noResumeById}, or ${unsafePath}` };
+    }
+    if (
+      providerDescriptorFor(session.provider)?.restoreTier() !== "full" ||
+      resumeCommandText(session.provider, session.claudeSessionId) === null
+    ) {
+      return { label, title: `No resume line: ${noResumeById}` };
+    }
     return {
-      label: `no resume line for a ${session.provider} session`,
-      title: `No resume line: the runner has no command that resumes this ${session.provider} session by its id`,
+      label: "no resume line — its path cannot be quoted safely",
+      title: `No resume line: ${unsafePath}`,
     };
   }
   return {

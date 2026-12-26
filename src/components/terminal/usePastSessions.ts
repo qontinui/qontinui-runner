@@ -176,7 +176,7 @@ function publish(change: Partial<PastSessionsState>): void {
  * because consumers iterate the list during render and a non-array would take
  * the whole panel down, and it records that the read did not succeed.
  */
-export function extractSessions(data: unknown): PastSession[] | null {
+function extractSessions(data: unknown): PastSession[] | null {
   if (Array.isArray(data)) return data as PastSession[];
   if (data && typeof data === "object") {
     const inner = (data as { sessions?: unknown }).sessions;
