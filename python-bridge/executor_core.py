@@ -34,6 +34,23 @@ except ImportError:
     logger.debug("Qontinui library not available")
 
 
+# What the web app stores while "relative" is ticked and no image is chosen yet.
+_NO_IMAGE_CHOSEN = "pending"
+
+_POINT_FIELDS = ("x", "y")
+_RECTANGLE_FIELDS = ("x", "y", "width", "height")
+
+
+def _read_numbers(source: Any, fields: tuple[str, ...]) -> tuple[Any, ...] | None:
+    """Return the values of ``fields``, or None unless every one of them is a number."""
+    if not isinstance(source, dict):
+        return None
+    values = tuple(source.get(field) for field in fields)
+    if any(isinstance(value, bool) or not isinstance(value, int | float) for value in values):
+        return None
+    return values
+
+
 class ExecutorCore:
     """
     Core executor for configuration loading and initialization.
@@ -273,14 +290,20 @@ class ExecutorCore:
 
         This enables actions to reference regions/locations by ID and use their
         configured monitors instead of a global default.
+
+        An entry whose screen position is not known is not registered, so an
+        action that targets it fails as not found instead of acting somewhere else.
         """
+        # One process loads configurations repeatedly, so an entry that is no
+        # longer registered must not keep its previous position.
+        registry.clear_regions()
+        registry.clear_locations()
+
         states = self.config.get("states", [])
         region_count = 0
         location_count = 0
 
         for state in states:
-            state.get("name", "unknown")
-
             # Process regions
             regions = state.get("regions", [])
             for region in regions:
@@ -288,20 +311,29 @@ class ExecutorCore:
                 if not region_id:
                     continue
 
-                x = region.get("x", 0)
-                y = region.get("y", 0)
-                width = region.get("width", 0)
-                height = region.get("height", 0)
-                monitors = region.get("monitors")
                 name = region.get("name", region_id)
+                if self._is_relative_to_image("Region", region_id, name, region):
+                    continue
 
+                rectangle = _read_numbers(region.get("bounds"), _RECTANGLE_FIELDS)
+                if rectangle is None:
+                    rectangle = _read_numbers(region, _RECTANGLE_FIELDS)
+                if rectangle is None:
+                    self.emit_log(
+                        "error",
+                        f"Region '{name}' ({region_id}) has no rectangle - not registered, "
+                        "so actions that target it will fail",
+                    )
+                    continue
+
+                x, y, width, height = rectangle
                 registry.register_region(
                     region_id=region_id,
                     x=x,
                     y=y,
                     width=width,
                     height=height,
-                    monitors=monitors,
+                    monitors=region.get("monitors"),
                     name=name,
                 )
                 region_count += 1
@@ -313,16 +345,25 @@ class ExecutorCore:
                 if not location_id:
                     continue
 
-                x = location.get("x", 0)
-                y = location.get("y", 0)
-                monitors = location.get("monitors")
                 name = location.get("name", location_id)
+                if self._is_relative_to_image("Location", location_id, name, location):
+                    continue
 
+                point = _read_numbers(location, _POINT_FIELDS)
+                if point is None:
+                    self.emit_log(
+                        "error",
+                        f"Location '{name}' ({location_id}) has no coordinates - not registered, "
+                        "so actions that target it will fail",
+                    )
+                    continue
+
+                x, y = point
                 registry.register_location(
                     location_id=location_id,
                     x=x,
                     y=y,
-                    monitors=monitors,
+                    monitors=location.get("monitors"),
                     name=name,
                 )
                 location_count += 1
@@ -331,6 +372,26 @@ class ExecutorCore:
             "debug",
             f"Registered {region_count} regions and {location_count} locations from {len(states)} states",
         )
+
+    def _is_relative_to_image(
+        self, kind: str, entry_id: str, name: str, entry: dict[str, Any]
+    ) -> bool:
+        """Report an entry positioned relative to an image, which has no fixed screen position."""
+        reference_image_id = entry.get("referenceImageId")
+        if not reference_image_id:
+            return False
+        if reference_image_id == _NO_IMAGE_CHOSEN:
+            problem = "is positioned relative to an image, but no image was chosen"
+        else:
+            problem = (
+                f"is positioned relative to image {reference_image_id}, which is not supported"
+            )
+        self.emit_log(
+            "error",
+            f"{kind} '{name}' ({entry_id}) {problem} - not registered, "
+            "so actions that target it will fail",
+        )
+        return True
 
     def _configure_execution_mode(self):
         """Configure execution mode (real/mock/screenshot)."""
