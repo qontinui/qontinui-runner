@@ -2829,11 +2829,6 @@ mod tests {
         assert!(report.partition_covers_total());
     }
 
-    /// Phase 2 of plan `2026-10-03-finished-runner-sessions-close-their-window-without-a-drain`:
-    /// a stdio MCP server child (every fleet session holds a
-    /// `coord-mcp-shim.py`) is session infrastructure, not work, so it must not
-    /// make an idle `claude` read as having live children forever. A shell, a
-    /// nested `claude` or an unreadable image still does.
     /// A nested agent is work from its first second, whichever profiled CLI it
     /// is, both as a direct child and behind a `cmd` wrapper.
     #[test]
@@ -2865,6 +2860,11 @@ mod tests {
         }
     }
 
+    /// Phase 2 of plan `2026-10-03-finished-runner-sessions-close-their-window-without-a-drain`:
+    /// a stdio MCP server child (every fleet session holds a
+    /// `coord-mcp-shim.py`) is session infrastructure, not work, so it must not
+    /// make an idle `claude` read as having live children forever. A shell, a
+    /// nested `claude` or an unreadable image still does.
     #[test]
     fn only_a_boot_time_non_shell_child_is_infrastructure() {
         let parent = Some(1_000);
