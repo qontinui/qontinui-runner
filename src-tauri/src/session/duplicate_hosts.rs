@@ -706,7 +706,7 @@ async fn send_session_finding(
     who: &'static str,
 ) {
     let (base, _source) = qontinui_runner_lib::profiles::coord_base_with_source();
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
     {

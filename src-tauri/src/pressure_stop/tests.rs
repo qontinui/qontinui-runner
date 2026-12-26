@@ -1877,7 +1877,7 @@ mod fake_coord {
             url,
             format!("{base}/coord/devices/11111111-1111-1111-1111-111111111111/resource-stop")
         );
-        let client = reqwest::Client::new();
+        let client = qontinui_runner_lib::outbound_net::client();
 
         let mut em = Emitter::new(QUEUE_CAP);
         em.push(event("e1"));
@@ -1945,7 +1945,7 @@ mod fake_coord {
         let rec = Arc::new(TokMutex::new(Recorder::default()));
         let base = spawn(rec.clone()).await;
         let url = stop_url(&base, "22222222-2222-2222-2222-222222222222");
-        let client = reqwest::Client::new();
+        let client = qontinui_runner_lib::outbound_net::client();
         let sink = secondary_sink();
 
         // The same posting half `flush` (the flusher loop's tick) runs.
@@ -1980,7 +1980,7 @@ mod fake_coord {
         }));
         let base = spawn(rec.clone()).await;
         let url = stop_url(&base, "33333333-3333-3333-3333-333333333333");
-        let client = reqwest::Client::new();
+        let client = qontinui_runner_lib::outbound_net::client();
         let sink = secondary_sink();
 
         assert_eq!(flush_to(&sink, &client, &url).await, 1);
