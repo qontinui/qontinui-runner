@@ -70,11 +70,11 @@
   --color-palette-text-muted: var(--dk-color-text-muted);
   --color-palette-text-primary: var(--dk-color-text-primary);
   --color-palette-text-secondary: var(--dk-color-text-secondary);
-  --breakpoint-2xl: var(--dk-layout-breakpoint-2xl);
-  --breakpoint-lg: var(--dk-layout-breakpoint-lg);
-  --breakpoint-md: var(--dk-layout-breakpoint-md);
-  --breakpoint-sm: var(--dk-layout-breakpoint-sm);
-  --breakpoint-xl: var(--dk-layout-breakpoint-xl);
+  --breakpoint-2xl: 1536px;
+  --breakpoint-lg: 1024px;
+  --breakpoint-md: 768px;
+  --breakpoint-sm: 640px;
+  --breakpoint-xl: 1280px;
   --ease-enter: var(--dk-motion-easing-enter);
   --ease-exit: var(--dk-motion-easing-exit);
   --ease-linear: var(--dk-motion-easing-linear);
