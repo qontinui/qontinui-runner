@@ -2272,9 +2272,8 @@ export function useTerminalCommands(ctx: TerminalCommandsContext): void {
     label: "Copy unfinished sessions + resume commands",
     description:
       "Copy every UNFINISHED session on the runner's roster — the sessions a " +
-      "restart would bring back — with its name and its ready-to-run " +
-      "`cd … && CLAUDE_CONFIG_DIR=… claude --resume <id>` line, grouped by " +
-      "account. Finished sessions are skipped.",
+      "restart would bring back — with its name and its ready-to-run resume " +
+      "line, grouped by account. Finished sessions are skipped.",
     paramSchema: SCHEMA.empty,
     patterns: [/^copy[- ]names$/i, /^copy[- ]sessions$/i, /^session[- ]names$/i],
     handler: async (): Promise<CommandResult<{ count: number }>> => {

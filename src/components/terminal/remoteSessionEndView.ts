@@ -158,9 +158,9 @@ export interface EndResultView {
 function viaSentence(via: string | null): string {
   switch (via) {
     case "graceful":
-      return "Claude exited through /exit and the terminal closed.";
+      return "The session exited on its exit command and the terminal closed.";
     case "no_live_claude":
-      return "No Claude was running there — the bare shell was closed.";
+      return "No AI CLI was found there — the bare shell was closed.";
     case "force":
       return "The terminal was force-closed.";
     default:
@@ -226,8 +226,7 @@ export function describeEndResult(r: RemoteSessionEndResult, wasForce = false): 
         hidesRow: false,
         offerForce: !wasForce,
         label: "still running",
-        headline:
-          "The session is still running — Claude did not exit before the deadline (wedged).",
+        headline: "The session is still running — it did not exit before the deadline (wedged).",
         detail: reason,
         toneClass: "text-[#e0af68]",
       };

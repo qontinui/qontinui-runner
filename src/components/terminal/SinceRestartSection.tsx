@@ -352,8 +352,8 @@ export function SinceRestartSection() {
         id: "resume-selected",
         label: "Resume selected",
         description:
-          "Resume the checked sessions one at a time, each in a new tab with a verified --resume under its account.",
-        // `destructive` — types `claude --resume` into new terminals, starting sessions.
+          "Resume the checked sessions one at a time, each in a new tab with a verified resume under its account.",
+        // `destructive` — types each session's resume command into a new terminal, starting sessions.
         effect: "destructive",
         handler: () => {
           roster?.resumeSelected();

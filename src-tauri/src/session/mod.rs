@@ -2407,7 +2407,7 @@ impl SessionRegistry {
                 session = %persisted_id,
                 pinned = ?pin,
                 "session: resumed row NOT re-keyed to the spawn pin — no harness evidence \
-                 confirms the pane runs it (a typed `claude --resume` keeps its own id); \
+                 confirms the pane runs it (a typed resume keeps its own id); \
                  the hook / provider registry / rung 2 re-key it once the harness runs"
             ),
         }

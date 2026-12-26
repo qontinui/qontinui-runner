@@ -85,7 +85,7 @@ import { fetchLiveClaudeHolders, type LiveClaudeSession } from "./liveClaudeSess
 import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
 import type { ResumeTarget } from "./resumeInNewTab";
 import type { ResumeSessionOptions } from "./useShellIntegration";
-import { TRANSCRIPT_SCAN_PROVIDER } from "./providerAdapter";
+import { loadCliProfiles, resumeCommandText, TRANSCRIPT_SCAN_PROVIDER } from "./providerAdapter";
 import { useRecentlyClosed, type UseRecentlyClosedResult } from "./useRecentlyClosed";
 
 export type { SessionGroupBy } from "./sessionGrouping";
@@ -1390,7 +1390,9 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
         resumeCmd: isInjectedSession(session)
           ? null
           : (live?.resumeCommand ??
-            (session.source === "transcript" ? `claude --resume ${session.sessionId}` : null)),
+            (session.source === "transcript"
+              ? resumeCommandText(session.provider, session.sessionId)
+              : null)),
         // The last message can also be the person's, which says less about it.
         lastMessage:
           (session.lastMessageType === "assistant" && session.lastMessagePreview) || null,
@@ -1415,14 +1417,22 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     [onCloseSessionTab, applyOrg],
   );
 
+  // Both closes record each session's resume command, which comes from its
+  // CLI's served profile: load the profiles first (a no-op once they are), or
+  // a close right after boot would record the session as not resumable.
   const closeSessions = useCallback(
-    (rows: readonly UnifiedSession[]) =>
-      closeSessionsGracefully(rows.map(closeItemOf), closeEffects),
+    async (rows: readonly UnifiedSession[]) => {
+      await loadCliProfiles();
+      return closeSessionsGracefully(rows.map(closeItemOf), closeEffects);
+    },
     [closeItemOf, closeEffects],
   );
 
   const forceCloseSessions = useCallback(
-    (rows: readonly UnifiedSession[]) => forceCloseItems(rows.map(closeItemOf), closeEffects),
+    async (rows: readonly UnifiedSession[]) => {
+      await loadCliProfiles();
+      return forceCloseItems(rows.map(closeItemOf), closeEffects);
+    },
     [closeItemOf, closeEffects],
   );
 

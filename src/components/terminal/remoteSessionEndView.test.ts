@@ -115,6 +115,16 @@ describe("describeEndResult — an unknown is never rendered as ended", () => {
     expect(describeEndResult(res({})).hidesRow).toBe(true);
   });
 
+  it("names no CLI and no exit spelling — a remote session may run any CLI", () => {
+    const copy = [
+      describeEndResult(res({ via: "graceful" })).headline,
+      describeEndResult(res({ via: "no_live_claude" })).headline,
+      describeEndResult(res({ outcome: "still_running", via: null })).headline,
+    ];
+    expect(copy[0]).toContain("exit command");
+    for (const line of copy) expect(line).not.toMatch(/\/exit|\bclaude\b/i);
+  });
+
   it("`refused` shows the reason and offers Force end", () => {
     const v = describeEndResult(
       res({ outcome: "refused", via: null, reason: "Refused: unsent draft in prompt" }),

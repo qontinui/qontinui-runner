@@ -333,3 +333,18 @@ export function providerDescriptorFor(
 export function providerLabel(provider: string): string {
   return providerDescriptorFor(provider)?.displayName ?? provider;
 }
+
+/**
+ * The resume command of one session as text, from its own CLI's descriptor.
+ * `null` when the provider has no served profile (yet), declares no resume by
+ * id, or `sessionId` is not one that may go on a command line.
+ */
+export function resumeCommandText(provider: string, sessionId: string): string | null {
+  return providerDescriptorFor(provider)?.resumeCommand(sessionId)?.join(" ") ?? null;
+}
+
+/** A Resume button's tooltip: names the command when there is one, else just "Resume". */
+export function resumeTitle(provider: string, sessionId: string): string {
+  const command = resumeCommandText(provider, sessionId);
+  return command === null ? "Resume" : `Resume: ${command}`;
+}

@@ -6,24 +6,24 @@
       "item": "<DiscoveryError as std::fmt::Display>::fmt",
       "pattern": "lit:claude",
       "count": 1,
-      "class": "M",
-      "reason": "operator message naming the CLI whose exit removed the discovery file; profile.display_name"
+      "class": "K",
+      "reason": "names the identity shim's self-provisioned MCP temp config, which the shim makes only for the `claude` it launches and removes when that process exits"
     },
     {
       "file": "src-tauri/src/bin/qontinui_cli.rs",
       "item": "session_archive_backfill",
       "pattern": ".claude/",
       "count": 1,
-      "class": "M",
-      "reason": "backfill help names the default ~/.claude home; profile.transcript"
+      "class": "K",
+      "reason": "the backfill archives Claude Code transcripts only, so the default home it names is Claude Code's"
     },
     {
       "file": "src-tauri/src/bin/qontinui_cli.rs",
       "item": "session_archive_backfill",
       "pattern": "CLAUDE_CONFIG_DIR",
       "count": 1,
-      "class": "M",
-      "reason": "backfill help names the Claude config-dir env var; profile.account_isolation / transcript"
+      "class": "K",
+      "reason": "the backfill archives Claude Code transcripts only, so the variable it tells the operator to set is Claude Code's"
     },
     {
       "file": "src-tauri/src/claude_session/dispatcher.rs",
@@ -498,14 +498,6 @@
       "reason": "pid to runner-pane attribution; names predate the provider seam"
     },
     {
-      "file": "src-tauri/src/session/mod.rs",
-      "item": "SessionRegistry::rekey_resumed_to_pin",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "log text naming the typed resume; profile.resume"
-    },
-    {
       "file": "src-tauri/src/session/npm_claude_fixture.rs",
       "item": "NpmClaudeFixture::finish",
       "pattern": "CLAUDE_CONFIG_DIR",
@@ -530,14 +522,6 @@
       "reason": "test fixture that runs an npm-shaped Claude Code process"
     },
     {
-      "file": "src-tauri/src/session/reconcile.rs",
-      "item": "run_reconcile_with_provider",
-      "pattern": "--session-id",
-      "count": 1,
-      "class": "M",
-      "reason": "binder log names the pin flag it read off the cmdline; profile.identity Pinned{flag}"
-    },
-    {
       "file": "src-tauri/src/session/reconcile/resume_adoption.rs",
       "item": "<module>",
       "pattern": "DEFAULT_PROVIDER",
@@ -558,8 +542,8 @@
       "item": "resolve_target_config_dir_with",
       "pattern": "CLAUDE_CONFIG_DIR",
       "count": 1,
-      "class": "M",
-      "reason": "respawn log names the per-PTY account env var; profile.account_isolation"
+      "class": "K",
+      "reason": "the pinned account comes from the Claude account roster (resolve_spawn_account), whose entries are Claude Code config dirs"
     },
     {
       "file": "src-tauri/src/session/resume_argv.rs",
@@ -722,22 +706,6 @@
       "reason": "test fixture building Claude Code's .claude/ command, skill and agent layout"
     },
     {
-      "file": "src-tauri/src/session/session_ledger.rs",
-      "item": "diff",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "shutdown-diff note explains resume under the wrong account; wording from profile.resume"
-    },
-    {
-      "file": "src-tauri/src/session/session_ledger.rs",
-      "item": "diff",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "shutdown-diff note names the account env var; profile.account_isolation"
-    },
-    {
       "file": "src-tauri/src/session/session_lifecycle_store.rs",
       "item": "<module>",
       "pattern": "DEFAULT_PROVIDER",
@@ -776,14 +744,6 @@
       "count": 1,
       "class": "B",
       "reason": "which name sources mean Claude Code chose the name itself"
-    },
-    {
-      "file": "src-tauri/src/session/session_transcript_tailer.rs",
-      "item": "SessionTranscriptTailer::report_coverage_once",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "coverage report names the claude --resume sniffer; generalises with typed_resume_sniff (Phase 5)"
     },
     {
       "file": "src-tauri/src/session/stop_reason.rs",
@@ -1042,14 +1002,6 @@
       "reason": "holder-pane pid bookkeeping; field name predates the provider seam"
     },
     {
-      "file": "src-tauri/src/terminal/holder_relaunch.rs",
-      "item": "emit_to_webview",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "log text naming the resume relaunch; profile.resume"
-    },
-    {
       "file": "src-tauri/src/terminal/manager.rs",
       "item": "apply_sibling_trust_arm",
       "pattern": "lit:claude",
@@ -1118,8 +1070,8 @@
       "item": "TerminalSession::start_without_identity_shim",
       "pattern": "--session-id",
       "count": 1,
-      "class": "M",
-      "reason": "log text naming the pin flag the argv lacks; profile.identity Pinned{flag}"
+      "class": "K",
+      "reason": "warns only for a pane whose argv is a bare `claude` (pane_loses_shim_pin); the missing flag is the one the shim appends for Claude Code"
     },
     {
       "file": "src-tauri/src/terminal/session_carry/tail_tests.rs",
@@ -1146,60 +1098,12 @@
       "reason": "the ambient Claude Code config home, whose transcripts the Claude reader walks"
     },
     {
-      "file": "src/components/terminal/FleetSessionPicker.tsx",
-      "item": "FleetSessionPicker",
-      "pattern": "/exit",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
-    },
-    {
-      "file": "src/components/terminal/RemoteSessionEndFlow.tsx",
-      "item": "RemoteSessionEndFlow",
-      "pattern": "/exit",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
-    },
-    {
-      "file": "src/components/terminal/RemoteSessionEndFlow.tsx",
-      "item": "RemoteTabEndAction",
-      "pattern": "/exit",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
-    },
-    {
-      "file": "src/components/terminal/SessionCard.tsx",
-      "item": "SessionCardInner",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "resume tooltip text; profile.resume"
-    },
-    {
       "file": "src/components/terminal/SessionCard.tsx",
       "item": "isWorktreePath",
       "pattern": ".claude/",
       "count": 1,
       "class": "K",
       "reason": "recognises Claude Code's own .claude/worktrees/ agent-worktree layout as a worktree path; not session launch/lifecycle"
-    },
-    {
-      "file": "src/components/terminal/SessionCloseDialog.tsx",
-      "item": "SessionCloseDialog",
-      "pattern": "/exit",
-      "count": 2,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
-    },
-    {
-      "file": "src/components/terminal/SinceRestartSection.tsx",
-      "item": "SinceRestartSection",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the by-id resume; profile.resume"
     },
     {
       "file": "src/components/terminal/TerminalPage.tsx",
@@ -1210,44 +1114,20 @@
       "reason": "the page's account roster (claude_config_dirs, /spawn-ai <account>, per-account launch commands) is a roster of Claude accounts; other CLIs launch through the provider launch menu"
     },
     {
-      "file": "src/components/terminal/TranscriptContentPanel.tsx",
-      "item": "TranscriptContentPanel",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "resume-in-terminal text; profile.resume"
-    },
-    {
       "file": "src/components/terminal/commands/useTerminalCommands.ts",
       "item": "SCHEMA",
       "pattern": "lit:claude",
       "count": 1,
-      "class": "M",
-      "reason": "command schema text names the claude program; profile.display_name"
-    },
-    {
-      "file": "src/components/terminal/commands/useTerminalCommands.ts",
-      "item": "useTerminalCommands",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "command description names the resume line; profile.resume"
-    },
-    {
-      "file": "src/components/terminal/commands/useTerminalCommands.ts",
-      "item": "useTerminalCommands",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "help copy naming the Claude resume line; profile.resume / account_isolation"
+      "class": "K",
+      "reason": "argument help of /spawn-ai, which launches Claude Code under an account from the Claude account roster"
     },
     {
       "file": "src/components/terminal/commands/useTerminalCommands.ts",
       "item": "useTerminalCommands",
       "pattern": "lit:claude",
       "count": 1,
-      "class": "M",
-      "reason": "command description names the claude program; profile.display_name"
+      "class": "K",
+      "reason": "description of /spawn-ai, which launches Claude Code under an account from the Claude account roster"
     },
     {
       "file": "src/components/terminal/contexts/TerminalSessionContext.tsx",
@@ -1282,14 +1162,6 @@
       "reason": "the session list and the last-resort id capture read the transcript scan, which reads Claude Code transcripts only; a row open in a tab takes the tab's launch provider instead"
     },
     {
-      "file": "src/components/terminal/remoteSessionEndView.ts",
-      "item": "viaSentence",
-      "pattern": "/exit",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
-    },
-    {
       "file": "src/components/terminal/resumeGate.ts",
       "item": "canForkTarget",
       "pattern": "lit:claude",
@@ -1304,14 +1176,6 @@
       "count": 2,
       "class": "K",
       "reason": "fork is Claude Code's own --fork-session, appended to its --resume line"
-    },
-    {
-      "file": "src/components/terminal/sessionClose.ts",
-      "item": "describeGracefulOutcome",
-      "pattern": "/exit",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
     },
     {
       "file": "src/components/terminal/sessionClose.ts",
@@ -1358,16 +1222,16 @@
       "item": "buildTerminalLaunchMenuActions",
       "pattern": "CLAUDE_CONFIG_DIR",
       "count": 1,
-      "class": "M",
-      "reason": "launch-menu text names the account env var; profile.account_isolation"
+      "class": "K",
+      "reason": "description of create-ai-session, which launches Claude Code under a caller-supplied Claude config dir"
     },
     {
       "file": "src/components/terminal/terminalLaunchMenuActions.ts",
       "item": "buildTerminalLaunchMenuActions",
       "pattern": "lit:claude",
       "count": 1,
-      "class": "M",
-      "reason": "launch-menu action text names claude; menu lists served profiles (Phase 6)"
+      "class": "K",
+      "reason": "description of create-ai-session, which launches Claude Code under a caller-supplied Claude config dir"
     },
     {
       "file": "src/components/terminal/types.ts",
@@ -1392,14 +1256,6 @@
       "count": 1,
       "class": "K",
       "reason": "served field name of the runner's session-info payload (the lifecycle record's bypass_permissions posture); Claude Code's permission-mode word is the wire key, no flag is spelled or matched here"
-    },
-    {
-      "file": "src/components/terminal/useSessionManager.ts",
-      "item": "useSessionManager::closeItemOf",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "resume line shown in the close dialog; profile.resume"
     },
     {
       "file": "src/components/terminal/useSessionStateTracking.ts",

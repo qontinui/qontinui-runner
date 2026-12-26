@@ -51,7 +51,7 @@ describe("what closed it", () => {
     ["runner", "Closed by itself: finished, and nothing was left in it"],
     ["person", "Closed by hand or by a command"],
     ["restart", "The runner was restarted"],
-    ["exited", "Claude Code left by itself"],
+    ["exited", "The session ended by itself"],
   ] as const)("%s", async (closedBy, words) => {
     await show([closed({ closedBy })]);
     expect(page.text()).toContain(words);
