@@ -3,8 +3,13 @@
 //! A zone profile or layout can hold a session id with no provider beside it.
 //! The registry knows it while the row is retained, and the snapshot history
 //! for two weeks after that. This answers that one question for a list of ids,
-//! with no enrichment and no transcript probe, and it never turns a failed read
-//! into "no record": a caller types a CLI's resume on the strength of it.
+//! with no enrichment, and it never turns a failed read into "no record": a
+//! caller types a CLI's resume on the strength of it.
+//!
+//! What could not be read can stay so for good (a registry marked degraded, a
+//! history line that never parses), so for those ids alone the disk is asked
+//! for a Claude Code transcript. One found is evidence of Claude Code; none
+//! found is evidence of nothing.
 //!
 //! It says nothing about which sessions existed, where they sat or whether to
 //! restore them, so the snapshot history stays out of every restore decision
@@ -13,11 +18,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::session::session_lifecycle_store::SessionLifecycleStore;
 use crate::session::snapshot_history::read_snapshot_providers;
+
+/// A saved session whose row does not say which CLI it belongs to.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSession {
+    pub claude_session_id: String,
+    /// Where it is to be resumed — the project its transcript is looked for in.
+    pub working_dir: Option<String>,
+}
 
 /// The recorded provider of one session id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -28,13 +42,16 @@ pub enum RecordedProvider {
     /// Every record was read, and none is for this id.
     NoRecord,
     /// Something that may hold this id's record could not be read, or its
-    /// record names no provider. Never to be taken for [`Self::NoRecord`].
+    /// record names no provider, and no transcript settles it. Never to be
+    /// taken for [`Self::NoRecord`].
     Unreadable,
 }
 
-/// The recorded provider of each of `ids`: the registry's row, else the newest
-/// entry in the snapshot history at `snapshot_path`. The file is read only when
-/// the registry leaves an id open.
+/// The recorded provider of each of `sessions`: the registry's row, else the
+/// newest entry in the snapshot history at `snapshot_path`, else — only for an
+/// id those left [`RecordedProvider::Unreadable`] — Claude Code when its
+/// transcript is on disk. The history is read only when the registry leaves an
+/// id open.
 ///
 /// A registry row written before the runner recorded providers loads as
 /// `"claude"` (`TerminalSessionRecord::provider`'s serde default), which is
@@ -42,13 +59,33 @@ pub enum RecordedProvider {
 pub fn recorded_providers(
     store: &SessionLifecycleStore,
     snapshot_path: &Path,
-    ids: &[String],
+    sessions: &[SavedSession],
+) -> HashMap<String, RecordedProvider> {
+    let mut answers = read_records(store, snapshot_path, sessions);
+    for session in sessions {
+        let id = &session.claude_session_id;
+        if answers.get(id) == Some(&RecordedProvider::Unreadable)
+            && store.probe_transcript_exists(id, session.working_dir.as_deref()) == Some(true)
+        {
+            // Claude Code by name: the probe reads only its transcripts.
+            let provider = qontinui_runner_lib::cli_profile::claude::ID.to_string();
+            answers.insert(id.clone(), RecordedProvider::Recorded { provider });
+        }
+    }
+    answers
+}
+
+/// What the records alone say: the registry, then the snapshot history.
+fn read_records(
+    store: &SessionLifecycleStore,
+    snapshot_path: &Path,
+    sessions: &[SavedSession],
 ) -> HashMap<String, RecordedProvider> {
     let mut answers = HashMap::new();
     let mut open: HashSet<&str> = HashSet::new();
     // Ids whose registry row may exist but could not be read.
     let mut registry_unread: HashSet<&str> = HashSet::new();
-    for id in ids {
+    for id in sessions.iter().map(|s| &s.claude_session_id) {
         match store.get_checked(id) {
             Ok(Some(rec)) => {
                 let answer = if rec.provider.trim().is_empty() {
@@ -103,7 +140,9 @@ pub fn recorded_providers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::snapshot_history::TranscriptProbe;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use tempfile::{tempdir, TempDir};
 
     struct Fixture {
@@ -165,9 +204,52 @@ mod tests {
     }
 
     fn ask(f: &Fixture, id: &str) -> RecordedProvider {
-        recorded_providers(&f.store, &f.history, &[id.to_string()])
+        let saved = SavedSession {
+            claude_session_id: id.to_string(),
+            working_dir: Some("/repo".to_string()),
+        };
+        recorded_providers(&f.store, &f.history, &[saved])
             .remove(id)
             .expect("every id asked is answered")
+    }
+
+    /// A probe that finds a transcript for exactly the ids it holds, and
+    /// records every id it was asked about.
+    #[derive(Debug)]
+    struct Transcripts {
+        on_disk: &'static [&'static str],
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TranscriptProbe for Transcripts {
+        fn transcript_exists(&self, id: &str, working_dir: Option<&str>) -> bool {
+            self.asked.lock().unwrap().push(id.to_string());
+            working_dir == Some("/repo") && self.on_disk.contains(&id)
+        }
+    }
+
+    fn attach(f: &Fixture, on_disk: &'static [&'static str]) -> Arc<Mutex<Vec<String>>> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        f.store.attach_transcript_probe(Arc::new(Transcripts {
+            on_disk,
+            asked: asked.clone(),
+        }));
+        asked
+    }
+
+    /// A registry file that does not load, which marks the store degraded.
+    fn degraded_fixture() -> Fixture {
+        let dir = tempdir().unwrap();
+        let registry = dir.path().join("terminal-sessions.json");
+        std::fs::write(&registry, b"[]").unwrap();
+        let store = SessionLifecycleStore::open(&registry).unwrap();
+        assert!(store.is_load_degraded());
+        let history = dir.path().join("session-snapshots.jsonl");
+        Fixture {
+            dir,
+            store,
+            history,
+        }
     }
 
     fn recorded(provider: &str) -> RecordedProvider {
@@ -243,20 +325,47 @@ mod tests {
     /// history still can say whose it is.
     #[test]
     fn a_degraded_registry_answers_from_the_history_or_not_at_all() {
-        let dir = tempdir().unwrap();
-        let registry = dir.path().join("terminal-sessions.json");
-        std::fs::write(&registry, b"[]").unwrap();
-        let store = SessionLifecycleStore::open(&registry).unwrap();
-        let history = dir.path().join("session-snapshots.jsonl");
-        std::fs::write(&history, snapshot(1, &[("found", Some("codex"))])).unwrap();
-        let f = Fixture {
-            dir,
-            store,
-            history,
-        };
+        let f = degraded_fixture();
+        std::fs::write(&f.history, snapshot(1, &[("found", Some("codex"))])).unwrap();
         assert!(f.dir.path().exists());
         assert_eq!(ask(&f, "found"), recorded("codex"));
         assert_eq!(ask(&f, "gone"), RecordedProvider::Unreadable);
+    }
+
+    #[test]
+    fn past_a_corrupt_line_a_transcript_says_claude_and_its_absence_says_nothing() {
+        let f = fixture(&[]);
+        attach(&f, &["claudes"]);
+        std::fs::write(&f.history, "{ not json\n").unwrap();
+        assert_eq!(ask(&f, "claudes"), recorded("claude"));
+        assert_eq!(ask(&f, "gone"), RecordedProvider::Unreadable);
+    }
+
+    #[test]
+    fn past_a_degraded_registry_a_transcript_says_claude() {
+        let f = degraded_fixture();
+        attach(&f, &["claudes"]);
+        assert_eq!(ask(&f, "claudes"), recorded("claude"));
+        assert_eq!(ask(&f, "gone"), RecordedProvider::Unreadable);
+    }
+
+    /// A stray transcript never outranks a record, and an id the records
+    /// settle, "no record" included, costs no disk probe.
+    #[test]
+    fn a_transcript_is_asked_for_only_when_the_records_could_not_be_read() {
+        let f = fixture(&[("held", "codex")]);
+        let asked = attach(&f, &["held", "past", "absent"]);
+        std::fs::write(&f.history, snapshot(1, &[("past", Some("codex"))])).unwrap();
+        assert_eq!(ask(&f, "held"), recorded("codex"));
+        assert_eq!(ask(&f, "past"), recorded("codex"));
+        assert_eq!(ask(&f, "absent"), RecordedProvider::NoRecord);
+        assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+
+        // Still so beside a line that does not parse.
+        let history = format!("{{ not json\n{}", snapshot(1, &[("past", Some("codex"))]));
+        std::fs::write(&f.history, history).unwrap();
+        assert_eq!(ask(&f, "past"), recorded("codex"));
+        assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
     }
 
     /// A row from a build that recorded no provider predates every CLI but

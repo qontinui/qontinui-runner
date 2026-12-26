@@ -21,16 +21,16 @@ import {
   useRecordedZoneBackstop,
   zoneSyncRestoreComplete,
 } from "./useRecordedZoneBackstop";
-import type { RecordedZoneLedger } from "./sessionRecordArgs";
+import type { OpenRecordTab, RecordedZoneLedger } from "./sessionRecordArgs";
 import type { TerminalWorkMode } from "./terminalWorkMode";
 import type { ZoneAssignments } from "./useZoneLayout";
 
 const tabs = [
-  { id: "a", title: "a", claudeSessionId: "sess-a" },
-  { id: "b", title: "b", claudeSessionId: "sess-b" },
+  { id: "a", title: "a", claudeSessionId: "sess-a", sessionProvider: "claude" },
+  { id: "b", title: "b", claudeSessionId: "sess-b", sessionProvider: "codex" },
 ];
 
-function mount(ledger: RecordedZoneLedger) {
+function mount(ledger: RecordedZoneLedger, hostTabs: OpenRecordTab[] = tabs) {
   harness.reset();
   let props: {
     workMode: TerminalWorkMode;
@@ -45,7 +45,7 @@ function mount(ledger: RecordedZoneLedger) {
     useRecordedZoneBackstop({
       restoreComplete: true,
       ...props,
-      tabs,
+      tabs: hostTabs,
       pageId: "p",
       recordedZones: ledger,
     });
@@ -87,6 +87,26 @@ describe("useRecordedZoneBackstop", () => {
     mount(ledger)({ workMode: "grid", assignments: { 0: "a", 1: "b" } });
     expect(recorded()).toEqual([["sess-b", 1]]);
   });
+
+  it.each([undefined, "unknown"])(
+    "a moved session whose provider is %s is zone-synced, never recorded as a guessed CLI's",
+    (sessionProvider) => {
+      const ledger: RecordedZoneLedger = new Map([
+        ["sess-a", 0],
+        ["sess-b", 3],
+      ]);
+      mount(ledger, [{ ...tabs[0], sessionProvider }, tabs[1]])({
+        workMode: "grid",
+        assignments: { 2: "a", 1: "b" },
+      });
+      expect(synced()).toEqual([["sess-a", 2]]);
+      expect(recorded()).toEqual([["sess-b", 1]]);
+      const [[, reopened]] = invoke.mock.calls.filter(
+        (call) => call[0] === "terminal_session_record_open",
+      );
+      expect(reopened).toMatchObject({ provider: "codex" });
+    },
+  );
 
   it("a re-record never claims a verified resume (review r15 A5)", () => {
     // `verifiedResume` is the verified-resume re-assert's proof that the

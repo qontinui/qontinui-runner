@@ -1726,7 +1726,7 @@ pub struct SeedLifecycleRecord {
     /// `"terminal-only"` for anything that is not `authoritative`/`observed`.
     /// `confirmedAt` alone is therefore NOT enough to reach the drain's
     /// `decideColdResume` call site (`useTerminalInitialization.ts` ~1201):
-    /// `isClaudeSession` is `restoreAction === "auto-resume"`, which needs
+    /// `autoResume` is `restoreAction === "auto-resume"`, which needs
     /// BOTH a confirmation and a strong origin. Expressing only the timestamps
     /// would have moved `restorable` in the restore-health report while
     /// leaving the drain path exactly as unreachable as before.
