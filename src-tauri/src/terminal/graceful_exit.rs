@@ -105,8 +105,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::process_capture::process_tree::{
-    inclusive_subtree_pids, is_countable_ai_cli, is_countable_claude, may_be_js_runtime_claude,
-    ProcessSnapshot, PID_REUSE_SKEW_MS,
+    inclusive_subtree_pids, is_countable_ai_cli, may_be_js_runtime_claude, ProcessSnapshot,
+    PID_REUSE_SKEW_MS,
 };
 use crate::session::claude_activity::{self, LivePid, RecordDepth, RecordReading};
 use crate::terminal::close_authority::CloseAuthority;
@@ -648,7 +648,7 @@ static UNLISTABLE_SESSIONS_LOG: claude_activity::UnlistableLog = claude_activity
 /// its image could BE a JS-runtime Claude Code — `node`, `nodejs`, `bun`, or
 /// an image the snapshot could not read
 /// ([`crate::process_capture::process_tree::may_be_js_runtime_claude`]) — and
-/// no image-proven `claude` is its ancestor in the pane: under a native
+/// no image-proven AI CLI is its ancestor in the pane: under a native
 /// `claude` (an `npx` MCP server, `npm test` from its Bash tool) the pane is
 /// live either way, and any descendant already counts as that `claude`'s
 /// child. Every other undecided pid is judged by its image, so a shell running
@@ -780,11 +780,11 @@ impl RegistryWitness {
 }
 
 /// The pids of `roots`' subtrees that the image does not already prove a
-/// `claude`, and that no image-proven `claude` is an ancestor of — every one
+/// `claude`, and that no image-proven AI CLI is an ancestor of — every one
 /// the registry may name and the verdict can turn on — each with the start
 /// time the snapshot gives it, for the record's identity check.
 ///
-/// A descendant of a native `claude` is left out BEFORE any read: every
+/// A descendant of a native `claude` (or `codex`) is left out BEFORE any read: every
 /// subtree reading judges such a pid by its image
 /// ([`under_native_claude`]), so its record can never change a verdict. A
 /// look rooted at the runner would otherwise read the environment of every
@@ -1206,6 +1206,14 @@ fn status_from_reading(
 /// / [`Self::claude_anchor`] / [`Self::claude_reading`] for a subtree. There is
 /// no image-only subtree read left to call: an npm-installed Claude Code runs
 /// as `node … cli.js`, and only this look's registry witness can see it.
+///
+/// The `claude_*` names predate the CLI profiles: the image arm counts EVERY
+/// AI CLI a profile claims ([`is_countable_ai_cli`]), so a native `codex` is
+/// live to each of these reads. Only the registry arm is Claude Code's own. A
+/// `node` launcher ABOVE a native `codex` (an npm install) is a candidate like
+/// any other `node`: a registry that cannot answer leaves it undecided, so
+/// [`Self::claude_present`] still says live while the reads that need the whole
+/// set say undecided — never absent.
 /// [`probe_claude_under`] is the probe's one-pane form, and a caller judging
 /// several panes or subtrees against one snapshot (the steward roster, the
 /// census, the lifecycle poll) takes one look for all of them.
@@ -1228,12 +1236,13 @@ pub struct PaneLook {
 /// One subtree's live `claude` processes as a [`PaneLook`] reads them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubtreeClaudes {
-    /// Every live `claude` — an image-proven one, or a pid the registry names
+    /// Every live AI CLI — an image-proven one of any profile (`claude`,
+    /// `codex`), or a `claude` the registry names
     /// whatever its image — root first, then breadth-first.
     pub live: Vec<u32>,
     /// Every pid whose image could be a JS-runtime Claude Code that the
     /// registry could not settle, with why: it may be a live `claude` and may
-    /// not. Never a descendant of an image-proven `claude` (that pid is judged
+    /// not. Never a descendant of an image-proven AI CLI (that pid is judged
     /// by its image, see [`RegistryWitness`]). Disjoint from `live`.
     pub undecided: Vec<(u32, String)>,
 }
@@ -1486,7 +1495,8 @@ fn parent_index(snapshot: &ProcessSnapshot) -> std::collections::HashMap<u32, u3
 }
 
 /// The pids of `subtree` (the inclusive subtree of `root`) that descend from
-/// an image-proven `claude` INSIDE what the look read: one inside the
+/// an image-proven AI CLI (a native `claude`, or any other profile's program
+/// such as `codex`) INSIDE what the look read: one inside the
 /// subtree, or one between `root` and the nearest read root at or above it
 /// (then the whole subtree). Such a pid cannot change a verdict: whatever
 /// subtree it sits in is live through that ancestor, and it already counts
@@ -1527,7 +1537,7 @@ fn under_native_claude(
     if reaches_a_read_root
         && between
             .iter()
-            .any(|&ancestor| is_countable_claude(ancestor, snapshot))
+            .any(|&ancestor| is_countable_ai_cli(ancestor, snapshot))
     {
         return subtree.iter().copied().collect();
     }
@@ -1547,7 +1557,7 @@ fn under_native_claude(
 /// into live `claude` (a pid whose image is a `claude`, or one `registry`
 /// names, whatever its image), undecided (the registry cannot settle a pid
 /// whose image could be a JS-runtime Claude Code, and which no image-proven
-/// `claude` is an ancestor of), and neither. Any other undecided pid is judged
+/// AI CLI is an ancestor of), and neither. Any other undecided pid is judged
 /// by its image (see [`RegistryWitness`]).
 ///
 /// `read_roots` are the roots the look read the registry for
@@ -4950,6 +4960,75 @@ mod tests {
         assert!(look.claude_pids(100).is_err());
     }
 
+    /// Every CLI profile's program is live to every subtree read, by image
+    /// alone: the set comes from the profile manifest, so a new profile is
+    /// covered here without an edit. Partner: a program no profile claims reads
+    /// absent.
+    #[test]
+    fn every_profiled_ai_cli_is_live_to_every_subtree_read() {
+        let programs: Vec<&str> = qontinui_runner_lib::cli_profile::all_programs().collect();
+        assert!(
+            programs.contains(&"claude") && programs.contains(&"codex"),
+            "{programs:?}"
+        );
+        for program in programs {
+            let image = format!("{program}.exe");
+            let snap = snapshot(&[(100, 1, "bash", 10), (200, 100, &image, 20)]);
+            let look = PaneLook::from_parts(&[1], snap, RegistryWitness::naming(&[]));
+            assert_eq!(look.claude_pids(100), Ok(vec![200]), "{program}");
+            assert_eq!(look.claude_present(100, 0), Some(true), "{program}");
+            assert_eq!(look.claude_anchor(100), Ok(Some((200, 20))), "{program}");
+        }
+
+        let other = snapshot(&[(100, 1, "bash", 10), (200, 100, "vim", 20)]);
+        let look = PaneLook::from_parts(&[1], other, RegistryWitness::naming(&[]));
+        assert_eq!(look.claude_pids(100), Ok(vec![]));
+        assert_eq!(look.claude_present(100, 0), Some(false));
+    }
+
+    /// A `node` under a live Codex is judged by its image exactly as one under
+    /// a native `claude` is, from the pane's root and from a root BELOW the
+    /// Codex process: it is no registry candidate, so an unreadable registry
+    /// must not leave it undecided.
+    #[test]
+    fn descendants_of_a_codex_are_judged_by_image_from_any_root() {
+        let snap = snapshot(&[
+            (100, 1, "bash", 10),
+            (200, 100, "codex", 20),
+            (201, 200, "node", 21),
+        ]);
+        let candidates: Vec<u32> = registry_candidates(&[1], &snap)
+            .iter()
+            .map(|c| c.pid)
+            .collect();
+        assert!(!candidates.contains(&201), "{candidates:?}");
+        let look = PaneLook::from_parts(&[1], snap, RegistryWitness::unreadable("test"));
+        assert_eq!(look.claude_pids(100), Ok(vec![200]));
+        assert_eq!(look.claude_pids(201), Ok(vec![]));
+        assert_eq!(look.claude_present(201, 0), Some(false));
+    }
+
+    /// An npm-installed Codex is a `node` launcher (200) above the native
+    /// `codex` (201). It is live whatever the registry says; an unreadable
+    /// registry leaves the launcher undecided, so the whole-set reads refuse
+    /// rather than read the pane as empty.
+    #[test]
+    fn a_codex_under_a_node_launcher_is_never_absent() {
+        let snap = snapshot(&[
+            (100, 1, "bash", 10),
+            (200, 100, "node", 20),
+            (201, 200, "codex", 21),
+        ]);
+        let read = PaneLook::from_parts(&[1], snap.clone(), RegistryWitness::naming(&[]));
+        assert_eq!(read.claude_pids(100), Ok(vec![201]));
+        assert_eq!(read.claude_present(100, 0), Some(true));
+
+        let unread = PaneLook::from_parts(&[1], snap, RegistryWitness::unreadable("test"));
+        assert_eq!(unread.claude_present(100, 0), Some(true));
+        assert!(unread.claude_pids(100).is_err());
+        assert_eq!(unread.claude_reading(100).unwrap().live, vec![201]);
+    }
+
     /// Review A2: a runner launched from a Claude Code Bash tool descends from
     /// a native `claude` (pid 7) ABOVE the look's root. That `claude` must
     /// exempt nothing — the panes are not live through it — so an npm
@@ -5037,8 +5116,8 @@ mod tests {
     }
 
     /// No image-only subtree liveness read may come back: outside the two
-    /// modules that own the image witness, `is_countable_claude` is called
-    /// only by the allowlisted whole-table readers below, and the three
+    /// modules that own the image witness, `is_countable_claude` and
+    /// `is_countable_ai_cli` are called only by the allowlisted whole-table readers below, and the three
     /// deleted image-only subtree reads are defined nowhere.
     #[test]
     fn no_image_only_subtree_liveness_read_outside_the_look() {
@@ -5097,16 +5176,18 @@ mod tests {
                         offenders.push(format!("{rel}: defines {deleted}"));
                     }
                 }
-                if src.contains("is_countable_claude(")
-                    && !ALLOWED.iter().any(|(allowed, _)| *allowed == rel)
-                {
-                    offenders.push(format!("{rel}: calls is_countable_claude"));
+                for image_check in ["is_countable_claude(", "is_countable_ai_cli("] {
+                    if src.contains(image_check)
+                        && !ALLOWED.iter().any(|(allowed, _)| *allowed == rel)
+                    {
+                        offenders.push(format!("{rel}: calls {image_check}..)"));
+                    }
                 }
             }
         }
         assert!(
             offenders.is_empty(),
-            "image-only claude reads outside PaneLook (use PaneLook::claude_pids / \
+            "image-only AI-CLI reads outside PaneLook (use PaneLook::claude_pids / \
              claude_present / claude_anchor): {offenders:?}"
         );
     }

@@ -23308,6 +23308,46 @@ mod agent_binding_census_tests {
         assert_eq!((t.alive, t.dead, t.unknown), (0, 0, 1));
     }
 
+    /// A Codex process counts at both probes exactly as a `claude` does: as a
+    /// survivor of the previous runner (`unknown`, never `dead`), and as the
+    /// live CLI of a binding's own terminal (`alive`). Partner: the same table
+    /// with the image a plain shell reads `dead`.
+    #[test]
+    fn a_codex_process_is_a_survivor_and_makes_its_terminal_alive() {
+        use crate::terminal::graceful_exit::PaneLook;
+        let tally = |image: &str| {
+            // 200 outlived the previous runner (100); 301 runs in this boot's
+            // terminal (300).
+            let mut survivor = census_snapshot(&[(1, 100), (100, 200)], &[], &[(200, 500)]);
+            survivor.names.insert(200, image.to_string());
+            let mut terminal = census_snapshot(
+                &[(1, 100), (1, 300), (300, 301)],
+                &[],
+                &[(300, 1_500), (301, 1_600)],
+            );
+            terminal.names.insert(300, "bash".to_string());
+            terminal.names.insert(301, image.to_string());
+            let survived = classify_agent_binding_liveness(
+                &census_with(100, 1000, vec![census_entry(None)]),
+                &PaneLook::image_only(&survivor),
+                &HashMap::new(),
+                2_000_000,
+            );
+            let joined = classify_agent_binding_liveness(
+                &census_with(100, 1000, vec![census_entry(Some("term-live"))]),
+                &PaneLook::image_only(&terminal),
+                &HashMap::from([("term-live".to_string(), 300u32)]),
+                1_000_000,
+            );
+            (
+                (survived.alive, survived.dead, survived.unknown),
+                (joined.alive, joined.dead, joined.unknown),
+            )
+        };
+        assert_eq!(tally("codex"), ((0, 0, 1), (1, 0, 0)));
+        assert_eq!(tally("bash"), ((0, 1, 0), (0, 1, 0)));
+    }
+
     /// A binding that DOES carry a terminal, whose PTY hosts a live claude this
     /// boot, is attributable — and is the only shape that yields `alive`.
     #[test]

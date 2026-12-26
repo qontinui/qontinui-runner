@@ -2473,6 +2473,47 @@ mod tests {
         assert_eq!(report.tracked_open_total, 2);
     }
 
+    /// A Codex-hosted terminal is live: its open record is accounted, never
+    /// tracked-dead, and its process is terminal-hosted. Partner: the same
+    /// terminal with the Codex process gone IS tracked-dead.
+    #[test]
+    fn a_codex_hosted_terminal_is_accounted_not_tracked_dead() {
+        let now_s = chrono::Utc::now().timestamp();
+        let now_ms = now_s * 1000;
+        let mut rec = record("sess-codex", "t-5", now_ms);
+        rec.provider = "codex".to_string();
+        let (store, _dir) = store_with(&[rec]);
+        let terminal_pids: HashMap<String, u32> = [("t-5".to_string(), 5u32)].into_iter().collect();
+        let run = |snap: &ProcessSnapshot| {
+            evaluate(
+                &PaneLook::image_only(snap),
+                1,
+                &store.open_records(),
+                &terminal_pids,
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                now_ms,
+                now_ms,
+                &crate::session::tracking_health::HolderCensus::default(),
+            )
+        };
+
+        let live = run(&snap_with(
+            &[(1, &[5]), (5, &[10])],
+            &[(5, now_s), (10, now_s)],
+            &[(5, "bash"), (10, "codex")],
+        ));
+        assert!(live.is_clean(), "unexpected drift: {live:?}");
+        assert_eq!(live.live_claude_total, 1);
+        assert_eq!(pids(&live.terminal_hosted), vec![10]);
+
+        let gone = run(&snap_with(&[(1, &[5])], &[(5, now_s)], &[(5, "bash")]));
+        assert_eq!(gone.live_claude_total, 0);
+        assert_eq!(gone.tracked_dead.len(), 1, "{gone:?}");
+    }
+
     /// Headless-plane exemption: a claude with no lifecycle record whose PID
     /// (or subtree root) is exempt — an agent-runtime child or an
     /// AI-session/task-run child — must NOT be reported as live-untracked. A
