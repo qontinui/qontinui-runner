@@ -467,6 +467,7 @@ const PageSessionScope = memo(function PageSessionScope({
         tabId,
         claudeSessionId: s.claudeSessionId,
         provider: s.provider,
+        workingDir: tabs.find((t) => t.id === tabId)?.workingDir,
       })),
       {
         readLiveIds: fetchLiveClaudeSessionIds,

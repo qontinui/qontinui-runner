@@ -84,9 +84,9 @@ function serveRecords(
 ): void {
   vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd !== "terminal_session_recorded_providers") return {};
-    const { ids } = args as { ids: string[] };
+    const { sessions } = args as { sessions: { claudeSessionId: string }[] };
     return Object.fromEntries(
-      ids.map((id) => {
+      sessions.map(({ claudeSessionId: id }) => {
         if (records === null) return [id, { state: "unreadable" }];
         const provider = records.find((r) => r.claudeSessionId === id)?.provider;
         return [id, provider ? { state: "recorded", provider } : { state: "no_record" }];
@@ -122,7 +122,6 @@ describe("resumeInNewTab", () => {
     try {
       for (const [provider, records, want] of [
         ["codex", null, "codex"],
-        ["unknown", [], "unknown"],
         ["unknown", [{ claudeSessionId: target.claudeSessionId, provider: "codex" }], "codex"],
         [undefined, [{ claudeSessionId: target.claudeSessionId, provider: "codex" }], "codex"],
         [undefined, [{ claudeSessionId: "other", provider: "codex" }], LEGACY_SESSION_PROVIDER],
@@ -140,12 +139,16 @@ describe("resumeInNewTab", () => {
     }
   });
 
-  it("opens no tab when a row's provider is missing and the runner's records cannot be read", async () => {
-    serveRecords(null);
+  it("opens no tab when the session's CLI cannot be read, or the runner has no record of it", async () => {
     try {
-      for (const provider of [undefined, "unknown"]) {
+      for (const [provider, records, failure] of [
+        [undefined, null, "provider-unknown"],
+        ["unknown", null, "provider-unknown"],
+        ["unknown", [], "provider-unrecorded"],
+      ] as const) {
+        serveRecords(records);
         const unread = { ...target, provider };
-        const want = { kind: "failed", failure: "provider-unknown", tabId: null };
+        const want = { kind: "failed", failure, tabId: null };
         const { d, createTerminal } = deps();
         await expect(resumeInNewTab(d, unread)).resolves.toEqual(want);
         await expect(forkInNewTab(d, unread, "fork")).resolves.toEqual(want);
@@ -480,10 +483,10 @@ describe("the default account's explicit path stays out of tabs and profiles", (
    * no profile for, gets its terminal back and the honest note, and nothing is
    * typed.
    */
-  it("a zone-profile session of a terminal-only or unknown provider is not typed", async () => {
+  it("a zone-profile session of a terminal-only or unprofiled provider is not typed", async () => {
     setCliProfiles(servedProfiles as unknown as ServedCliProfile[]);
     try {
-      for (const provider of ["codex", "unknown"]) {
+      for (const provider of ["codex", "no-such-cli"]) {
         const updateTab = vi.fn();
         const verify = vi.fn(async () => "verified" as const);
         const invokeFn = vi.fn(async () => ({}));
@@ -735,6 +738,7 @@ describe("a zone session saved without a provider", () => {
   async function restore(items: BatchItem[]) {
     const updateTab = vi.fn();
     const verify = vi.fn(async () => "verified" as const);
+    const notify = vi.fn();
     const attempts: unknown[] = [];
     await resumeProfileBatch(items, {
       readLiveIds: async () => new Set<string>(),
@@ -747,7 +751,7 @@ describe("a zone session saved without a provider", () => {
               currentTab: () => ({}),
               verify,
               defaultConfigHome: async () => HOME,
-              notify: vi.fn(),
+              notify,
               invokeFn: vi.fn(async () => ({})),
             },
             {
@@ -769,7 +773,7 @@ describe("a zone session saved without a provider", () => {
       },
     });
     await vi.waitFor(() => expect(attempts).toHaveLength(items.length));
-    return { attempts, updateTab, verify };
+    return { attempts, updateTab, verify, notify };
   }
 
   it("types nothing when the runner's record says codex", async () => {
@@ -839,7 +843,10 @@ describe("a zone session saved without a provider", () => {
     await restore([{ claudeSessionId: "c" }, { claudeSessionId: "d" }]);
     expect(reads()).toBe(before + 1);
     expect(invoke).toHaveBeenCalledWith("terminal_session_recorded_providers", {
-      ids: ["c", "d"],
+      sessions: [
+        { claudeSessionId: "c", workingDir: undefined },
+        { claudeSessionId: "d", workingDir: undefined },
+      ],
     });
   });
 
@@ -861,8 +868,17 @@ describe("a zone session saved without a provider", () => {
     clearResumesInFlight();
     serveRecords([]);
     const unrecorded = await restore(saved);
-    expect(unrecorded.attempts).toMatchObject([{ failure: "terminal-only" }]);
+    expect(unrecorded.attempts).toEqual([
+      { kind: "failed", failure: "provider-unrecorded", tabId: "tab-9" },
+    ]);
     expect(unrecorded.verify).not.toHaveBeenCalled();
+    // Parked in its Retry with the reason said, and still no CLI claimed.
+    expect(unrecorded.updateTab.mock.calls).toMatchObject([
+      ["tab-9", { claudeSessionId: "sid", sessionProvider: undefined, resumeFailed: true }],
+    ]);
+    expect(unrecorded.notify.mock.calls).toEqual([
+      [expect.stringContaining("no record of which CLI")],
+    ]);
   });
 });
 
