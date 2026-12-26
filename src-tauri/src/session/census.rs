@@ -1606,7 +1606,11 @@ mod tests {
     /// the runner above it.
     #[test]
     fn a_claude_nested_under_any_profiled_cli_is_not_runner_hosted() {
-        for program in cli_profile::all_programs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = home(tmp.path(), ".claude");
+        registry_row(&h, 800, SID_A, "");
+        registry_row(&h, 900, SID_B, "");
+        for program in qontinui_runner_lib::cli_profile::all_programs() {
             // 900 (inner claude) → 850 (bash) → 800 (outer CLI,
             // runner-hosted) → 700 (qontinui-runner) → 1
             let tree = |pid: u32| match pid {
@@ -1616,15 +1620,30 @@ mod tests {
                 700 => Some(("qontinui-runner".to_string(), 1)),
                 _ => None,
             };
-            assert_eq!(runner_ancestor(800, &tree), Some(true), "outer {program}");
+            let snap = build_snapshot(
+                std::slice::from_ref(&h),
+                &HashSet::from([800, 900]),
+                Utc::now(),
+                None,
+                &Probes {
+                    read_stat: &tree,
+                    ..no_probes()
+                },
+            )
+            .unwrap();
+            let hosted: Vec<(u32, bool)> = snap
+                .sessions
+                .iter()
+                .map(|row| (row.pid, row.runner_hosted))
+                .collect();
             assert_eq!(
-                runner_ancestor(900, &tree),
-                Some(false),
+                hosted,
+                [(800, true), (900, false)],
                 "a claude started under a {program} session"
             );
         }
         assert!(
-            cli_profile::all_programs().any(|p| p == "codex"),
+            qontinui_runner_lib::cli_profile::all_programs().any(|p| p == "codex"),
             "the loop above must cover Codex"
         );
     }
