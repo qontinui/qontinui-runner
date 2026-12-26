@@ -2755,6 +2755,174 @@ CREATE TABLE coord.ci_baselines (
 
 
 --
+-- Name: ci_declared_limits; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.ci_declared_limits (
+    id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    repo text NOT NULL,
+    workflow_path text NOT NULL,
+    workflow_name text,
+    job_key text NOT NULL,
+    job_display text NOT NULL,
+    step_name text,
+    step_place integer,
+    limit_on text NOT NULL,
+    limit_minutes integer,
+    limit_expr text,
+    source_sha text NOT NULL,
+    effective_at timestamp with time zone NOT NULL,
+    replaced_at timestamp with time zone,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_ci_declared_limits_limit_minutes CHECK ((limit_minutes > 0)),
+    CONSTRAINT ck_ci_declared_limits_limit_on CHECK ((limit_on = ANY (ARRAY['job'::text, 'step'::text, 'none'::text]))),
+    CONSTRAINT ck_ci_declared_limits_one_value_iff_limit CHECK ((num_nonnulls(limit_minutes, limit_expr) =
+CASE
+    WHEN (limit_on = 'none'::text) THEN 0
+    ELSE 1
+END)),
+    CONSTRAINT ck_ci_declared_limits_source_sha CHECK ((source_sha ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT ck_ci_declared_limits_step_name_only_on_step CHECK (((step_name IS NULL) OR (limit_on = 'step'::text))),
+    CONSTRAINT ck_ci_declared_limits_step_place CHECK ((step_place >= 1)),
+    CONSTRAINT ck_ci_declared_limits_step_place_iff_step CHECK (((step_place IS NOT NULL) = (limit_on = 'step'::text)))
+);
+
+
+--
+-- Name: TABLE ci_declared_limits; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.ci_declared_limits IS 'Every time limit a workflow file on a default branch declares, one row per limit and value, with the time it held; a job that declares none has one none row. Written by coord from the workflow files and their history. Never expires.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.id IS 'Surrogate key.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.tenant_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.tenant_id IS 'The repo''s proven owner tenant; a repo with no provable owner gets no row.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.repo; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.repo IS 'Canonical owner/name of the repository that declares the limit.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.workflow_path; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.workflow_path IS 'Repo-relative path of the workflow file.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.workflow_name; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.workflow_name IS 'The workflow''s name: text. NULL means the file declares none.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.job_key; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.job_key IS 'The job''s key under jobs: in the workflow file.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.job_display; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.job_display IS 'The job''s name: text with its expressions unexpanded, or its key when it has none.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.step_name; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.step_name IS 'The step''s name: text. NULL on a job limit or a none row, and on a step that has no name.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.step_place; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.step_place IS 'Place, counted from 1, among the steps of that name in the job that have a limit, because steps can share a name or have none. NULL when the row is not a step limit.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.limit_on; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.limit_on IS 'What the limit is on: job, step, or none for a job that declares no limit on itself or on any step.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.limit_minutes; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.limit_minutes IS 'The declared timeout-minutes. NULL means not known as a number: see limit_expr; also NULL on a none row.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.limit_expr; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.limit_expr IS 'The declared limit when it is written as an expression, verbatim. NULL when it is a number, and on a none row.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.source_sha; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.source_sha IS '40-hex default-branch commit that brought this value in.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.effective_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.effective_at IS 'Committer time of source_sha: since when the limit holds, also on a row filled from history.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.replaced_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.replaced_at IS 'Committer time of the default-branch commit that took this value away. NULL means the value is current.';
+
+
+--
+-- Name: COLUMN ci_declared_limits.first_seen_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_declared_limits.first_seen_at IS 'When coord read the value; decides which runs were created before coord knew of it. Later than effective_at on a row filled from history.';
+
+
+--
+-- Name: ci_declared_limits_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.ci_declared_limits ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.ci_declared_limits_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: ci_dispatch_read_tokens; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -3597,6 +3765,316 @@ CREATE TABLE coord.ci_repo_read_token_requests (
     oidc_expires_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     decided_at timestamp with time zone
+);
+
+
+--
+-- Name: ci_run_endings; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.ci_run_endings (
+    id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    repo text NOT NULL,
+    check_run_id bigint NOT NULL,
+    workflow_run_id bigint NOT NULL,
+    run_attempt integer,
+    workflow_name text,
+    job_name text NOT NULL,
+    head_sha text NOT NULL,
+    head_branch text,
+    conclusion text NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    ended_at timestamp with time zone NOT NULL,
+    read_state text NOT NULL,
+    read_at timestamp with time zone,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    ended_by text,
+    limit_step text,
+    limit_secs integer,
+    limit_basis text,
+    used_secs integer,
+    progress_share double precision,
+    progress_basis text,
+    pace double precision,
+    stopped_item text,
+    price_secs double precision,
+    usual_secs double precision,
+    runner_name text,
+    computer_id uuid,
+    ci_cores_min double precision,
+    ci_cores_basis text,
+    slots_busy integer,
+    slots_total integer,
+    CONSTRAINT ck_ci_run_endings_ci_cores_basis CHECK ((ci_cores_basis = ANY (ARRAY['job_read'::text, 'device_samples'::text]))),
+    CONSTRAINT ck_ci_run_endings_ci_cores_min CHECK (((ci_cores_min > (0)::double precision) AND (ci_cores_min < 'Infinity'::double precision))),
+    CONSTRAINT ck_ci_run_endings_conclusion CHECK ((conclusion = ANY (ARRAY['failure'::text, 'cancelled'::text, 'timed_out'::text]))),
+    CONSTRAINT ck_ci_run_endings_ended_by CHECK ((ended_by = ANY (ARRAY['step_limit'::text, 'job_limit'::text, 'self_stop'::text, 'runner_lost'::text, 'not_a_limit'::text]))),
+    CONSTRAINT ck_ci_run_endings_ended_by_iff_read CHECK (((ended_by IS NOT NULL) = (read_state = 'read'::text))),
+    CONSTRAINT ck_ci_run_endings_head_sha CHECK ((head_sha ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT ck_ci_run_endings_item_secs CHECK (((price_secs >= (0)::double precision) AND (price_secs < 'Infinity'::double precision) AND (usual_secs >= (0)::double precision) AND (usual_secs < 'Infinity'::double precision))),
+    CONSTRAINT ck_ci_run_endings_limit_basis CHECK ((limit_basis = ANY (ARRAY['github_annotation'::text, 'program_report'::text]))),
+    CONSTRAINT ck_ci_run_endings_limit_secs CHECK ((limit_secs > 0)),
+    CONSTRAINT ck_ci_run_endings_pace CHECK (((pace > (0)::double precision) AND (pace < 'Infinity'::double precision))),
+    CONSTRAINT ck_ci_run_endings_progress_basis CHECK ((progress_basis = ANY (ARRAY['usual_time'::text, 'count'::text]))),
+    CONSTRAINT ck_ci_run_endings_progress_share CHECK (((progress_share >= (0)::double precision) AND (progress_share <= (1)::double precision))),
+    CONSTRAINT ck_ci_run_endings_read_at_iff_read CHECK (((read_at IS NOT NULL) = (read_state = 'read'::text))),
+    CONSTRAINT ck_ci_run_endings_read_state CHECK ((read_state = ANY (ARRAY['pending'::text, 'read'::text, 'unreadable'::text]))),
+    CONSTRAINT ck_ci_run_endings_slots CHECK (((slots_busy >= 0) AND (slots_total >= 0))),
+    CONSTRAINT ck_ci_run_endings_times_ordered CHECK ((ended_at >= started_at)),
+    CONSTRAINT ck_ci_run_endings_used_secs CHECK ((used_secs >= 0))
+);
+
+
+--
+-- Name: TABLE ci_run_endings; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.ci_run_endings IS 'One row per completed GitHub Actions check run of at least 60 seconds that ended in failure, cancelled or timed_out: which limit it hit, how far it had got and what it ran on. A missing value is NULL and means not known. Written by coord; kept 400 days by observed_at.';
+
+
+--
+-- Name: COLUMN ci_run_endings.id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.id IS 'Surrogate key; coord retention prunes over this one column.';
+
+
+--
+-- Name: COLUMN ci_run_endings.tenant_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.tenant_id IS 'The repo''s proven owner tenant; a run whose repo has no provable owner gets no row.';
+
+
+--
+-- Name: COLUMN ci_run_endings.repo; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.repo IS 'Canonical owner/name of the repository the check run belongs to.';
+
+
+--
+-- Name: COLUMN ci_run_endings.check_run_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.check_run_id IS 'GitHub check-run id (for Actions, the job id). Unique with repo. A new attempt of a job is a new id, so each attempt keeps its own row.';
+
+
+--
+-- Name: COLUMN ci_run_endings.workflow_run_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.workflow_run_id IS 'GitHub Actions workflow run id, from the check run''s details_url; a check whose URL names no Actions run gets no row.';
+
+
+--
+-- Name: COLUMN ci_run_endings.run_attempt; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.run_attempt IS 'GitHub Actions run attempt. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.workflow_name; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.workflow_name IS 'Name of the workflow. NULL means not known: the check-run webhook does not carry it.';
+
+
+--
+-- Name: COLUMN ci_run_endings.job_name; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.job_name IS 'The check-run name exactly as GitHub reports it. Not unique across workflows: a job is repo, workflow and name together.';
+
+
+--
+-- Name: COLUMN ci_run_endings.head_sha; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.head_sha IS '40-hex head sha of the check run.';
+
+
+--
+-- Name: COLUMN ci_run_endings.head_branch; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.head_branch IS 'Branch the run was started for. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.conclusion; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.conclusion IS 'GitHub''s conclusion: failure, cancelled or timed_out. Other conclusions get no row.';
+
+
+--
+-- Name: COLUMN ci_run_endings.started_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.started_at IS 'When the check run started, as GitHub reports it.';
+
+
+--
+-- Name: COLUMN ci_run_endings.ended_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.ended_at IS 'When the check run ended, as GitHub reports it. The writer stores runs of at least 60 seconds, the shortest limit that can be declared.';
+
+
+--
+-- Name: COLUMN ci_run_endings.read_state; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.read_state IS 'Whether the annotations were read: pending (not yet, retried), read (all of them), unreadable (given up after 24 hours).';
+
+
+--
+-- Name: COLUMN ci_run_endings.read_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.read_at IS 'When the annotations had been read, or when coord saw that the check has none; set exactly on a read row. NULL means not read.';
+
+
+--
+-- Name: COLUMN ci_run_endings.observed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.observed_at IS 'When coord first wrote the row; retention (400 days) counts from here.';
+
+
+--
+-- Name: COLUMN ci_run_endings.ended_by; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.ended_by IS 'How the run ended: step_limit, job_limit, self_stop (the program stopped itself before its limit), runner_lost (the annotations cannot say) or not_a_limit (all annotations read, none names a limit). NULL means not known, exactly when read_state is not read.';
+
+
+--
+-- Name: COLUMN ci_run_endings.limit_step; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.limit_step IS 'Name of the step that limit_secs belongs to. NULL means not known, or that the limit is the job''s.';
+
+
+--
+-- Name: COLUMN ci_run_endings.limit_secs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.limit_secs IS 'Length in seconds of the limit the run was held to. It ended the run only if ended_by is step_limit, job_limit or self_stop. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.limit_basis; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.limit_basis IS 'What the limit was read from: github_annotation (GitHub''s own sentence) or program_report (the program''s own title or report). NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.used_secs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.used_secs IS 'Seconds used against that limit, not the length of the run. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.progress_share; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.progress_share IS 'Share of the work finished when the run ended, 0 to 1. NULL means not known, never 0. Shares with different progress_basis are not comparable.';
+
+
+--
+-- Name: COLUMN ci_run_endings.progress_basis; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.progress_basis IS 'What progress_share counts: usual_time (usual time of the finished pieces over that of all) or count (pieces finished over pieces dealt). NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.pace; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.pace IS 'Time the finished pieces took over their usual time; above 1 is slower than usual. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.stopped_item; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.stopped_item IS 'The piece of work that was refused or running when the run ended. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.price_secs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.price_secs IS 'Seconds the program had priced stopped_item at. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.usual_secs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.usual_secs IS 'Seconds stopped_item usually takes. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.runner_name; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.runner_name IS 'GitHub runner the job ran on. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.computer_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.computer_id IS 'The coord.computers row the runner belongs to; no foreign key, so the record outlives that row. NULL means not known: the runner belongs to no known computer, or to more than one.';
+
+
+--
+-- Name: COLUMN ci_run_endings.ci_cores_min; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.ci_cores_min IS 'Lowest number of cores CI could use during the run. An uncapped host is stored as its own core count, never as 0. NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.ci_cores_basis; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.ci_cores_basis IS 'What ci_cores_min was read from: job_read (the job''s own report) or device_samples (coord''s samples of the computer). NULL means not known.';
+
+
+--
+-- Name: COLUMN ci_run_endings.slots_busy; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.slots_busy IS 'Runner processes busy on the host when the run ended. NULL means not known, never 0 for unread.';
+
+
+--
+-- Name: COLUMN ci_run_endings.slots_total; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.ci_run_endings.slots_total IS 'Runner processes on the host when the run ended. NULL means not known.';
+
+
+--
+-- Name: ci_run_endings_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.ci_run_endings ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.ci_run_endings_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
 );
 
 
@@ -5186,6 +5664,8 @@ CREATE TABLE coord.device_resource_samples (
     spawn_gate_cause text,
     deferred_autonomous_count integer,
     live_dispatched_sessions jsonb,
+    mem_temp_c real,
+    ci_cpu_cap_cores integer,
     CONSTRAINT ck_device_resource_samples_lane CHECK ((lane = ANY (ARRAY['host'::text, 'wsl'::text, 'container'::text]))),
     CONSTRAINT ck_device_resource_samples_lane_instance_nonempty CHECK (((lane_instance IS NULL) OR (lane_instance <> ''::text))),
     CONSTRAINT device_resource_samples_cpu_busy_permille_check CHECK (((cpu_busy_permille >= 0) AND (cpu_busy_permille <= 1000)))
@@ -5715,6 +6195,20 @@ COMMENT ON COLUMN coord.device_resource_samples.deferred_autonomous_count IS 'Au
 --
 
 COMMENT ON COLUMN coord.device_resource_samples.live_dispatched_sessions IS 'The runner''s census of live coord-dispatched sessions on this device at sample time, by dispatch_source where the runner knows it (plan Phase 2.3) — the measured count plan D3''s backstop reads instead of coord''s own in-flight ledger. Shape is the plan''s and the publisher''s, not pinned here. NULL = not published, never an empty object or 0 standing in for unknown.';
+
+
+--
+-- Name: COLUMN device_resource_samples.mem_temp_c; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.device_resource_samples.mem_temp_c IS 'Memory temperature in degrees Celsius at sample time, the hotter memory bank (plan 2026-12-24-finish-temperature-driven-ci-load-control-on-nawa-and-nilan). NULL = NOT MEASURED (a host with no reading, a failed or stale read, or a publisher build that predates this field) and must NEVER be read as 0 or as "cool"; 0 is a legal real measurement and stays distinct from NULL.';
+
+
+--
+-- Name: COLUMN device_resource_samples.ci_cpu_cap_cores; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.device_resource_samples.ci_cpu_cap_cores IS 'CPU cap on ci.slice at sample time, in whole cores, as set by the memory-heat guard on the host (plan 2026-12-24-finish-temperature-driven-ci-load-control-on-nawa-and-nilan). 0 = read and UNCAPPED. NULL = NOT KNOWN (a host with no guard, a failed or stale read, a guard that is not acting, or a publisher build that predates this field) and must NEVER be read as uncapped.';
 
 
 --
@@ -25916,6 +26410,14 @@ ALTER TABLE ONLY coord.ci_baselines
 
 
 --
+-- Name: ci_declared_limits ci_declared_limits_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.ci_declared_limits
+    ADD CONSTRAINT ci_declared_limits_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: ci_dispatch_read_tokens ci_dispatch_read_tokens_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -26001,6 +26503,14 @@ ALTER TABLE ONLY coord.ci_pool_specs
 
 ALTER TABLE ONLY coord.ci_repo_read_token_requests
     ADD CONSTRAINT ci_repo_read_token_requests_pkey PRIMARY KEY (jti);
+
+
+--
+-- Name: ci_run_endings ci_run_endings_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.ci_run_endings
+    ADD CONSTRAINT ci_run_endings_pkey PRIMARY KEY (id);
 
 
 --
@@ -28525,6 +29035,14 @@ ALTER TABLE ONLY coord.ci_pool_specs
 
 ALTER TABLE ONLY coord.ci_pool_specs
     ADD CONSTRAINT uq_ci_pool_specs_tenant_repo_labels UNIQUE (tenant_id, repo, labels);
+
+
+--
+-- Name: ci_run_endings uq_ci_run_endings_repo_check_run; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.ci_run_endings
+    ADD CONSTRAINT uq_ci_run_endings_repo_check_run UNIQUE (repo, check_run_id);
 
 
 --
@@ -33403,6 +33921,13 @@ CREATE INDEX idx_ci_baselines_updated ON coord.ci_baselines USING btree (updated
 
 
 --
+-- Name: idx_ci_declared_limits_current_job; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_ci_declared_limits_current_job ON coord.ci_declared_limits USING btree (repo, workflow_path, job_key) WHERE (replaced_at IS NULL);
+
+
+--
 -- Name: idx_ci_dispatch_read_tokens_created_at; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -33456,6 +33981,27 @@ CREATE INDEX idx_ci_repo_read_token_requests_oidc_expires_at ON coord.ci_repo_re
 --
 
 CREATE INDEX idx_ci_repo_read_token_requests_target ON coord.ci_repo_read_token_requests USING btree (target_repo, created_at DESC);
+
+
+--
+-- Name: idx_ci_run_endings_pending; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_ci_run_endings_pending ON coord.ci_run_endings USING btree (read_state) WHERE (read_state = 'pending'::text);
+
+
+--
+-- Name: idx_ci_run_endings_repo_job_ended; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_ci_run_endings_repo_job_ended ON coord.ci_run_endings USING btree (repo, job_name, ended_at);
+
+
+--
+-- Name: idx_ci_run_endings_tenant_observed; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_ci_run_endings_tenant_observed ON coord.ci_run_endings USING btree (tenant_id, observed_at);
 
 
 --
@@ -34917,6 +35463,13 @@ CREATE INDEX idx_policy_rules_tenant_repo ON coord.policy_rules USING btree (ten
 --
 
 CREATE INDEX idx_pr_check_runs_head_sha ON coord.pr_check_runs USING btree (repo, head_sha);
+
+
+--
+-- Name: idx_pr_check_runs_repo_name_completed; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_pr_check_runs_repo_name_completed ON coord.pr_check_runs USING btree (repo, name, completed_at DESC) WHERE (status = 'completed'::text);
 
 
 --
