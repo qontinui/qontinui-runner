@@ -3362,9 +3362,9 @@ jobs:
   #
   #   step      p50    p90    p99    max    bound = max x 1.5, rounded up
   #   install    6 s    9 s   18 s   23 s   5 min (floor, see below)
-  #   lint      96 s  134 s  199 s  256 s   15 min (from 570 s, see below)
+  #   lint      96 s  134 s  199 s  256 s   25 min (from > 912 s, see below)
   #   fixture    1 s    1 s    2 s    2 s   1 min
-  #   build     58 s   77 s  108 s  117 s   10 min (from > 373 s, see below)
+  #   build     58 s   77 s  108 s  117 s   16 min (from > 612 s, see below)
   #   vitest    69 s   86 s  117 s  138 s   12 min (from 471 s, see below)
   #   overhead  17 s   21 s   27 s   49 s   (job minus those five steps)
   #   job      249 s  327 s  446 s  524 s
@@ -3397,10 +3397,17 @@ jobs:
   # 10 min. #3805's lint step passed in 570 s of its 660 s: 570 x 1.5 = 855 s,
   # rounded up to 15 min.
   #
-  # Job cap = every step bound (5 + 15 + 1 + 10 + 12 = 43, + 1 for the
-  # CPU-notice self-test = 44) + measured overhead (49 s, rounded up to 1) + 1
+  # And again on 2026-12-26: both bounds were reached on heads that already
+  # carried them, with no frontend fault, on self-hosted hosts under CPU load.
+  # Lint was stopped at 912 s (run 51913706921) after passing in 822 s the day
+  # before; build was stopped at 10 min (run 51529549961) and passed when
+  # re-run. Lint: 912 x 1.5 = 1368 s, rounded up to 25 min. Build: 612 x 1.5 =
+  # 918 s, rounded up to 16 min. The real length of both is unknown.
+  #
+  # Job cap = every step bound (5 + 25 + 1 + 16 + 12 = 59, + 1 for the
+  # CPU-notice self-test = 60) + measured overhead (49 s, rounded up to 1) + 1
   # min for the two CPU-notice steps (each read is bounded at 2 s by `timeout`
-  # inside the step) = 46, + 10 % = 50.6, rounded up to 55 — the rule
+  # inside the step) = 62, + 10 % = 68.2, rounded up to 70 — the rule
   # `test`'s cap states: the outer cap contains the inner bounds, so an
   # overrun fails naming its step instead of cancelling the job, which
   # coord's pass set reads as red with no step named.
@@ -3422,7 +3429,7 @@ jobs:
     # carries ram-2g..ram-40g (60 GiB units).
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-16g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-16g"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 55
+    timeout-minutes: 70
     env:
       # vitest defaults to nproc - 1 workers: 3 on the hosted 4-core VM, 127 on
       # a nawa runner. Pin the hosted value so the suite's concurrency regime is
@@ -3462,7 +3469,7 @@ jobs:
       # on, and so what lets the ubuntu leg drop them.
       # `ci_rust_test_steps_split.rs` `frontend_checks_are_owned_by_frontend_tests`.
       - name: Lint frontend code
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: pnpm run lint
 
       - name: Verify component-action effect fixture
@@ -3470,7 +3477,7 @@ jobs:
         run: pnpm run effect:fixture:check
 
       - name: Build frontend
-        timeout-minutes: 10
+        timeout-minutes: 16
         run: pnpm run build
 
       # CPU evidence around vitest (D4): one `::notice title=frontend-tests-cpu::{json}`
