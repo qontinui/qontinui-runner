@@ -688,9 +688,11 @@ impl ProcessCaptureManager {
                 entries.len()
             );
 
-            let health_ports = start_group(&entries, health::is_port_in_use, |id| async move {
-                self.start_process(&id).await
-            })
+            let health_ports = start_group(
+                &entries,
+                |port| port_stays_busy(port, Duration::from_secs(5)),
+                |id| async move { self.start_process(&id).await },
+            )
             .await;
 
             // Wait for health ports before starting next group (skip for last group)
@@ -2363,18 +2365,19 @@ pub(crate) fn should_adopt_instead_of_kill(port_in_use: bool, adoption_enabled: 
 
 /// Start one auto-start group's services in order, and return the health ports
 /// to wait for. A service whose port owner is left alone is skipped.
-async fn start_group<F>(
+async fn start_group<B, F>(
     entries: &[(String, Option<u16>)],
-    in_use: impl Fn(u16) -> bool,
+    stays_busy: impl Fn(u16) -> B,
     start: impl Fn(String) -> F,
 ) -> Vec<u16>
 where
+    B: std::future::Future<Output = bool>,
     F: std::future::Future<Output = Result<(), String>>,
 {
     let mut health_ports = Vec::new();
     for (id, health_port) in entries {
-        if leaves_port_owner_alone(*health_port, &in_use) {
-            info!("Not auto-starting '{id}': its port already has an embedding service");
+        if leaves_port_owner_alone(*health_port, &stays_busy).await {
+            info!("Not auto-starting '{id}': something already answers on its port");
             continue;
         }
         if let Err(e) = start(id.clone()).await {
@@ -2392,8 +2395,21 @@ where
 /// its owner outside dev mode. An embedding server someone else started serves
 /// this runner just as well, and its replacement may fail to start, which would
 /// leave the machine with none.
-fn leaves_port_owner_alone(health_port: Option<u16>, in_use: impl Fn(u16) -> bool) -> bool {
-    health_port.is_some_and(|port| port == crate::dev_services::EMBEDDING_PORT && in_use(port))
+async fn leaves_port_owner_alone<B>(health_port: Option<u16>, stays_busy: impl Fn(u16) -> B) -> bool
+where
+    B: std::future::Future<Output = bool>,
+{
+    match health_port {
+        Some(port) if port == crate::dev_services::EMBEDDING_PORT => stays_busy(port).await,
+        _ => false,
+    }
+}
+
+/// Whether `port` still answers after `limit`. A service the boot has just
+/// killed keeps answering until it has exited, and must not be taken for one
+/// that serves.
+async fn port_stays_busy(port: u16, limit: Duration) -> bool {
+    !health::wait_for_port_free(port, limit).await
 }
 
 // ============================================================================
@@ -3313,7 +3329,7 @@ mod adoption_settings_tests {
     //! guards. This mirrors the B1 pattern: extract the decision, test it
     //! exhaustively, then thin-layer-test the command guards.
 
-    use super::{should_adopt_instead_of_kill, start_group};
+    use super::{port_stays_busy, should_adopt_instead_of_kill, start_group};
     use crate::process_capture::manager::ProcessCaptureManager;
     use crate::process_capture::types::ProcessState;
 
@@ -3331,7 +3347,7 @@ mod adoption_settings_tests {
         let started = std::cell::RefCell::new(Vec::new());
         start_group(
             &entries,
-            |port| answering.borrow().contains(&port),
+            |port| std::future::ready(answering.borrow().contains(&port)),
             |id| {
                 let port = if id == "backend" { 8000 } else { EMBEDDING };
                 answering.borrow_mut().push(port);
@@ -3355,6 +3371,21 @@ mod adoption_settings_tests {
             ["backend"],
             "only the embedding port is left to its owner"
         );
+    }
+
+    #[tokio::test]
+    async fn a_port_whose_owner_is_exiting_does_not_stay_busy() {
+        use std::time::Duration;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        assert!(port_stays_busy(port, Duration::from_millis(300)).await);
+
+        let exiting = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(listener);
+        });
+        assert!(!port_stays_busy(port, Duration::from_secs(30)).await);
+        exiting.await.expect("the owner exits");
     }
 
     // ── should_adopt_instead_of_kill exhaustive table ────────────────────────
