@@ -33,12 +33,15 @@ name: Python executor command table
 # checkout as build-python-executor.yml lays them out, so a lock that stops
 # resolving or a locked dependency that breaks the suite fails here rather than
 # at release. Plan 2026-11-05-dependency-advisory-followups-after-the-pillow-13-lift,
-# Phase 4.
+# Phase 4. After its lock install the job repairs the owner of `cv2/` and checks
+# that cv2 imports (plan 2026-12-26-bridge-ci-cv2-install-race).
 #
 # Neither job holds a credential beyond the read-only token. NOT a merge gate (absent from the repo
 # ruleset's required contexts). It is inside ci-integrity.yml's scope
-# (`.github/workflows/**`) on a main-based PR, so the PR that adds or edits this
-# file needs `ci:gate-change=declared`.
+# (`.github/workflows/**`) on a main-based PR. A purely additive change (a new
+# job or file) needs `ci:gate-change=declared`. An edit to an EXISTING job needs
+# `ci:gate-change=alters-a-gate` and a PR-body line naming the job, for example
+# `Gate-Change: python-executor-command-table#bridge-suite`.
 
 on:
   push:
@@ -294,6 +297,20 @@ jobs:
         env:
           POETRY_VIRTUALENVS_IN_PROJECT: "true"
         run: poetry sync --no-interaction
+
+      # Poetry's parallel install can mix or tear the files of cv2/, which two
+      # locked distributions (opencv-python, opencv-python-headless) write; a
+      # torn cv2.abi3.so segfaults on import. No `if:`: a cached venv can carry
+      # the damage, and on a cache hit the sync reinstalls nothing. Why and
+      # how: qontinui's scripts/enforce_package_owners.py.
+      - name: Enforce owners of contested packages (cv2)
+        working-directory: qontinui-runner/python-bridge
+        run: .venv/bin/python ../../qontinui/scripts/enforce_package_owners.py --lock poetry.lock
+
+      # Fails here, at a named step, if cv2/ is still damaged after the repair.
+      - name: Check that cv2 imports
+        working-directory: qontinui-runner/python-bridge
+        run: .venv/bin/python -c "import cv2; from cv2.version import opencv_version; print('cv2', opencv_version, cv2.__file__)"
 
       - name: Assert the venv matches poetry.lock
         working-directory: qontinui-runner/python-bridge
