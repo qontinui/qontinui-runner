@@ -43,6 +43,13 @@ fn tmp(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
+    // The journal refuses a group- or other-writable directory, so the mode
+    // must not depend on the umask of whoever runs the tests.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     d
 }
 
