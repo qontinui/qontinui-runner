@@ -59,6 +59,7 @@ pub(crate) mod sibling;
 mod sibling_git_env;
 pub(crate) mod step_env;
 pub(crate) mod subscription;
+pub(crate) mod target_slot;
 pub(crate) mod tools;
 
 use serde::Deserialize;
