@@ -10,7 +10,8 @@
 //!
 //! An agent is recognised two ways:
 //! - by **image name** — a native or launcher binary (`claude.exe`, `codex`,
-//!   `gemini`, `pi`, …), see [`AGENT_IMAGES`];
+//!   `gemini`, `pi`, …): a CLI profile's program
+//!   ([`qontinui_runner_lib::cli_profile`]), else [`AGENT_IMAGES`];
 //! - by **command line** for a process hosted by a script runtime (`node`,
 //!   `bun`, `deno`, `python`) — on Windows an npm-installed CLI runs as
 //!   `node …\node_modules\@earendil-works\pi-coding-agent\dist\cli.js`, so the
@@ -31,16 +32,18 @@
 
 use std::collections::HashMap;
 
+use qontinui_runner_lib::cli_profile;
+
 use super::process_tree::{
-    image_stem, inclusive_subtree_pids, is_countable_claude, ProcessSnapshot,
+    image_stem, inclusive_subtree_pids, is_countable_ai_cli, ProcessSnapshot,
 };
 
-/// `(image stem, agent kind)` — a process whose image, lowercased with any
-/// path and `.exe` stripped, equals the stem IS that agent. `claude` is not
-/// here: it goes through [`is_countable_claude`], which excludes qontinui's
-/// own identity-shim binaries.
+/// `(image stem, agent kind)` for the agent CLIs the runner has NO profile for
+/// — a process whose image, lowercased with any path and `.exe` stripped,
+/// equals the stem IS that agent. A profiled CLI is not listed here: its
+/// programs come from [`cli_profile::profile_for_program`], and its kind is
+/// the profile id.
 const AGENT_IMAGES: &[(&str, &str)] = &[
-    ("codex", "codex"),
     ("gemini", "gemini"),
     ("pi", "pi"),
     ("opencode", "opencode"),
@@ -61,6 +64,8 @@ const RUNTIME_IMAGES: &[&str] = &["node", "nodejs", "bun", "deno"];
 /// `(package path fragment, agent kind)` matched against a runtime's command
 /// line, with `\` normalised to `/` and lowercased. Fragments name the
 /// installed package, so an unrelated script mentioning the word does not match.
+/// Unlike [`AGENT_IMAGES`] this covers the profiled CLIs too (a profile declares
+/// no package path), with the profile id as the kind.
 const AGENT_PACKAGES: &[(&str, &str)] = &[
     ("/pi-coding-agent/", "pi"),
     ("@anthropic-ai/claude-code/", "claude"),
@@ -78,16 +83,23 @@ const AGENT_PACKAGES: &[(&str, &str)] = &[
     ("/scripts/aider", "aider"),
 ];
 
-/// The agent kind `pid`'s image alone proves, if any.
-fn agent_by_image(pid: u32, snapshot: &ProcessSnapshot) -> Option<&'static str> {
-    if is_countable_claude(pid, snapshot) {
-        return Some("claude");
-    }
-    let stem = image_stem(snapshot.names.get(&pid)?);
+/// The kind [`AGENT_IMAGES`] gives an image stem, if any.
+fn unprofiled_agent(stem: &str) -> Option<&'static str> {
     AGENT_IMAGES
         .iter()
         .find(|(image, _)| *image == stem)
         .map(|(_, kind)| *kind)
+}
+
+/// The agent kind `pid`'s image alone proves, if any. A profiled CLI's image
+/// counts only when [`is_countable_ai_cli`] says so, which excludes qontinui's
+/// own identity-shim binaries.
+fn agent_by_image(pid: u32, snapshot: &ProcessSnapshot) -> Option<&'static str> {
+    let name = snapshot.names.get(&pid)?;
+    match cli_profile::profile_for_program(name) {
+        Some(profile) => is_countable_ai_cli(pid, snapshot).then_some(profile.id.as_str()),
+        None => unprofiled_agent(&image_stem(name)),
+    }
 }
 
 /// True iff `stem` names a script runtime: one of [`RUNTIME_IMAGES`];
@@ -118,8 +130,8 @@ fn is_runtime(pid: u32, snapshot: &ProcessSnapshot) -> bool {
 }
 
 /// The agent kind a bare `bin/` entry names: `<anything>/bin/<stem>` or
-/// `<anything>/.bin/<stem>` whose stem is exactly an agent's (`claude`
-/// included), so `/usr/bin/pip` is not `pi` and `./pi.js` is no bin entry.
+/// `<anything>/.bin/<stem>` whose stem is exactly an agent's (a profiled CLI's
+/// program or an [`AGENT_IMAGES`] stem), so `/usr/bin/pip` is not `pi` and `./pi.js` is no bin entry.
 fn agent_by_bin_entry(token: &str) -> Option<&'static str> {
     let path = token.trim_matches(['"', '\'']);
     let (dir, base) = path.rsplit_once('/')?;
@@ -127,13 +139,10 @@ fn agent_by_bin_entry(token: &str) -> Option<&'static str> {
     if parent != "bin" && parent != ".bin" {
         return None;
     }
-    if base == "claude" {
-        return Some("claude");
+    match cli_profile::profile_for_program(base) {
+        Some(profile) => Some(profile.id.as_str()),
+        None => unprofiled_agent(base),
     }
-    AGENT_IMAGES
-        .iter()
-        .find(|(image, _)| *image == base)
-        .map(|(_, kind)| *kind)
 }
 
 /// The agent kind a runtime's command line names, if any: an installed
@@ -304,6 +313,57 @@ mod tests {
         let out = run(&[("a", 1), ("b", 3)], &s, Some(&[]));
         assert_eq!(out["a"], PaneAgent::Present("codex"));
         assert_eq!(out["b"], PaneAgent::Present("claude"));
+    }
+
+    /// Every CLI the manifest declares is detected all three ways, under its
+    /// profile id. A profile added without a package path fails here.
+    #[test]
+    fn every_profile_is_detected_by_image_bin_entry_and_package_path() {
+        for profile in cli_profile::all() {
+            let id = profile.id.as_str();
+            for program in &profile.programs {
+                for image in [program.clone(), format!("{program}.exe")] {
+                    let s = snap(&[(1, None, "bash"), (2, Some(1), &image)]);
+                    let out = run(&[("p", 1)], &s, Some(&[]));
+                    assert_eq!(out["p"], PaneAgent::Present(id), "image {image}");
+                }
+                for dir in ["/usr/local/bin", "./node_modules/.bin"] {
+                    let cl = format!("node {dir}/{program} --model x");
+                    assert_eq!(agent_by_cmdline(&cl), Some(id), "{cl}");
+                }
+                assert_eq!(
+                    unprofiled_agent(program),
+                    None,
+                    "{program} has a profile, so its AGENT_IMAGES row is dead"
+                );
+            }
+            let packages: Vec<&str> = AGENT_PACKAGES
+                .iter()
+                .filter(|(_, kind)| *kind == id)
+                .map(|(fragment, _)| *fragment)
+                .collect();
+            assert!(!packages.is_empty(), "{id} has no AGENT_PACKAGES row");
+            for fragment in packages {
+                let cl = format!("node /usr/lib/node_modules/{fragment}dist/index.js");
+                assert_eq!(agent_by_cmdline(&cl), Some(id), "{cl}");
+            }
+        }
+    }
+
+    /// qontinui's identity shim is materialized under each CLI's own name; it
+    /// is not that agent, whichever profile the name belongs to.
+    #[test]
+    fn an_identity_shim_image_is_no_agent_for_any_profile() {
+        for program in cli_profile::all_programs() {
+            let image = format!("{program}.exe");
+            let mut s = snap(&[(1, None, "pwsh.exe"), (2, Some(1), &image)]);
+            s.exe_paths.insert(
+                2,
+                format!(r"C:\Users\x\AppData\Local\Temp\qontinui-identity-t9\{image}"),
+            );
+            let out = run(&[("p", 1)], &s, Some(&[]));
+            assert_eq!(out["p"], PaneAgent::Absent, "{image}");
+        }
     }
 
     /// A dev server under node is not an agent, and a plain shell is absent.

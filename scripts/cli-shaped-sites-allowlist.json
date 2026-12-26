@@ -108,42 +108,18 @@
     {
       "file": "src-tauri/src/commands/ai_settings.rs",
       "item": "find_claude_credentials_path",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "account isolation env var name: profile.account_isolation EnvVar{name}"
-    },
-    {
-      "file": "src-tauri/src/commands/ai_settings.rs",
-      "item": "find_claude_credentials_path",
       "pattern": "ident:is_claude",
       "count": 1,
-      "class": "M",
-      "reason": "Claude credentials-file locator; profile.auth / account_isolation"
+      "class": "K",
+      "reason": "locates Claude Code's own .credentials.json; its layout and path are Claude Code's, no other CLI has the file"
     },
     {
       "file": "src-tauri/src/commands/ai_settings.rs",
       "item": "get_cli_auth_status",
       "pattern": "ident:is_claude",
       "count": 1,
-      "class": "M",
-      "reason": "auth status reads the Claude credentials path; profile.auth"
-    },
-    {
-      "file": "src-tauri/src/commands/ai_settings.rs",
-      "item": "refresh_claude_cli_auth",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "account isolation env var name: profile.account_isolation EnvVar{name}"
-    },
-    {
-      "file": "src-tauri/src/commands/ai_settings.rs",
-      "item": "refresh_claude_cli_auth",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "login program default; profile.auth CliLogin{args}"
+      "class": "K",
+      "reason": "reads the claudeAiOauth block of Claude Code's own credentials file to report the Claude login"
     },
     {
       "file": "src-tauri/src/commands/ai_settings.rs",
@@ -155,19 +131,11 @@
     },
     {
       "file": "src-tauri/src/commands/ai_settings.rs",
-      "item": "test_claude_cli_connection",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "availability probe program default; profile.programs (Phase 6 availability probe)"
-    },
-    {
-      "file": "src-tauri/src/commands/ai_settings.rs",
       "item": "test_gemini_cli_connection",
       "pattern": "lit:gemini",
       "count": 1,
-      "class": "M",
-      "reason": "sunset gemini availability probe program; profile.programs (Phase 6)"
+      "class": "K",
+      "reason": "availability probe of the Gemini CLI provider setting itself; the runner has no Gemini profile, because one would imply verified session facts"
     },
     {
       "file": "src-tauri/src/commands/command_interpreter.rs",
@@ -251,14 +219,6 @@
     },
     {
       "file": "src-tauri/src/commands/terminal.rs",
-      "item": "create_terminal_session_backend",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "account isolation env var name: profile.account_isolation EnvVar{name}"
-    },
-    {
-      "file": "src-tauri/src/commands/terminal.rs",
       "item": "poll_and_verify_pinned_session",
       "pattern": "--session-id",
       "count": 1,
@@ -307,19 +267,11 @@
     },
     {
       "file": "src-tauri/src/install_effects_producer/intercept/shim_materializer.rs",
-      "item": "IDENTITY_TOOLS",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "identity-shim tool roster; profile.programs of profiles with an identity capture"
-    },
-    {
-      "file": "src-tauri/src/install_effects_producer/intercept/shim_materializer.rs",
       "item": "PERSISTENT_IDENTITY_TOOL",
       "pattern": "lit:claude",
       "count": 1,
-      "class": "M",
-      "reason": "persistent identity shim program; profile.programs"
+      "class": "K",
+      "reason": "deliberately claude only: the persistent dir exists to deliver --mcp-config, a flag of Claude Code's own"
     },
     {
       "file": "src-tauri/src/install_effects_producer/intercept/shim_test_support.rs",
@@ -398,56 +350,24 @@
       "item": "AGENT_IMAGES",
       "pattern": "lit:gemini",
       "count": 1,
-      "class": "M",
-      "reason": "agent-kind table for the Keep-AI census; covers CLIs the profiles do not declare yet — fold into profile.programs as profiles land"
+      "class": "K",
+      "reason": "image table for agent CLIs the runner has no profile for; the Gemini CLI has none, because one would imply verified session facts"
     },
     {
       "file": "src-tauri/src/process_capture/agent_cli.rs",
       "item": "AGENT_PACKAGES",
       "pattern": "lit:claude",
       "count": 1,
-      "class": "M",
-      "reason": "agent-kind table for the Keep-AI census; covers CLIs the profiles do not declare yet — fold into profile.programs as profiles land"
+      "class": "K",
+      "reason": "the kind of Claude Code's own npm package (@anthropic-ai/claude-code); a profile declares no package path, and a test holds the table to every profile"
     },
     {
       "file": "src-tauri/src/process_capture/agent_cli.rs",
       "item": "AGENT_PACKAGES",
       "pattern": "lit:gemini",
       "count": 1,
-      "class": "M",
-      "reason": "agent-kind table for the Keep-AI census; covers CLIs the profiles do not declare yet — fold into profile.programs as profiles land"
-    },
-    {
-      "file": "src-tauri/src/process_capture/agent_cli.rs",
-      "item": "agent_by_bin_entry",
-      "pattern": "lit:claude",
-      "count": 2,
-      "class": "M",
-      "reason": "binary-name to agent-CLI mapping for process capture; profile.programs"
-    },
-    {
-      "file": "src-tauri/src/process_capture/agent_cli.rs",
-      "item": "agent_by_image",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "agent-kind table for the Keep-AI census; covers CLIs the profiles do not declare yet — fold into profile.programs as profiles land"
-    },
-    {
-      "file": "src-tauri/src/process_capture/process_tree.rs",
-      "item": "config_dir_of_pid",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "reads the Claude account env var of a live process; profile.account_isolation"
-    },
-    {
-      "file": "src-tauri/src/process_capture/process_tree.rs",
-      "item": "parse_session_id_from_cmdline",
-      "pattern": "--session-id",
-      "count": 1,
-      "class": "M",
-      "reason": "--fork-session answers from the pin flag only; Claude-only fork spelling, profile pin flag"
+      "class": "K",
+      "reason": "package path of the Gemini CLI itself, which the runner has no profile for"
     },
     {
       "file": "src-tauri/src/process_capture/process_tree.rs",
@@ -456,14 +376,6 @@
       "count": 1,
       "class": "K",
       "reason": "candidates for Claude Code's own session registry (its image, or a JS runtime that may host it)"
-    },
-    {
-      "file": "src-tauri/src/session/census.rs",
-      "item": "CLAUDE_COMM",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "process comm of the Claude CLI for the session census; profile.programs"
     },
     {
       "file": "src-tauri/src/session/claude_hook.rs",
@@ -528,30 +440,6 @@
       "count": 1,
       "class": "K",
       "reason": "Claude Code's own permission spelling, used for Claude-only argv sites and the allow-list; permission_flags is the profile-aware renderer"
-    },
-    {
-      "file": "src-tauri/src/session/launch_spec.rs",
-      "item": "is_resume_flag",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "resume flag spellings read off an argv; profile.resume"
-    },
-    {
-      "file": "src-tauri/src/session/launch_spec.rs",
-      "item": "names_session_id",
-      "pattern": "--resume",
-      "count": 2,
-      "class": "M",
-      "reason": "session-id flag spellings read off an argv; profile.identity / profile.resume"
-    },
-    {
-      "file": "src-tauri/src/session/launch_spec.rs",
-      "item": "names_session_id",
-      "pattern": "--session-id",
-      "count": 2,
-      "class": "M",
-      "reason": "session-id flag spellings read off an argv; profile.identity / profile.resume"
     },
     {
       "file": "src-tauri/src/session/launch_spec.rs",
@@ -891,14 +779,6 @@
     },
     {
       "file": "src-tauri/src/session/tracking_health.rs",
-      "item": "<module>",
-      "pattern": "lit:claude",
-      "count": 1,
-      "class": "M",
-      "reason": "direct-child image names counted as work; profile.programs"
-    },
-    {
-      "file": "src-tauri/src/session/tracking_health.rs",
       "item": "HolderPane",
       "pattern": "ident:is_claude",
       "count": 1,
@@ -923,27 +803,11 @@
     },
     {
       "file": "src-tauri/src/session/tracking_health.rs",
-      "item": "compute",
-      "pattern": "ident:is_claude",
-      "count": 1,
-      "class": "M",
-      "reason": "Claude process census (claude_pids_in_inclusive_subtree) -> profile-driven ai_cli_pids_in_inclusive_subtree (Phase 5)"
-    },
-    {
-      "file": "src-tauri/src/session/tracking_health.rs",
       "item": "evaluate",
       "pattern": "ident:is_claude",
       "count": 1,
       "class": "B",
       "reason": "holder-pane pid bookkeeping named after the CLI it first counted; enumerated through ai_cli_pids_in_inclusive_subtree"
-    },
-    {
-      "file": "src-tauri/src/session/tracking_health.rs",
-      "item": "headless_claude_pids",
-      "pattern": "ident:is_claude",
-      "count": 1,
-      "class": "M",
-      "reason": "Claude process census (claude_pids_in_inclusive_subtree) -> profile-driven ai_cli_pids_in_inclusive_subtree (Phase 5)"
     },
     {
       "file": "src-tauri/src/session/tracking_health.rs",

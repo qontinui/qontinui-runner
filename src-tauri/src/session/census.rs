@@ -34,7 +34,7 @@
 //! | `account` | config-dir basename minus `.claude-`; `default` for `.claude` |
 //! | `last_acted_at` | `timestamp` of the last `user`/`assistant` line in the tail of `<config_dir>/projects/*/<session_id>.jsonl`, else registry `statusUpdatedAt`, else null — NEVER the file mtime (it moves with no new turn: coord finding `124c0ce9`) |
 //! | `tmux_pane` | Linux `/proc/<pid>/environ` `TMUX_PANE`, else the registry `tmux` locator's `%N` suffix |
-//! | `runner_hosted` | THIS runner hosts it (the session-message poller's own predicate, [`crate::mcp::session_message_poller::runner_hosts`]) OR its pid is the claude anchor of one of THIS runner's live PTYs ([`Probes::own_pty_anchor`], every OS) OR its NEAREST supervising process — the first `qontinui-runner` or `claude` ancestor — is a runner ([`runner_ancestor`]); a `claude` nested inside another session's tool call is not runner-hosted |
+//! | `runner_hosted` | THIS runner hosts it (the session-message poller's own predicate, [`crate::mcp::session_message_poller::runner_hosts`]) OR its pid is the claude anchor of one of THIS runner's live PTYs ([`Probes::own_pty_anchor`], every OS) OR its NEAREST supervising process — the first `qontinui-runner` or AI-CLI ancestor — is a runner ([`runner_ancestor`]); a `claude` nested inside another session's tool call is not runner-hosted |
 //!
 //! `pid_alive` is always `true` here: [`read_live_sessions`] drops a registry
 //! row whose pid is not in the live process table (a crashed process cannot
@@ -47,7 +47,7 @@
 //! stores know nothing about. Judged by this runner's predicate alone they
 //! would read as "live but unhosted" and the poller would claim `no_pusher`
 //! for a session another runner can push to. The ppid walk closes that blind
-//! spot on Linux. The walk stops at the first `claude` ancestor too: a session
+//! spot on Linux. The walk stops at the first AI-CLI ancestor too: a session
 //! started from a tool call inside a runner-hosted session has a runner above
 //! it but no pusher of its own. On other OSes ancestry is not read ([`ANCESTRY_SUPPORTED`]):
 //! `runner_hosted` is this runner's predicate and its pid probe alone, and a
@@ -80,6 +80,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use qontinui_runner_lib::cli_profile;
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
@@ -343,9 +344,6 @@ const ANCESTRY_MAX_DEPTH: usize = 64;
 /// truncates `comm` to 15 bytes, which is exactly this string).
 const RUNNER_COMM: &str = "qontinui-runner";
 
-/// The Claude Code CLI's process name in `/proc/<pid>/comm`.
-const CLAUDE_COMM: &str = "claude";
-
 /// The per-pane PTY holder (`qontinui-pty-holder`) as `/proc/<pid>/comm`
 /// reports it, truncated by the kernel to 15 bytes. A holder can leave its
 /// runner's process subtree (a handoff restart's adopted panes), so whether a
@@ -379,21 +377,22 @@ pub fn read_proc_stat(_pid: u32) -> Option<(String, u32)> {
 /// Is `pid`'s NEAREST supervising process a `qontinui-runner` — this runner
 /// or any other on the device? Walks ppids up to [`ANCESTRY_MAX_DEPTH`]
 /// through the injected reader and stops at the FIRST ancestor that is either
-/// a runner or another `claude` process.
+/// a runner or another AI CLI — any program a CLI profile claims
+/// ([`cli_profile::profile_for_program`]), not only `claude`.
 ///
-/// The `claude` stop is what keeps a nested session honest: a `claude`
+/// The AI-CLI stop is what keeps a nested session honest: a `claude`
 /// started from a tool call inside a runner-hosted session has a runner far up
 /// its tree, but nothing pushes to IT — the runner's PTY belongs to the outer
 /// session. So `runner_hosted` means "its nearest supervisor is a runner", not
 /// "a runner is somewhere above it".
 ///
 /// `Some(true)` the nearest supervisor is a runner; `Some(false)` it is
-/// another `claude`, or the walk reached init (pid ≤ 1) with neither; `None`
+/// another AI CLI, or the walk reached init (pid ≤ 1) with neither; `None`
 /// UNKNOWN — a link was unreadable (the process exited mid-walk, or the OS has
 /// no `/proc`), a PTY holder sits on the path (whether a runner is attached to
 /// it is not an ancestry fact), the tree cycled, or the depth bound was hit. A CLI that runs
 /// under a different process name (e.g. `node`) is not recognised as a
-/// `claude` stop, so such a nested session still reads as hosted.
+/// stop, so such a nested session still reads as hosted.
 pub fn runner_ancestor(pid: u32, read_stat: &dyn Fn(u32) -> Option<(String, u32)>) -> Option<bool> {
     let (_, mut cur) = read_stat(pid)?;
     for _ in 0..ANCESTRY_MAX_DEPTH {
@@ -404,7 +403,7 @@ pub fn runner_ancestor(pid: u32, read_stat: &dyn Fn(u32) -> Option<(String, u32)
         if comm.starts_with(RUNNER_COMM) {
             return Some(true);
         }
-        if comm == CLAUDE_COMM {
+        if cli_profile::profile_for_program(&comm).is_some() {
             return Some(false);
         }
         if comm.starts_with(HOLDER_COMM) {
@@ -1599,6 +1598,34 @@ mod tests {
             runner_ancestor(900, &tree),
             Some(false),
             "inner: nearest supervisor is another claude, not a runner"
+        );
+    }
+
+    /// The outer session's CLI does not matter: a `claude` a Codex session (or
+    /// any other profiled CLI's) starts is supervised by that session, never by
+    /// the runner above it.
+    #[test]
+    fn a_claude_nested_under_any_profiled_cli_is_not_runner_hosted() {
+        for program in cli_profile::all_programs() {
+            // 900 (inner claude) → 850 (bash) → 800 (outer CLI,
+            // runner-hosted) → 700 (qontinui-runner) → 1
+            let tree = |pid: u32| match pid {
+                900 => Some(("claude".to_string(), 850)),
+                850 => Some(("bash".to_string(), 800)),
+                800 => Some((program.to_string(), 700)),
+                700 => Some(("qontinui-runner".to_string(), 1)),
+                _ => None,
+            };
+            assert_eq!(runner_ancestor(800, &tree), Some(true), "outer {program}");
+            assert_eq!(
+                runner_ancestor(900, &tree),
+                Some(false),
+                "a claude started under a {program} session"
+            );
+        }
+        assert!(
+            cli_profile::all_programs().any(|p| p == "codex"),
+            "the loop above must cover Codex"
         );
     }
 
