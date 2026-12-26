@@ -706,6 +706,9 @@ pub async fn dispatch_subtask(
             }
         };
 
+        // The conductor fails or redispatches a worker that dies.
+        session.mark_recovery_owned_by_caller();
+
         // Park the isolated edit context on the session so its claim heartbeat
         // lives for the worker's lifetime and RELEASES on Drop (NOT leaked).
         if let Some(ctx) = isolated_ctx {
@@ -733,7 +736,7 @@ pub async fn dispatch_subtask(
         }
 
         // 5. Submit the brief + report contract as the worker's first message.
-        if let Err(e) = session.send_user_message(&first_message) {
+        if let Err(e) = session_mgr.send_user_message(&trid, &session, None, &first_message) {
             session_mgr.remove(&trid);
             let ctx = session.take_isolated_edit_ctx();
             let _ = session.close();
