@@ -303,6 +303,7 @@ mod scheduler_probe;
 mod scheduler_remote_agent;
 mod scheduler_script;
 mod scheduler_service;
+mod scheduler_slots;
 mod scheduler_start_recheck;
 mod schema_registry;
 mod screen;
