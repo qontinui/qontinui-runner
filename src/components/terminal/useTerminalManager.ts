@@ -229,6 +229,7 @@ function carryOverTab(next: TerminalTab, was: TerminalTab | undefined): Terminal
     tenantId: was.tenantId,
     ...(sameSession && {
       claudeSessionId: was.claudeSessionId,
+      sessionProvider: was.sessionProvider,
       claudeConfigDir: next.claudeConfigDir ?? was.claudeConfigDir,
       claudeRecordConfigDir: was.claudeRecordConfigDir,
       resumeFailed: was.resumeFailed,

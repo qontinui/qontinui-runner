@@ -12403,6 +12403,13 @@ pub(crate) mod tests {
                 let (alive, seen) = (self.alive.clone(), self.seen.clone());
                 Some(Box::new(move || note("decided", &alive, &seen)))
             }
+            fn report_failure(
+                &self,
+                _: &str,
+                _: bool,
+                _: &crate::session::failure_recovery::PtyExit<'_>,
+            ) {
+            }
         }
 
         for (intent, expected) in [
