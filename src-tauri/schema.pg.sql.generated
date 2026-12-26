@@ -1864,6 +1864,179 @@ COMMENT ON COLUMN coord.account_usage_samples.session_window IS 'Whether this re
 
 
 --
+-- Name: account_window_event_readings; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.account_window_event_readings (
+    event_id uuid NOT NULL,
+    reading text NOT NULL,
+    state text NOT NULL,
+    unknown_reason text,
+    value double precision,
+    sample_count integer,
+    settle_version integer NOT NULL,
+    settled_at timestamp with time zone DEFAULT now() NOT NULL,
+    rose boolean,
+    week_pairs integer,
+    week_pairs_rose integer,
+    bracket_secs double precision,
+    week_pairs_median_secs double precision,
+    CONSTRAINT ck_account_window_event_readings_reading CHECK ((reading = ANY (ARRAY['move_rise_weekly'::text, 'move_rise_five_hour'::text, 'park_usable_other_share'::text]))),
+    CONSTRAINT ck_account_window_event_readings_state CHECK ((state = ANY (ARRAY['measured'::text, 'unknown'::text]))),
+    CONSTRAINT ck_account_window_event_readings_state_value CHECK (
+CASE state
+    WHEN 'measured'::text THEN ((value IS NOT NULL) AND (unknown_reason IS NULL))
+    WHEN 'unknown'::text THEN ((value IS NULL) AND (unknown_reason IS NOT NULL))
+    ELSE true
+END),
+    CONSTRAINT ck_account_window_event_readings_unknown_reason CHECK ((unknown_reason = ANY (ARRAY['no_sample_before'::text, 'no_sample_after'::text, 'reset_in_bracket'::text, 'account_unmatched'::text, 'samples_expired'::text, 'owner_unresolved'::text, 'other'::text]))),
+    CONSTRAINT ck_account_window_event_readings_value_finite CHECK ((value <> ALL (ARRAY['NaN'::double precision, 'Infinity'::double precision, '-Infinity'::double precision])))
+);
+
+
+--
+-- Name: TABLE account_window_event_readings; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.account_window_event_readings IS 'What coord''s settler read from the usage meter about one coord.account_window_session_events row. An unknown reading carries a reason and no value, never zero. Deleted with its event.';
+
+
+--
+-- Name: account_window_session_events; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.account_window_session_events (
+    event_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    client_event_id text NOT NULL,
+    kind text NOT NULL,
+    occurred_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    claude_code_session_id uuid,
+    execution_ref text,
+    population text NOT NULL,
+    account_key text,
+    account_key_kind text,
+    runner_build text,
+    runner_boot_at timestamp with time zone,
+    emitter_level integer NOT NULL,
+    dropped_before integer,
+    stage text,
+    reason text,
+    trigger text,
+    stop_entry_id text,
+    thread text,
+    hosted boolean,
+    window_family text,
+    window_kind text,
+    message_class text,
+    reset_at timestamp with time zone,
+    reset_basis text,
+    read_via text,
+    read_via_seen text[],
+    secs_to_reset bigint,
+    probe text,
+    usable_targets integer,
+    auto_migrate boolean,
+    auto_continue boolean,
+    due_at timestamp with time zone,
+    due_basis text,
+    release_reason text,
+    would_wait boolean,
+    secs_since_last_response bigint,
+    last_turn_human boolean,
+    reset_came_as_named boolean,
+    outcome text,
+    attempts integer,
+    move_kind text,
+    from_account_key text,
+    from_account_key_kind text,
+    to_account_key text,
+    to_account_key_kind text,
+    model_carried boolean,
+    effort_carried boolean,
+    migrated_record_id text,
+    pick_source text,
+    selection_mode text,
+    candidates integer,
+    usable_candidates integer,
+    rank_by_reset integer,
+    rank_by_headroom integer,
+    pre_size bigint,
+    post_size bigint,
+    duration_ms bigint,
+    boundary_entry_id text,
+    CONSTRAINT ck_account_window_session_events_account_key CHECK ((account_key ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_account_window_session_events_account_key_kind CHECK ((account_key_kind = ANY (ARRAY['hash'::text, 'device_key'::text]))),
+    CONSTRAINT ck_account_window_session_events_account_paired CHECK (((account_key IS NULL) = (account_key_kind IS NULL))),
+    CONSTRAINT ck_account_window_session_events_boundary_entry_id CHECK ((boundary_entry_id ~ '^[A-Za-z0-9._:+-]{1,200}$'::text)),
+    CONSTRAINT ck_account_window_session_events_client_event_id CHECK ((client_event_id ~ '^[A-Za-z0-9._:+-]{1,200}$'::text)),
+    CONSTRAINT ck_account_window_session_events_due_basis CHECK ((due_basis = ANY (ARRAY['stop_reset'::text, 'probe_reset'::text, 'no_reset_default'::text, 'probe_unknown_backoff'::text, 'nudge_window'::text, 'refusal_cap'::text, 'reentry_retry'::text, 'continue_retry'::text]))),
+    CONSTRAINT ck_account_window_session_events_emitter_level CHECK ((emitter_level >= 1)),
+    CONSTRAINT ck_account_window_session_events_execution_ref CHECK ((execution_ref ~ '^[A-Za-z0-9._:+-]{1,200}$'::text)),
+    CONSTRAINT ck_account_window_session_events_from_account_key CHECK ((from_account_key ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_account_window_session_events_from_account_key_kind CHECK ((from_account_key_kind = ANY (ARRAY['hash'::text, 'device_key'::text]))),
+    CONSTRAINT ck_account_window_session_events_from_account_paired CHECK (((from_account_key IS NULL) = (from_account_key_kind IS NULL))),
+    CONSTRAINT ck_account_window_session_events_kind CHECK ((kind = ANY (ARRAY['limit_stop'::text, 'limit_skip'::text, 'park'::text, 're_entry'::text, 'account_move'::text, 'account_pick'::text, 'compaction'::text]))),
+    CONSTRAINT ck_account_window_session_events_message_class CHECK ((message_class = ANY (ARRAY['weekly_limit'::text, 'hour_limit'::text, 'spend_limit'::text, 'other'::text, 'unread'::text]))),
+    CONSTRAINT ck_account_window_session_events_migrated_record_id CHECK ((migrated_record_id ~ '^[A-Za-z0-9._:+-]{1,200}$'::text)),
+    CONSTRAINT ck_account_window_session_events_move_kind CHECK ((move_kind = ANY (ARRAY['resume'::text, 'relaunch'::text]))),
+    CONSTRAINT ck_account_window_session_events_outcome CHECK ((outcome = ANY (ARRAY['continued'::text, 'gave_up'::text]))),
+    CONSTRAINT ck_account_window_session_events_pick_source CHECK ((pick_source = ANY (ARRAY['request_override'::text, 'picked_for_this_spawn'::text, 'least_usage_resolved'::text, 'least_usage_config_dir_fallback'::text, 'manual_config_dir'::text, 'rejected_no_credentials'::text, 'unconfigured'::text, 'model_gateway'::text]))),
+    CONSTRAINT ck_account_window_session_events_population CHECK ((population = ANY (ARRAY['interactive'::text, 'headless'::text, 'unknown'::text]))),
+    CONSTRAINT ck_account_window_session_events_probe CHECK ((probe = ANY (ARRAY['unknown'::text, 'exhausted'::text, 'usable'::text]))),
+    CONSTRAINT ck_account_window_session_events_rank_by_headroom CHECK (((rank_by_headroom IS NULL) OR ((candidates IS NOT NULL) AND ((rank_by_headroom >= 1) AND (rank_by_headroom <= candidates))))),
+    CONSTRAINT ck_account_window_session_events_rank_by_reset CHECK (((rank_by_reset IS NULL) OR ((candidates IS NOT NULL) AND ((rank_by_reset >= 1) AND (rank_by_reset <= candidates))))),
+    CONSTRAINT ck_account_window_session_events_rank_scope CHECK (((kind = 'account_pick'::text) OR (num_nonnulls(rank_by_reset, rank_by_headroom) = 0))),
+    CONSTRAINT ck_account_window_session_events_read_via CHECK ((read_via = ANY (ARRAY['handler'::text, 'watcher'::text, 'exit_tail'::text, 'replay'::text]))),
+    CONSTRAINT ck_account_window_session_events_read_via_seen CHECK ((read_via_seen <@ ARRAY['handler'::text, 'watcher'::text, 'exit_tail'::text, 'replay'::text])),
+    CONSTRAINT ck_account_window_session_events_reason CHECK (
+CASE kind
+    WHEN 'limit_skip'::text THEN (reason = ANY (ARRAY['finished'::text, 'transcript_unreadable'::text, 'continue_disabled'::text, 'migrate_disabled'::text, 'no_other_account'::text, 'migrated_since_stop'::text, 'disabled'::text, 'gateway_declared'::text, 'mover_holds_session'::text, 'account_unknown'::text, 'identity_unresolved'::text, 'headless_no_recovery'::text, 'other'::text]))
+    WHEN 'park'::text THEN (reason = ANY (ARRAY['probe-unknown'::text, 'not-yet-reset'::text, 'auto-migrate-off'::text, 'single-account'::text, 'migration-cap-reached'::text, 'no-usable-target'::text, 'continue-retry'::text, 'migration-nudge-wait'::text, 'other'::text]))
+    WHEN 'account_move'::text THEN (reason = ANY (ARRAY['migration-cap-reached'::text, 'no-usable-target'::text, 'identity_unresolved'::text, 'in_flight'::text, 'already_moved'::text, 'session_unknown'::text, 'session_closed'::text, 'writer_changed'::text, 'migration_failed'::text, 'spawn_failed'::text, 'cli_unavailable'::text, 'respawn_died'::text, 'unconfirmed'::text, 'old_pane_closed'::text, 'screen-unreadable'::text, 'unrecognised-screen'::text, 'limit-wait-on-exhausted-account'::text, 'limit-wait-exhaustion-unknown'::text, 'esc-not-delivered'::text, 'retry-gave-up'::text, 'submit-failed'::text, 'other'::text]))
+    ELSE (reason IS NULL)
+END),
+    CONSTRAINT ck_account_window_session_events_release_reason CHECK (((release_reason IS NULL) OR ((kind = 'park'::text) AND (NOT (stage IS DISTINCT FROM 'released'::text)) AND (release_reason = ANY (ARRAY['re_entered'::text, 'resumed'::text, 'already_answered'::text, 'moved'::text, 'gave_up'::text, 'terminal_gone'::text, 'session_ended'::text, 'superseded'::text, 'other'::text]))))),
+    CONSTRAINT ck_account_window_session_events_reset_basis CHECK ((reset_basis = ANY (ARRAY['stop_entry'::text, 'seven_day_probe'::text, 'five_hour_probe'::text, 'banner'::text, 'floor'::text]))),
+    CONSTRAINT ck_account_window_session_events_runner_build CHECK ((runner_build ~ '^[A-Za-z0-9._:+-]{1,200}$'::text)),
+    CONSTRAINT ck_account_window_session_events_selection_mode CHECK ((selection_mode = ANY (ARRAY['manual'::text, 'least_usage'::text, 'highest_expected_usage'::text, 'weighted_random'::text, 'alternating_handoff'::text]))),
+    CONSTRAINT ck_account_window_session_events_since_response CHECK ((secs_since_last_response >= 0)),
+    CONSTRAINT ck_account_window_session_events_stage CHECK (
+CASE kind
+    WHEN 'park'::text THEN ((stage IS NOT NULL) AND (stage = ANY (ARRAY['parked'::text, 'reparked'::text, 'released'::text])))
+    WHEN 'account_move'::text THEN ((stage IS NOT NULL) AND (stage = ANY (ARRAY['held'::text, 'completed'::text, 'failed'::text, 'abandoned'::text, 'skipped'::text, 'stalled'::text])))
+    WHEN 'compaction'::text THEN ((stage IS NOT NULL) AND (stage = ANY (ARRAY['started'::text, 'completed'::text, 'reopened'::text])))
+    ELSE (stage IS NULL)
+END),
+    CONSTRAINT ck_account_window_session_events_stop_entry_id CHECK ((stop_entry_id ~ '^[A-Za-z0-9._:+-]{1,200}$'::text)),
+    CONSTRAINT ck_account_window_session_events_stop_has_entry CHECK (((kind <> 'limit_stop'::text) OR (stop_entry_id IS NOT NULL) OR (NOT (read_via IS DISTINCT FROM 'exit_tail'::text)))),
+    CONSTRAINT ck_account_window_session_events_subject CHECK (((claude_code_session_id IS NOT NULL) OR (execution_ref IS NOT NULL))),
+    CONSTRAINT ck_account_window_session_events_thread CHECK ((thread = ANY (ARRAY['main'::text, 'subagent'::text, 'unknown'::text]))),
+    CONSTRAINT ck_account_window_session_events_to_account_key CHECK ((to_account_key ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_account_window_session_events_to_account_key_kind CHECK ((to_account_key_kind = ANY (ARRAY['hash'::text, 'device_key'::text]))),
+    CONSTRAINT ck_account_window_session_events_to_account_paired CHECK (((to_account_key IS NULL) = (to_account_key_kind IS NULL))),
+    CONSTRAINT ck_account_window_session_events_trigger CHECK (
+CASE kind
+    WHEN 're_entry'::text THEN (trigger = ANY (ARRAY['hint'::text, 'reset_due'::text, 'first_sight'::text]))
+    WHEN 'compaction'::text THEN (trigger = ANY (ARRAY['auto'::text, 'manual'::text, 'unknown'::text]))
+    ELSE (trigger IS NULL)
+END),
+    CONSTRAINT ck_account_window_session_events_wait_rule_scope CHECK (((kind = ANY (ARRAY['park'::text, 'account_move'::text])) OR (num_nonnulls(would_wait, secs_since_last_response, last_turn_human, reset_came_as_named) = 0))),
+    CONSTRAINT ck_account_window_session_events_window_family CHECK ((window_family ~ '^[a-z0-9_]{1,64}$'::text)),
+    CONSTRAINT ck_account_window_session_events_window_kind CHECK ((window_kind = ANY (ARRAY['weekly'::text, 'weekly_model'::text, 'five_hour'::text])))
+);
+
+
+--
+-- Name: TABLE account_window_session_events; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.account_window_session_events IS 'One row per limit stop, skip, park, re-entry, account move, account pick or compaction of a session (plan 2026-12-24-account-window-limit-stops-and-compactions-leave-no-series-the-twin-can-read). Written by coord; tenant taken from the credential; alembic authors the DDL. A NULL is UNKNOWN, never zero. Accounts are keyed digests, never labels or paths. Idempotent on (tenant_id, device_id, client_event_id).';
+
+
+--
 -- Name: agent_action_exception_suggestions; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -26186,6 +26359,22 @@ ALTER TABLE ONLY coord.account_usage_samples
 
 
 --
+-- Name: account_window_event_readings account_window_event_readings_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.account_window_event_readings
+    ADD CONSTRAINT account_window_event_readings_pkey PRIMARY KEY (event_id, reading);
+
+
+--
+-- Name: account_window_session_events account_window_session_events_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.account_window_session_events
+    ADD CONSTRAINT account_window_session_events_pkey PRIMARY KEY (event_id);
+
+
+--
 -- Name: agent_action_exception_suggestions agent_action_exception_suggestions_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -29011,6 +29200,14 @@ ALTER TABLE ONLY coord.twin_targets
 
 ALTER TABLE ONLY coord.unit_retrospectives
     ADD CONSTRAINT unit_retrospectives_pkey PRIMARY KEY (unit_id);
+
+
+--
+-- Name: account_window_session_events uq_account_window_session_events_client_event; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.account_window_session_events
+    ADD CONSTRAINT uq_account_window_session_events_client_event UNIQUE (tenant_id, device_id, client_event_id);
 
 
 --
@@ -36863,6 +37060,41 @@ CREATE INDEX ix_account_usage_samples_sampled ON coord.account_usage_samples USI
 --
 
 CREATE INDEX ix_account_usage_samples_tenant_hash_sampled ON coord.account_usage_samples USING btree (tenant_id, account_hash, sampled_at DESC) WHERE (account_hash IS NOT NULL);
+
+
+--
+-- Name: ix_account_window_session_events_account_occurred; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_account_window_session_events_account_occurred ON coord.account_window_session_events USING btree (tenant_id, account_key, occurred_at DESC) WHERE ((account_key IS NOT NULL) AND (account_key_kind = 'hash'::text));
+
+
+--
+-- Name: ix_account_window_session_events_occurred_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_account_window_session_events_occurred_at ON coord.account_window_session_events USING btree (occurred_at);
+
+
+--
+-- Name: ix_account_window_session_events_session_occurred; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_account_window_session_events_session_occurred ON coord.account_window_session_events USING btree (tenant_id, device_id, claude_code_session_id, occurred_at);
+
+
+--
+-- Name: ix_account_window_session_events_tenant_kind_occurred; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_account_window_session_events_tenant_kind_occurred ON coord.account_window_session_events USING btree (tenant_id, kind, occurred_at DESC);
+
+
+--
+-- Name: ix_account_window_session_events_tenant_occurred; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_account_window_session_events_tenant_occurred ON coord.account_window_session_events USING btree (tenant_id, occurred_at DESC);
 
 
 --
@@ -45093,6 +45325,14 @@ ALTER TABLE ONLY coord.events
 
 ALTER TABLE ONLY coord.findings
     ADD CONSTRAINT findings_author_user_fkey FOREIGN KEY (author_user) REFERENCES auth.users(id) ON DELETE SET NULL NOT VALID;
+
+
+--
+-- Name: account_window_event_readings fk_account_window_event_readings_event; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.account_window_event_readings
+    ADD CONSTRAINT fk_account_window_event_readings_event FOREIGN KEY (event_id) REFERENCES coord.account_window_session_events(event_id) ON DELETE CASCADE;
 
 
 --
