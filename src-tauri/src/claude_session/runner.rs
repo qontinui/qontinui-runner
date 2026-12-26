@@ -2710,6 +2710,8 @@ pub fn run_claude_session_interactive(
         // Autonomous / chat spawn: never prompts (plan 2026-09-20 Phase 9).
         crate::session::launch_spec::PermissionMode::BypassPermissions,
     )?;
+    // The workflow phase that awaits this session retries or fails it.
+    session.mark_recovery_owned_by_caller();
 
     // Register with Doctor health monitoring
     if let Some(handle) = doctor_handle {

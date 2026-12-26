@@ -578,16 +578,18 @@ async fn send_message(
         )
     })?;
 
-    // ClaudeSession::send_user_message returns true when the message went
+    // SessionManager::send_user_message returns true when the message went
     // out immediately, false when the worker was Processing and the
     // message was queued. Surface that as `queued` so callers can match
     // the Tauri command's behaviour.
-    let sent_immediately = session.send_user_message(&req.message).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("send_user_message failed: {}", e),
-        )
-    })?;
+    let sent_immediately = session_manager
+        .send_user_message(&id, &session, None, &req.message)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("send_user_message failed: {}", e),
+            )
+        })?;
 
     Ok(Json(SendMessageResponse {
         task_run_id: id,
