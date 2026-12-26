@@ -26,6 +26,7 @@ pub mod spawn_preconditions;
 pub mod state;
 pub mod tool_policy_args;
 pub mod trust_gate;
+mod turn_start; // The one place a turn starts, and the hold that keeps one from starting while an interrupt is written (plan 2026-12-26-structured-crash-resume-and-interrupt-race, Phase 2)
 pub mod worker_message;
 pub mod workspace_trust;
 pub mod writer;
