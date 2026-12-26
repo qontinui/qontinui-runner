@@ -647,6 +647,56 @@ pub(crate) fn disk_gate(
     }
 }
 
+/// Whether removing idle CI targets could change the disk verdict: the space
+/// is short, and not because of the volume. A refused external volume is left
+/// alone, since nothing may be written or deleted on a volume that is absent or
+/// is not the declared one.
+fn reclaim_could_help(
+    free_gb: Option<u64>,
+    floor_gb: u64,
+    external: Option<&crate::external_volume::ExternalVolumeState>,
+    root: &Path,
+) -> bool {
+    let volume_refused = external.is_some_and(|state| state.refusal_reason(root).is_some());
+    !volume_refused && free_gb.is_some_and(|free| free < floor_gb)
+}
+
+/// Remove the idle extra CI target slots, then judge the disk again on fresh
+/// readings: they are the one thing here the node itself can give back.
+///
+/// The volume is probed again too, because the removal can take long enough for
+/// one to be unmounted. Blocks while the targets are deleted: call it off the
+/// async runtime, and only where [`reclaim_could_help`].
+pub(crate) fn reclaim_then_disk_gate(root: &Path, floor_gb: u64) -> DiskGate {
+    regate_after_reclaim(root, floor_gb, || {
+        (
+            free_disk_gb_for(root),
+            crate::external_volume::external_state_for(root),
+        )
+    })
+}
+
+fn regate_after_reclaim(
+    root: &Path,
+    floor_gb: u64,
+    probe: impl FnOnce() -> (
+        Option<u64>,
+        Option<crate::external_volume::ExternalVolumeState>,
+    ),
+) -> DiskGate {
+    super::target_slot::reclaim_idle_extra_slots(root);
+    let (free_gb, external) = probe();
+    let gate = disk_gate(free_gb, floor_gb, external.as_ref(), root);
+    if gate == DiskGate::Ok {
+        let free = free_gb.map_or("unknown".to_string(), |gb| gb.to_string());
+        info!(
+            "ci_node: disk gate ok after removing idle CI targets \
+             ({free} GiB free, {floor_gb} GiB floor)"
+        );
+    }
+    gate
+}
+
 /// Minimum free **commit** (GiB) to START a build (plan §4.6: "minimum free
 /// RAM" alongside the disk floor).
 ///
@@ -1724,8 +1774,17 @@ fn start_build(
     // decision and the log line below cannot disagree about the volume's state.
     let external = crate::external_volume::external_state_for(&root);
     let free_gb = free_disk_gb_for(&root);
+    // A shortage that idle CI targets might cover is judged again inside the
+    // started dispatch: deleting them can take minutes, and by then a dispatch
+    // must be in `running`, so a cancel reaches it, and streaming progress, so
+    // coord's lease is renewed.
+    let short_of_space =
+        reclaim_could_help(free_gb, settings.min_free_disk_gb, external.as_ref(), &root);
 
     match disk_gate(free_gb, settings.min_free_disk_gb, external.as_ref(), &root) {
+        DiskGate::Reject(reason) if short_of_space => {
+            info!("ci_node: {reason}; the dispatch will first remove idle CI targets");
+        }
         DiskGate::Reject(reason) => {
             reject(&payload, reason);
             return;
@@ -1800,9 +1859,10 @@ fn start_build(
     // into the task, so completion, cancellation, a panic or the task being
     // dropped all release it.
     let in_flight = crate::sd_notify::ci_build_in_flight();
+    let reclaim_floor_gb = short_of_space.then_some(settings.min_free_disk_gb);
     tokio::spawn(async move {
         let _in_flight = in_flight;
-        super::executor::run_dispatch(payload, root, token, host, share_n).await;
+        super::executor::run_dispatch(payload, root, token, host, share_n, reclaim_floor_gb).await;
         on_build_finished(&dispatch_id);
     });
 }
@@ -1955,6 +2015,47 @@ pub(crate) fn cancel_all_for_shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shortage of space is judged again once the idle extra CI targets are
+    /// gone, so the dispatch that hit it is not refused for space they held.
+    #[test]
+    fn a_full_disk_reclaims_idle_ci_targets_before_it_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idle = tmp.path().join(".ci-target").join("r@1");
+        std::fs::create_dir_all(&idle).unwrap();
+        assert!(reclaim_could_help(Some(1), 10, None, tmp.path()));
+
+        let gate = regate_after_reclaim(tmp.path(), 10, || {
+            (Some(if idle.exists() { 1 } else { 50 }), None)
+        });
+
+        assert_eq!(gate, DiskGate::Ok);
+    }
+
+    /// Unmounted while the targets were being removed: the free space now read
+    /// is the internal disk's, and must not admit the build.
+    #[test]
+    fn a_volume_lost_during_the_reclaim_refuses_the_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = regate_after_reclaim(tmp.path(), 10, || {
+            (
+                Some(50),
+                Some(crate::external_volume::ExternalVolumeState::Absent),
+            )
+        });
+        assert!(matches!(gate, DiskGate::Reject(_)), "{gate:?}");
+    }
+
+    /// A volume that is absent is neither written to nor deleted from, and a
+    /// disk with room needs nothing removed.
+    #[test]
+    fn only_a_shortage_on_a_usable_volume_is_reclaimed_from() {
+        let root = Path::new("/ci");
+        let absent = crate::external_volume::ExternalVolumeState::Absent;
+        assert!(!reclaim_could_help(Some(1), 10, Some(&absent), root));
+        assert!(!reclaim_could_help(Some(50), 10, None, root));
+        assert!(!reclaim_could_help(None, 10, None, root));
+    }
 
     fn queued_payload(id: &str) -> CiDispatchPayload {
         serde_json::from_value(serde_json::json!({

@@ -14,7 +14,7 @@
 //!
 //! nextest writes `<workspace-root>/target/nextest/<profile>/junit.xml`. That
 //! path is **not** derived from `CARGO_TARGET_DIR` (verified on this lane — the
-//! executor exports `CARGO_TARGET_DIR=<root>/.ci-target/<repo>` and the report
+//! executor exports `CARGO_TARGET_DIR=<root>/.ci-target/<repo>[@<n>]` and the report
 //! still lands under the workspace's own `target/`). So the search is rooted at
 //! the WORKSPACE, i.e. the worktree and each step's `working_dir` (the runner's
 //! own manifest runs cargo from `src-tauri/`, coord's from the repo root).
