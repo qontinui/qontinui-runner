@@ -863,7 +863,31 @@ def neg_hits(text, gated_footer=False):
 POS_RE = [(label, re.compile(p, re.I)) for label, p in POSITIVE]
 NEG_RE = [(label, re.compile(p, re.I)) for label, p in NEGATIVE]
 STILL_RUNNING = dict(NEG_RE)["still running/waiting"]
-LIMIT_RE = re.compile(r"You've hit your (?:session|weekly|usage) limit", re.I)
+# Every account usage-limit notice Claude Code prints. "5-hour" is a renamed
+# session limit; a "monthly spend limit" (extra usage) notice names the
+# subscription window's reset ("your weekly limit resets Nov 4, 10pm"), after
+# which the session can run again without the spend.
+LIMIT_RE = re.compile(r"You've hit your (?:session|weekly|usage|\d+-hour|monthly spend) limit", re.I)
+
+
+def is_limit_notice(text, flagged=False):
+    """True when `text` is Claude Code's own usage-limit notice, not the model
+    quoting one. A record Claude Code flags as its own (isApiErrorMessage, or
+    the <synthetic> model) is read anywhere in its tail: a flagged notice can
+    follow other text ("Prompt is too long · automatic compaction failed:
+    You've hit your weekly limit · resets ..."). Any other record (a transcript
+    predating the flag) counts only when the notice OPENS it, as Claude Code
+    writes one, and the tail is short enough to carry it, which is the window
+    the reset reader reads. On one box on 2026-11-08 every unflagged match
+    in the transcripts sampled was model prose naming a notice mid-reply."""
+    if flagged:
+        return bool(LIMIT_RE.search(text[-300:]))
+    return bool(LIMIT_RE.match(text.lstrip()) and LIMIT_RE.search(text[-300:]))
+
+
+def notice_flagged(e):
+    """True for an assistant-shaped record Claude Code wrote itself."""
+    return bool(e.get("isApiErrorMessage") or (e.get("message") or {}).get("model") == "<synthetic>")
 # The record Claude Code writes after a built-in command it answered itself.
 LOCAL_OUTPUT = ("<local-command-stdout", "<local-command-stderr")
 CLEAR = ("<command-name>/clear</command-name>",)
@@ -1754,6 +1778,31 @@ def selftest():
                        f"{'accepted' if want else 'rejected'}: {text[-90:]!r}")
         if want and phrase_hits(text)[1]:
             bad.append(f"an accepted footer must not carry a veto: {text[:60]!r} -> {phrase_hits(text)[1]}")
+    for text, want in [("You've hit your session limit · resets 5:40pm (Europe/Berlin)", True),
+                       ("You've hit your weekly limit · resets Nov 4, 10pm (Europe/Berlin)", True),
+                       ("You've hit your 5-hour limit · resets 3:20pm (Europe/Berlin)", True),
+                       ("You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage"
+                        " · your weekly limit resets Nov 4, 10pm (Europe/Berlin)", True),
+                       ("You've hit your usage limit", True),
+                       ("the session would have hit a limit had it kept going", False),
+                       ("You've hit your stride", False)]:
+        if bool(LIMIT_RE.search(text)) != want:
+            bad.append(f"LIMIT_RE {text[:60]!r} expected {want}")
+    # A notice is Claude Code's flagged record, or one that OPENS the text; the
+    # model naming a notice in its own reply is not a limit (a live false
+    # LIMITED on 2026-11-08: a reply about sessions stuck on the limit menu).
+    prose = ("Opened #2120. LIMIT_RE now also reads \"You've hit your monthly spend limit\", "
+             "so those sessions read LIMITED.")
+    for text, flagged, want in [("You've hit your weekly limit · resets Nov 4, 10pm (Europe/Berlin)", True, True),
+                                ("You've hit your weekly limit · resets Nov 4, 10pm (Europe/Berlin)", False, True),
+                                ("\n  You've hit your session limit", False, True),
+                                # unflagged, it must also sit in the tail the reset reader reads
+                                ("You've hit your session limit · resets 5pm (UTC)\n" + "x" * 400, False, False),
+                                (prose, False, False),
+                                (prose, True, True),
+                                ("Reset noted.", True, False)]:
+        if is_limit_notice(text, flagged) != want:
+            bad.append(f"is_limit_notice({text[:50]!r}, flagged={flagged}) expected {want}")
     for text, want in [("Thought for 12s", False), ("Waited for 30s", False),
                        ("\u273b Cooked for 2s \u00b7 done 4:42 PM", True), ("\u273b Sauteedfor1m 21s", True)]:
         if bool(TURN_END.search(text)) != want:
@@ -2465,6 +2514,13 @@ def finish_time_cases(bad):
         (ua, cf, dict(hedgy, final_text="PR #3 landed.\n\nSAFE TO CLOSE \u2014 1 tree checked, nothing only on disk; "
                                         "hand-off declared for 1."), "FINISHED", ("runner finished marker (", "!remains")),
         ({}, at(now - 40 * m), dict(base, last_prompt=now - 50 * m), "ACTIVE", "has no reply"),
+        # a limit notice reads LIMITED, through the flag when another notice
+        # opens the record; the model naming one in its own reply does not
+        ({}, at(after), dict(base, final_text="Prompt is too long · automatic compaction failed: You've hit "
+                             "your weekly limit · resets Nov 4, 10pm (Europe/Berlin)",
+                             final_text_flagged=True), "LIMITED", "usage limit"),
+        ({}, at(after), dict(base, final_text="Pushed the fix for the \"You've hit your weekly limit\" screen."),
+         "FINISHED", "no prompt since"),
         # a turn 30m after coord's stamp with no prompt and no closeout keeps it open (finished-criteria cond. 4)
         ({}, at(after), dict(base, last_asst=now - 30 * m, last_activity=now - 30 * m), "REVIVED",
          "after coord's finish time"),
@@ -6372,7 +6428,7 @@ def nudge_facts(segments):
     for s in reversed(segments):
         if not s["nudge"]:
             break
-        if not s["work"] and LIMIT_RE.search(s["final"][-300:]):
+        if not s["work"] and is_limit_notice(s["final"], s.get("final_flagged", False)):
             continue
         if s["work"]:
             break
@@ -6390,11 +6446,11 @@ def nudge_replied(segments):
 
 def model_wrote(e, text):
     """False for assistant-shaped text Claude Code wrote itself. Those records
-    are flagged, or attributed to the <synthetic> model; LIMIT_RE covers a limit
-    notice from a transcript that predates the flag."""
-    if e.get("isApiErrorMessage") or e["message"].get("model") == "<synthetic>":
+    are flagged, or attributed to the <synthetic> model; is_limit_notice covers
+    a limit notice from a transcript that predates the flag."""
+    if notice_flagged(e):
         return False
-    return not LIMIT_RE.search(text[-300:])
+    return not is_limit_notice(text)
 
 
 def subagent_work(path, segments):
@@ -6554,7 +6610,8 @@ def transcript_facts(row):
     # turn; the one `system` record read is turn_duration, which closes the turn
     # for that test and changes no other fact.
     f = {"path": path, "last_activity": None, "last_prompt": None, "last_prompt_text": "",
-         "last_asst": None, "final_text": "", "final_text_at": None, "pending_tool": False,
+         "last_asst": None, "final_text": "", "final_text_at": None, "final_text_flagged": False,
+         "pending_tool": False,
          "task_prompts": 0, "work_tools_since_nudge": 0, "nudge_streak": 0, "nudge_replied": False, "cwd": None,
          "last_turn_open": None, "last_turn_open_text": "", "last_turn_open_class": None,
          "last_revive_open": None, "last_revive_open_text": "", "last_revive_open_class": None}
@@ -6616,8 +6673,10 @@ def transcript_facts(row):
                     continue
                 if b.get("type") == "text" and b.get("text", "").strip():
                     f["final_text"], f["final_text_at"] = b["text"], at
+                    f["final_text_flagged"] = notice_flagged(e)
                     if segments:
                         segments[-1]["final"] = b["text"]
+                        segments[-1]["final_flagged"] = f["final_text_flagged"]
                         segments[-1]["replied"] = segments[-1].get("replied") or model_wrote(e, b["text"])
                 elif b.get("type") == "tool_use":
                     open_tools.add(b.get("id"))
@@ -7351,7 +7410,7 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
             busy[0] = qualified(busy[0], "marked finished, but ")
         return "BUSY", busy
 
-    if LIMIT_RE.search(tx["final_text"][-300:]):
+    if is_limit_notice(tx["final_text"], tx.get("final_text_flagged", False)):
         # An open menu is named beside the message (MENU_OPEN_LINE), so a consumer
         # routes the row to the step that answers the menu and never types into it.
         return "LIMITED", ([coded("limited.usage_limit",
