@@ -2745,10 +2745,12 @@ mod tests {
     fn shadow_mode_reaches_no_heal() {
         let src = include_str!("renderer_watchdog.rs");
         let body = src.split("async fn run(").nth(1).expect("run exists");
-        let shadow = body.find("if !armed {").expect("shadow branch");
-        let heal = body.find("governor.decide(").expect("heal decision");
-        assert!(shadow < heal);
-        let branch = &body[shadow..body.find("let Some(breach) = breach else {").unwrap()];
+        let (before, after) = body.split_once("if !armed {").expect("shadow branch");
+        assert!(!before.contains("governor.decide("));
+        let (branch, armed) = after
+            .split_once("let Some(breach) = breach else {")
+            .expect("armed path");
+        assert!(armed.contains("governor.decide("));
         assert!(branch.trim_end().ends_with("continue;\n        }"));
         assert!(!branch.contains("heal(") && !branch.contains("trigger_ui_recovery"));
     }
