@@ -35,13 +35,11 @@ use super::dispatcher;
 use super::restored_conversation::{self, Conversation};
 use super::runner::{cli_session_pin, stream_json_launch_spec, CliPin};
 use super::state::{SessionState, SessionStateTracker};
+use super::turn_start::TurnStarter;
 use super::writer::StdinWriter;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
-
-/// Maximum number of pending user messages in the queue.
-const MAX_PENDING_MESSAGES: usize = 10;
 
 /// Metadata about a git worktree this session has been promoted into.
 ///
@@ -119,32 +117,46 @@ fn mark_closed_then_close_input(state: &SessionStateTracker, close_input: impl F
     close_input();
 }
 
-/// Send an interrupt and settle what it overtakes. The broker stops parking and
-/// accepting answers BEFORE the interrupt goes out; the state moves right after
-/// the write, so the turn's result is read as an interrupt's; only then are the
-/// parked requests denied, which writes and emits once per request. An
-/// interrupt that could not be sent, or that found the turn already over,
-/// releases the broker again (otherwise the turn's end does).
+/// Send an interrupt and settle what it overtakes, in this order:
+///
+/// 1. No turn may start ([`TurnStarter::hold_for_interrupt`]): a message queued
+///    behind the interrupted turn would otherwise start the next one before the
+///    interrupt is written, and the interrupt would stop that one.
+/// 2. The broker stops parking requests and accepting answers.
+/// 3. The state moves to `Interrupting`, BEFORE the write: the CLI can answer
+///    before the write returns, and the state is what tells the stdout thread
+///    that the turn's unsuccessful `result` was asked for. If the turn is
+///    already over, nothing is sent.
+/// 4. The interrupt is written, and turns may start again.
+/// 5. The requests parked at step 2 are denied, whatever the state is by then:
+///    a turn that ended during the write leaves them parked.
+///
+/// A turn that ends during the write was interrupted, so that is a success. A
+/// failed write puts the state back and releases the broker, unless the turn
+/// ended meanwhile: its end released the broker already, and a second release
+/// could free a later interrupt.
 fn send_interrupt(
     permissions: &super::permission::PermissionBroker,
+    turns: &TurnStarter,
     state: &SessionStateTracker,
     write: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    if !permissions.begin_interrupt() {
-        return Err("Cannot interrupt: this turn is already being interrupted".to_string());
+    let already = || "Cannot interrupt: this turn is already being interrupted".to_string();
+    let hold = turns.hold_for_interrupt().ok_or_else(already)?;
+    let parked = permissions.begin_interrupt().ok_or_else(already)?;
+    if let Err(e) = state.transition(SessionState::Interrupting) {
+        permissions.end_interrupt();
+        return Err(format!("State transition failed: {}", e));
     }
     if let Err(e) = write() {
-        permissions.end_interrupt();
+        if state.revert_unsent_interrupt() {
+            permissions.end_interrupt();
+        }
         return Err(e);
     }
-    let moved = state.transition(SessionState::Interrupting);
-    permissions.deny_all_interrupted();
-    if moved.is_err() {
-        permissions.end_interrupt();
-    }
-    moved
-        .map(|_| ())
-        .map_err(|e| format!("State transition failed: {}", e))
+    drop(hold);
+    permissions.deny_interrupted(&parked);
+    Ok(())
 }
 
 /// Internal error type for `build_replay_from_history`.
@@ -229,6 +241,8 @@ pub struct ClaudeSession {
     stdin_writer: Arc<StdinWriter>,
     /// Queue of user messages waiting to be sent (when session is Processing).
     pending_messages: Arc<Mutex<VecDeque<String>>>,
+    /// Starts every turn of this session. Shared with the stdout reader.
+    turns: Arc<TurnStarter>,
     /// Accumulated text output from the session.
     accumulated_output: Arc<Mutex<String>>,
     /// Whether a user has sent at least one message (for autonomous/interactive switching).
@@ -777,6 +791,24 @@ impl ClaudeSession {
         let accumulated_output = Arc::new(Mutex::new(String::new()));
         let user_has_interacted = Arc::new(AtomicBool::new(false));
         let shared_output_buf = Arc::new(Mutex::new(String::new()));
+        let writer_for_turns = stdin_writer.clone();
+        let app_handle_for_turns = app_handle.clone();
+        let session_ctx_for_turns = session_ctx.clone();
+        let turns = Arc::new(TurnStarter::new(
+            state_tracker.clone(),
+            pending_messages.clone(),
+            user_has_interacted.clone(),
+            move |text: &str| {
+                writer_for_turns.write_message(&UserInputMessage::new(text, "default"))
+            },
+            move || {
+                dispatcher::emit_state_if_possible(
+                    &app_handle_for_turns,
+                    session_ctx_for_turns.as_ref(),
+                    SessionState::Processing,
+                );
+            },
+        ));
 
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -920,10 +952,8 @@ impl ClaudeSession {
 
         // Stdout reader thread
         let state_for_stdout = state_tracker.clone();
-        let writer_for_stdout = stdin_writer.clone();
-        let pending_for_stdout = pending_messages.clone();
+        let turns_for_stdout = turns.clone();
         let accumulated_for_stdout = accumulated_output.clone();
-        let user_interacted_for_stdout = user_has_interacted.clone();
         let app_handle_stdout = app_handle.clone();
         let session_ctx_stdout = session_ctx.clone();
         let has_output_stdout = has_output.clone();
@@ -1006,10 +1036,8 @@ impl ClaudeSession {
                                 &progress_tx,
                                 &mut line_buffer,
                                 &state_for_stdout,
-                                &writer_for_stdout,
-                                &pending_for_stdout,
+                                &turns_for_stdout,
                                 &accumulated_for_stdout,
-                                &user_interacted_for_stdout,
                                 &persist_tx_for_stdout,
                                 &persisted_len_for_stdout,
                                 fallback_id_for_stdout.as_deref(),
@@ -1661,6 +1689,7 @@ impl ClaudeSession {
             state_tracker,
             stdin_writer,
             pending_messages,
+            turns,
             accumulated_output,
             user_has_interacted,
             child_pid,
@@ -1819,18 +1848,7 @@ impl ClaudeSession {
     /// Send the initial prompt to start the first turn.
     /// Transitions from Ready to Processing.
     pub fn send_initial_prompt(&self, prompt: &str) -> Result<(), String> {
-        let state = self.state_tracker.get();
-        if state != SessionState::Ready {
-            return Err(format!("Cannot send initial prompt in state: {}", state));
-        }
-
-        let user_msg = UserInputMessage::new(prompt, "default");
-        self.stdin_writer.write_message(&user_msg)?;
-
-        self.state_tracker
-            .transition(SessionState::Processing)
-            .map_err(|e| format!("State transition failed: {}", e))?;
-
+        self.turns.start_first(prompt)?;
         info!(
             "Sent initial prompt ({} chars), session {} -> Processing",
             prompt.len(),
@@ -1845,50 +1863,15 @@ impl ClaudeSession {
     /// [`super::SessionManager::send_user_message`], which adds the context
     /// waiting for this session's next message.
     pub(super) fn send_user_message(&self, message: &str) -> Result<bool, String> {
-        let state = self.state_tracker.get();
-
-        if !state.can_send_message() {
-            return Err(format!("Cannot send message in state: {}", state));
-        }
-
-        if state == SessionState::Ready {
-            // Send immediately
-            let user_msg = UserInputMessage::new(message, "default");
-            self.stdin_writer.write_message(&user_msg)?;
-            self.user_has_interacted.store(true, Ordering::Relaxed);
-
-            self.state_tracker
-                .transition(SessionState::Processing)
-                .map_err(|e| format!("State transition failed: {}", e))?;
-
+        let sent = self.turns.send_or_queue(message)?;
+        if sent {
             info!(
                 "Sent user message immediately ({} chars), session {} -> Processing",
                 message.len(),
                 self.session_id
             );
-            Ok(true)
-        } else {
-            // Queue the message (Processing state)
-            let mut queue = self
-                .pending_messages
-                .lock()
-                .map_err(|e| format!("Failed to lock message queue: {}", e))?;
-
-            if queue.len() >= MAX_PENDING_MESSAGES {
-                return Err(format!(
-                    "Message queue full ({} messages). Wait for the current turn to complete.",
-                    MAX_PENDING_MESSAGES
-                ));
-            }
-
-            queue.push_back(message.to_string());
-            info!(
-                "Queued user message ({} chars, {} in queue)",
-                message.len(),
-                queue.len()
-            );
-            Ok(false)
         }
+        Ok(sent)
     }
 
     /// This session's permission posture.
@@ -1938,12 +1921,12 @@ impl ClaudeSession {
 
         let request_id = next_request_id();
         let interrupt_msg = OutgoingControlRequest::interrupt(&request_id);
-        send_interrupt(&self.permissions, &self.state_tracker, || {
+        send_interrupt(&self.permissions, &self.turns, &self.state_tracker, || {
             self.stdin_writer.write_message(&interrupt_msg)
         })?;
 
         info!(
-            "Sent interrupt request (id: {}), session {} -> Interrupting",
+            "Sent interrupt request (id: {}) to session {}",
             request_id, self.session_id
         );
         Ok(())
@@ -2879,6 +2862,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use crate::claude_session::turn_start::test_support::harness;
+
     /// A deliberate close is Closed BEFORE the CLI's stdin closes, so a CLI
     /// that exits on the EOF finds the waiter reading a deliberate close —
     /// never a failure to recover from.
@@ -2924,13 +2909,137 @@ mod tests {
     }
 
     fn write_request() -> crate::claude_protocol::types::CliControlRequest {
-        crate::claude_protocol::codec::decode_message(
-            r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/w/a"},"tool_use_id":"t1"}}"#,
-        )
-        .unwrap()
-        .as_control_request()
-        .cloned()
-        .unwrap()
+        write_request_named("req-1")
+    }
+
+    fn write_request_named(id: &str) -> crate::claude_protocol::types::CliControlRequest {
+        let line = r#"{"type":"control_request","request_id":"ID","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/w/a"},"tool_use_id":"t1"}}"#
+            .replace("ID", id);
+        crate::claude_protocol::codec::decode_message(&line)
+            .unwrap()
+            .as_control_request()
+            .cloned()
+            .unwrap()
+    }
+
+    /// The interrupted turn's `result` reaches the stdout thread, which handles
+    /// it as `dispatch_line` does.
+    fn the_interrupted_result_arrives(
+        b: &crate::claude_session::permission::PermissionBroker,
+        turns: &super::TurnStarter,
+        state: &super::super::state::SessionStateTracker,
+    ) -> super::dispatcher::FrameOutcome {
+        use super::dispatcher::{observe_frame, release_interrupt_at_turn_end, FrameLedger};
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#;
+        let frame = crate::claude_protocol::codec::decode_message(line).unwrap();
+        let mut ledger = FrameLedger::new("session-test-interrupted-result");
+        let outcome = observe_frame(&mut ledger, &frame, line.len(), state);
+        if let Some(to) = outcome.transitioned_to {
+            release_interrupt_at_turn_end(b, to);
+        }
+        if outcome.ready_for_next {
+            turns.send_next();
+        }
+        outcome
+    }
+
+    /// The CLI can answer an interrupt before its write returns. That answer is
+    /// the interrupt's, not a failure, and the interrupt worked.
+    #[test]
+    fn a_result_arriving_during_the_interrupt_write_is_not_a_failure() {
+        use super::super::state::SessionState;
+        let (b, _out) = parked_broker();
+        let state = processing();
+        let h = harness(&state);
+        let mut result = None;
+        let sent = super::send_interrupt(&b, &h.turns, &state, || {
+            result = Some(the_interrupted_result_arrives(&b, &h.turns, &state));
+            Ok(())
+        });
+        let result = result.expect("the interrupt was written");
+        assert!(result.turn_ended);
+        assert_eq!(result.failure, None, "the runner asked for this turn end");
+        assert_eq!(sent, Ok(()), "an interrupt that worked is a success");
+        assert_eq!(state.get(), SessionState::Ready);
+    }
+
+    /// A message queued behind the interrupted turn waits for the interrupt to
+    /// be written, so the interrupt cannot stop the turn it starts.
+    #[test]
+    fn a_queued_message_is_sent_only_after_the_interrupt() {
+        use super::super::state::SessionState;
+        let (b, _out) = parked_broker();
+        let state = processing();
+        let h = harness(&state);
+        assert_eq!(h.turns.send_or_queue("next"), Ok(false));
+        super::send_interrupt(&b, &h.turns, &state, || {
+            let result = the_interrupted_result_arrives(&b, &h.turns, &state);
+            assert_eq!(result.failure, None);
+            h.wire.lock().unwrap().push("interrupt".to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(h.wire(), ["interrupt", "next"]);
+        assert_eq!(state.get(), SessionState::Processing);
+        assert_eq!(h.announced.load(Ordering::SeqCst), 1);
+    }
+
+    /// The turn ends during the write and the next one parks a request, under a
+    /// new id or the old one: only what the interrupt found parked is denied.
+    #[test]
+    fn a_turn_ending_during_the_write_denies_only_its_own_requests() {
+        for (next_id, denied) in [("req-2", 1), ("req-1", 0)] {
+            let (b, out) = parked_broker();
+            let state = processing();
+            let h = harness(&state);
+            super::send_interrupt(&b, &h.turns, &state, || {
+                the_interrupted_result_arrives(&b, &h.turns, &state);
+                b.handle_control_request(&write_request_named(next_id));
+                Ok(())
+            })
+            .unwrap();
+            let pending = b.pending();
+            assert_eq!(pending.len(), 1, "{next_id} is the next turn's");
+            assert_eq!(pending[0].request_id, next_id);
+            assert_eq!(out.lines().len(), denied, "{next_id}");
+        }
+    }
+
+    /// The write fails after the turn ended: the state stays `Ready`, and an
+    /// interrupt begun since then keeps the broker.
+    #[test]
+    fn a_failed_write_after_the_turn_ended_undoes_nothing() {
+        use super::super::state::SessionState;
+        let (b, _out) = parked_broker();
+        let state = processing();
+        let h = harness(&state);
+        let sent = super::send_interrupt(&b, &h.turns, &state, || {
+            the_interrupted_result_arrives(&b, &h.turns, &state);
+            assert!(b.begin_interrupt().is_some(), "a later interrupt");
+            Err("broken pipe".into())
+        });
+        assert_eq!(sent, Err("broken pipe".to_string()));
+        assert_eq!(state.get(), SessionState::Ready);
+        assert!(b.begin_interrupt().is_none(), "still the later interrupt's");
+    }
+
+    /// However the write ends, turns can start again.
+    #[test]
+    fn every_way_out_of_an_interrupt_lets_turns_start_again() {
+        let writes: [fn() -> Result<(), String>; 3] = [
+            || Ok(()),
+            || Err("broken pipe".into()),
+            || panic!("the write panicked"),
+        ];
+        for write in writes {
+            let (b, _out) = parked_broker();
+            let state = processing();
+            let h = harness(&state);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::send_interrupt(&b, &h.turns, &state, write)
+            }));
+            assert!(h.turns.hold_for_interrupt().is_some());
+        }
     }
 
     /// Interrupting a turn denies what is parked, after the interrupt is on the
@@ -2940,7 +3049,8 @@ mod tests {
         use super::super::state::SessionState;
         let (b, out) = parked_broker();
         let state = processing();
-        super::send_interrupt(&b, &state, || {
+        let h = harness(&state);
+        super::send_interrupt(&b, &h.turns, &state, || {
             assert!(out.lines().is_empty(), "the interrupt goes out first");
             Ok(())
         })
@@ -2958,13 +3068,16 @@ mod tests {
     fn a_second_interrupt_does_not_release_the_first() {
         let (b, out) = parked_broker();
         let state = processing();
-        super::send_interrupt(&b, &state, || {
+        let h = harness(&state);
+        let second =
+            || super::send_interrupt(&b, &h.turns, &state, || panic!("sent twice")).is_err();
+        super::send_interrupt(&b, &h.turns, &state, || {
             // A second caller that also saw `Processing`.
-            assert!(super::send_interrupt(&b, &state, || panic!("sent twice")).is_err());
+            assert!(second());
             Ok(())
         })
         .unwrap();
-        assert!(super::send_interrupt(&b, &state, || panic!("sent twice")).is_err());
+        assert!(second());
         b.handle_control_request(&write_request());
         assert!(b.pending().is_empty(), "still interrupting");
         assert_eq!(out.lines().len(), 2, "both requests were denied");
@@ -2976,7 +3089,9 @@ mod tests {
         use super::super::state::SessionState;
         let (b, out) = parked_broker();
         let state = processing();
-        assert!(super::send_interrupt(&b, &state, || Err("broken pipe".into())).is_err());
+        let h = harness(&state);
+        let sent = super::send_interrupt(&b, &h.turns, &state, || Err("broken pipe".into()));
+        assert!(sent.is_err());
         assert_eq!(state.get(), SessionState::Processing);
         assert_eq!(b.pending().len(), 1);
         assert!(out.lines().is_empty());
@@ -2989,14 +3104,17 @@ mod tests {
         .expect("still answerable");
     }
 
-    /// The turn ended on its own first: the next turn's requests park again.
+    /// The turn ended on its own first: nothing is sent, and the next turn's
+    /// requests park again.
     #[test]
     fn an_interrupt_that_finds_the_turn_over_releases_the_broker() {
         use super::super::state::SessionState;
         let (b, _out) = parked_broker();
         let state = processing();
         state.transition(SessionState::Ready).unwrap();
-        assert!(super::send_interrupt(&b, &state, || Ok(())).is_err());
+        let h = harness(&state);
+        let sent = super::send_interrupt(&b, &h.turns, &state, || panic!("nothing to interrupt"));
+        assert!(sent.is_err());
         b.handle_control_request(&write_request());
         assert_eq!(b.pending().len(), 1);
     }
