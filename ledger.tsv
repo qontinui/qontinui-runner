@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-5
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-26T08:00:10Z	open	1						35482f1bffc38160317b6e91631c0b62d7b3be3e	base=main
+2026-12-26T08:13:38Z	acquire	1	2026-12-25-devops-the-runner-embeds-memories-for-its-default-tenant-only					35482f1bffc38160317b6e91631c0b62d7b3be3e	session=dbefe243-c47f-438f-a754-55354696880e worktree=/data/qontinui/agent-worktrees/01a2ac76-8b0c-7f62-b1ac-ba43316acb0a/qontinui-runner
