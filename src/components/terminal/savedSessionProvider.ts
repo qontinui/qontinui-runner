@@ -13,6 +13,8 @@ import { LEGACY_SESSION_PROVIDER, UNKNOWN_SESSION_PROVIDER } from "./providerAda
 export interface SavedSessionRow {
   claudeSessionId: string;
   provider?: string;
+  /** Where the session is to be resumed, for finding its transcript when the records fail. */
+  workingDir?: string;
 }
 
 /** One id's answer from Rust `recorded_provider::RecordedProvider`. */
@@ -27,12 +29,12 @@ function namesItsProvider(row: SavedSessionRow): row is SavedSessionRow & { prov
   return !!row.provider && row.provider !== UNKNOWN_SESSION_PROVIDER;
 }
 
-/** The runner's answer for each id, or `null` when it gave none. */
+/** The runner's answer for each session's id, or `null` when it gave none. */
 async function readRecordedProviders(
-  ids: string[],
+  sessions: { claudeSessionId: string; workingDir?: string }[],
 ): Promise<Partial<Record<string, RecordedProvider>> | null> {
   try {
-    return await invoke("terminal_session_recorded_providers", { ids });
+    return await invoke("terminal_session_recorded_providers", { sessions });
   } catch (err) {
     console.warn("[savedSessionProvider] terminal_session_recorded_providers failed:", err);
     return null;
@@ -43,7 +45,8 @@ async function readRecordedProviders(
  * The provider of each saved session, in order, over one read of the runner's
  * records (none when every row names its own):
  * - the provider saved with it, unless that is `unknown`;
- * - else the one the runner recorded for the id;
+ * - else the one the runner recorded for the id, or, where its records cannot be
+ *   read in full, Claude Code's when the session's transcript is on disk;
  * - else, with no record of it, `unknown` when that was saved, and
  *   {@link LEGACY_SESSION_PROVIDER} when nothing was;
  * - `null` when the records could not be read. The provider is then not known,
@@ -52,8 +55,10 @@ async function readRecordedProviders(
 export async function resolveSavedProviders(
   rows: readonly SavedSessionRow[],
 ): Promise<(string | null)[]> {
-  const ids = rows.filter((row) => !namesItsProvider(row)).map((row) => row.claudeSessionId);
-  const recorded = ids.length > 0 ? await readRecordedProviders([...new Set(ids)]) : null;
+  const unsettled = rows
+    .filter((row) => !namesItsProvider(row))
+    .map(({ claudeSessionId, workingDir }) => ({ claudeSessionId, workingDir }));
+  const recorded = unsettled.length > 0 ? await readRecordedProviders(unsettled) : null;
   return rows.map((row) => {
     if (namesItsProvider(row)) return row.provider;
     const answer = recorded?.[row.claudeSessionId];
@@ -69,10 +74,19 @@ export async function resolveSavedProviders(
 }
 
 /** {@link resolveSavedProviders} for one session. */
-export async function resolveSavedProvider(
-  saved: string | undefined,
-  claudeSessionId: string,
-): Promise<string | null> {
-  const [provider] = await resolveSavedProviders([{ claudeSessionId, provider: saved }]);
+export async function resolveSavedProvider(row: SavedSessionRow): Promise<string | null> {
+  const [provider] = await resolveSavedProviders([row]);
   return provider;
+}
+
+/**
+ * Why nothing may be typed for a session whose provider settled as `provider`,
+ * or `null` when a CLI is known: its records could not be read (`null`), or
+ * the runner has none and the session was saved as `unknown`.
+ */
+export function providerRefusal(
+  provider: string | null,
+): "provider-unknown" | "provider-unrecorded" | null {
+  if (provider === null) return "provider-unknown";
+  return provider === UNKNOWN_SESSION_PROVIDER ? "provider-unrecorded" : null;
 }
