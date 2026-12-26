@@ -322,11 +322,75 @@ pub async fn fresh_pass(app: &tauri::AppHandle, grace: Duration) -> FreshPass {
         None => ObservedInputs::default(),
     };
 
+    publish_work_status(app, pass.as_ref(), &observed);
+
     FreshPass {
         pass,
         status_fetch,
         observed,
         unknowns,
+    }
+}
+
+/// Tauri event telling the webview which terminals host a session coord reads
+/// as finished. The webview trims a hidden finished pane's scrollback on it.
+pub const TERMINAL_WORK_STATUS_EVENT: &str = "terminal-work-status";
+
+/// Payload of [`TERMINAL_WORK_STATUS_EVENT`].
+///
+/// The same coord-resolved value `/restart-readiness` reports, from the same
+/// pass, never a second source. It is therefore sent only when a pass runs:
+/// on the finished-session wind-down's own timer while that is on, and on
+/// every `/restart-readiness` read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalWorkStatusEvent {
+    /// `terminalId` → whether its session's work is finished; `null` = the
+    /// terminal hosts a session whose status is UNKNOWN. A terminal hosting no
+    /// session, or one that cannot be told, is absent, and absent is unknown:
+    /// each event is the whole picture, so an empty one is sent too.
+    pub finished: std::collections::BTreeMap<String, Option<bool>>,
+}
+
+/// Pure half of [`publish_work_status`]. Several sessions on one terminal: it
+/// is finished only when every one is, and unknown when any of them is.
+fn terminal_work_status(
+    processes: &[LiveClaudeProcess],
+    terminal_by_session: &HashMap<String, String>,
+) -> TerminalWorkStatusEvent {
+    let mut event = TerminalWorkStatusEvent::default();
+    for process in processes.iter().filter(|p| !p.nested_under_claude) {
+        let Some(terminal) = process
+            .session_id
+            .as_ref()
+            .and_then(|sid| terminal_by_session.get(sid))
+        else {
+            continue;
+        };
+        let finished = match work_status_for(process) {
+            WorkStatus::Finished => Some(true),
+            WorkStatus::NotFinished => Some(false),
+            WorkStatus::Unknown => None,
+        };
+        event
+            .finished
+            .entry(terminal.clone())
+            .and_modify(|all| *all = all.zip(finished).map(|(a, b)| a && b))
+            .or_insert(finished);
+    }
+    event
+}
+
+fn publish_work_status(
+    app: &tauri::AppHandle,
+    pass: Option<&TrackingHealthPass>,
+    observed: &ObservedInputs,
+) {
+    use tauri::Emitter;
+    let Some(pass) = pass else { return };
+    let event = terminal_work_status(&pass.report.terminal_hosted, &observed.terminal_by_session);
+    if let Err(e) = app.emit(TERMINAL_WORK_STATUS_EVENT, &event) {
+        tracing::debug!(error = %e, "emitting {TERMINAL_WORK_STATUS_EVENT} failed");
     }
 }
 
@@ -2090,6 +2154,49 @@ mod tests {
             wind_down: None,
             stray_wait_shells: 0,
         }
+    }
+
+    #[test]
+    fn a_terminals_work_status_is_what_coord_resolved_or_unknown() {
+        let by_session: HashMap<String, String> = [
+            ("done", "t-done"),
+            ("busy", "t-busy"),
+            ("silent", "t-silent"),
+            ("shared-a", "t-shared"),
+            ("shared-b", "t-shared"),
+            ("half-a", "t-half"),
+            ("half-b", "t-half"),
+        ]
+        .into_iter()
+        .map(|(s, t)| (s.to_string(), t.to_string()))
+        .collect();
+        let mut nested = process(Some("busy"), Some("finished"));
+        nested.nested_under_claude = true;
+        let event = terminal_work_status(
+            &[
+                process(Some("done"), Some("finished")),
+                process(Some("busy"), Some("working")),
+                nested,
+                process(Some("silent"), None),
+                process(Some("shared-a"), Some("finished")),
+                process(Some("shared-b"), Some("working")),
+                process(Some("half-a"), Some("finished")),
+                process(Some("half-b"), None),
+                process(Some("no-terminal"), Some("finished")),
+            ],
+            &by_session,
+        );
+        let want = [
+            ("t-busy", Some(false)),
+            ("t-done", Some(true)),
+            ("t-half", None),
+            ("t-shared", Some(false)),
+            ("t-silent", None),
+        ];
+        assert_eq!(
+            event.finished.into_iter().collect::<Vec<_>>(),
+            want.map(|(t, f)| (t.to_string(), f)).to_vec()
+        );
     }
 
     /// The residue judgement folds into a member state: definite outranks
