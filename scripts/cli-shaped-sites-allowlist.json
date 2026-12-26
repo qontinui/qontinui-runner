@@ -1087,7 +1087,7 @@
       "pattern": "lit:claude",
       "count": 1,
       "class": "K",
-      "reason": "rows, tabs and profiles saved before the provider field existed are Claude Code's, the only CLI then hosted; callers holding one pass this by name"
+      "reason": "the last-resort guess for a saved session id with neither a saved provider nor a lifecycle record; builds that saved no provider could already launch Codex, so resolveSavedProvider reads the runner's record first"
     },
     {
       "file": "src/components/terminal/providerAdapter.ts",

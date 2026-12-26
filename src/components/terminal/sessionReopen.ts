@@ -11,11 +11,17 @@
  * here is focused instead, and one running elsewhere, or whose placement is
  * unknown, is refused with the reason.
  *
- * Pure: no React, no Tauri.
+ * Whether a session CAN be resumed is decided from its row's provider and id
+ * when it is reopened, never from the command the close recorded: a close made
+ * while the CLI profiles could not be read recorded none, for good.
+ *
+ * No React. The plan reads the cached CLI profiles, so its callers load them
+ * first.
  */
 
 import { describeThrown } from "@/lib/utils";
 
+import { cliProfilesLoaded, loadCliProfiles, resumeCommandText } from "./providerAdapter";
 import type {
   ClosedSession,
   SessionOrg,
@@ -28,6 +34,8 @@ import type { SessionLocation } from "./sessionStatusModel";
 export interface ReopenRow {
   sessionId: string;
   source: "transcript" | "tab";
+  /** CLI profile id owning the session. */
+  provider: string;
   status: { location: SessionLocation };
 }
 
@@ -68,15 +76,15 @@ export function groupRestore(
   };
 }
 
-/** What reopening `entry` would do, given the rows the manager lists now. */
+/**
+ * What reopening `entry` would do, given the rows the manager lists now and the
+ * CLI profiles loaded so far (`loadCliProfiles`).
+ */
 export function planReopen<R extends ReopenRow>(
   entry: ClosedSession,
   rows: readonly R[],
   org: SessionOrg | null,
 ): ReopenPlan<R> {
-  if (entry.resumeCmd === null) {
-    return { kind: "refused", reason: "it closed with no resume command" };
-  }
   const row = rows.find((r) => r.source === "transcript" && r.sessionId === entry.sessionKey);
   if (!row) return { kind: "refused", reason: "its transcript is not listed on this runner" };
   const location = row.status.location;
@@ -92,6 +100,15 @@ export function planReopen<R extends ReopenRow>(
       kind: "refused",
       reason: "it is running outside this runner — a resume would fork it",
     };
+  }
+  if (!cliProfilesLoaded()) {
+    return {
+      kind: "refused",
+      reason: "how its CLI resumes a session could not be read from the runner — try again",
+    };
+  }
+  if (resumeCommandText(row.provider, row.sessionId) === null) {
+    return { kind: "refused", reason: "its CLI has no known way to resume it" };
   }
   return { kind: "resume", row, ...groupRestore(entry, org) };
 }
@@ -137,6 +154,7 @@ export async function reopenClosedSession<R extends ReopenRow>(
   org: SessionOrg | null,
   effects: ReopenEffects<R>,
 ): Promise<ReopenResult> {
+  await loadCliProfiles();
   const plan = planReopen(entry, rows, org);
   if (plan.kind === "refused") return { state: "not-done", detail: `not reopened: ${plan.reason}` };
   try {

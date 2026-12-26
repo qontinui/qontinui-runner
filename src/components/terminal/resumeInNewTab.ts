@@ -28,12 +28,7 @@ import { describeThrown } from "@/lib/utils";
 import { loadDefaultConfigHome, resolveAccountDir, typedConfigDir } from "./defaultConfigHome";
 import { rememberSessionId } from "./lastKnownSessionIds";
 import { fetchLiveClaudeSessionRead } from "./liveClaudeSessions";
-import {
-  cliProfilesLoaded,
-  LEGACY_SESSION_PROVIDER,
-  loadCliProfiles,
-  providerDescriptorFor,
-} from "./providerAdapter";
+import { cliProfilesLoaded, loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
 import { runClaimedRestoreResume, withForkSession } from "./resumeGate";
 import {
   buildPickerAnswer,
@@ -41,6 +36,7 @@ import {
   typeResumeAndVerify,
   type TypeAndVerifyOptions,
 } from "./resumeVerification";
+import { resolveSavedProvider } from "./savedSessionProvider";
 import {
   buildSessionOpenArgs,
   noteRecordedZone,
@@ -69,7 +65,7 @@ export interface ResumeTarget {
    * safely is refused here (`needs-account`, see `resolveAccountDir`).
    */
   configDir: string | undefined;
-  /** Provider owning the session (absent = saved before rows carried one: `LEGACY_SESSION_PROVIDER`). */
+  /** Provider owning the session (absent = the row was saved without one: `resolveSavedProvider`). */
   provider?: string;
 }
 
@@ -77,6 +73,7 @@ export interface ResumeTarget {
 export type ResumeFailure =
   | "invalid-session-id"
   | "needs-account"
+  | "provider-unknown"
   | "terminal-only"
   | "already-running"
   | "liveness-unknown"
@@ -97,6 +94,8 @@ export function describeResumeFailure(failure: ResumeFailure): string {
       return "the session id is not shell-safe";
     case "needs-account":
       return "account unknown — its account directory cannot be typed safely (not shell-safe, or possibly the unreadable default account)";
+    case "provider-unknown":
+      return "could not read which CLI it belongs to — nothing was typed, try again";
     case "terminal-only":
       return "the runner does not bring this CLI's conversations back on its own — only its terminal";
     case "already-running":
@@ -260,6 +259,10 @@ export async function resumeInNewTab(
     return { kind: "failed", failure: "needs-account", tabId: null };
   }
   const { recordDir, typedDir } = dirs;
+  const provider = await resolveSavedProvider(target.provider, claudeSessionId);
+  if (provider === null) {
+    return { kind: "failed", failure: "provider-unknown", tabId: null };
+  }
   if (!options.allowLive) {
     const verdict = await preTypeLiveness(claudeSessionId, deps.liveSessionIds);
     if (verdict !== null) return { kind: "failed", failure: verdict, tabId: null };
@@ -286,7 +289,6 @@ export async function resumeInNewTab(
   // The tab and the last-known id carry the TYPED form: the default home's
   // explicit path goes to the registry record only (and to the tab's
   // never-typed `claudeRecordConfigDir`, which a Retry records under).
-  const provider = target.provider ?? LEGACY_SESSION_PROVIDER;
   deps.updateTab(tabId, {
     claudeSessionId,
     claudeConfigDir: typedDir,
@@ -423,6 +425,10 @@ export async function forkInNewTab(
   if (dirs === null) {
     return { kind: "failed", failure: "needs-account", tabId: null };
   }
+  const provider = await resolveSavedProvider(target.provider, claudeSessionId);
+  if (provider === null) {
+    return { kind: "failed", failure: "provider-unknown", tabId: null };
+  }
   const tabId = await deps.createTerminal(forkTitle, target.workingDir, undefined, spawnSource);
   if (!tabId) return { kind: "failed", failure: "not-created", tabId: null };
   deps.onTabCreated?.(tabId);
@@ -432,7 +438,7 @@ export async function forkInNewTab(
     tabId,
     claudeSessionId,
     configDir: dirs.typedDir,
-    provider: target.provider ?? LEGACY_SESSION_PROVIDER,
+    provider,
     updateTab: deps.updateTab,
     defaultConfigHome: deps.defaultConfigHome,
   });
@@ -459,22 +465,30 @@ export type ProfileResumeSkip = "in-flight" | "skip-alive" | "skip-unknown";
  * live one; an unreadable registry skips every item (`skip-unknown`).
  * `resumeOne` is started, not awaited, and the claim stays held until it
  * settles plus the grace.
+ *
+ * Each item's provider is settled FIRST (`resolveSavedProvider`, one shared
+ * records read, none when every item names its own), so that lookup never sits
+ * between the liveness read and the typing. `resumeOne` is handed the answer;
+ * `null` means it could not be read.
  */
-export async function resumeProfileBatch<T extends { claudeSessionId: string }>(
+export async function resumeProfileBatch<T extends { claudeSessionId: string; provider?: string }>(
   items: readonly T[],
   deps: {
     readLiveIds: () => Promise<ReadonlySet<string> | null>;
-    resumeOne: (item: T) => Promise<unknown>;
+    resumeOne: (item: T, provider: string | null) => Promise<unknown>;
     onSkip?: (item: T, why: ProfileResumeSkip) => void;
   },
 ): Promise<void> {
   let liveIds: Promise<ReadonlySet<string> | null> | undefined;
   const readOnce = () => (liveIds ??= deps.readLiveIds());
-  for (const item of items) {
+  const providers = await Promise.all(
+    items.map((item) => resolveSavedProvider(item.provider, item.claudeSessionId)),
+  );
+  for (const [i, item] of items.entries()) {
     const result = await runClaimedRestoreResume(
       item.claudeSessionId,
       async () => decideColdResume(await readOnce(), item.claudeSessionId),
-      () => deps.resumeOne(item),
+      () => deps.resumeOne(item, providers[i]),
     );
     if (result.kind === "typing") continue;
     deps.onSkip?.(
@@ -521,6 +535,8 @@ export interface ResumeProfileSessionDeps {
  * resume: only a provider whose profile claims a full restore is typed. Any
  * other — a terminal-only CLI, or one the runner serves no profile for — leaves
  * the zone its terminal and says so through the same note a boot restore shows.
+ * A provider that could not be read (`null`) types nothing either: the tab is
+ * parked in its Retry, which asks again, and is stamped with no provider.
  */
 export async function resumeProfileSession(
   deps: ResumeProfileSessionDeps,
@@ -528,17 +544,21 @@ export async function resumeProfileSession(
     tabId: string;
     claudeSessionId: string;
     configDir: string | undefined;
-    /** Provider owning the session. */
-    provider: string;
+    /** Provider owning the session, as `resumeProfileBatch` settled it; `null` = unreadable. */
+    provider: string | null;
     recordOpen: SessionOpenArgs;
   },
 ): Promise<ResumeAttempt> {
-  const { tabId, claudeSessionId } = args;
+  const { tabId, claudeSessionId, provider } = args;
   const call = deps.invokeFn ?? ((cmd, cmdArgs) => invoke(cmd, cmdArgs));
   // Profiles that did not load say nothing about the provider: that case falls
   // through to `runVerifiedResume`, which types nothing and leaves a Retry.
   await loadCliProfiles();
-  if (cliProfilesLoaded() && providerDescriptorFor(args.provider)?.restoreTier() !== "full") {
+  if (
+    provider !== null &&
+    cliProfilesLoaded() &&
+    providerDescriptorFor(provider)?.restoreTier() !== "full"
+  ) {
     deps.updateTab(tabId, { restoreTerminalOnly: true });
     return { kind: "failed", failure: "terminal-only", tabId };
   }
@@ -563,7 +583,7 @@ export async function resumeProfileSession(
     claudeSessionId,
     claudeConfigDir: dirs.typedDir,
     claudeRecordConfigDir: dirs.recordDir,
-    sessionProvider: args.provider,
+    sessionProvider: provider ?? undefined,
   });
   // `boot: false`: an operator-initiated resume, not a boot restore — the
   // backend sets only the pending marker (never the boot-restore census
@@ -572,12 +592,16 @@ export async function resumeProfileSession(
     (err: unknown) =>
       console.warn(`[TerminalSession] mark restore-pending failed for ${claudeSessionId}:`, err),
   );
+  if (provider === null) {
+    deps.updateTab(tabId, { isReconnecting: false, resumeFailed: true });
+    return { kind: "failed", failure: "provider-unknown", tabId };
+  }
   const outcome = await (deps.verify ?? runVerifiedResume)({
     terminalRefs: deps.terminalRefs,
     tabId,
     claudeSessionId,
     configDir: dirs.typedDir,
-    provider: args.provider,
+    provider,
     updateTab: deps.updateTab,
     defaultConfigHome: deps.defaultConfigHome,
     recordOpen: { ...args.recordOpen, configDir: dirs.recordDir },
@@ -604,8 +628,10 @@ export function retryResumeArgs(params: {
   assignments: Record<number, string>;
   tabs: OpenRecordTab[];
   pageId: string;
+  /** The session's provider, as `resolveSavedProvider` settled it for the tab. */
+  provider?: string;
 }): { claudeSessionId: string; configDir: string | undefined; recordOpen: SessionOpenArgs } | null {
-  const { tab, assignments, tabs, pageId } = params;
+  const { tab, assignments, tabs, pageId, provider } = params;
   if (!tab.claudeSessionId) return null;
   return {
     claudeSessionId: tab.claudeSessionId,
@@ -617,6 +643,7 @@ export function retryResumeArgs(params: {
       claudeSessionId: tab.claudeSessionId,
       configDir: tab.claudeRecordConfigDir ?? tab.claudeConfigDir,
       pageId,
+      provider,
     }),
   };
 }

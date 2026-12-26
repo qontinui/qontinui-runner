@@ -12,7 +12,8 @@ import { SinceRestartProvider } from "./SinceRestartContext";
 import { SinceRestartStrip } from "./SinceRestartStrip";
 import type { CommandResponse, TerminalSessionRecord } from "./types";
 import type { PastSession } from "./usePastSessions";
-import { pastSessionResumeTarget, retryResumeArgs } from "./resumeInNewTab";
+import { describeResumeFailure, pastSessionResumeTarget, retryResumeArgs } from "./resumeInNewTab";
+import { resolveSavedProvider } from "./savedSessionProvider";
 import { runGatedRetry } from "./resumeGate";
 import { fetchLiveClaudeHolders } from "./liveClaudeSessions";
 import { ResumeGateHost } from "./ResumeGateHost";
@@ -121,7 +122,7 @@ import {
 } from "./sessionRecordArgs";
 import { useRecordedZoneBackstop, zoneSyncRestoreComplete } from "./useRecordedZoneBackstop";
 import { buildAiLaunchCommandForTab } from "./aiLaunchCommand";
-import { LEGACY_SESSION_PROVIDER, loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
+import { loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
 import {
   getActiveProjectHint,
   subscribeActiveProject,
@@ -1178,9 +1179,27 @@ function TerminalPageInner({
   // (item 3 — the restore no longer re-asserts before verification, so the
   // verified branch owns it).
   const handleRetryResume = useCallback(
-    (tabId: string) => {
+    async (tabId: string) => {
+      const sessionTab = tabsRef.current.find((t) => t.id === tabId);
+      if (!sessionTab?.claudeSessionId) return;
+      // A tab whose session came from a row saved without a provider: ask the
+      // runner's record. Unreadable = unknown, so nothing is typed and the tab
+      // keeps this Retry.
+      const provider = await resolveSavedProvider(
+        sessionTab.sessionProvider,
+        sessionTab.claudeSessionId,
+      );
+      if (provider === null) {
+        setNotification({
+          message: `Could not resume "${sessionTab.title}": ${describeResumeFailure("provider-unknown")}`,
+          type: "error",
+        });
+        return;
+      }
+      // The lookup may have taken a while: act on the tab as it is now, and not
+      // at all if it was closed or now holds another session.
       const tab = tabsRef.current.find((t) => t.id === tabId);
-      if (!tab) return;
+      if (tab?.claudeSessionId !== sessionTab.claudeSessionId) return;
       // The typed dir for the command, the never-typed record dir for the
       // verified re-assert (no origin — the backend preserves the row's).
       const retry = retryResumeArgs({
@@ -1188,6 +1207,7 @@ function TerminalPageInner({
         assignments: assignmentsRef.current,
         tabs: tabsRef.current,
         pageId,
+        provider,
       });
       if (!retry) return;
       // Gated like every click-resume (`runGatedRetry`): the Retry types into
@@ -1204,12 +1224,16 @@ function TerminalPageInner({
               type: "error",
             }),
           retry: () => {
-            updateTab(tabId, { resumeFailed: false, isReconnecting: true });
+            updateTab(tabId, {
+              resumeFailed: false,
+              isReconnecting: true,
+              sessionProvider: provider,
+            });
             return runVerifiedResume({
               terminalRefs: terminalRefs.current,
               tabId,
               ...retry,
-              provider: tab.sessionProvider ?? LEGACY_SESSION_PROVIDER,
+              provider,
               updateTab,
             });
           },

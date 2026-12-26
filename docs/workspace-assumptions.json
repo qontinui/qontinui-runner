@@ -1084,7 +1084,7 @@
     {
       "class": "os_bound_tooling",
       "file": "src/session/tracking_health.rs",
-      "symbol": "const WORK_CHILD_IMAGES",
+      "symbol": "const WORK_SHELL_IMAGES",
       "excerpt": "\"powershell\",",
       "count": 1,
       "disposition": "fallback_correct",
@@ -1093,7 +1093,7 @@
     {
       "class": "os_bound_tooling",
       "file": "src/session/tracking_health.rs",
-      "symbol": "const WORK_CHILD_IMAGES",
+      "symbol": "const WORK_SHELL_IMAGES",
       "excerpt": "\"pwsh\",",
       "count": 1,
       "disposition": "fallback_correct",

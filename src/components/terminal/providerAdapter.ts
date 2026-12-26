@@ -24,11 +24,12 @@
 import { invoke } from "@tauri-apps/api/core";
 
 /**
- * The provider of a saved row, tab or profile that carries none: those were
- * written before the provider field existed, when Claude Code was the only CLI
- * the runner hosted. The resume functions require a provider, so a caller
- * holding such a row passes this by name — never for a session whose provider
- * is merely unknown.
+ * The provider ASSUMED for a saved session id when neither the saved row nor
+ * the runner's lifecycle records name one. A missing provider is not evidence
+ * of this CLI on its own: builds that saved rows without the field could
+ * already launch Codex. `resolveSavedProvider` (`savedSessionProvider.ts`) is
+ * therefore the door for such a row — it asks the runner's record first and
+ * falls back to this only when there is no record.
  */
 export const LEGACY_SESSION_PROVIDER = "claude";
 

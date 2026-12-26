@@ -12,7 +12,10 @@
  * Plus the per-item contract of every other bulk action.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 
 import {
   bulkAddToGroup,
@@ -384,10 +387,19 @@ interface LiveRow extends ReopenRow {
 }
 
 function liveRow(id: string, location: SessionLocation): LiveRow {
-  return { sessionId: id, title: id, source: "transcript", status: { location } };
+  return {
+    sessionId: id,
+    title: id,
+    source: "transcript",
+    provider: "claude",
+    status: { location },
+  };
 }
 
 describe("reopen after close", () => {
+  beforeEach(() => setCliProfiles(served as ServedCliProfile[]));
+  afterEach(() => resetCliProfiles());
+
   /** Close `a` (in group g) for real through the graceful path into the store. */
   async function closeIntoStore() {
     const store = memoryStore(

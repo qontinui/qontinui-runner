@@ -165,7 +165,7 @@ function viaSentence(via: string | null): string {
     case "graceful":
       return "The session exited on its exit command and the terminal closed.";
     case "no_live_claude":
-      return "No AI CLI was found there — the bare shell was closed.";
+      return "No session the runner can end was found there — the terminal was closed.";
     case "force":
       return "The terminal was force-closed.";
     default:
@@ -210,6 +210,20 @@ export function describeEndResult(r: RemoteSessionEndResult, wasForce = false): 
           offerForce: false,
           label: "already ending",
           headline: "Another end of this session is already in progress on the remote.",
+          detail: reason,
+          toneClass: "text-[#e0af68]",
+        };
+      }
+      if (reason?.startsWith("no_close_authority")) {
+        return {
+          outcome,
+          isEnded: false,
+          hidesRow: false,
+          offerForce: !wasForce,
+          label: "refused",
+          headline:
+            "The session is still running — the remote does not end a running session yet, and " +
+            "nothing was typed.",
           detail: reason,
           toneClass: "text-[#e0af68]",
         };
@@ -507,9 +521,9 @@ export function closeAllFinishedTitle(read: FinishedFleetRead, candidates: numbe
     case "ok":
       if (candidates === 0) return "No remote session is marked finished.";
       return (
-        `End ${candidates}${read.capped ? "+" : ""} finished session(s) on other devices, ` +
-        "each through its CLI's exit command. A session that is busy or wedged, or whose CLI has " +
-        "no known exit command, is refused and left running." +
+        `End ${candidates}${read.capped ? "+" : ""} finished session(s) on other devices. ` +
+        "One that is still running is refused for now and left running; a terminal with no " +
+        "session the runner can end is closed." +
         (read.capped ? " More finished sessions exist than one read covers." : "")
       );
   }

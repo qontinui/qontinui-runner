@@ -5,10 +5,22 @@
  * file, `sessionBulkActions.test.ts`.
  */
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+import { invoke } from "@tauri-apps/api/core";
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 
 import type { ClosedSession, MemberOrg, SessionOrg } from "./sessionOrgTypes";
-import { groupRestore, lastReopenable, planReopen, type ReopenRow } from "./sessionReopen";
+import {
+  groupRestore,
+  lastReopenable,
+  planReopen,
+  reopenClosedSession,
+  type ReopenRow,
+} from "./sessionReopen";
 import type { SessionLocation } from "./sessionStatusModel";
 
 const member = (groupId: string | null): MemberOrg => ({
@@ -52,11 +64,16 @@ const row = (
   sessionId: string,
   location: SessionLocation,
   source: "transcript" | "tab" = "transcript",
+  provider = "claude",
 ): ReopenRow => ({
   sessionId,
   source,
+  provider,
   status: { location },
 });
+
+beforeEach(() => setCliProfiles(served as ServedCliProfile[]));
+afterEach(() => resetCliProfiles());
 
 describe("groupRestore", () => {
   it("adds it back to the group it closed from", () => {
@@ -100,25 +117,55 @@ describe("planReopen", () => {
       reason: expect.stringContaining("unknown"),
     });
     expect(planReopen(closed("a"), [row("a", "outside-runner")], org({})).kind).toBe("refused");
-    expect(
-      planReopen(closed("a", { resumeCmd: null }), [row("a", "not-running")], org({})).kind,
-    ).toBe("refused");
     expect(planReopen(closed("a"), [row("a", "not-running", "tab")], org({})).kind).toBe("refused");
     expect(planReopen(closed("a"), [], org({})).kind).toBe("refused");
+  });
+
+  it("decides from the row's own CLI, whatever command the close recorded", () => {
+    const at = (resumeCmd: string | null, provider: string) =>
+      planReopen(
+        closed("a", { resumeCmd }),
+        [row("a", "not-running", "transcript", provider)],
+        org({}),
+      );
+    expect(at(null, "claude").kind).toBe("resume");
+    expect(at("claude --resume a", "unknown")).toMatchObject({
+      kind: "refused",
+      reason: expect.stringContaining("no known way to resume"),
+    });
+  });
+});
+
+describe("a session closed while the CLI profiles could not be read", () => {
+  const entry = closed("a", { resumeCmd: null, groupId: null });
+  const rows = [row("a", "not-running")];
+  const effects = () => ({ resume: vi.fn(), focus: vi.fn(), applyOrg: vi.fn() });
+
+  it("is refused only while they still cannot be, and reopens once they load", async () => {
+    resetCliProfiles();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("ipc down"));
+    const failed = effects();
+    expect(await reopenClosedSession(entry, rows, org({}), failed)).toMatchObject({
+      state: "not-done",
+      detail: expect.stringContaining("try again"),
+    });
+    expect(failed.resume).not.toHaveBeenCalled();
+
+    vi.mocked(invoke).mockResolvedValueOnce(served);
+    const loaded = effects();
+    expect((await reopenClosedSession(entry, rows, org({}), loaded)).state).toBe("done");
+    expect(loaded.resume.mock.calls).toEqual([[rows[0]]]);
+    warn.mockRestore();
   });
 });
 
 describe("lastReopenable (Ctrl+Shift+Backspace)", () => {
   it("takes the newest entry that would resume, passing over open and refused ones", () => {
-    const entries = [
-      closed("open"),
-      closed("refused", { resumeCmd: null }),
-      closed("b"),
-      closed("c"),
-    ];
+    const entries = [closed("open"), closed("refused"), closed("b"), closed("c")];
     const rows = [
       row("open", "on-screen"),
-      row("refused", "not-running"),
+      row("refused", "not-running", "transcript", "unknown"),
       row("b", "not-running"),
       row("c", "not-running"),
     ];
