@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createLogger } from "@/lib/logger";
+import { UNKNOWN_SESSION_PROVIDER } from "./providerAdapter";
 import {
   buildSessionOpenArgs,
   buildSessionSyncZoneArgs,
@@ -8,6 +9,7 @@ import {
   resolveZoneIndex,
   type OpenRecordTab,
   type RecordedZoneLedger,
+  type ZoneObservation,
 } from "./sessionRecordArgs";
 import type { TerminalWorkMode } from "./terminalWorkMode";
 import type { ZoneAssignments } from "./useZoneLayout";
@@ -62,6 +64,13 @@ interface RecordedZoneBackstopInput {
   restoreComplete: boolean;
 }
 
+/** Move an open record's zone, and nothing else. */
+function syncZone(obs: ZoneObservation): void {
+  invoke("terminal_session_sync_zone", buildSessionSyncZoneArgs(obs)).catch((err) => {
+    logger.warn(`terminal_session_sync_zone failed for ${obs.claudeSessionId}: ${err}`);
+  });
+}
+
 /**
  * Zone re-resolution backstop. Three jobs, one mechanism:
  *
@@ -84,6 +93,11 @@ interface RecordedZoneBackstopInput {
  *     terminal. It never re-asserts `terminal_session_record_open` for such a
  *     row: that refreshes `last_seen_at`, which is how ghost rows became
  *     immortal.
+ *
+ * A tab whose CLI is not known (no `sessionProvider`, or `unknown`) is never
+ * re-recorded either: an open record naming no provider is written as Claude
+ * Code's, and the tab's Retry would read that guess back as the runner's
+ * record. Its move goes through `terminal_session_sync_zone` too.
  *
  * `-1` is deliberately still a reachable recorded value: past the 9-zone
  * ceiling a live tab is genuinely unassigned, and nothing here clamps it to
@@ -129,13 +143,17 @@ export function useRecordedZoneBackstop({
       );
       for (const emit of reemits) {
         const tab = tabs.find((t) => t.id === emit.tabId);
+        if (!tab?.sessionProvider || tab.sessionProvider === UNKNOWN_SESSION_PROVIDER) {
+          syncZone(emit);
+          continue;
+        }
         invoke("terminal_session_record_open", {
           ...buildSessionOpenArgs({
             assignments,
             tabs,
             tabId: emit.tabId,
             claudeSessionId: emit.claudeSessionId,
-            configDir: tab?.claudeConfigDir,
+            configDir: tab.claudeConfigDir,
             pageId,
           }),
         }).catch((err) => {
@@ -144,13 +162,7 @@ export function useRecordedZoneBackstop({
           );
         });
       }
-      for (const obs of firstSeen) {
-        invoke("terminal_session_sync_zone", buildSessionSyncZoneArgs(obs)).catch((err) => {
-          logger.warn(
-            `terminal_session_sync_zone (first-seen zone) failed for ${obs.claudeSessionId}: ${err}`,
-          );
-        });
-      }
+      firstSeen.forEach(syncZone);
     }, ZONE_BACKSTOP_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [assignments, tabs, pageId, recordedZones, isTmux, restoreComplete]);

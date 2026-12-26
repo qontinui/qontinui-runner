@@ -999,6 +999,9 @@ export async function runVerifiedResume(params: {
       // verified-resume re-assert names exactly that tab (review r15 A6).
       reasserted = invoke("terminal_session_record_open", {
         ...recordOpen,
+        // The CLI whose handshake just verified. Unnamed, a row pruned
+        // meanwhile would be re-created as Claude Code's.
+        provider,
         terminalId: tabId,
         verifiedResume: true,
       }).catch((err) => {

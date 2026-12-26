@@ -1932,8 +1932,8 @@ pub(crate) fn record_session_open(
 /// downgrade a known one:
 ///
 /// - the provider the caller names (the tab's launch provider);
-/// - else the existing record's — an unnamed re-record (a zone re-resolve, a
-///   post-resume re-assert) is about the session the store already holds;
+/// - else the existing record's — an unnamed re-record is about the session the
+///   store already holds;
 /// - else Claude. A frontend that names no provider for a NEW record bound the
 ///   id through a Claude-specific channel: the Claude transcript mtime capture,
 ///   Claude Code's live session registry, or the Claude `--session-id` pin.
@@ -2811,7 +2811,7 @@ pub fn terminal_session_list_history(
     })
 }
 
-/// Which CLI each of `ids` was recorded under
+/// Which CLI each of `sessions` belongs to
 /// ([`crate::session::recorded_provider::recorded_providers`]): for a session
 /// id saved in a zone profile or layout without its provider. Answers every id
 /// asked, telling "no record" from "could not be read". Never says what to
@@ -2819,7 +2819,7 @@ pub fn terminal_session_list_history(
 #[tauri::command]
 pub async fn terminal_session_recorded_providers(
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
-    ids: Vec<String>,
+    sessions: Vec<crate::session::recorded_provider::SavedSession>,
 ) -> Result<
     std::collections::HashMap<String, crate::session::recorded_provider::RecordedProvider>,
     String,
@@ -2827,7 +2827,7 @@ pub async fn terminal_session_recorded_providers(
     let store = store.inner().clone();
     spawn_blocking_tracked(move || {
         let snapshot_path = crate::session::session_lifecycle_store::snapshot_history_path();
-        crate::session::recorded_provider::recorded_providers(&store, &snapshot_path, &ids)
+        crate::session::recorded_provider::recorded_providers(&store, &snapshot_path, &sessions)
     })
     .await
     .map_err(|e| format!("recorded provider read failed: {e}"))

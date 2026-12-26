@@ -13,7 +13,7 @@ import { SinceRestartStrip } from "./SinceRestartStrip";
 import type { CommandResponse, TerminalSessionRecord } from "./types";
 import type { PastSession } from "./usePastSessions";
 import { describeResumeFailure, pastSessionResumeTarget, retryResumeArgs } from "./resumeInNewTab";
-import { resolveSavedProvider } from "./savedSessionProvider";
+import { providerRefusal, resolveSavedProvider } from "./savedSessionProvider";
 import { runGatedRetry } from "./resumeGate";
 import { fetchLiveClaudeHolders } from "./liveClaudeSessions";
 import { ResumeGateHost } from "./ResumeGateHost";
@@ -942,7 +942,7 @@ function TerminalPageInner({
       claudeSessionId: string,
       configDir: string | undefined,
       origin: SessionOrigin,
-      provider?: string,
+      provider: string,
     ) => {
       const args = buildSessionOpenArgs({
         assignments: assignmentsRef.current,
@@ -1201,15 +1201,17 @@ function TerminalPageInner({
       const sessionTab = tabsRef.current.find((t) => t.id === tabId);
       if (!sessionTab?.claudeSessionId) return;
       // A tab whose session came from a row saved without a provider: ask the
-      // runner's record. Unreadable = unknown, so nothing is typed and the tab
-      // keeps this Retry.
-      const provider = await resolveSavedProvider(
-        sessionTab.sessionProvider,
-        sessionTab.claudeSessionId,
-      );
-      if (provider === null) {
+      // runner's record. Unreadable or unrecorded = not known, so nothing is
+      // typed, the notice says why, and the tab keeps this Retry.
+      const provider = await resolveSavedProvider({
+        claudeSessionId: sessionTab.claudeSessionId,
+        provider: sessionTab.sessionProvider,
+        workingDir: sessionTab.workingDir,
+      });
+      const refusal = providerRefusal(provider);
+      if (provider === null || refusal !== null) {
         setNotification({
-          message: `Could not resume "${sessionTab.title}": ${describeResumeFailure("provider-unknown")}`,
+          message: `Could not resume "${sessionTab.title}": ${describeResumeFailure(refusal ?? "provider-unknown")}`,
           type: "error",
         });
         return;

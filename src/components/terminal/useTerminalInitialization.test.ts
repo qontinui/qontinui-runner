@@ -613,7 +613,11 @@ describe("runVerifiedResume", () => {
       }),
     ).resolves.toBe("verified");
     const reassert = sent.find(([cmd]) => cmd === "terminal_session_record_open");
-    expect(reassert?.[1]).toEqual({ ...RECORD_OPEN, verifiedResume: true });
+    expect(reassert?.[1]).toEqual({
+      ...RECORD_OPEN,
+      provider: "claude",
+      verifiedResume: true,
+    });
     expect(sent.map(([cmd]) => cmd)).toContain("terminal_session_clear_restore_pending");
     warn.mockRestore();
   });
@@ -683,6 +687,7 @@ describe("runVerifiedResume", () => {
     // donor of the tab created for it (review r14 A1).
     expect(mockInvoke).toHaveBeenCalledWith("terminal_session_record_open", {
       ...RECORD_OPEN,
+      provider: "claude",
       verifiedResume: true,
     });
   });
@@ -707,6 +712,7 @@ describe("runVerifiedResume", () => {
     expect(mockInvoke).toHaveBeenCalledWith("terminal_session_record_open", {
       ...RECORD_OPEN,
       terminalId: "tab-1",
+      provider: "claude",
       verifiedResume: true,
     });
   });
