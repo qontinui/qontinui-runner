@@ -14,8 +14,9 @@
 //!   (see [`super::host_sizing`]) — the manifest cannot raise them, and it no
 //!   longer has to smuggle them through argv;
 //! - cargo artifacts go to a persistent per-repo CI target dir
-//!   (`<root>/.ci-target/<repo basename>`) — warm across dispatches, never
-//!   contending with the developer's own `target/`.
+//!   (`<root>/.ci-target/<repo basename>`, or `<repo basename>@<n>` while
+//!   dispatches of one repo overlap, see [`super::target_slot`]) — warm across
+//!   dispatches, never contending with the developer's own `target/`.
 //!
 //! Provisioning happens between the manifest read and the first step, in this
 //! order: tools ([`super::tools`]), siblings ([`super::sibling`]), then
@@ -72,6 +73,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use super::admission::DiskGate;
 use super::host_sizing;
 use super::manifest::{CiManifest, CiStep};
 use super::reporting::{self, LinePusher, ProgressSink, StepSummary};
@@ -260,6 +262,42 @@ impl StepOutcome {
     }
 }
 
+/// End a dispatch this host could not set up: `cancelled` with the reason, since
+/// it says nothing about the code under test.
+async fn give_back(
+    sink: ProgressSink,
+    base: &str,
+    payload: &CiDispatchPayload,
+    workspace: DispatchWorkspace,
+    step: &str,
+    started: Instant,
+    reason: &str,
+) {
+    warn!(
+        "ci_node: giving back dispatch {}: {reason}",
+        payload.dispatch_id
+    );
+    sink.push(&format!("[ci-node] {reason}"));
+    let steps = [StepSummary {
+        name: format!("[setup] {step}"),
+        conclusion: "cancelled".to_string(),
+        duration_secs: started.elapsed().as_secs(),
+    }];
+    let tail = sink.finish().await;
+    let reported = reporting::post_result(
+        base,
+        &payload.dispatch_id,
+        "cancelled",
+        &steps,
+        Some(reason),
+        &tail,
+        None,
+        None,
+    )
+    .await;
+    workspace.cleanup(reported).await;
+}
+
 /// Run one dispatch end-to-end. Never panics; always POSTs a result (via
 /// the retrying reporter) and always cleans up the worktree it created.
 ///
@@ -270,12 +308,17 @@ impl StepOutcome {
 /// lower that count, never raise it (`host_sizing`) — so the shares never
 /// oversubscribe the host. Passed through rather than re-read so the share
 /// below is the one admission decided.
+///
+/// `reclaim_floor_gb` is the free-space floor the disk was found below, when
+/// removing idle CI targets might cover it: they are removed first, and the
+/// dispatch is given back if the disk is still short.
 pub(crate) async fn run_dispatch(
     payload: CiDispatchPayload,
     root: PathBuf,
     cancel: CancellationToken,
     host: host_sizing::HostCapacity,
     share_n: u32,
+    reclaim_floor_gb: Option<u64>,
 ) {
     let base = {
         let pinned = payload.coord_http_url.trim().trim_end_matches('/');
@@ -314,6 +357,42 @@ pub(crate) async fn run_dispatch(
     // may remove it, and a receipt only exists after `post_result` — so no
     // path out of this function can delete the JUnit before it is sent.
     let mut workspace = DispatchWorkspace::new(&root, &payload.repo, &payload.dispatch_id);
+
+    // ── Disk ──
+    //
+    // Here rather than at admission: the removal can take minutes, and `sink`
+    // is what renews coord's lease meanwhile.
+    if let Some(floor_gb) = reclaim_floor_gb {
+        sink.push("[ci-node] disk is short: removing idle CI targets");
+        let gate_root = root.clone();
+        let gate = tokio::task::spawn_blocking(move || {
+            super::admission::reclaim_then_disk_gate(&gate_root, floor_gb)
+        })
+        .await
+        .unwrap_or_else(|e| DiskGate::Reject(format!("disk reclaim failed: {e}")));
+        if let DiskGate::Reject(reason) = gate {
+            give_back(sink, &base, &payload, workspace, "disk", started, &reason).await;
+            return;
+        }
+    }
+
+    // ── Target slot ──
+    //
+    // BEFORE the checkout, and held to the end of this function: see
+    // `target_slot` for why the order matters. Declared ahead of `ci_job` so it
+    // is released only after that has killed the stray build processes it
+    // contains (an uncontained host has no such kill).
+    let target_slot = match super::target_slot::claim(
+        &root,
+        crate::agent_runtime::local_repo_name(&payload.repo),
+    ) {
+        Ok(slot) => slot,
+        Err(e) => {
+            let reason = format!("no CI target: {e}");
+            give_back(sink, &base, &payload, workspace, "target", started, &reason).await;
+            return;
+        }
+    };
 
     // ── Checkout ──
     sink.push(&format!(
@@ -540,10 +619,12 @@ pub(crate) async fn run_dispatch(
         }
     };
 
-    // Persistent per-repo CI target dir (warm across dispatches).
-    let ci_target_dir = root
-        .join(".ci-target")
-        .join(crate::agent_runtime::local_repo_name(&payload.repo));
+    // Persistent CI target dir (warm across dispatches), this dispatch's alone.
+    let ci_target_dir = target_slot.dir().to_path_buf();
+    sink.push(&format!(
+        "[ci-node] cargo target {}",
+        ci_target_dir.display()
+    ));
 
     let dispatch_env = DispatchEnv::build(
         build_jobs,
