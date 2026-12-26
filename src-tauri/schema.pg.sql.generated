@@ -1418,6 +1418,7 @@ CREATE TABLE atlas_managed.spec_proposals (
     last_error text,
     candidate_ir jsonb,
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
+    app_id text NOT NULL,
     CONSTRAINT spec_proposals_kind_chk CHECK ((kind = ANY (ARRAY['fullPage'::text, 'patch'::text])))
 );
 
@@ -9504,6 +9505,7 @@ CREATE TABLE coord.overlord_interventions (
     recorded_by_agent_id uuid,
     executed boolean,
     label_question_id uuid,
+    label_written boolean,
     CONSTRAINT ck_overlord_interventions_chain_root CHECK (((supersedes IS NULL) = (intervention_id = id))),
     CONSTRAINT ck_overlord_interventions_class_kind_has_label CHECK (((label_kind IS DISTINCT FROM 'class'::text) OR (operator_label IS NOT NULL))),
     CONSTRAINT ck_overlord_interventions_false_finish_not_e CHECK ((NOT ((label_kind = 'false_finish'::text) AND (operator_label = 'E'::text)))),
@@ -9512,6 +9514,7 @@ CREATE TABLE coord.overlord_interventions (
     CONSTRAINT ck_overlord_interventions_label_kind CHECK (((label_kind IS NULL) OR (label_kind = ANY (ARRAY['class'::text, 'false_finish'::text])))),
     CONSTRAINT ck_overlord_interventions_label_question_relayed CHECK (((label_question_id IS NULL) OR (NOT (label_source IS DISTINCT FROM 'operator_relayed'::text)))),
     CONSTRAINT ck_overlord_interventions_label_source CHECK (((label_source IS NULL) OR (label_source = ANY (ARRAY['operator_page'::text, 'operator_relayed'::text, 'recheck_gate'::text, 'agent'::text, 'unknown'::text])))),
+    CONSTRAINT ck_overlord_interventions_label_written_has_source CHECK (((label_written IS NOT TRUE) OR (label_source IS NOT NULL))),
     CONSTRAINT ck_overlord_interventions_legacy_cutoff CHECK (((NOT legacy_class) OR (observed_at < '2026-10-17 22:00:00+00'::timestamp with time zone))),
     CONSTRAINT ck_overlord_interventions_mode CHECK ((mode = ANY (ARRAY['shadow'::text, 'live'::text]))),
     CONSTRAINT ck_overlord_interventions_operator_label CHECK (((operator_label IS NULL) OR (operator_label = ANY (ARRAY['A'::text, 'B'::text, 'E'::text])) OR (legacy_class AND (operator_label = ANY (ARRAY['C'::text, 'D'::text, 'F'::text]))))),
@@ -9527,6 +9530,13 @@ CREATE TABLE coord.overlord_interventions (
 --
 
 COMMENT ON COLUMN coord.overlord_interventions.label_question_id IS 'The coord agent question whose operator answer THIS row relayed as its label (plan 2026-11-02-overlord-one-answer-relays-once-server-side). Set only on the relaying row (label_source = ''operator_relayed''); a successor does not inherit it. Unique per tenant: an answer relays once. operator_relayed rows written before the column existed stay NULL and are dated by recorded_at.';
+
+
+--
+-- Name: COLUMN overlord_interventions.label_written; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.overlord_interventions.label_written IS 'Whether THIS row wrote its own label (plan 2026-11-22-overlord-intervention-label-written-marker). true = this row wrote its label (operator page, agent or relay); false = it inherited its predecessor''s label columns, or wrote none; NULL = unknown: written by a coord build that predates the marker (every row before this revision, and rows written before coord stores it); once plan Phase 2 deploys, coord''s freshness rule counts it as a decision. Never inherited.';
 
 
 --
@@ -14730,7 +14740,7 @@ CREATE TABLE coord.twin_targets (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     production_url text,
-    CONSTRAINT twin_targets_surface_check CHECK ((surface = ANY (ARRAY['vercel'::text, 'ecs'::text, 'npm'::text])))
+    CONSTRAINT twin_targets_surface_check CHECK ((surface = ANY (ARRAY['vercel'::text, 'ecs'::text, 'npm'::text, 'play'::text, 'eas_update'::text, 'pypi'::text])))
 );
 
 
@@ -14812,6 +14822,64 @@ COMMENT ON COLUMN coord.verification_judge_cases.verification_id IS 'The coord.w
 --
 
 COMMENT ON COLUMN coord.verification_judge_cases.labelled_by IS 'Operator principal id or agent/device session id, derived by coord from the authenticated identity; coord::consequence for rows the in-process consequence sweep writes. Never a request body field.';
+
+
+--
+-- Name: verification_runs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.verification_runs (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    client_run_id uuid NOT NULL,
+    device_id uuid,
+    agent_id uuid,
+    session_id uuid,
+    repo text NOT NULL,
+    wrapper text NOT NULL,
+    subcommand text NOT NULL,
+    outcome text NOT NULL,
+    skip_reason text,
+    wait_secs integer,
+    duration_secs integer,
+    memory_shortfall_mb integer,
+    receiver_device_id uuid,
+    tree_sha text,
+    exit_code integer,
+    tests_run integer,
+    observed_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT verification_runs_nonnegative_check CHECK ((((wait_secs IS NULL) OR (wait_secs >= 0)) AND ((duration_secs IS NULL) OR (duration_secs >= 0)) AND ((memory_shortfall_mb IS NULL) OR (memory_shortfall_mb >= 0)) AND ((tests_run IS NULL) OR (tests_run >= 0)))),
+    CONSTRAINT verification_runs_outcome_check CHECK ((outcome = ANY (ARRAY['local'::text, 'local_after_queue'::text, 'offloaded'::text, 'offload_failed_then_local'::text, 'skipped'::text]))),
+    CONSTRAINT verification_runs_receiver_only_when_offloaded_check CHECK (((receiver_device_id IS NULL) OR (outcome = ANY (ARRAY['offloaded'::text, 'offload_failed_then_local'::text])))),
+    CONSTRAINT verification_runs_repo_length_check CHECK (((char_length(repo) >= 1) AND (char_length(repo) <= 200))),
+    CONSTRAINT verification_runs_skip_reason_iff_skipped_check CHECK (((outcome = 'skipped'::text) = (skip_reason IS NOT NULL))),
+    CONSTRAINT verification_runs_skip_reason_length_check CHECK (((skip_reason IS NULL) OR ((char_length(skip_reason) <= 500) AND (btrim(skip_reason) <> ''::text)))),
+    CONSTRAINT verification_runs_subcommand_length_check CHECK (((char_length(subcommand) >= 1) AND (char_length(subcommand) <= 64))),
+    CONSTRAINT verification_runs_tree_sha_shape_check CHECK (((tree_sha IS NULL) OR (tree_sha ~ '^[0-9a-f]{7,64}$'::text))),
+    CONSTRAINT verification_runs_wrapper_check CHECK ((wrapper = ANY (ARRAY['cargo-guard'::text, 'cargo-verify'::text])))
+);
+
+
+--
+-- Name: TABLE verification_runs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.verification_runs IS 'One row per Rust verification-wrapper invocation (cargo-guard.sh / cargo-verify.sh) and how it ended. Owned by coord; append-only.';
+
+
+--
+-- Name: COLUMN verification_runs.outcome; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.verification_runs.outcome IS 'local | local_after_queue | offloaded | offload_failed_then_local | skipped. skipped = the caller declared the verification skipped; skip_reason is required iff skipped.';
+
+
+--
+-- Name: COLUMN verification_runs.tests_run; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.verification_runs.tests_run IS 'Tests the run executed, or NULL when UNKNOWN (no test run, a cache hit, an uncountable output). NULL is never zero.';
 
 
 --
@@ -29134,6 +29202,14 @@ ALTER TABLE ONLY coord.verification_judge_cases
 
 
 --
+-- Name: verification_runs verification_runs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.verification_runs
+    ADD CONSTRAINT verification_runs_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: verified_advances verified_advances_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -32604,10 +32680,10 @@ CREATE INDEX regression_suites_ir_doc_id_idx ON atlas_managed.regression_suites 
 
 
 --
--- Name: spec_proposals_kind_target_uniq; Type: INDEX; Schema: atlas_managed; Owner: -
+-- Name: spec_proposals_app_kind_target_uniq; Type: INDEX; Schema: atlas_managed; Owner: -
 --
 
-CREATE UNIQUE INDEX spec_proposals_kind_target_uniq ON atlas_managed.spec_proposals USING btree (kind, COALESCE(pathname, spec_id));
+CREATE UNIQUE INDEX spec_proposals_app_kind_target_uniq ON atlas_managed.spec_proposals USING btree (app_id, kind, COALESCE(pathname, spec_id));
 
 
 --
@@ -33294,6 +33370,13 @@ CREATE INDEX idx_agent_logs_session ON coord.agent_logs USING btree (agent_sessi
 --
 
 CREATE INDEX idx_agent_logs_session_reported ON coord.agent_logs USING btree (tenant_id, agent_session_id) WHERE ((event = 'session_reported'::text) AND (agent_session_id IS NOT NULL) AND (tenant_id IS NOT NULL));
+
+
+--
+-- Name: idx_agent_logs_spawn_precedence_device; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_agent_logs_spawn_precedence_device ON coord.agent_logs USING btree (tenant_id, device_id, occurred_at DESC) WHERE (event = 'spawn_precedence'::text);
 
 
 --
@@ -35864,6 +35947,20 @@ CREATE INDEX idx_subproject_members_live_subproject ON coord.subproject_members 
 
 
 --
+-- Name: idx_subproject_members_rehome_live_session; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_subproject_members_rehome_live_session ON coord.subproject_members USING btree (tenant_id, id) WHERE ((added_by = 'reconciler:rehome'::text) AND (removed_at IS NULL) AND (member_kind = 'session'::text));
+
+
+--
+-- Name: idx_subproject_members_session_added; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_subproject_members_session_added ON coord.subproject_members USING btree (tenant_id, agent_session_id, added_at);
+
+
+--
 -- Name: idx_subproject_members_subproject_history; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -36197,6 +36294,20 @@ CREATE INDEX idx_user_overrides_tenant_recent ON coord.user_overrides USING btre
 --
 
 CREATE INDEX idx_verification_judge_cases_tenant_source_created ON coord.verification_judge_cases USING btree (tenant_id, label_source, created_at);
+
+
+--
+-- Name: idx_verification_runs_observed_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_verification_runs_observed_at ON coord.verification_runs USING btree (observed_at);
+
+
+--
+-- Name: idx_verification_runs_tenant_observed_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_verification_runs_tenant_observed_at ON coord.verification_runs USING btree (tenant_id, observed_at);
 
 
 --
@@ -37170,13 +37281,6 @@ CREATE INDEX ix_operator_touch_classifications_touch ON coord.operator_touch_cla
 --
 
 CREATE INDEX ix_operator_touches_tenant_emitted_at ON coord.operator_touches USING btree (tenant_id, emitted_at DESC);
-
-
---
--- Name: ix_operator_touches_tenant_open; Type: INDEX; Schema: coord; Owner: -
---
-
-CREATE INDEX ix_operator_touches_tenant_open ON coord.operator_touches USING btree (tenant_id, emitted_at DESC) WHERE (resolved_at IS NULL);
 
 
 --
@@ -38248,6 +38352,13 @@ CREATE UNIQUE INDEX uq_topic_members_live_topic_subproject ON coord.topic_member
 --
 
 CREATE UNIQUE INDEX uq_verification_judge_cases_verification_source ON coord.verification_judge_cases USING btree (verification_id, label_source) WHERE (verification_id IS NOT NULL);
+
+
+--
+-- Name: uq_verification_runs_tenant_client_run; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_verification_runs_tenant_client_run ON coord.verification_runs USING btree (tenant_id, client_run_id);
 
 
 --
