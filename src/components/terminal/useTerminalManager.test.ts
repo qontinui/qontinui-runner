@@ -622,6 +622,7 @@ describe("mergeReconnectedTabs", () => {
   it("a rebuilt live tab keeps what the backend list does not say", () => {
     const was = tab("a", {
       claudeSessionId: "s",
+      sessionProvider: "codex",
       claudeConfigDir: "/x",
       claudeRecordConfigDir: "/x",
       resumeFailed: true,
@@ -633,6 +634,7 @@ describe("mergeReconnectedTabs", () => {
     const [other] = mergeReconnectedTabs([was], [tab("a", { claudeSessionId: "s2" })], [], ["a"]);
     expect(other).toMatchObject({ claudeSessionId: "s2", tenantId: "ten" });
     expect(other.resumeFailed).toBeUndefined();
+    expect(other.sessionProvider).toBeUndefined();
     expect(other.claudeConfigDir).toBeUndefined();
   });
 
