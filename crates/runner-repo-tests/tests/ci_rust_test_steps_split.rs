@@ -632,9 +632,10 @@ fn an_expiry_is_explained_and_the_memory_peak_is_sampled() {
 
 #[test]
 fn the_compile_throttle_is_on_the_build_half_and_the_keychain_guard_on_both() {
-    // Phase 3 step 2 will move the `CARGO_BUILD_JOBS` value once a soak window
-    // of peaks exists. What must not happen meanwhile is the expression being
-    // flattened to a single literal, which silently retunes the ubuntu leg too.
+    // The hosted windows value moved on 2026-12-25 (pinned with its codegen
+    // units in `the_hosted_windows_test_build_carries_both_measured_settings`).
+    // What must not happen is the expression being flattened to a single
+    // literal, which silently retunes the ubuntu leg too.
     //
     // ⚠️ `CARGO_BUILD_JOBS` is asserted on the BUILD half ONLY, and that
     // narrowing is the point rather than an oversight. An earlier cut required
@@ -2877,6 +2878,61 @@ fn fmt_runs_first_and_the_zero_evidence_steps_are_gone() {
     assert!(
         other_audits.is_empty(),
         "`security` audits npm only through `{GATE}`: {other_audits:?}"
+    );
+}
+
+/// Plan 2026-11-25-shard-runner-candidate-ci-after-moving-it-off-the-hosted-queue,
+/// Phase 5: on hosted windows the build half runs four jobs AND 64 codegen
+/// units for the runner package. The five paired runs measured the two
+/// together; four jobs alone lost a pair. So one without the other is an
+/// unmeasured configuration, and so is either on a leg the trial did not run.
+#[test]
+fn the_hosted_windows_test_build_carries_both_measured_settings() {
+    let doc = ci_workflow();
+    let steps = job_steps(&doc, "test");
+    let step = find_step(&steps, BUILD);
+    let env = |key: &str| {
+        step.get("env")
+            .and_then(|e| e.get(key))
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("step `{BUILD}` must carry a `{key}` env entry"))
+            .to_string()
+    };
+
+    assert_eq!(
+        env("CARGO_BUILD_JOBS"),
+        "${{ matrix.platform == 'windows-latest' && (runner.environment == 'self-hosted' \
+         && (env.CARGO_BUILD_JOBS || '1') || '4') || (runner.environment == 'self-hosted' \
+         && env.CARGO_BUILD_JOBS || '1') }}",
+        "`{BUILD}`: 4 jobs on hosted windows, the exported cap (else 1) on a \
+         self-hosted leg, 1 on hosted ubuntu. A new value needs new paired runs; \
+         record them in the step's comment"
+    );
+    assert_eq!(
+        env("RUNNER_TEST_CODEGEN_UNITS"),
+        "${{ matrix.platform == 'windows-latest' && runner.environment == 'github-hosted' \
+         && '64' || '' }}",
+        "`{BUILD}`: 64 codegen units on hosted windows only, beside its 4 jobs"
+    );
+
+    let body = command_lines(step, BUILD);
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    for want in [
+        r#"if [ -n "$RUNNER_TEST_CODEGEN_UNITS" ]; then"#,
+        r#"codegen_config+=(--config "profile.dev.package.qontinui-runner.codegen-units=$RUNNER_TEST_CODEGEN_UNITS")"#,
+    ] {
+        assert!(
+            lines.contains(&want),
+            "`{BUILD}` must turn RUNNER_TEST_CODEGEN_UNITS into a \
+             `profile.dev` `--config`; missing `{want}`. Body was:\n{body}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with(TEST_BUILD_PREFIX) && l.contains(r#" "${codegen_config[@]}" "#)),
+        "`{BUILD}`'s cargo invocation must pass \"${{codegen_config[@]}}\", or the \
+         codegen setting is computed and never used. Body was:\n{body}"
     );
 }
 

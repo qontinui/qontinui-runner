@@ -1111,7 +1111,9 @@ jobs:
           df -h
 
       # 32 GB (was 16 → 24): sized as headroom for CARGO_BUILD_JOBS=2 in the test
-      # step. The test step runs JOBS=1 since 2026-10-27 (see below); the pagefile stays.
+      # step. The hosted Windows test step runs JOBS=4 with 64 codegen units since
+      # 2026-12-25 (see `Build Rust tests`): machine-wide commit peaked at 36.6 GB
+      # there, so this pagefile is still required.
       # The May 2026 windows OOMs (runs 25612844640 / 75193978255, PR #65)
       # happened at JOBS=2 with a 16 GB pagefile — two concurrent large-crate
       # rustc codegens exhausted the 16 GB RAM + 16 GB pagefile commit limit.
@@ -1126,8 +1128,8 @@ jobs:
       # the commit spike is transient peak, not steady-state; disk cost on
       # D: is the only cost. If JOBS=2 OOMs again at 32 GB, stop climbing:
       # revert the test step to JOBS=1 and keep this pagefile. (That happened
-      # on 2026-10-27, run 40449994591; the test step is now JOBS=1 on every
-      # leg.)
+      # on 2026-10-27, run 40449994591. JOBS=1 held on both hosted legs
+      # until 2026-12-25.)
       # Hosted only: the action needs admin, and a self-hosted Windows runner
       # account is not one. The pool's host provisions its own pagefile (the
       # nawa VM: 4 GiB on C: + 64 GiB on its data disk, scripts/winvm/).
@@ -1646,8 +1648,27 @@ jobs:
           #     the cap the "Self-hosted Windows: sibling cleanup, host
           #     preflight, compile caps and the persistent target" step exported
           #     (the host's per-registration memory budget / 5 GiB, clamped to
-          #     nproc), with the same '1' fallback. Hosted windows stays '1'.
-          CARGO_BUILD_JOBS: ${{ matrix.platform == 'windows-latest' && (runner.environment == 'self-hosted' && env.CARGO_BUILD_JOBS || '1') || (runner.environment == 'self-hosted' && env.CARGO_BUILD_JOBS || '1') }}
+          #     nproc), with the same '1' fallback.
+          #   - 2026-12-25: HOSTED windows goes to JOBS=4 together with
+          #     `codegen-units=64` for the `qontinui-runner` package (plan
+          #     2026-11-25-shard-runner-candidate-ci-after-moving-it-off-the-hosted-queue,
+          #     Phase 5). One unit, the runner bin compiled as a test, is ~85%
+          #     of this step. Five paired hosted runs (same commit, same
+          #     restored cache; base is JOBS=1 with the default codegen units)
+          #     were all faster, by 743, 196, 840, 337 and 857 s, median 743 s.
+          #     The test list did not change. The pairs mixed CPU models, so
+          #     read the median, not one pair. Peak commit was 35.0 GB for the
+          #     base and 36.4-36.6 GB here, against a 48-51 GB limit. The
+          #     2026-10-27 OOMs predate #3776, when the plain runner bin
+          #     compiled in this step too.
+          #     The two settings were measured TOGETHER: JOBS=4 or JOBS=2 with
+          #     the default codegen units each lost a pair, so do not keep one
+          #     without the other. If 0xc000001d / rustc-LLVM OOM recurs here,
+          #     revert both.
+          CARGO_BUILD_JOBS: ${{ matrix.platform == 'windows-latest' && (runner.environment == 'self-hosted' && (env.CARGO_BUILD_JOBS || '1') || '4') || (runner.environment == 'self-hosted' && env.CARGO_BUILD_JOBS || '1') }}
+          # Hosted windows only (the 2026-12-25 entry above); empty = cargo's
+          # default. Self-hosted and ubuntu legs were not measured.
+          RUNNER_TEST_CODEGEN_UNITS: ${{ matrix.platform == 'windows-latest' && runner.environment == 'github-hosted' && '64' || '' }}
         run: |
           # Hosted Linux only: memory and swap to the LIVE step log every 30 s.
           # This step can die there with the machine, and then no later step
@@ -1750,7 +1771,17 @@ jobs:
           # fixtures are `include_str!`ed, so the `src-tauri` cwd is fine.
           # CARGO_TARGET_DIR is unset in this job, so the workspace's `target/`
           # is where cargo puts them. Pinned by the shape test.
-          cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
+          #
+          # `codegen_config` is empty unless RUNNER_TEST_CODEGEN_UNITS is set. It
+          # names the one package, so the cached dependencies keep their
+          # fingerprints. `profile.dev`, not `profile.test`: `cargo build` uses
+          # its one requested profile for every unit, test harnesses included,
+          # so a `profile.test` override would do nothing here.
+          codegen_config=()
+          if [ -n "$RUNNER_TEST_CODEGEN_UNITS" ]; then
+            codegen_config+=(--config "profile.dev.package.qontinui-runner.codegen-units=$RUNNER_TEST_CODEGEN_UNITS")
+          fi
+          cargo build --tests --verbose "${codegen_config[@]}" -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
           echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
         shell: bash
 
@@ -2161,11 +2192,10 @@ jobs:
       # most, and a sampler that only ran on success would measure exactly the
       # population that did not need measuring.
       #
-      # Deliberately measurement-only. The retune (windows CARGO_BUILD_JOBS
-      # from 1 toward cargo's default; it was reverted from 2 to 1 on
-      # 2026-10-27 after OOMs at the 32 GB pagefile) is Phase 3 step 2 and waits on a soak
-      # window of these readings; tuning first against an unmeasured quantity
-      # is how the current value went stale.
+      # Deliberately measurement-only. Hosted windows moved from JOBS=1 to
+      # JOBS=4 with 64 codegen units on 2026-12-25, on paired runs that sampled
+      # the commit peak (see `Build Rust tests`). These readings show whether
+      # that peak still fits as the crate grows; read them before the next retune.
       #
       # The reading goes to the job LOG as well as the summary (Phase 3 step
       # 1b). A job summary is exposed by NO API — `gh api .../check-runs/<id>`

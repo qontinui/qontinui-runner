@@ -5,8 +5,9 @@
 #
 # WHAT IT IS: a `workflow_dispatch`-only measurement. It builds the test
 # binaries the way ci.yml's `test` job build half does (same toolchain, same
-# siblings, same packages, same system deps, same env, the same restored
-# cache), then runs them under `cargo nextest run --profile timings`
+# siblings, same packages, same system deps, the same restored cache, and the
+# same env except ci.yml's hosted windows job count and codegen units; see
+# `Build Rust tests` below), then runs them under `cargo nextest run --profile timings`
 # (.config/nextest.toml), which writes a JUnit report with one wall time per
 # test. It uploads the JUnit and prints the top 50 tests by wall time, with
 # which of them live in files that call `env_lock(` (src-tauri/src/ambient.rs).
@@ -322,8 +323,10 @@ jobs:
       - name: Build Rust tests
         env:
           QONTINUI_DISABLE_KEYCHAIN: "1"
-          # ci.yml's hosted value on both legs (its `Build Rust tests` comment
-          # holds the OOM ladder that put both at 1).
+          # ci.yml's hosted ubuntu value (its `Build Rust tests` comment holds
+          # the OOM ladder). ci.yml's hosted windows leg builds with 4 jobs and 64
+          # codegen units since 2026-12-25; this workflow stays at 1 on purpose,
+          # because it measures test times, not the build.
           CARGO_BUILD_JOBS: "1"
         run: |
           set -o pipefail
