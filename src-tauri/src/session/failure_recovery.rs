@@ -2247,6 +2247,7 @@ mod tests {
             had_finished: Some(false),
             pid_tracking: PidTracking::StillTracked,
             recovery_owned_by_caller: false,
+            interrupt_requested: false,
             failure_is_named: true,
             stderr: "boom".into(),
         };
