@@ -49,7 +49,14 @@
 //! to differ by precisely own WS with nothing on the wire saying so, which
 //! reads to an operator diffing them as a missing process.
 //!
-//! # Shipped DISABLED by default (§1.4)
+//! On Linux the same sample is taken of the runner's WebKitGTK processes, which
+//! are its direct children.
+//!
+//! # Healing ships DISABLED by default (§1.4)
+//!
+//! Sampling, the heartbeat fields and `/health` `webviewRenderer` run either
+//! way; the switch below decides only whether a breach leads to a reload. On
+//! Linux it never does yet: a breach is recorded, not acted on.
 //!
 //! `enabled` defaults to **`false`**; `QONTINUI_RUNNER_MEM_WATCHDOG_ENABLED=1`
 //! is the opt-in. Present but off, until a live calibration run sets defensible
@@ -148,6 +155,7 @@ use tauri::{AppHandle, Emitter};
 use tracing::{debug, error, info, warn};
 
 use crate::fleet::RendererMemoryHandles;
+use crate::renderer_health::{self, ProcessDetail, RendererHealth, ShadowState, WindowFacts};
 use crate::webview_recovery::{self, LatchReport, RecoveryOutcome, RecoveryReason};
 
 /// Tauri event the frontend listens on for the countdown toast and for both
@@ -219,6 +227,9 @@ pub struct WatchdogConfig {
     /// number" — §1.3's evidence-backed storm signal, one cycle early
     /// (`..._MIN_RECLAIM_BYTES`, default 64 MiB).
     pub min_reclaim_bytes: u64,
+    /// Whether the two ceilings mean something on this platform: the defaults
+    /// were fitted to WebView2, so elsewhere only values an operator SET count.
+    pub calibrated: bool,
 }
 
 impl Default for WatchdogConfig {
@@ -238,6 +249,7 @@ impl Default for WatchdogConfig {
             reload_window: Duration::from_secs(15 * 60),
             settle_secs: 20,
             min_reclaim_bytes: 64 * 1024 * 1024,
+            calibrated: cfg!(target_os = "windows"),
         }
     }
 }
@@ -312,6 +324,13 @@ impl WatchdogConfig {
                 0,
                 i64::MAX as u64,
             ),
+            calibrated: d.calibrated
+                || [
+                    "QONTINUI_RUNNER_MEM_WATCHDOG_CEILING_BYTES",
+                    "QONTINUI_RUNNER_MEM_WATCHDOG_RENDERER_CEILING_BYTES",
+                ]
+                .iter()
+                .all(|key| ceiling_was_set(env_raw(key).as_deref())),
         };
         cfg.warn_if_ring_is_bounded();
         cfg
@@ -532,6 +551,12 @@ fn env_u64_clamped(key: &str, default: u64, min: u64, max: u64) -> u64 {
         );
     }
     clamped
+}
+
+/// Whether [`env_u64_clamped`] would USE this value. One it cannot parse falls
+/// back to the default, which is not something an operator calibrated.
+fn ceiling_was_set(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.parse::<u64>().is_ok())
 }
 
 /// Pure half of [`env_u64_clamped`], so the bounds are assertable without
@@ -1176,8 +1201,9 @@ fn emit(app: &AppHandle, event: WatchdogEvent) {
 
 /// Start the watchdog background task.
 ///
-/// Always publishes the telemetry handles (so the heartbeat reports an honest
-/// zero baseline even when the watchdog is off), then returns immediately. The
+/// Always publishes the telemetry handles, then returns immediately. On Windows
+/// and Linux it samples whether or not healing is on; elsewhere nothing samples
+/// and the heartbeat keeps its zero baseline. The
 /// loop needs an [`AppHandle`] to run the recovery ladder and emit the UI
 /// events, so it is spawned from the Tauri `setup` hook like the other
 /// long-lived background tasks.
@@ -1186,30 +1212,37 @@ pub fn start(app: AppHandle) {
     // Touch the telemetry so the handles exist regardless of the opt-in gate.
     LazyLock::force(&TELEMETRY);
 
-    if !cfg.enabled {
-        info!(
-            "renderer_watchdog: OFF — this ships present-but-disabled until a live \
-             calibration run sets defensible thresholds (plan §1.4). Set \
-             QONTINUI_RUNNER_MEM_WATCHDOG_ENABLED=1 to opt in. The heartbeat will report a \
-             zeroed renderer-memory baseline, which is a BASELINE and not a measurement."
+    // Nothing to sample here (WKWebView's processes are not modelled). Say so
+    // and spawn nothing, rather than logging a protection that can never act.
+    if !cfg!(any(target_os = "windows", target_os = "linux")) {
+        warn!(
+            "renderer_watchdog: INOPERATIVE on this OS — it has no renderer sampler. No watchdog \
+             runs; the heartbeat reports a zeroed baseline, not a measurement, and /health \
+             webviewRenderer reads unknown."
         );
         return;
     }
 
-    // Opted in, but there is nothing to sample here: only Windows has the
-    // WebView2 process model this watchdog measures (WebKitGTK / WKWebView
-    // are not sampled). Say so and spawn nothing, rather than logging a
-    // protection that can never act.
-    if cfg!(not(target_os = "windows")) {
+    // Measuring is not gated on healing: a disabled watchdog still samples,
+    // publishes, and records what it WOULD have done.
+    let armed = heal_armed(cfg.enabled, HEAL_SUPPORTED);
+    SHADOW_ARMED.store(armed, Ordering::Relaxed);
+    if cfg.enabled && !armed {
         warn!(
-            "renderer_watchdog: INOPERATIVE on this OS — QONTINUI_RUNNER_MEM_WATCHDOG_ENABLED=1 \
-             is set, but only the Windows WebView2 renderer is sampled. No watchdog runs; the \
-             heartbeat reports a zeroed baseline, not a measurement."
+            "renderer_watchdog: QONTINUI_RUNNER_MEM_WATCHDOG_ENABLED=1 is set, but healing is not \
+             available on this OS yet — running in SHADOW: samples and would-have-healed events \
+             only, and nothing is reloaded"
         );
-        return;
+    } else if !armed {
+        info!(
+            "renderer_watchdog: SHADOW — sampling and publishing, healing OFF until a live \
+             calibration run sets defensible thresholds (plan §1.4). Set \
+             QONTINUI_RUNNER_MEM_WATCHDOG_ENABLED=1 to opt in to healing."
+        );
     }
 
     info!(
+        armed,
         tick_secs = cfg.tick.as_secs(),
         fast = format!(
             "{:.2} MB/min over {:.0} min",
@@ -1230,12 +1263,129 @@ pub fn start(app: AppHandle) {
          fragmentation, is outside this envelope and is webview_recovery's ladder)"
     );
 
+    SAMPLE_TICK_MS.store(
+        u64::try_from(cfg.tick.as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     tauri::async_runtime::spawn(async move {
-        run(app, cfg).await;
+        run(app, cfg, armed).await;
     });
 }
 
-async fn run(app: AppHandle, cfg: WatchdogConfig) {
+/// Whether a breach may lead to a heal on this OS at all.
+///
+/// `false` on Linux until three things hold (plan
+/// `2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-checked`,
+/// Phase 4): a recovery no longer re-runs the tab restore (plan
+/// `2026-12-02-every-webview-recovery-reruns-the-tab-restore-and-resurrects-a-closed-session`),
+/// a recovery can no longer exit the runner (Phase 3 of plan
+/// `2026-12-25-devops-a-ui-recovery-can-exit-the-runner-because-the-veto-ends-before-the-destroy`),
+/// and the ceilings have been calibrated from the fleet's shadow readings.
+const HEAL_SUPPORTED: bool = cfg!(target_os = "windows");
+
+/// The opt-in arms healing only where healing is supported.
+const fn heal_armed(opted_in: bool, supported: bool) -> bool {
+    opted_in && supported
+}
+
+/// Whether this process heals or only watches. For `/health`.
+static SHADOW_ARMED: AtomicBool = AtomicBool::new(false);
+/// Heals that would have started, had healing been armed.
+static WOULD_HAVE_HEALED: AtomicU64 = AtomicU64::new(0);
+/// The configured sampling period, so a reader can tell an old sample.
+static SAMPLE_TICK_MS: AtomicU64 = AtomicU64::new(30_000);
+/// The last sample as a `/health` reading.
+static HEALTH: Mutex<Option<RendererHealth>> = Mutex::new(None);
+
+/// `/health`'s `webviewRenderer` block. See [`crate::renderer_health`].
+pub fn health_json() -> serde_json::Value {
+    let health = match HEALTH.lock() {
+        Ok(g) => g.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    renderer_health::health_json(
+        health.as_ref(),
+        ShadowState {
+            armed: SHADOW_ARMED.load(Ordering::Relaxed),
+            would_have_healed: WOULD_HAVE_HEALED.load(Ordering::Relaxed),
+        },
+        // Two missed samples and a late one.
+        SAMPLE_TICK_MS.load(Ordering::Relaxed).saturating_mul(3),
+        unix_ms(),
+    )
+}
+
+/// Publish `snapshot` as the `/health` reading. Unlike [`publish_sample`] an
+/// empty snapshot IS published: `unknown` with a reason says more than a
+/// previous reading that silently ages.
+fn publish_health(
+    app: &AppHandle,
+    sample: Option<(&Snapshot, &[ProcessDetail])>,
+    breach: Option<Breach>,
+    cfg: &WatchdogConfig,
+) {
+    use tauri::Manager;
+    // Tauri's own lock is taken here, before ours.
+    let open = app.webview_windows();
+    let main_built_at_unix_ms = webview_recovery::main_window_built_at_ms()
+        .filter(|_| open.contains_key(qontinui_runner_lib::get_main_window_label()));
+    let mut g = match HEALTH.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let windows = WindowFacts {
+        webviews: open.len(),
+        main_built_at_unix_ms,
+        known_main: g.as_ref().and_then(|h| h.known_main),
+    };
+    let health = match sample {
+        Some((snapshot, details)) => renderer_health::assess(
+            snapshot,
+            details,
+            windows,
+            breach.map(Breach::as_str),
+            cfg.calibrated,
+            unix_ms(),
+        ),
+        None => RendererHealth::unreadable(windows, unix_ms()),
+    };
+    *g = Some(health);
+}
+
+/// Shadow mode's memory: each breach is recorded once, and at most one per
+/// [`SHADOW_REPORT_EVERY`], so a renderer sitting on or flapping around a
+/// threshold does not flood the incident log. A breach that begins inside the
+/// quiet hour is recorded when the hour ends, if it is still there.
+#[derive(Debug, Default)]
+struct ShadowReporter {
+    /// The current breach has been recorded.
+    reported: bool,
+    last_reported: Option<Instant>,
+}
+
+const SHADOW_REPORT_EVERY: Duration = Duration::from_secs(60 * 60);
+
+impl ShadowReporter {
+    /// Whether this observation is a heal that would have started now.
+    fn observe(&mut self, breaching: bool, now: Instant) -> bool {
+        if !breaching {
+            self.reported = false;
+            return false;
+        }
+        let due = self
+            .last_reported
+            .is_none_or(|at| now.duration_since(at) >= SHADOW_REPORT_EVERY);
+        if self.reported || !due {
+            return false;
+        }
+        self.reported = true;
+        self.last_reported = Some(now);
+        true
+    }
+}
+
+async fn run(app: AppHandle, cfg: WatchdogConfig, armed: bool) {
+    let mut shadow = ShadowReporter::default();
     let mut ring: VecDeque<Sample> = VecDeque::with_capacity(cfg.ring_capacity());
     let mut governor = HealGovernor::default();
     // Set once the ladder tells us this runner has no webview to heal
@@ -1247,11 +1397,14 @@ async fn run(app: AppHandle, cfg: WatchdogConfig) {
     loop {
         tokio::time::sleep(cfg.tick).await;
 
-        let snapshot = sample_webview2_subtree();
+        let Some((snapshot, details)) = sample_renderer_subtree().await else {
+            publish_health(&app, None, None, &cfg);
+            continue;
+        };
         publish_sample(&snapshot);
 
-        // Nothing to reason about: non-Windows builds, or a sample that could
-        // not read a single process. Keep the loop alive, skip breach logic —
+        // Nothing to reason about: a sample that could not read a single
+        // process. Keep the loop alive, skip breach logic —
         // an unreadable sample is UNKNOWN, never a healthy zero.
         //
         // The predicate is the BREAKDOWN, not the total. `total_bytes == 0` was
@@ -1262,6 +1415,7 @@ async fn run(app: AppHandle, cfg: WatchdogConfig) {
         // empty `processes` is the one honest statement of "read nothing", and
         // it is also exactly what `publish_sample` refuses to publish.
         if snapshot.processes.is_empty() {
+            publish_health(&app, Some((&snapshot, &details)), None, &cfg);
             continue;
         }
 
@@ -1269,6 +1423,7 @@ async fn run(app: AppHandle, cfg: WatchdogConfig) {
         push_sample(&mut ring, &cfg, now, snapshot.total_bytes);
 
         let breach = evaluate(&ring, &snapshot, &cfg);
+        publish_health(&app, Some((&snapshot, &details)), breach, &cfg);
 
         debug!(
             total_ws_bytes = snapshot.total_bytes,
@@ -1282,6 +1437,28 @@ async fn run(app: AppHandle, cfg: WatchdogConfig) {
             breach = breach.map(|b| b.as_str()).unwrap_or("none"),
             "renderer_watchdog: sample"
         );
+
+        if !armed {
+            if shadow.observe(breach.is_some(), now) {
+                WOULD_HAVE_HEALED.fetch_add(1, Ordering::Relaxed);
+                if let Some(breach) = breach {
+                    let reason = breach.describe(&cfg);
+                    warn!(
+                        breach = breach.as_str(),
+                        reason, "renderer_watchdog: SHADOW — would have healed; nothing was done"
+                    );
+                    crate::health_monitor::append_wedge_incident(
+                        "renderer_watchdog_shadow",
+                        &format!(
+                            "would have reloaded the UI: {reason}. Healing is not armed, so \
+                             nothing was done. {}",
+                            snapshot.summary()
+                        ),
+                    );
+                }
+            }
+            continue;
+        }
 
         let Some(breach) = breach else {
             if governor.clear_if_recovered(now, &cfg) {
@@ -1520,7 +1697,7 @@ fn emit_storm_cleared(app: &AppHandle, snapshot: &Snapshot) {
 /// `COLD_BUNDLE_BOOT_ALLOWANCE_MS`), so the only honest way to state it is to
 /// compute it: `the_exposure_the_gate_removes_is_derived_from_the_ladder` pins
 /// both the sum and the countdown count against those constants. At today's
-/// values it is **215 000 ms — 3 min 35 s — i.e. ~7 countdowns at the shipped
+/// values it is **245 000 ms — 4 min 5 s — i.e. ~8 countdowns at the shipped
 /// 30 s tick**.
 ///
 /// **An earlier version of this doc, the test comment below it, and
@@ -1539,7 +1716,7 @@ fn emit_storm_cleared(app: &AppHandle, snapshot: &Snapshot) {
 /// produces a countdown followed by `Skipped { why: "already_in_progress" }`.
 /// Two things bound that residual:
 ///
-/// * the exposure falls from up to ~3 min 35 s of repeated countdowns to a
+/// * the exposure falls from up to ~4 min of repeated countdowns to a
 ///   single `warn_secs` window (~10 s by default), and
 /// * it is the benign end of the race — the peer's own run reloads the webview,
 ///   so the user was told a reload was coming and a reload comes.
@@ -1653,7 +1830,7 @@ impl ReclaimVerdict {
 ///   UNDERSTATES the reclaim — and that is the harmful direction. One ~200 MB pid
 ///   missing from a 7-process pre sample, because `OpenProcess` was refused for a
 ///   pid that exited between the Toolhelp walk and the open (the routine race
-///   [`sample_webview2_subtree`] counts rather than hides), turns a genuine
+///   [`sample_renderer_subtree`] counts rather than hides), turns a genuine
 ///   ~250 MB reclaim into a measured ~50 MB one. That is under
 ///   `min_reclaim_bytes`, so a `Measured` verdict there reaches
 ///   [`escalate_storm`]: the latched storm, `TELEMETRY.storming`, the
@@ -1865,7 +2042,7 @@ async fn heal(
 
     // §1.3 / §7 — the pre/post delta. Bounded settle, then one more sample.
     tokio::time::sleep(Duration::from_secs(cfg.settle_secs)).await;
-    let post = sample_webview2_subtree();
+    let (post, _) = sample_renderer_subtree().await.unwrap_or_default();
     publish_sample(&post);
     // NOT a bare subtraction: an unreadable post sample reads as a TOTAL reclaim
     // and would suppress the escalation below. See [`ReclaimVerdict`].
@@ -2016,10 +2193,12 @@ fn process_facts(
 /// retracted everywhere else in this module — while sitting on the function that
 /// computes the quantity.
 ///
-/// Returns an empty snapshot (total 0) when sampling is impossible — which the
-/// caller treats as UNKNOWN and skips, never as a healthy zero.
+/// `None` when the process table could not be read. An empty snapshot (total 0)
+/// means it was read and held no WebView2 process; the caller treats that as
+/// UNKNOWN too, never as a healthy zero. No per-process details: see
+/// [`renderer_health::health_json`].
 #[cfg(target_os = "windows")]
-fn sample_webview2_subtree() -> Snapshot {
+async fn sample_renderer_subtree() -> Option<(Snapshot, Vec<ProcessDetail>)> {
     use std::collections::{HashMap, HashSet};
     use std::mem::MaybeUninit;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -2040,20 +2219,23 @@ fn sample_webview2_subtree() -> Snapshot {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return Snapshot::default();
+            return None;
         }
         let mut entry = MaybeUninit::<PROCESSENTRY32>::uninit();
         (*entry.as_mut_ptr()).dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
-        if Process32First(snapshot, entry.as_mut_ptr()) != 0 {
-            loop {
-                let e = entry.assume_init_ref();
-                parent_of.insert(e.th32ProcessID, e.th32ParentProcessID);
-                if exe_name_is_webview2(&e.szExeFile) {
-                    webview2_pids.insert(e.th32ProcessID);
-                }
-                if Process32Next(snapshot, entry.as_mut_ptr()) == 0 {
-                    break;
-                }
+        if Process32First(snapshot, entry.as_mut_ptr()) == 0 {
+            // Every table holds at least this process, so nothing was read.
+            CloseHandle(snapshot);
+            return None;
+        }
+        loop {
+            let e = entry.assume_init_ref();
+            parent_of.insert(e.th32ProcessID, e.th32ParentProcessID);
+            if exe_name_is_webview2(&e.szExeFile) {
+                webview2_pids.insert(e.th32ProcessID);
+            }
+            if Process32Next(snapshot, entry.as_mut_ptr()) == 0 {
+                break;
             }
         }
         CloseHandle(snapshot);
@@ -2097,20 +2279,139 @@ fn sample_webview2_subtree() -> Snapshot {
     }
     processes.sort_by_key(|p| std::cmp::Reverse(p.working_set_bytes));
 
-    Snapshot {
+    let snapshot = Snapshot {
         total_bytes: total,
         processes,
         own_process_bytes: own_ws,
         unreadable_processes,
-    }
+    };
+    Some((snapshot, Vec::new()))
 }
 
-/// No WebView2 process model outside Windows. An empty snapshot reads as
-/// UNKNOWN in the loop (the breach logic is skipped) and as an honest zero on
-/// the heartbeat.
-#[cfg(not(target_os = "windows"))]
-fn sample_webview2_subtree() -> Snapshot {
-    Snapshot::default()
+/// WebKitGTK: every `WebKitWebProcess` and `WebKitNetworkProcess` this runner
+/// spawned, from the shared process table plus one `/proc` read each. `None`
+/// when that table could not be read; an empty snapshot is UNKNOWN too (the
+/// breach logic is skipped), never zero.
+#[cfg(target_os = "linux")]
+async fn sample_renderer_subtree() -> Option<(Snapshot, Vec<ProcessDetail>)> {
+    let table = crate::process_capture::process_table::snapshot().await;
+    linux_sampler::sample(std::process::id(), &table)
+}
+
+/// No sampler for this OS; [`start`] never runs the loop here.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+async fn sample_renderer_subtree() -> Option<(Snapshot, Vec<ProcessDetail>)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+mod linux_sampler {
+    use super::{unix_ms, ProcessDetail, ProcessSample, Snapshot, WebViewProcessKind};
+    use crate::process_capture::process_tree::ProcessSnapshot;
+    use crate::renderer_process::{
+        unstamped_webkit_children, webkit_children, ProcessKey, WebKitProcess,
+    };
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    /// CPU ticks each live process had used at the previous sample.
+    static LAST_CPU: LazyLock<Mutex<HashMap<ProcessKey, (Instant, u64)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(super) fn rss_bytes(status: &str) -> Option<u64> {
+        let kib: u64 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse()
+            .ok()?;
+        Some(kib * 1024)
+    }
+
+    /// `utime + stime` (fields 14 and 15), counted after `comm`'s last `)`.
+    pub(super) fn cpu_ticks(stat: &str) -> Option<u64> {
+        let (_, tail) = stat.rsplit_once(')')?;
+        let mut fields = tail.split_whitespace().skip(11);
+        let user: u64 = fields.next()?.parse().ok()?;
+        let system: u64 = fields.next()?.parse().ok()?;
+        Some(user + system)
+    }
+
+    fn ticks_per_sec() -> f64 {
+        // SAFETY: sysconf(3) with a constant name has no preconditions.
+        (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as f64
+    }
+
+    fn cpu_pct(key: ProcessKey, ticks: u64, now: Instant) -> Option<f64> {
+        let mut last = match LAST_CPU.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let (then, before) = last.insert(key, (now, ticks))?;
+        let secs = now.duration_since(then).as_secs_f64();
+        (secs > 0.0).then(|| ticks.saturating_sub(before) as f64 / ticks_per_sec() / secs * 100.0)
+    }
+
+    pub(super) fn sample(
+        runner_pid: u32,
+        table: &ProcessSnapshot,
+    ) -> Option<(Snapshot, Vec<ProcessDetail>)> {
+        let children = webkit_children(runner_pid, table)?;
+        let now = Instant::now();
+        let mut snapshot = Snapshot {
+            own_process_bytes: std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| rss_bytes(&s))
+                .unwrap_or(0),
+            unreadable_processes: unstamped_webkit_children(runner_pid, table),
+            ..Snapshot::default()
+        };
+        let mut details = Vec::with_capacity(children.len());
+        for (key, kind) in &children {
+            let read = |file: &str| std::fs::read_to_string(format!("/proc/{}/{file}", key.pid));
+            let Some(bytes) = read("status").ok().and_then(|s| rss_bytes(&s)) else {
+                snapshot.unreadable_processes = snapshot.unreadable_processes.saturating_add(1);
+                continue;
+            };
+            let started_unix_ms = table
+                .creation_times
+                .get(&key.pid)
+                .and_then(|secs| u64::try_from(*secs).ok())
+                .map(|secs| secs * 1000);
+            snapshot.total_bytes = snapshot.total_bytes.saturating_add(bytes);
+            snapshot.processes.push(ProcessSample {
+                pid: key.pid,
+                kind: match kind {
+                    WebKitProcess::Renderer => WebViewProcessKind::Renderer,
+                    WebKitProcess::Network => WebViewProcessKind::Utility,
+                },
+                working_set_bytes: bytes,
+                first_seen_unix_ms: started_unix_ms.unwrap_or_else(unix_ms),
+            });
+            // Without a start time a renderer cannot be tied to a window.
+            let Some(started_unix_ms) = started_unix_ms else {
+                continue;
+            };
+            details.push(ProcessDetail {
+                pid: key.pid,
+                started_unix_ms,
+                cpu_pct: read("stat")
+                    .ok()
+                    .and_then(|s| cpu_ticks(&s))
+                    .and_then(|ticks| cpu_pct(*key, ticks, now)),
+            });
+        }
+        snapshot
+            .processes
+            .sort_by_key(|p| std::cmp::Reverse(p.working_set_bytes));
+        if let Ok(mut last) = LAST_CPU.lock() {
+            last.retain(|key, _| children.iter().any(|(k, _)| k == key));
+        }
+        Some((snapshot, details))
+    }
 }
 
 /// Whether `pid` is a descendant of `ancestor`, following the parent chain.
@@ -2426,6 +2727,118 @@ fn classify_command_line(command_line: Option<&str>) -> WebViewProcessKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_opt_in_never_arms_healing_where_it_is_not_supported() {
+        assert!(
+            !heal_armed(true, false),
+            "shadow, whatever the operator set"
+        );
+        assert!(!heal_armed(false, true));
+        assert!(heal_armed(true, true));
+        #[cfg(target_os = "linux")]
+        assert!(!heal_armed(true, HEAL_SUPPORTED));
+    }
+
+    /// The shadow branch must end the tick before anything that can reload.
+    #[test]
+    fn shadow_mode_reaches_no_heal() {
+        let src = include_str!("renderer_watchdog.rs");
+        let body = src.split("async fn run(").nth(1).expect("run exists");
+        let shadow = body.find("if !armed {").expect("shadow branch");
+        let heal = body.find("governor.decide(").expect("heal decision");
+        assert!(shadow < heal);
+        let branch = &body[shadow..body.find("let Some(breach) = breach else {").unwrap()];
+        assert!(branch.trim_end().ends_with("continue;\n        }"));
+        assert!(!branch.contains("heal(") && !branch.contains("trigger_ui_recovery"));
+    }
+
+    #[test]
+    fn a_shadow_heal_is_reported_when_a_breach_begins_and_at_most_hourly() {
+        let t0 = Instant::now();
+        let mut s = ShadowReporter::default();
+        assert!(!s.observe(false, t0));
+        assert!(s.observe(true, t0));
+        assert!(
+            !s.observe(true, t0 + SHADOW_REPORT_EVERY * 2),
+            "still the same breach"
+        );
+        let mut s = ShadowReporter::default();
+        assert!(s.observe(true, t0));
+        assert!(!s.observe(false, t0 + Duration::from_secs(30)));
+        assert!(!s.observe(true, t0 + Duration::from_secs(60)), "flapping");
+        assert!(!s.observe(false, t0 + SHADOW_REPORT_EVERY));
+        assert!(s.observe(true, t0 + SHADOW_REPORT_EVERY + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_breach_that_begins_in_the_quiet_hour_and_stays_is_reported_when_it_ends() {
+        let t0 = Instant::now();
+        let mut s = ShadowReporter::default();
+        assert!(s.observe(true, t0));
+        assert!(!s.observe(false, t0 + Duration::from_secs(300)));
+        assert!(!s.observe(true, t0 + Duration::from_secs(600)));
+        assert!(s.observe(true, t0 + SHADOW_REPORT_EVERY));
+        assert!(!s.observe(true, t0 + SHADOW_REPORT_EVERY * 3), "one breach");
+    }
+
+    #[test]
+    fn only_a_ceiling_that_parses_counts_as_set() {
+        assert!(ceiling_was_set(Some("3000000000")));
+        for raw in [None, Some(""), Some("2GB"), Some("-1")] {
+            assert!(!ceiling_was_set(raw), "{raw:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_sampler_reads_proc_fields() {
+        assert_eq!(
+            linux_sampler::rss_bytes("Name:\tWebKit\nVmRSS:\t  1024 kB\nThreads:\t3\n"),
+            Some(1024 * 1024)
+        );
+        assert_eq!(linux_sampler::rss_bytes("Name:\tkthread\n"), None);
+        let stat = "7 (a (b) c) S 1 7 7 0 -1 4194560 0 0 0 0 150 50 0 0 20 0 1 0 5000 0 0";
+        assert_eq!(linux_sampler::cpu_ticks(stat), Some(200));
+    }
+
+    /// This test process stands in for a renderer: its `/proc` is real, only
+    /// its place in the process table and its executable name are made up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_sampler_measures_this_runners_webkit_children() {
+        use crate::process_capture::process_tree::ProcessSnapshot;
+        const RUNNER: u32 = 1;
+        let me = std::process::id();
+        let mut table = ProcessSnapshot {
+            stale: false,
+            ..ProcessSnapshot::default()
+        };
+        table.parent_map.insert(RUNNER, vec![me]);
+        table
+            .exe_paths
+            .insert(me, "/x/WebKitWebProcess".to_string());
+        table.start_ticks.insert(me, 7);
+        table.creation_times.insert(me, 1_000);
+
+        let (snapshot, details) = linux_sampler::sample(RUNNER, &table).expect("readable");
+        let [renderer] = snapshot.processes.as_slice() else {
+            panic!("one renderer expected: {snapshot:?}");
+        };
+        assert_eq!(
+            (renderer.pid, renderer.kind),
+            (me, WebViewProcessKind::Renderer)
+        );
+        assert!(renderer.working_set_bytes > 1024 * 1024);
+        assert_eq!(snapshot.total_bytes, renderer.working_set_bytes);
+        assert_eq!(details[0].started_unix_ms, 1_000_000);
+        assert_eq!(details[0].cpu_pct, None, "one sample has no rate");
+        let (_, details) = linux_sampler::sample(RUNNER, &table).expect("readable");
+        assert!(details[0].cpu_pct.is_some_and(|pct| pct >= 0.0));
+
+        table.stale = true;
+        assert!(linux_sampler::sample(RUNNER, &table).is_none(), "UNKNOWN");
+    }
 
     /// A config whose windows are short enough to build test series against
     /// without changing the arithmetic the shipped defaults encode.
@@ -3136,7 +3549,7 @@ mod tests {
         //
         // `pre` read 4 of 5 processes: one ~200 MiB pid was missed because
         // `OpenProcess` was refused for a pid that exited between the Toolhelp
-        // walk and the open, the routine race `sample_webview2_subtree` counts.
+        // walk and the open, the routine race `sample_renderer_subtree` counts.
         // Its total is understated by that much. `post` read the whole subtree
         // after a genuine ~250 MiB reclaim. The raw delta is then ~50 MiB — under
         // the 64 MiB `min_reclaim_bytes` floor — so a `Measured` verdict here
@@ -3478,8 +3891,8 @@ mod tests {
             "the longest a peer may hold the latch is the sum of the ladder's five bounded costs"
         );
         assert_eq!(
-            wedge_ms, 215_000,
-            "3 min 35 s at today's values — not the ~11 min three comments claimed"
+            wedge_ms, 245_000,
+            "4 min 5 s at today's values — not the ~11 min three comments claimed"
         );
 
         // ~11 min was not merely wrong, it was EXCLUDED by a test in this same
@@ -3496,8 +3909,8 @@ mod tests {
         assert_eq!(tick_ms, 30_000);
         assert_eq!(
             wedge_ms / tick_ms,
-            7,
-            "~7 countdowns at the shipped tick before the latch degrades, not ~20"
+            8,
+            "~8 countdowns at the shipped tick before the latch degrades, not ~20"
         );
 
         // The residual the gate does NOT remove: a peer taking the latch inside

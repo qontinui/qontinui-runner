@@ -3950,9 +3950,10 @@ struct HeartbeatPayload {
     /// **Always serialized, including 0**, like `capture_preview_count`: a
     /// device that has not sampled yet reports an honest baseline rather than
     /// an omitted field, and coord's COALESCE ingest tolerates absence so an
-    /// older coord simply ignores it. A 0 here means "nothing sampled" (the
-    /// kill-switch is set, or a non-Windows box with no WebView2 process
-    /// model), never "the renderer shrank to zero".
+    /// older coord simply ignores it. A 0 here means "nothing sampled" (no
+    /// sample yet, or an OS with no sampler), never "the renderer shrank to
+    /// zero". On Linux it is the runner's WebKitGTK processes. Healing being
+    /// off does not stop the sampling.
     renderer_memory_bytes: u64,
     /// Cumulative completed self-heals — a reload or recreate the recovery
     /// ladder actually VERIFIED — since this process started. Coord-side

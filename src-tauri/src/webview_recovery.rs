@@ -107,11 +107,14 @@ const LABEL_RELEASE_POLL_MS: u64 = 50;
 /// boot window from reading as dead, and
 /// `ui_stale_never_seen_is_not_stale_headless_server_mode_guard` pins it.
 ///
-/// The calibration is borrowed rather than invented:
-/// [`crate::ui_error::UI_STALE_AFTER_MS`] is already this codebase's answer to
-/// "a live UI has checked in within this long", and Rust emits `ui-bridge-ping`
-/// unconditionally every 3s (`ui_ping.rs`), so this is ten consecutive missed pings.
-pub const RECREATE_PONG_DEADLINE_MS: u64 = crate::ui_error::UI_STALE_AFTER_MS;
+/// A rebuilt window boots the bundle cold, exactly as a reloaded one does, so
+/// it gets the same [`COLD_BUNDLE_BOOT_ALLOWANCE_MS`]. It used to borrow
+/// [`crate::ui_error::UI_STALE_AFTER_MS`] (30 s), which says how long a RUNNING
+/// frontend may stay silent: on a loaded box that reported recreates which had
+/// worked as failed, and then as exhausted (plan
+/// `2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-checked`
+/// Phase 5).
+pub const RECREATE_PONG_DEADLINE_MS: u64 = COLD_BUNDLE_BOOT_ALLOWANCE_MS;
 
 /// How long a reloaded main webview has to prove it is running a UI again, by
 /// ponging (plan
@@ -126,13 +129,11 @@ pub const RECREATE_PONG_DEADLINE_MS: u64 = crate::ui_error::UI_STALE_AFTER_MS;
 /// ([`classify_rung_pong`]); without one inside this deadline the same call
 /// escalates to recreate.
 ///
-/// # Why this is NOT [`RECREATE_PONG_DEADLINE_MS`]
+/// # Why this is not [`crate::ui_error::UI_STALE_AFTER_MS`]
 ///
-/// Because the two rungs fail differently when the deadline is too tight. A
-/// recreate that times out reports `Failed` and hands the next trigger to the
-/// loop guard; a reload that times out **escalates in-call**, and the price of
-/// that escalation is a full destroy/rebuild of a window whose UI may simply
-/// have been slow to boot. The 30 s borrowed from
+/// A reload that times out **escalates in-call**, and the price of that
+/// escalation is a full destroy/rebuild of a window whose UI may simply have
+/// been slow to boot. The 30 s of
 /// [`crate::ui_error::UI_STALE_AFTER_MS`] is the "a live UI has checked in
 /// within this long" calibration for a RUNNING frontend; a reload is a COLD
 /// bundle boot against a WebView2 profile that has just lost its render
@@ -151,17 +152,18 @@ pub const RELOAD_PONG_DEADLINE_MS: u64 = COLD_BUNDLE_BOOT_ALLOWANCE_MS;
 ///
 /// # Why this is its own constant
 ///
-/// Two costs in this file are the same question — "the frontend bundle is
+/// Three costs in this file are the same question — "the frontend bundle is
 /// loading from scratch against a cold WebView2 profile; how long do we
-/// allow?" — and both used to be spelled [`RECOVERY_BACKOFF_MAX_MS`], which
+/// allow?" — and two of them used to be spelled [`RECOVERY_BACKOFF_MAX_MS`], which
 /// answers an unrelated one ("how long may the loop guard sleep between
 /// attempts?"). They were numerically equal, so retuning the backoff silently
 /// retuned the reload deadline and the wedge threshold's build allowance with
 /// it. Naming the shared meaning is what stops that: the backoff is now free
 /// to move without touching either.
 ///
-/// The two users, both of them cold boots:
+/// The users, all of them cold boots:
 ///
+/// * [`RECREATE_PONG_DEADLINE_MS`] — a rebuilt window.
 /// * [`RELOAD_PONG_DEADLINE_MS`] — a reload is a cold bundle boot against a
 ///   profile that has just lost its render process.
 /// * the trailing term of [`RECOVERY_WEDGE_AFTER_MS`] — the allowance for
@@ -208,6 +210,11 @@ const RUNG_PONG_POLL_MS: u64 = 250;
 ///   `build_main_window` probe: a cold WebView2 profile on a loaded box is slow
 ///   but healthy, so this bound has to be generous rather than tight — the
 ///   false-positive class [`verify_window_has_a_webview`] refuses to create.
+///
+/// Two short waits of the recreate are not terms of their own, and that
+/// allowance absorbs them: the process-table reads around it (Linux; up to
+/// ~12 s when a slow walk is already running) and the 2 s [`captured_size`]
+/// waits for GTK.
 ///
 /// `recovery_wedge_threshold_cannot_drift_from_the_ladder` pins both ends: it
 /// must exceed every bounded cost above, and it must stay strictly under
@@ -366,6 +373,7 @@ pub fn build_main_window(
 
     builder = spec.placement.configure_builder(builder);
 
+    MAIN_WINDOW_BUILT_AT_MS.store(now_ms(), Ordering::Relaxed);
     let win = builder
         .build()
         .map_err(|e| format!("WebviewWindowBuilder::build() for '{label}': {e}"))?;
@@ -392,6 +400,15 @@ pub fn build_main_window(
     let _ = MAIN_WINDOW_SPEC.set(spec.clone());
 
     Ok(win)
+}
+
+/// When the current main window began to be built, unix ms; 0 before the first
+/// one. A renderer process started since then is the one that can serve it.
+static MAIN_WINDOW_BUILT_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// [`MAIN_WINDOW_BUILT_AT_MS`], `None` when no main window was ever built.
+pub fn main_window_built_at_ms() -> Option<u64> {
+    Some(MAIN_WINDOW_BUILT_AT_MS.load(Ordering::Relaxed)).filter(|ms| *ms > 0)
 }
 
 /// The spec the main window was built from, if one was ever built.
@@ -1820,6 +1837,7 @@ pub async fn trigger_ui_recovery(
             // and `document_identity_changed` reads that as "no predecessor to
             // be fooled by" rather than as a refusal.
             let recreate_done_ms = now_ms();
+            let late_baseline = document_before_recreate.clone();
             match watch_for_main_pong(
                 ui_bridge_last_pong(app),
                 recreate_done_ms,
@@ -1856,7 +1874,13 @@ pub async fn trigger_ui_recovery(
                     let detail = format!(
                         "main window rebuilt, but no main-window UI-Bridge pong arrived within \
                          {RECREATE_PONG_DEADLINE_MS}ms of the recreate — the rebuilt window \
-                         has no live UI"
+                         has no live UI yet; one that still answers is recorded as late \
+                         (/health uiRecovery.lateRecreate)"
+                    );
+                    watch_for_a_late_pong(
+                        ui_bridge_last_pong(app),
+                        recreate_done_ms,
+                        late_baseline,
                     );
                     error!(detail = %detail, "UI recovery: the recreate produced no live UI");
                     RecoveryOutcome::Failed {
@@ -1874,6 +1898,103 @@ pub async fn trigger_ui_recovery(
             }
         }
     }
+}
+
+/// A recreate that was reported `Failed` for want of a pong, and whose UI
+/// answered after all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LateRecreate {
+    /// Unix ms at which the recreate finished.
+    pub recreated_at_ms: u64,
+    /// How long after that the rebuilt UI first ponged.
+    pub pong_after_ms: u64,
+}
+
+static LATE_RECREATE: Mutex<Option<LateRecreate>> = Mutex::new(None);
+
+/// Counts recreates, so a late-pong watch can tell that its own window has
+/// been replaced and that a pong would prove nothing about it.
+static RECREATES: AtomicU64 = AtomicU64::new(0);
+
+/// How long a missed pong is still waited for, after the deadline. Long enough
+/// to see a slow boot out, and short of [`RECOVERY_ATTEMPT_RESET_MS`], past
+/// which the incident is over.
+const LATE_PONG_WATCH_MS: u64 = RECOVERY_ATTEMPT_RESET_MS - RECREATE_PONG_DEADLINE_MS;
+
+/// The last recreate whose UI answered after its deadline. For `/health`.
+pub fn late_recreate() -> Option<LateRecreate> {
+    match LATE_RECREATE.lock() {
+        Ok(g) => *g,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
+}
+
+/// Keep watching for the pong a recreate missed its deadline for, outside the
+/// recovery latch. "Slow" and "dead" are different facts, and the deadline
+/// alone cannot tell them apart: on 2026-12-11 two recreates that had worked
+/// were reported as failed, and the second as exhausted.
+fn watch_for_a_late_pong(
+    last_pong: Option<std::sync::Arc<AtomicU64>>,
+    recreated_at_ms: u64,
+    document_before: Option<String>,
+) {
+    let generation = RECREATES.load(Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        let late = settle_late_pong(
+            last_pong,
+            recreated_at_ms,
+            document_before,
+            LATE_PONG_WATCH_MS,
+            crate::ui_error::main_document_nonce,
+            || RECREATES.load(Ordering::SeqCst) != generation,
+        )
+        .await;
+        let Some(late) = late else { return };
+        warn!(
+            pong_after_ms = late.pong_after_ms,
+            deadline_ms = RECREATE_PONG_DEADLINE_MS,
+            "UI recovery: the recreate reported as failed was LATE, not dead — its UI has ponged"
+        );
+        match LATE_RECREATE.lock() {
+            Ok(mut g) => *g = Some(late),
+            Err(poisoned) => *poisoned.into_inner() = Some(late),
+        }
+    });
+}
+
+/// The watch itself, over canned sources in tests. `None`: no pong came, or
+/// `replaced` says the window under watch no longer exists.
+async fn settle_late_pong(
+    last_pong: Option<std::sync::Arc<AtomicU64>>,
+    recreated_at_ms: u64,
+    document_before: Option<String>,
+    watch_ms: u64,
+    document_now: impl FnMut() -> Option<String>,
+    mut replaced: impl FnMut() -> bool,
+) -> Option<LateRecreate> {
+    let stamp = last_pong.clone()?;
+    let watch = watch_for_main_pong(
+        last_pong,
+        recreated_at_ms,
+        document_before,
+        watch_ms,
+        document_now,
+        || {
+            if replaced() {
+                RungTick::Abort("another recreate replaced this window".to_string())
+            } else {
+                RungTick::Continue
+            }
+        },
+    )
+    .await;
+    (watch == RungWatch::Settled(RungPongVerdict::Live) && !replaced()).then(|| LateRecreate {
+        recreated_at_ms,
+        pong_after_ms: stamp
+            .load(Ordering::Relaxed)
+            .saturating_sub(recreated_at_ms),
+    })
 }
 
 /// Surface a latched-off recovery: one `error!`, one durable line in
@@ -2492,6 +2613,7 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     // `RunEvent::ExitRequested` arm vetoes it. See `window_swap_in_progress`.
     WINDOW_SWAP_LATCH.take_unconditional(latch_now_ms());
     let _swap = SwapGuard;
+    RECREATES.fetch_add(1, Ordering::SeqCst);
 
     // Preserve whatever the operator had on screen. These are tao/HWND reads,
     // independent of the (dead) WebView2 host — but they are `window_getter!`
@@ -2499,8 +2621,17 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     // wedged loop therefore stalls the run here, before `destroy()`, with the
     // old window still on screen (which `report_recovery_wedge` must allow for).
     let mut spec = base_spec.clone();
+    #[cfg(target_os = "linux")]
+    let renderers_before = crate::renderer_process::before_recreate(app).await;
+    let mut unscaled_size = None;
     if let Some(existing) = app.get_webview_window(label) {
-        spec.placement = capture_placement(&existing, &base_spec.placement);
+        (spec.placement, unscaled_size) = capture_placement(&existing, &base_spec.placement).await;
+        // Before `destroy()`, and on the same event-loop queue: destroying a
+        // WebKitGTK view only ASKS its renderer to leave, and one whose main
+        // thread is busy keeps its memory and its core (plan
+        // `2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-checked`).
+        #[cfg(target_os = "linux")]
+        crate::renderer_process::terminate_web_process(&existing);
         if let Err(e) = existing.destroy() {
             warn!(error = %e, "UI recovery: destroy() of the dead main window failed — rebuilding anyway");
         }
@@ -2595,6 +2726,20 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     // hollow main window.
     let win = built?;
 
+    // `finalize` applied the size in pixels, which GTK divides by the NEW
+    // window's scale. That scale can differ from the old window's while the
+    // window is not yet on its monitor, so give GTK its own figure back.
+    if let Some(size) = unscaled_size {
+        if let Err(e) = win.set_size(size) {
+            warn!("UI recovery: could not restore the main window's size: {e}");
+        }
+    }
+
+    // Look for a leftover renderer whether or not the new UI ever answers: the
+    // backstop itself refuses unless a newer renderer exists.
+    #[cfg(target_os = "linux")]
+    crate::renderer_process::reap_after_recreate(app, renderers_before);
+
     // Re-arm detection on the fresh webview — otherwise the first recovery
     // would be the last one this process could ever notice.
     attach_process_failed_handler(&win);
@@ -2626,14 +2771,93 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 /// Best-effort: rebuild where the window actually is, not where it booted.
-fn capture_placement(win: &tauri::WebviewWindow, fallback: &WindowPlacement) -> WindowPlacement {
-    placement_from_snapshot(
+async fn capture_placement(
+    win: &tauri::WebviewWindow,
+    fallback: &WindowPlacement,
+) -> (WindowPlacement, Option<tauri::LogicalSize<f64>>) {
+    let captured = captured_size(win).await;
+    let size = captured.map(|c| (c.pixels.width, c.pixels.height));
+    let placement = placement_from_snapshot(
         win.is_minimized().unwrap_or(false),
         win.is_maximized().unwrap_or(false),
         win.outer_position().ok().map(|p| (p.x, p.y)),
-        win.outer_size().ok().map(|s| (s.width, s.height)),
+        size,
         fallback,
-    )
+    );
+    let unscaled = captured
+        .and_then(|c| c.unscaled)
+        .filter(|_| keeps_size(&placement, size));
+    (placement, unscaled)
+}
+
+/// Whether `placement` rebuilds the window at the size just read from it,
+/// rather than maximized or at the recorded fallback.
+fn keeps_size(placement: &WindowPlacement, size: Option<(u32, u32)>) -> bool {
+    matches!(placement, WindowPlacement::Positioned { w, h, .. } if Some((*w, *h)) == size)
+}
+
+/// The main window's size as read before it is destroyed.
+#[derive(Debug, Clone, Copy)]
+struct CapturedSize {
+    pixels: tauri::PhysicalSize<u32>,
+    /// The same size before any monitor scale, where the platform keeps one.
+    unscaled: Option<tauri::LogicalSize<f64>>,
+}
+
+/// The size [`WindowPlacement::finalize`] will apply back, in the same terms
+/// it applies it: `SetWindowPos` takes the OUTER rect on Windows, and
+/// `set_size` the INNER one everywhere else. Reading the outer size there made
+/// every recreate grow the window by its own title bar.
+///
+/// On Linux it is GTK's own answer: `gtk_window_get_size` is the documented
+/// inverse of the `gtk_window_resize` behind `set_size`, while tao's
+/// `inner_size` is the raw configure event, which on Wayland also counts the
+/// title bar and shadow GTK draws itself. So there is no falling back to it: no
+/// answer is `None`, and the window is rebuilt at its recorded placement.
+#[cfg(not(target_os = "linux"))]
+async fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
+    let pixels = if cfg!(windows) {
+        win.outer_size()
+    } else {
+        win.inner_size()
+    };
+    Some(CapturedSize {
+        pixels: pixels.ok()?,
+        unscaled: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let on_main = win.clone();
+    let asked = win.run_on_main_thread(move || {
+        let size = on_main
+            .gtk_window()
+            .ok()
+            .map(|w| (w.size(), w.scale_factor()));
+        let _ = tx.send(size);
+    });
+    let answer = match asked {
+        Ok(()) => tokio::time::timeout(std::time::Duration::from_secs(2), rx).await,
+        Err(e) => {
+            warn!("UI recovery: could not ask GTK for the main window's size: {e}");
+            return None;
+        }
+    };
+    let Ok(Ok(Some(((width, height), scale)))) = answer else {
+        warn!(
+            "UI recovery: GTK did not give the main window's size — rebuilding it at its \
+             recorded placement"
+        );
+        return None;
+    };
+    let unscaled = tauri::LogicalSize::new(f64::from(width), f64::from(height));
+    (width > 0 && height > 0).then(|| CapturedSize {
+        pixels: unscaled.to_physical(f64::from(scale)),
+        unscaled: Some(unscaled),
+    })
 }
 
 /// The placement a recreate should rebuild at, from one read of the old window.
@@ -3782,6 +4006,87 @@ mod tests {
         EXHAUSTION_SURFACED.store(false, Ordering::SeqCst);
     }
 
+    #[tokio::test]
+    async fn a_pong_after_the_deadline_is_late_not_dead() {
+        let stamp = std::sync::Arc::new(AtomicU64::new(5_500));
+        let watch = |document: &'static str, replaced: bool| {
+            settle_late_pong(
+                Some(stamp.clone()),
+                1_000,
+                Some("old".to_string()),
+                0,
+                move || Some(document.to_string()),
+                move || replaced,
+            )
+        };
+        assert_eq!(
+            watch("new", false).await,
+            Some(LateRecreate {
+                recreated_at_ms: 1_000,
+                pong_after_ms: 4_500
+            })
+        );
+        assert_eq!(watch("old", false).await, None, "the destroyed page's pong");
+        assert_eq!(watch("new", true).await, None, "a later recreate's pong");
+        // A replaced window ends the watch at once, not at its deadline.
+        let replaced = settle_late_pong(
+            Some(stamp.clone()),
+            1_000,
+            Some("old".to_string()),
+            60_000,
+            || Some("old".to_string()),
+            || true,
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(20), replaced).await,
+            Ok(None)
+        );
+        assert_eq!(
+            settle_late_pong(None, 1_000, None, 0, || None, || false).await,
+            None,
+            "no stamp to read is UNKNOWN"
+        );
+    }
+
+    /// Dropping either call, or swapping them, leaves the old renderer running
+    /// or the window a different size, and no other test would notice.
+    #[test]
+    fn a_recreate_retires_the_renderer_before_destroying_its_window() {
+        let src = include_str!("webview_recovery.rs");
+        let body = src
+            .split("async fn recreate_main_window(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("recreate_main_window exists");
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is gone from the recreate"))
+        };
+        let steps = [
+            "renderer_process::before_recreate(app)",
+            "capture_placement(&existing",
+            "renderer_process::terminate_web_process(&existing)",
+            "existing.destroy()",
+            "build_main_window(&app_for_build",
+            "win.set_size(size)",
+            "renderer_process::reap_after_recreate(app",
+        ];
+        assert!(
+            steps.map(at).is_sorted(),
+            "{steps:?} must run in this order"
+        );
+    }
+
+    #[test]
+    fn the_captured_size_is_reapplied_only_where_the_window_is_rebuilt_at_it() {
+        let size = Some((1400, 800));
+        let at = |w, h| WindowPlacement::Positioned { x: 0, y: 0, w, h };
+        assert!(keeps_size(&at(1400, 800), size));
+        assert!(!keeps_size(&at(1600, 900), size), "a recorded fallback");
+        assert!(!keeps_size(&WindowPlacement::Maximized, size));
+        assert!(!keeps_size(&at(1400, 800), None));
+    }
+
     #[test]
     fn placement_from_snapshot_never_rebuilds_at_a_minimized_position() {
         // `SecondaryDefault` as the fallback: distinguishable from every
@@ -4332,12 +4637,10 @@ mod tests {
              window {RECOVERY_ATTEMPT_RESET_MS}ms"
         );
 
-        // The recreate pong deadline is borrowed from the UI-liveness
-        // calibration, not invented here.
-        assert_eq!(
-            RECREATE_PONG_DEADLINE_MS,
-            crate::ui_error::UI_STALE_AFTER_MS
-        );
+        // A rebuilt window is a cold bundle boot too. The staleness number of
+        // a RUNNING frontend reported slow recreates as dead ones.
+        assert_eq!(RECREATE_PONG_DEADLINE_MS, COLD_BUNDLE_BOOT_ALLOWANCE_MS);
+        assert!(RECREATE_PONG_DEADLINE_MS > crate::ui_error::UI_STALE_AFTER_MS);
         assert!(RECREATE_PONG_DEADLINE_MS < crate::ui_error::UI_DEAD_AFTER_MS);
 
         // The RELOAD watch is derived from the cold-profile allowance instead
@@ -4354,8 +4657,8 @@ mod tests {
         assert_eq!(RELOAD_PONG_DEADLINE_MS, COLD_BUNDLE_BOOT_ALLOWANCE_MS);
         assert!(RELOAD_PONG_DEADLINE_MS >= RECREATE_PONG_DEADLINE_MS);
         // The whole ladder still has to fit inside the incident reset window
-        // — the cold-boot allowance is a term of it twice over.
-        assert!(2 * COLD_BUNDLE_BOOT_ALLOWANCE_MS < RECOVERY_ATTEMPT_RESET_MS);
+        // — the cold-boot allowance is a term of it three times over.
+        assert!(3 * COLD_BUNDLE_BOOT_ALLOWANCE_MS < RECOVERY_ATTEMPT_RESET_MS);
 
         // It stays under the dead threshold — but NOT for the reason this
         // comment used to give. The heartbeat backstop fires on the age of the

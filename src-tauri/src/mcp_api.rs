@@ -2435,8 +2435,18 @@ async fn health(
     // state was byte-identical on every surface to a healthy 200 ms overlap,
     // which is what made the 2026-08-06 incident two hours of blind diagnosis.
     // Serialized defensively: a health route must not panic on its own fields.
-    let ui_recovery_latch = serde_json::to_value(crate::webview_recovery::recovery_latch_report())
-        .unwrap_or(serde_json::Value::Null);
+    let mut ui_recovery_latch =
+        serde_json::to_value(crate::webview_recovery::recovery_latch_report())
+            .unwrap_or(serde_json::Value::Null);
+    // `lateRecreate {recreatedAtMs, pongAfterMs}`: the last recreate reported
+    // failed for want of a pong whose UI answered after all. `null` = none.
+    if let Some(latch) = ui_recovery_latch.as_object_mut() {
+        latch.insert(
+            "lateRecreate".to_string(),
+            serde_json::to_value(crate::webview_recovery::late_recreate())
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
     let window_swap_latch = serde_json::to_value(crate::webview_recovery::window_swap_report())
         .unwrap_or(serde_json::Value::Null);
 
@@ -2738,6 +2748,13 @@ async fn health(
         // `sampledAt`. `status: unknown` before the first tick and
         // `unsupported` off linux-gnu: never zeros.
         "allocator": qontinui_runner_lib::malloc_tuning::health_json(),
+        // Plan 2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-
+        // checked, Phase 3: the renderer process drawing the main window, any
+        // renderer no window owns (`orphanCount`), and what the watchdog would
+        // do about the reading (`shadow`). From the watchdog's own last sample,
+        // so it cannot disagree with the heartbeat. `verdict: unknown` carries
+        // its reason; it is never a healthy zero.
+        "webviewRenderer": crate::renderer_watchdog::health_json(),
         // Plan 2026-10-01-runner-thread-ceilings-ignore-the-machine-and-the-
         // guard-dialog-says-low-memory, Phase 2: the thread ceilings the spawn
         // guard ENFORCES right now, every machine input they were derived from

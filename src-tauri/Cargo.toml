@@ -367,6 +367,12 @@ core-foundation-sys = "0.8"
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = "0.22"
 zbus = "4"
+# The type `tauri::webview::PlatformWebview::inner` returns, named so that
+# `src/renderer_process.rs` can end one view's renderer process. Pinned to the
+# version wry itself pins; a second version would be a second, unusable type.
+# Same reason: `gtk_window_get_size` is the inverse of the resize tao applies.
+gtk = "0.18"
+webkit2gtk = { version = "=2.0.2", features = ["v2_34"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"  # SIGTERM/SIGKILL via libc::kill in cfg(not(windows)) blocks
