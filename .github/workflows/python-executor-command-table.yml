@@ -300,9 +300,10 @@ jobs:
 
       # Poetry's parallel install can mix or tear the files of cv2/, which two
       # locked distributions (opencv-python, opencv-python-headless) write; a
-      # torn cv2.abi3.so segfaults on import. No `if:`: a cached venv can carry
-      # the damage, and on a cache hit the sync reinstalls nothing. Why and
-      # how: qontinui's scripts/enforce_package_owners.py.
+      # damaged cv2.abi3.so can crash the interpreter on import (segfault or
+      # abort) or import cleanly. No `if:`: a cached venv can carry the damage,
+      # and on a cache hit the sync reinstalls nothing. Why and how: qontinui's
+      # scripts/enforce_package_owners.py.
       - name: Enforce owners of contested packages (cv2)
         working-directory: qontinui-runner/python-bridge
         run: .venv/bin/python ../../qontinui/scripts/enforce_package_owners.py --lock poetry.lock
