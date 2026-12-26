@@ -445,6 +445,7 @@ pub fn capture(
             let resume_config_dir =
                 resolve_config_dir(rec.config_dir.as_deref(), holders.as_deref());
             let resume_command = resume_command_for(
+                &rec.provider,
                 resume_dir_of(
                     rec.working_dir.as_deref(),
                     worktree.as_deref().and_then(|p| p.to_str()),
@@ -1055,9 +1056,17 @@ fn resolve_config_dir_with(
     }
 }
 
-/// THE copy-able resume line: `cd "<dir>" && CLAUDE_CONFIG_DIR="<config>"
-/// claude --resume <id>` — shared by the ledger report, Past Sessions and the
-/// live-session listing (`/copy-names`), so no surface hand-builds its own.
+/// THE copy-able resume line: `cd "<dir>" && <ACCOUNT_VAR>="<config>" <resume
+/// argv>`, the variable and the argv taken from `provider`'s CLI profile (for
+/// Claude Code, `CLAUDE_CONFIG_DIR` and `claude --resume <id>`) — shared by the
+/// ledger report, Past Sessions and the live-session listing (`/copy-names`),
+/// so no surface hand-builds its own.
+///
+/// A provider with no profile, or whose profile does not promise the
+/// conversation back by id ([`restore_tier`] below `Full`, Codex today), yields
+/// NO line: another CLI's resume would be typed at an id it never minted.
+///
+/// [`restore_tier`]: qontinui_runner_lib::cli_profile::restore_tier
 ///
 /// `config_dir` is the RESOLVED account ([`resolve_config_dir`]); `None` (an
 /// unknown account) yields NO line, because a `--resume` under the wrong
@@ -1075,23 +1084,42 @@ fn resolve_config_dir_with(
 /// double quotes). The `cd` is required: Claude Code scopes sessions by
 /// project directory, so a resume from the wrong cwd finds nothing.
 pub fn resume_command_for(
+    provider: &str,
+    working_dir: Option<&str>,
+    config_dir: Option<&str>,
+    session_id: &str,
+) -> Option<String> {
+    let profile = qontinui_runner_lib::cli_profile::profile_for(provider)?;
+    resume_line(profile, working_dir, config_dir, session_id)
+}
+
+/// [`resume_command_for`] over a resolved profile.
+fn resume_line(
+    profile: &qontinui_types::cli_session::CliProfile,
     working_dir: Option<&str>,
     config_dir: Option<&str>,
     session_id: &str,
 ) -> Option<String> {
     use crate::agent_worktree::custody::{is_shell_safe_token, shell_quote_path};
+    use qontinui_runner_lib::cli_profile::{account_env_var, restore_tier, resume_argv};
+    if restore_tier(profile) != qontinui_types::cli_session::RestoreTier::Full {
+        return None;
+    }
     let slashed = |p: &str| p.trim().replace('\\', "/");
     let dir = shell_quote_path(&slashed(working_dir?))?;
     let config = shell_quote_path(&slashed(config_dir?))?;
-    if !is_shell_safe_token(session_id) {
+    let argv = resume_argv(profile, session_id)?;
+    if !argv.iter().all(|token| is_shell_safe_token(token)) {
         return None;
     }
+    let resume = argv.join(" ");
     if qontinui_runner_lib::session_archive::discovery::is_default_config_home_from_env(&config) {
-        return Some(format!("cd \"{dir}\" && claude --resume {session_id}"));
+        return Some(format!("cd \"{dir}\" && {resume}"));
     }
-    Some(format!(
-        "cd \"{dir}\" && CLAUDE_CONFIG_DIR=\"{config}\" claude --resume {session_id}"
-    ))
+    // An account the CLI takes from no variable cannot be named on the line,
+    // and the line without it would resume under the shell's ambient account.
+    let var = account_env_var(profile)?;
+    Some(format!("cd \"{dir}\" && {var}=\"{config}\" {resume}"))
 }
 
 /// A ledger entry's resolved account root: the recorded `config_dir`, else the
@@ -1125,9 +1153,11 @@ pub fn resume_dir_of<'a>(
 }
 
 /// A ledger entry's resume line: [`resume_dir_of`], under the resolved
-/// account ([`ledger_config_dir`]).
+/// account ([`ledger_config_dir`]). An entry written before ledgers carried
+/// the provider names no CLI to resume with, so it has no line.
 fn ledger_resume_command(entry: &LedgerEntry) -> Option<String> {
     resume_command_for(
+        entry.provider.as_deref()?,
         resume_dir_of(entry.working_dir.as_deref(), entry.worktree_path.as_deref()),
         ledger_config_dir(entry).as_deref(),
         &entry.claude_session_id,
@@ -2021,13 +2051,19 @@ mod tests {
     /// `claude --resume` that would run under the default account.
     #[test]
     fn shared_resume_line_is_omitted_for_an_unknown_account() {
-        assert_eq!(resume_command_for(Some("/w"), None, "sess-1"), None);
         assert_eq!(
-            resume_command_for(None, Some("/a/.claude-x"), "sess-1"),
+            resume_command_for("claude", Some("/w"), None, "sess-1"),
+            None
+        );
+        assert_eq!(
+            resume_command_for("claude", None, Some("/a/.claude-x"), "sess-1"),
             None,
             "no cwd ⇒ no line: a resume from the wrong dir finds nothing"
         );
-        assert_eq!(resume_command_for(Some("/w"), Some("  "), "sess-1"), None);
+        assert_eq!(
+            resume_command_for("claude", Some("/w"), Some("  "), "sess-1"),
+            None
+        );
     }
 
     /// An account OUTSIDE the five names the old wrapper table knew gets a
@@ -2036,7 +2072,7 @@ mod tests {
     #[test]
     fn shared_resume_line_names_any_account_by_its_config_dir() {
         assert_eq!(
-            resume_command_for(Some("D:\\repo\\x"), Some("C:/claude/.claude-niklas"), "sess-1")
+            resume_command_for("claude", Some("D:\\repo\\x"), Some("C:/claude/.claude-niklas"), "sess-1")
                 .as_deref(),
             Some("cd \"D:/repo/x\" && CLAUDE_CONFIG_DIR=\"C:/claude/.claude-niklas\" claude --resume sess-1"),
             "backslashes normalize to forward slashes"
@@ -2054,9 +2090,46 @@ mod tests {
         let default_home = home.join(".claude");
         let default_home = default_home.to_str().unwrap().replace('\\', "/");
         assert_eq!(
-            resume_command_for(Some("/w"), Some(&default_home), "sess-1").as_deref(),
+            resume_command_for("claude", Some("/w"), Some(&default_home), "sess-1").as_deref(),
             Some("cd \"/w\" && claude --resume sess-1")
         );
+    }
+
+    /// A Codex record, one of a provider the runner does not know, and a
+    /// ledger entry that names none get NO line — each used to read
+    /// `claude --resume <its id>`.
+    #[test]
+    fn a_provider_that_cannot_resume_by_id_gets_no_resume_line() {
+        for provider in ["codex", "gemini", "unknown", ""] {
+            assert_eq!(
+                resume_command_for(provider, Some("/w"), Some("/a/.codex"), "sess-1"),
+                None,
+                "{provider:?}"
+            );
+        }
+        let mut e = entry("s1", Some(true), Some("C:/claude/.claude-x"));
+        assert!(ledger_resume_command(&e).is_some());
+        for provider in [Some("codex"), Some("gemini"), None] {
+            e.provider = provider.map(str::to_string);
+            assert_eq!(ledger_resume_command(&e), None, "{provider:?}");
+        }
+    }
+
+    /// The line's argv and account variable are the profile's own: a Codex
+    /// profile that promised the conversation back would render Codex's.
+    #[test]
+    fn the_resume_line_renders_the_profiles_own_argv_and_account_variable() {
+        use qontinui_types::cli_session::{AccountIsolation, CliProfile, RestoreTier};
+        let mut codex = qontinui_runner_lib::cli_profile::codex::PROFILE.clone();
+        codex.restore_tier = RestoreTier::Full;
+        let line = |p: &CliProfile| resume_line(p, Some("/w"), Some("/a/.codex-x"), "sess-1");
+        assert_eq!(
+            line(&codex).as_deref(),
+            Some("cd \"/w\" && CODEX_HOME=\"/a/.codex-x\" codex resume sess-1")
+        );
+        // An account no variable can name: no line, never the ambient account.
+        codex.account_isolation = AccountIsolation::HomeDir;
+        assert_eq!(line(&codex), None);
     }
 
     /// The resolution order: recorded, else a UNIQUE transcript holder, else

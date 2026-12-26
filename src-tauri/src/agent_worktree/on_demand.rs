@@ -2326,6 +2326,10 @@ pub fn build_wip_orphans(survey: &Survey, now: chrono::DateTime<chrono::Utc>) ->
             let resume_command = match item.session_id.as_deref() {
                 Some(id) if dirtiness_measured && quoted_path.is_some() => {
                     crate::session::session_ledger::resume_command_for(
+                        // Claude Code by name: `config_dir` is set only when
+                        // this id's transcript was found under a Claude Code
+                        // account root, and no line renders without it.
+                        qontinui_runner_lib::cli_profile::claude::ID,
                         Some(&item.worktree_path),
                         item.config_dir.as_deref(),
                         id,

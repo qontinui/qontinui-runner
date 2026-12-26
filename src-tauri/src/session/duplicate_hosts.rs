@@ -1323,6 +1323,7 @@ mod tests {
                 page_id: "p".into(),
                 zone_index: 0,
                 title: None,
+                provider: "claude".into(),
             },
         );
         rec.tenant_id = chosen.map(str::to_string);

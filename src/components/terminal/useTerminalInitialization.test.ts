@@ -467,6 +467,7 @@ describe("runVerifiedResume", () => {
       terminalRefs: refsWithHandle(writes),
       tabId: "tab-1",
       claudeSessionId: "sess-1",
+      provider: "claude",
       updateTab,
       recordOpen: RECORD_OPEN,
       verifyOptions: {
@@ -501,6 +502,7 @@ describe("runVerifiedResume", () => {
         terminalRefs: refsWithHandle(writes),
         tabId: "tab-1",
         claudeSessionId: "sess-1",
+        provider: "claude",
         configDir,
         updateTab: vi.fn(),
         defaultConfigHome: async () => "/home/u/.claude",
@@ -567,6 +569,7 @@ describe("runVerifiedResume", () => {
       terminalRefs: refsWithHandle(writes),
       tabId: "tab-1",
       claudeSessionId: "sess-1",
+      provider: "claude",
       updateTab: vi.fn(),
       recordOpen: RECORD_OPEN,
       verifyOptions: {
@@ -598,6 +601,7 @@ describe("runVerifiedResume", () => {
         terminalRefs: refsWithHandle(writes),
         tabId: "tab-1",
         claudeSessionId: "sess-1",
+        provider: "claude",
         updateTab: vi.fn(),
         recordOpen: RECORD_OPEN,
         verifyOptions: {
@@ -689,6 +693,7 @@ describe("runVerifiedResume", () => {
       terminalRefs: refsWithHandle(writes),
       tabId: "tab-1",
       claudeSessionId: "sess-1",
+      provider: "claude",
       updateTab: vi.fn(),
       recordOpen: { ...RECORD_OPEN, terminalId: "tab-stale" },
       verifyOptions: {
@@ -1136,7 +1141,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
   it("tells the backend the host is Windows when the platform says so", async () => {
     vi.stubGlobal("navigator", { platform: "Win32" });
     mockInvoke.mockResolvedValueOnce({ success: true, message: null, data: { command: "W" } });
-    await buildResumeCmd("sess-1", undefined, "summary");
+    await buildResumeCmd("sess-1", undefined, "summary", "claude");
     expect(mockInvoke).toHaveBeenCalledWith("build_ai_resume_command", {
       sessionId: "sess-1",
       provider: "claude",
@@ -1152,7 +1157,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
       message: null,
       data: { command: "RENDERED" },
     });
-    const cmd = await buildResumeCmd("sess-1", "C:/claude/.claude-hotmail", "full");
+    const cmd = await buildResumeCmd("sess-1", "C:/claude/.claude-hotmail", "full", "claude");
     expect(cmd).toBe("RENDERED\r");
     expect(mockInvoke).toHaveBeenCalledWith("build_ai_resume_command", {
       sessionId: "sess-1",
@@ -1165,7 +1170,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
 
   it("'summary' policy asks for no threshold env; an unbound dir is sent as null", async () => {
     mockInvoke.mockResolvedValueOnce({ success: true, message: null, data: { command: "X" } });
-    await buildResumeCmd("sess-1", undefined, "summary");
+    await buildResumeCmd("sess-1", undefined, "summary", "claude");
     expect(mockInvoke).toHaveBeenCalledWith("build_ai_resume_command", {
       sessionId: "sess-1",
       provider: "claude",
@@ -1195,9 +1200,20 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
       message: "model gateway unresolved",
       data: null,
     });
-    await expect(buildResumeCmd("sess-1", undefined, "full")).rejects.toThrow(
+    await expect(buildResumeCmd("sess-1", undefined, "full", "claude")).rejects.toThrow(
       "model gateway unresolved",
     );
+  });
+
+  it("hands the backend the provider it was given, a Codex or an unknown one included", async () => {
+    mockInvoke.mockResolvedValue({ success: true, message: null, data: { command: "C" } });
+    for (const provider of ["codex", "unknown"]) {
+      await buildResumeCmd("sess-1", undefined, "full", provider);
+      expect(mockInvoke).toHaveBeenLastCalledWith(
+        "build_ai_resume_command",
+        expect.objectContaining({ provider }),
+      );
+    }
   });
 
   it("runVerifiedResume types nothing and parks the tab when the backend refuses to render", async () => {
@@ -1214,6 +1230,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
       ]) as never,
       tabId: "tab-1",
       claudeSessionId: "sess-1",
+      provider: "claude",
       updateTab,
     });
     expect(out).toBe("failed");
@@ -1238,7 +1255,7 @@ describe("buildResumeCmd (gate continuation identity)", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("asks the backend to re-inject the gate identity when both halves are present", async () => {
-    await buildResumeCmd("sess-1", undefined, "summary", undefined, {
+    await buildResumeCmd("sess-1", undefined, "summary", "claude", {
       gateId: GATE,
       gateConsumingDeviceId: DEVICE,
     });
@@ -1257,7 +1274,7 @@ describe("buildResumeCmd (gate continuation identity)", () => {
     expect(resumeGateEnv({ gateId: GATE })).toEqual([]);
     expect(resumeGateEnv({ gateId: GATE, gateConsumingDeviceId: "x; rm -rf /" })).toEqual([]);
     expect(resumeGateEnv(undefined)).toEqual([]);
-    await buildResumeCmd("sess-1", undefined, "summary", undefined, { gateId: GATE });
+    await buildResumeCmd("sess-1", undefined, "summary", "claude", { gateId: GATE });
     expect(mockInvoke).toHaveBeenCalledWith("build_ai_resume_command", {
       sessionId: "sess-1",
       provider: "claude",
@@ -1343,7 +1360,7 @@ describe("relaunch from the persisted launch argv (Phase 6)", () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     try {
       expect(
-        await buildResumeCmd("sess-1", undefined, "summary", undefined, undefined, [
+        await buildResumeCmd("sess-1", undefined, "summary", "claude", undefined, [
           "--model",
           "opus",
         ]),
@@ -1357,7 +1374,7 @@ describe("relaunch from the persisted launch argv (Phase 6)", () => {
         resumeArgs: ["--model", "opus"],
       });
       // An empty replay is the default command: nothing extra is sent.
-      await buildResumeCmd("sess-1", undefined, "summary", undefined, undefined, []);
+      await buildResumeCmd("sess-1", undefined, "summary", "claude", undefined, []);
       expect(mockInvoke).toHaveBeenLastCalledWith("build_ai_resume_command", {
         sessionId: "sess-1",
         provider: "claude",

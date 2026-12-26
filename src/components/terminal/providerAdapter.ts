@@ -24,6 +24,15 @@
 import { invoke } from "@tauri-apps/api/core";
 
 /**
+ * The provider of a saved row, tab or profile that carries none: those were
+ * written before the provider field existed, when Claude Code was the only CLI
+ * the runner hosted. The resume functions require a provider, so a caller
+ * holding such a row passes this by name — never for a session whose provider
+ * is merely unknown.
+ */
+export const LEGACY_SESSION_PROVIDER = "claude";
+
+/**
  * Declared restore capability of a provider.
  * - `"full"`: the provider deterministically resumes the FULL conversation by
  *   id — restore brings the chat back.
