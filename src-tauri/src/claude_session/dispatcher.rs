@@ -21,7 +21,7 @@
 //!   the CLI sends it (it arrives AFTER `result`); a CLI that never sends it
 //!   gets the `result`-driven transition, as before.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ use crate::workflow_state::{ParsedProgress, ProgressParser};
 
 use super::permission::PermissionBroker;
 use super::state::{SessionState, SessionStateTracker};
-use super::writer::StdinWriter;
+use super::turn_start::TurnStarter;
 
 // ============================================================================
 // Frame meaning (pure — no Tauri)
@@ -303,7 +303,7 @@ pub fn unsuccessful_but_not_failed(
 
 /// The turn is over once the session is `Ready`, so any interrupt of it is too:
 /// the broker parks and answers permission requests again.
-fn release_interrupt_at_turn_end(permissions: &PermissionBroker, state: SessionState) {
+pub(super) fn release_interrupt_at_turn_end(permissions: &PermissionBroker, state: SessionState) {
     if state == SessionState::Ready {
         permissions.end_interrupt();
     }
@@ -408,7 +408,7 @@ fn report_structured_failure(
 // ============================================================================
 
 /// Emit a session state event if we have enough context.
-fn emit_state_if_possible(
+pub(super) fn emit_state_if_possible(
     app_handle: &tauri::AppHandle,
     session_ctx: Option<&AiSessionContext>,
     state: SessionState,
@@ -466,10 +466,9 @@ pub fn dispatch_line(
     progress_tx: &Sender<ParsedProgress>,
     line_buffer: &mut String,
     state_tracker: &SessionStateTracker,
-    stdin_writer: &Arc<StdinWriter>,
-    pending_messages: &Arc<std::sync::Mutex<VecDeque<String>>>,
+    // Starts the next queued message's turn when one ends.
+    turns: &TurnStarter,
     accumulated_output: &Arc<std::sync::Mutex<String>>,
-    user_has_interacted: &std::sync::atomic::AtomicBool,
     turn_persist_tx: &Option<super::session::TurnPersistSender>,
     persisted_output_len: &AtomicUsize,
     // Fallback session ID for file locking when session_ctx is None
@@ -608,14 +607,7 @@ pub fn dispatch_line(
 
         // Check for pending user messages and send the next one
         if outcome.ready_for_next {
-            send_next_pending_message(
-                state_tracker,
-                stdin_writer,
-                pending_messages,
-                user_has_interacted,
-                app_handle,
-                session_ctx,
-            );
+            turns.send_next();
         }
 
         // Skip text extraction for result messages — the text was already
@@ -627,14 +619,7 @@ pub fn dispatch_line(
     // `session_state_changed: idle` ended the turn: the next queued message
     // may go now.
     if outcome.ready_for_next {
-        send_next_pending_message(
-            state_tracker,
-            stdin_writer,
-            pending_messages,
-            user_has_interacted,
-            app_handle,
-            session_ctx,
-        );
+        turns.send_next();
         return None;
     }
 
@@ -1116,50 +1101,6 @@ fn short_path(path: &str) -> String {
         0 => path.to_string(),
         1 => parts[0].to_string(),
         _ => format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]),
-    }
-}
-
-/// Check pending messages and send the next one if the session is Ready.
-fn send_next_pending_message(
-    state_tracker: &SessionStateTracker,
-    stdin_writer: &Arc<StdinWriter>,
-    pending_messages: &Arc<std::sync::Mutex<VecDeque<String>>>,
-    user_has_interacted: &std::sync::atomic::AtomicBool,
-    app_handle: &tauri::AppHandle,
-    session_ctx: Option<&AiSessionContext>,
-) {
-    if state_tracker.get() != SessionState::Ready {
-        return;
-    }
-
-    let next_msg = pending_messages.lock().ok().and_then(|mut q| q.pop_front());
-
-    if let Some(message) = next_msg {
-        info!("Sending queued user message ({} chars)", message.len());
-
-        // Build the user input message
-        let user_msg = crate::claude_protocol::types::UserInputMessage::new(&message, "default");
-
-        match stdin_writer.write_message(&user_msg) {
-            Ok(()) => {
-                user_has_interacted.store(true, std::sync::atomic::Ordering::Relaxed);
-                // Transition to Processing
-                match state_tracker.transition(SessionState::Processing) {
-                    Ok(_) => {
-                        emit_state_if_possible(app_handle, session_ctx, SessionState::Processing);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to transition to Processing after sending queued message: {}",
-                            e
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                warn!("Failed to send queued user message: {}", e);
-            }
-        }
     }
 }
 
@@ -1777,11 +1718,11 @@ mod tests {
             crate::session::launch_spec::PermissionMode::Prompt,
             std::time::Duration::from_secs(60),
         );
-        assert!(b.begin_interrupt());
+        assert!(b.begin_interrupt().is_some());
         super::release_interrupt_at_turn_end(&b, SessionState::Processing);
-        assert!(!b.begin_interrupt(), "still held mid-turn");
+        assert!(b.begin_interrupt().is_none(), "still held mid-turn");
         super::release_interrupt_at_turn_end(&b, SessionState::Ready);
-        assert!(b.begin_interrupt(), "released at the turn's end");
+        assert!(b.begin_interrupt().is_some(), "released at the turn's end");
     }
 
     /// Replay `stem` through the frame logic and a broker in `mode`, the way
