@@ -423,22 +423,32 @@ fn scan() -> Option<(Vec<ConsumerEntry>, u64, u64)> {
     let boot = std::fs::read_to_string("/proc/stat")
         .ok()
         .and_then(|s| parse_proc_stat_btime(&s));
-    let tck = clk_tck();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    walk_proc(entries.map(|d| d.map(|d| d.path())), boot, clk_tck())
+}
+
+/// Walk the `/proc` listing. A listing that breaks off is a failed enumeration
+/// (`None`), not a short list.
+#[cfg(target_os = "linux")]
+fn walk_proc(
+    dirs: impl Iterator<Item = std::io::Result<std::path::PathBuf>>,
+    boot: Option<i64>,
+    tck: Option<u64>,
+) -> Option<(Vec<ConsumerEntry>, u64, u64)> {
     let mut rows = Vec::new();
     let mut scanned = 0u64;
     let mut unreadable = 0u64;
-    for dent in std::fs::read_dir("/proc").ok()? {
-        // A walk that breaks off is a failed enumeration, not a short list.
-        let dent = dent.ok()?;
-        let Some(pid) = dent
+    for dir in dirs {
+        let dir = dir.ok()?;
+        let Some(pid) = dir
             .file_name()
-            .to_str()
+            .and_then(|n| n.to_str())
             .and_then(|s| s.parse::<u32>().ok())
         else {
             continue;
         };
         scanned += 1;
-        match read_proc_dir(&dent.path(), pid, boot, tck) {
+        match read_proc_dir(&dir, pid, boot, tck) {
             Some(row) => rows.push(row),
             None => unreadable += 1,
         }
@@ -607,6 +617,24 @@ mod tests {
     /// What they allocate: the floor plus 64 MiB of slack, so a
     /// reading a little under the allocation cannot red the test.
     const ALLOC: usize = FLOOR + 64 * 1024 * 1024;
+
+    /// Red before the walk refused a broken-off listing: it skipped the error
+    /// and published the processes it had seen as the whole host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_listing_that_breaks_off_is_unknown_not_a_short_list() {
+        let me = || {
+            Ok(std::path::PathBuf::from(format!(
+                "/proc/{}",
+                std::process::id()
+            )))
+        };
+        let whole = walk_proc([me()].into_iter(), None, None).expect("a complete listing");
+        assert_eq!((whole.0.len(), whole.1, whole.2), (1, 1, 0));
+
+        let broken = [me(), Err(std::io::Error::other("readdir failed"))];
+        assert_eq!(walk_proc(broken.into_iter(), None, None), None);
+    }
 
     /// Allocate and TOUCH 320 MiB (nonzero bytes, so the pages are anonymous
     /// and resident), and the reader against `/proc/self` must see at least
