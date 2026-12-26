@@ -161,7 +161,7 @@ def test_full_action_recording_flow(
     assert record.start_time == start_time
     assert record.end_time == end_time
     assert record.duration_ms is not None
-    assert record.duration_ms > 0
+    assert record.duration_ms == (end_time - start_time) * 1000.0
 
     # Verify state capture
     assert "Login" in record.active_states_before

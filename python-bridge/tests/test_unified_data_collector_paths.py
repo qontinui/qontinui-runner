@@ -76,8 +76,8 @@ class TestUnifiedDataCollectorPathReturn:
         screenshot_path = result["screenshot_path"]
         debug_visual_path = result["debug_visual_path"]
 
-        assert screenshot_path == "/mock/storage/screenshots/screenshot-0001.png"
-        assert debug_visual_path == "/mock/storage/debug/debug-0001.png"
+        assert screenshot_path == str(Path("/mock/storage/screenshots/screenshot-0001.png"))
+        assert debug_visual_path == str(Path("/mock/storage/debug/debug-0001.png"))
 
         # Verify paths are strings
         assert isinstance(screenshot_path, str)
@@ -120,7 +120,9 @@ class TestUnifiedDataCollectorPathReturn:
         )
 
         # Verify only screenshot path is set
-        assert result["screenshot_path"] == "/mock/storage/screenshots/screenshot-0001.png"
+        assert result["screenshot_path"] == str(
+            Path("/mock/storage/screenshots/screenshot-0001.png")
+        )
         assert result["debug_visual_path"] is None
 
     def test_record_match_result_without_screenshot_service(
@@ -205,10 +207,14 @@ class TestUnifiedDataCollectorPathReturn:
         )
 
         # Verify paths are different
-        assert result1["screenshot_path"] == "/mock/storage/screenshots/screenshot-0001.png"
-        assert result2["screenshot_path"] == "/mock/storage/screenshots/screenshot-0002.png"
-        assert result1["debug_visual_path"] == "/mock/storage/debug/debug-0001.png"
-        assert result2["debug_visual_path"] == "/mock/storage/debug/debug-0002.png"
+        assert result1["screenshot_path"] == str(
+            Path("/mock/storage/screenshots/screenshot-0001.png")
+        )
+        assert result2["screenshot_path"] == str(
+            Path("/mock/storage/screenshots/screenshot-0002.png")
+        )
+        assert result1["debug_visual_path"] == str(Path("/mock/storage/debug/debug-0001.png"))
+        assert result2["debug_visual_path"] == str(Path("/mock/storage/debug/debug-0002.png"))
 
 
 if __name__ == "__main__":
