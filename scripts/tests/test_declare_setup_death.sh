@@ -115,7 +115,19 @@ read -r W_WF M_WF <<< "$(make_pr wf .github/workflows/clippy-tiers.yml)"
 read -r W_SELF M_SELF <<< "$(make_pr self .github/scripts/declare-setup-death.sh)"
 read -r W_TC M_TC <<< "$(make_pr tc rust-toolchain.toml)"
 read -r W_VENDOR M_VENDOR <<< "$(make_pr vendor vendor/pkg/index.js src-tauri/a.rs)"
-read -r W_NL M_NL <<< "$(make_pr nl "a.md"$'\n'"src-tauri/x.html")"
+# A path containing a newline, built from git objects and never checked out:
+# Windows cannot store the name, and Git Bash writes a substitute character for
+# the newline, so a fixture made through the filesystem would test another path.
+NO="$TMP/nl-origin"; W_NL="$TMP/nl-work"; git init -q -b main "$NO"
+git -C "$NO" config uploadpack.allowAnySHA1InWant true
+git -C "$NO" commit -q --allow-empty -m base; NL_BASE="$(git -C "$NO" rev-parse HEAD)"
+NL_BLOB="$(echo change | git -C "$NO" hash-object -w --stdin)"
+NL_DIR="$(printf '100644 blob %s\tx.html\0' "$NL_BLOB" | git -C "$NO" mktree -z)"
+NL_TREE="$(printf '040000 tree %s\ta.md\nsrc-tauri\0' "$NL_DIR" | git -C "$NO" mktree -z)"
+NL_PR="$(git -C "$NO" commit-tree -p "$NL_BASE" -m pr "$NL_TREE")"
+M_NL="$(git -C "$NO" commit-tree -p "$NL_BASE" -p "$NL_PR" -m merge "$NL_TREE")"
+git -C "$NO" update-ref refs/heads/main "$M_NL"
+git clone -q --no-checkout --depth 1 "file://$NO" "$W_NL" 2> /dev/null
 read -r W_LAT M_LAT <<< "$(make_pr lat "src/caf"$'\xe9'".ts")"
 
 pr() { echo GITHUB_WORKSPACE="$1" GITHUB_SHA="$2"; }

@@ -769,8 +769,23 @@ fn the_build_half_prints_a_memory_heartbeat_on_hosted_linux_only() {
         "the hosted-Linux guard must start the heartbeat in the background:\n{block}"
     );
     assert!(
-        block.contains("trap 'kill \"$mem_heartbeat_pid\"") && block.contains("' EXIT"),
+        block
+            .lines()
+            .any(|l| l.trim() == r#"trap 'kill "$mem_heartbeat_pid" 2>/dev/null || true' EXIT"#),
         "an EXIT trap must stop the heartbeat, or the step waits on it:\n{block}"
+    );
+    // Bash keeps one EXIT trap per shell, so a second one in the step's own shell
+    // replaces the heartbeat's kill. Every `trap` counts, not only those spelled
+    // `EXIT`: `0`, `SIGEXIT` and a handler spanning lines set the same trap. That
+    // is stricter than needed: a trap inside a subshell would be harmless.
+    assert_eq!(
+        regex::Regex::new(r"\btrap\b")
+            .expect("the trap pattern compiles")
+            .find_iter(&body)
+            .count(),
+        1,
+        "`{BUILD}` must set no `trap` but the heartbeat's: a later EXIT trap \
+         replaces it and leaves the heartbeat holding the step open:\n{body}"
     );
     assert_eq!(
         body.matches("mem-heartbeat.sh").count(),
