@@ -208,6 +208,10 @@ const NO_TERMINAL_ORPHAN_TICKS: u32 = 3;
 /// on-disk records have no `provider` field and are all Claude today.
 pub const DEFAULT_PROVIDER: &str = "claude";
 
+/// The provider of a record whose CLI nobody named. No CLI profile has this
+/// id, so nothing resumes it: it restores its terminal only.
+pub const UNKNOWN_PROVIDER: &str = "unknown";
+
 /// `#[serde(default)]` source for [`TerminalSessionRecord::provider`].
 fn default_provider() -> String {
     DEFAULT_PROVIDER.to_string()
@@ -1475,6 +1479,10 @@ pub struct PaneBinding {
     pub page_id: String,
     pub zone_index: i32,
     pub title: Option<String>,
+    /// The CLI profile id of the session the pane runs. Required: the caller
+    /// holds the evidence of which CLI it is, and a default would stamp one
+    /// CLI's id onto another's session.
+    pub provider: String,
 }
 
 impl TerminalSessionRecord {
@@ -1493,7 +1501,7 @@ impl TerminalSessionRecord {
     /// its `finished_at` / `handle` / `task_run_id` onto the new id (round-12
     /// review W2): a pane `/clear`ed out of a finished session then read
     /// finished, dropped out of restore and could be wound down. A caller
-    /// that knows further PANE-scoped facts (provider, tenant, bypass flag,
+    /// that knows further PANE-scoped facts (tenant, bypass flag,
     /// spawn-time device default) sets them on the result.
     pub fn bound_to_pane(
         session_id: &str,
@@ -1515,7 +1523,7 @@ impl TerminalSessionRecord {
             state: "open".to_string(),
             closed_at: None,
             close_reason: None,
-            provider: DEFAULT_PROVIDER.to_string(),
+            provider: pane.provider,
             lane: SessionLane::Pty,
             origin: Some(origin.to_string()),
             restore_pending_at: None,
@@ -10351,6 +10359,7 @@ mod tests {
                 page_id: "default".to_string(),
                 zone_index: 2,
                 title: None,
+                provider: DEFAULT_PROVIDER.to_string(),
             },
         )
     }

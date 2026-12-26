@@ -757,8 +757,12 @@ fn gateway_launch_dir(
     })
 }
 
-/// Render the shell command a restored or operator-resumed Claude tab types:
+/// Render the shell command a restored or operator-resumed tab types:
 /// `[env…] claude <permission> --resume <id>` (review H1).
+///
+/// `provider` is required: a caller resuming a row saved before rows carried
+/// one names the legacy provider itself, so a caller that merely forgot is
+/// refused instead of having Claude's resume typed at another CLI's id.
 ///
 /// Every typed resume goes through here, so the frontend never decides the two
 /// things it must not get wrong:
@@ -785,7 +789,7 @@ fn gateway_launch_dir(
 #[allow(clippy::too_many_arguments)]
 pub fn build_ai_resume_command(
     session_id: String,
-    provider: Option<String>,
+    provider: String,
     config_dir: Option<String>,
     is_windows: bool,
     full_resume: bool,
@@ -799,7 +803,7 @@ pub fn build_ai_resume_command(
     let gateway_dir = crate::model_gateway::session_config_dir_override();
     let command = render_ai_resume_command(
         &session_id,
-        provider.as_deref().unwrap_or("claude"),
+        &provider,
         config_dir.as_deref(),
         crate::model_gateway::gateway_declared(),
         gateway_dir.as_deref(),
@@ -957,31 +961,28 @@ pub(crate) fn render_ai_resume_command(
             "refusing to resume: invalid session id '{session_id}'"
         ));
     }
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return Err("refusing to resume: the request names no provider".to_string());
+    }
     // Only Claude speaks the gateway's protocol (review N7): another
     // provider's resume is refused while a gateway is declared.
-    let provider = provider.trim();
-    if gateway_declared && !provider.is_empty() && provider != "claude" {
+    if gateway_declared && provider != "claude" {
         return Err(format!(
             "refusing to resume a {provider} session: a model gateway is configured and only \
              Claude sessions can route through it"
         ));
     }
-    // The resume line is the provider's own: a row recorded before providers
-    // existed is a Claude row; a provider with no profile, or whose profile
-    // does not promise the conversation back by id (`restore_tier`), is
-    // refused rather than typed as another CLI's resume.
-    let profile_id = if provider.is_empty() {
-        qontinui_runner_lib::cli_profile::claude::ID
-    } else {
-        provider
-    };
-    let profile = qontinui_runner_lib::cli_profile::profile_for(profile_id)
-        .ok_or_else(|| format!("refusing to resume: no CLI profile for provider {profile_id:?}"))?;
+    // The resume line is the provider's own: a provider with no profile, or
+    // whose profile does not promise the conversation back by id
+    // (`restore_tier`), is refused rather than typed as another CLI's resume.
+    let profile = qontinui_runner_lib::cli_profile::profile_for(provider)
+        .ok_or_else(|| format!("refusing to resume: no CLI profile for provider {provider:?}"))?;
     if qontinui_runner_lib::cli_profile::restore_tier(profile)
         != qontinui_types::cli_session::RestoreTier::Full
     {
         return Err(format!(
-            "refusing to resume a {profile_id} session: its CLI profile does not promise the \
+            "refusing to resume a {provider} session: its CLI profile does not promise the \
              conversation back by id"
         ));
     }
@@ -1335,8 +1336,14 @@ mod resume_render_tests {
         assert!(codex.contains("codex"), "{codex}");
         let unknown = render("gemini").unwrap_err();
         assert!(unknown.contains("no CLI profile"), "{unknown}");
-        // A pre-provider row is a Claude row.
-        assert!(render("").unwrap().contains(&format!("--resume {SID}")));
+        // A request that names no provider is refused, never read as Claude's.
+        for blank in ["", "  "] {
+            let err = render(blank).unwrap_err();
+            assert!(err.contains("names no provider"), "{err}");
+        }
+        assert!(render("claude")
+            .unwrap()
+            .contains(&format!("--resume {SID}")));
     }
 
     #[test]

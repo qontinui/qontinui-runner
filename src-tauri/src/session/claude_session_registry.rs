@@ -312,6 +312,8 @@ fn parse_registry_file(bytes: &str, config_dir: &Path) -> Option<LiveClaudeSessi
     // shells the operator pastes into (Git Bash, the runner's own PTY).
     let working_dir = raw.cwd.unwrap_or_default().replace('\\', "/");
     let resume_command = crate::session::session_ledger::resume_command_for(
+        // Claude Code by name: the row is from Claude Code's own registry.
+        qontinui_runner_lib::cli_profile::claude::ID,
         Some(working_dir.as_str()),
         config_dir.to_str(),
         &raw.session_id,

@@ -211,8 +211,9 @@ pub struct SessionOpenRequest {
     #[serde(default)]
     pub source: Option<String>,
     /// Which provider owns the session — a CLI profile id (`"claude"`,
-    /// `"codex"`). Defaults to claude when the hook omits it (the Claude
-    /// SessionStart hook predates the field).
+    /// `"codex"`). Every shipped sender names it. A post without one takes the
+    /// provider already recorded for the session id, and is refused when there
+    /// is none ([`session_open_provider`]) — never assumed to be Claude's.
     #[serde(default)]
     pub provider: Option<String>,
     /// The provider config dir, if the hook reports it.
@@ -381,6 +382,21 @@ fn session_open_rejection(req: &SessionOpenRequest) -> Option<String> {
     None
 }
 
+/// Which provider owns the session `req` opens: the one it names, else the one
+/// `stored` — the record already held for that session id — carries. `None`
+/// when neither names one: the route refuses the post
+/// ([`PROVIDER_REQUIRED`]) rather than stamp a CLI nobody reported. Pure.
+fn session_open_provider(req: &SessionOpenRequest, stored: Option<String>) -> Option<String> {
+    [req.provider.clone(), stored]
+        .into_iter()
+        .flatten()
+        .map(|p| p.trim().to_string())
+        .find(|p| !p.is_empty())
+}
+
+/// The `code` of the 400 a session-open gets when no provider is known for it.
+const PROVIDER_REQUIRED: &str = "provider_required";
+
 /// The read-back adapter a `/control/session-open` body asks for, or `None`
 /// for an ordinary (session-id-carrying) open.
 ///
@@ -532,7 +548,7 @@ async fn post_session_open(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<SessionOpenRequest>,
 ) -> Result<Json<ApiResponse<()>>, (StatusCode, Json<ApiResponse<()>>)> {
-    use crate::session::session_lifecycle_store::{SessionLifecycleStore, DEFAULT_PROVIDER};
+    use crate::session::session_lifecycle_store::SessionLifecycleStore;
     use tauri::Manager;
 
     if let Some(adapter) = read_back_signal(&req) {
@@ -545,12 +561,6 @@ async fn post_session_open(
         return Err((StatusCode::BAD_REQUEST, Json(api_error(msg))));
     }
 
-    let provider = req
-        .provider
-        .clone()
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
-
     // The session-restore lifecycle store, shared in Tauri state by main.rs.
     let store = state
         .app_handle
@@ -559,6 +569,28 @@ async fn post_session_open(
 
     match store {
         Some(store) => {
+            let stored = store.get(&req.session_id).map(|r| r.provider);
+            let Some(provider) = session_open_provider(&req, stored) else {
+                warn!(
+                    terminal_id = %req.terminal_id,
+                    session_id = %req.session_id,
+                    source = %req.source.as_deref().unwrap_or("?"),
+                    "control/session-open: REFUSED (provider_required) — the post names no \
+                     provider and no record of this session does"
+                );
+                let refusal = api_error(format!(
+                    "{PROVIDER_REQUIRED}: session-open names no provider and the runner has no \
+                     record of session {} to take one from",
+                    req.session_id
+                ));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiResponse {
+                        code: Some(PROVIDER_REQUIRED.to_string()),
+                        ..refusal
+                    }),
+                ));
+            };
             // The page the hook's pane is on NOW — the layout fact the hook
             // itself cannot know, read from the pane rather than inherited.
             let live_page = state
@@ -625,7 +657,21 @@ async fn post_session_open(
     }
 }
 
-/// Start the bounded phantom-turn watch for a confirmed Claude session-open
+/// Whether the phantom-turn watch can read `provider`'s transcripts: its
+/// profile keeps them in the layout the detector reads
+/// ([`qontinui_runner_lib::session_archive::discovery::sweeps_profile`]).
+/// `Err` says why not. Pure.
+fn phantom_turn_watch_covers(provider: &str) -> Result<(), &'static str> {
+    let profile = qontinui_runner_lib::cli_profile::profile_for(provider)
+        .ok_or("the provider has no CLI profile")?;
+    if qontinui_runner_lib::session_archive::discovery::sweeps_profile(profile) {
+        Ok(())
+    } else {
+        Err("the provider's transcripts are not in the layout the watch reads")
+    }
+}
+
+/// Start the bounded phantom-turn watch for a confirmed session-open
 /// (plan `2026-09-15-runner-policy-injection-off-sessionstart-hook-channel`,
 /// Phase 3). Detection only — see [`crate::terminal::phantom_turn`].
 ///
@@ -638,17 +684,23 @@ async fn post_session_open(
 ///
 /// The transcript path needs an account and a project cwd. Both are taken from
 /// the request first and the lifecycle record second — the hook may omit
-/// either, and the record was just written from the best of both. Non-Claude
-/// providers are skipped: the detector reads Claude Code's transcript format.
+/// either, and the record was just written from the best of both. A provider
+/// whose transcripts the detector cannot read is skipped, logged
+/// ([`phantom_turn_watch_covers`]).
 fn spawn_phantom_turn_watch(
     app_handle: &tauri::AppHandle,
     store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
     req: &SessionOpenRequest,
     provider: &str,
 ) {
-    use crate::session::session_lifecycle_store::DEFAULT_PROVIDER;
-
-    if provider != DEFAULT_PROVIDER {
+    if let Err(why) = phantom_turn_watch_covers(provider) {
+        info!(
+            terminal_id = %req.terminal_id,
+            session_id = %req.session_id,
+            provider = %provider,
+            why,
+            "phantom-turn watch not started"
+        );
         return;
     }
     let record = store.get(&req.session_id);
@@ -2745,6 +2797,44 @@ mod tests {
             session_open_rejection(&session_open_req("term-1", "plain_id-9")),
             None
         );
+    }
+
+    /// The post's own provider wins; without one the stored record's does;
+    /// with neither there is no provider to stamp, least of all Claude's.
+    #[test]
+    fn session_open_provider_is_the_posts_then_the_records_then_none() {
+        let named = |provider: Option<&str>| SessionOpenRequest {
+            provider: provider.map(str::to_string),
+            ..session_open_req("term-1", "sid-1")
+        };
+        let resolve = |post: Option<&str>, stored: Option<&str>| {
+            session_open_provider(&named(post), stored.map(str::to_string))
+        };
+        assert_eq!(
+            resolve(Some("codex"), Some("claude")).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(resolve(None, Some("codex")).as_deref(), Some("codex"));
+        assert_eq!(resolve(Some("  "), Some("codex")).as_deref(), Some("codex"));
+        assert_eq!(
+            resolve(Some("newcli"), None).as_deref(),
+            Some("newcli"),
+            "a provider without a profile is still recorded as itself"
+        );
+        assert_eq!(resolve(None, None), None);
+        assert_eq!(resolve(Some(""), Some(" ")), None);
+    }
+
+    /// The phantom-turn watch reads JSONL transcripts under a config dir:
+    /// Claude's profile has them, Codex's does not, and an unknown provider
+    /// has no profile to say so.
+    #[test]
+    fn the_phantom_turn_watch_runs_only_for_a_profile_whose_transcripts_it_reads() {
+        assert_eq!(phantom_turn_watch_covers("claude"), Ok(()));
+        let codex = phantom_turn_watch_covers("codex").unwrap_err();
+        let unknown = phantom_turn_watch_covers("newcli").unwrap_err();
+        assert_ne!(codex, unknown);
+        assert!(phantom_turn_watch_covers("").is_err());
     }
 
     /// Only an id-less post from a read-back provider is a start signal; an

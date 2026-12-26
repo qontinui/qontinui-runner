@@ -235,9 +235,7 @@ fn classify(id: &str, rec: Option<&TerminalSessionRecord>) -> Result<Candidate, 
     let Some(rec) = rec else {
         return Err("not_found".to_string());
     };
-    if rec.provider != super::session_lifecycle_store::DEFAULT_PROVIDER {
-        return Err(format!("provider_{}", rec.provider));
-    }
+    super::resume_support::provider_resumable(&rec.provider).map_err(|why| why.code())?;
     if rec.state != "closed" {
         return Err("not_closed".to_string());
     }
@@ -295,7 +293,8 @@ impl ResumeRequest {
 }
 
 /// The ids this call acts on: the caller's, de-duplicated in order, or every
-/// closed unfinished claude row for [`Scope::All`].
+/// closed unfinished row whose provider a relaunch can resume
+/// ([`super::resume_support::provider_resumable`]) for [`Scope::All`].
 fn select_ids(scope: &Scope, all: &[TerminalSessionRecord]) -> Vec<String> {
     match scope {
         Scope::Ids(ids) => {
@@ -311,7 +310,7 @@ fn select_ids(scope: &Scope, all: &[TerminalSessionRecord]) -> Vec<String> {
                 .filter(|r| {
                     r.state == "closed"
                         && r.finished_at.is_none()
-                        && r.provider == super::session_lifecycle_store::DEFAULT_PROVIDER
+                        && super::resume_support::provider_resumable(&r.provider).is_ok()
                 })
                 .collect();
             // Most recently closed first: that is the work most likely still wanted.
@@ -1315,7 +1314,15 @@ mod tests {
         assert_eq!(reason(classify(ID, Some(&finished))), "finished");
         let mut other = rec("closed");
         other.provider = "gemini".to_string();
-        assert_eq!(reason(classify(ID, Some(&other))), "provider_gemini");
+        assert_eq!(
+            reason(classify(ID, Some(&other))),
+            "provider_unknown(gemini)"
+        );
+        other.provider = "codex".to_string();
+        assert_eq!(
+            reason(classify(ID, Some(&other))),
+            "provider_not_resumable(codex)"
+        );
         let mut nocfg = rec("closed");
         nocfg.config_dir = Some("  ".to_string());
         assert_eq!(reason(classify(ID, Some(&nocfg))), "no_config_dir");
@@ -1339,7 +1346,14 @@ mod tests {
         fin.finished_at = Some(1);
         let mut open = rec("open");
         open.claude_session_id = "open".into();
-        let all = [a, b, fin, open];
+        // Neither a Codex row nor one of an unknown provider is swept up.
+        let mut codex = rec("closed");
+        codex.claude_session_id = "codex".into();
+        codex.provider = "codex".into();
+        let mut unknown = rec("closed");
+        unknown.claude_session_id = "unknown".into();
+        unknown.provider = "unknown".into();
+        let all = [a, b, fin, open, codex, unknown];
         assert_eq!(select_ids(&Scope::All, &all), ["b", "a"]);
         let explicit = Scope::Ids(vec![" x ".into(), "x".into(), "y".into()]);
         assert_eq!(select_ids(&explicit, &all), ["x", "y"]);

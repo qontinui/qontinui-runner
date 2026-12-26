@@ -23,7 +23,12 @@ vi.mock("@/lib/instance-storage", () => ({
 import { invoke } from "@tauri-apps/api/core";
 import servedProfiles from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
 import { recallSessionId } from "./lastKnownSessionIds";
-import { resetCliProfiles, setCliProfiles, type ServedCliProfile } from "./providerAdapter";
+import {
+  LEGACY_SESSION_PROVIDER,
+  resetCliProfiles,
+  setCliProfiles,
+  type ServedCliProfile,
+} from "./providerAdapter";
 import {
   describeResumeFailure,
   forkInNewTab,
@@ -93,6 +98,21 @@ describe("resumeInNewTab", () => {
     );
     expect(notCreated).not.toHaveBeenCalled();
     expect(alreadyRunning).not.toHaveBeenCalled();
+  });
+
+  it("hands the resume and the fork the target's own provider; a row saved with none is the legacy provider's", async () => {
+    for (const [provider, want] of [
+      ["codex", "codex"],
+      ["unknown", "unknown"],
+      [undefined, LEGACY_SESSION_PROVIDER],
+    ] as const) {
+      const resumed = deps();
+      await resumeInNewTab(resumed.d, { ...target, provider });
+      expect(resumed.verify).toHaveBeenCalledWith(expect.objectContaining({ provider: want }));
+      const verifyFork = vi.fn(async () => "verified" as const);
+      await forkInNewTab(deps({ verifyFork }).d, { ...target, provider }, "fork");
+      expect(verifyFork).toHaveBeenCalledWith(expect.objectContaining({ provider: want }));
+    }
   });
 
   it("notes the tab it created as the session's pane before the resume is typed, and notes nothing when no tab was created (review r13 A1)", async () => {
@@ -356,7 +376,13 @@ describe("the default account's explicit path stays out of tabs and profiles", (
           notify: vi.fn(),
           invokeFn: vi.fn(async () => ({})),
         },
-        { tabId: "tab-9", claudeSessionId: "abc-123", configDir: HOME, recordOpen },
+        {
+          tabId: "tab-9",
+          claudeSessionId: "abc-123",
+          configDir: HOME,
+          provider: "claude",
+          recordOpen,
+        },
       ),
     ).resolves.toEqual({ kind: "verified", tabId: "tab-9" });
     expect(updateTab).toHaveBeenCalledWith("tab-9", {
@@ -384,6 +410,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
       tabId: "tab-9",
       claudeSessionId: "abc-123",
       configDir: "/home/u/.claude-x",
+      provider: "claude",
       recordOpen,
     });
     expect(verify.mock.calls[0][0].configDir).toBe("/home/u/.claude-x");
@@ -393,6 +420,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
         tabId: "tab-9",
         claudeSessionId: "abc-123",
         configDir: "/x/$(evil)",
+        provider: "claude",
         recordOpen,
       }),
     ).resolves.toMatchObject({ kind: "failed", failure: "needs-account" });
@@ -420,7 +448,13 @@ describe("the default account's explicit path stays out of tabs and profiles", (
           notify: vi.fn(),
           invokeFn,
         },
-        { tabId: "tab-9", claudeSessionId: "abc-123", configDir: HOME, recordOpen },
+        {
+          tabId: "tab-9",
+          claudeSessionId: "abc-123",
+          configDir: HOME,
+          provider: "claude",
+          recordOpen,
+        },
       ),
     ).resolves.toEqual({ kind: "failed", failure: "not-verified", tabId: "tab-9" });
     // `boot: false` — a profile resume is not a boot restore: the backend sets
@@ -457,6 +491,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
           tabId: "tab-9",
           claudeSessionId: "abc-123",
           configDir: "/x/$(evil)",
+          provider: "claude",
           recordOpen: { ...recordOpen, title: "amber-otter" },
         },
       ),
@@ -693,6 +728,7 @@ describe("runVerifiedFork", () => {
     tabId: "tab-1",
     claudeSessionId: "abc-123",
     configDir: "C:/claude/.claude-gmail",
+    provider: "claude",
     defaultConfigHome: async () => HOME,
   };
 

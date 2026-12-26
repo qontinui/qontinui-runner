@@ -125,7 +125,7 @@ import {
 } from "./sessionRecordArgs";
 import { useRecordedZoneBackstop, zoneSyncRestoreComplete } from "./useRecordedZoneBackstop";
 import { buildAiLaunchCommandForTab } from "./aiLaunchCommand";
-import { loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
+import { LEGACY_SESSION_PROVIDER, loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
 import {
   getActiveProjectHint,
   subscribeActiveProject,
@@ -1227,7 +1227,7 @@ function TerminalPageInner({
               terminalRefs: terminalRefs.current,
               tabId,
               ...retry,
-              provider: tab.sessionProvider,
+              provider: tab.sessionProvider ?? LEGACY_SESSION_PROVIDER,
               updateTab,
             });
           },

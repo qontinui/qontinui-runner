@@ -517,6 +517,11 @@ fn bind_record(
             page_id: pty.page_id.clone(),
             zone_index,
             title: Some(pty.title.clone()),
+            // Claude Code by name, not a default: every bind rests on Claude
+            // Code's own evidence (its transcripts, its session registry, or
+            // the argv of an anchor `anchor_live_ptys` proved is not another
+            // CLI's).
+            provider: qontinui_runner_lib::cli_profile::claude::ID.to_string(),
         },
     )
 }
@@ -1767,6 +1772,12 @@ fn parse_iso_to_unix_secs(s: &str) -> Option<i64> {
 /// whose anchor is UNDECIDED (a `node`/`bun` the registry could not settle may
 /// be the older `claude`): an unresolved anchor binds nothing.
 ///
+/// The look counts every profiled AI CLI, so the oldest one in the subtree can
+/// be another CLI's (Codex). Such a pane keeps `ai_pid: None` too
+/// ([`runs_another_cli`]): everything read through this anchor is Claude
+/// Code's own evidence, and a transcript of a `claude` in the same directory
+/// says nothing about a Codex pane.
+///
 /// An UNKNOWN snapshot ([`ProcessSnapshot::is_unknown`]: a failed read, or the
 /// last good table served `stale`) anchors NOTHING: its processes may have
 /// exited minutes ago, and an anchor resolved from one could bind a pane to a
@@ -1784,6 +1795,9 @@ fn anchor_live_ptys(live: &[LivePty], look: &PaneLook) -> Vec<LivePty> {
         }
         let Some(root) = pty.pid else { continue };
         if let Ok(Some((ai_pid, ai_start))) = look.claude_anchor(root) {
+            if runs_another_cli(ai_pid, look.snapshot()) {
+                continue;
+            }
             pty.ai_pid = Some(ai_pid);
             // An unknown (0) creation time is NOT an anchor — leave it None so
             // the shell-start fallback applies.
@@ -1791,6 +1805,19 @@ fn anchor_live_ptys(live: &[LivePty], look: &PaneLook) -> Vec<LivePty> {
         }
     }
     out
+}
+
+/// Whether `pid`'s image is that of a profiled CLI other than Claude Code. An
+/// image no profile claims (the `node` of an npm-installed Claude Code) is
+/// not: only Claude Code's session registry can have named such a pid as an
+/// anchor.
+fn runs_another_cli(pid: u32, snapshot: &ProcessSnapshot) -> bool {
+    snapshot
+        .names
+        .get(&pid)
+        .and_then(|image| qontinui_runner_lib::cli_profile::profile_for_program(image))
+        // Claude Code by name: it is the one CLI whose evidence the binder reads.
+        .is_some_and(|profile| profile.id != qontinui_runner_lib::cli_profile::claude::ID)
 }
 
 /// Claude anchor pid -> terminal id for every live PTY in `live` whose anchor
@@ -3488,6 +3515,48 @@ mod tests {
                 .any(|a| matches!(a, ReconcileAction::Bind { session_id, .. } if session_id == "real-sess")),
             "the fresh table binds, got {actions:?}"
         );
+    }
+
+    /// A Codex pane is never bound to a Claude transcript in the same
+    /// directory, though the look anchors on every profiled CLI. The same
+    /// table with a `claude` image binds, and stamps the record Claude's; so
+    /// does an npm-installed `claude` (image `node`) only the registry names.
+    #[test]
+    fn reconcile_binds_a_claude_anchor_and_leaves_a_codex_pane_alone() {
+        use crate::terminal::graceful_exit::{PaneLook, RegistryWitness};
+        let run = |image: &str, witness: RegistryWitness| {
+            let mut snapshot = ProcessSnapshot {
+                stale: false,
+                ..Default::default()
+            };
+            snapshot.parent_map.insert(1, vec![4242]);
+            snapshot.parent_map.insert(4242, vec![5151]);
+            for (pid, name, started) in [(4242, "bash", 900), (5151, image, 1_000)] {
+                snapshot.names.insert(pid, name.to_string());
+                snapshot.creation_times.insert(pid, started);
+            }
+            let index = FakeIndex {
+                by_wd: HashMap::from([(
+                    "C:/repo".to_string(),
+                    vec![cand("claude-sess", "C:/cfg", Some(1_500))],
+                )]),
+                existing_ids: HashSet::from(["claude-sess".to_string()]),
+            };
+            let dir = tempdir().unwrap();
+            let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+            let live = vec![pty("term", Some(4242), "C:/repo")];
+            let look = PaneLook::over_whole_table(snapshot.clone(), witness);
+            let anchored = anchor_live_ptys(&live, &look);
+            run_reconcile(&store, &anchored, &snapshot, &index, &no_cmdlines());
+            store
+                .find_open_by_terminal("term")
+                .map(|r| (r.claude_session_id, r.provider))
+        };
+        let bound = Some(("claude-sess".to_string(), "claude".to_string()));
+        assert_eq!(run("codex", RegistryWitness::naming(&[])), None);
+        assert_eq!(run("codex.exe", RegistryWitness::naming(&[])), None);
+        assert_eq!(run("claude", RegistryWitness::naming(&[])), bound);
+        assert_eq!(run("node", RegistryWitness::naming(&[5151])), bound);
     }
 
     /// The KEPT fallback: a claude image WAS found (`ai_pid: Some`) but its own

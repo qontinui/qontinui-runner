@@ -14,7 +14,7 @@ import {
   type ResumeOutcome,
   type TypeAndVerifyOptions,
 } from "./resumeVerification";
-import { loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
+import { LEGACY_SESSION_PROVIDER, loadCliProfiles, providerDescriptorFor } from "./providerAdapter";
 import type {
   HeldRelaunches,
   ReconnectResult,
@@ -827,19 +827,20 @@ export function replacesDeadPane(action: RestoreAction): boolean {
  *
  * A non-Claude provider is rendered there too (review N7): the backend
  * applies the gateway's provider refusal and validates/quotes the session id.
+ * `provider` is required: a caller resuming a row saved before rows carried one
+ * passes `LEGACY_SESSION_PROVIDER`.
  */
 export async function buildResumeCmd(
   sessionId: string,
   configDir: string | undefined,
-  policy: ResumeSummaryPolicy = getResumeSummaryPolicy(),
-  provider?: string,
+  policy: ResumeSummaryPolicy,
+  provider: string,
   gate?: ResumeGateIdentity,
   resumeArgs?: readonly string[],
 ): Promise<string> {
   // Every provider is rendered by the backend (review N7): a provider that
   // cannot route through a declared model gateway is refused there, and the
   // session id is validated/quoted there — never assembled here.
-  const resumeProvider = provider ?? "claude";
   // A resumed gate continuation must still be able to report its own work
   // outcome, so its gate identity rides the typed resume exactly as it rode
   // the original spawn's env. Sent only as a well-formed pair; the backend
@@ -853,7 +854,7 @@ export async function buildResumeCmd(
     typeof navigator !== "undefined" && (navigator.platform ?? "").startsWith("Win");
   const resp = await invoke<CommandResponse>("build_ai_resume_command", {
     sessionId,
-    provider: resumeProvider,
+    provider,
     configDir: configDir ?? null,
     isWindows,
     fullResume: policy === "full",
@@ -889,8 +890,11 @@ export async function runVerifiedResume(params: {
   tabId: string;
   claudeSessionId: string;
   configDir?: string;
-  /** Provider owning the session — selects the adapter resume + handshake. */
-  provider?: string;
+  /**
+   * Provider owning the session — selects the adapter resume + handshake. A
+   * row saved before rows carried one passes `LEGACY_SESSION_PROVIDER`.
+   */
+  provider: string;
   /** Gate identity of a resumed continuation — re-injected into the resume. */
   gate?: ResumeGateIdentity;
   /**
@@ -935,17 +939,15 @@ export async function runVerifiedResume(params: {
   } = params;
   const policy = getResumeSummaryPolicy();
   // The operator retry can run before anything else primed the profile cache.
-  // A row recorded before providers existed is a Claude row — the same default
-  // the backend renderer applies.
   await loadCliProfiles();
-  const descriptor = providerDescriptorFor(provider ?? "claude");
+  const descriptor = providerDescriptorFor(provider);
   if (descriptor === null) {
     // No served profile for this provider: its resume markers are unknown, and
     // a resume verified against another CLI's would be a guess. Park the tab in
     // the explicit failed state and keep the restore-pending marker, exactly as
     // a failed verification does.
     console.warn(
-      `[TerminalPage] no served CLI profile for provider ${JSON.stringify(provider ?? null)} — ` +
+      `[TerminalPage] no served CLI profile for provider ${JSON.stringify(provider)} — ` +
         `session ${claudeSessionId} in ${tabId} is not resumed`,
     );
     updateTab(tabId, { isReconnecting: false, resumeFailed: true });
@@ -2950,7 +2952,7 @@ export function useTerminalInitialization({
                         tabId: restore.tabId,
                         claudeSessionId,
                         configDir: restore.claudeConfigDir,
-                        provider: restore.provider,
+                        provider: restore.provider ?? LEGACY_SESSION_PROVIDER,
                         gate: restore.gate,
                         resumeArgs: plan.kind === "replay" ? plan.args : undefined,
                         updateTab,

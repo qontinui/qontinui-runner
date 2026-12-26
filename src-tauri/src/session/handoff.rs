@@ -166,7 +166,7 @@ use super::provider_adapter::RestoreTier;
 use super::restore_record_emitter::{RESTORE_RECORD_EVENT, TIER_FULL, TIER_TERMINAL_ONLY};
 use super::session_id::is_valid_session_id;
 use super::session_lifecycle_store::{
-    SessionLifecycleStore, TerminalSessionRecord, DEFAULT_PROVIDER, ORIGIN_AUTHORITATIVE,
+    SessionLifecycleStore, TerminalSessionRecord, ORIGIN_AUTHORITATIVE, UNKNOWN_PROVIDER,
 };
 use crate::auth::TenantScope;
 
@@ -1804,8 +1804,10 @@ fn latest_restore_record_from_sse(buf: &str) -> Option<serde_json::Value> {
 ///   keyed by that id, origin `authoritative`, CONFIRMED (the emitter only
 ///   claims `full` for source-confirmed records) — the classifier
 ///   auto-resumes the conversation via the provider's `--resume <id>`.
-/// - anything else (`terminal_only`, an unknown tier, or a `full` whose id is
-///   absent or fails [`is_valid_session_id`]) →
+/// - anything else (`terminal_only`, an unknown tier, a `full` whose id is
+///   absent or fails [`is_valid_session_id`], or a payload that names no
+///   provider, recorded as [`UNKNOWN_PROVIDER`]: an id is only resumable by
+///   the CLI that minted it) →
 ///   a deterministic per-source key (UUIDv5 of `source_session_id` under
 ///   [`HANDOFF_PROVISIONAL_KEY_NS`], so a materialization retry upserts the
 ///   SAME record instead of piling up duplicates), origin `authoritative`,
@@ -1824,9 +1826,7 @@ fn registry_record_from_restore_payload(
     let provider = payload
         .get("provider")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_PROVIDER)
-        .to_string();
+        .filter(|s| !s.trim().is_empty());
     let cwd = payload
         .get("cwd")
         .and_then(|v| v.as_str())
@@ -1850,11 +1850,12 @@ fn registry_record_from_restore_payload(
         .and_then(|v| v.as_str())
         .and_then(RestoreTier::from_wire_str);
 
-    let (claude_session_id, confirmed_at) = match (tier, authoritative_id) {
-        (Some(RestoreTier::Full), Some(id)) => {
+    let (claude_session_id, confirmed_at) = match (tier, authoritative_id, provider) {
+        (Some(RestoreTier::Full), Some(id), Some(_)) => {
             (id.to_string(), Some(chrono::Utc::now().timestamp_millis()))
         }
-        // Honest degrade: no resumable id (absent, blank, or shell-unsafe) ⇒
+        // Honest degrade: no resumable id (absent, blank, shell-unsafe, or of
+        // a CLI the payload does not name) ⇒
         // terminal-only semantics under a DETERMINISTIC per-source key (a real
         // UUID, so shell-safety validation and future confirmations behave
         // normally; v5 of the source session id, so a materialization retry is
@@ -1866,6 +1867,7 @@ fn registry_record_from_restore_payload(
         ),
     };
 
+    let provider = provider.unwrap_or(UNKNOWN_PROVIDER).to_string();
     TerminalSessionRecord {
         resume_flags: None,
         claude_session_id,
@@ -3821,17 +3823,41 @@ mod tests {
         assert!(rec.confirmed_at.is_none());
     }
 
-    /// Missing/blank provider defaults to claude (the pre-provider-aware
-    /// registry default), so a sparse mirror still restores.
+    /// A payload that names no provider is recorded as `unknown`, never as
+    /// Claude's: even a `full` claim carrying a safe id materializes
+    /// provisional under the per-source key, so nothing resumes that id.
     #[test]
-    fn restore_payload_defaults_provider() {
-        let rec = registry_record_from_restore_payload(
+    fn restore_payload_without_a_provider_is_unknown_and_terminal_only() {
+        let source = Uuid::new_v4();
+        let terminal_only = registry_record_from_restore_payload(
             &json!({"restore_tier": "terminal_only"}),
             "term-child",
-            Uuid::new_v4(),
+            source,
         );
-        assert_eq!(rec.provider, DEFAULT_PROVIDER);
-        assert!(rec.working_dir.is_none());
+        assert_eq!(terminal_only.provider, UNKNOWN_PROVIDER);
+        assert!(terminal_only.working_dir.is_none());
+        assert!(terminal_only.confirmed_at.is_none());
+
+        for provider in [json!(null), json!("  ")] {
+            let mut payload = restore_payload(TIER_FULL, Some("sess-full-1"));
+            payload["provider"] = provider;
+            let rec = registry_record_from_restore_payload(&payload, "term-child", source);
+            assert_eq!(rec.provider, UNKNOWN_PROVIDER);
+            assert!(rec.confirmed_at.is_none());
+            assert_eq!(rec.claude_session_id, terminal_only.claude_session_id);
+        }
+        // Nothing can resume it: the runner has no profile by that name.
+        assert!(qontinui_runner_lib::cli_profile::profile_for(UNKNOWN_PROVIDER).is_none());
+    }
+
+    /// A Codex payload keeps its provider (and its terminal-only tier).
+    #[test]
+    fn restore_payload_keeps_a_codex_provider() {
+        let mut payload = restore_payload(TIER_TERMINAL_ONLY, None);
+        payload["provider"] = json!("codex");
+        let rec = registry_record_from_restore_payload(&payload, "term-child", Uuid::new_v4());
+        assert_eq!(rec.provider, "codex");
+        assert!(rec.confirmed_at.is_none());
     }
 
     /// End-to-end into the real registry: `record_open` on the mapped

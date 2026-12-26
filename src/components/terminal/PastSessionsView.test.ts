@@ -30,6 +30,7 @@ import {
   UNNAMED_PAST_SESSION,
   closeReasonLabel,
   groupByCohort,
+  noResumeLine,
   pastSessionCopyId,
   pastSessionDisplayName,
   pastSessionResumeId,
@@ -333,5 +334,20 @@ describe("closeReasonLabel", () => {
     // interpolation left behind would show `launch-failed` unexplained.
     expect(SOURCE).not.toMatch(/\$\{session\.closeReason\}/);
     expect(SOURCE.match(/closeReasonLabel\(session\.closeReason\)/g)).toHaveLength(2);
+  });
+});
+
+describe("noResumeLine", () => {
+  const session = makeSession("s-1", 1, 1);
+  const known = { known: true as const, configDir: "/h/.codex" };
+
+  it("names the CLI when the account and directory are known, and only then", () => {
+    const codex = { provider: "codex", resumeAccount: known, resumeDir: "/repo" };
+    expect(noResumeLine(codex).label).toBe("no resume line for a codex session");
+    expect(noResumeLine(codex).title).not.toContain("unknown,");
+    expect(noResumeLine({ ...codex, resumeDir: null }).label).toContain("account unknown");
+    expect(
+      noResumeLine({ ...session, resumeAccount: { ...known, known: false } as never }).label,
+    ).toContain("account unknown");
   });
 });

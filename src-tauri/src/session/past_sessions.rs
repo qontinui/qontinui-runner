@@ -272,8 +272,10 @@ pub(crate) fn resume_config_dir(
 /// ([`crate::session::session_ledger::resume_dir_of`] over the launch dir and
 /// its worktree root), and
 /// [`crate::session::session_ledger::resume_command_for`]. `None` whenever
-/// that builder yields no line (an unknown account, an unsafe token).
+/// that builder yields no line (an unknown account, an unsafe token, or a
+/// `provider` whose conversation does not come back by id).
 pub(crate) fn resume_command_for_record(
+    provider: &str,
     config_dir: Option<&str>,
     working_dir: Option<&str>,
     session_id: &str,
@@ -284,6 +286,7 @@ pub(crate) fn resume_command_for_record(
         .and_then(crate::session::session_ledger::worktree_root_of)
         .map(|p| p.to_string_lossy().replace('\\', "/"));
     crate::session::session_ledger::resume_command_for(
+        provider,
         crate::session::session_ledger::resume_dir_of(working_dir, worktree.as_deref()),
         resolved_config_dir.as_deref(),
         session_id,
@@ -358,6 +361,7 @@ fn build_enriched(
         crate::session::session_ledger::resume_dir_of(working_dir.as_deref(), worktree.as_deref())
             .map(str::to_string);
     let resume_command = crate::session::session_ledger::resume_command_for(
+        &provider,
         resume_dir.as_deref(),
         resolved_config_dir.as_deref(),
         &claude_session_id,
