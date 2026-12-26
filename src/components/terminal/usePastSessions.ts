@@ -32,7 +32,8 @@ export interface PastSession {
   /**
    * Ready-to-copy resume line (Rust `session_ledger::resume_command_for`):
    * `cd "<dir>" && CLAUDE_CONFIG_DIR="<config>" claude --resume <id>`. `null`
-   * when the account or the working dir is unknown — omitted, never guessed.
+   * when the account or the working dir is unknown, or the provider's CLI does
+   * not resume a conversation by id — omitted, never guessed.
    */
   resumeCommand: string | null;
   /**

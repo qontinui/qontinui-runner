@@ -1349,21 +1349,14 @@ fn take_resume_slot(claude_session_id: &str, now: Instant) -> bool {
     .is_some()
 }
 
-/// Whether [`resume_in_place`] can relaunch `record`'s session at all. Its
-/// mechanism, `account_migration::spawn_resumed_pane`, launches the CLAUDE
-/// binary with Claude's resume flags and pins `CLAUDE_CONFIG_DIR` — it cannot
-/// drive another profile, so a record of any other provider is refused here
-/// (and the failure stays active with its manual actions) rather than being
-/// relaunched as `claude --resume <another CLI's id>`. The record must also
+/// Whether [`resume_in_place`] can relaunch `record`'s session at all. A
+/// record whose provider the relaunch cannot bring back is refused
+/// ([`super::resume_support::provider_resumable`], shared with the resume
+/// door) and the failure stays active with its manual actions. The record must also
 /// carry an account and a working dir, and an id that is safe on a command
 /// line ([`qontinui_runner_lib::cli_profile::is_valid_session_id`]).
 fn resume_in_place_supported(record: &TerminalSessionRecord) -> Result<(), String> {
-    if record.provider != qontinui_runner_lib::cli_profile::claude::ID {
-        return Err(format!(
-            "in-place resume launches the Claude CLI and cannot resume a {} session",
-            record.provider
-        ));
-    }
+    super::resume_support::provider_resumable(&record.provider).map_err(|why| why.to_string())?;
     if !qontinui_runner_lib::cli_profile::is_valid_session_id(&record.claude_session_id) {
         return Err("the session id is not safe to put on a command line".into());
     }

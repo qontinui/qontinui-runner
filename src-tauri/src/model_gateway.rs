@@ -2072,7 +2072,7 @@ mod wiring_tests {
         write_marker_at(&gateway_dir().unwrap(), &g).unwrap();
         let err = crate::commands::config::build_ai_resume_command(
             "sess-1".to_string(),
-            None,
+            "claude".to_string(),
             None,
             false,
             true,

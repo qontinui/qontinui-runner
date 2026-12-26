@@ -183,6 +183,7 @@ fn post_migration() -> PostMigration {
                 page_id: "default".to_string(),
                 zone_index: 0,
                 title: None,
+                provider: "claude".to_string(),
             },
         ),
         carried: TranscriptCopy {

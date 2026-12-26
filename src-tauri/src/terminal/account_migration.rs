@@ -3013,7 +3013,6 @@ fn rebound_record(
     confirmed_at: Option<i64>,
 ) -> TerminalSessionRecord {
     TerminalSessionRecord {
-        provider: record.provider.clone(),
         bypass_permissions: record.bypass_permissions,
         ..TerminalSessionRecord::bound_to_pane(
             sid,
@@ -3026,6 +3025,7 @@ fn rebound_record(
                 page_id: record.page_id.clone(),
                 zone_index: record.zone_index,
                 title: record.title.clone(),
+                provider: record.provider.clone(),
             },
         )
     }

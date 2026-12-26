@@ -81,6 +81,7 @@ import { mayRestoreIntoZone } from "../pendingCloseReducer";
 import { type TerminalInstanceHandle } from "../TerminalInstance";
 import { TerminalBridgeProxies } from "../TerminalBridgeProxies";
 import { type ZoneSessionInfo } from "../zoneProfileStorage";
+import { LEGACY_SESSION_PROVIDER } from "../providerAdapter";
 import { fetchLiveClaudeSessionIds } from "../liveClaudeSessions";
 import { buildSessionOpenArgs } from "../sessionRecordArgs";
 import { resumeProfileBatch, resumeProfileSession } from "../resumeInNewTab";
@@ -508,6 +509,8 @@ const PageSessionScope = memo(function PageSessionScope({
               tabId,
               claudeSessionId: s.claudeSessionId,
               configDir: s.claudeConfigDir,
+              // A zone profile saves no provider with its sessions.
+              provider: LEGACY_SESSION_PROVIDER,
               recordOpen,
             },
           )

@@ -314,6 +314,7 @@ pub fn probe_resume(rec: &TerminalSessionRecord) -> ResumeProbe {
     ResumeProbe {
         transcript_exists,
         resume_command: crate::session::past_sessions::resume_command_for_record(
+            &rec.provider,
             rec.config_dir.as_deref(),
             rec.working_dir.as_deref(),
             &rec.claude_session_id,
@@ -870,6 +871,7 @@ mod tests {
         // The shared builder itself: no account → no line.
         assert_eq!(
             crate::session::past_sessions::resume_command_for_record(
+                DEFAULT_PROVIDER,
                 None,
                 Some("/repo"),
                 "c5-no-such-session-0b0e9a40-6b1f-4c3e",
