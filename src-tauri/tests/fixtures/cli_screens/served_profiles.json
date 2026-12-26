@@ -113,7 +113,15 @@
     "trustDialog": {
       "kind": "unknown"
     },
-    "auth": [],
+    "auth": [
+      {
+        "kind": "cli_login",
+        "args": [
+          "auth",
+          "login"
+        ]
+      }
+    ],
     "restoreTier": "full",
     "install": {},
     "notes": [

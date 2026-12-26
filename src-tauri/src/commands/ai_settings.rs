@@ -15,6 +15,7 @@ use crate::settings::{
     OpenAiCompatibleSettings, PiCliSettings,
 };
 use anyhow::Result;
+use qontinui_runner_lib::cli_profile;
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
 use tauri::Runtime;
@@ -500,6 +501,15 @@ async fn test_ai_connection_impl() -> Result<CommandResponse, AppError> {
     })
 }
 
+/// The program that runs the Claude CLI: the operator's custom path, else the
+/// Claude profile's own program.
+fn claude_cli_program(settings: &ClaudeCliSettings) -> &str {
+    settings
+        .custom_path
+        .as_deref()
+        .unwrap_or_else(|| cli_profile::default_program(&cli_profile::claude::PROFILE))
+}
+
 /// Test Claude CLI connection
 async fn test_claude_cli_connection(settings: &ClaudeCliSettings) -> Result<String, String> {
     let system = std::env::consts::OS;
@@ -517,7 +527,7 @@ async fn test_claude_cli_connection(settings: &ClaudeCliSettings) -> Result<Stri
     };
 
     // Get the claude program name (custom or default)
-    let claude_program = settings.custom_path.as_deref().unwrap_or("claude");
+    let claude_program = claude_cli_program(settings);
 
     info!(
         "Testing CLI connection with mode: {:?}, program: {}",
@@ -2469,8 +2479,10 @@ pub(crate) fn find_claude_credentials_path() -> Option<std::path::PathBuf> {
         }
     }
 
-    // 2. Check CLAUDE_CONFIG_DIR env var
-    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+    // 2. Check the ambient account env var (`CLAUDE_CONFIG_DIR`)
+    if let Some(dir) = cli_profile::account_env_var(&cli_profile::claude::PROFILE)
+        .and_then(|var| std::env::var(var).ok())
+    {
         let path = std::path::PathBuf::from(&dir).join(".credentials.json");
         if path.exists() {
             return Some(path);
@@ -2645,6 +2657,23 @@ async fn check_claude_cli_auth_impl() -> Result<CommandResponse, AppError> {
     })
 }
 
+/// The PowerShell statement that pins `account_dir` for the login that follows
+/// it, in the Claude profile's account variable; empty when no dir is in force.
+fn claude_account_env_statement(account_dir: Option<&str>) -> String {
+    account_dir
+        .zip(cli_profile::account_env_var(&cli_profile::claude::PROFILE))
+        .map(|(dir, var)| format!("$env:{var} = '{dir}'; "))
+        .unwrap_or_default()
+}
+
+/// The command that starts `program`'s interactive login (`claude auth login`),
+/// with the arguments the Claude profile declares.
+fn claude_login_command(program: &str) -> Result<String, String> {
+    let args = cli_profile::cli_login_args(&cli_profile::claude::PROFILE)
+        .ok_or_else(|| "the Claude CLI profile declares no login command".to_string())?;
+    Ok(format!("{program} {}", args.join(" ")))
+}
+
 /// Open a terminal window for the user to re-authenticate Claude CLI.
 ///
 /// Spawns `claude auth login` in a visible terminal so the user can complete
@@ -2652,25 +2681,18 @@ async fn check_claude_cli_auth_impl() -> Result<CommandResponse, AppError> {
 #[tauri::command]
 pub async fn refresh_claude_cli_auth() -> Result<CommandResponse, String> {
     let ai_settings = settings::get_ai_settings();
-    let claude_program = ai_settings
-        .claude_cli
-        .custom_path
-        .as_deref()
-        .unwrap_or("claude");
+    let login_command = claude_login_command(claude_cli_program(&ai_settings.claude_cli))?;
 
     let (effective_dir, _config_dir_source) =
         crate::ai_provider::get_effective_config_dir(&ai_settings.claude_cli);
-    let config_env = effective_dir
-        .as_ref()
-        .map(|dir| format!("$env:CLAUDE_CONFIG_DIR = '{}'; ", dir))
-        .unwrap_or_default();
+    let config_env = claude_account_env_statement(effective_dir.as_deref());
 
     // Open a visible PowerShell window with claude auth login
     #[cfg(target_os = "windows")]
     {
         let ps_script = format!(
-            "{}Write-Host 'Authenticating Claude CLI...' -ForegroundColor Cyan; {} auth login; Write-Host ''; Write-Host 'Authentication complete. You can close this window.' -ForegroundColor Green; Read-Host 'Press Enter to close'",
-            config_env, claude_program
+            "{}Write-Host 'Authenticating Claude CLI...' -ForegroundColor Cyan; {}; Write-Host ''; Write-Host 'Authentication complete. You can close this window.' -ForegroundColor Green; Read-Host 'Press Enter to close'",
+            config_env, login_command
         );
 
         // console-ok: the auth flow WANTS a visible terminal for the user to log in in.
@@ -2698,9 +2720,9 @@ pub async fn refresh_claude_cli_auth() -> Result<CommandResponse, String> {
     {
         // On macOS/Linux, open a terminal with the auth command
         let script = format!(
-            "echo 'Authenticating Claude CLI...'; {}{} auth login; echo ''; echo 'Authentication complete. You can close this window.'; read -p 'Press Enter to close'",
+            "echo 'Authenticating Claude CLI...'; {}{}; echo ''; echo 'Authentication complete. You can close this window.'; read -p 'Press Enter to close'",
             config_env.replace("$env:", "export ").replace(" = ", "="),
-            claude_program
+            login_command
         );
 
         // Try common terminal emulators
@@ -2729,8 +2751,8 @@ pub async fn refresh_claude_cli_auth() -> Result<CommandResponse, String> {
 
         if !launched {
             return Err(format!(
-                "Could not open a terminal. Please run '{} auth login' manually.",
-                claude_program
+                "Could not open a terminal. Please run '{}' manually.",
+                login_command
             ));
         }
     }
@@ -2987,6 +3009,47 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             reset_provider_circuit,
         ])
         .build()
+}
+
+#[cfg(test)]
+mod claude_profile_lookup_tests {
+    use super::*;
+
+    /// What the Claude profile feeds the availability probe, the credentials
+    /// reader and the login window, against literals: a profile edit that would
+    /// change any of them fails here.
+    #[test]
+    fn program_login_and_account_variable_are_claude_codes() {
+        let mut settings = ClaudeCliSettings {
+            custom_path: None,
+            ..Default::default()
+        };
+        assert_eq!(claude_cli_program(&settings), "claude");
+        assert_eq!(
+            claude_login_command(claude_cli_program(&settings)).unwrap(),
+            "claude auth login"
+        );
+        settings.custom_path = Some("/opt/claude-beta".to_string());
+        assert_eq!(claude_cli_program(&settings), "/opt/claude-beta");
+        assert_eq!(
+            claude_login_command(claude_cli_program(&settings)).unwrap(),
+            "/opt/claude-beta auth login"
+        );
+
+        assert_eq!(
+            cli_profile::cli_login_args(&cli_profile::claude::PROFILE).unwrap(),
+            ["auth", "login"]
+        );
+        assert_eq!(
+            cli_profile::account_env_var(&cli_profile::claude::PROFILE),
+            Some("CLAUDE_CONFIG_DIR")
+        );
+        assert_eq!(
+            claude_account_env_statement(Some("/home/u/.claude-work")),
+            "$env:CLAUDE_CONFIG_DIR = '/home/u/.claude-work'; "
+        );
+        assert_eq!(claude_account_env_statement(None), "");
+    }
 }
 
 #[cfg(test)]

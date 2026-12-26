@@ -27,7 +27,7 @@
 //!    → `spawn_claude_child`, plus the headless gate-continuation arm) —
 //!    direct tokio children with no PTY and no `capture_hint` BY DESIGN.
 //!    Their child PIDs are registered here via
-//!    [`register_headless_claude_pid`] for the child's lifetime.
+//!    [`register_headless_agent_pid`] for the child's lifetime.
 //! 2. **Headless AI-session / task-run plane** (`ClaudeSession::spawn`,
 //!    inline PIDs) — restore rides the task-run DB plane via a
 //!    pinned `--session-id <task_run_id>`, not the terminal store. Their PIDs
@@ -101,21 +101,21 @@ pub fn untracked_backend_spawn_total() -> u64 {
 // Headless-plane exemption registry (agent-runtime children)
 // ---------------------------------------------------------------------------
 
-/// Live PIDs of headless `claude` children the agent runtime owns directly
+/// Live PIDs of headless AI-CLI children the agent runtime owns directly
 /// (WS `LaunchPayload` spawns + the headless gate-continuation arm). These
 /// legitimately have no lifecycle record — the spawn loop registers each
 /// child for its lifetime so the health check never flags a normal agent run.
-static HEADLESS_CLAUDE_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+static HEADLESS_AGENT_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
 fn headless_pids_cell() -> &'static Mutex<HashSet<u32>> {
-    HEADLESS_CLAUDE_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+    HEADLESS_AGENT_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Mark a headless agent-runtime `claude` child as exempt from the
-/// live-but-untracked diff. Pair with [`unregister_headless_claude_pid`] when
+/// Mark a headless agent-runtime child as exempt from the
+/// live-but-untracked diff. Pair with [`unregister_headless_agent_pid`] when
 /// the child exits (a leaked entry is self-limiting — the PID stops matching
-/// a live claude once the process dies).
-pub fn register_headless_claude_pid(pid: u32) {
+/// a live AI CLI once the process dies).
+pub fn register_headless_agent_pid(pid: u32) {
     if pid == 0 {
         return;
     }
@@ -125,14 +125,14 @@ pub fn register_headless_claude_pid(pid: u32) {
 }
 
 /// Remove a headless child from the exemption set (its process exited).
-pub fn unregister_headless_claude_pid(pid: u32) {
+pub fn unregister_headless_agent_pid(pid: u32) {
     if let Ok(mut g) = headless_pids_cell().lock() {
         g.remove(&pid);
     }
 }
 
 /// Snapshot of the currently-registered headless agent-runtime child PIDs.
-pub fn headless_claude_pids() -> HashSet<u32> {
+pub fn headless_agent_pids() -> HashSet<u32> {
     headless_pids_cell()
         .lock()
         .map(|g| g.clone())
@@ -504,11 +504,9 @@ pub fn blocks_restart(status: Option<&SessionWorkStatus>) -> bool {
     !matches!(status, Some(SessionWorkStatus::Finished))
 }
 
-/// Child images that mean a `claude` has WORK in flight: the shells its Bash
-/// tool (and a background task started through it) runs under, and a nested
-/// `claude` (an agent process it launched). Compared against a child's image
-/// after [`normalize_image`].
-pub const WORK_CHILD_IMAGES: [&str; 14] = [
+/// The shells a `claude`'s Bash tool (and a background task started through it)
+/// runs under. Compared against a child's image after [`normalize_image`].
+const WORK_SHELL_IMAGES: [&str; 13] = [
     "bash",
     "sh",
     "zsh",
@@ -522,8 +520,17 @@ pub const WORK_CHILD_IMAGES: [&str; 14] = [
     "cmd",
     "nu",
     "busybox",
-    "claude",
 ];
+
+/// PURE: does a child image (already through [`normalize_image`]) mean a
+/// `claude` has WORK in flight whenever the child started: a shell
+/// ([`WORK_SHELL_IMAGES`]), or a nested agent — any program a CLI profile
+/// claims ([`qontinui_runner_lib::cli_profile::all_programs`]).
+fn is_work_image(name: &str) -> bool {
+    WORK_SHELL_IMAGES.contains(&name)
+        || qontinui_runner_lib::cli_profile::all_programs()
+            .any(|program| program.eq_ignore_ascii_case(name))
+}
 
 /// PURE: an image name lowercased, path and `.exe` stripped.
 fn normalize_image(image: &str) -> String {
@@ -547,9 +554,9 @@ pub const SESSION_START_CHILD_WINDOW_S: i64 = 60;
 ///
 /// The default is WORK; infrastructure is the exception that has to be
 /// earned with positive evidence. A child is infrastructure only when its
-/// image is readable, it is not a shell or a nested `claude` (the shells
+/// image is readable, it is not a shell or a nested agent CLI (the shells
 /// Claude Code's Bash tool runs commands and background tasks under, and an
-/// agent process it launched — always work), AND both creation times are
+/// agent process it launched — always work, [`is_work_image`]), AND both creation times are
 /// known and it started within [`SESSION_START_CHILD_WINDOW_S`] of its parent:
 /// the stdio MCP servers a session spawns at boot (every fleet session holds a
 /// `coord-mcp-shim.py`), language servers. Anything else — an unreadable
@@ -574,6 +581,9 @@ pub const SESSION_START_CHILD_WINDOW_S: i64 = 60;
 ///   server cannot be told from the Bash tool's `bash` running one command,
 ///   so only `cmd` is looked
 ///   through ([`MCP_WRAPPER_SHELL_IMAGES`]);
+/// - an agent CLI serving as a stdio MCP server (`codex mcp-server`, `claude
+///   mcp serve`) has that agent's image, so it counts as work for as long as it
+///   runs — again, only argv tells the two apart;
 /// - an MCP server Claude Code RECONNECTS mid-session starts late and counts
 ///   as work, wrapped or not: the census carries no argv and no record of the
 ///   session's configured MCP servers, so nothing here can tell a reconnected
@@ -604,7 +614,7 @@ pub fn child_signals_work(
         return true;
     };
     let name = normalize_image(image);
-    if name.is_empty() || WORK_CHILD_IMAGES.contains(&name.as_str()) {
+    if name.is_empty() || is_work_image(&name) {
         return true;
     }
     let known = |t: Option<i64>| t.filter(|&s| s > 0);
@@ -643,7 +653,7 @@ impl LiveClaudeProcess {
 /// runs under one too (`cmd.exe /d /s /c ""…chcp.com" 65001 >nul &
 /// "…powershell.exe" …"`, measured as a direct child of `claude`). What keeps
 /// a tool shell from reading as infrastructure is the wrapper's grandchild: a
-/// `cmd` holding `powershell` holds a shell ([`WORK_CHILD_IMAGES`]), and one
+/// `cmd` holding `powershell` holds a shell ([`WORK_SHELL_IMAGES`]), and one
 /// holding the launcher's transient `chcp` holds a non-server
 /// ([`WRAPPER_NON_SERVER_IMAGES`]) — both read as work.
 ///
@@ -678,10 +688,10 @@ const WRAPPER_NON_SERVER_IMAGES: [&str; 2] = ["chcp", "chcp.com"];
 ///   `parent` both have known creation times, `kid`'s inside
 ///   [`SESSION_START_CHILD_WINDOW_S`] of `parent`'s;
 /// - leaving out console hosts, `kid` has EXACTLY ONE child, whose image is
-///   readable and is neither a shell nor a `claude` ([`WORK_CHILD_IMAGES`]) nor
+///   readable and is neither a shell nor an agent CLI ([`is_work_image`]) nor
 ///   a [`WRAPPER_NON_SERVER_IMAGES`] step: a wrapper holding a shell is a
 ///   command line (the PowerShell tool's `cmd` → `powershell` among them), one
-///   holding `chcp` that same launcher mid-start, one holding a `claude` a
+///   holding `chcp` that same launcher mid-start, one holding an agent CLI a
 ///   nested agent, one holding two processes not a single server's launch, and
 ///   one holding nothing (no `parent_map` entry) a bare shell;
 /// - that one child also has a known creation time inside the window of
@@ -733,7 +743,7 @@ pub fn is_mcp_server_shell_wrapper(kid: u32, parent: u32, snapshot: &ProcessSnap
         }
     }
     server.is_some_and(|(pid, name)| {
-        !WORK_CHILD_IMAGES.contains(&name.as_str())
+        !is_work_image(&name)
             && !WRAPPER_NON_SERVER_IMAGES.contains(&name.as_str())
             && in_window(pid)
     })
@@ -1126,7 +1136,7 @@ pub(crate) fn child_to_min_parent(parent_map: &HashMap<u32, Vec<u32>>) -> HashMa
 /// | [`Self::terminal_hosted`] | claimed by a LIVE tracked terminal's subtree — the terminal-hosted plane |
 /// | [`Self::holder_hosted`] | claimed by a PTY holder's pane tree (and by no live tracked terminal) — plan 2026-09-12 Phase 5 |
 /// | [`Self::ai_plane`] | claimed by a `SessionManager::list_all_with_state()` root — the AI / task-run plane |
-/// | [`Self::headless_exempt`] | claimed by a [`register_headless_claude_pid`] root — agent-runtime headless children |
+/// | [`Self::headless_exempt`] | claimed by a [`register_headless_agent_pid`] root — agent-runtime headless children |
 /// | [`Self::live_untracked`] | claimed by NOTHING — drift, and a restart would drop it silently |
 ///
 /// so `terminal_hosted + holder_hosted + ai_plane + headless_exempt +
@@ -2000,7 +2010,7 @@ pub async fn compute(
     // agent-runtime headless children (registry) and the AI-session/task-run
     // plane (ClaudeSessions, inline PIDs, workers). Merging them is what left
     // `/restart-readiness` unable to name the population blocking a restart.
-    let agent_runtime_roots: HashSet<u32> = headless_claude_pids();
+    let agent_runtime_roots: HashSet<u32> = headless_agent_pids();
     let ai_plane_roots: HashSet<u32> = session_manager
         .list_all_with_state()
         .into_iter()
@@ -2591,12 +2601,12 @@ mod tests {
 
     #[test]
     fn headless_pid_registry_round_trip() {
-        register_headless_claude_pid(0); // ignored — 0 means "unknown"
-        register_headless_claude_pid(9999);
-        assert!(headless_claude_pids().contains(&9999));
-        assert!(!headless_claude_pids().contains(&0));
-        unregister_headless_claude_pid(9999);
-        assert!(!headless_claude_pids().contains(&9999));
+        register_headless_agent_pid(0); // ignored — 0 means "unknown"
+        register_headless_agent_pid(9999);
+        assert!(headless_agent_pids().contains(&9999));
+        assert!(!headless_agent_pids().contains(&0));
+        unregister_headless_agent_pid(9999);
+        assert!(!headless_agent_pids().contains(&9999));
     }
 
     #[test]
@@ -2824,6 +2834,37 @@ mod tests {
     /// `coord-mcp-shim.py`) is session infrastructure, not work, so it must not
     /// make an idle `claude` read as having live children forever. A shell, a
     /// nested `claude` or an unreadable image still does.
+    /// A nested agent is work from its first second, whichever profiled CLI it
+    /// is, both as a direct child and behind a `cmd` wrapper.
+    #[test]
+    fn a_boot_time_nested_agent_of_any_profile_is_work() {
+        for program in qontinui_runner_lib::cli_profile::all_programs() {
+            for image in [program.to_string(), format!("{program}.exe")] {
+                assert!(
+                    child_signals_work(Some(&image), Some(1_005), Some(1_000)),
+                    "{image}"
+                );
+            }
+            // claude (30) → cmd.exe (300) → the server slot (301).
+            let wrapped = |server: &str| {
+                let mut snap = ProcessSnapshot::default();
+                for (pid, name, at) in [
+                    (30, "claude.exe", 1_000),
+                    (300, "cmd.exe", 1_001),
+                    (301, server, 1_002),
+                ] {
+                    snap.names.insert(pid, name.to_string());
+                    snap.creation_times.insert(pid, at);
+                }
+                snap.parent_map.insert(30, vec![300]);
+                snap.parent_map.insert(300, vec![301]);
+                is_mcp_server_shell_wrapper(300, 30, &snap)
+            };
+            assert!(wrapped("python3.exe"), "control: a wrapped MCP server");
+            assert!(!wrapped(&format!("{program}.exe")), "cmd → {program}");
+        }
+    }
+
     #[test]
     fn only_a_boot_time_non_shell_child_is_infrastructure() {
         let parent = Some(1_000);

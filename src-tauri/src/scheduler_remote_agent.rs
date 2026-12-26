@@ -458,7 +458,7 @@ pub(crate) async fn launch(
     if let Some(p) = pid {
         // Exempt from the session-tracking health check for its lifetime — a
         // headless child legitimately has no PTY lifecycle record.
-        crate::session::tracking_health::register_headless_claude_pid(p);
+        crate::session::tracking_health::register_headless_agent_pid(p);
     }
     info!(
         "scheduler: RemoteAgent task '{}' spawned headless claude pid={:?} session_id={} cwd={} max_turns={} timeout={}s",
@@ -514,7 +514,7 @@ pub(crate) async fn launch(
         // Let the pump drain what the child wrote before it died.
         let _ = tokio::time::timeout(Duration::from_secs(5), pump).await;
         if let Some(p) = pid {
-            crate::session::tracking_health::unregister_headless_claude_pid(p);
+            crate::session::tracking_health::unregister_headless_agent_pid(p);
         }
         // A non-zero exit: read the end of THIS attempt's log (one file per
         // execution) for an account-limit answer.

@@ -293,7 +293,7 @@ impl IdentityTool {
     /// The program name the real CLI is resolved and exec'd by: the profile's
     /// first program stem (`claude`).
     pub fn program(self) -> &'static str {
-        self.0.programs.first().unwrap_or(&self.0.id).as_str()
+        cli_profile::default_program(self.0)
     }
 
     /// The wire `provider` string: the profile id.

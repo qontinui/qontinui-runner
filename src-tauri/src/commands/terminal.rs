@@ -3787,6 +3787,23 @@ pub(crate) fn create_tracked_terminal_session_backend(
     )
 }
 
+/// The profile of the CLI a backend spawn's `command` launches, read from its
+/// head program. Account variable and recorded provider both come from it.
+///
+/// A head that names no known CLI (a shell wrapper), or no command at all, is
+/// Claude Code: a capture hint's id verification and mtime capture read
+/// Claude's transcript layout, so such a spawn is a Claude spawn by
+/// construction.
+fn backend_launch_profile(
+    command: Option<&[String]>,
+) -> &'static qontinui_types::cli_session::CliProfile {
+    use qontinui_runner_lib::cli_profile;
+    command
+        .and_then(<[String]>::first)
+        .and_then(|head| cli_profile::profile_for_program(head))
+        .unwrap_or(&cli_profile::claude::PROFILE)
+}
+
 /// Backend-task entry point for creating a terminal session + coord row from a
 /// non-Tauri context (e.g. the gate-continuation runtime task, which has no
 /// `tauri::State` extractors — it reaches the managed `Arc`s via the global
@@ -3848,9 +3865,12 @@ pub(crate) fn create_terminal_session_backend(
     // the runner's ambient `CLAUDE_CONFIG_DIR` (e.g. a quota-exhausted account)
     // and dies instantly. The interactive terminal path sets this via the shell
     // command instead; this is the backend-spawn equivalent.
-    if let Some(dir) = capture_hint.as_ref().and_then(|h| h.config_dir.clone()) {
-        env_pairs.push(("CLAUDE_CONFIG_DIR".to_string(), dir));
-    }
+    // The variable is the launched CLI's own (`CODEX_HOME` for Codex).
+    let launch_profile = backend_launch_profile(command.as_deref());
+    env_pairs.extend(qontinui_runner_lib::cli_profile::account_isolation_env(
+        launch_profile,
+        capture_hint.as_ref().and_then(|h| h.config_dir.as_deref()),
+    ));
     // Autonomous-agent git identity: opt-in per caller (gate continuations).
     // Overrides the ambient host git config (which may be a placeholder like
     // `x <x@x>`) for THIS PTY only, so the agent's commits get a meaningful
@@ -3902,16 +3922,8 @@ pub(crate) fn create_terminal_session_backend(
     // workspace read is bounded by the async doors' budget.
     let tenant = coord_wiring::decide_terminal_tenant_blocking(None, Some(working_dir.as_str()));
     // The provider a hint's spawn-time record is stamped with: the CLI the
-    // command launches. A hint's id verification and mtime capture read
-    // Claude's transcript layout, so a hint spawn whose head names no known
-    // CLI (a shell wrapper) is a Claude spawn by construction.
-    let launch_provider: &'static str = command
-        .as_deref()
-        .and_then(<[String]>::first)
-        .and_then(|head| qontinui_runner_lib::cli_profile::profile_for_program(head))
-        .map_or(qontinui_runner_lib::cli_profile::claude::ID, |p| {
-            p.id.as_str()
-        });
+    // command launches.
+    let launch_provider: &'static str = launch_profile.id.as_str();
     let info = terminal_manager.create(
         Some(title.clone()),
         Some(working_dir.clone()),
@@ -5020,6 +5032,37 @@ mod adoption_coord_tests {
 mod tests {
     use super::*;
     use crate::terminal::graceful_exit::PaneProcesses;
+
+    /// A backend spawn's account is pinned through the launched CLI's own
+    /// variable; an unrecognised wrapper (or no command) stays a Claude spawn.
+    #[test]
+    fn a_backend_spawn_pins_the_account_of_the_cli_it_launches() {
+        let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for (command, provider, var) in [
+            (
+                Some(argv(&["/usr/bin/claude", "-p"])),
+                "claude",
+                "CLAUDE_CONFIG_DIR",
+            ),
+            (Some(argv(&["codex.cmd", "resume"])), "codex", "CODEX_HOME"),
+            (
+                Some(argv(&["bash", "-lc", "codex"])),
+                "claude",
+                "CLAUDE_CONFIG_DIR",
+            ),
+            (None, "claude", "CLAUDE_CONFIG_DIR"),
+        ] {
+            let profile = backend_launch_profile(command.as_deref());
+            assert_eq!(profile.id, provider, "{command:?}");
+            let env =
+                qontinui_runner_lib::cli_profile::account_isolation_env(profile, Some("/acct"));
+            assert_eq!(
+                env.into_iter().collect::<Vec<_>>(),
+                vec![(var.to_string(), "/acct".to_string())],
+                "{command:?}"
+            );
+        }
+    }
 
     /// An adopted pane's resumed row is re-keyed only to an id a CONFIRMED
     /// lifecycle record names; with none the spawn pin is unconfirmed (a typed
