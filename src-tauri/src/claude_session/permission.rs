@@ -221,6 +221,12 @@ struct Parked {
     generation: u64,
 }
 
+/// The requests parked when an interrupt began: each one's id and which
+/// parking of that id it is, so a request the next turn parks, even under a
+/// reused id, is never taken for one of them.
+#[derive(Debug)]
+pub struct ParkedAtInterrupt(Vec<(String, u64)>);
+
 /// One structured session's control-request answerer and its parked
 /// permission requests. Shared by the session (operator answers, pending
 /// reads, close) and its stdout reader (incoming requests).
@@ -614,15 +620,25 @@ impl PermissionBroker {
 
     /// An interrupt is about to be sent: from here until
     /// [`Self::end_interrupt`] a new request is denied instead of parked, and
-    /// an operator's answer is refused. `false` when an interrupt is already
-    /// under way: exactly one caller owns it, so a second cannot release the
-    /// broker while the first is still in force.
+    /// an operator's answer is refused. Returns what is parked now, for
+    /// [`Self::deny_interrupted`]. `None` when an interrupt is already under
+    /// way: exactly one caller owns it, so a second cannot release the broker
+    /// while the first is still in force.
     #[must_use]
-    pub fn begin_interrupt(&self) -> bool {
-        let _pending = self.lock();
-        !self
+    pub fn begin_interrupt(&self) -> Option<ParkedAtInterrupt> {
+        let pending = self.lock();
+        if self
             .interrupting
             .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        Some(ParkedAtInterrupt(
+            pending
+                .iter()
+                .map(|(id, p)| (id.clone(), p.generation))
+                .collect(),
+        ))
     }
 
     /// The interrupted turn is over, or its interrupt was never sent. A no-op
@@ -633,13 +649,21 @@ impl PermissionBroker {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The turn was interrupted: deny every request still parked. Its tool
-    /// calls are treated as abandoned, so an answer given later must not be
-    /// reported as "allowed". The deny is still sent, so a CLI that does wait
-    /// for the answer is not left waiting. One whose send fails is announced as
-    /// over, never as denied. Returns how many were parked.
-    pub fn deny_all_interrupted(&self) -> usize {
-        let drained: Vec<Parked> = self.lock().drain().map(|(_, p)| p).collect();
+    /// The turn was interrupted: deny each of `parked` that is still parked,
+    /// and nothing else, because the next turn may have begun. Their tool calls
+    /// are treated as abandoned, so an answer given later must not be reported
+    /// as "allowed". The deny is still sent, so a CLI that does wait for the
+    /// answer is not left waiting. One whose send fails is announced as over,
+    /// never as denied. Returns how many were still parked.
+    pub fn deny_interrupted(&self, parked: &ParkedAtInterrupt) -> usize {
+        let mut pending = self.lock();
+        let mut drained: Vec<Parked> = Vec::new();
+        for (id, generation) in &parked.0 {
+            if pending.get(id).map(|p| p.generation) == Some(*generation) {
+                drained.extend(pending.remove(id));
+            }
+        }
+        drop(pending);
         let count = drained.len();
         for parked in drained {
             let _ = parked.cancel.send(());
@@ -893,8 +917,12 @@ mod tests {
     fn an_interrupt_denies_parked_requests_and_a_late_allow_is_refused() {
         let (b, out, sink) = broker(PermissionMode::Prompt, Duration::from_secs(60));
         b.handle_control_request(&request(WRITE_REQ));
-        assert_eq!(b.deny_all_interrupted(), 1);
+        let parked = b.begin_interrupt().expect("no other interrupt");
+        assert_eq!(b.deny_interrupted(&parked), 1);
         assert!(b.pending().is_empty());
+        // The turn is over: what refuses the late Allow below is that the
+        // request is gone, not that an interrupt is under way.
+        b.end_interrupt();
 
         let lines = out.lines();
         assert_eq!(lines.len(), 1, "exactly one answer is sent");
@@ -912,7 +940,7 @@ mod tests {
         );
         assert!(late.is_err(), "a late Allow must not be reported as given");
         assert_eq!(out.lines().len(), 1, "and nothing more is sent");
-        assert_eq!(b.deny_all_interrupted(), 0, "idempotent");
+        assert_eq!(b.deny_interrupted(&parked), 0, "idempotent");
     }
 
     /// A request already on the wire when the interrupt went out is denied,
@@ -920,7 +948,7 @@ mod tests {
     #[test]
     fn a_request_arriving_during_an_interrupt_is_denied_not_parked() {
         let (b, out, sink) = broker(PermissionMode::Prompt, Duration::from_secs(60));
-        assert!(b.begin_interrupt());
+        assert!(b.begin_interrupt().is_some());
         assert!(matches!(
             b.handle_control_request(&request(WRITE_REQ)),
             ControlHandling::Refused(_)
@@ -946,7 +974,7 @@ mod tests {
         let allow = || PermissionDecision::Allow {
             updated_input: None,
         };
-        assert!(b.begin_interrupt());
+        assert!(b.begin_interrupt().is_some());
         assert!(b.respond("req-9", allow()).is_err());
         assert!(out.lines().is_empty());
         b.end_interrupt();
@@ -968,7 +996,8 @@ mod tests {
             sink.clone(),
         );
         b.handle_control_request(&request(WRITE_REQ));
-        assert_eq!(b.deny_all_interrupted(), 1);
+        let parked = b.begin_interrupt().expect("no other interrupt");
+        assert_eq!(b.deny_interrupted(&parked), 1);
         assert!(b.pending().is_empty());
         let resolved = sink.resolved.lock().unwrap().clone();
         assert_eq!(resolved[0].outcome, PermissionOutcome::SessionEnded);

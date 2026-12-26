@@ -126,6 +126,21 @@ impl SessionStateTracker {
         }
     }
 
+    /// The interrupt could not be written, so its turn is still running: back
+    /// from `Interrupting` to `Processing`. Returns whether it changed the
+    /// state; from any other state (the turn ended meanwhile) it does nothing.
+    ///
+    /// Not a pair in `is_valid_transition`: nothing else may take a session
+    /// back out of an interrupt.
+    pub fn revert_unsent_interrupt(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let interrupting = *guard == SessionState::Interrupting;
+        if interrupting {
+            *guard = SessionState::Processing;
+        }
+        interrupting
+    }
+
     /// Force transition to Closing/Closed (always valid from any state).
     pub fn force_close(&self) -> SessionState {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,6 +218,36 @@ mod tests {
         assert_eq!(tracker.get(), SessionState::Interrupting);
         tracker.transition(SessionState::Ready).unwrap();
         assert_eq!(tracker.get(), SessionState::Ready);
+    }
+
+    #[test]
+    fn an_unsent_interrupt_reverts_only_from_interrupting() {
+        use SessionState::*;
+        let paths: [&[SessionState]; 8] = [
+            &[],
+            &[Initializing],
+            &[Initializing, Ready],
+            &[Initializing, Ready, Processing],
+            &[Initializing, Ready, Processing, Interrupting],
+            &[Initializing, Ready, Promoting],
+            &[Closing],
+            &[Closed],
+        ];
+        for path in paths {
+            let tracker = SessionStateTracker::new();
+            for state in path {
+                tracker.transition(*state).unwrap();
+            }
+            let before = tracker.get();
+            let reverted = tracker.revert_unsent_interrupt();
+            assert_eq!(reverted, before == Interrupting, "from {before}");
+            let after = if reverted { Processing } else { before };
+            assert_eq!(tracker.get(), after, "from {before}");
+        }
+        assert!(
+            !is_valid_transition(Interrupting, Processing),
+            "only the revert may do this"
+        );
     }
 
     #[test]
