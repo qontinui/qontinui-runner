@@ -276,6 +276,8 @@ mod recording;
 mod recurring_agent_reconciler;
 mod reflection;
 mod regression_api;
+mod renderer_health; // `/health` webviewRenderer: one watchdog sample as a reading with a verdict
+mod renderer_process; // Which WebKitWebProcess children are ours, and retiring one whose window is gone (Linux)
 /// Renderer-memory self-watchdog (plan
 /// `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`, Phase 1 + the
 /// Phase 3.1 producer): samples the WebView2 subtree's working set, self-heals
