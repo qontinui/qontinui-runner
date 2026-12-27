@@ -146,13 +146,17 @@ describe("AutoUpdateChecker", () => {
     await launch();
   }
 
-  it("does not offer a refused version again at the next launch", async () => {
-    ask.mockResolvedValue(true);
-    await launch();
-    await relaunch();
-    expect(invoke).toHaveBeenCalledWith("check_for_updates");
-    expect(ask).not.toHaveBeenCalled();
-  });
+  it.each(["missing_signed_version", "signed_version_mismatch"])(
+    "does not offer a version refused as %s again at the next launch",
+    async (reason) => {
+      install = () => Promise.resolve({ ...UNVERIFIED, data: { ...UNVERIFIED.data, reason } });
+      ask.mockResolvedValue(true);
+      await launch();
+      await relaunch();
+      expect(invoke).toHaveBeenCalledWith("check_for_updates");
+      expect(ask).not.toHaveBeenCalled();
+    },
+  );
 
   it("offers a different version after a refusal", async () => {
     ask.mockResolvedValue(true);

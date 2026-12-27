@@ -38,7 +38,7 @@ export async function openUpdateUnverifiedHelp(): Promise<void> {
 
 const REFUSED_VERSION_KEY = "qontinui-runner-refused-update-version";
 
-/** The refusals that are the release's own fault, so a retry cannot succeed. */
+/** The refusals that are the release's own fault: the same files are refused again. */
 const RELEASE_FAULTS: unknown[] = ["missing_signed_version", "signed_version_mismatch"];
 
 /**
