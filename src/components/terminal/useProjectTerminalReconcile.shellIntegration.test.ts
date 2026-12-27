@@ -64,7 +64,7 @@ describe("useProjectTerminalReconcile moveThem over the page's real shell integr
         updateTab: vi.fn(),
         renameTab: vi.fn(),
         createTerminal: fx.createTerminal as never,
-        setSessionStates: vi.fn() as never,
+        offerInferredState: vi.fn() as never,
         terminalRefs: { current: new Map() },
         setRightPanelMode: vi.fn() as never,
         setSelectedTranscriptSessionId: vi.fn() as never,

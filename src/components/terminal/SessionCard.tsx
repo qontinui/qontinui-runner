@@ -45,6 +45,8 @@ import {
   type SessionStatus,
 } from "./sessionStatusModel";
 import { providerLabel } from "./providerAdapter";
+import { useAgentMetrics } from "./agentMetrics";
+import { AgentMetricsStrip } from "./AgentMetricsStrip";
 
 interface PromoteToWorktreeData {
   worktree_id: string;
@@ -476,6 +478,9 @@ function SessionCardInner({
     session.status.activity !== "exited-error";
   const accountBadge = ACCOUNT_BADGE_COLORS[session.accountLabel];
   const durationLabel = formatDuration(session.durationMs);
+  // Context / 5h headroom are per runner TERMINAL, so only a session
+  // open in a tab here can have them; the strip renders only for those.
+  const agentMetrics = useAgentMetrics(session.zoneTabId);
 
   // Context menu
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
@@ -861,6 +866,10 @@ function SessionCardInner({
           >
             {topicLine.text}
           </div>
+        )}
+        {/* Row 2b: context / 5h headroom, with source + age (Phase 7) */}
+        {session.zoneTabId && (
+          <AgentMetricsStrip metrics={agentMetrics} className="mt-0.5 ml-3.5" />
         )}
 
         {/* Row 3: Status words — activity, then location. Each carries the

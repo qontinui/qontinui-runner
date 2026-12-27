@@ -224,6 +224,12 @@ pub mod malloc_tuning;
 // listeners (lib) all wrap their listeners with it.
 pub mod peer_user_guard;
 
+// What a lifecycle hook payload means and whether hooks reach the runner at
+// all (plan `2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping`,
+// Phases 3 and 4). In the LIB so `tests/claude_event_fixtures.rs` drives the
+// projection the route runs.
+pub mod lifecycle_hook;
+
 // Device-pairing flow (headless + browser-mediated). Lifted out of
 // `bin/qontinui_profile.rs` so both the CLI and the Tauri runner GUI
 // share one code path. See `pair.rs` for the canonical wire shapes.

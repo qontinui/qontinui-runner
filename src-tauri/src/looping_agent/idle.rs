@@ -439,6 +439,15 @@ pub fn snapshot_context_low(lines: &[String], threshold_pct: u32) -> bool {
     false
 }
 
+/// The `N` of a rendered `until auto-compact: N%` countdown.
+pub fn snapshot_until_autocompact_pct(lines: &[String]) -> Option<u32> {
+    lines.iter().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        let (_, left) = lower.split_once(AUTO_COMPACT_MARKER)?;
+        parse_leading_percentage(left)
+    })
+}
+
 /// Parse the first `N%` in `s` (skipping leading whitespace/noise up to the
 /// first digit run). `None` when no `digits + '%'` shape is present.
 #[expect(
@@ -1042,6 +1051,14 @@ mod tests {
             snapshot_shows_dialog(&grid),
             Some("selected numbered choice on a `❯` row")
         );
+    }
+
+    #[test]
+    fn snapshot_until_autocompact_pct_reads_the_countdown() {
+        let read = |s: &str| snapshot_until_autocompact_pct(&lines(&["x", s]));
+        assert_eq!(read("Context left until auto-compact: 8%"), Some(8));
+        assert_eq!(read("until auto-compact: soon"), None);
+        assert_eq!(read("context low"), None);
     }
 
     // ── snapshot_context_low ─────────────────────────────────────────────

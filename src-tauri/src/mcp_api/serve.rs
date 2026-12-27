@@ -9,6 +9,8 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 use tracing::{info, warn};
 
+use qontinui_runner_lib::peer_user_guard::peer_process::PeerConn;
+
 use super::create_router;
 use crate::commands::rag::RAGState;
 use crate::commands::AppState;
@@ -626,7 +628,10 @@ fn serve_on_dedicated_runtime(
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
         let listener =
             qontinui_runner_lib::peer_user_guard::GuardedListener::wrap(listener, "local-api")?;
-        axum::serve(listener, router).await
+        // The peer's address rides each request so the lifecycle hook route can
+        // ask which process is calling (`peer_user_guard::peer_process`).
+        let service = router.into_make_service_with_connect_info::<PeerConn>();
+        axum::serve(listener, service).await
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(API_RUNTIME_WORKER_THREADS)

@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { deliverApprovals, type ApprovalWriteTarget } from "./approveAll";
 import { evaluateTransitions } from "./transitionAutomation";
+import { newPermissionAsks, watchAsk } from "./autoApprove";
 import { instanceStorage } from "@/lib/instance-storage";
 import type { SessionState } from "./useZoneLayout";
+import { isNeedsInputState, type AgentTruthEntry } from "./agentTruth";
 import { playNeedsInputChime, playCompletionChime, playErrorAlert } from "./notificationSound";
 import { audibleNeedsInput } from "./sessionMute";
 
@@ -14,13 +16,16 @@ export interface UseStateTransitionEffectsParams {
   assignments: Record<number, string>;
   /**
    * Lazy reader for a tab's last rendered lines. A stable function (backed by
-   * the page's terminal hot store) rather than the whole map: the auto-approve
-   * branch only reads lines at the instant a tab transitions to
-   * `needs-input`, so taking the map as a dependency re-ran this entire effect
-   * on every output frame for nothing (plan
+   * the page's terminal hot store) rather than the whole map, which would
+   * re-run the effects on every output frame (plan
    * `2026-07-28-runner-many-sessions-performance` §0 A1).
    */
   getLastOutputLines: (tabId: string) => string[];
+  /**
+   * The runner's verdicts. Auto-approve is decided in `autoApprove.ts`; this
+   * hook only delivers what that decision allows.
+   */
+  agentVerdicts: Readonly<Record<string, AgentTruthEntry | undefined>>;
   terminalRefs: Map<string, React.RefObject<ApprovalWriteTarget | null>>;
   stateEntryTimeRef: React.MutableRefObject<Record<string, number>>;
   stateTimeAccumRef: React.MutableRefObject<Record<SessionState, number>>;
@@ -74,6 +79,7 @@ export function useStateTransitionEffects(
     tabs,
     assignments,
     getLastOutputLines,
+    agentVerdicts,
     terminalRefs,
     stateEntryTimeRef,
     stateTimeAccumRef,
@@ -187,6 +193,61 @@ export function useStateTransitionEffects(
     instanceStorage.setJSON("zone-auto-approve-patterns", autoApprovePatterns);
   }, [autoApprovePatterns]);
 
+  // ── Auto-approve ──────────────────────────────────────────────────────────
+  //
+  // `autoApprove.ts` decides; this delivers. The same delivery path
+  // `/approve-all` and Ctrl+Shift+Enter use, because a rule answers `y` with no
+  // one watching: a pane without a mounted `TerminalInstance` must still get
+  // the write, and only an envelope that came back may be counted. A write that
+  // did not land leaves no trace: the prompt is still waiting.
+  const approvalInputs = {
+    verdicts: agentVerdicts,
+    patterns: autoApprovePatterns,
+    lines: getLastOutputLines,
+    approve: (tabId: string) => {
+      const title = tabs.find((t) => t.id === tabId)?.title ?? tabId;
+      // `auto_approve`: the rule answered, not a person — the runner records
+      // no operator input for it.
+      void deliverApprovals([tabId], terminalRefs, "y\r", "auto_approve", {
+        onlyIfAsking: true,
+      }).then((report) => {
+        if (report.delivered === 0) return;
+        setAutoApproveCount((c) => c + report.delivered);
+        addHistoryEvent("Auto-approved", title, undefined, "#9ece6a");
+      });
+    },
+  };
+  const approvalInputsRef = useRef(approvalInputs);
+  useEffect(() => {
+    approvalInputsRef.current = approvalInputs;
+  });
+  const prevVerdictsRef = useRef<typeof agentVerdicts>({});
+  const askWatchesRef = useRef(new Map<string, () => void>());
+  useEffect(() => {
+    const asks = newPermissionAsks(prevVerdictsRef.current, agentVerdicts);
+    prevVerdictsRef.current = agentVerdicts;
+    for (const tabId of asks) {
+      askWatchesRef.current.get(tabId)?.();
+      const cancel = watchAsk({
+        tabId,
+        verdicts: () => approvalInputsRef.current.verdicts,
+        patterns: () => approvalInputsRef.current.patterns,
+        lines: (id) => approvalInputsRef.current.lines(id),
+        approve: (id) => approvalInputsRef.current.approve(id),
+      });
+      askWatchesRef.current.set(tabId, cancel);
+    }
+  }, [agentVerdicts]);
+  useEffect(() => {
+    const watches = askWatchesRef.current;
+    return () => {
+      for (const cancel of watches.values()) cancel();
+      // A remount (StrictMode runs one) sees every open ask as new again.
+      watches.clear();
+      prevVerdictsRef.current = {};
+    };
+  }, []);
+
   // ── Main state transition effect ──────────────────────────────────────────
   //
   // The DECISION half lives in `transitionAutomation.ts` — a pure, tested
@@ -208,19 +269,10 @@ export function useStateTransitionEffects(
       next: sessionStates,
       tabs,
       assignments,
-      autoApprovePatterns,
       autoRestart,
-      getLastOutputLines,
     });
 
-    const {
-      newNeedsInput: newFlashing,
-      newErrors,
-      newCompleted,
-      approvals,
-      restarts,
-      stateChanges,
-    } = outcome;
+    const { newNeedsInput: newFlashing, newErrors, newCompleted, restarts, stateChanges } = outcome;
 
     // Dwell-time accounting + history, in observation order.
     for (const change of stateChanges) {
@@ -229,7 +281,7 @@ export function useStateTransitionEffects(
       }
       stateEntryTimeRef.current[change.tabId] = now;
 
-      if (change.to === "needs-input") {
+      if (isNeedsInputState(change.to)) {
         addHistoryEvent("Needs input", change.title, change.zoneIdx, "#e0af68");
       } else if (change.to === "error") {
         addHistoryEvent("Error", change.title, change.zoneIdx, "#f7768e");
@@ -268,34 +320,6 @@ export function useStateTransitionEffects(
         const next = new Set(old);
         for (const id of newFlashing) next.add(id);
         return next;
-      });
-    }
-
-    // Auto-approve delivery. `approvals` is an INTENT; only the envelope that
-    // comes back may be counted.
-    //
-    // The same delivery path `/approve-all`, Ctrl+Shift+Enter and the overlay
-    // buttons use, and the reason this one matters most: an auto-approve rule
-    // answers `y` on the operator's behalf with no one watching.
-    // `ref?.current?.writeToTerminal("y\r")` is a silent no-op for any pane
-    // without a mounted `TerminalInstance` — which for a headless polling
-    // workflow, the exact case this feature exists for, is the COMMON state —
-    // and the counter and history event fired regardless. So the page recorded
-    // auto-approvals that reached no process, and `/metrics` renders that
-    // counter.
-    //
-    // Fire-and-forget by construction (this is a state-transition effect, not a
-    // command), but the count and the log entry wait on the envelope. A write
-    // that did not land leaves no trace, which is the honest record: the prompt
-    // is still waiting.
-    for (const tabId of approvals) {
-      const tab = tabs.find((t) => t.id === tabId);
-      // `auto_approve`: the rule answered, not a person — the runner records
-      // no operator input for it.
-      void deliverApprovals([tabId], terminalRefs, "y\r", "auto_approve").then((report) => {
-        if (report.delivered === 0) return;
-        setAutoApproveCount((c) => c + report.delivered);
-        addHistoryEvent("Auto-approved", tab?.title ?? tabId, undefined, "#9ece6a");
       });
     }
 
@@ -386,12 +410,9 @@ export function useStateTransitionEffects(
     soundEnabled,
     desktopNotify,
     assignments,
-    autoApprovePatterns,
-    getLastOutputLines,
     tabs,
     addHistoryEvent,
     autoRestart,
-    terminalRefs,
     setFocusedZone,
     stateEntryTimeRef,
     stateTimeAccumRef,

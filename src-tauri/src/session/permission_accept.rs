@@ -304,6 +304,12 @@ fn terminal_grant(terminal_id: &str) -> Option<TerminalGrant> {
         .map(|(_, g)| g.clone())
 }
 
+/// Did `presented_key` (the [`REQUEST_KEY_HEADER`] value) prove the caller is
+/// `terminal_id`'s own hook?
+pub fn proves_terminal(terminal_id: &str, presented_key: Option<&str>) -> bool {
+    terminal_grant(terminal_id).is_some_and(|g| request_key_matches(&g, presented_key))
+}
+
 /// The per-spawn nonce of `terminal_id`'s grant, for the door-key derivation
 /// ([`crate::session::terminal_door_key`]); `None` for a terminal this process
 /// holds no grant for. The caller derives from it and never sends it.

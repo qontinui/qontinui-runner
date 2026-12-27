@@ -719,6 +719,33 @@ pub fn terminal_write(
     })
 }
 
+/// [`terminal_write`] for an answer nobody chose pane by pane (a bulk approve,
+/// the auto-approve rule). Refused with `TERMINAL_NOT_ASKING` unless an event
+/// says this pane is asking for permission at the moment of the write.
+#[tauri::command]
+pub fn terminal_answer_permission(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    terminal_id: String,
+    data: String,
+    source: Option<String>,
+) -> Result<CommandResponse, String> {
+    let session = terminal_manager
+        .get(&terminal_id)
+        .ok_or_else(|| format!("Terminal not found: {terminal_id}"))?;
+    let bytes = STANDARD
+        .decode(&data)
+        .map_err(|e| String::from(AppError::EncodingError(format!("Invalid base64 data: {e}"))))?;
+    session.answer_permission(
+        &bytes,
+        crate::terminal::write_source::TerminalWriteSource::from_wire(source.as_deref()).caller(),
+    )?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: None,
+    })
+}
+
 /// Update a terminal session's display title.
 ///
 /// Phase 2 of the bi-directional title sync (plan
@@ -875,6 +902,37 @@ pub fn terminal_holder_states(
         message: None,
         data: Some(serde_json::to_value(map).map_err(|e| e.to_string())?),
     })
+}
+
+/// What the agent in each live terminal is doing, and how the runner knows
+/// ([`crate::terminal::agent_state`]). The snapshot a webview reads before it
+/// follows the `terminal-agent-state` event; `GET /terminals/agent-state`
+/// serves the same rows.
+#[tauri::command]
+pub fn get_terminal_agent_states(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+) -> Vec<crate::terminal::agent_state::TerminalAgentState> {
+    crate::terminal::agent_state::read_all(&terminal_manager)
+}
+
+/// Every live pane's context and headroom figures. Changes are pushed as the
+/// `terminal-agent-metrics` event; this is the initial read.
+#[tauri::command]
+pub fn get_terminal_agent_metrics(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+) -> Vec<crate::terminal::agent_metrics::TerminalAgentMetrics> {
+    crate::terminal::agent_metrics::read_all(&terminal_manager)
+}
+
+/// The webview offers what its fallback detectors read on a pane's screen, so
+/// the merge with every other source happens in the runner
+/// ([`crate::terminal::agent_state::WebviewReading`]).
+#[tauri::command]
+pub async fn offer_agent_observation(
+    terminal_id: String,
+    reading: crate::terminal::agent_state::WebviewReading,
+) {
+    crate::terminal::agent_state::offer_webview(&terminal_id, reading);
 }
 
 /// List all terminal sessions.
@@ -4613,11 +4671,15 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
         .invoke_handler(tauri::generate_handler![
             terminal_create,
             terminal_write,
+            terminal_answer_permission,
             terminal_resize,
             terminal_set_title,
             terminal_set_page,
             terminal_close,
             terminal_list,
+            get_terminal_agent_states,
+            offer_agent_observation,
+            get_terminal_agent_metrics,
             terminal_ack,
             terminal_flow_reset,
             terminal_save_scrollback,

@@ -1,8 +1,12 @@
 //! Proactive context-exhaustion handoff — the grid-scan watcher + PreCompact
 //! signal sink (plan `2026-07-17-session-autonomy-fabric.md`, Phase 7).
 //!
-//! Two redundant signals, ONE trigger path, one per-session debounce:
+//! Three redundant signals, ONE trigger path, one per-session debounce:
 //!
+//! 0. **The transcript's context reading** ([`super::agent_metrics`], plan
+//!    `2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping`
+//!    Phase 7). It decides for a pane whose context window is known; the grid
+//!    is the fallback for every other pane.
 //! 1. **Grid-scan watcher** — [`scan_terminals_once`] rides the EXISTING
 //!    auto-response grid-scan tick (`auto_response::spawn_grid_scan_loop`,
 //!    ~1.5s) and evaluates every live terminal's *rendered* VT grid with the
@@ -71,9 +75,12 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
-use qontinui_runner_lib::looping_agent::idle::snapshot_context_low;
+use qontinui_runner_lib::looping_agent::idle::{
+    snapshot_context_low, snapshot_until_autocompact_pct,
+};
 use qontinui_runner_lib::looping_agent::registry::LifecyclePolicy;
 
+use super::agent_metrics;
 use crate::mcp::continuation_verdict::Mode;
 
 /// Tri-state kill-switch env flag. `off` (default) | `observe` | `on`.
@@ -159,6 +166,20 @@ pub fn decide(mode: Mode, context_low: bool, already_fired: bool) -> WatchDecisi
     }
 }
 
+/// Is the pane context-low, and which signal said so? `grid` is asked only
+/// when the transcript does not know, and answers `None` when its screen has
+/// not changed since it was last asked.
+fn context_low_signal(
+    transcript_remaining_pct: Option<f64>,
+    threshold_pct: u32,
+    grid: impl FnOnce() -> Option<bool>,
+) -> Option<(bool, &'static str)> {
+    match transcript_remaining_pct {
+        Some(left) => Some((left <= f64::from(threshold_pct), "transcript")),
+        None => grid().map(|low| (low, "grid-scan")),
+    }
+}
+
 /// Which recovery lever a fired trigger pulls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerAction {
@@ -219,15 +240,13 @@ pub fn handoff_summary_prompt(
 // ===========================================================================
 
 /// One watcher pass over every live terminal's rendered grid. Called from the
-/// auto-response grid-scan loop each tick; a dark flag is a zero-cost
-/// early-out (no grid locks taken).
+/// auto-response grid-scan loop each tick. With the watcher off, only a pane
+/// whose agent's transcript does not say how full its context is has its
+/// screen read, for the figure its card shows.
 pub fn scan_terminals_once() {
     use tauri::Manager;
 
     let mode = watch_mode();
-    if mode == Mode::Off {
-        return;
-    }
     let Some(app) = crate::tauri_app_handle::current() else {
         return;
     };
@@ -249,27 +268,44 @@ pub fn scan_terminals_once() {
     }
 
     for (tid, session) in sessions {
-        // Skip sessions whose grid has not been mutated since the last pass:
-        // the rendered screen is byte-identical, so the (pure) context-low
-        // predicate would return exactly what it returned last tick. One
-        // atomic load instead of a grid lock + full screen render.
-        {
-            let mut gate_guard = SCAN_GATE.lock().unwrap_or_else(|e| e.into_inner());
-            let gate = gate_guard.get_or_insert_with(super::scan_gate::ScanGate::new);
-            if !gate.should_scan(&tid, session.grid_generation()) {
-                continue;
+        let grid = || {
+            // Skip sessions whose grid has not been mutated since the last pass:
+            // the rendered screen is byte-identical, so the (pure) context-low
+            // predicate would return exactly what it returned last tick. One
+            // atomic load instead of a grid lock + full screen render.
+            {
+                let mut gate_guard = SCAN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                let gate = gate_guard.get_or_insert_with(super::scan_gate::ScanGate::new);
+                if !gate.should_scan(&tid, session.grid_generation()) {
+                    return None;
+                }
             }
-        }
-        // Rendered screen text (rows joined by `\n`) — same read the
-        // auto-response scanner uses; immune to synchronized-output frame
-        // batching. `snapshot_context_low` wants per-row lines.
-        let text = {
-            let grid = session.grid();
-            let guard = grid.lock().unwrap_or_else(|e| e.into_inner());
-            guard.text_snapshot().text
+            // Rendered screen text (rows joined by `\n`) — same read the
+            // auto-response scanner uses; immune to synchronized-output frame
+            // batching. `snapshot_context_low` wants per-row lines.
+            let text = {
+                let grid = session.grid();
+                let guard = grid.lock().unwrap_or_else(|e| e.into_inner());
+                guard.text_snapshot().text
+            };
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let countdown = snapshot_until_autocompact_pct(&lines).and_then(|left| {
+                agent_metrics::ContextReading::from_countdown(left, agent_metrics::now_ms())
+            });
+            agent_metrics::record_grid_context(&tid, countdown);
+            Some(snapshot_context_low(&lines, threshold))
         };
-        let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        let low = snapshot_context_low(&lines, threshold);
+        let remaining = agent_metrics::transcript_remaining_pct(&tid);
+        if mode == Mode::Off {
+            let agent = session.with_agent_state(|slot| slot.own_claude().is_some());
+            if remaining.is_none() && agent == Some(true) {
+                grid();
+            }
+            continue;
+        }
+        let Some((low, origin)) = context_low_signal(remaining, threshold, grid) else {
+            continue;
+        };
 
         match decide(mode, low, already_fired(&tid)) {
             WatchDecision::Skip => {}
@@ -279,7 +315,8 @@ pub fn scan_terminals_once() {
                         terminal = %tid,
                         threshold_pct = threshold,
                         mode = mode.as_str(),
-                        "context_watcher: WOULD FIRE (observe) — context-low on rendered grid"
+                        origin,
+                        "context_watcher: WOULD FIRE (observe) — context-low"
                     );
                 }
             }
@@ -288,9 +325,10 @@ pub fn scan_terminals_once() {
                     info!(
                         terminal = %tid,
                         threshold_pct = threshold,
-                        "context_watcher: context-low on rendered grid — triggering handoff"
+                        origin,
+                        "context_watcher: context-low — triggering handoff"
                     );
-                    spawn_trigger_task(tid, "grid-scan");
+                    spawn_trigger_task(tid, origin);
                 }
             }
         }
@@ -745,6 +783,24 @@ mod tests {
     fn observe_would_fire_and_on_fires() {
         assert_eq!(decide(Mode::Observe, true, false), WatchDecision::WouldFire);
         assert_eq!(decide(Mode::On, true, false), WatchDecision::Fire);
+    }
+
+    #[test]
+    fn context_watcher_the_transcript_outranks_the_grid() {
+        let unasked = || -> Option<bool> { panic!("the transcript knows") };
+        assert_eq!(
+            context_low_signal(Some(15.0), 15, unasked),
+            Some((true, "transcript"))
+        );
+        assert_eq!(
+            context_low_signal(Some(60.0), 15, unasked),
+            Some((false, "transcript"))
+        );
+        assert_eq!(
+            context_low_signal(None, 15, || Some(true)),
+            Some((true, "grid-scan"))
+        );
+        assert_eq!(context_low_signal(None, 15, || None), None);
     }
 
     // ── fired-marker registry (claim-first debounce) ─────────────────────

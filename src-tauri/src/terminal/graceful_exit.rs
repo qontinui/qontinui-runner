@@ -1411,6 +1411,35 @@ impl PaneLook {
         self.claude_reading(root_pid)?.decided()
     }
 
+    /// Every live `claude` of the pane that no other live `claude` runs
+    /// above: the pane's OWN CLI, as opposed to a nested `claude -p` one of
+    /// its tools started. `Err` when a pid that could be one is undecided.
+    pub(crate) fn own_claudes(&self, root_pid: u32) -> Result<Vec<ProcIdentity>, String> {
+        let live = self.claude_reading(root_pid)?.decided()?;
+        let parents = parent_index(&self.snapshot);
+        let nested = |pid: u32| {
+            let mut at = pid;
+            // Bounded: a malformed table could hold a parent cycle.
+            for _ in 0..MAX_ANCESTRY_HOPS {
+                match parents.get(&at) {
+                    Some(&up) if live.contains(&up) => return true,
+                    Some(&up) if at != root_pid && up != at => at = up,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        Ok(live
+            .iter()
+            .copied()
+            .filter(|&pid| !nested(pid))
+            .map(|pid| ProcIdentity {
+                pid,
+                started_at: self.snapshot.creation_times.get(&pid).copied().unwrap_or(0),
+            })
+            .collect())
+    }
+
     /// Is a live `claude` present in the inclusive subtree rooted at
     /// `root_pid`? `None` is undecided: no `claude` was proven there and some
     /// pid could still be one ([`Self::claude_reading`]), or the subtree was
@@ -1476,6 +1505,9 @@ impl PaneLook {
         })
     }
 }
+
+/// How far [`PaneLook::own_claudes`] walks up from a `claude`.
+const MAX_ANCESTRY_HOPS: usize = 64;
 
 /// Child → parent, inverted once from the snapshot's parent → children index.
 /// A table read from the OS lists each pid under one parent; should a
@@ -4830,6 +4862,25 @@ mod tests {
             (300, 1, "bash", 30),
             (310, 300, "claude", 31),
         ])
+    }
+
+    /// The pane's own CLI is the `claude` no other one runs above: a nested
+    /// `claude -p` a tool started is not it, however deep.
+    #[test]
+    fn own_claudes_leaves_out_a_nested_one() {
+        // shell 100 -> claude 210 -> bash 220 -> claude 230 ; pane 300 apart
+        let snap = snapshot(&[
+            (100, 1, "bash", 10),
+            (210, 100, "claude", 21),
+            (220, 210, "bash", 22),
+            (230, 220, "claude", 23),
+            (300, 1, "bash", 30),
+            (310, 300, "claude", 31),
+        ]);
+        let look = PaneLook::from_parts(&[100], snap, RegistryWitness::naming(&[]));
+        let id = |pid, started_at| ProcIdentity { pid, started_at };
+        assert_eq!(look.own_claudes(100), Ok(vec![id(210, 21)]));
+        assert!(look.own_claudes(300).is_err(), "that pane was not read");
     }
 
     /// An npm-installed `claude` the registry names reads live at every

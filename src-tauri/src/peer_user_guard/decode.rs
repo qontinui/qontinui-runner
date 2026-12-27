@@ -82,13 +82,22 @@ pub fn canonical(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Find the uid owning the PEER end of `peer → local` among `rows`: the row
-/// whose local address is the peer's and whose remote address is ours.
+/// The uid owning the PEER end of `peer → local` among `rows` ([`peer_row`]).
 pub fn owner_uid<I: IntoIterator<Item = ProcRow>>(
     rows: I,
     local: SocketAddr,
     peer: SocketAddr,
 ) -> Result<u32, Unresolved> {
+    peer_row(rows, local, peer).map(|row| row.uid)
+}
+
+/// Find the PEER end of `peer → local` among `rows`: the row whose local
+/// address is the peer's and whose remote address is ours.
+pub fn peer_row<I: IntoIterator<Item = ProcRow>>(
+    rows: I,
+    local: SocketAddr,
+    peer: SocketAddr,
+) -> Result<ProcRow, Unresolved> {
     let (local, peer) = (canonical(local), canonical(peer));
     let mut closing = false;
     for row in rows {
@@ -100,7 +109,7 @@ pub fn owner_uid<I: IntoIterator<Item = ProcRow>>(
                 closing = true;
                 continue;
             }
-            return Ok(row.uid);
+            return Ok(row);
         }
     }
     Err(if closing {

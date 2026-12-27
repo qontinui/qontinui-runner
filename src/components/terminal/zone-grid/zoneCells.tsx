@@ -1,3 +1,4 @@
+import type { AgentTruthEntry } from "../agentTruth";
 import type { ReactElement } from "react";
 import type { TabClassification } from "../classifyTabs";
 import type { TerminalWorkMode } from "../terminalWorkMode";
@@ -59,6 +60,8 @@ export interface ZoneCellsInput {
    * creation order and its `tabClassification` comes from `classifyTabs` for
    * `workMode`.
    */
+  /** The runner's verdicts by tab id; each cell is handed its own. */
+  agentVerdicts?: Readonly<Record<string, AgentTruthEntry | undefined>>;
   cellProps: ZoneCellSharedProps;
   /** tmux: the tab on screen (`useZoneLayout().shownTabId`); ignored in grid mode. */
   shownTabId: string | null;
@@ -147,6 +150,7 @@ export function buildZoneCells({
   workMode,
   zones,
   cellProps: baseCellProps,
+  agentVerdicts,
   shownTabId,
   maximizedZone: maximizedInput,
   maximizedNav,
@@ -188,6 +192,7 @@ export function buildZoneCells({
       zone={parkedZone}
       zoneIdx={zoneIdx}
       {...cellProps}
+      agentTruth={agentVerdicts?.[tabId]}
       paneTabId={tabId}
       presentation="parked"
       cosmeticZone={null}
@@ -224,6 +229,7 @@ export function buildZoneCells({
           zone={isMaximized ? FULL_PAGE_ZONE : zone}
           zoneIdx={zoneIdx}
           {...cellProps}
+          agentTruth={agentVerdicts?.[tab.id]}
           paneTabId={tab.id}
           presentation={isMaximized ? "maximized" : "zone"}
           cosmeticZone={cosmeticZoneFor(zoneIdx)}

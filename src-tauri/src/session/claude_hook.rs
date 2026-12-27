@@ -53,7 +53,7 @@
 //!     own payload to the HOSTING runner's `/lifecycle/hook/<event>`. Merged
 //!     into BOTH Stop variants as their own matcher blocks, beside (never
 //!     inside) the command hooks. **Written only by a build that also serves
-//!     that route** ([`LIFECYCLE_HOOK_ROUTE_SERVED`], turned on by Phase 83):
+//!     that route** ([`LIFECYCLE_HOOK_ROUTE_SERVED`], [`crate::lifecycle`]):
 //!     without the route every Stop, PreToolUse and PostToolUse would get a
 //!     404, a non-blocking error per tool call. Their URL bakes in the runner
 //!     API port, so the port is a filename component whenever they are
@@ -417,28 +417,37 @@ mod lifecycle_carrier_tests {
         out
     }
 
-    /// A build that serves no `/lifecycle/hook` route writes NO lifecycle http
-    /// hook, whatever port it bound — the carrier every spawn of THIS build
-    /// hands over registers command hooks only.
+    /// This build serves the route its hooks POST to, for every event the
+    /// carrier registers, so it writes them.
     #[test]
-    fn this_build_writes_no_lifecycle_hooks_until_the_route_serves() {
+    fn this_build_serves_every_event_its_carrier_registers() {
+        use qontinui_runner_lib::lifecycle_hook::{known_event, EVENTS};
         assert_eq!(
             LifecycleHooks::resolve(LIFECYCLE_HOOK_ROUTE_SERVED, 9876),
-            LifecycleHooks::Omitted,
-            "LIFECYCLE_HOOK_ROUTE_SERVED is on: Phase 83 turns it on together with \
-             /lifecycle/hook; Phase 82 alone must not"
+            LifecycleHooks::Registered { port: 9876 }
         );
+        let tmp = tempfile::tempdir().unwrap();
+        let path = materialize_variant(tmp.path(), StopHookRegistration::Registered, LC).unwrap();
+        let mut events = std::collections::BTreeSet::new();
+        for (event, entry) in http_entries(&read_json(&path)) {
+            assert_eq!(known_event(&event), Some(event.as_str()), "{event}");
+            let url = entry["url"].as_str().unwrap();
+            assert!(url.ends_with(&format!("/lifecycle/hook/{event}")), "{url}");
+            events.insert(event);
+        }
+        assert_eq!(events.len(), EVENTS.len());
+    }
+
+    /// The omitting variant (no route, or no port) registers command hooks
+    /// only.
+    #[test]
+    fn an_omitted_lifecycle_variant_writes_no_http_hook() {
         let tmp = tempfile::tempdir().unwrap();
         for reg in [
             StopHookRegistration::Registered,
             StopHookRegistration::Omitted,
         ] {
-            let path = materialize_variant(
-                tmp.path(),
-                reg,
-                LifecycleHooks::resolve(LIFECYCLE_HOOK_ROUTE_SERVED, 9876),
-            )
-            .unwrap();
+            let path = materialize_variant(tmp.path(), reg, LifecycleHooks::Omitted).unwrap();
             assert_eq!(
                 path.file_name().unwrap().to_string_lossy(),
                 reg.settings_name()
@@ -955,8 +964,8 @@ const HOOK_SETTINGS: &str =
 ///   that allowlist blocks every http hook whose URL matches none of its
 ///   patterns, and the arrays MERGE across settings sources, so carrying our
 ///   own pattern is what keeps a managed allowlist from silently dropping
-///   these hooks. The cost, recorded for Phase 83 which writes them: where no
-///   other source sets it, this pattern makes the allowlist DEFINED, and a
+///   these hooks. The cost: where no other
+///   source sets it, this pattern makes the allowlist DEFINED, and a
 ///   session's own http hooks to any other URL are then blocked.
 /// - **`PreToolUse` on `Bash` only, `PostToolUse` on the file-writing tools
 ///   only**: the touched set (git commands, cwd, command class, written
@@ -987,15 +996,14 @@ pub fn export_auto_updater_off() {
 /// Placeholder for the hosting runner's API port in [`LIFECYCLE_HOOKS`].
 const RUNNER_API_PORT_PLACEHOLDER: &str = "@@RUNNER_API_PORT@@";
 
-/// Whether THIS build serves `/lifecycle/hook/<event>`, the route the
-/// [`LIFECYCLE_HOOKS`] entries POST to. `false` until Phase 83 lands that
-/// route; Phase 83 turns this on in the same change.
+/// Whether THIS build serves `/lifecycle/hook/<event>` ([`crate::lifecycle`]),
+/// the route the [`LIFECYCLE_HOOKS`] entries POST to.
 ///
 /// It is a build constant, not an env flag, because the question is a fact
 /// about the binary: a carrier naming a route this build does not serve turns
 /// every Stop, PreToolUse and PostToolUse into a 404, a non-blocking error per
 /// tool call, and no runtime setting makes the route exist.
-pub const LIFECYCLE_HOOK_ROUTE_SERVED: bool = false;
+pub const LIFECYCLE_HOOK_ROUTE_SERVED: bool = true;
 
 /// Whether the delivered carrier registers the [`LIFECYCLE_HOOKS`], and
 /// against which runner API port.

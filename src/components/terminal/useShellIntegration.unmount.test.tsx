@@ -78,7 +78,7 @@ function PageScope({
     updateTab: () => {},
     renameTab: () => {},
     createTerminal: async () => null,
-    setSessionStates: () => {},
+    offerInferredState: () => {},
     terminalRefs: { current: new Map() },
     setRightPanelMode: () => {},
     setSelectedTranscriptSessionId: () => {},

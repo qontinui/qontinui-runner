@@ -21,6 +21,7 @@ import type { ResultCardSpec, ResultCardSection } from "./ResultCardContext";
 
 // Ported verbatim from ZoneStatusBar.tsx:59-72.
 const STATE_COLORS: Record<SessionState, string> = {
+  unknown: "#414868",
   idle: "#565f89",
   working: "#7aa2f7",
   "needs-input": "#e0af68",
@@ -29,6 +30,7 @@ const STATE_COLORS: Record<SessionState, string> = {
 };
 
 const STATE_LABELS: Record<SessionState, string> = {
+  unknown: "unknown",
   idle: "idle",
   working: "working",
   "needs-input": "waiting",
@@ -82,16 +84,25 @@ export function buildMetricsCardSpec(input: BuildMetricsCardInput): ResultCardSp
     { label: "Broadcasts sent", labelColor: "#7aa2f7", value: String(metrics.totalBroadcasts) },
   ];
   if (autoApproveCount > 0) {
-    counterRows.push({ label: "Auto-approved", labelColor: "#9ece6a", value: String(autoApproveCount) });
+    counterRows.push({
+      label: "Auto-approved",
+      labelColor: "#9ece6a",
+      value: String(autoApproveCount),
+    });
   }
   if (autoRestartCount > 0) {
-    counterRows.push({ label: "Auto-restarted", labelColor: "#7dcfff", value: String(autoRestartCount) });
+    counterRows.push({
+      label: "Auto-restarted",
+      labelColor: "#7dcfff",
+      value: String(autoRestartCount),
+    });
   }
   sections.push({ rows: counterRows });
 
   // ── Current state ─────────────────────────────────────────────────────
   // Replicate the stateCounts useMemo at ZoneStatusBar.tsx:140-154.
   const stateCounts: Record<SessionState, number> = {
+    unknown: 0,
     idle: 0,
     working: 0,
     "needs-input": 0,
@@ -99,14 +110,19 @@ export function buildMetricsCardSpec(input: BuildMetricsCardInput): ResultCardSp
     error: 0,
   };
   for (const tab of tabs) {
-    const state = sessionStates[tab.id] ?? "idle";
+    const state = sessionStates[tab.id] ?? "unknown";
     stateCounts[state]++;
   }
   // idle row OMITTED, matching ZSB.
   sections.push({
     heading: "Current state",
     rows: [
-      { label: "Working", labelColor: "#a9b1d6", valueColor: "#7aa2f7", value: String(stateCounts.working) },
+      {
+        label: "Working",
+        labelColor: "#a9b1d6",
+        valueColor: "#7aa2f7",
+        value: String(stateCounts.working),
+      },
       {
         label: "Waiting for input",
         labelColor: "#a9b1d6",
@@ -119,7 +135,12 @@ export function buildMetricsCardSpec(input: BuildMetricsCardInput): ResultCardSp
         valueColor: "#9ece6a",
         value: String(stateCounts.completed),
       },
-      { label: "Errored", labelColor: "#a9b1d6", valueColor: "#f7768e", value: String(stateCounts.error) },
+      {
+        label: "Errored",
+        labelColor: "#a9b1d6",
+        valueColor: "#f7768e",
+        value: String(stateCounts.error),
+      },
     ],
   });
 
@@ -132,8 +153,7 @@ export function buildMetricsCardSpec(input: BuildMetricsCardInput): ResultCardSp
       const sec = Math.floor(ms / 1000);
       const min = Math.floor(sec / 60);
       const hr = Math.floor(min / 60);
-      const label =
-        hr > 0 ? `${hr}h${min % 60}m` : min > 0 ? `${min}m${sec % 60}s` : `${sec}s`;
+      const label = hr > 0 ? `${hr}h${min % 60}m` : min > 0 ? `${min}m${sec % 60}s` : `${sec}s`;
       timeRows.push({ label: STATE_LABELS[s], labelColor: STATE_COLORS[s], value: label });
     }
     if (timeRows.length > 0) {
@@ -178,7 +198,7 @@ export function buildMetricsCardSpec(input: BuildMetricsCardInput): ResultCardSp
         for (const { zone, tabId } of sortedEntries) {
           const tab = tabs.find((t) => t.id === tabId);
           if (!tab) continue;
-          const state = (sessionStates as Record<string, string>)?.[tabId] ?? "idle";
+          const state = (sessionStates as Record<string, string>)?.[tabId] ?? "unknown";
           const duration = (stateDurations as Record<string, string>)?.[tabId] ?? "-";
           const lineCount = (lastOutputLines as Record<string, unknown[]>)?.[tabId]?.length ?? 0;
           const tags = zoneLabels?.[zone] ?? "-";
@@ -201,9 +221,7 @@ export function buildMetricsCardSpec(input: BuildMetricsCardInput): ResultCardSp
  * set, the `[^a-z0-9\s]` split, the len>=3 && !stopword && !/^\d+$/ filter,
  * freq sort desc, `.slice(0, 5)`).
  */
-function computeTopKeywords(
-  lastOutputLines?: Record<string, string[]>,
-): [string, number][] {
+function computeTopKeywords(lastOutputLines?: Record<string, string[]>): [string, number][] {
   if (!lastOutputLines) return [];
   const stopWords = new Set([
     "the",

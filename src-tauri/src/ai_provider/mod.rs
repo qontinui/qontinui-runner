@@ -51,9 +51,10 @@ pub(crate) use config::ResolvedConfigDirRestore;
 pub use config::{
     account_known_exhausted, get_account_statuses, get_effective_config_dir,
     get_effective_config_dir_for, get_resolved_config_dir, mark_account_rate_limited_at_least,
-    mark_account_rate_limited_with_duration, record_account_usage, resolve_spawn_account_choice,
-    rotate_account_on_rate_limit, set_resolved_config_dir, switch_to_account,
-    time_until_cooled_down, AccountChoice, ClaudeConfigDirSource, ResolvedSpawnAccount,
+    mark_account_rate_limited_with_duration, record_account_usage, refine_account_usage,
+    resolve_spawn_account_choice, rotate_account_on_rate_limit, set_resolved_config_dir,
+    switch_to_account, time_until_cooled_down, AccountChoice, ClaudeConfigDirSource,
+    ResolvedSpawnAccount,
 };
 pub use multimodal::{ContentBlock, ImageSource, MultimodalPrompt};
 pub use oneshot::{

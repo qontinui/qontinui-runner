@@ -104,6 +104,7 @@ export function TransitionEffectsProvider({ children }: TransitionEffectsProvide
     tabs,
     assignments: zoneLayout.assignments,
     getLastOutputLines,
+    agentVerdicts: stateTracking.agentVerdicts,
     terminalRefs: terminalRefs.current,
     stateEntryTimeRef: stateTracking.stateEntryTimeRef,
     stateTimeAccumRef: stateTracking.stateTimeAccum,

@@ -70,6 +70,12 @@ pub enum FailureSignal {
         /// The typed error the hook reports.
         error_type: String,
     },
+    /// `StopFailure{rate_limit}` with what a usage probe then said: the hook
+    /// alone does not tell a spent window from a throttled request.
+    LimitStop {
+        /// The account's window is spent, or the probe could not rule it out.
+        exhausted: bool,
+    },
     /// The CLI's stderr text.
     Stderr(String),
     /// A phrase the grid scanner matched on a terminal's rendered screen,
@@ -113,6 +119,27 @@ pub fn kind_for_error_type(error_type: &str) -> Option<FailureKind> {
         "unknown" => FailureKind::Unknown,
         _ => return None,
     })
+}
+
+/// `kind`'s wire word, as it serializes: for a reader that needs a `&'static`
+/// spelling (the lifecycle kernel's opaque `FailureWord`).
+pub fn kind_word(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::RateLimited => "rate_limited",
+        FailureKind::QuotaExhausted => "quota_exhausted",
+        FailureKind::BudgetExhausted => "budget_exhausted",
+        FailureKind::ContextExhausted => "context_exhausted",
+        FailureKind::AuthRequired => "auth_required",
+        FailureKind::AccessDenied => "access_denied",
+        FailureKind::Overloaded => "overloaded",
+        FailureKind::TransportLost => "transport_lost",
+        FailureKind::ResumeFailed => "resume_failed",
+        FailureKind::SpawnFailed => "spawn_failed",
+        FailureKind::ProcessExited => "process_exited",
+        FailureKind::BadRequest => "bad_request",
+        FailureKind::InternalError => "internal_error",
+        FailureKind::Unknown => "unknown",
+    }
 }
 
 /// The kind an HTTP status from the provider API implies, when it implies one.
@@ -513,6 +540,15 @@ fn verdict_for(
             FailureEvidenceSource::Hook,
             Some(format!("{event}: {error_type}")),
         )),
+        FailureSignal::LimitStop { exhausted } => Some(confirmed(
+            if *exhausted {
+                FailureKind::QuotaExhausted
+            } else {
+                FailureKind::RateLimited
+            },
+            FailureEvidenceSource::Hook,
+            Some("StopFailure: rate_limit".to_string()),
+        )),
         FailureSignal::Stderr(text) => {
             // The profile's own usage-limit phrasings first: they are how this
             // CLI words an exhausted quota.
@@ -760,6 +796,22 @@ mod tests {
             assert_eq!(f.evidence.confidence, FailureConfidence::Confirmed);
             assert_eq!(f.provider, profile().id);
         }
+    }
+
+    #[test]
+    fn a_limit_stop_migrates_only_when_the_window_is_spent() {
+        let policy = |exhausted| {
+            let f = classify(&FailureSignal::LimitStop { exhausted }, profile()).unwrap();
+            (f.kind, f.recovery_policy)
+        };
+        assert_eq!(
+            policy(true),
+            (FailureKind::QuotaExhausted, RecoveryPolicy::MigrateAccount)
+        );
+        assert_eq!(
+            policy(false),
+            (FailureKind::RateLimited, RecoveryPolicy::BackoffThenRetry)
+        );
     }
 
     /// Scraped and inferred signals are hints and say "may have"; stated ones

@@ -453,6 +453,14 @@ pub fn scan_grids_once() {
         let gate = gate_guard.get_or_insert_with(super::scan_gate::ScanGate::new);
         let now = Instant::now();
         for (tid, session) in &sessions {
+            // An event reported this stop and its hint went out
+            // ([`on_rate_limit_stop`]); the banner is the same stop.
+            if map.get(tid).is_some_and(Option::is_some)
+                && session.with_agent_state(|s| s.stopped_at_limit(super::agent_state::now()))
+                    == Some(true)
+            {
+                continue;
+            }
             // Skip sessions whose grid has not been mutated since the last
             // pass — the rendered screen is byte-identical, so a limit message
             // frozen on an idle terminal is not re-detected once it has fired. One atomic load
@@ -563,6 +571,98 @@ pub fn scan_grids_once() {
     super::limit_reentry::after_screen_pass(&live);
 }
 
+/// `StopFailure{rate_limit}` from `terminal_id`'s own CLI. The hook does not
+/// say whether the account's window is spent, so the usage probe does: only an
+/// account it reads as usable is merely throttled. Anything else takes the
+/// path a banner takes, which settles it against its own probe and the
+/// transcript. Shares the scanner's debounce, so one stop raises one hint; a
+/// stop inside the debounce waits it out and is raised if the pane still sits
+/// on it, because the scanner leaves such a pane to this path.
+pub async fn on_rate_limit_stop(terminal_id: String) {
+    use crate::session::failure::FailureSignal;
+    use crate::session::failure_recovery::{self, RecoveryTarget};
+    use crate::session::session_lifecycle_store::SessionLifecycleStore;
+    use tauri::Manager;
+
+    let target_of = |tid: &str| {
+        crate::tauri_app_handle::current()
+            .and_then(|app| {
+                app.try_state::<Arc<SessionLifecycleStore>>()
+                    .and_then(|store| scan_target(&store, tid))
+            })
+            .map(|(target, _)| target)
+    };
+    // Nothing to report on: the debounce stays unclaimed for the scanner.
+    if target_of(&terminal_id).is_none() {
+        return;
+    }
+    if let Some(left) = claim_hint(&terminal_id, Instant::now()) {
+        tokio::time::sleep(left).await;
+        let still = crate::tauri_app_handle::current()
+            .and_then(|app| {
+                app.try_state::<Arc<crate::terminal::TerminalManager>>()
+                    .and_then(|tm| tm.get(&terminal_id))
+            })
+            .and_then(|s| s.with_agent_state(|a| a.stopped_at_limit(super::agent_state::now())));
+        // Several stops may have waited: the first to wake raises the hint.
+        if still != Some(true) || claim_hint(&terminal_id, Instant::now()).is_some() {
+            return;
+        }
+    }
+    let Some(target) = target_of(&terminal_id) else {
+        return;
+    };
+    let account = super::agent_metrics::pane_account(&terminal_id);
+    let usage = crate::commands::ai_settings::refresh_account_usage_snapshot().await;
+    let exhausted = !account_reads_usable(account.as_deref(), &usage);
+    info!(
+        terminal_id,
+        exhausted, "an event reported a rate-limit stop"
+    );
+    match target {
+        ScanTarget::Session(record) => {
+            let provider = record.provider.clone();
+            failure_recovery::report(
+                RecoveryTarget::Pty {
+                    terminal_id,
+                    record: Some(record),
+                },
+                &provider,
+                account,
+                FailureSignal::LimitStop { exhausted },
+            );
+        }
+        ScanTarget::Unconfirmed if exhausted => {
+            failure_recovery::run_usage_limit_hint(terminal_id, "StopFailure: rate_limit".into())
+                .await;
+        }
+        ScanTarget::Unconfirmed => {}
+    }
+}
+
+/// Claim `terminal_id`'s next hint, or say how much of the debounce is left.
+fn claim_hint(terminal_id: &str, now: Instant) -> Option<Duration> {
+    let mut state = FIRE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let last_fired = state
+        .get_or_insert_with(HashMap::new)
+        .entry(terminal_id.to_string())
+        .or_insert(None);
+    let since = last_fired.map(|t| now.saturating_duration_since(t));
+    let fired = should_fire(Some("StopFailure"), last_fired, now, HINT_DEBOUNCE).is_some();
+    (!fired).then(|| HINT_DEBOUNCE.saturating_sub(since.unwrap_or_default()))
+}
+
+/// Did the probe measure `account` and find capacity on it?
+fn account_reads_usable(
+    account: Option<&str>,
+    usage: &[crate::commands::ai_settings::AccountUsageInfo],
+) -> bool {
+    usage
+        .iter()
+        .find(|row| Some(row.config_dir.as_str()) == account)
+        .is_some_and(|row| !crate::commands::ai_settings::probe_result_exhausted(row))
+}
+
 /// Grid-scan interval. Resolved from `QONTINUI_USAGE_LIMIT_SCAN_INTERVAL_MS`
 /// (the higher-precedence escape hatch), else
 /// `settings.performance.grid_scan_interval_ms`, else the historical 1500 ms —
@@ -606,6 +706,24 @@ mod tests {
     /// C1: only a CONFIRMED session's limit screen is that session's failure;
     /// the provisional spawn-time row every pane carries is not a session. It
     /// is scanned all the same, for the usage-limit path to judge.
+    /// Only a clean probe row with capacity says "throttled"; no row, or a
+    /// failed probe, leaves the question to the usage-limit path.
+    #[test]
+    fn only_a_measured_account_with_capacity_reads_usable() {
+        use crate::commands::ai_settings::AccountUsageInfo;
+        let row = |utilization, error: Option<&str>| AccountUsageInfo {
+            config_dir: "a".into(),
+            utilization,
+            error: error.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(account_reads_usable(Some("a"), &[row(0.3, None)]));
+        assert!(!account_reads_usable(Some("a"), &[row(1.0, None)]));
+        assert!(!account_reads_usable(Some("a"), &[row(0.3, Some("429"))]));
+        assert!(!account_reads_usable(Some("b"), &[row(0.3, None)]));
+        assert!(!account_reads_usable(None, &[row(0.3, None)]));
+    }
+
     #[test]
     fn only_a_confirmed_session_can_fail() {
         use crate::session::session_lifecycle_store::SessionLifecycleStore;
@@ -1459,5 +1577,19 @@ mod tests {
             None,
             "no other pane's debounce is touched"
         );
+    }
+
+    /// A stop inside the debounce is told how long to wait, not dropped, and
+    /// claims the hint once that has passed.
+    #[test]
+    fn claim_hint_reports_what_is_left_of_the_debounce() {
+        let tid = "usage-limit-claim-hint";
+        let now = Instant::now();
+        assert_eq!(claim_hint(tid, now), None);
+        let later = now + Duration::from_secs(100);
+        let left = claim_hint(tid, later).expect("inside the debounce");
+        assert_eq!(left, HINT_DEBOUNCE - Duration::from_secs(100));
+        assert_eq!(claim_hint(tid, later + left), None);
+        assert!(claim_hint(tid, later + left).is_some(), "claimed by one");
     }
 }

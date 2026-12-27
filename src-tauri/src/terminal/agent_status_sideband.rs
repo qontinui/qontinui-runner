@@ -50,6 +50,8 @@ use serde_json::{json, Value as JsonValue};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::terminal::agent_state::AgentStateSlot;
+
 /// Cap on every free-text field we forward (`tool_name`, `model`) and on the
 /// digest. Mirrors coord's own column bounds — keeping the runner's cap equal
 /// to coord's means an over-length value is trimmed HERE rather than causing a
@@ -233,22 +235,21 @@ impl ObservedAgentState {
     }
 }
 
-/// Latest-wins update of a terminal's last-state slot. A poisoned slot is left
-/// as is: its reader reports it as unreadable rather than stale.
+/// Offer the payload's state to the terminal's agent-state slot. A poisoned
+/// slot is left as is: its reader reports it as unreadable rather than stale.
+/// `true` when it carried one.
 pub fn record_observed_state(
-    slot: &Mutex<Option<ObservedAgentState>>,
+    slot: &Mutex<AgentStateSlot>,
     status: &AgentStatus,
     now_ms: i64,
-) {
+) -> bool {
     let Some(state) = &status.state else {
-        return;
+        return false;
     };
     if let Ok(mut guard) = slot.lock() {
-        *guard = Some(ObservedAgentState {
-            state: state.clone(),
-            set_at_ms: now_ms,
-        });
+        guard.observe_sideband(state, now_ms);
     }
+    true
 }
 
 // ---- Rate limiting -------------------------------------------------------
@@ -331,7 +332,7 @@ impl SidebandRateLimiter {
 /// coord round-trips off the grid tick.
 ///
 /// Every state-bearing payload first updates the terminal's runner-local
-/// `last_state` slot ([`record_observed_state`]) — before the coord mirror
+/// agent-state slot ([`record_observed_state`]) — before the coord mirror
 /// check and before the rate limiter, because wind-down eligibility reads the
 /// LATEST state the terminal reported whether or not coord can be told.
 ///
@@ -341,7 +342,7 @@ impl SidebandRateLimiter {
 pub fn dispatch(
     terminal_id: &str,
     coord_session_id: &Arc<Mutex<Option<Uuid>>>,
-    last_state: &Mutex<Option<ObservedAgentState>>,
+    agent_state: &Mutex<AgentStateSlot>,
     limiter: &Arc<Mutex<SidebandRateLimiter>>,
     raw: String,
 ) {
@@ -353,7 +354,9 @@ pub fn dispatch(
         );
         return;
     };
-    record_observed_state(last_state, &status, chrono::Utc::now().timestamp_millis());
+    if record_observed_state(agent_state, &status, chrono::Utc::now().timestamp_millis()) {
+        crate::terminal::agent_state::publish_soon(terminal_id);
+    }
 
     let Some(coord_id) = coord_session_id.lock().ok().and_then(|slot| *slot) else {
         return;
@@ -447,29 +450,23 @@ mod tests {
 
     #[test]
     fn last_state_is_latest_wins_and_ignores_stateless_payloads() {
-        let slot = Mutex::new(None);
-        record_observed_state(&slot, &status("working"), 100);
-        assert_eq!(
-            *slot.lock().unwrap(),
-            Some(ObservedAgentState {
-                state: "working".into(),
-                set_at_ms: 100
-            })
-        );
-        assert!(slot.lock().unwrap().as_ref().unwrap().is_working());
+        let slot = Mutex::new(AgentStateSlot::new("t"));
+        let last = || slot.lock().unwrap().last_sideband().unwrap();
+        assert!(record_observed_state(&slot, &status("working"), 100));
+        assert_eq!((last().state.as_str(), last().set_at_ms), ("working", 100));
+        assert!(last().is_working());
 
         // A tool-name-only payload says nothing about working vs not.
         let stateless = AgentStatus {
             tool_name: Some("Bash".into()),
             ..Default::default()
         };
-        record_observed_state(&slot, &stateless, 200);
-        assert_eq!(slot.lock().unwrap().as_ref().unwrap().set_at_ms, 100);
+        assert!(!record_observed_state(&slot, &stateless, 200));
+        assert_eq!(last().set_at_ms, 100);
 
         record_observed_state(&slot, &status("finished"), 300);
-        let last = slot.lock().unwrap().clone().unwrap();
-        assert_eq!((last.state.as_str(), last.set_at_ms), ("finished", 300));
-        assert!(!last.is_working());
+        assert_eq!((last().state.as_str(), last().set_at_ms), ("finished", 300));
+        assert!(!last().is_working());
     }
 
     // ---- parsing ---------------------------------------------------------
