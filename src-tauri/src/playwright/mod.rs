@@ -41,8 +41,8 @@ pub use results::{
 #[allow(unused_imports)]
 pub use script_storage::{
     create_script, delete_script, duplicate_script, export_scripts, get_all_scripts, get_all_tags,
-    get_categories, get_results_dir, get_script, import_scripts, load_script_library,
-    save_script_library, search_scripts, update_script, PlaywrightLibrary, PlaywrightScript,
+    get_categories, get_results_dir, get_script, import_scripts, search_scripts, update_script,
+    PlaywrightLibrary, PlaywrightScript,
 };
 
 // Re-export execution functions from executor module

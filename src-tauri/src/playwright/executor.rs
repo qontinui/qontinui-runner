@@ -7,9 +7,7 @@ use super::parser::{
     parse_playwright_json,
 };
 use super::results::{PlaywrightResult, StructuredTestOutput, WorkflowStatus};
-use super::script_storage::{
-    get_script, load_script_library, new_run_results_dir, save_script_library,
-};
+use super::script_storage::{get_script, new_run_results_dir, save_last_result};
 use super::types::DisplayMode;
 use crate::executor::file_logger::{FileLogger, PlaywrightLogParams};
 use crate::settings;
@@ -418,10 +416,8 @@ pub fn run_script(
     };
 
     // Save result to script's last_result
-    let mut library = load_script_library();
-    if let Some(s) = library.scripts.iter_mut().find(|s| s.id == id) {
-        s.last_result = Some(result.clone());
-        let _ = save_script_library(&library);
+    if let Err(e) = save_last_result(id, &result) {
+        warn!("Failed to save the result of script {id}: {e}");
     }
 
     // Clean up temp file
