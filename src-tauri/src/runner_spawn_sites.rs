@@ -68,6 +68,8 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::runner_close_sites::child_module_files;
+
 const SITES_REL: &str = "src/runner_spawn_sites.txt";
 const SELF_FILE: &str = "runner_spawn_sites.rs";
 const CLASSES: &[&str] = &["autonomous", "operator", "helper", "exempt"];
@@ -216,6 +218,78 @@ pub(crate) fn test_spans(lines: &[&str]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Files that are test code as a whole: declared `#[cfg(test)] mod name;` at the
+/// top level of a file, or `mod name;` in such a file.
+///
+/// A wrong skip would hide a production spawn site without a word, so a file is
+/// scanned whenever production code declares it too, or any `#[path]` or
+/// indented declaration might name it: those are matched by the end of the path.
+fn test_only_files(sources: &Sources) -> BTreeSet<String> {
+    let decl = Regex::new(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+        .expect("module declaration regex");
+    let path_attr =
+        Regex::new(r#"path\s*=\s*"(?:\.{1,2}/)*([^"]+)""#).expect("path attribute regex");
+    // (declaring file, declared file, under `#[cfg(test)]`)
+    let mut decls: Vec<(&str, String, bool)> = Vec::new();
+    let mut unresolved: BTreeSet<String> = BTreeSet::new();
+    for (file, src) in sources {
+        let (mut test, mut moved) = (false, false);
+        for line in src.lines() {
+            let text = line.trim();
+            if text.starts_with("//") {
+                continue;
+            }
+            // rustfmt gives `path` a line of its own in a long `#[cfg_attr(…)]`.
+            if text.starts_with("#[") || text.starts_with("path") {
+                if let Some(m) = path_attr.captures(text) {
+                    unresolved.insert(m[1].to_string());
+                    moved = true;
+                }
+            }
+            // An attribute on a line of its own counts for the item below it.
+            if text.starts_with("#[") && text.ends_with(']') {
+                test |= text == "#[cfg(test)]";
+                continue;
+            }
+            // The text test first: this runs over every line of the tree.
+            if let Some(m) = line.contains("mod ").then(|| decl.captures(line)).flatten() {
+                if !m[1].is_empty() {
+                    unresolved.extend([format!("{}.rs", &m[2]), format!("{}/mod.rs", &m[2])]);
+                } else if !moved {
+                    decls.extend(
+                        child_module_files(file, &m[2]).map(|child| (file.as_str(), child, test)),
+                    );
+                }
+            }
+            (test, moved) = (false, false);
+        }
+    }
+    let named = |child: &String| {
+        unresolved.iter().any(|end| {
+            child
+                .strip_suffix(end.as_str())
+                .is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
+        })
+    };
+    let mut files = BTreeSet::new();
+    loop {
+        let is_test = |(file, _, test): &&(&str, String, bool)| *test || files.contains(*file);
+        let production: BTreeSet<&String> =
+            decls.iter().filter(|d| !is_test(d)).map(|d| &d.1).collect();
+        let next: BTreeSet<String> = decls
+            .iter()
+            .filter(is_test)
+            .map(|d| &d.1)
+            .filter(|child| !production.contains(child) && !named(child))
+            .cloned()
+            .collect();
+        if next == files {
+            return files;
+        }
+        files = next;
+    }
+}
+
 /// `line` without a trailing `// …` comment or surrounding whitespace. Only used
 /// on a `mod` line or a candidate closing line, where `//` cannot sit in a
 /// literal that matters.
@@ -322,9 +396,10 @@ pub(crate) fn token_re(token: &str) -> Regex {
 )]
 fn scan_calls(sources: &Sources, patterns: &[Regex]) -> BTreeSet<(String, String)> {
     let decl = fn_decl_re();
+    let test_files = test_only_files(sources);
     let mut out = BTreeSet::new();
     for (file, src) in sources {
-        if file == SELF_FILE {
+        if file == SELF_FILE || test_files.contains(file) {
             continue;
         }
         let lines: Vec<&str> = src.lines().collect();
@@ -1353,6 +1428,85 @@ fn a_new_primitive_caller_and_a_helper_caller_are_found_but_test_modules_are_not
             ("new_door.rs".to_string(), "uses_recipe".to_string()),
         ]
     );
+}
+
+/// A test module in a file of its own is skipped like an inline one, and so is
+/// its child. A production module, and a file declared both ways, is scanned.
+#[test]
+fn a_test_module_in_its_own_file_is_not_a_spawn_site() {
+    let spawn = "fn go() {\n    ClaudeSession::spawn(x);\n}\n";
+    let sources: Sources = [
+        (
+            "door.rs",
+            "mod real;\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests;\nmod after;\n".to_string(),
+        ),
+        ("door/real.rs", spawn.to_string()),
+        ("door/tests.rs", format!("mod fixtures;\n{spawn}")),
+        ("door/tests/fixtures.rs", spawn.to_string()),
+        ("door/after.rs", spawn.to_string()),
+        ("lib.rs", "#[cfg(test)]\nmod shared;\n".to_string()),
+        ("main.rs", "mod shared;\n".to_string()),
+        ("shared.rs", spawn.to_string()),
+    ]
+    .into_iter()
+    .map(|(file, src)| (file.to_string(), src))
+    .collect();
+    let found: Vec<_> = scan_sites(&sources, &BTreeMap::new())
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(found, vec!["door/after.rs", "door/real.rs", "shared.rs"]);
+}
+
+/// A file is scanned, never skipped, when production code may declare it in a
+/// way the scan does not resolve, or when no test attribute reaches it.
+#[test]
+fn a_file_production_code_may_declare_is_never_skipped_as_a_test_module() {
+    let spawn = "fn go() {\n    ClaudeSession::spawn(x);\n}\n";
+    let test_decl = "#[cfg(test)]\nmod t;\n";
+    for (why, door, main) in [
+        (
+            "an attribute on its item's line",
+            "#[cfg(test)] use x::Y;\nmod t;\n",
+            "",
+        ),
+        ("a compound cfg", "#[cfg(any(test, unix))]\nmod t;\n", ""),
+        (
+            "a test module moved by #[path]",
+            "#[cfg(test)]\n#[path = \"u.rs\"]\nmod t;\n",
+            "",
+        ),
+        (
+            "a production #[path]",
+            test_decl,
+            "#[path = \"./door/t.rs\"]\nmod other;\n",
+        ),
+        (
+            "a production path on a line of its own",
+            test_decl,
+            "#[cfg_attr(\n    unix,\n    path = \"door/t.rs\"\n)]\nmod other;\n",
+        ),
+        (
+            "a production inline module",
+            test_decl,
+            "mod door {\n    pub mod t;\n}\n",
+        ),
+        (
+            "a restricted visibility",
+            "#[cfg(test)]\nmod t;\n#[cfg(unix)]\npub(in crate::a) mod t;\n",
+            "",
+        ),
+    ] {
+        let sources: Sources = [("door.rs", door), ("main.rs", main), ("door/t.rs", spawn)]
+            .into_iter()
+            .map(|(file, src)| (file.to_string(), src.to_string()))
+            .collect();
+        let found = scan_sites(&sources, &BTreeMap::new());
+        assert!(
+            found.contains(&("door/t.rs".to_string(), "go".to_string())),
+            "{why}: the spawn site was skipped"
+        );
+    }
 }
 
 /// The test-module span ends at the `mod` line's own-indentation `}` — not
