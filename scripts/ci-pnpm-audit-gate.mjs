@@ -102,7 +102,9 @@
  *   4  the ABSOLUTE arm fired (only) — an aged unwaived advisory, or a bad waiver
  *   5  BOTH arms fired
  *
- * Imports Node built-ins only, so CI runs it with no install step.
+ * Imports Node built-ins and scripts/lib/ci-audit-base.mjs (BASE resolution,
+ * git primitives and log guards shared with ci-cargo-audit-gate.mjs) only, so
+ * CI runs it with no install step.
  */
 
 import { spawnSync } from "node:child_process";
@@ -111,6 +113,27 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+
+import {
+  GIT_SPAWN_OPTIONS,
+  GateUsageError,
+  MAIN_REF,
+  escapeAnnotation,
+  gitReadFile,
+  gitResolveRev,
+  gitRun,
+  logLine,
+  makeRealGit,
+  printable,
+  resolveBase as resolveBaseShared,
+  sleepMs,
+} from "./lib/ci-audit-base.mjs";
+
+// The base resolution, git primitives and log guards live in
+// scripts/lib/ci-audit-base.mjs, shared with ci-cargo-audit-gate.mjs; they are
+// re-exported here unchanged, so this gate's API (and its tests) read them
+// through this module as before.
+export { GIT_SPAWN_OPTIONS, GateUsageError, escapeAnnotation, gitReadFile, gitResolveRev, gitRun, logLine, makeRealGit, printable, sleepMs };
 
 /** The two files whose identity decides "tree unchanged", and the only two audited. */
 export const GATED_FILES = ["package.json", "pnpm-lock.yaml"];
@@ -131,47 +154,13 @@ export const EXIT = { pass: 0, noVerdict: 1, usage: 2, diff: 3, absolute: 4, bot
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SEVERITY_ORDER = ["critical", "high", "moderate", "low", "info"];
 const MAX_PATHS_SHOWN = 3;
-const TRUNK_BRANCHES = new Set(["main", "develop"]);
-const MAIN_REFSPEC = "+refs/heads/main:refs/remotes/origin/main";
-const MAIN_REF = "refs/remotes/origin/main";
 // Case-insensitive, as the matchers that compare a waiver with an advisory are.
 const GHSA_RE = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** An npm package name, optionally scoped. */
 const NPM_NAME_RE = /^(@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/i;
 /** A control character or a backtick: never printed raw (workflow commands, the summary's code fence). */
-const UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/g;
 const HAS_UNPRINTABLE_RE = /[\u0000-\u001f\u007f`]/;
-
-/**
- * A PR-controlled value as it may be printed (a waiver field, a package.json
- * value, an advisory path built from lockfile names): one line, no backticks,
- * at most `max` characters, and a cut is marked with a trailing `…`.
- */
-export function printable(v, max = 120) {
-  const s = String(v).replace(UNPRINTABLE_RE, "?");
-  return s.length > max ? `${s.slice(0, max)}…` : s;
-}
-
-const CONTROL_RE = /[\u0000-\u001f\u007f]/g;
-
-/**
- * One log line as it may reach the runner. actions/runner reads a workflow
- * command in two forms: `::cmd::data`, which must begin its (trimmed) line,
- * and the legacy `##[cmd]data`, which it finds ANYWHERE in a line. So:
- *   - every control character (CR and LF above all) becomes `?`, and no value
- *     inside the line can start a physical line of its own;
- *   - every `##[` becomes `##?[`, and no value inside the line can carry a
- *     legacy command. The gate itself never prints `##[`.
- * main() prints every stdout line through this; printable() is the per-value
- * guard. Neither covers what an EARLIER step writes to $GITHUB_ENV or
- * $GITHUB_PATH, which is outside this script.
- */
-export function logLine(l) {
-  let s = String(l).replace(CONTROL_RE, "?");
-  while (s.includes("##[")) s = s.replaceAll("##[", "##?[");
-  return s;
-}
 
 /**
  * The step-summary block for these lines. The code fence is one backtick
@@ -192,8 +181,6 @@ function withoutBom(text) {
 }
 
 export class AuditUnreadable extends Error {}
-/** A usage-class failure: bad rev, unresolvable BASE. Exit 2. */
-export class GateUsageError extends Error {}
 
 /**
  * The exit code for an exception that escaped the gate: 2 (usage / BASE
@@ -830,96 +817,9 @@ export function runGate({ base, head, resolveRev, readFile, audit, now = new Dat
 
 // ---------------------------------------------------------------- BASE
 
-const ZERO_SHA = /^0+$/;
-
-/**
- * Decide BASE for a CI run, with git injected:
- *   git.revParse(rev)             -> sha | null
- *   git.fetch(refspecs, {depth, refetch?}) -> boolean  (depth: number | "unshallow")
- *   git.isShallow()               -> boolean
- *   git.mergeBase(a, b)           -> sha | null
- *   git.isAncestor(a, b)          -> boolean
- * ctx = { eventName, ref, prBaseSha, before }. Returns { base, how }; throws
- * GateUsageError when no BASE can be determined.
- */
+/** The shared resolveBase (scripts/lib/ci-audit-base.mjs), its log lines naming this gate. */
 export function resolveBase(ctx, git, log = () => {}) {
-  const head = git.revParse("HEAD");
-  if (!head) throw new GateUsageError("HEAD does not resolve");
-  // HEAD and its parents: enough for a PR merge commit, whose first parent IS
-  // the base tip, and for a single-commit push. `refetch`: HEAD is already
-  // present (at depth 1), and this fetch exists to deepen it.
-  git.fetch([head], { depth: 2, refetch: true });
-
-  let deepened = false;
-  const deepen = (refspecs) => {
-    if (deepened || !git.isShallow()) return;
-    deepened = true;
-    log("pnpm-audit-gate: shallow history does not reach the comparison point; unshallowing.");
-    git.fetch([head, ...refspecs], { depth: "unshallow" });
-  };
-  const mergeBaseDeep = (other, refspecs) => {
-    let m = git.mergeBase(head, other);
-    if (!m) {
-      deepen(refspecs);
-      m = git.mergeBase(head, other);
-    }
-    return m;
-  };
-
-  if (ctx.eventName === "pull_request") {
-    if (!ctx.prBaseSha) throw new GateUsageError("pull_request event without a base sha");
-    git.fetch([ctx.prBaseSha], { depth: 1 });
-    const m = mergeBaseDeep(ctx.prBaseSha, [ctx.prBaseSha]);
-    if (!m) throw new GateUsageError(`no merge-base between HEAD and PR base ${ctx.prBaseSha}`);
-    return { base: m, how: `merge-base of HEAD with PR base ${ctx.prBaseSha}` };
-  }
-
-  const branch = (ctx.ref ?? "").replace(/^refs\/heads\//, "");
-  const trunk = TRUNK_BRANCHES.has(branch);
-  const before = ctx.before ?? "";
-  if (ctx.eventName === "push" && trunk && before && !ZERO_SHA.test(before)) {
-    if (git.fetch([before], { depth: 1 })) {
-      let anc = git.isAncestor(before, head);
-      if (!anc) {
-        deepen([before]);
-        anc = git.isAncestor(before, head);
-      }
-      if (anc) return { base: before, how: `push 'before' ${before}` };
-      log(`pnpm-audit-gate: push 'before' ${before} is not an ancestor of HEAD (force push?); using merge-base with main.`);
-    } else {
-      log(`pnpm-audit-gate: push 'before' ${before} could not be fetched; using merge-base with main.`);
-    }
-  }
-
-  const fetchedMain = git.fetch([MAIN_REFSPEC], { depth: 2 });
-  const m = fetchedMain ? mergeBaseDeep(MAIN_REF, [MAIN_REFSPEC]) : null;
-  if (!trunk) {
-    // A non-trunk ref (merge-candidate*) may carry several commits, so HEAD^
-    // would compare only the last one: no fallback, the BASE is UNKNOWN.
-    if (!fetchedMain) throw new GateUsageError(`UNKNOWN BASE for ${ctx.ref ?? "this ref"}: could not fetch origin/main`);
-    if (!m) throw new GateUsageError(`UNKNOWN BASE for ${ctx.ref ?? "this ref"}: no merge-base between HEAD and origin/main (even after unshallowing)`);
-    return { base: m, how: "merge-base of HEAD with origin/main" };
-  }
-  if (m && m !== head) return { base: m, how: "merge-base of HEAD with origin/main" };
-
-  let parent = git.revParse("HEAD^");
-  if (!parent) {
-    deepen([]);
-    parent = git.revParse("HEAD^");
-  }
-  if (!parent) throw new GateUsageError("UNKNOWN BASE: no usable before, no merge-base with main, no HEAD^");
-  if (ctx.eventName !== "push") {
-    // A workflow_dispatch (or schedule) run on a trunk branch: HEAD is that
-    // branch's tip, so its merge-base with main is HEAD itself, and HEAD^ is
-    // the expected comparison point rather than a fallback.
-    log(`pnpm-audit-gate: ${ctx.eventName ?? "this"} run on ${branch}; BASE is HEAD^ (the diff arm compares the tip commit only).`);
-    return { base: parent, how: `HEAD^ (${ctx.eventName ?? "non-push"} run on trunk)` };
-  }
-  log(
-    "::warning title=pnpm audit gate::BASE fell back to HEAD^ (no usable push 'before' and no merge-base with main below HEAD). " +
-      "Only the LAST commit's dependency changes are compared by the diff arm.",
-  );
-  return { base: parent, how: "HEAD^ (LAST RESORT)" };
+  return resolveBaseShared(ctx, git, log, { name: "pnpm-audit-gate", title: "pnpm audit gate" });
 }
 
 // ---------------------------------------------------------------- real I/O
@@ -927,18 +827,15 @@ export function resolveBase(ctx, git, log = () => {}) {
 /**
  * Bounds on the gate's child processes, so a hang ends the gate's own run
  * with no verdict (exit 1, never a pass): each git call at most
- * GIT_TIMEOUT_MS, each audit attempt at most AUDIT_TIMEOUT_MS (a real audit
+ * GIT_TIMEOUT_MS (in scripts/lib/ci-audit-base.mjs), each audit attempt at most AUDIT_TIMEOUT_MS (a real audit
  * of this repo took about 4 s locally, pnpm's start-up included, and pnpm
  * 10.33.2's own fetch-timeout defaults to 60 s). A git call killed at its
  * bound throws, whichever git operation it was; a timed-out audit is
  * unreadable and retried once, after AUDIT_RETRY_DELAY_MS. The job's timeout-minutes
  * stays the outer bound (see ci.yml); a kill there is red as well.
  */
-const GIT_TIMEOUT_MS = 3 * 60 * 1000;
 const AUDIT_TIMEOUT_MS = 90 * 1000;
 export const AUDIT_RETRY_DELAY_MS = 15 * 1000;
-
-export const GIT_SPAWN_OPTIONS = Object.freeze({ encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
 
 /** The `pnpm audit` child's spawn options (cwd `dir`, environment `env`). */
 export function auditSpawnOptions(dir, env) {
@@ -953,82 +850,6 @@ export function auditSpawnOptions(dir, env) {
     killSignal: "SIGKILL",
   };
 }
-
-/** Block the (single-threaded, synchronous) gate for `ms`. */
-export function sleepMs(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-/** Run git under GIT_SPAWN_OPTIONS. `spawn` is injectable for tests. */
-export function gitRun(args, opts = {}, spawn = spawnSync) {
-  return spawn("git", args, { ...GIT_SPAWN_OPTIONS, ...opts });
-}
-
-function gitFailure(r) {
-  if (r.error) return String(r.error.message ?? r.error);
-  if (r.signal) return `killed by ${r.signal}`;
-  return `exit ${r.status}: ${printable(String(r.stderr ?? "").trim(), 400)}`;
-}
-
-/** The commit `rev` names, or null when it names none. `spawn` is injectable for tests. */
-export function gitResolveRev(rev, spawn = spawnSync) {
-  const r = gitRun(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], {}, spawn);
-  // A git that did not run, or was killed (a timeout, say), is not "no such revision".
-  if (r.error || r.signal) throw new Error(`git rev-parse ${rev} failed: ${gitFailure(r)}`);
-  return r.status === 0 ? r.stdout.trim() : null;
-}
-
-/**
- * `path` at `rev`, or null when `rev` has no such path. Absence is read from
- * `git ls-tree` (exit 0 with no output), so any other git failure throws:
- * an error is UNKNOWN, never "no pnpm-lock.yaml at BASE".
- */
-export function gitReadFile(rev, path, spawn = spawnSync) {
-  const ls = gitRun(["ls-tree", "--full-tree", "-z", rev, "--", path], {}, spawn);
-  if (ls.error || ls.status !== 0) throw new Error(`git ls-tree ${rev} -- ${path} failed: ${gitFailure(ls)}`);
-  if (!ls.stdout) return null;
-  const show = gitRun(["show", `${rev}:${path}`], {}, spawn);
-  if (show.error || show.status !== 0) throw new Error(`git show ${rev}:${path} failed: ${gitFailure(show)}`);
-  return show.stdout;
-}
-
-/** resolveBase's git operations, every one through gitRun. `spawn` is injectable for tests. */
-export function makeRealGit(spawn = spawnSync) {
-  // A git that did not run or was killed (at its timeout, or by any other
-  // signal) is not a negative answer: it throws, so the run ends with no
-  // verdict instead of falling back to a weaker BASE.
-  const run = (args, opts = {}) => {
-    const r = gitRun(args, opts, spawn);
-    if (r.error || r.signal) throw new Error(`git ${args[0]} failed: ${gitFailure(r)}`);
-    return r;
-  };
-  const git = {
-    revParse: (rev) => gitResolveRev(rev, spawn),
-    isShallow: () => run(["rev-parse", "--is-shallow-repository"]).stdout.trim() === "true",
-    fetch(refspecs, { depth, refetch = false }) {
-      // A --depth fetch of a commit that is already present RE-TRUNCATES its
-      // history (measured: fetching main == HEAD at depth 1 dropped HEAD^), so a
-      // sha we already hold is never re-fetched with a depth.
-      if (depth !== "unshallow" && !refetch) {
-        refspecs = refspecs.filter((r) => !/^[0-9a-f]{40}$/.test(r) || run(["cat-file", "-e", `${r}^{commit}`]).status !== 0);
-        if (!refspecs.length) return true;
-      }
-      const args = ["fetch", "--no-tags", "--quiet"];
-      // Depth flags only on an already-shallow clone: --depth on a full clone
-      // would MAKE it shallow.
-      if (git.isShallow()) args.push(depth === "unshallow" ? "--unshallow" : `--depth=${depth}`);
-      else if (depth === "unshallow") return true;
-      return run([...args, "origin", ...refspecs], { stdio: ["ignore", "inherit", "inherit"] }).status === 0;
-    },
-    mergeBase(a, b) {
-      const r = run(["merge-base", a, b]);
-      return r.status === 0 ? r.stdout.trim() : null;
-    },
-    isAncestor: (a, b) => run(["merge-base", "--is-ancestor", a, b]).status === 0,
-  };
-  return git;
-}
-
 
 /**
  * The audit child's environment: the parent's, minus every npm_config_*
@@ -1061,17 +882,6 @@ export function pnpmAudit(files, spawn = spawnSync, env = process.env) {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-}
-
-/**
- * Escape the message part of a workflow command (`::cmd props::message`) so a
- * `%`, CR or LF inside it (git stderr, for example) is not cut short or
- * garbled in the annotation. Lines that are not workflow commands pass through.
- */
-export function escapeAnnotation(line) {
-  const m = /^(::[a-z-]+(?: [^:]*)?::)([\s\S]*)$/.exec(line);
-  if (!m) return line;
-  return m[1] + m[2].replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
 
 /**
