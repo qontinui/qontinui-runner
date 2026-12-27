@@ -337,19 +337,24 @@ Assert-True "published-only block names the row"     ($textPubOnly -match 'works
 
 # ---------------------------------------------------------------------------
 # 8. THE SHIPPED ALLOWLIST. Measured 2026-09-02: no CAPABILITY_SPECS row is
-#    resolved by a cfg-gated module. Since 2026-09-27 it holds exactly ONE
-#    entry, the placement-exclusive session_cli pair, rung-pinned on both
-#    sides. And workspace_root must NEVER appear on it -- that row differing
-#    is the plan's central finding.
+#    resolved by a cfg-gated module. It holds exactly TWO entries, each
+#    rung-pinned on both sides: the placement-exclusive session_cli pair
+#    (2026-09-27) and the workspace_root resolver-input pair (2026-12-27).
+#    workspace_root must NEVER be excused from 'operator_checkout' -- that pair
+#    is a root, declared or at its home default, the published build missed.
 # ---------------------------------------------------------------------------
 Write-Host "[8] the shipped allowlist"
-Assert-Equal "shipped allowlist holds exactly one entry" 1 (@($ParityExpectedDifferences).Count)
+Assert-Equal "shipped allowlist holds exactly two entries" 2 (@($ParityExpectedDifferences).Count)
 $cliEntry = @($ParityExpectedDifferences | Where-Object { $_.Id -eq 'session_cli' })[0]
-Assert-Equal "that entry is session_cli"            "session_cli" $cliEntry.Id
-Assert-Equal "its dev rung is pinned"               "exe_relative_checkout" $cliEntry.DevRung
-Assert-Equal "its published rung is pinned"        "bundle_resource" $cliEntry.PublishedRung
+Assert-Equal "one entry is session_cli"             "session_cli" $cliEntry.Id
+Assert-Equal "session_cli dev rung is pinned"       "exe_relative_checkout" $cliEntry.DevRung
+Assert-Equal "session_cli published rung is pinned" "bundle_resource" $cliEntry.PublishedRung
+$rootEntry = @($ParityExpectedDifferences | Where-Object { $_.Id -eq 'workspace_root' })[0]
+Assert-Equal "the other entry is workspace_root"       "workspace_root" $rootEntry.Id
+Assert-Equal "workspace_root dev rung is pinned"       "exe_relative_checkout" $rootEntry.DevRung
+Assert-Equal "workspace_root published rung is pinned" "unresolved" $rootEntry.PublishedRung
 Assert-Equal "no shipped entry is a wildcard" 0 (@($ParityExpectedDifferences | Where-Object { $_.DevRung -eq '*' -or $_.PublishedRung -eq '*' }).Count)
-Assert-Equal "workspace_root is never allowlisted" 0 (@($ParityExpectedDifferences | Where-Object { $_.Id -eq 'workspace_root' }).Count)
+Assert-Equal "no entry excuses workspace_root from operator_checkout" 0 (@($ParityExpectedDifferences | Where-Object { $_.Id -eq 'workspace_root' -and ($_.DevRung -eq 'operator_checkout' -or $_.DevRung -eq '*') }).Count)
 foreach ($e in @($ParityExpectedDifferences)) {
     Assert-True "allowlist entry '$($e.Id)' carries a reason" (-not [string]::IsNullOrWhiteSpace($e.Reason))
 }
@@ -374,6 +379,30 @@ Assert-Equal "disposition"                            "defect" (Get-Row $r8b 'se
 # The allowlist is directional: the reverse pair is not the designed one.
 $r8c = Compare-CapabilityManifests -Dev (Add-Row (New-Manifest) 'session_cli' 'bundle_resource') -Published (Add-Row (New-Manifest) 'session_cli' 'exe_relative_checkout')
 Assert-Equal "the reverse pair is not excused" 1 $r8c.ParityDefectCount
+
+# ---------------------------------------------------------------------------
+# 8c. workspace_root UNDER THE SHIPPED ALLOWLIST. Only a dev exe finding its own
+#     checkout, against an installed build with no declared root, is designed.
+# ---------------------------------------------------------------------------
+Write-Host "[8c] workspace_root: an undeclared root on an installed build vs a missed root"
+$devRoot = Set-Rung (New-Manifest) 'workspace_root' 'exe_relative_checkout'
+$pubRoot = Set-Rung (New-Manifest) 'workspace_root' 'unresolved'
+$r8d = Compare-CapabilityManifests -Dev $devRoot -Published $pubRoot
+Assert-Equal "exe-relative vs unresolved is not a defect" 0 $r8d.ParityDefectCount
+Assert-Equal "it is the expected difference" "expected_difference" (Get-Row $r8d 'workspace_root').Disposition
+Assert-Equal "expected_differences"          1 $r8d.ExpectedDiffCount
+Assert-Equal "the row carries the shipped reason" $rootEntry.Reason (Get-Row $r8d 'workspace_root').AllowlistReason
+
+$r8e = Compare-CapabilityManifests -Dev (New-Manifest) -Published $pubRoot
+Assert-Equal "operator_checkout vs unresolved is a defect" 1 $r8e.ParityDefectCount
+Assert-Equal "its dev rung is operator_checkout" "operator_checkout" (Get-Row $r8e 'workspace_root').DevRung
+
+$r8f = Compare-CapabilityManifests -Dev $pubRoot -Published $devRoot
+Assert-Equal "the reverse workspace_root pair is not excused" 1 $r8f.ParityDefectCount
+
+$r8g = Compare-CapabilityManifests -Dev (Set-Rung (New-Manifest) 'bundled_resources' 'exe_relative_checkout') -Published (Set-Rung (New-Manifest) 'bundled_resources' 'unresolved')
+Assert-Equal "the same two rungs on another row are a defect" 1 $r8g.ParityDefectCount
+Assert-Equal "that row is the defect" "defect" (Get-Row $r8g 'bundled_resources').Disposition
 
 # ---------------------------------------------------------------------------
 # 9. THE ZERO-COMPARISON CASE. Every row unknown on both legs: the verdict must

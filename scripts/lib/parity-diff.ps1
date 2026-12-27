@@ -91,7 +91,7 @@
 # =============================================================================
 #
 # Some differences between a debug build and a release build are DESIGNED, not
-# defects. Two classes qualify, and only two:
+# defects. Three classes qualify, and only three:
 #
 # (1) CFG-GATED. Real and named in this repo:
 #
@@ -131,16 +131,33 @@
 # for. bundled_resources is deliberately NOT in this class: its bundle rung can
 # answer on a dev box too, so a dev_checkout reading there is a real difference.
 #
+# (3) A RESOLVER INPUT, NOT A DELIVERED CAPABILITY: a row whose value other
+# resolvers read, where "no value" is the designed answer on an installed
+# build. Exactly one row, added 2026-12-27 (plan
+# 2026-10-19-published-v1-0-12-workspace-root-resolves-unresolved-in-the-installed-build,
+# Phase 1):
+#
+#   workspace_root  dev 'exe_relative_checkout' -> published 'unresolved'
+#
+# The dev exe runs inside a checkout, so its ancestor walk finds a root; an
+# installed exe with nothing declared has none, which `capability_manifest.rs`
+# lists as an expected rung. A dependent capability that has its own row still
+# counts there. The roster is incomplete by construction, so this entry says
+# nothing about a dependent feature that has no row (worktree allocation, for
+# one): 0 defects does not vouch for those.
+#
 # An empty allowlist is reported, not assumed: Format-ParityReportText always
 # prints the "Expected differences" section, prints every entry with its reason,
 # and prints "(the allowlist is empty)" when it has none. An allowlist that
 # silently swallowed rows would be as dishonest as a missing one.
 #
-# WHAT MUST NEVER GO ON IT: `workspace_root` reading `operator_checkout` on a dev
-# box and `unresolved` on a clean runner. That is the plan's central TRUE
-# POSITIVE -- "a row resolving via DevCheckout/OperatorCheckout on a dev box and
-# Unresolved on a published install IS a parity defect" -- and allowlisting it
-# would delete the finding this instrument was built for.
+# WHAT MUST NEVER GO ON IT: `workspace_root` reading `operator_checkout` on the
+# dev leg and `unresolved` on the published leg. `operator_checkout` means a root
+# was declared or found at its home default, and both legs run under the SAME
+# environment, so that pair says the published build missed a root the dev build
+# found without using its own location. That is a TRUE POSITIVE, and allowlisting
+# it would delete the finding this instrument was built for. Class (3) excuses
+# `exe_relative_checkout` only.
 
 # ---------------------------------------------------------------------------
 # The one rung that means "no reading was taken".
@@ -171,6 +188,15 @@ $script:ParityExpectedDifferences = @(
                          "profile dir and delivers the qontinui-pr it built there, an installed " +
                          "build delivers its bundle.externalBin sidecar -- both are working " +
                          "deliveries. A published 'unresolved' is NOT excused.")
+    },
+    [PSCustomObject]@{
+        Id            = 'workspace_root'
+        DevRung       = 'exe_relative_checkout'
+        PublishedRung = 'unresolved'
+        Reason        = ("a resolver input, not a delivered capability: the dev exe runs inside a " +
+                         "checkout and finds it, an installed build with nothing declared has none by " +
+                         "design. A dependent capability with its own row still counts; this does not " +
+                         "vouch for one without a row. A dev 'operator_checkout' is NOT excused.")
     }
 )
 
