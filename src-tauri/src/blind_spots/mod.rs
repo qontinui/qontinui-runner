@@ -19,7 +19,7 @@
 //! recently (`SupervisionState::recent_events()`). Inference order mirrors
 //! the frontend `useGitSupervision.ts` hook (lines 92-132):
 //! `payload.specId` → `payload.stateId` → `payload.path` /
-//! `payload.files[]` / `payload.changedFiles[].path`. `blind_members` is
+//! `payload.files[]` / `payload.changed_files[].path`. `blind_members` is
 //! then `demand − covered`, per sub-space.
 //!
 //! ## Scoring sources (this slice)
@@ -120,8 +120,9 @@ pub struct ScoredBlindSpot {
 }
 
 /// Best-effort state-id / path inference for one supervision event.
-/// Mirrors `useGitSupervision.ts::inferStateId` order exactly:
-/// `specId` → `stateId` → `path` → `files[]` → `changedFiles[].path`.
+/// The order is that of `useGitSupervision.ts::inferStateId`:
+/// `specId` → `stateId` → `path` → `files[]` → `changed_files[].path`.
+/// From `changed_files` the hook takes only page spec files; this takes all.
 /// Returns every candidate (not just the first) so the demand set captures
 /// multi-path events; the empty vec means the event contributes no demand.
 fn infer_demand_members(payload: &serde_json::Value) -> Vec<String> {
@@ -146,7 +147,7 @@ fn infer_demand_members(payload: &serde_json::Value) -> Vec<String> {
             }
         }
     }
-    if let Some(arr) = payload.get("changedFiles").and_then(|v| v.as_array()) {
+    if let Some(arr) = payload.get("changed_files").and_then(|v| v.as_array()) {
         for cf in arr {
             if let Some(s) = cf.get("path").and_then(|v| v.as_str()) {
                 out.push(s.to_string());
@@ -158,12 +159,13 @@ fn infer_demand_members(payload: &serde_json::Value) -> Vec<String> {
 
 /// Which inferred members are "DOM-shaped" (state-ids) vs "FS-shaped"
 /// (paths). DOM demand routes to the `Dom` sub-space; path demand routes to
-/// `FsPath`/`FsContent`. A member containing a path separator or a dot-glob
-/// extension is treated as a path; otherwise it is a state-id. This split
+/// `FsPath`/`FsContent`. A member containing a path separator or a dot
+/// (`Cargo.lock` in the repo root) is treated as a path; otherwise it is a
+/// state-id. No state-id holds a dot. This split
 /// keeps `git_commit` payloads (state-ids) out of the FS demand set and
 /// vice-versa, so `demand − covered` is computed against the right scope.
 fn is_path_shaped(member: &str) -> bool {
-    member.contains('/') || member.contains('\\') || member.contains(".uibridge")
+    member.contains(['/', '\\', '.'])
 }
 
 /// `true` when `member` is covered by `scope_member`. Scope members are
@@ -476,7 +478,7 @@ mod tests {
             "stateId": "ignored-because-specId-wins-first",
             "path": "src/foo.ts",
             "files": ["a.ts", "b.ts"],
-            "changedFiles": [{ "path": "c.ts" }]
+            "changed_files": [{ "path": "c.ts" }]
         });
         let m = infer_demand_members(&p);
         assert!(m.contains(&"login-page".to_string()));
@@ -495,6 +497,7 @@ mod tests {
         assert!(is_path_shaped("src/foo.ts"));
         assert!(is_path_shaped("a\\b.rs"));
         assert!(is_path_shaped("login.uibridge.json"));
+        assert!(is_path_shaped("Cargo.lock"));
         assert!(!is_path_shaped("login-page"));
         assert!(!is_path_shaped("state_42"));
     }
