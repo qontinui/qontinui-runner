@@ -49,7 +49,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, MSG,
 };
 
 use super::super::events::A11yEvent;
@@ -60,7 +60,7 @@ use super::super::traits::{
     ConnectionTarget, InteractionParams, InteractionResult, PlatformAdapter,
 };
 use super::dll_calls::{run_alone, run_walk, DllLock, Stopped, Walk, WalkLimits};
-use super::java_refs::{JavaRefs, ROOT_ID};
+use super::java_refs::JavaRefs;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 // ---------------------------------------------------------------------------
@@ -651,6 +651,7 @@ pub struct JabAdapter {
 /// in the background once it is dropped.
 struct JabConnection {
     dll: Arc<JabDll>,
+    window: JavaWindow,
     refs: Mutex<JavaRefs<JabHandle>>,
     next_ref: AtomicU64,
 }
@@ -667,19 +668,47 @@ impl JabAdapter {
     }
 }
 
-/// Release `handles` without waiting for it. An application that does not
-/// answer keeps the rest; they end with its JVM.
-fn release_in_background(dll: Arc<JabDll>, handles: Vec<JabHandle>) {
+/// The top-level window of a connection, as a number so that any thread may
+/// hold it.
+#[derive(Clone, Copy)]
+struct JavaWindow(isize);
+
+impl JavaWindow {
+    /// Whether Windows considers the application hung. `false` for a window
+    /// that is gone.
+    fn is_hung(self) -> bool {
+        unsafe { IsHungAppWindow(HWND(self.0 as *mut c_void)) }.as_bool()
+    }
+}
+
+fn stopped_error(stopped: Stopped) -> anyhow::Error {
+    anyhow!("Reading the Java window was stopped: {stopped}")
+}
+
+/// Release `handles` of `window` without waiting for it. The rest is left, and
+/// ends with its JVM, when the application hangs or answers slowly, or when the
+/// calls took as long as [`WALK_LIMITS`] allows.
+fn release_in_background(dll: Arc<JabDll>, window: JavaWindow, handles: Vec<JabHandle>) {
     if handles.is_empty() {
         return;
     }
     let release = move || {
         let walk = Walk::unattended(&JAB_CALLS, WALK_LIMITS);
         for handle in handles {
-            let released = walk.call(|| {
-                unsafe { (dll.release_java_object)(handle.vm_id, handle.ac) };
-                Some(())
+            // A release may wait for the application without a time limit, and
+            // would keep the DLL from every other connection meanwhile. Asked
+            // during the turn, because waiting for it can take a while.
+            let mut hung = false;
+            let released = walk.call_unanswered(|| {
+                hung = window.is_hung();
+                if !hung {
+                    unsafe { (dll.release_java_object)(handle.vm_id, handle.ac) };
+                }
             });
+            if hung {
+                debug!("Some Java references were not released: the application hangs");
+                return;
+            }
             if let Err(stopped) = released {
                 debug!("Some Java references were not released: {stopped}");
                 return;
@@ -739,6 +768,7 @@ impl JabConnection {
         debug!(hwnd = ?hwnd.0, vm_id, "JAB adapter connected");
         Ok(Self {
             dll,
+            window: JavaWindow(hwnd.0 as isize),
             refs: Mutex::new(JavaRefs::new(JabHandle { vm_id, ac })),
             next_ref: AtomicU64::new(1),
         })
@@ -760,16 +790,16 @@ impl JabConnection {
         // not take those of a later one.
         let old = walk
             .call(|| Some(lock(&self.refs).take_elements()))
-            .context("Reading the Java window was stopped")?
+            .map_err(stopped_error)?
             .unwrap_or_default();
-        release_in_background(self.dll.clone(), old);
+        release_in_background(self.dll.clone(), self.window, old);
         self.next_ref.store(1, Ordering::Relaxed);
 
         let root = lock(&self.refs)
             .root()
             .context("No JAB root context — not connected")?;
         self.build_node(walk, root, 0, max_depth, include_hidden)
-            .context("Reading the Java window was stopped")?
+            .map_err(stopped_error)?
             .context("JAB root produced no tree (hidden or inaccessible?)")
     }
 
@@ -787,7 +817,7 @@ impl JabConnection {
     ) -> Result<Option<UnifiedNode>, Stopped> {
         let dll = &self.dll;
         let handle_id = if depth == 0 {
-            ROOT_ID
+            lock(&self.refs).root_id()
         } else {
             lock(&self.refs).add_element(handle)
         };
@@ -1002,7 +1032,7 @@ impl JabConnection {
 impl Drop for JabConnection {
     fn drop(&mut self) {
         let all = lock(&self.refs).take_all();
-        release_in_background(self.dll.clone(), all);
+        release_in_background(self.dll.clone(), self.window, all);
     }
 }
 

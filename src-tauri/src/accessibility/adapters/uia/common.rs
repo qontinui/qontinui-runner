@@ -21,7 +21,6 @@
 //! class ID. That keeps the per-backend surface narrow and the call shapes
 //! consistent across UIA3 / UIA2.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -37,6 +36,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_PATTERN_ID,
 };
 
+use crate::accessibility::adapters::next_handle;
 use crate::accessibility::events::A11yEvent;
 use crate::accessibility::model::{
     InteractionPattern, NodeSource, UnifiedBounds, UnifiedNode, UnifiedRole, UnifiedState,
@@ -125,12 +125,11 @@ pub(super) fn bool_from_win(b: BOOL) -> bool {
 
 /// `u64` handle ↔ `IUIAutomationElement` reverse-lookup table.
 ///
-/// Handles are allocated monotonically and stored in a `DashMap` keyed by
+/// Handles come from [`next_handle`] and are stored in a `DashMap` keyed by
 /// `u64`. Every [`UnifiedNode`] built via [`build_node`] carries a
 /// `platform_handle` from this table so later `interact`/`supported_patterns`
 /// calls can reconstruct the COM pointer without walking the tree again.
 pub(super) struct UiaHandleTable {
-    counter: AtomicU64,
     handles: Arc<DashMap<u64, IUIAutomationElement>>,
 }
 
@@ -148,19 +147,12 @@ impl UiaHandleTable {
         // `shared_map`.
         #[allow(clippy::arc_with_non_send_sync)]
         let handles = Arc::new(DashMap::new());
-        Self {
-            counter: AtomicU64::new(1),
-            handles,
-        }
-    }
-
-    fn next_handle(&self) -> u64 {
-        self.counter.fetch_add(1, Ordering::Relaxed)
+        Self { handles }
     }
 
     /// Insert an element and return the new handle.
     pub(super) fn store(&self, element: &IUIAutomationElement) -> u64 {
-        let handle = self.next_handle();
+        let handle = next_handle();
         self.handles.insert(handle, element.clone());
         handle
     }
@@ -170,20 +162,9 @@ impl UiaHandleTable {
         self.handles.get(&handle).map(|e| e.value().clone())
     }
 
-    /// Snapshot the current counter (for transferring across re-connections).
-    pub(super) fn counter_snapshot(&self) -> u64 {
-        self.counter.load(Ordering::Relaxed)
-    }
-
-    /// Install a previously-snapshotted counter value.
-    pub(super) fn set_counter(&self, value: u64) {
-        self.counter.store(value, Ordering::Relaxed);
-    }
-
-    /// Forget every stored element and reset the counter.
+    /// Forget every stored element.
     pub(super) fn clear(&self) {
         self.handles.clear();
-        self.counter.store(1, Ordering::Relaxed);
     }
 
     /// Clone the inner `Arc<DashMap>` so a rebuilt state can reuse it.
@@ -192,14 +173,8 @@ impl UiaHandleTable {
     }
 
     /// Adopt an existing `Arc<DashMap>` (used when rebuilding after `connect`).
-    pub(super) fn from_existing(
-        handles: Arc<DashMap<u64, IUIAutomationElement>>,
-        counter: u64,
-    ) -> Self {
-        Self {
-            counter: AtomicU64::new(counter),
-            handles,
-        }
+    pub(super) fn from_existing(handles: Arc<DashMap<u64, IUIAutomationElement>>) -> Self {
+        Self { handles }
     }
 }
 
@@ -684,22 +659,19 @@ unsafe impl Sync for UiaState {}
 
 impl UiaState {
     /// Rebuild the state with a root element set, preserving the existing
-    /// handle table and counter.
+    /// handle table.
     pub(super) fn with_root(state: &Arc<UiaState>, root: IUIAutomationElement) -> Arc<UiaState> {
         #[allow(clippy::arc_with_non_send_sync)] // UiaState has unsafe Send+Sync impls
         Arc::new(UiaState {
             automation: state.automation.clone(),
             walker: state.walker.clone(),
             root_element: Some(root),
-            handles: UiaHandleTable::from_existing(
-                state.handles.shared_map(),
-                state.handles.counter_snapshot(),
-            ),
+            handles: UiaHandleTable::from_existing(state.handles.shared_map()),
         })
     }
 
-    /// Capture the tree starting from the stored root element. Clears and
-    /// reseeds the handle table on every call so stale handles from an earlier
+    /// Capture the tree starting from the stored root element. Clears the
+    /// handle table on every call so stale handles from an earlier
     /// capture cannot be re-used.
     pub(super) fn capture_tree(
         &self,
