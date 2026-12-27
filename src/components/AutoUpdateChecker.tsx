@@ -4,7 +4,9 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import {
   isUpdateUnverified,
   openUpdateUnverifiedHelp,
+  rememberRefusedUpdate,
   UPDATE_UNVERIFIED_MESSAGE,
+  wasUpdateRefused,
 } from "@/lib/updateVerification";
 import { isUpdateEgressOff } from "./settings/egressPrivacyHelpers";
 
@@ -13,11 +15,12 @@ import { isUpdateEgressOff } from "./settings/egressPrivacyHelpers";
  *
  * On startup this asks the backend whether a newer release is announced
  * (`check_for_updates` in `system_ops.rs`). If one is, it prompts the user once
- * and, on consent, runs `install_update`: it downloads the update, verifies its
- * signature and the version that signature names against the `pubkey` embedded
- * in `tauri.conf.json`, installs it, and the app restarts into the new version.
- * If the update could not be verified, nothing is installed and a second prompt
- * says so, with a link.
+ * and, on consent, runs `install_update`: it downloads the update, checks its
+ * signature against the `pubkey` embedded in `tauri.conf.json` and the version
+ * that signature names against the announced one, installs it, and the app
+ * restarts into the new version. If the update could not be verified, nothing is
+ * installed, a second prompt says so with a link, and later launches do not
+ * offer that version again (Settings → Updates still does).
  *
  * Renders nothing. Intentionally fail-open: the backend commands are release-only
  * (`#[cfg(not(debug_assertions))]`), so in dev the invoke rejects and is
@@ -42,6 +45,8 @@ export function AutoUpdateChecker(): null {
           if (isUpdateEgressOff(result.data)) return;
           if (cancelled || !result.success || !result.data?.available) return;
 
+          if (wasUpdateRefused(result.data.version)) return;
+
           const version = result.data.version
             ? `Qontinui Runner v${result.data.version}`
             : "A new version of Qontinui Runner";
@@ -58,8 +63,10 @@ export function AutoUpdateChecker(): null {
 
           // Downloads, installs, and relaunches into the new version.
           const installed = (await invoke("install_update")) as { data?: unknown } | undefined;
+          if (!isUpdateUnverified(installed?.data)) return;
+          rememberRefusedUpdate(result.data.version);
+          if (cancelled) return;
           // The user agreed to this install, so a refusal is told, not swallowed.
-          if (cancelled || !isUpdateUnverified(installed?.data)) return;
           const learnMore = await ask(`${UPDATE_UNVERIFIED_MESSAGE}.`, {
             title: "Update not installed",
             kind: "warning",

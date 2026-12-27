@@ -23,7 +23,7 @@ import { UpdateSettings } from "./UpdateSettings";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const HELP_URL = "https://qontinui.io/download#could-not-be-verified";
+const HELP_URL = "https://qontinui.io/runner/download#could-not-be-verified";
 const MESSAGE = "This update could not be verified and was not installed";
 const AVAILABLE = { success: true, data: { available: true, version: "9.9.9" } };
 /** `install_failure` in `system_ops.rs`. */
@@ -36,17 +36,20 @@ const UNVERIFIED = {
 let host: HTMLDivElement;
 let root: Root;
 let install: () => Promise<unknown>;
+let available: typeof AVAILABLE;
 
 beforeEach(() => {
   vi.useFakeTimers();
   invoke.mockReset().mockImplementation((cmd: string) => {
-    if (cmd === "check_for_updates") return Promise.resolve(AVAILABLE);
+    if (cmd === "check_for_updates") return Promise.resolve(available);
     if (cmd === "install_update") return install();
     return Promise.reject(new Error(`unexpected command ${cmd}`));
   });
   ask.mockReset();
   openUrl.mockReset().mockResolvedValue(undefined);
   install = () => Promise.resolve(UNVERIFIED);
+  available = AVAILABLE;
+  localStorage.clear();
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -56,6 +59,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 function button(text: string): HTMLButtonElement | undefined {
@@ -126,5 +130,60 @@ describe("AutoUpdateChecker", () => {
     ask.mockResolvedValue(true);
     await launch();
     expect(ask).toHaveBeenCalledTimes(1);
+  });
+
+  /** Close the app and start it again. */
+  async function relaunch() {
+    act(() => root.unmount());
+    root = createRoot(host);
+    ask.mockClear();
+    invoke.mockClear();
+    await launch();
+  }
+
+  it("does not offer a refused version again at the next launch", async () => {
+    ask.mockResolvedValue(true);
+    await launch();
+    await relaunch();
+    expect(invoke).toHaveBeenCalledWith("check_for_updates");
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("offers a different version after a refusal", async () => {
+    ask.mockResolvedValue(true);
+    await launch();
+    available = { success: true, data: { available: true, version: "9.9.10" } };
+    await relaunch();
+    expect(ask.mock.calls[0]?.[0]).toContain("9.9.10");
+  });
+
+  it("offers a version again when its install failed for another reason", async () => {
+    install = () => Promise.reject("Failed to install update: disk full");
+    ask.mockResolvedValue(true);
+    await launch();
+    await relaunch();
+    expect(ask.mock.calls[0]?.[0]).toContain("9.9.9");
+  });
+
+  it("does not offer at launch a version the settings page was refused, which stays installable there", async () => {
+    await act(async () => root.render(<UpdateSettings onLog={vi.fn()} />));
+    await click("Download and Install Update");
+    await relaunch();
+    expect(ask).not.toHaveBeenCalled();
+    await act(async () => root.render(<UpdateSettings onLog={vi.fn()} />));
+    expect(button("Download and Install Update")).toBeDefined();
+  });
+
+  it("still prompts and explains when storage is unavailable", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    ask.mockResolvedValue(true);
+    await launch();
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(openUrl).toHaveBeenCalledWith(HELP_URL);
   });
 });

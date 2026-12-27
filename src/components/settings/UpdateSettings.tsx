@@ -8,6 +8,7 @@ import { describeThrown } from "@/lib/utils";
 import {
   isUpdateUnverified,
   openUpdateUnverifiedHelp,
+  rememberRefusedUpdate,
   UPDATE_UNVERIFIED_MESSAGE,
 } from "@/lib/updateVerification";
 import { isUpdateEgressOff, UPDATE_EGRESS_OFF_MESSAGE } from "./egressPrivacyHelpers";
@@ -88,6 +89,7 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
         onLog("info", UPDATE_EGRESS_OFF_MESSAGE);
         setStatus("idle");
       } else if (isUpdateUnverified(result.data)) {
+        rememberRefusedUpdate(updateInfo.version);
         setError(UPDATE_UNVERIFIED_MESSAGE);
         setUnverified(true);
         setStatus("error");

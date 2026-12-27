@@ -37,8 +37,8 @@ qontinui-runner = { path = "../../src-tauri" }
 qontinui-types = { path = "../../../qontinui-schemas/rust" }
 # `updater_version_binding` drives the real updater plugin on Tauri's mock
 # runtime. The versions follow `src-tauri/Cargo.toml`; `test` is the mock
-# runtime, and it is only ever enabled here, never by a build of the runner
-# itself.
+# runtime; it is enabled only by a build that selects this package, never by the
+# release build.
 tauri = { version = "2.12.5", features = ["test"] }
 tauri-plugin-updater = "2.14.1"
 base64 = "0.22"

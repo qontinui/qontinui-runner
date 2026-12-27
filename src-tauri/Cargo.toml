@@ -518,6 +518,10 @@ ctor = "1"
 # coord uses. Already in Cargo.lock via tauri-build/codegen/utils, so this edge
 # adds no crate to the graph.
 json-patch = "3.0"
+# The signature errors `tauri-plugin-updater` returns
+# (`commands::execution::system_ops` install_failure tests). Already in
+# Cargo.lock through that plugin, so this edge adds no crate to the graph.
+minisign-verify = "0.3"
 # TLS trust census (`outbound_net::tls_trust` tests): mint a throwaway root and
 # leaf, and serve them over native-tls. All three are already in Cargo.lock
 # transitively (rcgen via adb_client, the TLS pair via tokio-tungstenite), so

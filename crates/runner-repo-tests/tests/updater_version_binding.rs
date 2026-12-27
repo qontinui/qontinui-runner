@@ -42,7 +42,7 @@ const TEST_PUBLIC_KEY: &str = concat!(
     "RWScd2v16mdEA/xKcP5qSRx/9u2UCL5WJoCT6Jp3fbrqvNCIytkfexmO\n",
 );
 
-/// Signed without a version, as every release up to v1.0.13 is.
+/// Signed without a version, as every signed release up to v1.0.13 is.
 const LEGACY_SIGNATURE: &str = concat!(
     "untrusted comment: signature from tauri secret key\n",
     "RUScd2v16mdEA9YqhJ6FwR/dXp2CIivNBPl0VNmFraKNuovxLWtwhg8yDn/T9F4PNNotPp2s7cjC8YqiTvg10iFnOpKxcQ2Iewg=\n",
@@ -175,6 +175,19 @@ async fn a_signature_for_another_version_is_refused() {
         }
         Err(other) => panic!("refused for the wrong reason: {other:?}"),
         Ok(_) => panic!("the updater accepted a bundle signed for 1.0.0 as {ANNOUNCED}"),
+    }
+}
+
+/// The trusted comment is itself signed, so writing the announced version into
+/// an old signature does not help.
+#[tokio::test]
+async fn a_version_written_into_an_old_signature_is_refused() {
+    let forged = LEGACY_SIGNATURE.replace("\tfile:b\n", "\tfile:b\tversion:9.9.9\n");
+    assert_ne!(forged, LEGACY_SIGNATURE);
+    match download_release(&forged).await {
+        Err(Error::Minisign(_)) => {}
+        Err(other) => panic!("refused for the wrong reason: {other:?}"),
+        Ok(_) => panic!("the updater accepted a signature with an edited version"),
     }
 }
 

@@ -174,16 +174,17 @@ async fn check_for_updates_inner(
 /// # Returns
 /// * `Ok(CommandResponse)` - Success message (note: app will restart on success),
 ///   or `success: false` with `status: "unverified"` when the update's signature
-///   does not match its announced version and nothing was installed
+///   is invalid or does not name its announced version and nothing was installed
 /// * `Err(String)` - Error if update installation fails
 #[tauri::command]
 pub async fn install_update(app_handle: AppHandle) -> Result<CommandResponse, String> {
     run_update_op(UpdateOp::Install, || install_update_inner(app_handle)).await
 }
 
-/// Why the updater refused a downloaded update whose signature does not bind it
-/// to the version the update endpoint announced (`requireSignedVersion` in
-/// `tauri.conf.json`), or `None` for any other failure.
+/// Why the updater refused a downloaded update: its signature is not valid for
+/// the shipped key, or it does not name the version the update endpoint
+/// announced (`requireSignedVersion` in `tauri.conf.json`). `None` for any
+/// other failure.
 ///
 /// Only `install_update` can meet these: the plugin verifies after the
 /// download, and `check_for_updates` downloads nothing.
@@ -192,6 +193,10 @@ fn unverified_update_reason(error: &tauri_plugin_updater::Error) -> Option<&'sta
     match error {
         Error::SignedVersionMismatch { .. } => Some("signed_version_mismatch"),
         Error::MissingSignedVersion => Some("missing_signed_version"),
+        // `Base64` and `SignatureUtf8`: a signature that does not even decode.
+        Error::Minisign(_) | Error::Base64(_) | Error::SignatureUtf8(_) => {
+            Some("invalid_signature")
+        }
         _ => None,
     }
 }
@@ -418,7 +423,7 @@ mod install_failure_tests {
     use tauri_plugin_updater::Error;
 
     #[test]
-    fn a_signature_that_does_not_bind_the_version_is_a_typed_refusal() {
+    fn a_refused_signature_is_a_typed_refusal() {
         for (error, reason) in [
             (
                 Error::SignedVersionMismatch {
@@ -428,6 +433,18 @@ mod install_failure_tests {
                 "signed_version_mismatch",
             ),
             (Error::MissingSignedVersion, "missing_signed_version"),
+            (
+                Error::Minisign(minisign_verify::Error::InvalidSignature),
+                "invalid_signature",
+            ),
+            (
+                Error::Minisign(minisign_verify::Error::UnexpectedKeyId),
+                "invalid_signature",
+            ),
+            (
+                Error::SignatureUtf8("not a signature".to_string()),
+                "invalid_signature",
+            ),
         ] {
             let resp = install_failure(&error).expect("a refusal is typed, not an error string");
             assert!(!resp.success);
