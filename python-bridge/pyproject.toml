@@ -63,7 +63,7 @@ pydantic = "^2"  # embedding_server.py imports BaseModel directly; don't rely on
 #   ImportError: DLL load failed while importing cv2:
 #     Invalid access to memory location.
 #
-# `supervision` (a transitive dep via qontinui) declares `opencv-python`,
+# qontinui and `supervision` (a transitive dep) both declare `opencv-python`,
 # which will clobber the headless install unless pinned here. If you ever
 # see the above error, run:
 #   poetry run pip uninstall -y opencv-python
@@ -82,7 +82,7 @@ flake8 = "^7.3"
 pre-commit = "^4.4"
 types-requests = "^2.31"
 
-# Transitive security floors: the same nine entries and floors as the optional
+# Transitive security floors: the same eleven entries and floors as the optional
 # `security-floors` group in qontinui/pyproject.toml; keep them in step with it.
 # (The virtualenv comment states the exact bound: 21.10.0 is the first release
 # that allows filelock 4, per PyPI metadata.)
@@ -101,9 +101,13 @@ optional = true
 [tool.poetry.group.security-floors.dependencies]
 anyio = ">=4.14.2"
 certifi = ">=2026.10.18"
-filelock = ">=4.2.1"
+filelock = ">=4.3.0"
 fsspec = ">=2026.6.0"
 h2 = ">=4.4.1"
+# httpx2 / httpcore2 (huggingface-hub 2.x pulls them in): GHSA-8xx6-hgc6-gc2m,
+# GHSA-7mj9-2mp8-4m2p, GHSA-h4x7-gw46-3wm6 and GHSA-pf96-p4fj-6566.
+httpcore2 = ">=2.18.1"
+httpx2 = ">=2.18.1"
 multidict = ">=6.9.1"
 ujson = ">=5.13.0"
 urllib3 = ">=2.8.0"

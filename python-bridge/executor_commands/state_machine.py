@@ -284,8 +284,6 @@ class StateMachineCommands(ExecutorHost):
             return {"success": False, "error": "config is required"}
 
         try:
-            from qontinui.state_machine.ui_bridge_runtime import UIBridgeRuntime
-
             from element_resolver import ElementResolver
             from ui_bridge_http_client import (
                 ResolvingUIBridgeClient,
@@ -299,9 +297,7 @@ class StateMachineCommands(ExecutorHost):
             resolver = ElementResolver(persistence)
             client = ResolvingUIBridgeClient(inner_client, resolver)
 
-            # Normalize CRUD API format to from_dict format if needed
-            normalized = self._normalize_sm_config(config_data)
-            runtime = UIBridgeRuntime.from_dict(normalized, client)
+            runtime = build_sm_runtime(config_data, client)
             self._ui_bridge_runtime = runtime
             self._element_resolver = resolver
 
@@ -531,3 +527,43 @@ class StateMachineCommands(ExecutorHost):
             "State machine cleared" if was_loaded else "No state machine was loaded",
         )
         return {"success": True, "was_loaded": was_loaded}
+
+
+# The delay the transition editor shows for a wait step, and leaves out of the
+# saved action until the user edits it.
+DEFAULT_WAIT_MS = 1000
+
+
+def _with_wait_default(action: Any) -> Any:
+    """``action``, with the editor's displayed delay when a wait step has none."""
+    if isinstance(action, dict) and action.get("type") == "wait":
+        if action.get("delay_ms") is None:
+            return {**action, "delay_ms": DEFAULT_WAIT_MS}
+    return action
+
+
+def build_sm_runtime(config_data: dict[str, Any], client: Any) -> Any:
+    """Build a UIBridgeRuntime from a config in the API's or the export's format.
+
+    ``from_dict`` refuses a whole machine when one action cannot run. The bridge
+    is given such machines: the editor saves unfinished steps, and the runner's
+    spec compiler writes ``{action, target}`` with an element query as target.
+    So transitions are registered after the load, which does not check actions:
+    the machine loads and answers queries, and only running that action fails.
+    """
+    from qontinui.state_machine.ui_bridge_runtime import (
+        UIBridgeRuntime,
+        UIBridgeTransition,
+    )
+
+    normalized = StateMachineCommands._normalize_sm_config(config_data)
+    transitions = normalized.pop("transitions") or {}
+    runtime = UIBridgeRuntime.from_dict(normalized, client)
+    for transition_id, stored in transitions.items():
+        try:
+            transition = UIBridgeTransition(**stored)
+        except TypeError as e:
+            raise ValueError(f"transition {transition_id!r} cannot be read: {e}") from e
+        transition.actions = [_with_wait_default(a) for a in transition.actions or []]
+        runtime.register_transition(transition)
+    return runtime
