@@ -7,9 +7,12 @@ use super::types::{
     default_browser, default_timeout_seconds, default_version, DisplayMode, SyncStatus, TESTS_FILE,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
-use tracing::{error, info};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 // ============================================================================
@@ -220,37 +223,93 @@ pub fn get_results_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Load the script library from disk
-pub fn load_script_library() -> PlaywrightLibrary {
-    match get_scripts_path() {
-        Ok(path) => {
-            if path.exists() {
-                match fs::read_to_string(&path) {
-                    Ok(contents) => match serde_json::from_str(&contents) {
-                        Ok(library) => {
-                            info!("Loaded playwright script library from {:?}", path);
-                            library
-                        }
-                        Err(e) => {
-                            error!("Failed to parse playwright scripts file: {}", e);
-                            PlaywrightLibrary::default()
-                        }
-                    },
-                    Err(e) => {
-                        error!("Failed to read playwright scripts file: {}", e);
-                        PlaywrightLibrary::default()
-                    }
-                }
-            } else {
-                info!("No playwright scripts file found, using empty library");
-                PlaywrightLibrary::default()
+/// How long the results of a run are kept after they last changed. A run's
+/// report names its videos and its trace by path, so they stay for as long as
+/// someone may still look.
+const RESULTS_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The results folder for a new run, not created yet. Deletes those of old runs.
+pub(super) fn new_run_results_dir() -> Result<PathBuf, String> {
+    Ok(new_run_results_dir_in(
+        &get_results_dir()?,
+        &get_scripts_path()?,
+    ))
+}
+
+fn new_run_results_dir_in(results: &Path, scripts_path: &Path) -> PathBuf {
+    // Without the library nobody knows which folders its scripts still name.
+    match read_script_library(scripts_path) {
+        Ok(library) => delete_old_run_results(results, &library, SystemTime::now()),
+        Err(e) => warn!("Old playwright results are kept: {e}"),
+    }
+    results.join(Uuid::new_v4().to_string())
+}
+
+/// Keeps the last results of every script in `library`, whatever their age. Only
+/// folders with a run's name go: anything else in here is not a run's. A folder
+/// that cannot be read or deleted stays, and does not stop the new run.
+fn delete_old_run_results(results: &Path, library: &PlaywrightLibrary, now: SystemTime) {
+    let last_results: HashSet<&OsStr> = library
+        .scripts
+        .iter()
+        .filter_map(|script| script.last_result.as_ref()?.report_path.as_deref())
+        .filter_map(|path| Path::new(path).file_name())
+        .collect();
+    let entries = match fs::read_dir(results) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!("Could not look for old playwright results in {results:?}: {e}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_run = name
+            .to_str()
+            .is_some_and(|name| Uuid::parse_str(name).is_ok());
+        // Neither call follows a link.
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let is_old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| {
+                now.duration_since(at)
+                    .is_ok_and(|age| age > RESULTS_KEPT_FOR)
+            });
+        if is_run && is_dir && is_old && !last_results.contains(name.as_os_str()) {
+            if let Err(e) = fs::remove_dir_all(entry.path()) {
+                warn!(
+                    "Could not delete old playwright results {:?}: {e}",
+                    entry.path()
+                );
             }
         }
-        Err(e) => {
-            error!("Failed to get playwright scripts path: {}", e);
-            PlaywrightLibrary::default()
-        }
     }
+}
+
+/// Load the script library from disk. An empty one if it cannot be read.
+pub fn load_script_library() -> PlaywrightLibrary {
+    get_scripts_path()
+        .map_err(|e| format!("Failed to get playwright scripts path: {}", e))
+        .and_then(|path| read_script_library(&path))
+        .unwrap_or_else(|e| {
+            error!("{e}");
+            PlaywrightLibrary::default()
+        })
+}
+
+/// Read the script library at `path`. An empty one if there is no file yet.
+fn read_script_library(path: &Path) -> Result<PlaywrightLibrary, String> {
+    if !path.exists() {
+        info!("No playwright scripts file found, using empty library");
+        return Ok(PlaywrightLibrary::default());
+    }
+    let contents = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read playwright scripts file: {}", e))?;
+    let library = serde_json::from_str(&contents)
+        .map_err(|e| format!("Failed to parse playwright scripts file: {}", e))?;
+    info!("Loaded playwright script library from {:?}", path);
+    Ok(library)
 }
 
 /// Save the script library to disk
@@ -558,5 +617,84 @@ mod tests {
         let library = PlaywrightLibrary::default();
         assert!(library.scripts.is_empty());
         assert_eq!(library.version, "1.0.0");
+    }
+
+    /// A folder as a run leaves it, last changed `age` ago.
+    fn run_results(results: &Path, age: Duration) -> PathBuf {
+        let dir = results.join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("report.json"), "{}").unwrap();
+        // Set last, because writing the file changes it.
+        let at = SystemTime::now() - age;
+        filetime::set_file_mtime(&dir, filetime::FileTime::from_system_time(at)).unwrap();
+        dir
+    }
+
+    /// A script whose last run left its results in `dir`.
+    fn script_with_results(dir: &Path) -> PlaywrightScript {
+        let mut script = PlaywrightScript::new("Saved".to_string(), String::new());
+        let result = serde_json::json!({
+            "passed": true, "tests_passed": 1, "tests_failed": 0, "duration_ms": 1,
+            "report_path": dir, "executed_at": "2026-01-01T00:00:00Z",
+        });
+        script.last_result = Some(serde_json::from_value(result).unwrap());
+        script
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    #[test]
+    fn only_the_results_of_old_runs_are_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let results = temp.path();
+        let old = run_results(results, RESULTS_KEPT_FOR + DAY);
+        let recent = run_results(results, RESULTS_KEPT_FOR - DAY);
+        let last_of_a_script = run_results(results, RESULTS_KEPT_FOR + DAY);
+        // Old as well, but not the results of a run.
+        let other = results.join("kept-by-hand");
+        fs::rename(run_results(results, RESULTS_KEPT_FOR + DAY), &other).unwrap();
+        let mut library = PlaywrightLibrary::default();
+        library.scripts.push(script_with_results(&last_of_a_script));
+
+        delete_old_run_results(results, &library, SystemTime::now());
+
+        assert!(!old.exists());
+        assert!(recent.join("report.json").is_file());
+        assert!(last_of_a_script.join("report.json").is_file());
+        assert!(other.join("report.json").is_file());
+    }
+
+    #[test]
+    fn old_results_are_kept_while_the_library_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().join(TESTS_FILE);
+        let results = temp.path().join("results");
+        let old = run_results(&results, RESULTS_KEPT_FOR + DAY);
+
+        fs::write(&library, "{ damaged").unwrap();
+        let new = new_run_results_dir_in(&results, &library);
+        assert_eq!(new.parent(), Some(results.as_path()));
+        assert!(!new.exists());
+        assert!(old.is_dir());
+
+        fs::remove_file(&library).unwrap();
+        new_run_results_dir_in(&results, &library);
+        assert!(!old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_results_folder_is_not_deleted() {
+        let results = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("mine"), "").unwrap();
+        let link = results.path().join(Uuid::new_v4().to_string());
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        let later = SystemTime::now() + RESULTS_KEPT_FOR * 2;
+
+        delete_old_run_results(results.path(), &PlaywrightLibrary::default(), later);
+
+        assert!(link.is_symlink());
+        assert!(elsewhere.path().join("mine").is_file());
     }
 }

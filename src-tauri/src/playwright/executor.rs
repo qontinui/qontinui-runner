@@ -8,7 +8,7 @@ use super::parser::{
 };
 use super::results::{PlaywrightResult, StructuredTestOutput, WorkflowStatus};
 use super::script_storage::{
-    get_results_dir, get_script, load_script_library, save_script_library,
+    get_script, load_script_library, new_run_results_dir, save_script_library,
 };
 use super::types::DisplayMode;
 use crate::executor::file_logger::{FileLogger, PlaywrightLogParams};
@@ -212,9 +212,7 @@ pub fn run_script(
     fs::write(&script_file, &content).map_err(|e| format!("Failed to write script file: {}", e))?;
 
     // Prepare output directory for this run
-    let results_dir = get_results_dir()?;
-    let run_id = Uuid::new_v4().to_string();
-    let output_dir = results_dir.join(&run_id);
+    let output_dir = new_run_results_dir()?;
     fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Failed to create output directory: {}", e))?;
 
@@ -532,9 +530,7 @@ pub fn run_script_inline(
         .map_err(|e| format!("Failed to write script file: {}", e))?;
 
     // Prepare output directory for this run
-    let results_dir = get_results_dir()?;
-    let run_id = Uuid::new_v4().to_string();
-    let output_dir = results_dir.join(&run_id);
+    let output_dir = new_run_results_dir()?;
     fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Failed to create output directory: {}", e))?;
 
@@ -740,7 +736,8 @@ pub fn run_flow_script(
     browser: &str,
     time_limit: Duration,
 ) -> Result<FlowScriptRun, String> {
-    let results = get_results_dir()?.join(Uuid::new_v4().to_string());
+    // Playwright creates it.
+    let results = new_run_results_dir()?;
     run_flow_script_in(
         &find_playwright_dir()?,
         &results,
