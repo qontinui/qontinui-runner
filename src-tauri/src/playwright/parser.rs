@@ -22,6 +22,63 @@ use super::results::TestSpec;
 use std::fs;
 use std::path::PathBuf;
 
+/// Every suite of a report: the given ones and those that `test.describe`
+/// nests in them.
+fn with_nested_suites(suites: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    suites
+        .iter()
+        .flat_map(|suite| {
+            let nested = suite.get("suites").and_then(|s| s.as_array());
+            std::iter::once(suite).chain(with_nested_suites(nested.map_or(&[][..], Vec::as_slice)))
+        })
+        .collect()
+}
+
+/// The text of an error in a report, with the cause that it names. A thrown
+/// value that is not an `Error` has no message.
+fn error_text(error: &serde_json::Value) -> Option<String> {
+    let text = error.get("message").or_else(|| error.get("value"))?;
+    let text = crate::terminal::strip_ansi(text.as_str()?);
+    Some(match error.get("cause").and_then(error_text) {
+        Some(cause) => format!("{text}\n[cause]: {cause}"),
+        None => text,
+    })
+}
+
+/// Why a test failed, from its first attempt that did. Before that it can have
+/// been skipped, because another test had failed.
+fn test_error(test: &serde_json::Value) -> Option<String> {
+    let attempts = test.get("results")?.as_array()?;
+    attempts.iter().find_map(attempt_error).or_else(|| {
+        // Such as a test that passed although `test.fail()` said it would not.
+        let expected = test.get("expectedStatus")?.as_str()?;
+        let status = attempts.last()?.get("status")?.as_str()?;
+        (test.get("status")? == "unexpected")
+            .then(|| format!("Expected the test to be {expected:?}, but it is {status:?}"))
+    })
+}
+
+/// Why one attempt at a test failed.
+fn attempt_error(attempt: &serde_json::Value) -> Option<String> {
+    let error = attempt.get("error").and_then(error_text)?;
+    if attempt
+        .get("status")
+        .is_none_or(|status| status != "timedOut")
+    {
+        return Some(error);
+    }
+    // The error of a timeout names only the limit. The ones after it say what
+    // the test was waiting for.
+    let more = attempt.get("errors").and_then(|e| e.as_array());
+    let more = more.into_iter().flatten().skip(1).filter_map(error_text);
+    Some(
+        std::iter::once(error)
+            .chain(more)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// Parse Playwright JSON reporter output
 ///
 /// Returns (tests_passed, tests_failed, tests_skipped, specs, error_message)
@@ -46,7 +103,7 @@ pub fn parse_playwright_json(output: &str) -> (u32, u32, u32, Vec<TestSpec>, Opt
 
             // Parse suites/specs from Playwright JSON format
             if let Some(suites) = json.get("suites").and_then(|s| s.as_array()) {
-                for suite in suites {
+                for suite in with_nested_suites(suites) {
                     if let Some(suite_specs) = suite.get("specs").and_then(|s| s.as_array()) {
                         for spec in suite_specs {
                             let title = spec
@@ -77,17 +134,11 @@ pub fn parse_playwright_json(output: &str) -> (u32, u32, u32, Vec<TestSpec>, Opt
                                         .and_then(|d| d.as_u64())
                                         .unwrap_or(0);
 
-                                    let test_error = test
-                                        .get("results")
-                                        .and_then(|r| r.as_array())
-                                        .and_then(|r| r.first())
-                                        .and_then(|r| r.get("error"))
-                                        .and_then(|e| e.get("message"))
-                                        .and_then(|m| m.as_str())
-                                        .map(crate::terminal::strip_ansi);
+                                    let test_error = test_error(test);
 
                                     match status.as_str() {
-                                        "passed" | "expected" => passed += 1,
+                                        // Flaky: it failed, but not when it was tried again.
+                                        "passed" | "expected" | "flaky" => passed += 1,
                                         "failed" | "unexpected" => {
                                             failed += 1;
                                             if error_msg.is_none() {
@@ -113,7 +164,14 @@ pub fn parse_playwright_json(output: &str) -> (u32, u32, u32, Vec<TestSpec>, Opt
                 }
             }
 
-            return (passed, failed, skipped, specs, error_msg);
+            // A run that failed outside its tests says why here: a script that
+            // does not compile, no test found, the time limit of the whole run.
+            let run_error = json
+                .get("errors")
+                .and_then(|e| e.get(0))
+                .and_then(error_text);
+
+            return (passed, failed, skipped, specs, error_msg.or(run_error));
         }
     }
 
@@ -255,6 +313,66 @@ mod tests {
         assert_eq!(failed, 1);
         assert_eq!(error.as_deref(), Some("Error: boom"));
         assert_eq!(specs[0].error.as_deref(), Some("Error: boom"));
+    }
+
+    #[test]
+    fn test_parse_playwright_json_reads_tests_inside_describe() {
+        let output = r#"{"suites":[{"specs":[],"suites":[{"specs":[],"suites":[{"specs":[
+            {"title":"t","file":"a.spec.ts","tests":[{"status":"unexpected","results":[{"error":{"message":"boom"}}]}]}
+        ]}]}]}]}"#;
+        let (_passed, failed, _skipped, specs, error) = parse_playwright_json(output);
+        assert_eq!(failed, 1);
+        assert_eq!(specs[0].title, "t");
+        assert_eq!(error.as_deref(), Some("boom"));
+    }
+
+    /// One test that has the given fields, as [`parse_playwright_json`] reads it.
+    fn parse_one(test: &str) -> (u32, u32, Option<String>) {
+        let output = format!(r#"{{"suites":[{{"specs":[{{"title":"t","tests":[{test}]}}]}}]}}"#);
+        let (passed, failed, _skipped, _specs, error) = parse_playwright_json(&output);
+        (passed, failed, error)
+    }
+
+    #[test]
+    fn test_parse_playwright_json_says_why_a_test_failed() {
+        let thrown_text = r#"{"status":"unexpected","results":[{"status":"failed","error":{"value":"'no order'"}}]}"#;
+        assert_eq!(parse_one(thrown_text), (0, 1, Some("'no order'".into())));
+
+        let with_cause = r#"{"status":"unexpected","results":[{"status":"failed",
+            "error":{"message":"TypeError: fetch failed","cause":{"message":"Error: bad port"}}}]}"#;
+        let why = "TypeError: fetch failed\n[cause]: Error: bad port";
+        assert_eq!(parse_one(with_cause), (0, 1, Some(why.into())));
+
+        let skipped_at_first = r#"{"status":"unexpected","expectedStatus":"passed","results":[
+            {"status":"skipped","errors":[]},{"status":"failed","error":{"message":"boom"}}]}"#;
+        assert_eq!(parse_one(skipped_at_first), (0, 1, Some("boom".into())));
+
+        let passed_against_test_fail = r#"{"status":"unexpected","expectedStatus":"failed","results":[
+            {"status":"skipped","errors":[]},{"status":"passed","errors":[]}]}"#;
+        let why = r#"Expected the test to be "failed", but it is "passed""#;
+        assert_eq!(
+            parse_one(passed_against_test_fail),
+            (0, 1, Some(why.into()))
+        );
+
+        let timed_out = r#"{"status":"unexpected","results":[{"status":"timedOut","error":{"message":"Test timeout"},
+            "errors":[{"message":"Test timeout"},{"message":"waiting for #buy"}]}]}"#;
+        let why = "Test timeout\nwaiting for #buy";
+        assert_eq!(parse_one(timed_out), (0, 1, Some(why.into())));
+    }
+
+    #[test]
+    fn test_parse_playwright_json_counts_a_flaky_test_as_passed() {
+        let flaky = r#"{"status":"flaky","results":[{"status":"failed","error":{"message":"boom"}},{"status":"passed"}]}"#;
+        assert_eq!(parse_one(flaky), (1, 0, None));
+    }
+
+    #[test]
+    fn test_parse_playwright_json_reports_an_error_of_the_run_itself() {
+        let output = r#"{"suites":[],"errors":[{"message":"Error: No tests found"}]}"#;
+        let (passed, failed, _skipped, _specs, error) = parse_playwright_json(output);
+        assert_eq!((passed, failed), (0, 0));
+        assert_eq!(error.as_deref(), Some("Error: No tests found"));
     }
 
     #[test]

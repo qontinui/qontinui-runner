@@ -125,8 +125,7 @@ pub use manager::{CloseMode, HandoffSummary, PendingCloseMode, TerminalManager, 
 /// - `instance_manager.rs` launches a SECONDARY qontinui-runner, not a CLI
 ///   session. That runner is a legitimate holder of these values (see
 ///   "Consumers that still work" below) and every session IT spawns comes back
-///   through the seams above. Scrubbing here would break `setup_wizard` /
-///   `headless_browser` on secondaries for no gain.
+///   through the seams above. Scrubbing here would gain nothing.
 /// - `commands/ai_settings.rs` (`claude --version` / `gemini --version`
 ///   connection tests) and `fleet.rs::detect_claude_code_now`
 ///   (`claude --version` availability probe) pass no prompt, load no model and
