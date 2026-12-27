@@ -19,8 +19,9 @@ import { isUpdateEgressOff } from "./settings/egressPrivacyHelpers";
  * signature against the `pubkey` embedded in `tauri.conf.json` and the version
  * that signature names against the announced one, installs it, and the app
  * restarts into the new version. If the update could not be verified, nothing is
- * installed, a second prompt says so with a link, and later launches do not
- * offer that version again (Settings → Updates still does).
+ * installed and a second prompt says so with a link. When the release itself is at
+ * fault, later launches do not offer that version again (Settings → Updates
+ * still does).
  *
  * Renders nothing. Intentionally fail-open: the backend commands are release-only
  * (`#[cfg(not(debug_assertions))]`), so in dev the invoke rejects and is
@@ -64,7 +65,7 @@ export function AutoUpdateChecker(): null {
           // Downloads, installs, and relaunches into the new version.
           const installed = (await invoke("install_update")) as { data?: unknown } | undefined;
           if (!isUpdateUnverified(installed?.data)) return;
-          rememberRefusedUpdate(result.data.version);
+          rememberRefusedUpdate(installed?.data);
           if (cancelled) return;
           // The user agreed to this install, so a refusal is told, not swallowed.
           const learnMore = await ask(`${UPDATE_UNVERIFIED_MESSAGE}.`, {

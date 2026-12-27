@@ -30,7 +30,12 @@ const AVAILABLE = { success: true, data: { available: true, version: "9.9.9" } }
 const UNVERIFIED = {
   success: false,
   message: MESSAGE,
-  data: { installed: false, status: "unverified", reason: "missing_signed_version" },
+  data: {
+    installed: false,
+    status: "unverified",
+    reason: "missing_signed_version",
+    version: "9.9.9",
+  },
 };
 
 let host: HTMLDivElement;
@@ -163,6 +168,52 @@ describe("AutoUpdateChecker", () => {
     await launch();
     await relaunch();
     expect(ask.mock.calls[0]?.[0]).toContain("9.9.9");
+  });
+
+  it("offers a version again after an invalid signature, which one bad download can cause", async () => {
+    install = () =>
+      Promise.resolve({
+        ...UNVERIFIED,
+        data: { ...UNVERIFIED.data, reason: "invalid_signature" },
+      });
+    ask.mockResolvedValue(true);
+    await launch();
+    expect(ask).toHaveBeenCalledTimes(2);
+    await relaunch();
+    expect(ask.mock.calls[0]?.[0]).toContain("9.9.9");
+  });
+
+  it("offers a version again when the install answered without a refusal", async () => {
+    install = () =>
+      Promise.resolve({ success: false, data: { installed: false, version: "9.9.9" } });
+    ask.mockResolvedValue(true);
+    await launch();
+    expect(ask).toHaveBeenCalledTimes(1);
+    await relaunch();
+    expect(ask.mock.calls[0]?.[0]).toContain("9.9.9");
+  });
+
+  it("remembers the version that was refused, not the one that was offered", async () => {
+    install = () =>
+      Promise.resolve({ ...UNVERIFIED, data: { ...UNVERIFIED.data, version: "9.9.10" } });
+    ask.mockResolvedValue(true);
+    await launch();
+    available = { success: true, data: { available: true, version: "9.9.10" } };
+    await relaunch();
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("remembers a refusal that arrives after the checker is gone, without a prompt", async () => {
+    let refuse: (answer: unknown) => void = () => {};
+    install = () => new Promise((resolve) => (refuse = resolve));
+    ask.mockResolvedValue(true);
+    await launch();
+    act(() => root.unmount());
+    await act(async () => refuse(UNVERIFIED));
+    expect(ask).toHaveBeenCalledTimes(1);
+    root = createRoot(host);
+    await relaunch();
+    expect(ask).not.toHaveBeenCalled();
   });
 
   it("does not offer at launch a version the settings page was refused, which stays installable there", async () => {

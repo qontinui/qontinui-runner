@@ -38,12 +38,21 @@ export async function openUpdateUnverifiedHelp(): Promise<void> {
 
 const REFUSED_VERSION_KEY = "qontinui-runner-refused-update-version";
 
+/** The refusals that are the release's own fault, so a retry cannot succeed. */
+const RELEASE_FAULTS: unknown[] = ["missing_signed_version", "signed_version_mismatch"];
+
 /**
- * Remember a refused version, so the launch prompt does not offer the same
- * download again. A storage failure only means it is offered again.
+ * Remember the version an `install_update` refusal names, so the launch prompt
+ * does not offer the same download again. An `invalid_signature` is not
+ * remembered: one damaged or intercepted download of a good release causes it
+ * too. A storage failure only means the version is offered again.
  */
-export function rememberRefusedUpdate(version: string | undefined): void {
-  if (version) instanceStorage.setJSON(REFUSED_VERSION_KEY, version);
+export function rememberRefusedUpdate(data: unknown): void {
+  if (!isUpdateUnverified(data)) return;
+  const { reason, version } = data as Record<string, unknown>;
+  if (version && RELEASE_FAULTS.includes(reason)) {
+    instanceStorage.setJSON(REFUSED_VERSION_KEY, version);
+  }
 }
 
 /** Was exactly this version refused before? */

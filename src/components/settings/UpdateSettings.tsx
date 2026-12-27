@@ -89,7 +89,7 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
         onLog("info", UPDATE_EGRESS_OFF_MESSAGE);
         setStatus("idle");
       } else if (isUpdateUnverified(result.data)) {
-        rememberRefusedUpdate(updateInfo.version);
+        rememberRefusedUpdate(result.data);
         setError(UPDATE_UNVERIFIED_MESSAGE);
         setUnverified(true);
         setStatus("error");

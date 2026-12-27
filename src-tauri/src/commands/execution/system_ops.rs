@@ -204,8 +204,11 @@ fn unverified_update_reason(error: &tauri_plugin_updater::Error) -> Option<&'sta
 /// The answer to a failed download or install. A refused signature is a typed
 /// response with `status: "unverified"`, which the frontend
 /// (`src/lib/updateVerification.ts`) explains with a link; anything else stays
-/// an error string.
-fn install_failure(error: &tauri_plugin_updater::Error) -> Result<CommandResponse, String> {
+/// an error string. `version` is the version that was downloaded.
+fn install_failure(
+    error: &tauri_plugin_updater::Error,
+    version: &str,
+) -> Result<CommandResponse, String> {
     error!("Failed to install update: {}", error);
     match unverified_update_reason(error) {
         Some(reason) => Ok(CommandResponse {
@@ -215,6 +218,7 @@ fn install_failure(error: &tauri_plugin_updater::Error) -> Result<CommandRespons
                 "installed": false,
                 "status": "unverified",
                 "reason": reason,
+                "version": version,
             })),
         }),
         None => Err(format!("Failed to install update: {}", error)),
@@ -253,7 +257,7 @@ async fn install_update_inner(
                                 })),
                             })
                         }
-                        Err(e) => install_failure(&e),
+                        Err(e) => install_failure(&e, &update.version),
                     }
                 }
                 Ok(None) => {
@@ -446,7 +450,8 @@ mod install_failure_tests {
                 "invalid_signature",
             ),
         ] {
-            let resp = install_failure(&error).expect("a refusal is typed, not an error string");
+            let resp =
+                install_failure(&error, "9.9.9").expect("a refusal is typed, not an error string");
             assert!(!resp.success);
             assert_eq!(
                 resp.message.as_deref(),
@@ -456,12 +461,13 @@ mod install_failure_tests {
             assert_eq!(data["installed"], false);
             assert_eq!(data["status"], "unverified");
             assert_eq!(data["reason"], reason);
+            assert_eq!(data["version"], "9.9.9");
         }
     }
 
     #[test]
     fn any_other_failure_keeps_its_own_text() {
-        let err = install_failure(&Error::Network("503".to_string())).unwrap_err();
+        let err = install_failure(&Error::Network("503".to_string()), "9.9.9").unwrap_err();
         assert_eq!(err, "Failed to install update: `503`");
     }
 
@@ -473,6 +479,6 @@ mod install_failure_tests {
             .split_once("mod install_failure_tests")
             .unwrap()
             .0;
-        assert!(src.contains("Err(e) => install_failure(&e),"));
+        assert!(src.contains("Err(e) => install_failure(&e, &update.version),"));
     }
 }

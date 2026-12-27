@@ -132,7 +132,6 @@ async fn download_release(signature: &str) -> Result<Vec<u8>, Error> {
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
     context.config_mut().plugins =
         serde_json::from_value(config["plugins"].clone()).expect("tauri.conf.json plugins");
-    context.config_mut().version = config["version"].as_str().map(str::to_string);
     let app = tauri::test::mock_builder()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .build(context)
@@ -149,7 +148,7 @@ async fn download_release(signature: &str) -> Result<Vec<u8>, Error> {
         .check()
         .await
         .expect("the check itself does not verify, so it succeeds")
-        .expect("9.9.9 is newer than the shipped version");
+        .expect("9.9.9 is newer than the mock app's version");
     assert_eq!(update.version, ANNOUNCED);
     update.download(|_, _| {}, || {}).await
 }
