@@ -148,6 +148,23 @@ pub(crate) fn build_node(identity: &PageIdentity, lookup: &SpecLookup) -> Journe
     )
 }
 
+/// What a snapshot shows of WHICH page it is: its identity and the digest of
+/// its interactive affordances. Two equal marks are the same page as far as
+/// the ledger can tell, before the spec lookup a node needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageMark {
+    identity: PageIdentity,
+    digest: String,
+}
+
+/// The [`PageMark`] of a snapshot (its [`super::capture::snapshot_view`]).
+pub(crate) fn page_mark(snapshot: &serde_json::Value) -> PageMark {
+    PageMark {
+        identity: page_identity(snapshot),
+        digest: affordance_digest(&extract_affordances(snapshot)),
+    }
+}
+
 /// The node used as `from_node` when an action arrives before this runner
 /// has resolved ANY node for the app: unmodelled, nothing known.
 pub(crate) fn unknown_node() -> JourneyNode {
@@ -232,6 +249,10 @@ pub(crate) struct ElementAffordance {
     /// the same snapshot layer as everything above, so a check of it can
     /// never look at a different layer of the answer than the index did.
     pub offers_click: bool,
+    /// Role or type `menuitem`. D4's navigation arm admits it, but a menu item
+    /// is as often a command ("Delete", "Log out") as a link, so the explorer
+    /// fires one only on a declared `read` (`explorer::live_activation`).
+    pub menu_item: bool,
 }
 
 /// Every affordance a snapshot exposes, indexed the way triggers name them.
@@ -452,6 +473,16 @@ pub(crate) fn extract_affordances(snapshot: &serde_json::Value) -> AffordanceInd
             .into_iter()
             .flatten()
             .any(|a| a.as_str() == Some("click"));
+        let menu_item = [
+            extract_role(element).as_deref(),
+            element
+                .get("type")
+                .or_else(|| element.get("tagName"))
+                .and_then(|v| v.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| s.trim().eq_ignore_ascii_case("menuitem"));
         index.elements.insert(
             id.to_string(),
             ElementAffordance {
@@ -469,6 +500,7 @@ pub(crate) fn extract_affordances(snapshot: &serde_json::Value) -> AffordanceInd
                 },
                 action_effects,
                 offers_click,
+                menu_item,
             },
         );
     }
@@ -851,6 +883,7 @@ mod tests {
                     },
                     action_effects: BTreeMap::new(),
                     offers_click: false,
+                    menu_item: false,
                 },
             );
         }

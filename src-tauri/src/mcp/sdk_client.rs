@@ -998,6 +998,32 @@ fn app_code_from_body(body: &str) -> Option<String> {
     code
 }
 
+/// The app's own code, when the dispatch error carries one.
+fn app_code(err: &DispatchError) -> Option<String> {
+    use super::command_relay::CommandRelayError;
+    match err {
+        DispatchError::AppAnswered { code, .. } => code.clone(),
+        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => failure.code.clone(),
+        DispatchError::HttpStatus { body, .. } => app_code_from_body(body),
+        _ => None,
+    }
+}
+
+/// The body `handle_snapshot` answers when a NAMED app's snapshot failed.
+/// `code` is the app's own and is present only when it sent one: the explorer
+/// reads an authentication refusal off it (`auth_wall`).
+pub(crate) fn named_snapshot_failure(err: &DispatchError) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "success": false,
+        "error": dispatch_err_message(err),
+        "failure_origin": dispatch_failure_origin(err),
+    });
+    if let Some(code) = app_code(err) {
+        body["code"] = serde_json::Value::String(code);
+    }
+    body
+}
+
 /// The IPC-fallback decision, made from the dispatch error's CLASS — never
 /// from the live connection state.
 ///
@@ -1037,17 +1063,13 @@ fn app_code_from_body(body: &str) -> Option<String> {
 /// Case 1.
 fn ipc_fallback_refusal(err: &DispatchError, route: &str) -> Option<serde_json::Value> {
     use super::command_relay::CommandRelayError;
-    let (app_code, retryable) = match err {
+    let retryable = match err {
         DispatchError::NotConnected => return None,
-        DispatchError::AppAnswered {
-            code, retryable, ..
-        } => (code.clone(), *retryable),
-        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => {
-            (failure.code.clone(), failure.retryable)
-        }
-        DispatchError::HttpStatus { body, .. } => (app_code_from_body(body), None),
-        _ => (None, None),
+        DispatchError::AppAnswered { retryable, .. } => *retryable,
+        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => failure.retryable,
+        _ => None,
     };
+    let app_code = app_code(err);
     let origin = dispatch_failure_origin(err);
     let detail = dispatch_err_message(err);
     let code = app_code.unwrap_or_else(|| SDK_DISPATCH_FAILED.to_string());
@@ -3237,15 +3259,7 @@ pub(crate) async fn handle_snapshot(
                 };
                 (StatusCode::OK, Json(labelled)).into_response()
             }
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": dispatch_err_message(&e),
-                    "failure_origin": dispatch_failure_origin(&e),
-                })),
-            )
-                .into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(named_snapshot_failure(&e))).into_response(),
         };
     }
 

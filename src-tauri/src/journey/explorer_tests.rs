@@ -18,7 +18,9 @@ use serde_json::{json, Value};
 use super::*;
 use crate::journey::capture::{BarrierMiss, BARRIER_TIMEOUT};
 use crate::journey::frontier::{d4_reason, d4_reason_is_observation, effect_str};
-use crate::journey::node::{extract_affordances, is_navigation_affordance, unknown_node};
+use crate::journey::node::{
+    extract_affordances, is_navigation_affordance, page_mark, unknown_node,
+};
 use crate::journey::test_fixtures::writing;
 
 // ---------------------------------------------------------------------------
@@ -188,6 +190,12 @@ struct SimApp {
     transition_in_flight: Option<(String, Duration)>,
     /// Every settle the run asked for, in order.
     settles: Vec<Duration>,
+    /// Peeks the run took.
+    peeks: usize,
+    /// How long after each click the app cannot be read (a full page reload),
+    /// and what is left of it now.
+    blackout_on_click: Duration,
+    blackout: Duration,
 }
 
 fn page_node(spec: &str) -> JourneyNode {
@@ -271,6 +279,9 @@ impl SimApp {
             transition_delay: Duration::ZERO,
             transition_in_flight: None,
             settles: Vec::new(),
+            peeks: 0,
+            blackout_on_click: Duration::ZERO,
+            blackout: Duration::ZERO,
         }
     }
 
@@ -312,6 +323,9 @@ impl SimApp {
     }
 
     fn alive(&self) -> bool {
+        if !self.blackout.is_zero() {
+            return false;
+        }
         self.alive_snapshots.is_none_or(|n| self.snapshots < n)
     }
 
@@ -474,6 +488,12 @@ impl ExploreDriver for SimApp {
         Ok(json!({ "success": true, "data": self.snapshot_json() }))
     }
 
+    /// As the live driver's: it reaches neither the producer nor its counts.
+    async fn peek(&mut self) -> Option<PageMark> {
+        self.peeks += 1;
+        (self.alive() && self.current.is_some()).then(|| page_mark(&self.snapshot_json()))
+    }
+
     async fn activate(
         &mut self,
         element_id: &str,
@@ -556,6 +576,7 @@ impl ExploreDriver for SimApp {
             });
         }
         self.activations.push((element_id.into(), action.into()));
+        self.blackout = self.blackout_on_click;
         if let Some(to) = self.transitions.get(&(page, element_id.to_string())) {
             if self.transition_delay.is_zero() {
                 self.current = Some(to.clone());
@@ -590,7 +611,11 @@ impl ExploreDriver for SimApp {
             action: "navigate".into(),
             navigation: true,
         });
-        self.current = Some(to);
+        if self.transition_delay.is_zero() {
+            self.current = Some(to);
+        } else {
+            self.transition_in_flight = Some((to, self.transition_delay));
+        }
         Ok(ActResult::Acted)
     }
 
@@ -598,6 +623,7 @@ impl ExploreDriver for SimApp {
     /// tests run on a paused clock), so the suite stays fast.
     async fn settle(&mut self, wait: Duration) {
         self.settles.push(wait);
+        self.blackout = self.blackout.saturating_sub(wait);
         if let Some((to, needs)) = self.transition_in_flight.take() {
             if wait >= needs {
                 self.current = Some(to);
@@ -858,7 +884,9 @@ fn d4_is_evaluated_in_order_on_the_live_element() {
     // 3. no declaration + explicit navigation role / type → click.
     assert_eq!(decide("nav"), Ok("click".into()));
     assert_eq!(decide("t"), Ok("click".into()));
-    assert_eq!(decide("mi"), Ok("click".into()));
+    // The explorer's own refusal, stricter than D4: a menu item is as often a
+    // command as a link, so an undeclared one is never clicked.
+    assert_eq!(decide("mi"), Err(FrontierReason::EffectUndeclared));
     // 4. anything else is effect_undeclared — the sidebar Delete above all.
     assert_eq!(decide("delete"), Err(FrontierReason::EffectUndeclared));
     // A navigation element that offers no click has nothing safe to fire.
@@ -2709,6 +2737,9 @@ async fn a_runner_side_failure_is_no_row_never_app_unreachable() {
         async fn activate(&mut self, e: &str, a: &str) -> Result<ActResult, DriveFailure> {
             self.0.activate(e, a).await
         }
+        async fn peek(&mut self) -> Option<PageMark> {
+            self.0.peek().await
+        }
         async fn navigate(&mut self, url: &str) -> Result<ActResult, DriveFailure> {
             self.0.navigate(url).await
         }
@@ -3217,6 +3248,9 @@ async fn a_runner_rejected_action_ends_the_run_without_a_row_never_app_unreachab
                 "failure_origin": "runner",
             }))
         }
+        async fn peek(&mut self) -> Option<PageMark> {
+            self.0.peek().await
+        }
         async fn navigate(&mut self, url: &str) -> Result<ActResult, DriveFailure> {
             self.0.navigate(url).await
         }
@@ -3373,4 +3407,382 @@ async fn a_panicking_run_answers_a_500_and_releases_its_claim() {
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["runId"], "the-run-id");
     assert!(RunGuard::claim(app).is_some(), "the claim was released");
+}
+
+// ---------------------------------------------------------------------------
+// Adoption review: menu items, slow route changes, replay, auth refusals,
+// lost outcomes, and which app may be explored
+// ---------------------------------------------------------------------------
+
+/// qontinui-web's `FolderTree` "Delete": a menu item with no declared effect.
+fn menu_delete() -> Value {
+    json!({ "id": "menu-delete", "type": "div", "role": "menuitem", "label": "Delete",
+            "actions": ["click"] })
+}
+
+#[tokio::test]
+async fn an_undeclared_menu_item_is_never_clicked_and_is_reported() {
+    let mut app = SimApp::site();
+    app.pages
+        .get_mut("home")
+        .unwrap()
+        .elements
+        .push(menu_delete());
+    app.go("home", "menu-delete", "deleted");
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert!(!activated_ids(&app).contains("menu-delete"));
+    assert_eq!(o.unsettled.undrivable, 1);
+    assert_eq!(
+        o.stopped_because,
+        StopReason::FrontierUnsettled,
+        "an unexplored menu item never reads as an exhausted frontier"
+    );
+    nothing_vanishes(&o, &app);
+}
+
+#[test]
+fn a_menu_item_that_declares_read_is_activated_and_no_menu_click_is_replayed() {
+    let idx = extract_affordances(&json!({ "elements": [
+        { "id": "view", "type": "div", "role": "MenuItem", "label": "View",
+          "customActions": [{ "id": "open", "effect": "read" }] },
+    ]}));
+    assert_eq!(live_activation(&idx, "view"), Ok("open".into()));
+    for kind in ["agent_action", "explorer"] {
+        assert!(
+            !replayable(&observed(kind, None, Some("menuitem"))),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn only_a_single_element_action_the_explorer_can_fire_is_replayable() {
+    let good = observed("explorer", None, Some("link"));
+    assert!(replayable(&good));
+    let mut batch = good.clone();
+    batch.trigger.action_type = "batch:2".into();
+    batch.trigger.choke_point = ChokePoint::BatchAction;
+    assert!(!replayable(&batch), "a batch is more than its first target");
+    let mut component = observed("agent_action", Some("read"), None);
+    component.trigger.action_type = "open".into();
+    component.trigger.choke_point = ChokePoint::ComponentAction;
+    component.trigger.target_fingerprint = Some("component:grid:open".into());
+    assert!(!replayable(&component), "the explorer drives no component");
+    let mut hover = good.clone();
+    hover.trigger.action_type = "hover".into();
+    assert!(!replayable(&hover), "only `click` is fired undeclared");
+}
+
+#[test]
+fn a_replay_fires_the_observed_action_or_nothing() {
+    let idx = extract_affordances(&json!({ "elements": [
+        link("nav"),
+        { "id": "two", "type": "button", "role": "button", "label": "two", "customActions": [
+            { "id": "alpha", "effect": "read" }, { "id": "beta", "effect": "read" } ] },
+    ]}));
+    assert_eq!(live_activation(&idx, "two"), Ok("alpha".into()));
+    assert_eq!(live_replay(&idx, "two", "beta"), Some("beta".into()));
+    assert_eq!(live_replay(&idx, "two", "gone"), None);
+    assert_eq!(live_replay(&idx, "nav", "click"), Some("click".into()));
+    assert_eq!(live_replay(&idx, "nav", "hover"), None);
+}
+
+#[test]
+fn a_step_that_did_not_hold_no_longer_shadows_another_way() {
+    let dead = observed("explorer", None, Some("link"));
+    let mut other = dead.clone();
+    other.id = "00000000-0000-4000-8000-000000000002".into();
+    other.trigger.target_fingerprint = Some("fp2".into());
+    let (home, a) = (page_node("home").key(), page_node("A").key());
+    let first_step = |broken: &BTreeSet<StepKey>| {
+        let edges = without_broken(&[dead.clone(), other.clone()], broken);
+        let g = routing_graph(&edges, &[], &writing());
+        hops(&g, &home, &a)
+            .and_then(|(_, p)| p.first().and_then(|e| e.trigger.target_fingerprint.clone()))
+    };
+    let picked = first_step(&BTreeSet::new()).expect("a way there");
+    let left = if picked == "fp" { "fp2" } else { "fp" };
+    let mut broken = BTreeSet::from([(home.clone(), a.clone(), picked, "click".to_string())]);
+    assert_eq!(first_step(&broken).as_deref(), Some(left));
+    broken.insert((home.clone(), a.clone(), left.into(), "click".into()));
+    assert_eq!(first_step(&broken), None);
+}
+
+/// A route change slower than the settle: the look waits for it, so its edge
+/// closes `changed` and the page behind it is explored.
+#[tokio::test]
+async fn a_route_change_slower_than_the_settle_is_still_seen() {
+    // The app is on another page when the run starts: a start read too early
+    // would explore from there.
+    let site = || {
+        let mut app = SimApp::site();
+        app.page("elsewhere", page_node("elsewhere"), vec![]);
+        app.current = Some("elsewhere".into());
+        app
+    };
+    let mut prompt = site();
+    let expected = run(&mut prompt, &request(home(), 60, 5, 60)).await;
+    let mut app = site();
+    app.transition_delay = ACTION_SETTLE + CHANGE_WAIT - CHANGE_POLL;
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert_eq!(o.stopped_because, expected.stopped_because);
+    assert_eq!(activated_ids(&app), activated_ids(&prompt));
+    assert!(app.edges.iter().all(|e| e.outcome != EdgeOutcome::NoChange));
+    nothing_vanishes(&o, &app);
+}
+
+/// A click that changes nothing costs the whole wait once, and no more.
+#[tokio::test(start_paused = true)]
+async fn a_click_that_changes_nothing_waits_the_whole_bound_once() {
+    let mut app = SimApp::empty();
+    app.page("home", page_node("home"), vec![link("noop")]);
+    app.urls.insert("/home".into(), "home".into());
+    app.on_tokio_clock();
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert_eq!(
+        o.stopped_because,
+        StopReason::FrontierExhausted,
+        "{}",
+        o.stop_explanation
+    );
+    let waited: Duration = app.settles.iter().sum();
+    assert_eq!(waited, ACTION_SETTLE * 2 + CHANGE_WAIT);
+    assert!(app.peeks > 0);
+}
+
+/// The time budget running out during that wait is `budget_time`, and the
+/// closing look waits out the rest within its grace.
+#[tokio::test(start_paused = true)]
+async fn a_change_wait_never_overruns_the_time_budget() {
+    let mut app = SimApp::empty();
+    app.page("home", page_node("home"), vec![link("noop")]);
+    app.urls.insert("/home".into(), "home".into());
+    app.tick = Duration::ZERO;
+    app.on_tokio_clock();
+    // One settle for the navigation, one for the click, then half the wait.
+    let started = tokio::time::Instant::now();
+    let o = run(&mut app, &request(home(), 60, 5, 3)).await;
+    assert_eq!(o.stopped_because, StopReason::BudgetTime);
+    assert_eq!(o.unsettled.closing_look_failed, Some(false));
+    assert_eq!(started.elapsed(), ACTION_SETTLE * 2 + CHANGE_WAIT);
+}
+
+/// Driven through the body `handle_snapshot` really answers, not a hand-made
+/// one: the app's code survives, so an authentication refusal is an auth wall.
+#[test]
+fn the_named_snapshot_failure_keeps_the_apps_code_so_an_auth_refusal_is_an_auth_wall() {
+    use crate::mcp::app_dispatch::DispatchError;
+    use crate::mcp::sdk_client::named_snapshot_failure;
+    let refused = |body: &str| DispatchError::HttpStatus {
+        url: "http://127.0.0.1:3001/control/snapshot".into(),
+        status: 401,
+        body: body.into(),
+    };
+    let body = named_snapshot_failure(&refused(r#"{"error":"x","code":"UNAUTHENTICATED"}"#));
+    assert_eq!(body["code"], "UNAUTHENTICATED");
+    assert!(matches!(
+        classify_snapshot(StatusCode::BAD_GATEWAY, body),
+        Err(DriveFailure::AuthWall(_))
+    ));
+    let body = named_snapshot_failure(&refused("nope"));
+    assert!(body.get("code").is_none(), "{body}");
+    assert!(matches!(
+        classify_snapshot(StatusCode::BAD_GATEWAY, body),
+        Err(DriveFailure::OutcomeUnknown(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_or_failing_database_is_retried_once_and_never_waited_on_for_ever() {
+    let started = tokio::time::Instant::now();
+    let p = persist_bounded(std::future::pending::<Persistence>).await;
+    assert_eq!(p.state, PersistenceState::WriteFailed);
+    assert!(p.detail.contains("unknown"), "{}", p.detail);
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
+
+    let mut answers = vec![PersistenceState::Written, PersistenceState::WriteFailed];
+    let p = persist_bounded(|| {
+        let state = answers.pop().expect("at most two attempts");
+        async move {
+            Persistence {
+                state,
+                detail: String::new(),
+            }
+        }
+    })
+    .await;
+    assert_eq!(p.state, PersistenceState::Written);
+    assert!(EXPLORATION_INSERT_SQL.contains("ON CONFLICT (run_id) DO NOTHING"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_start_check_never_outlasts_the_time_budget() {
+    let mut app = SimApp::site();
+    app.current = Some("home".into());
+    app.barrier_delay = BARRIER_TIMEOUT - Duration::from_secs(1);
+    app.on_tokio_clock();
+    let started = tokio::time::Instant::now();
+    let start = ExploreStart::Node(page_node("home").key());
+    let no_row = explore(&mut app, &request(start, 60, 5, 1))
+        .await
+        .expect_err("nothing was explored");
+    assert_eq!(
+        no_row.kind,
+        NoRowKind::StartCheck(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert!(no_row.detail.contains("time budget"), "{}", no_row.detail);
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert!(app.activations.is_empty());
+}
+
+#[tokio::test]
+async fn only_a_registered_app_that_is_not_this_runner_is_explored() {
+    use crate::mcp::app_registry::{AppRegistry, AppTransport};
+    const RUNNER_PORT: u16 = 9876;
+    let registry = AppRegistry::new();
+    let refused = |r: Result<(), Refusal>| r.expect_err("refused").0;
+    assert_eq!(
+        refused(registered_target(&registry, "explore-typo", RUNNER_PORT).await),
+        StatusCode::NOT_FOUND
+    );
+    for (i, (url, transport, own)) in [
+        ("http://127.0.0.1:9876/ui-bridge", AppTransport::Http, true),
+        ("http://localhost:9876", AppTransport::Http, true),
+        ("http://[::1]:9876/", AppTransport::Http, true),
+        ("http://127.0.0.1:9877", AppTransport::Http, true),
+        ("http://127.0.0.1:3001", AppTransport::Http, false),
+        ("http://example.com:9876", AppTransport::Http, false),
+        ("http://127.0.0.1:9876", AppTransport::Websocket, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("explore-target-{i}");
+        let app = crate::mcp::app_discovery::DiscoveredApp {
+            app_id: id.clone(),
+            app_name: "x".into(),
+            app_type: "web".into(),
+            framework: None,
+            url: url.into(),
+            port: 0,
+            base_path: String::new(),
+            version: None,
+            capabilities: vec![],
+            element_count: None,
+            component_count: None,
+            discovered_at: 0,
+        };
+        let conn = (transport == AppTransport::Websocket).then_some(1);
+        registry.upsert(app, None, transport, conn, None).await;
+        let answer = registered_target(&registry, &id, RUNNER_PORT).await;
+        if own {
+            assert_eq!(refused(answer), StatusCode::UNPROCESSABLE_ENTITY, "{url}");
+        } else {
+            assert_eq!(answer, Ok(()), "{url} {transport:?}");
+        }
+    }
+}
+
+/// Whether the row landed stays unknown when an attempt timed out, whatever the
+/// last attempt says.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_write_followed_by_a_failure_still_says_unknown() {
+    let mut first = true;
+    let p = persist_bounded(|| {
+        let stall = std::mem::take(&mut first);
+        async move {
+            if stall {
+                std::future::pending::<()>().await;
+            }
+            Persistence {
+                state: PersistenceState::WriteFailed,
+                detail: "PG pool error".into(),
+            }
+        }
+    })
+    .await;
+    assert_eq!(p.state, PersistenceState::WriteFailed);
+    assert!(p.detail.starts_with("PG pool error"), "{}", p.detail);
+    assert!(p.detail.contains("unknown"), "{}", p.detail);
+}
+
+/// An undeclared menu item costs the run nothing and is never blamed on a
+/// budget: no budget would let the explorer fire it.
+#[test]
+fn an_undeclared_menu_item_is_no_candidate_and_no_budget_kept_it() {
+    let (home, a) = (page_node("home").key(), page_node("A").key());
+    let menu_row = |fp: &str, effect: Option<&str>| FrontierEntry {
+        affordance_role: Some("menuitem".into()),
+        ..entry("A", fp, "2026-10-28T10:00:00.000000Z", effect)
+    };
+    let edges = [observed("explorer", None, Some("link"))];
+    let pick = |rows: &[FrontierEntry], actions_left: u32, max_depth: u32| {
+        select_next(
+            &routing_graph(&edges, rows, &writing()),
+            &home,
+            false,
+            &home,
+            max_depth,
+            actions_left,
+            &BTreeSet::new(),
+            &BTreeSet::from([a.clone()]),
+        )
+    };
+    let undeclared = [menu_row("fp-delete", None)];
+    for (actions_left, max_depth) in [(0, 5), (10, 0), (10, 5)] {
+        let s = pick(&undeclared, actions_left, max_depth);
+        assert_eq!(s.choice, Choice::Stop(StopReason::FrontierExhausted));
+        assert_eq!(s.menu_items, 1);
+        assert!(s.budget_left.is_empty());
+    }
+    let declared = [menu_row("fp-view", Some("read"))];
+    let s = pick(&declared, 10, 5);
+    assert!(matches!(s.choice, Choice::Next { .. }));
+    assert_eq!(s.menu_items, 0);
+}
+
+/// A click that reloads the whole page leaves the app unreadable for a while:
+/// that is a page not ready, never an app that went away.
+#[tokio::test]
+async fn an_app_that_reloads_on_a_click_is_waited_for_not_declared_unreachable() {
+    let mut prompt = SimApp::site();
+    let expected = run(&mut prompt, &request(home(), 60, 5, 60)).await;
+    let mut app = SimApp::site();
+    app.blackout_on_click = ACTION_SETTLE * 2;
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert_eq!(
+        o.stopped_because, expected.stopped_because,
+        "{}",
+        o.stop_explanation
+    );
+    assert_eq!(activated_ids(&app), activated_ids(&prompt));
+    nothing_vanishes(&o, &app);
+}
+
+/// Two entries behind one step that no longer holds: the first is a failed
+/// attempt, and the second is counted, not dropped with its route.
+#[tokio::test]
+async fn an_entry_cut_off_by_a_step_that_did_not_hold_is_counted_unroutable() {
+    let mut app = SimApp::empty();
+    app.page("home", page_node("home"), vec![]);
+    app.urls.insert("/home".into(), "home".into());
+    // home --fp--> A was observed once; no element carries `fp` any more.
+    app.edges.push(observed("agent_action", None, Some("link")));
+    app.frontier.push(entry(
+        "A",
+        "x1",
+        "2026-10-28T10:00:00.000000Z",
+        Some("read"),
+    ));
+    app.frontier.push(entry(
+        "A",
+        "x2",
+        "2026-10-28T10:00:01.000000Z",
+        Some("read"),
+    ));
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert_eq!(o.stopped_because, StopReason::FrontierUnsettled);
+    assert_eq!(o.unsettled.attempts_failed, 1, "{:?}", o.unsettled);
+    assert_eq!(o.unsettled.unroutable, 1, "{:?}", o.unsettled);
+    assert!(app.activations.is_empty());
 }
