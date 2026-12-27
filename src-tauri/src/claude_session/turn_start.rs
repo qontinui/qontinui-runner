@@ -18,11 +18,13 @@
 //! decision 3.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tracing::{info, warn};
 
+use super::outgoing::Outgoing;
+use super::resume::ConversationTurn;
 use super::state::{SessionState, SessionStateTracker};
 
 /// Maximum number of user messages waiting for the running turn to end.
@@ -33,14 +35,27 @@ const MAX_PENDING_MESSAGES: usize = 10;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Undelivered {
     /// Messages the CLI never started on, oldest first.
-    pub messages: Vec<String>,
+    pub messages: Vec<Outgoing>,
     /// Messages it read but had not finished answering, oldest first. Resuming
-    /// the conversation brings them back; replaying a stored one may not,
-    /// because not every door stores what it sends.
-    pub started: Vec<String>,
+    /// the conversation brings them back; replaying a stored one does not say
+    /// that they are still to be done.
+    pub started: Vec<Outgoing>,
     pub continues: Continues,
+    pub cli_history: CliHistory,
     /// The operator asked to interrupt after the exit was judged.
     pub interrupted: bool,
+}
+
+/// Whether the CLI has the conversation that led up to its last turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CliHistory {
+    #[default]
+    Complete,
+    /// It never read the restart prompt that was to give it the conversation:
+    /// these turns, then [`Undelivered::started`]. The stored copies of the
+    /// started messages are still among the turns, because an operator who
+    /// stops the session wants them mentioned but not carried out.
+    Unread(Vec<ConversationTurn>),
 }
 
 /// Whether there is a cut-off turn to continue.
@@ -57,10 +72,16 @@ pub enum Continues {
     Yes,
 }
 
+/// The turn started last.
+struct StartedTurn {
+    number: u64,
+    owes: Undelivered,
+}
+
 pub struct TurnStarter {
     state: SessionStateTracker,
     /// Messages waiting for the running turn to end, oldest first.
-    queue: Arc<Mutex<VecDeque<String>>>,
+    queue: Arc<Mutex<VecDeque<Outgoing>>>,
     user_has_interacted: Arc<AtomicBool>,
     /// Writes one user message to the CLI.
     send: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
@@ -75,7 +96,9 @@ pub struct TurnStarter {
     /// messages count as undelivered until the CLI's first frame shows it read
     /// them: a write into the pipe of a dying CLI succeeds. Locked only for a
     /// moment, so the stdout thread never waits for a write.
-    unfinished: Mutex<Option<Undelivered>>,
+    unfinished: Mutex<Option<StartedTurn>>,
+    /// How many turns were started or tried, which numbers them.
+    turns_started: AtomicU64,
     /// Whether the operator asked to interrupt the turn started last, even if
     /// the interrupt could not be written.
     interrupt_requested: AtomicBool,
@@ -84,7 +107,7 @@ pub struct TurnStarter {
 impl TurnStarter {
     pub fn new(
         state: SessionStateTracker,
-        queue: Arc<Mutex<VecDeque<String>>>,
+        queue: Arc<Mutex<VecDeque<Outgoing>>>,
         user_has_interacted: Arc<AtomicBool>,
         send: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
         announce_processing: impl Fn() + Send + Sync + 'static,
@@ -97,6 +120,7 @@ impl TurnStarter {
             announce_processing: Box::new(announce_processing),
             held: Mutex::new(false),
             unfinished: Mutex::new(None),
+            turns_started: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
         }
     }
@@ -105,22 +129,28 @@ impl TurnStarter {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn unfinished(&self) -> MutexGuard<'_, Option<Undelivered>> {
+    fn unfinished(&self) -> MutexGuard<'_, Option<StartedTurn>> {
         self.unfinished.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn queue(&self) -> MutexGuard<'_, VecDeque<String>> {
+    fn queue(&self) -> MutexGuard<'_, VecDeque<Outgoing>> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `owes` as the record of a new turn.
+    fn new_turn(&self, owes: Undelivered) -> StartedTurn {
+        let number = self.turns_started.fetch_add(1, Ordering::SeqCst);
+        StartedTurn { number, owes }
     }
 
     /// Start the first turn. Refused, not queued, while turns are held: a
     /// prompt the runner wrote must not follow the operator's stop.
-    pub fn start_first(&self, prompt: &str) -> Result<(), String> {
+    pub fn start_first(&self, prompt: Outgoing) -> Result<(), String> {
         let held = self.lock();
         if *held {
             return Err("Cannot send initial prompt while another turn is being settled".into());
         }
-        self.start_idle(prompt, Undelivered::message(prompt))
+        self.start_idle(&prompt.text(), Undelivered::message(prompt))
     }
 
     /// Call with `held` locked. `if_unread` is what to deliver again should the
@@ -137,7 +167,7 @@ impl TurnStarter {
     /// Call with `held` locked.
     fn write(&self, text: &str, if_unread: Undelivered) -> Result<(), String> {
         // Before the write, because the first frame can come before it returns.
-        let before = self.unfinished().replace(if_unread);
+        let before = self.unfinished().replace(self.new_turn(if_unread));
         if let Err(e) = (self.send)(text) {
             *self.unfinished() = before;
             return Err(e);
@@ -149,14 +179,23 @@ impl TurnStarter {
     /// The CLI's output shows that it read what was sent last.
     pub fn first_frame_arrived(&self) {
         if let Some(turn) = self.unfinished().as_mut() {
-            turn.started.append(&mut turn.messages);
-            turn.continues = Continues::IfCutOff;
+            let owes = &mut turn.owes;
+            owes.started.append(&mut owes.messages);
+            owes.continues = Continues::IfCutOff;
+            owes.cli_history = CliHistory::Complete;
         }
     }
 
-    /// The turn ended and is not to be tried again.
-    pub fn turn_finished(&self) {
-        self.unfinished().take();
+    /// The turn the CLI's next frame belongs to. Ask before that frame moves the
+    /// state: once the session is idle, any thread can start the next turn.
+    pub fn running_turn(&self) -> Option<u64> {
+        self.unfinished().as_ref().map(|turn| turn.number)
+    }
+
+    /// `turn` ended and is not to be tried again. A newer one is left alone.
+    pub fn turn_finished(&self, turn: Option<u64>) {
+        self.unfinished()
+            .take_if(|unfinished| Some(unfinished.number) == turn);
     }
 
     /// The operator asked to interrupt the running turn, or the one that a dead
@@ -175,7 +214,8 @@ impl TurnStarter {
     pub fn take_undelivered(&self) -> Undelivered {
         // A message moves from the queue to `unfinished` under this lock.
         let _held = self.lock();
-        let mut undelivered = self.unfinished().take().unwrap_or_default();
+        let unfinished = self.unfinished().take();
+        let mut undelivered = unfinished.map(|turn| turn.owes).unwrap_or_default();
         undelivered.messages.extend(self.queue().drain(..));
         undelivered.interrupted = self.take_interrupt_request();
         undelivered
@@ -183,14 +223,14 @@ impl TurnStarter {
 
     /// Send an operator's message now if the session is idle, else queue it
     /// behind the running turn. Returns true if sent, false if queued.
-    pub fn send_or_queue(&self, message: &str) -> Result<bool, String> {
+    pub fn send_or_queue(&self, message: Outgoing) -> Result<bool, String> {
         let held = self.lock();
         let state = self.state.get();
         if !state.can_send_message() {
             return Err(format!("Cannot send message in state: {}", state));
         }
         if state == SessionState::Ready && !*held {
-            self.write(message, Undelivered::message(message))?;
+            self.write(&message.text(), Undelivered::message(message))?;
             self.user_has_interacted.store(true, Ordering::Relaxed);
             self.mark_processing()?;
             return Ok(true);
@@ -203,10 +243,10 @@ impl TurnStarter {
                 MAX_PENDING_MESSAGES
             ));
         }
-        queue.push_back(message.to_string());
+        let chars = message.text().len();
+        queue.push_back(message);
         info!(
-            "Queued user message ({} chars, {} in queue)",
-            message.len(),
+            "Queued user message ({chars} chars, {} in queue)",
             queue.len()
         );
         Ok(false)
@@ -251,8 +291,9 @@ impl TurnStarter {
         let Some(message) = self.queue().front().cloned() else {
             return false;
         };
-        info!("Sending queued user message ({} chars)", message.len());
-        if let Err(e) = self.write(&message, Undelivered::message(&message)) {
+        let text = message.text();
+        info!("Sending queued user message ({} chars)", text.len());
+        if let Err(e) = self.write(&text, Undelivered::message(message)) {
             // Still queued, so a restart of the session can deliver it.
             warn!("Failed to send queued user message: {}", e);
             return false;
@@ -277,9 +318,9 @@ impl TurnStarter {
 }
 
 impl Undelivered {
-    fn message(text: &str) -> Self {
+    fn message(message: Outgoing) -> Self {
         Self {
-            messages: vec![text.to_string()],
+            messages: vec![message],
             continues: Continues::No,
             ..Self::default()
         }
@@ -298,7 +339,7 @@ impl TurnHold<'_> {
         let _held = self.0.lock();
         let started = self.0.start_idle(prompt, if_unread.clone());
         if started.is_err() {
-            *self.0.unfinished() = Some(if_unread);
+            *self.0.unfinished() = Some(self.0.new_turn(if_unread));
         }
         started
     }
@@ -326,7 +367,7 @@ pub(super) mod test_support {
         pub turns: TurnStarter,
         /// What reached the CLI, in order.
         pub wire: Arc<Mutex<Vec<String>>>,
-        pub queue: Arc<Mutex<VecDeque<String>>>,
+        pub queue: Arc<Mutex<VecDeque<Outgoing>>>,
         pub announced: Arc<AtomicUsize>,
         /// Set to make every send fail.
         pub broken: Arc<AtomicBool>,
@@ -369,6 +410,11 @@ pub(super) mod test_support {
         }
     }
 
+    /// A message from a door that does not store it.
+    pub fn typed(text: &str) -> Outgoing {
+        Outgoing::unstored(text)
+    }
+
     /// A tracker moved through `path`, starting from `Created`.
     pub fn tracker_at(path: &[SessionState]) -> SessionStateTracker {
         let state = SessionStateTracker::new();
@@ -381,7 +427,7 @@ pub(super) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{harness, tracker_at};
+    use super::test_support::{harness, tracker_at, typed};
     use super::*;
     use std::thread;
 
@@ -404,9 +450,9 @@ mod tests {
     fn a_message_is_sent_when_idle_and_queued_behind_a_turn() {
         let state = tracker_at(READY);
         let h = harness(&state);
-        assert_eq!(h.turns.send_or_queue("one"), Ok(true));
+        assert_eq!(h.turns.send_or_queue(typed("one")), Ok(true));
         assert_eq!(state.get(), SessionState::Processing);
-        assert_eq!(h.turns.send_or_queue("two"), Ok(false));
+        assert_eq!(h.turns.send_or_queue(typed("two")), Ok(false));
         assert_eq!(h.wire(), ["one"]);
 
         state.transition(SessionState::Ready).unwrap();
@@ -423,9 +469,9 @@ mod tests {
         let state = tracker_at(READY);
         let h = harness(&state);
         let hold = h.turns.hold().expect("free");
-        assert_eq!(h.turns.send_or_queue("typed"), Ok(false));
+        assert_eq!(h.turns.send_or_queue(typed("typed")), Ok(false));
         h.turns.send_next();
-        assert!(h.turns.start_first("prompt").is_err());
+        assert!(h.turns.start_first(typed("prompt")).is_err());
         assert!(h.wire().is_empty());
         assert_eq!(state.get(), SessionState::Ready);
 
@@ -440,7 +486,7 @@ mod tests {
     fn a_hold_released_mid_turn_leaves_the_queue_to_the_turns_end() {
         let state = tracker_at(PROCESSING);
         let h = harness(&state);
-        h.turns.send_or_queue("next").unwrap();
+        h.turns.send_or_queue(typed("next")).unwrap();
         drop(h.turns.hold());
         assert!(h.wire().is_empty());
         state.transition(SessionState::Ready).unwrap();
@@ -449,12 +495,12 @@ mod tests {
     }
 
     fn undelivered(started: &[&str], messages: &[&str], continues: Continues) -> Undelivered {
-        let owned = |texts: &[&str]| texts.iter().map(|m| m.to_string()).collect();
+        let owned = |texts: &[&str]| texts.iter().map(|m| typed(m)).collect();
         Undelivered {
             messages: owned(messages),
             started: owned(started),
             continues,
-            interrupted: false,
+            ..Undelivered::default()
         }
     }
 
@@ -464,8 +510,8 @@ mod tests {
     fn what_the_cli_never_read_is_undelivered() {
         let state = tracker_at(READY);
         let h = harness(&state);
-        h.turns.send_or_queue("sent").unwrap();
-        h.turns.send_or_queue("queued").unwrap();
+        h.turns.send_or_queue(typed("sent")).unwrap();
+        h.turns.send_or_queue(typed("queued")).unwrap();
         assert_eq!(
             h.turns.take_undelivered(),
             undelivered(&[], &["sent", "queued"], Continues::No)
@@ -474,8 +520,8 @@ mod tests {
 
         let state = tracker_at(READY);
         let h = harness(&state);
-        h.turns.send_or_queue("sent").unwrap();
-        h.turns.send_or_queue("queued").unwrap();
+        h.turns.send_or_queue(typed("sent")).unwrap();
+        h.turns.send_or_queue(typed("queued")).unwrap();
         h.turns.first_frame_arrived();
         assert_eq!(
             h.turns.take_undelivered(),
@@ -485,7 +531,7 @@ mod tests {
         // The same for a message that went through the queue.
         let state = tracker_at(PROCESSING);
         let h = harness(&state);
-        h.turns.send_or_queue("next").unwrap();
+        h.turns.send_or_queue(typed("next")).unwrap();
         state.transition(SessionState::Ready).unwrap();
         h.turns.send_next();
         assert_eq!(
@@ -499,16 +545,16 @@ mod tests {
     fn a_turn_is_unfinished_until_it_ends() {
         let state = tracker_at(READY);
         let h = harness(&state);
-        h.turns.send_or_queue("task").unwrap();
+        h.turns.send_or_queue(typed("task")).unwrap();
         h.turns.first_frame_arrived();
         h.turns.first_frame_arrived();
-        assert_eq!(h.turns.take_undelivered().started, ["task"]);
+        assert_eq!(h.turns.take_undelivered().started, [typed("task")]);
 
         let state = tracker_at(READY);
         let h = harness(&state);
-        h.turns.send_or_queue("task").unwrap();
+        h.turns.send_or_queue(typed("task")).unwrap();
         h.turns.first_frame_arrived();
-        h.turns.turn_finished();
+        h.turns.turn_finished(h.turns.running_turn());
         assert_eq!(h.turns.take_undelivered(), Undelivered::default());
     }
 
@@ -533,11 +579,11 @@ mod tests {
         h.turns.note_interrupt();
         state.transition(SessionState::Ready).unwrap();
         h.broken.store(true, Ordering::SeqCst);
-        assert!(h.turns.send_or_queue("next").is_err());
+        assert!(h.turns.send_or_queue(typed("next")).is_err());
         assert!(h.turns.take_interrupt_request());
         h.turns.note_interrupt();
         h.broken.store(false, Ordering::SeqCst);
-        h.turns.send_or_queue("next").unwrap();
+        h.turns.send_or_queue(typed("next")).unwrap();
         assert!(!h.turns.take_interrupt_request());
     }
 
@@ -547,7 +593,7 @@ mod tests {
         let state = tracker_at(READY);
         let h = harness(&state);
         let hold = h.turns.hold().unwrap();
-        assert_eq!(h.turns.send_or_queue("typed"), Ok(false));
+        assert_eq!(h.turns.send_or_queue(typed("typed")), Ok(false));
         let owed = undelivered(&["task"], &["old"], Continues::Yes);
         hold.start("continue", owed).unwrap();
         drop(hold);
@@ -565,7 +611,7 @@ mod tests {
         let state = tracker_at(READY);
         let h = harness(&state);
         let hold = h.turns.hold().unwrap();
-        h.turns.send_or_queue("typed").unwrap();
+        h.turns.send_or_queue(typed("typed")).unwrap();
         h.broken.store(true, Ordering::SeqCst);
         let owed = undelivered(&["task"], &["one", "two"], Continues::Yes);
         assert!(hold.start("continue", owed).is_err());
@@ -592,7 +638,7 @@ mod tests {
     fn an_unsent_queued_message_is_kept() {
         let state = tracker_at(PROCESSING);
         let h = harness(&state);
-        h.turns.send_or_queue("next").unwrap();
+        h.turns.send_or_queue(typed("next")).unwrap();
         state.transition(SessionState::Ready).unwrap();
         h.broken.store(true, Ordering::SeqCst);
         h.turns.send_next();
@@ -611,7 +657,7 @@ mod tests {
             let hold = h.turns.hold().unwrap();
             thread::scope(|s| {
                 s.spawn(move || drop(hold));
-                s.spawn(|| h.turns.send_or_queue("typed").unwrap());
+                s.spawn(|| h.turns.send_or_queue(typed("typed")).unwrap());
             });
             assert_eq!(h.wire(), ["typed"]);
             assert!(h.queue.lock().unwrap().is_empty());
@@ -624,7 +670,7 @@ mod tests {
         for _ in 0..200 {
             let state = tracker_at(INTERRUPTING);
             let h = harness(&state);
-            h.queue.lock().unwrap().push_back("next".to_string());
+            h.queue.lock().unwrap().push_back(typed("next"));
             let hold = h.turns.hold().unwrap();
             thread::scope(|s| {
                 s.spawn(move || drop(hold));

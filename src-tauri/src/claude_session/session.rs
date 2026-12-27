@@ -32,6 +32,7 @@ use crate::session::structured_exit::{
 use crate::workflow_state::{ParsedProgress, ProgressParser};
 
 use super::dispatcher;
+use super::outgoing::Outgoing;
 use super::restored_conversation::{self, Conversation};
 use super::runner::{cli_session_pin, stream_json_launch_spec, CliPin};
 use super::state::{SessionState, SessionStateTracker};
@@ -253,7 +254,7 @@ pub struct ClaudeSession {
     /// Thread-safe stdin writer.
     stdin_writer: Arc<StdinWriter>,
     /// Queue of user messages waiting to be sent (when session is Processing).
-    pending_messages: Arc<Mutex<VecDeque<String>>>,
+    pending_messages: Arc<Mutex<VecDeque<Outgoing>>>,
     /// Starts every turn of this session. Shared with the stdout reader.
     turns: Arc<TurnStarter>,
     /// Accumulated text output from the session.
@@ -800,7 +801,8 @@ impl ClaudeSession {
                 session_ctx.clone(),
             )),
         );
-        let pending_messages: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let pending_messages: Arc<Mutex<VecDeque<Outgoing>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let accumulated_output = Arc::new(Mutex::new(String::new()));
         let user_has_interacted = Arc::new(AtomicBool::new(false));
         let shared_output_buf = Arc::new(Mutex::new(String::new()));
@@ -1869,11 +1871,11 @@ impl ClaudeSession {
 
     /// Send the initial prompt to start the first turn.
     /// Transitions from Ready to Processing.
-    pub fn send_initial_prompt(&self, prompt: &str) -> Result<(), String> {
+    pub fn send_initial_prompt(&self, prompt: Outgoing) -> Result<(), String> {
+        let chars = prompt.text().len();
         self.turns.start_first(prompt)?;
         info!(
-            "Sent initial prompt ({} chars), session {} -> Processing",
-            prompt.len(),
+            "Sent initial prompt ({chars} chars), session {} -> Processing",
             self.session_id
         );
 
@@ -1884,12 +1886,12 @@ impl ClaudeSession {
     /// Returns true if sent immediately, false if queued. Callers go through
     /// [`super::SessionManager::send_user_message`], which adds the context
     /// waiting for this session's next message.
-    pub(super) fn send_user_message(&self, message: &str) -> Result<bool, String> {
+    pub(super) fn send_user_message(&self, message: Outgoing) -> Result<bool, String> {
+        let chars = message.text().len();
         let sent = self.turns.send_or_queue(message)?;
         if sent {
             info!(
-                "Sent user message immediately ({} chars), session {} -> Processing",
-                message.len(),
+                "Sent user message immediately ({chars} chars), session {} -> Processing",
                 self.session_id
             );
         }
@@ -2255,10 +2257,11 @@ impl ClaudeSession {
     /// 2. Transition state Ready -> Promoting.
     /// 3. Create the worktree on disk via `crate::worktree::create_worktree`.
     /// 4. Persist a `worktrees` row (id = session_id + "-wt") via PG.
-    /// 5. Read conversation history and build a replay prompt (shared helper).
+    /// 5. Read the conversation history (shared helper).
     /// 6. Close the existing CLI process (cwd is immutable — kill + respawn).
     /// 7. Spawn a fresh CLI with `cwd = worktree.path` and `worktree = Some(...)`.
-    /// 8. Send the replay prompt so the user does not lose context.
+    /// 8. Replay it so the user does not lose context, without the messages that
+    ///    still wait in `session_manager` for the next one.
     /// 9. Swap the new session into `*self` (state ends in Ready via spawn handshake).
     ///
     /// Phase 4 will expose this via an MCP command. Phase 3's dispatcher reads
@@ -2268,6 +2271,7 @@ impl ClaudeSession {
         repo_path: &Path,
         app_handle: &tauri::AppHandle,
         session_ctx: Option<AiSessionContext>,
+        session_manager: &super::SessionManager,
     ) -> Result<WorktreeInfo, String> {
         // 1. Already promoted? Return existing metadata unchanged.
         if let Some(existing) = &self.worktree {
@@ -2336,9 +2340,8 @@ impl ClaudeSession {
         };
 
         // 5. Read prior conversation so the new CLI can replay it.
-        let replay_prompt = match Self::stored_conversation(&self.session_id, session_ctx.as_ref())
-        {
-            Ok(turns) => turns.map(|turns| super::resume::build_replay_prompt(&turns, None)),
+        let history = match Self::stored_conversation(&self.session_id, session_ctx.as_ref()) {
+            Ok(turns) => turns,
             Err(BuildReplayErr::NoPg) => {
                 warn!(
                     "promote_to_worktree: no PG; respawning without replay context for {}",
@@ -2390,8 +2393,13 @@ impl ClaudeSession {
         // 8. Replay history, if any, BEFORE swapping into self. This way if the
         //    initial prompt fails we know the in-place swap hasn't happened yet
         //    and the caller gets a clean error.
-        if let Some(ref prompt) = replay_prompt {
-            if let Err(e) = new_session.send_initial_prompt(prompt) {
+        if let Some(turns) = &history {
+            if let Err(e) = restored_conversation::replay_after_promotion(
+                session_manager,
+                &self.session_id,
+                turns,
+                |replay| new_session.send_initial_prompt(replay),
+            ) {
                 warn!(
                     "promote_to_worktree: failed to send replay prompt: {} (proceeding)",
                     e
@@ -2628,19 +2636,23 @@ impl ClaudeSession {
             .ok_or("the replacement's turns are already held")?;
         let undelivered = dead.turns.take_undelivered();
         let message_count = undelivered.messages.len();
-        let delivery = restored_conversation::delivery(&conversation, dead.cause, undelivered);
-        let waiting = delivery.messages_for_later.as_deref();
+        let delivery = restored_conversation::delivery(
+            &conversation,
+            dead.cause,
+            undelivered,
+            &sm.waiting_stored_texts(session_id),
+        );
         let restored = match (&conversation, &delivery.history_for_later) {
-            (Conversation::Empty, _) => "There was no earlier conversation to restore.",
-            (Conversation::Replayed(_), Some(_)) => {
-                "Its earlier conversation goes in with your next message."
+            (_, Some(_)) => "Its earlier conversation goes in with your next message.",
+            (Conversation::Empty, _) if !delivery.replays_history() => {
+                "There was no earlier conversation to restore."
             }
             _ => "Conversation context restored.",
         };
-        let kept = if waiting.is_some() {
-            " Messages it had not started on also go in with your next one."
-        } else {
+        let kept = if delivery.messages_for_later.is_empty() {
             ""
+        } else {
+            " Messages it had not started on also go in with your next one."
         };
         commit_restart(
             || Self::restart_still_wanted(&sm, session_id, &dead.dead_instance),
@@ -2650,13 +2662,7 @@ impl ClaudeSession {
                     if swap {
                         // Here nobody can reach the new session yet, so the first
                         // message to it takes all of this along.
-                        if matches!(conversation, Conversation::Replayed(_)) {
-                            let history = delivery.history_for_later.clone();
-                            sm.set_waiting_history(session_id, history);
-                        }
-                        if let Some(messages) = waiting {
-                            sm.push_pending_context(session_id, messages.to_string());
-                        }
+                        delivery.park(&conversation, &sm, session_id);
                     }
                     swap
                 })?;
@@ -2921,7 +2927,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use crate::claude_session::turn_start::test_support::harness;
+    use crate::claude_session::turn_start::test_support::{harness, typed};
 
     /// A deliberate close is Closed BEFORE the CLI's stdin closes, so a CLI
     /// that exits on the EOF finds the waiter reading a deliberate close —
@@ -3030,7 +3036,7 @@ mod tests {
         let (b, _out) = parked_broker();
         let state = processing();
         let h = harness(&state);
-        assert_eq!(h.turns.send_or_queue("next"), Ok(false));
+        assert_eq!(h.turns.send_or_queue(typed("next")), Ok(false));
         super::send_interrupt(&b, &h.turns, &state, || {
             let result = the_interrupted_result_arrives(&b, &h.turns, &state);
             assert_eq!(result.failure, None);
@@ -3290,11 +3296,12 @@ mod tests {
         let steps = [
             ".hold()",
             "take_undelivered()",
+            "restored_conversation::delivery(",
+            "&sm.waiting_stored_texts(session_id)",
             "commit_restart(",
             "Self::restart_still_wanted(",
             "sm.replace_if(",
-            "sm.set_waiting_history(",
-            "sm.push_pending_context(",
+            "delivery.park(",
             "move_parked(&replaced.isolated_edit_ctx, &new_session.isolated_edit_ctx)",
             "hold.start(",
             "drop(hold)",
@@ -3303,8 +3310,7 @@ mod tests {
         let waiter = between(src, concat!("decide(&Exit", "Observation {"), "});");
         assert!(waiter.contains("turns_for_waiter.take_interrupt_request()"));
         let dispatch = between(include_str!("dispatcher.rs"), "fn dispatch_line", "\n}\n");
-        assert!(dispatch.contains("turns.first_frame_arrived();"));
-        assert!(dispatch.contains("turns.turn_finished();"));
+        assert!(dispatch.contains("settle_frame(ledger, &msg, line.len(), state_tracker, turns,"));
 
         let mut rest = restart;
         for step in steps {

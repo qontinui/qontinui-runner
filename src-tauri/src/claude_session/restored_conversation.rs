@@ -8,9 +8,11 @@
 //! Only the choices live here, free of any process or database;
 //! `ClaudeSession::restart_in_place` carries them out.
 
+use super::manager::SessionManager;
+use super::outgoing::{without_history, Outgoing};
 use super::resume::{build_replay_prompt, ConversationTurn, TurnRole};
 use super::runner::CliSessionContext;
-use super::turn_start::{Continues, Undelivered};
+use super::turn_start::{CliHistory, Continues, Undelivered};
 use crate::ai_provider::AccountChoice;
 use crate::session::structured_exit::RestartCause;
 
@@ -75,7 +77,7 @@ pub(super) struct Delivery {
     /// next message.
     pub history_for_later: Option<String>,
     /// The undelivered messages then, kept for the same.
-    pub messages_for_later: Option<String>,
+    pub messages_for_later: Vec<Outgoing>,
     /// What `turn` still owes, should this CLI die before reading it too.
     pub if_unread: Undelivered,
 }
@@ -97,9 +99,33 @@ const STARTED_MESSAGES_NOTE: &str =
     "[SYSTEM NOTE: You had already started on what follows when the session stopped unexpectedly. \
      Check what is already done, then finish it.]";
 
+impl Delivery {
+    /// Whether `turn` brings an earlier conversation along.
+    pub(super) fn replays_history(&self) -> bool {
+        matches!(&self.if_unread.cli_history, CliHistory::Unread(turns) if !turns.is_empty())
+    }
+
+    /// Leave with `sessions` what waits for the next message to `session_id`.
+    pub(super) fn park(
+        &self,
+        conversation: &Conversation,
+        sessions: &SessionManager,
+        session_id: &str,
+    ) {
+        if matches!(conversation, Conversation::Replayed(_)) || self.history_for_later.is_some() {
+            sessions.set_waiting_history(session_id, self.history_for_later.clone());
+        }
+        for message in &self.messages_for_later {
+            sessions.push_waiting(session_id, message.clone());
+        }
+    }
+}
+
 /// Decide what a restart sends. Every undelivered message goes in exactly once,
 /// after the conversation it belongs to; so does the message of the turn that is
-/// continued, if a replayed history lacks it.
+/// continued, unless the CLI has it already. `parked` are the stored messages
+/// that an earlier restart left waiting: they still wait, so they only leave the
+/// replayed history.
 ///
 /// A turn is started only for work somebody asked for: the turn that was cut
 /// off, or a message the CLI never got to. After an interrupt none is started,
@@ -108,61 +134,80 @@ pub(super) fn delivery(
     conversation: &Conversation,
     cause: RestartCause,
     undelivered: Undelivered,
+    parked: &[String],
 ) -> Delivery {
     let Undelivered {
-        messages,
+        mut messages,
         started,
         continues,
+        cli_history,
         interrupted,
     } = undelivered;
     let (interrupted, cut_off) = match cause {
         RestartCause::NamedFailure { turn_interrupted } => (interrupted || turn_interrupted, true),
         RestartCause::Crash { turn_in_progress } => (interrupted, turn_in_progress),
     };
-    let continues = !interrupted
+    let mut continues = !interrupted
         && match continues {
             Continues::IfCutOff => cut_off,
             Continues::No => false,
             Continues::Yes => true,
         };
-    let started = if continues { started } else { Vec::new() };
-    let history = match conversation {
-        Conversation::Replayed(turns) => without(turns, &messages),
-        Conversation::Resumed(_) | Conversation::Empty => Vec::new(),
+    let mut started = if continues { started } else { Vec::new() };
+    let cli_has_history =
+        matches!(conversation, Conversation::Resumed(_)) && cli_history == CliHistory::Complete;
+    let history = if let Conversation::Replayed(turns) = conversation {
+        let copies = messages.iter().flat_map(Outgoing::stored_texts);
+        let history = without_copies(turns, copies.chain(parked.iter().map(String::as_str)));
+
+        let unread = !messages.is_empty();
+        started = without_history(started);
+        messages = without_history(messages);
+        // The CLI never read a prompt that was only a replay. The new replay
+        // starts the turn which that one was to start.
+        continues |= unread && messages.is_empty() && !interrupted;
+        history
+    } else if let CliHistory::Unread(turns) = cli_history {
+        turns
+    } else {
+        Vec::new()
     };
-    let replay = (!history.is_empty()).then(|| build_replay_prompt(&history, None));
+    // A started message that is sent leaves the history too: standing somewhere
+    // in it does not say that it is still to be done.
+    let sent_again = started.iter().flat_map(Outgoing::stored_texts);
+    let replayed = without_copies(&history, sent_again);
+    let replay = (!replayed.is_empty()).then(|| build_replay_prompt(&replayed, None));
 
     if !continues && (messages.is_empty() || interrupted) {
         return Delivery {
             turn: None,
             history_for_later: replay.map(|replay| format!("{replay}\n\n{NEXT_MESSAGE_NOTE}")),
-            messages_for_later: (!messages.is_empty()).then(|| messages.join("\n\n")),
+            messages_for_later: messages,
             if_unread: Undelivered::default(),
         };
     }
 
     let mut parts: Vec<String> = Vec::new();
-    if matches!(conversation, Conversation::Resumed(_)) {
+    if cli_has_history {
         // The CLI has the turn itself: continued, never sent again.
         if continues {
             parts.push(CONTINUE_PROMPT.to_string());
         }
     } else {
         parts.extend(replay);
-        let lost = not_at_the_end_of(&history, &started);
-        if !lost.is_empty() {
+        if !started.is_empty() {
             parts.push(STARTED_MESSAGES_NOTE.to_string());
-            parts.extend(lost);
+            parts.extend(started.iter().map(Outgoing::text));
         }
         if !parts.is_empty() && !messages.is_empty() {
             parts.push(UNSEEN_MESSAGES_NOTE.to_string());
         }
     }
-    parts.extend(messages.iter().cloned());
+    parts.extend(messages.iter().map(Outgoing::text));
     Delivery {
         turn: (!parts.is_empty()).then(|| parts.join("\n\n")),
         history_for_later: None,
-        messages_for_later: None,
+        messages_for_later: Vec::new(),
         if_unread: Undelivered {
             messages,
             started,
@@ -171,54 +216,59 @@ pub(super) fn delivery(
             } else {
                 Continues::No
             },
+            cli_history: if cli_has_history {
+                CliHistory::Complete
+            } else {
+                CliHistory::Unread(history)
+            },
             interrupted: false,
         },
     }
 }
 
-/// `turns` without the undelivered `messages`. Some doors store a message when
-/// it is typed, so one that was only queued can already be in the history, ahead
-/// of answers that never took it into account.
-fn without(turns: &[ConversationTurn], messages: &[String]) -> Vec<ConversationTurn> {
+/// Replay `turns` into the session that a worktree promotion put in the place of
+/// `session_id`'s old one. What still waits in `sessions` goes in with the next
+/// message, so its copies stay out of the replay, and a replay that waited there
+/// is superseded by this one.
+pub(super) fn replay_after_promotion(
+    sessions: &SessionManager,
+    session_id: &str,
+    turns: &[ConversationTurn],
+    send: impl FnOnce(Outgoing) -> Result<(), String>,
+) -> Result<(), String> {
+    let parked = sessions.waiting_stored_texts(session_id);
+    let turns = without_copies(turns, parked.iter().map(String::as_str));
+    if turns.is_empty() {
+        return Ok(());
+    }
+    send(Outgoing::history(build_replay_prompt(&turns, None)))?;
+    sessions.set_waiting_history(session_id, None);
+    Ok(())
+}
+
+/// `turns` without the stored copy of each of `texts`: for each the newest turn
+/// that has its words, because an older one was a different message.
+fn without_copies<'a>(
+    turns: &[ConversationTurn],
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Vec<ConversationTurn> {
     let mut turns = turns.to_vec();
-    for message in messages.iter().rev() {
-        if let Some(at) = turns.iter().rposition(|turn| stores(turn, message)) {
+    for text in texts {
+        // The history is read back trimmed.
+        let is_copy = |turn: &ConversationTurn| {
+            turn.role == TurnRole::User && turn.content.trim() == text.trim()
+        };
+        if let Some(at) = turns.iter().rposition(is_copy) {
             turns.remove(at);
         }
     }
     turns
 }
 
-/// The `started` messages that are not the last user messages of `turns`. An
-/// earlier message with the same words is not the one being answered.
-fn not_at_the_end_of(turns: &[ConversationTurn], started: &[String]) -> Vec<String> {
-    let mut newest_first = turns
-        .iter()
-        .rev()
-        .filter(|turn| turn.role == TurnRole::User)
-        .peekable();
-    let mut missing: Vec<String> = started
-        .iter()
-        .rev()
-        .filter(|message| newest_first.next_if(|turn| stores(turn, message)).is_none())
-        .cloned()
-        .collect();
-    missing.reverse();
-    missing
-}
-
-/// Whether `turn` is `message` as its door stored it: without the notes and
-/// context that were sent ahead of it.
-fn stores(turn: &ConversationTurn, message: &str) -> bool {
-    turn.role == TurnRole::User
-        && message
-            .trim_end()
-            .strip_suffix(turn.content.as_str())
-            .is_some_and(|ahead| ahead.trim().is_empty() || ahead.ends_with("\n\n"))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::outgoing::LogCopy;
+    use super::super::turn_start::test_support::typed;
     use super::*;
 
     const IDLE: RestartCause = RestartCause::Crash {
@@ -235,10 +285,23 @@ mod tests {
         turn_interrupted: true,
     };
 
+    fn delivery(
+        conversation: &Conversation,
+        cause: RestartCause,
+        undelivered: Undelivered,
+    ) -> Delivery {
+        super::delivery(conversation, cause, undelivered, &[])
+    }
+
+    /// A message its door put into the `output_log`.
+    fn logged(text: &str) -> Outgoing {
+        Outgoing::message(text, LogCopy::Stored)
+    }
+
     /// The turn at the exit was under way, with `queued` behind it.
     fn queued(queued: &[&str]) -> Undelivered {
         Undelivered {
-            messages: queued.iter().map(|m| m.to_string()).collect(),
+            messages: queued.iter().map(|m| typed(m)).collect(),
             ..Undelivered::default()
         }
     }
@@ -246,7 +309,7 @@ mod tests {
     /// The turn at the exit was `message`, which the CLI never read.
     fn unread(message: &str) -> Undelivered {
         Undelivered {
-            messages: vec![message.to_string()],
+            messages: vec![typed(message)],
             continues: Continues::No,
             ..Undelivered::default()
         }
@@ -254,18 +317,24 @@ mod tests {
 
     /// The CLI was working on `task`.
     fn started(task: &str) -> Undelivered {
+        working_on(typed(task))
+    }
+
+    fn working_on(task: Outgoing) -> Undelivered {
         Undelivered {
-            started: vec![task.to_string()],
+            started: vec![task],
             ..Undelivered::default()
         }
     }
 
     /// All that waits for the operator's next message.
     fn later(sent: &Delivery) -> Option<String> {
-        let parts: Vec<String> = [&sent.history_for_later, &sent.messages_for_later]
-            .into_iter()
-            .flatten()
+        let messages = sent.messages_for_later.iter().map(Outgoing::text);
+        let parts: Vec<String> = sent
+            .history_for_later
+            .iter()
             .cloned()
+            .chain(messages)
             .collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
@@ -387,7 +456,7 @@ mod tests {
             sent.turn,
             Some(format!("{CONTINUE_PROMPT}\n\nthen run the tests"))
         );
-        assert_eq!(sent.if_unread.messages, ["then run the tests"]);
+        assert_eq!(sent.if_unread.messages, [typed("then run the tests")]);
         assert_eq!(sent.if_unread.continues, Continues::Yes);
     }
 
@@ -398,15 +467,19 @@ mod tests {
         // Stored when it was typed: before the answer to the turn it waited for.
         let mut stored = history();
         stored.insert(1, turn(TurnRole::User, "MSG-ONE"));
-        for conversation in [
-            Conversation::Resumed(None),
-            Conversation::Replayed(history()),
-            Conversation::Replayed(stored),
-            Conversation::Empty,
+        let one = |copy| Outgoing::unstored("a note").then(Outgoing::message("MSG-ONE", copy));
+        for (conversation, copy) in [
+            (Conversation::Resumed(None), LogCopy::Stored),
+            (Conversation::Replayed(history()), LogCopy::NotStored),
+            (Conversation::Replayed(stored), LogCopy::Stored),
+            (Conversation::Empty, LogCopy::Stored),
         ] {
             for cause in [IDLE, MID_TURN, NAMED, NAMED_INTERRUPTED] {
                 // The first went out with a note, which is not stored.
-                let messages = queued(&["a note\n\nMSG-ONE", "MSG-TWO"]);
+                let messages = Undelivered {
+                    messages: vec![one(copy), typed("MSG-TWO")],
+                    ..Undelivered::default()
+                };
                 let sent = delivery(&conversation, cause, messages.clone());
                 let context = format!("{conversation:?} {cause:?}");
                 assert!(sent.turn.is_some() != later(&sent).is_some(), "{context}");
@@ -422,13 +495,14 @@ mod tests {
 
     /// An older message with the same words stays in the history.
     #[test]
-    fn only_the_newest_copy_of_an_undelivered_message_leaves_the_history() {
+    fn only_the_newest_copy_of_a_stored_message_leaves_the_history() {
         let go = || turn(TurnRole::User, "go on");
         let turns = [go(), turn(TurnRole::Assistant, "done"), go()];
-        assert_eq!(without(&turns, &["go on".into()]), turns[..2]);
-        let longer = turn(TurnRole::User, "on");
+        assert_eq!(without_copies(&turns, [" go on\n"]), turns[..2]);
+        assert_eq!(without_copies(&turns, ["go on", "go on"]), turns[1..2]);
+        let longer = turn(TurnRole::User, "go on then");
         assert_eq!(
-            without(std::slice::from_ref(&longer), &["go on".into()]),
+            without_copies(std::slice::from_ref(&longer), ["go on"]),
             [longer],
             "part of a message is not that message"
         );
@@ -501,14 +575,15 @@ mod tests {
             let text = sent.turn.expect("the turn is tried again");
             assert!(text.contains(STARTED_MESSAGES_NOTE));
             assert_eq!(text.matches("deploy it").count(), 1);
-            assert_eq!(sent.if_unread.started, ["deploy it"]);
+            assert_eq!(sent.if_unread.started, [typed("deploy it")]);
         }
 
         // Stored already, also when a note went out ahead of it.
         let mut stored = history();
         stored.push(turn(TurnRole::User, "deploy it"));
         let replayed = Conversation::Replayed(stored);
-        let sent = delivery(&replayed, NAMED, started("a note\n\ndeploy it"));
+        let task = Outgoing::unstored("a note").then(logged("deploy it"));
+        let sent = delivery(&replayed, NAMED, working_on(task));
         assert_eq!(sent.turn.unwrap().matches("deploy it").count(), 1);
 
         // The same words, answered long ago, are not this task.
@@ -529,7 +604,7 @@ mod tests {
     fn a_resume_never_sends_the_running_task_again() {
         let sent = delivery(&Conversation::Resumed(None), MID_TURN, started("deploy it"));
         assert_eq!(sent.turn.as_deref(), Some(CONTINUE_PROMPT));
-        assert_eq!(sent.if_unread.started, ["deploy it"]);
+        assert_eq!(sent.if_unread.started, [typed("deploy it")]);
     }
 
     /// The restart before this one could not send its prompt, so its CLI died
@@ -547,15 +622,282 @@ mod tests {
         for cause in [MID_TURN, NAMED] {
             for continues in [Continues::IfCutOff, Continues::Yes] {
                 let stopped = Undelivered {
-                    messages: vec!["next".into()],
-                    started: vec!["task".into()],
+                    messages: vec![typed("next")],
+                    started: vec![typed("task")],
                     continues,
                     interrupted: true,
+                    ..Undelivered::default()
                 };
                 let sent = delivery(&Conversation::Resumed(None), cause, stopped);
                 assert_eq!(sent.turn, None);
                 assert_eq!(later(&sent).as_deref(), Some("next"));
             }
+        }
+    }
+
+    /// A message no door stored has no copy in the history: an older one with
+    /// the same words was answered, and stays.
+    #[test]
+    fn an_unstored_message_removes_nothing_from_the_history() {
+        let answered = Conversation::Replayed(vec![
+            turn(TurnRole::User, "go on"),
+            turn(TurnRole::Assistant, "done"),
+        ]);
+        let sent = delivery(&answered, IDLE, queued(&["go on"]));
+        assert_eq!(sent.turn.unwrap().matches("go on").count(), 2);
+    }
+
+    /// The first prompt of a session can itself be a replay. When that turn is
+    /// cut off, the next replay takes its place.
+    #[test]
+    fn a_replay_that_was_the_running_turn_is_not_replayed_twice() {
+        use super::super::state::SessionState;
+        use super::super::turn_start::test_support::{harness, tracker_at};
+        let h = harness(&tracker_at(&[
+            SessionState::Initializing,
+            SessionState::Ready,
+        ]));
+        let replay = build_replay_prompt(&history(), None);
+        h.turns.start_first(Outgoing::history(replay)).unwrap();
+        h.turns.first_frame_arrived();
+        let sent = delivery(
+            &Conversation::Replayed(history()),
+            MID_TURN,
+            h.turns.take_undelivered(),
+        );
+        assert_eq!(sent.turn.unwrap().matches("fixed it").count(), 1);
+    }
+
+    /// A message stored after the running task, but refused, does not make the
+    /// task look missing.
+    #[test]
+    fn a_running_task_ahead_of_a_refused_message_goes_in_once() {
+        let stored = Conversation::Replayed(vec![
+            turn(TurnRole::User, "deploy it"),
+            turn(TurnRole::User, "refused"),
+        ]);
+        let sent = delivery(&stored, MID_TURN, working_on(logged("deploy it")));
+        assert_eq!(sent.turn.unwrap().matches("deploy it").count(), 1);
+    }
+
+    /// What `sessions` sends along with the next message to session `s`.
+    fn next_message(sessions: &SessionManager) -> String {
+        let mut text = String::new();
+        sessions
+            .deliver_with_pending_context("s", None, typed("hi"), |sent| {
+                text = sent.text();
+                Ok(true)
+            })
+            .unwrap();
+        text
+    }
+
+    /// Restart session `s`, whose messages wait in `sessions`.
+    fn restart(
+        sessions: &SessionManager,
+        conversation: &Conversation,
+        cause: RestartCause,
+        undelivered: Undelivered,
+    ) -> Delivery {
+        let parked = sessions.waiting_stored_texts("s");
+        let sent = super::delivery(conversation, cause, undelivered, &parked);
+        sent.park(conversation, sessions, "s");
+        sent
+    }
+
+    /// `history()`, then the user's "run the tests".
+    fn history_with_tests() -> Vec<ConversationTurn> {
+        let mut turns = history();
+        turns.push(turn(TurnRole::User, "run the tests"));
+        turns
+    }
+
+    fn unread_message(message: Outgoing) -> Undelivered {
+        Undelivered {
+            messages: vec![message],
+            continues: Continues::No,
+            ..Undelivered::default()
+        }
+    }
+
+    /// A message parked by one restart is still parked at the next one, which
+    /// must not bring it back with the history as well.
+    #[test]
+    fn a_parked_message_goes_in_once_after_a_second_restart() {
+        let sessions = SessionManager::new();
+        let stored = Conversation::Replayed(history_with_tests());
+        for (cause, undelivered) in [
+            (NAMED_INTERRUPTED, unread_message(logged("run the tests"))),
+            (IDLE, queued(&[])),
+        ] {
+            assert_eq!(restart(&sessions, &stored, cause, undelivered).turn, None);
+        }
+        let text = next_message(&sessions);
+        assert_eq!(text.matches("run the tests").count(), 1, "{text}");
+        assert_eq!(text.matches("fixed it").count(), 1, "{text}");
+    }
+
+    /// A replay that starts a turn leaves the parked message waiting.
+    #[test]
+    fn a_replayed_turn_does_not_say_what_is_still_parked() {
+        let sessions = SessionManager::new();
+        sessions.push_waiting("s", logged("run the tests"));
+        let stored = Conversation::Replayed(history_with_tests());
+        let sent = restart(&sessions, &stored, MID_TURN, started("deploy it"));
+        assert!(!sent.turn.unwrap().contains("run the tests"));
+        assert_eq!(next_message(&sessions), "run the tests\n\nhi");
+    }
+
+    /// Being in the history covers only the stored part of a message, whether
+    /// the CLI had started on it or not.
+    #[test]
+    fn an_unstored_text_ahead_of_a_stored_one_is_sent_again() {
+        let stored = Conversation::Replayed(history_with_tests());
+        let message = || typed("from a worker").then(logged("run the tests"));
+        for owed in [unread_message(message()), working_on(message())] {
+            let text = delivery(&stored, MID_TURN, owed).turn.unwrap();
+            assert_eq!(text.matches("from a worker").count(), 1, "{text}");
+            assert_eq!(text.matches("run the tests").count(), 1, "{text}");
+        }
+    }
+
+    /// A replay joined ahead of a message is dropped by the next replay, and
+    /// kept by a resume, whose CLI never read it.
+    #[test]
+    fn only_a_new_replay_drops_an_unread_one() {
+        let message = || Outgoing::history("the old replay").then(typed("do it"));
+        let replayed = Conversation::Replayed(history());
+        let text = delivery(&replayed, IDLE, unread_message(message()))
+            .turn
+            .unwrap();
+        assert!(text.ends_with("do it") && !text.contains("the old replay"));
+        for conversation in [Conversation::Resumed(None), Conversation::Empty] {
+            let sent = delivery(&conversation, IDLE, unread_message(message()));
+            assert_eq!(sent.turn.as_deref(), Some("the old replay\n\ndo it"));
+        }
+    }
+
+    /// The CLI died before it read a restart's prompt. Its session has none of
+    /// what that said, so a resume sends all of it again, and so does a restart
+    /// that finds no stored history.
+    #[test]
+    fn an_unread_restart_prompt_is_sent_again() {
+        let replayed = Conversation::Replayed(history());
+        let first = delivery(&replayed, NAMED, started("deploy it"));
+        for conversation in [Conversation::Resumed(None), Conversation::Empty] {
+            for unread in [
+                &first,
+                &delivery(&Conversation::Empty, NAMED, started("task")),
+            ] {
+                let again = delivery(&conversation, IDLE, unread.if_unread.clone());
+                assert_eq!(again.turn, unread.turn);
+                assert_eq!(again.if_unread, unread.if_unread);
+            }
+
+            // Stopped meanwhile: the conversation waits for the next message.
+            let sessions = SessionManager::new();
+            restart(
+                &sessions,
+                &conversation,
+                NAMED_INTERRUPTED,
+                first.if_unread.clone(),
+            );
+            let text = next_message(&sessions);
+            assert_eq!(text.matches("fixed it").count(), 1, "{text}");
+        }
+        let again = delivery(&replayed, IDLE, first.if_unread.clone());
+        assert_eq!(again.turn, first.turn, "a new replay takes its place");
+    }
+
+    /// A started task whose stored copy left the replay must come back to the
+    /// conversation when the operator stops the session: it is not sent again
+    /// then, but their next message may refer to it.
+    #[test]
+    fn a_stopped_task_returns_to_the_unread_history() {
+        let mut turns = history();
+        turns.push(turn(TurnRole::User, "deploy it"));
+        let replayed = Conversation::Replayed(turns);
+        let first = delivery(&replayed, NAMED, working_on(logged("deploy it")));
+        let text = first.turn.clone().unwrap();
+        assert_eq!(text.matches("deploy it").count(), 1, "{text}");
+        for conversation in [Conversation::Resumed(None), Conversation::Empty] {
+            let again = delivery(&conversation, IDLE, first.if_unread.clone());
+            assert_eq!(again.turn, first.turn);
+            assert_eq!(again.if_unread, first.if_unread);
+
+            let stopped = delivery(&conversation, NAMED_INTERRUPTED, first.if_unread.clone());
+            assert_eq!(stopped.turn, None);
+            let text = later(&stopped).unwrap();
+            assert_eq!(text.matches("deploy it").count(), 1, "{text}");
+            assert!(!text.contains(STARTED_MESSAGES_NOTE), "{text}");
+        }
+    }
+
+    /// The same for one that is parked inside another entry.
+    #[test]
+    fn a_new_replay_drops_the_history_in_parked_entries() {
+        let sessions = SessionManager::new();
+        let message = Outgoing::history("the old replay").then(typed("do it"));
+        let resumed = Conversation::Resumed(None);
+        restart(
+            &sessions,
+            &resumed,
+            NAMED_INTERRUPTED,
+            unread_message(message),
+        );
+        let replayed = Conversation::Replayed(history());
+        restart(&sessions, &replayed, IDLE, queued(&[]));
+        let text = next_message(&sessions);
+        assert!(text.ends_with("do it\n\nhi"), "{text}");
+        assert!(!text.contains("the old replay"), "{text}");
+        assert_eq!(text.matches("fixed it").count(), 1, "{text}");
+    }
+
+    /// The CLI died before it read a first prompt that was only a replay. The
+    /// turn that prompt was to start is started by the new one, also when this
+    /// one goes unread too.
+    #[test]
+    fn an_unread_replay_is_replayed_again_at_once() {
+        let replayed = Conversation::Replayed(history());
+        let prompt = Some(build_replay_prompt(&history(), None));
+        let sent = delivery(
+            &replayed,
+            MID_TURN,
+            unread_message(Outgoing::history("the old replay")),
+        );
+        assert_eq!(sent.turn, prompt);
+        let sent = delivery(&replayed, IDLE, sent.if_unread);
+        assert_eq!(sent.turn, prompt);
+
+        let stopped = delivery(
+            &replayed,
+            NAMED_INTERRUPTED,
+            unread_message(Outgoing::history("the old replay")),
+        );
+        assert_eq!(stopped.turn, None);
+    }
+
+    /// Promotion replays everything but what still waits, which goes in with the
+    /// next message. It keeps a waiting replay only if it could send none.
+    #[test]
+    fn a_promotion_replays_without_what_still_waits() {
+        for sends in [true, false] {
+            let sessions = SessionManager::new();
+            sessions.push_waiting("s", logged("run the tests"));
+            sessions.set_waiting_history("s", Some("the old replay".into()));
+            let mut sent = None;
+            let result = replay_after_promotion(&sessions, "s", &history_with_tests(), |out| {
+                sent = Some(out);
+                sends.then_some(()).ok_or_else(|| "broken pipe".to_string())
+            });
+            assert_eq!(result.is_ok(), sends);
+            assert_eq!(
+                sent,
+                Some(Outgoing::history(build_replay_prompt(&history(), None)))
+            );
+            let next = next_message(&sessions);
+            assert!(next.ends_with("run the tests\n\nhi"));
+            assert_eq!(next.contains("the old replay"), !sends);
         }
     }
 }
