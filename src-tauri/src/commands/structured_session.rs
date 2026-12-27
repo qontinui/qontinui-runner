@@ -132,6 +132,14 @@ fn structured_record(
         gate_id: None,
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
+        // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-
+        // device-session-load, Phase 4): the facts `open_ai_session` registered
+        // this session's run with, so a later confirmation of this record names
+        // the same launch.
+        spawn: Some(crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::OperatorChat,
+        )),
+        run: Default::default(),
     }
 }
 
@@ -394,6 +402,11 @@ mod tests {
         assert_eq!(r.task_run_id.as_deref(), Some("trid-1"));
         assert_eq!(r.lane, SessionLane::Structured);
         assert_eq!(r.bypass_permissions, Some(false));
+        // The run ledger reads the launch origin off the record.
+        assert_eq!(
+            r.spawn.as_ref().map(|f| f.spawn_origin),
+            Some(crate::coord_drain_state::SpawnOrigin::OperatorChat)
+        );
         assert_eq!(r.page_id, "page-7");
         assert_eq!(r.zone_index, 2);
         let wire = serde_json::to_value(&r).unwrap();

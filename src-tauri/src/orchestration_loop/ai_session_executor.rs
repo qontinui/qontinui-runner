@@ -650,6 +650,7 @@ pub async fn dispatch_subtask(
     //      it. `ClaudeSession::spawn` is blocking (waits for the init
     //      handshake), so run it on the blocking pool like `create_ai_session`.
     let handle = app_handle.clone();
+    let live_sessions = Arc::clone(&session_mgr);
     let trid = task_run_id.to_string();
     // page_id == run_id: the tab the frontend groups this worker under is the
     // run's page. The AI-session spawn path (`ClaudeSession::spawn`) tags output
@@ -829,6 +830,10 @@ pub async fn dispatch_subtask(
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
                 pane_native_terminal: None,
+                // Run ledger: the worker's launch facts ride its record too, so
+                // a later confirmation (and the store's own run) carries them.
+                spawn: Some(worker_spawn_facts()),
+                run: Default::default(),
                 gate_dispatched_at: None,
             },
         );
@@ -852,14 +857,23 @@ pub async fn dispatch_subtask(
         // coord session plane can group workers by their run.
         // The worker's tenant follows the workspace + repo it runs in, not
         // the machine default (plan 2026-09-20 Phase 5).
+        let worker_id = task_run_id.to_string();
         registrar
             .register_session_in(
-                &task_run_id.to_string(),
+                &worker_id,
                 &format!("orchestration worker {} (run {})", subtask.task_id, run_id),
                 subtask.repo.clone(),
                 Some(std::path::Path::new(&working_dir)),
+                // Run ledger facts (plan 2026-10-23-session-duration-…,
+                // Phase 4): orchestration-loop fan-out.
+                Some(worker_spawn_facts()),
             )
             .await;
+        // The worker went live before this registration opened its run, so an
+        // exit in between found no run to end.
+        crate::session::run_record_emitter::agentic_opened_after_launch(&worker_id, || {
+            live_sessions.holds_live_session(&worker_id)
+        });
     } else {
         warn!("dispatch_subtask: AiCoordRegistrar not available; skipping coord identity binding");
     }
@@ -895,6 +909,16 @@ pub async fn dispatch_subtask(
     // returns above, or a panic) releases it the same way, via `Drop`.
     drop(fanout_slot);
     Ok(task_run_id)
+}
+
+/// The run-ledger spawn facts every orchestration worker carries (plan
+/// `2026-10-23-session-duration-by-work-type-and-per-device-session-load`,
+/// Phase 4): orchestration-loop fan-out.
+fn worker_spawn_facts() -> crate::session::run_record_emitter::SpawnFacts {
+    crate::session::run_record_emitter::SpawnFacts::new(
+        crate::coord_drain_state::SpawnOrigin::Orchestration,
+    )
+    .spawn_kind("orchestration_worker")
 }
 
 /// Tear down a worker that is LIVE but never got bound to its subtask row —

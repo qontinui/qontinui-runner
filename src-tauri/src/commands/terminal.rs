@@ -607,6 +607,10 @@ pub async fn terminal_create(
     // so a CRITICAL refusal has somewhere to go — the frontend re-invokes with
     // `resource_override: true` once they pick "Start anyway".
     let create_resource_override = resource_override.unwrap_or(false);
+    // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+    // session-load, Phase 4): the instant before the terminal exists.
+    let facts_app = app_handle.clone();
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
     let joined = spawn_blocking_tracked(move || {
         let _create_span = tracing::debug_span!("terminal_spawn.manager_create").entered();
         // door-scan: spawn — the door's real spawn; the context is in hand until here.
@@ -639,6 +643,17 @@ pub async fn terminal_create(
                 .used(chrono::Utc::now().timestamp_millis());
         }
     }
+
+    // Run ledger: the runner UI's own "new terminal". A claude the operator
+    // launches in it inherits these facts onto its own record.
+    crate::session::run_record_emitter::stamp_spawn_facts(
+        &facts_app,
+        &info.id,
+        crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+        ),
+        spawn_since,
+    );
 
     // The D1 durable tenant stamp is written inside `create` (the chokepoint
     // every tenant-offering door shares); `Intent.tenant_id` below carries the
@@ -1895,6 +1910,8 @@ pub(crate) fn record_session_open(
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
@@ -4322,6 +4339,8 @@ async fn poll_and_record_session<F>(
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
                 pane_native_terminal: None,
+                spawn: None,
+                run: Default::default(),
                 gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
@@ -4431,6 +4450,8 @@ pub(crate) fn pinned_session_record(
         gate_consuming_device_id,
         gate_bound_boot_ms,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at,
     }
 }
@@ -5704,6 +5725,8 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
         }
     }
