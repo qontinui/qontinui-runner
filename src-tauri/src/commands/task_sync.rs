@@ -228,7 +228,7 @@ pub struct AITaskSessionCreateRequest {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AITaskSessionResponse {
     pub id: String,
-    pub task_id: String,
+    pub task_run_id: String,
     pub session_number: u32,
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,7 +320,7 @@ pub struct DeferredQuestionBatchRequest {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AITaskFindingSyncResponse {
     pub id: String,
-    pub task_id: String,
+    pub task_run_id: String,
     pub title: String,
     pub status: String,
 }
@@ -1114,4 +1114,70 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             sync_all_pending_ai_tasks,
         ])
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bodies below carry every field web's `TaskRunSessionResponse` and
+    /// `TaskRunFindingResponse` serve (qontinui-web
+    /// `backend/app/services/task_run/schemas.py`).
+    #[test]
+    fn reads_the_session_web_answers_with() {
+        let body = r#"{
+            "id": "6f1c2a52-0f0e-4b53-9d1c-0a4f6f0f7f11",
+            "task_run_id": "30cbf927-3299-4835-bf03-7c8001a24b77",
+            "session_number": 2,
+            "started_at": "2026-12-27T06:00:00Z",
+            "ended_at": null,
+            "duration_seconds": null,
+            "output_summary": null
+        }"#;
+
+        let session: AITaskSessionResponse =
+            serde_json::from_str(body).expect("a session as web serves it");
+
+        assert_eq!(session.task_run_id, "30cbf927-3299-4835-bf03-7c8001a24b77");
+        assert_eq!(session.session_number, 2);
+    }
+
+    #[test]
+    fn reads_the_findings_web_answers_with() {
+        let body = r#"[{
+            "id": "0a4f6f0f-7f11-4b53-9d1c-6f1c2a520f0e",
+            "task_run_id": "30cbf927-3299-4835-bf03-7c8001a24b77",
+            "category": "code_bug",
+            "severity": "high",
+            "status": "resolved",
+            "action_type": "auto_fix",
+            "signature_hash": "h",
+            "title": "t",
+            "description": "d",
+            "resolution": null,
+            "file_path": null,
+            "line_number": null,
+            "column_number": null,
+            "code_snippet": null,
+            "detected_in_session": 1,
+            "resolved_in_session": null,
+            "needs_input": false,
+            "question": null,
+            "input_options": null,
+            "user_response": null,
+            "detected_at": "2026-12-27T06:00:00Z",
+            "resolved_at": null,
+            "updated_at": "2026-12-27T06:00:00Z"
+        }]"#;
+
+        let findings: Vec<AITaskFindingSyncResponse> =
+            serde_json::from_str(body).expect("findings as web serves them");
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].task_run_id,
+            "30cbf927-3299-4835-bf03-7c8001a24b77"
+        );
+        assert_eq!(findings[0].status, "resolved");
+    }
 }
