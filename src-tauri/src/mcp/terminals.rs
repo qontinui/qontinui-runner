@@ -753,6 +753,8 @@ async fn create_terminal_handler(
     // The PTY opens next: keep the unattended gate's slot (paced to this moment).
     unattended_slot.commit().await;
 
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
+    let facts_app = app_handle.clone();
     // Off the API runtime's workers: this create can block for seconds to
     // minutes (see `spawn_off_worker`).
     let created = {
@@ -789,6 +791,18 @@ async fn create_terminal_handler(
     };
     match created {
         Ok(info) => {
+            // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+            // session-load, Phase 4). An HTTP / relay door: the caller's reason is not
+            // this runner's to name, so the origin is `unknown` — the kind says which door.
+            crate::session::run_record_emitter::stamp_spawn_facts(
+                &facts_app,
+                &info.id,
+                crate::session::run_record_emitter::SpawnFacts::new(
+                    crate::coord_drain_state::SpawnOrigin::Unknown,
+                )
+                .spawn_kind("http_terminals"),
+                spawn_since,
+            );
             info!("HTTP: Created terminal session: {}", info.id);
 
             // The same post-create coord wiring the `terminal_create` Tauri
