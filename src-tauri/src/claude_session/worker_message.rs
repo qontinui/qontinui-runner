@@ -44,7 +44,8 @@ pub(crate) async fn send_message_to_worker_via_handle(
 
     if let Some(session) = session_manager.get(session_id) {
         // Ok(true) = sent immediately, Ok(false) = queued — both delivered.
-        return match session_manager.send_user_message(session_id, &session, None, message) {
+        let copy = super::outgoing::LogCopy::NotStored;
+        return match session_manager.send_user_message(session_id, &session, None, message, copy) {
             Ok(_) => Ok(()),
             Err(e) => {
                 warn!(
