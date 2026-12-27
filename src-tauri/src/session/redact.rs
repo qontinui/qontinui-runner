@@ -30,6 +30,18 @@ static SECRET_RE: Lazy<Regex> = Lazy::new(|| {
         .expect("secret redaction regex is a valid literal")
 });
 
+/// Loopback-credential header sweep: the runner's own `X-Coord-…` /
+/// `X-Qontinui-…` `-Key` and `-Token` headers, whose names carry none of the
+/// words [`SECRET_RE`] looks for. Covers a header line (`curl -H`, a header
+/// dump) and the JSON form an `.mcp.json` carries, escaped or not. The
+/// minimum-length bound keeps placeholders and prose unmasked.
+static PROXY_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?i)\b(x-(?:coord|qontinui)-[a-z0-9-]*(?:key|token))((?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([A-Za-z0-9._~+/=-]{8,})"#,
+    )
+    .expect("proxy header redaction regex is a valid literal")
+});
+
 /// Bearer-token sweep: masks the token following a `Bearer` scheme keyword
 /// (`Authorization: Bearer eyJhbGci…`). The minimum-length bound keeps prose
 /// like "the bearer of" unmasked.
@@ -184,6 +196,9 @@ pub fn redact_secrets(bytes: &[u8]) -> Vec<u8> {
     let masked = redact_pem(&text);
     let masked = SECRET_RE.replace_all(&masked, |caps: &regex::Captures| {
         // Keep the key + separator, mask only the value.
+        format!("{}{}{}", &caps[1], &caps[2], MASK)
+    });
+    let masked = PROXY_HEADER_RE.replace_all(&masked, |caps: &regex::Captures| {
         format!("{}{}{}", &caps[1], &caps[2], MASK)
     });
     let masked = BEARER_RE.replace_all(&masked, |caps: &regex::Captures| {
@@ -477,6 +492,34 @@ mod tests {
         assert!(!out.contains("sk-123"), "api_key leaked: {out}");
         assert!(!out.contains("hunter2"), "password leaked: {out}");
         assert!(out.contains(r#""note": "fine""#), "got: {out}");
+    }
+
+    #[test]
+    fn redacts_loopback_credential_headers() {
+        // Assembled at runtime so source secret scanners see no literal key.
+        let key = "0123456789abcdef".repeat(2);
+        for name in [
+            "X-Coord-Mcp-Proxy-Key",
+            "X-Qontinui-Loopback-Key",
+            "x-qontinui-permreq-key",
+        ] {
+            for (before, after) in [
+                (format!("curl -H '{name}: "), "' http://127.0.0.1:9876"),
+                (format!("{{\"{name}\": \""), "\"}"),
+                (format!("{{\\\"{name}\\\":\\\""), "\\\"}"),
+            ] {
+                let input = format!("{before}{key}{after}");
+                let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
+                assert_eq!(out, format!("{before}{MASK}{after}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_name_without_a_value_is_not_masked() {
+        let input: &[u8] =
+            b"send X-Coord-Mcp-Proxy-Key: {nonce} (\"X-Coord-Mcp-Proxy-Key\", nonce)";
+        assert_eq!(redact_secrets(input), input);
     }
 
     #[test]
