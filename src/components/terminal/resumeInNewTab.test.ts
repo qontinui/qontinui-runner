@@ -555,7 +555,8 @@ describe("the default account's explicit path stays out of tabs and profiles", (
           configDir: HOME,
           provider,
           savedProvider: provider ?? undefined,
-          recordOpen,
+          // As the page builds it: the title is the one the zone's tab has.
+          recordOpen: { ...recordOpen, title: "the other session" },
         },
       );
       await expect(attempt).resolves.toEqual({
@@ -566,7 +567,9 @@ describe("the default account's explicit path stays out of tabs and profiles", (
     }
     // Told once per resume, except about a tab the operator closed.
     expect(notify.mock.calls).toEqual(
-      Array.from({ length: notices * 2 }, () => [expect.stringContaining("holds another session")]),
+      Array.from({ length: notices * 2 }, () => [
+        expect.stringMatching(/^Could not resume "session abc-123": .*holds another session/),
+      ]),
     );
     expect(updateTab).not.toHaveBeenCalled();
     expect(invokeFn).not.toHaveBeenCalled();
