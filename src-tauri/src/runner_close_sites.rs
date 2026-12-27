@@ -1047,7 +1047,7 @@ fn prepare_all(sources: &Sources) -> Vec<Prepared> {
 }
 
 /// The files `file`'s out-of-line child module `name` can live in.
-fn child_module_files(file: &str, name: &str) -> [String; 2] {
+pub(crate) fn child_module_files(file: &str, name: &str) -> [String; 2] {
     let (dir, leaf) = file.rsplit_once('/').unwrap_or(("", file));
     let base = if matches!(leaf, "mod.rs" | "lib.rs" | "main.rs") {
         dir.to_string()
