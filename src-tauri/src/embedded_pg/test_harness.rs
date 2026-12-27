@@ -2583,8 +2583,9 @@ fn modified_before(path: &Path, age: Duration) -> bool {
 }
 
 /// End the postmaster still running in `root/pg-data`, if there is one
-/// ([`end_postmasters`]).
-fn reap_postmaster(root: &Path, recorded: Option<u32>) -> String {
+/// ([`end_postmasters`]). Also what the parent module's own tests end theirs
+/// with.
+pub(super) fn reap_postmaster(root: &Path, recorded: Option<u32>) -> String {
     let notes = end_postmasters(&root.join(DATA_DIR), recorded);
     if notes.is_empty() {
         "no postmaster was running".to_string()
@@ -2946,7 +2947,7 @@ impl Drop for ProcessHandle {
 /// Whether `pid` is a postgres process working in `data_dir` — the postmaster
 /// `chdir`s into its data directory and is started with `-D <data_dir>`.
 #[cfg(any(unix, test))]
-fn is_postmaster_of(pid: u32, data_dir: &Path) -> bool {
+pub(super) fn is_postmaster_of(pid: u32, data_dir: &Path) -> bool {
     postmaster_identity(pid, data_dir).is_some()
 }
 
@@ -3095,7 +3096,7 @@ fn wait_for(mut done: impl FnMut() -> bool, limit: Duration) -> bool {
 
 /// `remove_dir_all`, retried for a while: on Windows a postgres process that is
 /// exiting can still hold a file open for a moment.
-fn remove_dir_all_retrying(path: &Path) -> std::io::Result<()> {
+pub(super) fn remove_dir_all_retrying(path: &Path) -> std::io::Result<()> {
     let deadline = Instant::now() + REMOVE_RETRY_WINDOW;
     loop {
         match std::fs::remove_dir_all(path) {
