@@ -585,7 +585,8 @@ export async function resumeProfileSession(
   const tab = deps.currentTab(tabId);
   if (!tab || (tab.claudeSessionId && tab.claudeSessionId !== claudeSessionId)) {
     const changed: ResumeAttempt = { kind: "failed", failure: "tab-changed", tabId: null };
-    const notice = tab && resumeFailureNotice(changed, label);
+    // Named by id: `label` is the title of the tab, now the OTHER session's.
+    const notice = tab && resumeFailureNotice(changed, `session ${claudeSessionId.slice(0, 8)}`);
     if (notice) deps.notify(notice);
     return changed;
   }
