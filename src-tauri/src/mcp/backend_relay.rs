@@ -65,6 +65,7 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::claude_session::outgoing::{LogCopy, Outgoing};
 use crate::mcp::task_supervisor;
 use crate::mcp::types::ApiState;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -4570,13 +4571,20 @@ async fn handle_chat_message(api_state: &Arc<ApiState>, data: &Value) -> Option<
             }));
 
             let msg = format!("\n[USER_MESSAGE]\n{}\n[/USER_MESSAGE]\n", content);
-            let _ = api_state
+            let appended = api_state
                 .app_state
                 .pg_db
                 .append_task_output_ex(task_run_id, &msg, false, false)
                 .await;
+            let copy = match appended {
+                Ok(_) => LogCopy::Stored,
+                Err(e) => {
+                    warn!("Failed to persist relayed message to output_log: {}", e);
+                    LogCopy::NotStored
+                }
+            };
 
-            match sm.send_user_message(task_run_id, &session, None, content) {
+            match sm.send_user_message(task_run_id, &session, None, content, copy) {
                 Ok(sent_immediately) => Some(serde_json::json!({
                     "type": "chat_message_ack",
                     "success": true,
@@ -4866,7 +4874,7 @@ async fn handle_chat_create(api_state: &Arc<ApiState>, data: &Value) -> Option<V
                 );
 
                 let prompt_to_send = initial_prompt.as_deref().unwrap_or(&system_prompt);
-                if let Err(e) = session.send_initial_prompt(prompt_to_send) {
+                if let Err(e) = session.send_initial_prompt(Outgoing::unstored(prompt_to_send)) {
                     warn!("Failed to send initial prompt for relay chat: {}", e);
                     return;
                 }
