@@ -857,6 +857,12 @@ pub(crate) async fn promote_session_inner(
             format!("worktree promoted but re-register failed: {}", e),
         ));
     }
+    // When the pre-promotion process exited while the id had no holder, that
+    // ended the session's run and the promoted process is its next one. When
+    // its exit is still to come, the run is open and carries on.
+    crate::session::run_record_emitter::agentic_successor_registered(session_id, || {
+        session_manager.holds_live_session(session_id)
+    });
     // §4.3: best-effort emergent-task row. Idempotent.
     if let Some(pg) = pg_db_opt.as_ref() {
         if let Err(e) = pg

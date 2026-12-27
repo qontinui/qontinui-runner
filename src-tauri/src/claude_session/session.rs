@@ -1457,11 +1457,50 @@ impl ClaudeSession {
                 session_id_for_waiter, closed_deliberately
             );
 
+            // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-
+            // per-device-session-load, Phase 4): the process exit is the
+            // agentic run's observed end, unless ANOTHER live session holds
+            // this id. The run is keyed by the id, so ending it here would
+            // leave that session running with no run. That holder is the
+            // session a refused duplicate resume lost the id to
+            // (`SessionManager::register` refused the attempt, and its CLI
+            // exited here). A restart in place registers its successor after
+            // this exit, so the run ends here and the successor opens the next
+            // one (`agentic_successor_registered`). A promotion to a worktree
+            // does not wait for this exit: its successor may register between
+            // the read and the end below, find the run still open and open
+            // none, so the holder is read again after the end. This session's
+            // own state is
+            // Closed by now, so it never counts as its own holder.
+            let holder_live = || {
+                use tauri::Manager;
+                app_handle_for_waiter
+                    .try_state::<Arc<crate::claude_session::SessionManager>>()
+                    .is_some_and(|sm| sm.holds_live_session(&session_id_for_waiter))
+            };
+            if holder_live() {
+                info!(
+                    "Session {} process exited; another live session holds its task run id, \
+                     so the run stays open",
+                    session_id_for_waiter
+                );
+            } else {
+                crate::session::run_record_emitter::agentic_process_exited(&session_id_for_waiter);
+                if holder_live() {
+                    crate::session::run_record_emitter::agentic_successor_registered(
+                        &session_id_for_waiter,
+                        holder_live,
+                    );
+                }
+            }
+
             // Review notes sent into this worker are never confirmed from a
             // transcript (worker transcripts are not tailed); with the process
             // gone they can no longer arrive, so settle them `unknown` — unless
-            // a rate-limit restart above already registered a live successor
-            // under the same id. Fire-and-forget.
+            // a live session already holds the id (see above: the session
+            // a refused duplicate resume found). A restart in place registers
+            // its successor only later, so its notes settle here too.
+            // Fire-and-forget.
             crate::mcp::session_review::settle_on_task_run_end(
                 app_handle_for_waiter.clone(),
                 session_id_for_waiter.clone(),
@@ -2535,6 +2574,11 @@ impl ClaudeSession {
                 let _ = new_session.close();
             },
         )?;
+
+        // The dead process's exit ended the session's run; this one is the next.
+        crate::session::run_record_emitter::agentic_successor_registered(session_id, || {
+            sm.holds_live_session(session_id)
+        });
 
         // Emit state event so frontend knows the session is back
         crate::commands::ai_session::emit_session_state_ex(
