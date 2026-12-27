@@ -7628,6 +7628,7 @@ dependencies = [
 name = "runner-repo-tests"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "glob-match",
  "libc",
  "portable-pty",
@@ -7638,6 +7639,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tauri",
+ "tauri-plugin-updater",
  "tempfile",
  "tokio",
  "tokio-postgres",

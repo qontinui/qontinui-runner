@@ -1,16 +1,23 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
+import {
+  isUpdateUnverified,
+  openUpdateUnverifiedHelp,
+  UPDATE_UNVERIFIED_MESSAGE,
+} from "@/lib/updateVerification";
 import { isUpdateEgressOff } from "./settings/egressPrivacyHelpers";
 
 /**
  * Launch-time auto-update check.
  *
- * On startup this asks the backend whether a newer signed release is available
- * (`check_for_updates` in `system_ops.rs`, which verifies the update signature
- * against the `pubkey` embedded in `tauri.conf.json`). If one is, it prompts the
- * user once and, on consent, downloads + installs it (`install_update`) — the
- * app then restarts into the new version.
+ * On startup this asks the backend whether a newer release is announced
+ * (`check_for_updates` in `system_ops.rs`). If one is, it prompts the user once
+ * and, on consent, runs `install_update`: it downloads the update, verifies its
+ * signature and the version that signature names against the `pubkey` embedded
+ * in `tauri.conf.json`, installs it, and the app restarts into the new version.
+ * If the update could not be verified, nothing is installed and a second prompt
+ * says so, with a link.
  *
  * Renders nothing. Intentionally fail-open: the backend commands are release-only
  * (`#[cfg(not(debug_assertions))]`), so in dev the invoke rejects and is
@@ -50,7 +57,16 @@ export function AutoUpdateChecker(): null {
           if (cancelled || !accepted) return;
 
           // Downloads, installs, and relaunches into the new version.
-          await invoke("install_update");
+          const installed = (await invoke("install_update")) as { data?: unknown } | undefined;
+          // The user agreed to this install, so a refusal is told, not swallowed.
+          if (cancelled || !isUpdateUnverified(installed?.data)) return;
+          const learnMore = await ask(`${UPDATE_UNVERIFIED_MESSAGE}.`, {
+            title: "Update not installed",
+            kind: "warning",
+            okLabel: "What this means",
+            cancelLabel: "Close",
+          });
+          if (learnMore) await openUpdateUnverifiedHelp();
         } catch {
           // Fail-open: a failed or blocked update check must never block launch.
         }
