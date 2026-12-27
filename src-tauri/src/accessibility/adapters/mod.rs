@@ -15,6 +15,11 @@ pub mod uia;
 #[cfg(windows)]
 pub mod jab;
 
+#[cfg(any(windows, test))]
+mod dll_calls;
+#[cfg(any(windows, test))]
+mod java_refs;
+
 #[cfg(target_os = "linux")]
 pub mod atspi_adapter;
 
