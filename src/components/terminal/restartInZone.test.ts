@@ -231,7 +231,11 @@ describe("restart in zone", () => {
 
     const { outcome } = await page.restart(3, "n");
 
-    expect(outcome).toStrictEqual({ restarted: false, reason: "not-restartable", state: "idle" });
+    expect(outcome).toStrictEqual({
+      restarted: false,
+      reason: "not-restartable",
+      state: "unknown",
+    });
   });
 
   it("a remote tab is refused before anything is spawned or retired", async () => {

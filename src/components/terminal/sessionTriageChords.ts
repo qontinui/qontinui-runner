@@ -15,6 +15,7 @@
  * Pure: no React, no DOM.
  */
 
+import { isNeedsInputState } from "./agentTruth";
 import { nextWithActivity, type SessionActivity } from "./sessionStatusModel";
 
 export type NeedsYouJump<R> =
@@ -31,7 +32,7 @@ export function nextNeedsYouJump<
   rows: readonly R[],
   afterRowId: string | null,
 ): NeedsYouJump<R> {
-  if (tabStates.some((s) => s === "needs-input")) return { kind: "tabs" };
+  if (tabStates.some(isNeedsInputState)) return { kind: "tabs" };
   const row = nextWithActivity(rows, "needs-you", afterRowId);
   return row ? { kind: "row", row } : { kind: "tabs" };
 }

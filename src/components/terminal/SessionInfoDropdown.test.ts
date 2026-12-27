@@ -28,6 +28,7 @@ import { describe, it, expect } from "vitest";
 import { RUNNER_AUTO_REGISTER_OPTIONS } from "@/lib/ui-bridge/autoRegisterOptions";
 
 import { sessionInfoElementId } from "./useSessionInfo";
+import { stateSourceText, type Verdict } from "./agentTruth";
 
 const SOURCE = readFileSync(
   fileURLToPath(new URL("./SessionInfoDropdown.tsx", import.meta.url)),
@@ -115,5 +116,56 @@ describe("SessionInfoDropdown addressability", () => {
     // options carry the selector, and App.tsx mounts the provider with them.
     expect(RUNNER_AUTO_REGISTER_OPTIONS.excludeSelectors).toContain("[data-no-register]");
     expect(APP_SOURCE).toContain("<AutoRegisterProvider {...RUNNER_AUTO_REGISTER_OPTIONS}>");
+  });
+});
+
+/**
+ * Phase 4 of plan `2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping`:
+ * the panel says how the tab's state chip is KNOWN — "hooks", or "inferred
+ * from screen (hooks not firing: <reason>)" from the runner's hook-delivery
+ * verdict — and renders it independently of the session-info read.
+ */
+describe("SessionInfoDropdown state source (Phase 4)", () => {
+  const base: Verdict = {
+    state: "working",
+    reason: null,
+    failureKind: null,
+    source: "hook",
+    sinceMs: 0,
+    confidence: "authoritative",
+    disagreement: null,
+  };
+
+  it("reads 'hooks' for an event-reported state", () => {
+    expect(stateSourceText({ verdict: base, hookDelivery: { status: "installed" } })).toBe("hooks");
+  });
+
+  it("reads 'inferred from screen (hooks not firing: <reason>)' otherwise", () => {
+    const text = stateSourceText({
+      verdict: { ...base, source: "regex", confidence: "inferred" },
+      hookDelivery: { status: "absent", reason: "observed_silent" },
+    });
+    expect(text).toBe(
+      "inferred from screen (hooks not firing: a prompt was sent and none arrived)",
+    );
+    expect(
+      stateSourceText({
+        verdict: base,
+        hookDelivery: { status: "observed", lastEventMs: 1 },
+        unprobedCliVersion: "2.1.290",
+      }),
+    ).toBe("hooks (CLI 2.1.290 not probed)");
+  });
+
+  it("is unknown — not a guess — when the runner reported nothing", () => {
+    expect(stateSourceText(undefined)).toBeNull();
+  });
+
+  it("renders the row, addressable, before (and independent of) the session-info body", () => {
+    expect(SOURCE).toContain("<StateSourceRow agentTruth={agentTruth} zoneIndex={zoneIndex} />");
+    expect(SOURCE).toContain('data-session-info-field="state-source"');
+    expect(SOURCE).toContain('data-testid={sessionInfoElementId("state-source", zoneIndex)}');
+    expect(SOURCE.indexOf("<StateSourceRow")).toBeLessThan(SOURCE.indexOf("<SessionInfoPanelBody"));
+    expect(sessionInfoElementId("state-source", 2)).toBe("terminal-session-info-state-source-2");
   });
 });

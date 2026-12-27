@@ -213,6 +213,7 @@ mod known_issues;
 // 2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling, Phase 2).
 mod launch_capacity;
 mod launch_env;
+mod lifecycle; // The one ingest of Claude Code's http lifecycle hooks (plan 2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping, Phase 3)
 mod log_consolidation;
 mod logging;
 // Tier-0 looping-agent supervisor GLUE (spawn/nudge/relaunch/respawn over the
@@ -3903,6 +3904,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_grid_search,
             commands::terminal::terminal_grid_text,
             commands::terminal::terminal_list,
+            commands::terminal::get_terminal_agent_states,
+            commands::terminal::offer_agent_observation,
+            commands::terminal::get_terminal_agent_metrics,
             commands::terminal::terminal_holder_states,
             commands::terminal::terminal_migrate_session_account,
             commands::terminal::terminal_report_tree_reset,
@@ -3932,6 +3936,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_in_front,
             commands::folder_is_gone::folder_is_gone,
             commands::terminal::terminal_write,
+            commands::terminal::terminal_answer_permission,
             commands::terminal_analysis::analyze_architecture,
             commands::terminal_analysis::analyze_change_impact,
             commands::terminal_analysis::analyze_cross_tab,

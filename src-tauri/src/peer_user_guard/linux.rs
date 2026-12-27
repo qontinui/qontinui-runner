@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use super::decode::{
-    canonical, owner_from_diag, owner_uid, parse_proc_line, parse_sock_diag_reply,
+    canonical, owner_from_diag, parse_proc_line, parse_sock_diag_reply, peer_row,
     sock_diag_request, ProcRow,
 };
 use super::{LocalUser, OwnerResolver, Resolution, Unresolved};
@@ -118,10 +118,15 @@ fn rows(path: &str) -> std::io::Result<Vec<ProcRow>> {
 /// socket to an IPv4 listener appears in tcp6 with a mapped address, so both
 /// tables are read. A missing tcp6 (IPv6 disabled) is not an error.
 pub fn proc_owner(local: SocketAddr, peer: SocketAddr) -> Result<u32, Unresolved> {
+    proc_peer_row(local, peer).map(|row| row.uid)
+}
+
+/// [`proc_owner`]'s whole row: the uid and the socket inode.
+pub(super) fn proc_peer_row(local: SocketAddr, peer: SocketAddr) -> Result<ProcRow, Unresolved> {
     let v4 = rows("/proc/net/tcp").map_err(|_| Unresolved::TableUnreadable)?;
-    match owner_uid(v4, local, peer) {
+    match peer_row(v4, local, peer) {
         Err(Unresolved::NoMatchingSocket) => match rows("/proc/net/tcp6") {
-            Ok(v6) => owner_uid(v6, local, peer),
+            Ok(v6) => peer_row(v6, local, peer),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Unresolved::NoMatchingSocket),
             Err(_) => Err(Unresolved::TableUnreadable),
         },

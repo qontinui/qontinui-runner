@@ -285,6 +285,40 @@ mod claude_event_fixtures {
         }
     }
 
+    /// The projection the runner's hook route runs accepts every recorded
+    /// shape of every event the carrier registers.
+    #[test]
+    fn the_route_projects_every_recorded_variant() {
+        use qontinui_runner_lib::lifecycle_hook::{known_event, project};
+        let mut projected = 0;
+        for dir in version_dirs() {
+            for path in fixture_files(&dir) {
+                let Some(event) = known_event(&file_stem(&path)) else {
+                    continue;
+                };
+                let doc = load(&path);
+                for variant in doc["variants"].as_array().into_iter().flatten() {
+                    let mut payload = synthesize(variant);
+                    payload["hook_event_name"] = Value::from(event);
+                    let got = project(event, payload.to_string().as_bytes())
+                        .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+                    assert_eq!(got.is_subagent, variant.get("agent_id").is_some());
+                    projected += 1;
+                }
+            }
+        }
+        assert!(projected > 0, "no fixture reached the projection");
+    }
+
+    #[test]
+    fn the_probed_versions_are_the_recorded_ones() {
+        let recorded: Vec<String> = version_dirs().iter().map(|d| dir_name(d)).collect();
+        assert_eq!(
+            recorded,
+            qontinui_runner_lib::lifecycle_hook::PROBED_CLI_VERSIONS
+        );
+    }
+
     #[test]
     fn the_skeleton_checker_rejects_a_value() {
         let leaked = serde_json::json!({ "session_id": "3f1c-…", "cwd": "string" });

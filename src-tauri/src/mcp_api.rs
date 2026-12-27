@@ -3081,6 +3081,7 @@ async fn health(
         // switch's name, and admit/refusal counters. No uid or SID is served —
         // `/health` is reachable from browser origins; identities are logged.
         "peerUserGuard": qontinui_runner_lib::peer_user_guard::health_json(),
+        "lifecycleHooks": crate::lifecycle::health_json(),
         // UI Bridge relay principal binding (plan 2026-09-17-ui-bridge-relay-
         // registration-is-unauthenticated): both kill-switch modes, the
         // per-rule wouldRefuse/refused counts and the last 20 (rule, class,
@@ -14296,6 +14297,7 @@ pub fn create_router(
         // surface (start/list/status/stop). Mirrors orchestration_loop_api.
         .merge(crate::mcp::orchestration_run_api::routes())
         .merge(crate::mcp::sessions::routes())
+        .merge(crate::lifecycle::routes())
         .merge(crate::mcp::tunnel_api::routes())
         .merge(crate::mcp::automation_runs::routes())
         .merge(crate::mcp::comparison_api::routes())

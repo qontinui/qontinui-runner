@@ -2946,7 +2946,7 @@ pub(crate) async fn resolve_migration_subject(
 /// the cooldown map and the target picker all key on that spelling, so a
 /// record spelled `C:\claude\.claude-x` must probe as the roster's
 /// `C:/claude/.claude-x` (round-13 review W1). `None` when neither is known.
-fn record_source_account(record: &TerminalSessionRecord) -> Option<String> {
+pub(super) fn record_source_account(record: &TerminalSessionRecord) -> Option<String> {
     record_source_account_in(
         record.config_dir.as_deref(),
         crate::ai_provider::get_resolved_config_dir,

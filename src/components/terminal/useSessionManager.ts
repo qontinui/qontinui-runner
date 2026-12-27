@@ -41,6 +41,7 @@ import {
   reuseUnchangedRows,
   type UnclassifiedSession,
 } from "./sessionManagerLiveRows";
+import { verdictToEventState, type AgentTruthEntry } from "./agentTruth";
 import {
   lastLookAtLiveSessions,
   refreshLiveClaudeSessions,
@@ -361,6 +362,8 @@ export type SessionSortBy = "recent" | "oldest" | "messages" | "staleness";
 export interface UseSessionManagerParams {
   tabs: TerminalTab[];
   sessionStates: Record<string, SessionState>;
+  /** The runner's verdicts, by tab id. */
+  agentVerdicts?: Readonly<Record<string, AgentTruthEntry | undefined>>;
   staleTabs: Set<string>;
   transcriptSessions: TranscriptSession[];
   sessionsLoading: boolean;
@@ -666,6 +669,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
   const {
     tabs,
     sessionStates,
+    agentVerdicts,
     staleTabs,
     transcriptSessions,
     sessionsLoading,
@@ -912,6 +916,13 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     [tabsById, visibleTabIds, sessionStates, staleTabs, tabLockStates, tabMayStillRun],
   );
 
+  /** What an event reported for the row's tab, or `null`. */
+  const eventsFor = useCallback(
+    (row: UnclassifiedSession) =>
+      row.zoneTabId ? verdictToEventState(agentVerdicts?.[row.zoneTabId]?.verdict) : null,
+    [agentVerdicts],
+  );
+
   /** The Claude session id a row carries: its own, or its tab's. */
   const claudeIdOf = useCallback(
     (row: Pick<UnclassifiedSession, "source" | "sessionId">): string | null =>
@@ -987,6 +998,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
                   }
                 : null,
               finished: finishedMarker(sessionInfo, row.sessionId),
+              events: eventsFor(row),
             }),
           };
         }
@@ -998,10 +1010,20 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
             externalScan: externalScan.state,
             digest: "not-applicable",
             finished: finishedMarker(sessionInfo, claudeIdOf(row)),
+            events: eventsFor(row),
           }),
         };
       }),
-    [mergedRows, digests, tabInputFor, registryFor, externalScan.state, sessionInfo, claudeIdOf],
+    [
+      mergedRows,
+      digests,
+      tabInputFor,
+      registryFor,
+      externalScan.state,
+      sessionInfo,
+      claudeIdOf,
+      eventsFor,
+    ],
   );
 
   // Rows whose fields did not change keep their previous object, so

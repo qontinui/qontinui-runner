@@ -2,11 +2,12 @@
  * The decision core of the session-state automations, as a pure function.
  *
  * `useStateTransitionEffects` diffs `sessionStates` against the previous
- * snapshot and, from that diff, decides six things: which tabs just started
- * flashing, which just errored, which just completed, which should be
- * auto-approved, which zones should be auto-restarted, and — the load-bearing
- * sixth — the ordered list of `stateChanges` that carries dwell-time
- * accounting and history logging. All six are decisions about DATA. None of
+ * snapshot and, from that diff, decides five things: which tabs just started
+ * flashing, which just errored, which just completed, which zones should be
+ * auto-restarted, and — the load-bearing fifth — the ordered list of
+ * `stateChanges` that carries dwell-time accounting and history logging.
+ * (Auto-approve is decided in `autoApprove.ts`: a pane reported as asking may
+ * not have drawn its dialog yet.) All five are decisions about DATA. None of
  * them needs React, xterm or Tauri — but until now they lived inside a
  * `useEffect`, interleaved with the side effects they imply, so none of them
  * could be tested.
@@ -45,20 +46,10 @@
  * A function that returns edges and mutates nothing is what makes that
  * single-advance invariant expressible. Keep it that way: if this ever needs to
  * write, it needs a different name and a different home.
- *
- * ## What it deliberately does NOT decide
- *
- * Delivery. `approvals` names the tabs whose output matched a pattern — it is
- * an intent, not an outcome. Whether the `y\r` actually reached a PTY is
- * `deliverApprovals`' answer (`approveAll.ts`), which awaits a
- * `TerminalWriteResult` per pane and counts only what came back `success`.
- * That split matters most for exactly the sessions this plan targets: an
- * automated approval fires at a pane nobody is watching, so an unobserved write
- * is indistinguishable from a delivered one, and "the operator can retry" is
- * false by construction.
  */
 
 import type { SessionState } from "./useZoneLayout";
+import { isNeedsInputState } from "./agentTruth";
 
 /** How many trailing lines an approval pattern is matched against. */
 export const APPROVAL_MATCH_LINES = 5;
@@ -82,17 +73,8 @@ export interface EvaluateTransitionsInput {
   tabs: readonly TransitionTab[];
   /** zone index -> tabId. */
   assignments: Readonly<Record<number, string>>;
-  /** Operator-configured auto-approve patterns, as regex sources. */
-  autoApprovePatterns: readonly string[];
   /** Whether auto-restart is armed. */
   autoRestart: boolean;
-  /**
-   * Lazy reader for a tab's last rendered output lines. Called ONLY for tabs
-   * that just transitioned to `needs-input`, and only when at least one
-   * approval pattern is configured — so a page with the feature off pays
-   * nothing.
-   */
-  getLastOutputLines: (tabId: string) => readonly string[];
 }
 
 /** One tab's state change, in the order it was observed. */
@@ -121,12 +103,6 @@ export interface TransitionOutcome {
   newErrors: string[];
   /** Tabs that just entered `completed`. */
   newCompleted: string[];
-  /**
-   * Tabs whose trailing output matched an approval pattern. An INTENT to
-   * approve — delivery is `deliverApprovals`' business, and its envelope is
-   * what may be counted.
-   */
-  approvals: string[];
   /** Zones to auto-restart, in observation order. */
   restarts: RestartIntent[];
   /** Every observed state change, for history logging and dwell-time accounting. */
@@ -212,8 +188,7 @@ function zoneOf(assignments: Readonly<Record<number, string>>, tabId: string): n
  * header — deliberately does NOT advance `prev`.
  */
 export function evaluateTransitions(input: EvaluateTransitionsInput): TransitionOutcome {
-  const { prev, next, tabs, assignments, autoApprovePatterns, autoRestart, getLastOutputLines } =
-    input;
+  const { prev, next, tabs, assignments, autoRestart } = input;
 
   const newNeedsInput: string[] = [];
   const newErrors: string[] = [];
@@ -248,22 +223,10 @@ export function evaluateTransitions(input: EvaluateTransitionsInput): Transition
       }
     }
 
-    if (state === "needs-input" && before !== "needs-input") newNeedsInput.push(tabId);
+    if (isNeedsInputState(state) && !isNeedsInputState(before)) newNeedsInput.push(tabId);
     if (state === "error" && before !== "error") newErrors.push(tabId);
     if (state === "completed" && before !== "completed") newCompleted.push(tabId);
   }
 
-  // Auto-approve is evaluated only on the needs-input edge, and the output
-  // reader is called only when a pattern could match — `getLastOutputLines` is
-  // a hot-store read per tab per frame otherwise.
-  const approvals: string[] = [];
-  if (autoApprovePatterns.length > 0) {
-    for (const tabId of newNeedsInput) {
-      if (matchesApprovalPattern(getLastOutputLines(tabId), autoApprovePatterns)) {
-        approvals.push(tabId);
-      }
-    }
-  }
-
-  return { newNeedsInput, newErrors, newCompleted, approvals, restarts, stateChanges };
+  return { newNeedsInput, newErrors, newCompleted, restarts, stateChanges };
 }

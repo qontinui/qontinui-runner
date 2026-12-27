@@ -48,7 +48,7 @@
  * double keystroke is not.
  */
 
-import { writePtyById } from "./writePtyById";
+import { answerPermissionById, writePtyById } from "./writePtyById";
 import type { TerminalWriteResult } from "./terminalWriteResult";
 import { takeSourceVerdict, type WriteSource } from "./terminalWrite";
 import { describeThrown } from "@/lib/utils";
@@ -160,15 +160,26 @@ export async function deliverApprovals(
   source: WriteSource,
   opts: {
     writeById?: WriteById;
+    /**
+     * For a write nobody chose pane by pane (a bulk approve, the auto-approve
+     * rule): the runner writes only if the pane is STILL asking for
+     * permission, checked at the write. A pane that stopped asking since the
+     * caller looked is reported undelivered. Always by id, because the runner
+     * answers and a mounted pane has no such door.
+     */
+    onlyIfAsking?: boolean;
+    answerById?: WriteById;
     exitOf?: (tabId: string) => { exitCode: number | null } | null;
   } = {},
 ): Promise<ApprovalReport> {
   const verdict = takeSourceVerdict(source);
-  const writeById = opts.writeById ?? writePtyById;
+  const writeById = opts.onlyIfAsking
+    ? (opts.answerById ?? answerPermissionById)
+    : (opts.writeById ?? writePtyById);
   const deliveries: ApprovalDelivery[] = [];
 
   for (const tabId of tabIds) {
-    const mounted = terminalRefs.get(tabId)?.current;
+    const mounted = opts.onlyIfAsking ? null : terminalRefs.get(tabId)?.current;
     const route: DeliveryRoute = mounted ? "mounted" : "by-id";
     let envelope: TerminalWriteResult | null;
     try {

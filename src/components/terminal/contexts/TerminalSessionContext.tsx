@@ -801,7 +801,7 @@ const PageSessionScope = memo(function PageSessionScope({
     updateTab,
     renameTab,
     createTerminal,
-    setSessionStates: stateTracking.setSessionStates,
+    offerInferredState: stateTracking.offerInferredState,
     terminalRefs,
     setRightPanelMode: setRightPanelModeViaRef,
     setSelectedTranscriptSessionId: setSelectedTranscriptSessionIdViaRef,
@@ -861,6 +861,7 @@ const PageSessionScope = memo(function PageSessionScope({
     // bucket. Empty in production (real transcripts carry no `injected_tab`).
     tabs: tabsWithSynthetic,
     sessionStates: stateTracking.sessionStates,
+    agentVerdicts: stateTracking.agentVerdicts,
     staleTabs: stateTracking.staleTabs,
     transcriptSessions,
     sessionsLoading,

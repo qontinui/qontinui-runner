@@ -1316,6 +1316,7 @@ pub fn record_usage_snapshot(results: &[AccountUsageInfo]) {
         })
         .collect();
     crate::ai_provider::record_account_usage(&samples);
+    crate::terminal::agent_metrics::record_probe_results(results);
 }
 
 /// Probe every configured account and refresh the selection usage snapshot.

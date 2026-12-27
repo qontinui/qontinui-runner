@@ -37,11 +37,7 @@ describe("buildTerminalSessionRoster", () => {
   it("uses the SAME field names as TerminalSessionEntry — no second spelling", () => {
     // A `dead` / `liveState` field here would be a fourth answer to tab
     // liveness in one component, which is the two-models defect one layer up.
-    const [row] = buildTerminalSessionRoster(
-      [{ id: "a", title: "A", isAlive: true }],
-      {},
-      {},
-    );
+    const [row] = buildTerminalSessionRoster([{ id: "a", title: "A", isAlive: true }], {}, {});
     expect(Object.keys(row).sort()).toEqual([
       "claudeSessionId",
       "exitCode",
@@ -54,9 +50,9 @@ describe("buildTerminalSessionRoster", () => {
     ]);
   });
 
-  it("defaults an untracked tab's state to idle, exactly like the sibling projection", () => {
+  it("defaults an untracked tab's state to unknown — never a guessed idle — exactly like the sibling projection", () => {
     const rows = buildTerminalSessionRoster([{ id: "t-new", title: "new", isAlive: true }], {}, {});
-    expect(rows[0].state).toBe("idle");
+    expect(rows[0].state).toBe("unknown");
     expect(rows[0].isAlive).toBe(true);
     expect(rows[0].exitCode).toBeNull();
   });

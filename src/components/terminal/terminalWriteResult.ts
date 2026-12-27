@@ -14,6 +14,8 @@ import { describeThrown } from "@/lib/utils";
 
 /** Machine-readable failure code: the PTY behind this pane is gone. */
 export const TERMINAL_EXITED = "TERMINAL_EXITED";
+/** A guarded answer found the pane no longer asking for permission. */
+export const TERMINAL_NOT_ASKING = "TERMINAL_NOT_ASKING";
 /** Machine-readable failure code: the write was attempted and the IPC failed. */
 export const TERMINAL_WRITE_FAILED = "TERMINAL_WRITE_FAILED";
 
@@ -22,7 +24,7 @@ export type TerminalWriteResult =
   | { success: true; bytes: number }
   | {
       success: false;
-      code: typeof TERMINAL_EXITED | typeof TERMINAL_WRITE_FAILED;
+      code: typeof TERMINAL_EXITED | typeof TERMINAL_NOT_ASKING | typeof TERMINAL_WRITE_FAILED;
       error: string;
       hint: string;
       terminalId: string;
@@ -93,6 +95,15 @@ export function buildWriteFailure(
         "Restart the session before writing to it: the Restart button in the zone's " +
         "hover actions, or the `/restart [<zone>]` terminal command " +
         "(`terminal.restart`). Reading scrollback still works on an exited pane.",
+    };
+  }
+  if (detail.startsWith(TERMINAL_NOT_ASKING)) {
+    return {
+      success: false,
+      code: TERMINAL_NOT_ASKING,
+      terminalId,
+      error: detail,
+      hint: "Nothing was typed. Read the pane; approve it there if it does ask.",
     };
   }
   return {

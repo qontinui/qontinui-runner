@@ -1517,11 +1517,20 @@ pub(crate) fn claude_settings_carrier_reading(
              spawn and its account-migration respawn) does NOT follow this variant: it is \
              Stop-armed unless the flag is explicitly `off` \
              (`claude_hook::spawn_settings_args(true)`), so on a box where this reads \
-             `omitted` its gate continuations still append the `registered` carrier. {}",
+             `omitted` its gate continuations still append the `registered` carrier. Lifecycle \
+             http hooks: {}. {}",
             path.display(),
             exists,
             reg.as_str(),
             guard.as_str(),
+            match crate::session::claude_hook::LifecycleHooks::from_env() {
+                crate::session::claude_hook::LifecycleHooks::Registered { port } => format!(
+                    "registered, posting to /lifecycle/hook on port {port}; whether they arrive \
+                     is per terminal, on GET /terminals/agent-state (`hookDelivery`)"
+                ),
+                crate::session::claude_hook::LifecycleHooks::Omitted =>
+                    "omitted, because no API port resolved".to_string(),
+            },
             injected,
         ),
         format!(

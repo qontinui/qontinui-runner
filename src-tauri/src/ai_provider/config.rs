@@ -602,6 +602,20 @@ pub fn record_account_usage(samples: &[(String, f64, Option<f64>, Option<f64>, b
     }
 }
 
+/// Correct a measured account's pace figures from a reading newer than its
+/// last probe. That reading can come from a user file, so it moves neither the
+/// `exhausted` verdict nor the sample's age, and an account no probe measured
+/// stays unmeasured.
+pub fn refine_account_usage(config_dir: &str, utilization: f64, expected: f64) {
+    if let Ok(mut snap) = USAGE_SNAPSHOT.lock() {
+        if let Some(sample) = snap.as_mut().and_then(|m| m.get_mut(config_dir)) {
+            sample.utilization = utilization;
+            sample.expected = Some(expected);
+            sample.usage_delta = Some(utilization - expected);
+        }
+    }
+}
+
 /// Which pace tier an account sits in, **carrying that tier's own ranking
 /// key** rather than one flattened scalar.
 ///
@@ -1655,6 +1669,17 @@ mod tests {
         assert!(!account_known_exhausted(dir_ok), "usable sample → false");
         // Unrecorded account is treated as not-known-exhausted (eligible).
         assert!(!account_known_exhausted("/test/config/known_never"));
+    }
+
+    #[test]
+    fn refining_moves_the_pace_and_never_the_exhausted_verdict() {
+        let dir = "/test/config/refined";
+        refine_account_usage(dir, 1.0, 0.1);
+        assert!(!account_known_exhausted(dir), "nothing measured it yet");
+        record_account_usage(&[(dir.to_string(), 0.2, Some(-0.3), Some(0.5), true)]);
+        refine_account_usage(dir, 0.4, 0.6);
+        assert_eq!(usage_rank_highest_expected(dir), Some(0.6));
+        assert!(account_known_exhausted(dir));
     }
 
     #[test]

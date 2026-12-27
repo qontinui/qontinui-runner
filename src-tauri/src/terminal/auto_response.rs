@@ -286,6 +286,7 @@ fn scan_once_blocking() {
     // only registered looping agents — see
     // `operator_touch_watch`'s module docs for why that seam was rejected.
     super::operator_touch_watch::scan_idle_touches_once();
+    super::agent_state::sweep_once();
 }
 
 pub fn spawn_grid_scan_loop() {
