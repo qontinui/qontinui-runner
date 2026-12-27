@@ -368,10 +368,9 @@ pub struct ApiState {
     /// Bumped by write handlers (findings, fixes, rules, observations, patterns)
     /// so the graph rebuilds on next access even if the TTL hasn't expired.
     pub graph_cache_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Shared accessibility manager for native a11y tree capture and interaction.
-    /// Used by MCP API accessibility endpoints and Tauri commands.
-    pub accessibility_manager:
-        Arc<tokio::sync::Mutex<qontinui_runner_lib::accessibility::AccessibilityManager>>,
+    /// The accessibility connections of the `/a11y/*` clients: one shared by
+    /// requests that name none, and one per client that opened its own.
+    pub a11y_connections: qontinui_runner_lib::accessibility::connections::A11yConnections,
     /// Registry of physical mobile devices across all transports
     pub physical_device_registry: Arc<crate::mcp::physical_device::PhysicalDeviceRegistry>,
     /// Phone-home registry for apps that have registered via POST /ui-bridge/apps/register.

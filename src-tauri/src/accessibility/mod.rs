@@ -27,6 +27,7 @@
 
 pub mod adapters;
 pub mod cache;
+pub mod connections;
 #[cfg(test)]
 mod event_forwarding_test;
 pub mod events;
@@ -81,6 +82,15 @@ pub struct AccessibilityManager {
     /// disconnected or when the adapter offers no stream. At most one exists:
     /// it is aborted on disconnect, before every re-subscribe, and on drop.
     event_forwarder: Option<tokio::task::JoinHandle<()>>,
+
+    /// Set while [`Self::move_to`] runs, and after it failed or was given up.
+    /// The adapter may then still hold the previous target.
+    unsettled: bool,
+
+    /// Process of the window this manager last connected to. Used for the
+    /// `jabswitch -enable` hint when a Java window reads as empty.
+    #[cfg(windows)]
+    target_pid: Option<u32>,
 }
 
 impl AccessibilityManager {
@@ -110,10 +120,16 @@ impl AccessibilityManager {
             fusion_engine: FusionEngine::new(FusionConfig::default()),
             event_tx,
             event_forwarder: None,
+            unsettled: false,
+            #[cfg(windows)]
+            target_pid: None,
         }
     }
 
-    /// Connect to an accessibility source.
+    /// Connect to an accessibility source, replacing the current connection.
+    ///
+    /// The last captured tree and its refs stay until the next capture, and
+    /// after a failure the previous target may still be connected.
     pub async fn connect(
         &mut self,
         target: ConnectionTarget,
@@ -122,52 +138,7 @@ impl AccessibilityManager {
         // Drop the previous connection's forwarder first: if this reconnect
         // fails, no stale forwarder may keep `has_native_events` true.
         self.stop_event_forwarding();
-
-        // On Windows, detect Java Swing/AWT windows (SunAwtFrame, SWT_Window0,
-        // …) and route to the JAB adapter instead of UIA — UIA sees those
-        // windows as opaque HWNDs with zero child elements.
-        #[cfg(windows)]
-        {
-            if let Some(class) = win32_routing::window_class_for_target(&target) {
-                if win32_routing::is_java_window_class(&class) {
-                    info!(
-                        window_class = %class,
-                        "Detected Java window class — routing to JAB adapter"
-                    );
-                    let mut jab = Box::new(JabAdapter::new()) as Box<dyn PlatformAdapter>;
-                    match jab.connect(target.clone(), timeout_ms).await {
-                        Ok(()) => {
-                            // Release the outgoing adapter's connection and
-                            // event registration before replacing it.
-                            let mut previous = std::mem::replace(&mut self.native_adapter, jab);
-                            if let Err(e) = previous.disconnect().await {
-                                debug!("Disconnecting the replaced adapter failed: {}", e);
-                            }
-                            let _ = self.event_tx.send(A11yEvent::ConnectionChanged {
-                                connected: true,
-                                backend: self.native_adapter.backend_name().to_string(),
-                            });
-                            self.start_event_forwarding().await;
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "JAB connection failed for Java window — falling back to UIA. \
-                                 If the tree ends up empty, run `jabswitch -enable`."
-                            );
-                            // fall through to UIA
-                        }
-                    }
-                }
-            }
-        }
-
-        info!(
-            "Connecting to accessibility source via {}",
-            self.native_adapter.backend_name()
-        );
-        self.native_adapter.connect(target, timeout_ms).await?;
+        self.connect_adapter(target, timeout_ms).await?;
 
         let _ = self.event_tx.send(A11yEvent::ConnectionChanged {
             connected: true,
@@ -176,6 +147,111 @@ impl AccessibilityManager {
         self.start_event_forwarding().await;
 
         Ok(())
+    }
+
+    /// Connect to `target` after ending the current connection.
+    ///
+    /// Unlike after [`Self::connect`], nothing of the previous target can be
+    /// read or acted on once this started, also if it fails or its caller goes
+    /// away: the manager is then disconnected, without a tree.
+    pub async fn move_to(
+        &mut self,
+        target: ConnectionTarget,
+        timeout_ms: u64,
+    ) -> anyhow::Result<()> {
+        self.unsettled = true;
+        self.cache.clear().await;
+        self.ref_manager.reset();
+        if self.native_adapter.is_connected() {
+            self.disconnect().await?;
+        }
+        if let Err(e) = self.connect(target, timeout_ms).await {
+            // An adapter can keep what a failed connect had begun.
+            if let Err(cleanup) = self.native_adapter.disconnect().await {
+                debug!("Disconnecting after a failed connect failed: {}", cleanup);
+            }
+            return Err(e);
+        }
+        self.unsettled = false;
+        Ok(())
+    }
+
+    /// Point the adapter that can read `target` at it.
+    async fn connect_adapter(
+        &mut self,
+        target: ConnectionTarget,
+        timeout_ms: u64,
+    ) -> anyhow::Result<()> {
+        // On Windows, detect Java Swing/AWT windows (SunAwtFrame, SWT_Window0,
+        // …) and route to the JAB adapter instead of UIA — UIA sees those
+        // windows as opaque HWNDs with zero child elements.
+        #[cfg(windows)]
+        {
+            let window = win32_routing::resolve_window(&target);
+            let target_pid = window.as_ref().map(|w| w.pid);
+            let java_class = window
+                .and_then(|w| w.class)
+                .filter(|class| win32_routing::is_java_window_class(class));
+            if let Some(class) = java_class {
+                info!(
+                    window_class = %class,
+                    "Detected Java window class — routing to JAB adapter"
+                );
+                let mut jab = Box::new(JabAdapter::new()) as Box<dyn PlatformAdapter>;
+                match jab.connect(target.clone(), timeout_ms).await {
+                    Ok(()) => {
+                        self.replace_adapter(jab).await;
+                        self.target_pid = target_pid;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            "JAB connection failed for Java window — falling back to UIA. \
+                             If the tree ends up empty, run `jabswitch -enable`."
+                        );
+                        // fall through to UIA
+                    }
+                }
+            }
+
+            // The JAB adapter reads Java windows only, so a manager that is on
+            // one goes back to the platform adapter for any other target.
+            if self.native_adapter.backend_name() == "jab" {
+                let mut platform = create_platform_adapter();
+                platform.connect(target, timeout_ms).await?;
+                self.replace_adapter(platform).await;
+                self.target_pid = target_pid;
+                return Ok(());
+            }
+
+            info!(
+                "Connecting to accessibility source via {}",
+                self.native_adapter.backend_name()
+            );
+            self.native_adapter.connect(target, timeout_ms).await?;
+            self.target_pid = target_pid;
+            Ok(())
+        }
+
+        #[cfg(not(windows))]
+        {
+            info!(
+                "Connecting to accessibility source via {}",
+                self.native_adapter.backend_name()
+            );
+            self.native_adapter.connect(target, timeout_ms).await
+        }
+    }
+
+    /// Put `adapter` in place, releasing the outgoing adapter's connection and
+    /// event registration.
+    #[cfg(windows)]
+    async fn replace_adapter(&mut self, adapter: Box<dyn PlatformAdapter>) {
+        let mut previous = std::mem::replace(&mut self.native_adapter, adapter);
+        if let Err(e) = previous.disconnect().await {
+            debug!("Disconnecting the replaced adapter failed: {}", e);
+        }
     }
 
     /// Subscribe to the active native adapter's event stream and forward every
@@ -257,7 +333,7 @@ impl AccessibilityManager {
 
     /// Whether connected to an accessibility source.
     pub fn is_connected(&self) -> bool {
-        self.native_adapter.is_connected()
+        !self.unsettled && self.native_adapter.is_connected()
     }
 
     /// Capture the accessibility tree, assign refs, and update the cache.
@@ -301,15 +377,17 @@ impl AccessibilityManager {
             snapshot.total_nodes, snapshot.interactive_nodes, generation
         );
 
-        // On Windows: if UIA returned effectively-empty tree AND the last
-        // connected HWND's process has jvm.dll loaded, emit a diagnostic
+        // On Windows: if UIA returned effectively-empty tree AND the
+        // connected window's process has jvm.dll loaded, emit a diagnostic
         // suggesting `jabswitch -enable`. This is a narrow diagnostic, not a
         // full resolver framework (see plan Phase 3).
         #[cfg(windows)]
         {
             if self.native_adapter.backend_name() == "uia"
                 && snapshot.total_nodes <= 1
-                && win32_routing::last_connected_target_is_jvm()
+                && self
+                    .target_pid
+                    .is_some_and(win32_routing::process_has_jvm_dll)
             {
                 warn!(
                     total_nodes = snapshot.total_nodes,
@@ -514,19 +592,15 @@ impl Drop for AccessibilityManager {
 // ---------------------------------------------------------------------------
 // Windows-only routing helpers
 //
-// - window_class_for_target: resolve a ConnectionTarget to its HWND's class
-//   name, so we can detect Swing/AWT frames and route to JAB.
+// - resolve_window: resolve a ConnectionTarget to its window's process and
+//   class name, so we can detect Swing/AWT frames and route to JAB.
 // - is_java_window_class: membership test over the known Java class prefixes.
-// - last_connected_target_is_jvm: EnumProcessModules-based probe for `jvm.dll`
-//   in the PID behind the most recent connection. Used to emit the jabswitch
-//   diagnostic from the capture path.
+// - process_has_jvm_dll: EnumProcessModules-based probe for `jvm.dll` in a
+//   PID. Used to emit the jabswitch diagnostic from the capture path.
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 mod win32_routing {
-    use std::sync::Mutex;
-
-    use once_cell::sync::Lazy;
     use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HMODULE, HWND, LPARAM};
     use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleFileNameExW};
     use windows::Win32::System::Threading::{
@@ -539,15 +613,16 @@ mod win32_routing {
 
     use super::ConnectionTarget;
 
-    /// The last `(hwnd, pid)` pair `AccessibilityManager::connect` resolved.
-    /// Read by `last_connected_target_is_jvm`. Stored as two primitives so the
-    /// `Mutex` is trivially `Send + Sync`.
-    static LAST_TARGET: Lazy<Mutex<Option<(isize, u32)>>> = Lazy::new(|| Mutex::new(None));
+    /// The top-level window behind a ConnectionTarget.
+    pub(super) struct ResolvedWindow {
+        pub(super) pid: u32,
+        /// `None` when the class name could not be read.
+        pub(super) class: Option<String>,
+    }
 
-    /// Resolve a ConnectionTarget into the class name of its top-level HWND,
-    /// if one exists. Returns None for Desktop and for titles/PIDs we can't
-    /// locate.
-    pub(super) fn window_class_for_target(target: &ConnectionTarget) -> Option<String> {
+    /// Resolve a ConnectionTarget to its top-level window, if one exists.
+    /// Returns None for Desktop and for titles/PIDs we can't locate.
+    pub(super) fn resolve_window(target: &ConnectionTarget) -> Option<ResolvedWindow> {
         let hwnd = match target {
             ConnectionTarget::Desktop => return None,
             ConnectionTarget::ProcessId(pid) => find_hwnd_by_pid(*pid)?,
@@ -555,8 +630,13 @@ mod win32_routing {
         };
         let mut pid: u32 = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        *LAST_TARGET.lock().unwrap() = Some((hwnd.0 as isize, pid));
+        Some(ResolvedWindow {
+            pid,
+            class: window_class(hwnd),
+        })
+    }
 
+    fn window_class(hwnd: HWND) -> Option<String> {
         let mut buf = [0u16; 256];
         let n = unsafe { GetClassNameW(hwnd, &mut buf) };
         if n <= 0 {
@@ -573,21 +653,13 @@ mod win32_routing {
         class.starts_with("SunAwt") || class == "SWT_Window0" || class == "JavaEmbeddedFrame"
     }
 
-    /// Probe the last-connected PID for `jvm.dll`. Returns `false` if we've
-    /// never connected, or if the process is not a JVM, or if we can't
-    /// enumerate modules (usually a permissions / architecture mismatch).
-    pub(super) fn last_connected_target_is_jvm() -> bool {
-        let pid = match *LAST_TARGET.lock().unwrap() {
-            Some((_, pid)) => pid,
-            None => return false,
-        };
-        process_has_jvm_dll(pid)
-    }
-
+    /// Whether `pid` has `jvm.dll` loaded. `false` also when its modules can't
+    /// be enumerated (usually a permissions / architecture mismatch).
+    ///
     /// EnumProcessModules-based probe. Safe for 64-bit → 64-bit inspection;
     /// 32-bit processes opened from a 64-bit runner will return `false`
     /// silently (the module list read path requires matching bitness).
-    fn process_has_jvm_dll(pid: u32) -> bool {
+    pub(super) fn process_has_jvm_dll(pid: u32) -> bool {
         let handle = unsafe {
             match OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) {
                 Ok(h) => h,

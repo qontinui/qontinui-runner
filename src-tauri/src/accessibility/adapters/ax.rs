@@ -665,11 +665,9 @@ impl PlatformAdapter for AxAdapter {
     }
 
     async fn connect(&mut self, target: ConnectionTarget, _timeout_ms: u64) -> anyhow::Result<()> {
-        let root_arc = self.root.clone();
-        let connected = self.connected.clone();
-        let handles = self.handles.clone();
-
-        spawn_blocking_tracked(move || {
+        // The new root is stored here, not by the blocking task: that task runs
+        // on when the caller goes away, and must not connect behind its back.
+        let root = spawn_blocking_tracked(move || {
             // Check accessibility trust
             let trusted = unsafe { AXIsProcessTrusted() };
             if !trusted {
@@ -697,21 +695,26 @@ impl PlatformAdapter for AxAdapter {
                 ConnectionTarget::WindowTitle(ref title) => find_window_by_title(title)?,
             };
 
-            handles.clear();
-            // element is already +1 from the Create/find function — store without extra retain
-            *root_arc.lock().unwrap() = Some(SendableAXElement::new(element));
-            connected.store(true, Ordering::Release);
-            debug!("AX adapter connected");
-            Ok(())
+            // element is already +1 from the Create/find function — wrap without extra retain
+            Ok(SendableAXElement::new(element))
         })
         .await
-        .context("spawn_blocking panicked")?
+        .context("spawn_blocking panicked")??;
+
+        // Fresh ones, because a capture whose caller went away can still be
+        // using the old ones, and holds the root's lock for its whole walk.
+        self.handles = Arc::new(HandleTable::new());
+        self.root = Arc::new(Mutex::new(Some(root)));
+        self.connected.store(true, Ordering::Release);
+        debug!("AX adapter connected");
+        Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        self.handles.clear();
-        // Drop the root element (CFRelease via SendableAXElement::drop)
-        *self.root.lock().unwrap() = None;
+        // Drops the elements (CFRelease via SendableAXElement::drop), or leaves
+        // them to a capture that is still running.
+        self.handles = Arc::new(HandleTable::new());
+        self.root = Arc::new(Mutex::new(None));
         self.connected.store(false, Ordering::Release);
         debug!("AX adapter disconnected");
         Ok(())

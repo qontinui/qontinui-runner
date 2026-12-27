@@ -33,12 +33,12 @@
 
 #![cfg(target_os = "windows")]
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::raw::{c_int, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
@@ -48,8 +48,8 @@ use tracing::{debug, trace, warn};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible,
+    DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG,
 };
 
 use super::super::events::A11yEvent;
@@ -59,6 +59,9 @@ use super::super::model::{
 use super::super::traits::{
     ConnectionTarget, InteractionParams, InteractionResult, PlatformAdapter,
 };
+use super::dll_calls::{run_alone, run_walk, DllLock, Stopped, Walk, WalkLimits};
+use super::java_refs::{JavaRefs, ROOT_ID};
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 // ---------------------------------------------------------------------------
 // FFI types & constants
@@ -211,9 +214,27 @@ type FnSetTextContents =
 // Bundled DLL function pointers
 // ---------------------------------------------------------------------------
 
-/// Holds the loaded DLL plus resolved symbols. We never unload the library for
-/// the lifetime of the process (Java's JVM state is tied to the DLL, and the
-/// runner creates at most one JabAdapter).
+/// The one loaded DLL of this process, shared by every [`JabAdapter`]. It is
+/// never unloaded: Java's JVM state is tied to the DLL, so an adapter that
+/// disconnects must not take it away from the others.
+static SHARED_DLL: Mutex<Option<Arc<JabDll>>> = Mutex::new(None);
+
+/// Held during every call into the DLL. Its documentation does not say that it
+/// may be called from several threads at once, and several connections use it.
+static JAB_CALLS: DllLock = DllLock::const_new(());
+
+/// For reading a tree, and for releasing the references of one.
+const WALK_LIMITS: WalkLimits = WalkLimits {
+    total: Duration::from_secs(60),
+    slow: Duration::from_secs(1),
+    slow_failures: 3,
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Holds the loaded DLL plus resolved symbols. See [`JabDll::shared`].
 struct JabDll {
     /// Keep the library alive — symbols reference into this allocation.
     _library: Library,
@@ -228,14 +249,57 @@ struct JabDll {
     set_text_contents: FnSetTextContents,
 }
 
-// SAFETY: The underlying DLL stores no per-thread state we access; JAB is
-// documented to be callable from any thread as long as Windows_run has been
-// called at startup. We therefore treat the resolved function pointers as
+// SAFETY: The underlying DLL stores no per-thread state we access. Its window
+// lives on the thread `JabDll::start` keeps, and calls are made one at a time
+// under `JAB_CALLS`. We therefore treat the resolved function pointers as
 // Send + Sync.
 unsafe impl Send for JabDll {}
 unsafe impl Sync for JabDll {}
 
 impl JabDll {
+    /// The process-wide DLL, loaded on first use. A failed load is not
+    /// remembered, so enabling the bridge later works without a restart.
+    fn shared() -> anyhow::Result<Arc<Self>> {
+        let mut slot = lock(&SHARED_DLL);
+        if let Some(dll) = slot.as_ref() {
+            return Ok(dll.clone());
+        }
+        let dll = Self::start()?;
+        *slot = Some(dll.clone());
+        Ok(dll)
+    }
+
+    /// Load the DLL and call `Windows_run()`, which Java Access Bridge requires
+    /// once per process before any other call. It makes a window that JVMs send
+    /// messages to, and Windows destroys a window with the thread that made it.
+    /// So that thread stays, and handles the messages, for the life of the
+    /// process; a thread of the blocking pool would end when idle.
+    fn start() -> anyhow::Result<Arc<Self>> {
+        let (started, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("java-access-bridge".to_string())
+            .spawn(move || {
+                let dll = match Self::load() {
+                    Ok(dll) => Arc::new(dll),
+                    Err(e) => {
+                        let _ = started.send(Err(e));
+                        return;
+                    }
+                };
+                unsafe { (dll.windows_run)() };
+                let _ = started.send(Ok(dll));
+
+                let mut message = MSG::default();
+                while unsafe { GetMessageW(&mut message, HWND::default(), 0, 0) }.0 > 0 {
+                    unsafe { DispatchMessageW(&message) };
+                }
+            })
+            .context("Failed to start the Java Access Bridge thread")?;
+        result
+            .recv()
+            .context("The Java Access Bridge thread ended while loading")?
+    }
+
     /// Try to load `WindowsAccessBridge-64.dll` from the system search path.
     ///
     /// Returns a structured error if the DLL can't be found or doesn't expose
@@ -320,8 +384,8 @@ fn encode_utf16_z(s: &str) -> Vec<u16> {
 // Handle table
 // ---------------------------------------------------------------------------
 
-/// `(vm_id, accessible_context)` pair for a live JAB element. The adapter
-/// releases each pair via `releaseJavaObject` when the table is cleared.
+/// `(vm_id, accessible_context)` pair for a live JAB element. Each pair is
+/// released once via `releaseJavaObject`; see [`JavaRefs`].
 #[derive(Clone, Copy)]
 struct JabHandle {
     vm_id: VmId,
@@ -575,206 +639,64 @@ fn find_window(target: EnumTarget) -> Option<HWND> {
 // ---------------------------------------------------------------------------
 
 /// Windows Java Access Bridge adapter.
+///
+/// Every call into the DLL can wait for the Java application, so it runs on a
+/// blocking thread (see [`super::dll_calls`]) and never on a runtime worker.
+#[derive(Default)]
 pub struct JabAdapter {
-    dll: Arc<Mutex<Option<Arc<JabDll>>>>,
-    /// `(vm_id, root accessible context)` once connected.
-    root: Arc<Mutex<Option<JabHandle>>>,
-    /// `handle_id → JabHandle`. We release each mapping on disconnect.
-    handles: Arc<Mutex<HashMap<u64, JabHandle>>>,
-    next_handle: AtomicU64,
+    connection: Option<Arc<JabConnection>>,
+}
+
+/// What the adapter holds of one Java window. The Java references are released
+/// in the background once it is dropped.
+struct JabConnection {
+    dll: Arc<JabDll>,
+    refs: Mutex<JavaRefs<JabHandle>>,
     next_ref: AtomicU64,
-    connected: AtomicBool,
 }
 
 impl JabAdapter {
     pub fn new() -> Self {
-        Self {
-            dll: Arc::new(Mutex::new(None)),
-            root: Arc::new(Mutex::new(None)),
-            handles: Arc::new(Mutex::new(HashMap::new())),
-            next_handle: AtomicU64::new(1),
-            next_ref: AtomicU64::new(1),
-            connected: AtomicBool::new(false),
-        }
+        Self::default()
     }
 
-    /// Load the DLL on first use. We lazily load so that constructing a
-    /// `JabAdapter` on a machine without JAB succeeds — the failure surfaces
-    /// only when someone actually tries to connect.
-    fn ensure_dll(&self) -> anyhow::Result<Arc<JabDll>> {
-        let mut slot = self.dll.lock().unwrap();
-        if let Some(d) = slot.as_ref() {
-            return Ok(d.clone());
-        }
-        let loaded = JabDll::load()?;
-        // Java Access Bridge requires `Windows_run()` to be called once per
-        // process before any other API. Calling it twice is harmless.
-        unsafe { (loaded.windows_run)() };
-        let arc = Arc::new(loaded);
-        *slot = Some(arc.clone());
-        Ok(arc)
+    fn connection(&self) -> anyhow::Result<Arc<JabConnection>> {
+        self.connection
+            .clone()
+            .context("JAB adapter is not connected")
     }
+}
 
-    fn alloc_ref(&self) -> String {
-        let id = self.next_ref.fetch_add(1, Ordering::Relaxed);
-        format!("@e{id}")
+/// Release `handles` without waiting for it. An application that does not
+/// answer keeps the rest; they end with its JVM.
+fn release_in_background(dll: Arc<JabDll>, handles: Vec<JabHandle>) {
+    if handles.is_empty() {
+        return;
     }
-
-    fn register_handle(&self, h: JabHandle) -> u64 {
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.handles.lock().unwrap().insert(id, h);
-        id
-    }
-
-    fn get_handle(&self, id: u64) -> Option<JabHandle> {
-        self.handles.lock().unwrap().get(&id).copied()
-    }
-
-    /// Release every stored `(vm_id, ac)` pair. Called on disconnect and when
-    /// starting a fresh tree capture.
-    fn release_all_handles(&self, dll: &JabDll) {
-        let mut map = self.handles.lock().unwrap();
-        for (_, h) in map.drain() {
-            unsafe { (dll.release_java_object)(h.vm_id, h.ac) };
-        }
-    }
-
-    /// Build a tree node for the given `(vm_id, ac)` handle. The caller owns
-    /// the handle; this function either stores it (via `register_handle`) or
-    /// releases it if the node is rejected (hidden / depth-limited).
-    fn build_node(
-        &self,
-        dll: &JabDll,
-        handle: JabHandle,
-        depth: u32,
-        max_depth: Option<u32>,
-        include_hidden: bool,
-    ) -> Option<UnifiedNode> {
-        if let Some(max) = max_depth {
-            if depth > max {
+    let release = move || {
+        let walk = Walk::unattended(&JAB_CALLS, WALK_LIMITS);
+        for handle in handles {
+            let released = walk.call(|| {
                 unsafe { (dll.release_java_object)(handle.vm_id, handle.ac) };
-                return None;
+                Some(())
+            });
+            if let Err(stopped) = released {
+                debug!("Some Java references were not released: {stopped}");
+                return;
             }
         }
-
-        let mut info = AccessibleContextInfo::default();
-        let ok = unsafe { (dll.get_accessible_context_info)(handle.vm_id, handle.ac, &mut info) };
-        if ok == 0 {
-            unsafe { (dll.release_java_object)(handle.vm_id, handle.ac) };
-            return None;
-        }
-
-        let role_str = decode_utf16_z(&info.role_en_us);
-        let role = map_jab_role(&role_str);
-        let states_str = decode_utf16_z(&info.states_en_us);
-        let state = parse_jab_states(&states_str);
-
-        if state.is_hidden && !include_hidden {
-            unsafe { (dll.release_java_object)(handle.vm_id, handle.ac) };
-            return None;
-        }
-
-        let name_str = decode_utf16_z(&info.name);
-        let name = if name_str.is_empty() {
-            None
-        } else {
-            Some(name_str)
-        };
-        let desc_str = decode_utf16_z(&info.description);
-        let description = if desc_str.is_empty() {
-            None
-        } else {
-            Some(desc_str)
-        };
-
-        let bounds = if info.width > 0 && info.height > 0 {
-            Some(UnifiedBounds {
-                x: info.x,
-                y: info.y,
-                width: info.width,
-                height: info.height,
-            })
-        } else {
-            None
-        };
-
-        let supported_patterns = patterns_for(&info, role);
-        let is_interactive = role.is_interactive_role() || !supported_patterns.is_empty();
-
-        // Walk children. Each `getAccessibleChildFromContext` call returns a
-        // fresh `jobject` that we either adopt into the handle table or
-        // release recursively via `build_node`.
-        let mut children = Vec::new();
-        let recurse = max_depth.is_none_or(|m| depth < m);
-        if recurse {
-            for i in 0..info.children_count {
-                let child_ac =
-                    unsafe { (dll.get_accessible_child_from_context)(handle.vm_id, handle.ac, i) };
-                if child_ac == 0 {
-                    continue;
-                }
-                let child_handle = JabHandle {
-                    vm_id: handle.vm_id,
-                    ac: child_ac,
-                };
-                if let Some(child) =
-                    self.build_node(dll, child_handle, depth + 1, max_depth, include_hidden)
-                {
-                    children.push(child);
-                }
-            }
-        }
-
-        // Keep this handle alive for later interactions.
-        let handle_id = self.register_handle(handle);
-
-        Some(UnifiedNode {
-            ref_id: self.alloc_ref(),
-            role,
-            name,
-            value: None,
-            description,
-            bounds,
-            state,
-            is_interactive,
-            level: None,
-            automation_id: None,
-            class_name: if role_str.is_empty() {
-                None
-            } else {
-                Some(role_str)
-            },
-            html_tag: None,
-            url: None,
-            children,
-            source: NodeSource::Uia, // Tracked as UIA-family for now; see NodeSource note below.
-            platform_handle: Some(handle_id),
-            supported_patterns,
-            generation: 0,
-        })
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        drop(spawn_blocking_tracked(release));
+    } else {
+        release();
     }
 }
 
-impl Default for JabAdapter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// Note on `NodeSource`: the enum is (Uia, Atspi, Ax, Fused). Adding a `Jab`
-// variant would ripple through the serialized snapshot schema and the Python
-// side's fusion routing — a larger change than Phase 3 wants. We therefore tag
-// JAB-sourced nodes as `NodeSource::Uia` (same platform family) and let
-// `AccessibilityManager::backend_name()` distinguish the two at a higher layer.
-
-#[async_trait]
-impl PlatformAdapter for JabAdapter {
-    fn backend_name(&self) -> &'static str {
-        "jab"
-    }
-
-    async fn connect(&mut self, target: ConnectionTarget, _timeout_ms: u64) -> anyhow::Result<()> {
-        let dll = self.ensure_dll()?;
+impl JabConnection {
+    /// Connect to the Java window of `target`. The caller has the DLL to itself.
+    fn open(target: ConnectionTarget) -> anyhow::Result<Self> {
+        let dll = JabDll::shared()?;
 
         // Resolve the target to an HWND.
         let hwnd: HWND = match target {
@@ -814,117 +736,170 @@ impl PlatformAdapter for JabAdapter {
             );
         }
 
-        *self.root.lock().unwrap() = Some(JabHandle { vm_id, ac });
-        self.connected.store(true, Ordering::Release);
         debug!(hwnd = ?hwnd.0, vm_id, "JAB adapter connected");
-        Ok(())
+        Ok(Self {
+            dll,
+            refs: Mutex::new(JavaRefs::new(JabHandle { vm_id, ac })),
+            next_ref: AtomicU64::new(1),
+        })
     }
 
-    async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if let Some(dll) = self.dll.lock().unwrap().as_ref().cloned() {
-            self.release_all_handles(&dll);
-            if let Some(root) = self.root.lock().unwrap().take() {
-                unsafe { (dll.release_java_object)(root.vm_id, root.ac) };
-            }
-        }
-        self.connected.store(false, Ordering::Release);
-        Ok(())
+    fn alloc_ref(&self) -> String {
+        let id = self.next_ref.fetch_add(1, Ordering::Relaxed);
+        format!("@e{id}")
     }
 
-    fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
-    }
-
-    async fn capture_tree(
+    fn capture_tree(
         &self,
+        walk: &Walk,
         max_depth: Option<u32>,
         include_hidden: bool,
     ) -> anyhow::Result<UnifiedNode> {
-        if !self.is_connected() {
-            bail!("JAB adapter is not connected");
-        }
-        let dll = self
-            .dll
-            .lock()
-            .unwrap()
-            .as_ref()
-            .cloned()
-            .context("JAB DLL unexpectedly missing after connect()")?;
-
-        // Reset the handle table — old element handles would reference a stale
-        // tree after a UI repaint. We keep the root handle because the caller
-        // still needs it after this capture.
-        self.release_all_handles(&dll);
+        // Old element handles would reference a stale tree after a repaint.
+        // Taken during a turn, so that a capture given up before it began does
+        // not take those of a later one.
+        let old = walk
+            .call(|| Some(lock(&self.refs).take_elements()))
+            .context("Reading the Java window was stopped")?
+            .unwrap_or_default();
+        release_in_background(self.dll.clone(), old);
         self.next_ref.store(1, Ordering::Relaxed);
-        self.next_handle.store(1, Ordering::Relaxed);
 
-        let root = self
-            .root
-            .lock()
-            .unwrap()
-            .as_ref()
-            .copied()
+        let root = lock(&self.refs)
+            .root()
             .context("No JAB root context — not connected")?;
+        self.build_node(walk, root, 0, max_depth, include_hidden)
+            .context("Reading the Java window was stopped")?
+            .context("JAB root produced no tree (hidden or inaccessible?)")
+    }
 
-        // `build_node` releases the handle we give it on failure paths; we
-        // need to pass in a fresh borrow (the root must *not* be freed on
-        // capture). The simplest correct dance is to pretend the root is a
-        // fresh child by *not* calling releaseJavaObject on it — instead we
-        // register it into the handle table and trust `disconnect` /
-        // subsequent `release_all_handles` to clean it up. But we still need
-        // a live root context after capture for future interactions. We
-        // duplicate by calling `getAccessibleChildFromContext` with index -1?
-        // No — JAB doesn't expose a duplicate call. Instead, we pass `root`
-        // in, and prevent `build_node` from releasing it by re-storing it
-        // into `self.root` after capture.
-        //
-        // Implementation: walk the root directly with a guard that re-stores
-        // it on drop.
-        let tree = self
-            .build_node(&dll, root, 0, max_depth, include_hidden)
-            .context("JAB root produced no tree (hidden or inaccessible?)")?;
+    /// Build a tree node for the given `(vm_id, ac)` handle, or `None` if it is
+    /// hidden or cannot be read. The handle of an element is stored in any case,
+    /// and released by the next capture or with the connection. The root (depth
+    /// 0) stays with the connection.
+    fn build_node(
+        &self,
+        walk: &Walk,
+        handle: JabHandle,
+        depth: u32,
+        max_depth: Option<u32>,
+        include_hidden: bool,
+    ) -> Result<Option<UnifiedNode>, Stopped> {
+        let dll = &self.dll;
+        let handle_id = if depth == 0 {
+            ROOT_ID
+        } else {
+            lock(&self.refs).add_element(handle)
+        };
 
-        // `build_node` captured the root into the handle table — good. But
-        // the caller's stored `self.root` was consumed (we passed it by
-        // value). Re-read it out of the handle table so disconnect can still
-        // release it. The last entry added corresponds to the root itself.
-        // Simpler: iterate the handle table and pick the matching ac.
-        {
-            let map = self.handles.lock().unwrap();
-            let rehydrated = map
-                .values()
-                .find(|h| h.ac == root.ac && h.vm_id == root.vm_id)
-                .copied();
-            if let Some(h) = rehydrated {
-                *self.root.lock().unwrap() = Some(h);
+        let mut info = AccessibleContextInfo::default();
+        let read = walk.call(|| {
+            let ok =
+                unsafe { (dll.get_accessible_context_info)(handle.vm_id, handle.ac, &mut info) };
+            (ok != 0).then_some(())
+        })?;
+        if read.is_none() {
+            return Ok(None);
+        }
+
+        let role_str = decode_utf16_z(&info.role_en_us);
+        let role = map_jab_role(&role_str);
+        let states_str = decode_utf16_z(&info.states_en_us);
+        let state = parse_jab_states(&states_str);
+
+        if state.is_hidden && !include_hidden {
+            return Ok(None);
+        }
+
+        let name_str = decode_utf16_z(&info.name);
+        let name = if name_str.is_empty() {
+            None
+        } else {
+            Some(name_str)
+        };
+        let desc_str = decode_utf16_z(&info.description);
+        let description = if desc_str.is_empty() {
+            None
+        } else {
+            Some(desc_str)
+        };
+
+        let bounds = if info.width > 0 && info.height > 0 {
+            Some(UnifiedBounds {
+                x: info.x,
+                y: info.y,
+                width: info.width,
+                height: info.height,
+            })
+        } else {
+            None
+        };
+
+        let supported_patterns = patterns_for(&info, role);
+        let is_interactive = role.is_interactive_role() || !supported_patterns.is_empty();
+
+        // Walk children. Each `getAccessibleChildFromContext` call returns a
+        // fresh `jobject`, which `build_node` stores.
+        let mut children = Vec::new();
+        let recurse = max_depth.is_none_or(|m| depth < m);
+        if recurse {
+            for i in 0..info.children_count {
+                let child_ac = walk.call(|| {
+                    let ac = unsafe {
+                        (dll.get_accessible_child_from_context)(handle.vm_id, handle.ac, i)
+                    };
+                    (ac != 0).then_some(ac)
+                })?;
+                let Some(ac) = child_ac else {
+                    continue;
+                };
+                let child_handle = JabHandle {
+                    vm_id: handle.vm_id,
+                    ac,
+                };
+                if let Some(child) =
+                    self.build_node(walk, child_handle, depth + 1, max_depth, include_hidden)?
+                {
+                    children.push(child);
+                }
             }
         }
 
-        Ok(tree)
+        Ok(Some(UnifiedNode {
+            ref_id: self.alloc_ref(),
+            role,
+            name,
+            value: None,
+            description,
+            bounds,
+            state,
+            is_interactive,
+            level: None,
+            automation_id: None,
+            class_name: if role_str.is_empty() {
+                None
+            } else {
+                Some(role_str)
+            },
+            html_tag: None,
+            url: None,
+            children,
+            source: NodeSource::Uia, // Tracked as UIA-family for now; see NodeSource note below.
+            platform_handle: Some(handle_id),
+            supported_patterns,
+            generation: 0,
+        }))
     }
 
-    async fn subscribe_events(&self) -> anyhow::Result<Option<mpsc::Receiver<A11yEvent>>> {
-        // JAB event subscription requires per-callback C trampolines + a
-        // Windows message pump on the thread that called `Windows_run`.
-        // Deferred to a Phase 3 follow-up.
-        Ok(None)
-    }
-
-    async fn interact(
+    fn interact(
         &self,
         platform_handle: u64,
         pattern: InteractionPattern,
         params: InteractionParams,
     ) -> anyhow::Result<InteractionResult> {
-        let dll = self
-            .dll
-            .lock()
-            .unwrap()
-            .as_ref()
-            .cloned()
-            .context("JAB DLL not loaded")?;
-        let h = self
-            .get_handle(platform_handle)
+        let dll = &self.dll;
+        let h = lock(&self.refs)
+            .get(platform_handle)
             .ok_or_else(|| anyhow!("JAB handle {platform_handle} not found"))?;
 
         match pattern {
@@ -1009,15 +984,12 @@ impl PlatformAdapter for JabAdapter {
         }
     }
 
-    async fn supported_patterns(&self, platform_handle: u64) -> Vec<InteractionPattern> {
-        let Some(dll) = self.dll.lock().unwrap().as_ref().cloned() else {
-            return vec![];
-        };
-        let Some(h) = self.get_handle(platform_handle) else {
+    fn supported_patterns(&self, platform_handle: u64) -> Vec<InteractionPattern> {
+        let Some(h) = lock(&self.refs).get(platform_handle) else {
             return vec![];
         };
         let mut info = AccessibleContextInfo::default();
-        let ok = unsafe { (dll.get_accessible_context_info)(h.vm_id, h.ac, &mut info) };
+        let ok = unsafe { (self.dll.get_accessible_context_info)(h.vm_id, h.ac, &mut info) };
         if ok == 0 {
             return vec![];
         }
@@ -1027,14 +999,82 @@ impl PlatformAdapter for JabAdapter {
     }
 }
 
-impl Drop for JabAdapter {
+impl Drop for JabConnection {
     fn drop(&mut self) {
-        if let Some(dll) = self.dll.lock().unwrap().as_ref().cloned() {
-            self.release_all_handles(&dll);
-            if let Some(root) = self.root.lock().unwrap().take() {
-                unsafe { (dll.release_java_object)(root.vm_id, root.ac) };
-            }
-        }
+        let all = lock(&self.refs).take_all();
+        release_in_background(self.dll.clone(), all);
+    }
+}
+
+// Note on `NodeSource`: the enum is (Uia, Atspi, Ax, Fused). Adding a `Jab`
+// variant would ripple through the serialized snapshot schema and the Python
+// side's fusion routing — a larger change than Phase 3 wants. We therefore tag
+// JAB-sourced nodes as `NodeSource::Uia` (same platform family) and let
+// `AccessibilityManager::backend_name()` distinguish the two at a higher layer.
+
+#[async_trait]
+impl PlatformAdapter for JabAdapter {
+    fn backend_name(&self) -> &'static str {
+        "jab"
+    }
+
+    async fn connect(&mut self, target: ConnectionTarget, _timeout_ms: u64) -> anyhow::Result<()> {
+        // If the caller goes away meanwhile, the result is dropped, and with
+        // it the Java reference.
+        let connection = run_alone(&JAB_CALLS, move || JabConnection::open(target)).await??;
+        self.connection = Some(Arc::new(connection));
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.connection = None;
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    async fn capture_tree(
+        &self,
+        max_depth: Option<u32>,
+        include_hidden: bool,
+    ) -> anyhow::Result<UnifiedNode> {
+        let connection = self.connection()?;
+        run_walk(&JAB_CALLS, WALK_LIMITS, move |walk| {
+            connection.capture_tree(walk, max_depth, include_hidden)
+        })
+        .await?
+    }
+
+    async fn subscribe_events(&self) -> anyhow::Result<Option<mpsc::Receiver<A11yEvent>>> {
+        // JAB event subscription requires a C callback per event kind.
+        // Deferred to a Phase 3 follow-up.
+        Ok(None)
+    }
+
+    async fn interact(
+        &self,
+        platform_handle: u64,
+        pattern: InteractionPattern,
+        params: InteractionParams,
+    ) -> anyhow::Result<InteractionResult> {
+        let connection = self.connection()?;
+        run_alone(&JAB_CALLS, move || {
+            connection.interact(platform_handle, pattern, params)
+        })
+        .await?
+    }
+
+    async fn supported_patterns(&self, platform_handle: u64) -> Vec<InteractionPattern> {
+        let Ok(connection) = self.connection() else {
+            return vec![];
+        };
+        run_alone(&JAB_CALLS, move || {
+            connection.supported_patterns(platform_handle)
+        })
+        .await
+        .unwrap_or_default()
     }
 }
 

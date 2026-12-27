@@ -325,3 +325,135 @@ mod tests {
         println!("\nCalculator test complete.");
     }
 }
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod linux_tests {
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    use crate::accessibility::adapters::create_platform_adapter;
+    use crate::accessibility::events::{A11yEvent, EventReceiver};
+    use crate::accessibility::traits::ConnectionTarget;
+    use crate::accessibility::AccessibilityManager;
+
+    /// A window with one button that adds a label when clicked.
+    const WINDOW: &str = r#"
+import sys, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+window = Gtk.Window(title=sys.argv[1])
+box = Gtk.Box()
+button = Gtk.Button(label="Press " + sys.argv[1])
+def clicked(_):
+    label = Gtk.Label(label="Pressed " + sys.argv[1])
+    box.add(label)
+    label.show()
+button.connect("clicked", clicked)
+box.add(button)
+window.add(box)
+window.show_all()
+Gtk.main()
+"#;
+
+    /// Ends the window's process with the test, also when it fails.
+    struct Window(Child);
+
+    impl Window {
+        fn open(title: &str) -> Self {
+            let child = Command::new("python3")
+                .args(["-c", WINDOW, title])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("python3 should start");
+            Self(child)
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn connected_to(title: &str) -> AccessibilityManager {
+        let mut manager = AccessibilityManager::with_adapter(create_platform_adapter());
+        for _ in 0..100 {
+            let target = ConnectionTarget::WindowTitle(title.to_string());
+            if manager.connect(target, 10_000).await.is_ok() {
+                return manager;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("the window {title} did not appear");
+    }
+
+    /// The captured text, once it contains `expected`.
+    async fn text_with(manager: &mut AccessibilityManager, expected: &str) -> String {
+        let mut text = String::new();
+        for _ in 0..50 {
+            manager.capture(None, false).await.unwrap();
+            text = manager.to_ai_context(100, false).await;
+            if text.contains(expected) {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("no {expected:?} in {text}");
+    }
+
+    async fn press(manager: &AccessibilityManager, title: &str) {
+        let snapshot = manager.snapshot().await.unwrap();
+        let label = format!("Press {title}");
+        let buttons = manager.query().by_label(label.as_str()).interactive();
+        let button = buttons.find_first(&snapshot.root).unwrap();
+        let result = manager.click(&button.ref_id).await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+    }
+
+    async fn hears_a_change(events: &mut EventReceiver) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                events.recv().await.expect("the channel should be open"),
+                A11yEvent::StructureChanged { .. }
+            ) {}
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Two managers in one process read, act on and hear their own windows,
+    /// and one goes on after the other has disconnected.
+    ///
+    /// Opens its own windows (python3 with GTK 3), so give it a private
+    /// display and bus:
+    ///
+    /// ```bash
+    /// xvfb-run -a dbus-run-session -- cargo test --lib two_managers -- --ignored
+    /// ```
+    #[tokio::test]
+    #[ignore] // Requires a display, an AT-SPI bus and GTK 3
+    async fn two_managers_work_side_by_side() {
+        let _windows = [Window::open("Alpha"), Window::open("Beta")];
+        let mut alpha = connected_to("Alpha").await;
+        let mut beta = connected_to("Beta").await;
+
+        let read = text_with(&mut beta, "Press Beta").await;
+        assert!(!read.contains("Alpha"));
+        let read = text_with(&mut alpha, "Press Alpha").await;
+        assert!(!read.contains("Beta"));
+
+        press(&alpha, "Alpha").await;
+        text_with(&mut alpha, "Pressed Alpha").await;
+        let read = text_with(&mut beta, "Press Beta").await;
+        assert!(!read.contains("Pressed"));
+
+        alpha.disconnect().await.unwrap();
+        assert!(beta.has_native_events());
+        let mut events = beta.subscribe();
+        press(&beta, "Beta").await;
+        assert!(hears_a_change(&mut events).await);
+        text_with(&mut beta, "Pressed Beta").await;
+    }
+}

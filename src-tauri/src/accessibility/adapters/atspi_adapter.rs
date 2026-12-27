@@ -487,8 +487,7 @@ impl AtspiAdapter {
                 .unwrap_or_else(|_| InterfaceSet::empty());
 
             // Convert AT-SPI states.
-            let is_hidden = state_set.contains(State::Defunct)
-                || (!state_set.contains(State::Showing) && !state_set.contains(State::Visible));
+            let is_hidden = is_hidden(role, &state_set);
 
             // Skip hidden nodes unless requested.
             if is_hidden && !include_hidden {
@@ -1269,6 +1268,18 @@ fn map_atspi_role(role: Role) -> UnifiedRole {
     }
 }
 
+/// Whether an element is not on the screen. The desktop and an application
+/// have no visibility states at all, only their windows do. Reading that as
+/// hidden would make every capture fail at its root.
+fn is_hidden(role: Role, state_set: &atspi::StateSet) -> bool {
+    if state_set.contains(State::Defunct) {
+        return true;
+    }
+    !matches!(role, Role::Application | Role::DesktopFrame)
+        && !state_set.contains(State::Showing)
+        && !state_set.contains(State::Visible)
+}
+
 /// Convert AT-SPI `StateSet` flags to `UnifiedState`.
 fn convert_atspi_state(state_set: &atspi::StateSet) -> UnifiedState {
     UnifiedState {
@@ -1342,6 +1353,22 @@ mod tests {
             Some(A11yEvent::FocusChanged { ref_id, node_name }) => Some((ref_id, node_name)),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_desktop_or_application_without_states_is_not_hidden() {
+        let none = atspi::StateSet::empty();
+        assert!(!is_hidden(Role::DesktopFrame, &none));
+        assert!(!is_hidden(Role::Application, &none));
+        assert!(is_hidden(Role::Frame, &none));
+        assert!(!is_hidden(
+            Role::Frame,
+            &atspi::StateSet::new(State::Showing)
+        ));
+        assert!(is_hidden(
+            Role::Application,
+            &atspi::StateSet::new(State::Defunct)
+        ));
     }
 
     #[test]
