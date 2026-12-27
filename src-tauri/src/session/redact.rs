@@ -30,15 +30,21 @@ static SECRET_RE: Lazy<Regex> = Lazy::new(|| {
         .expect("secret redaction regex is a valid literal")
 });
 
-/// Loopback-credential header sweep: the runner's own `X-Coord-…` /
-/// `X-Qontinui-…` `-Key` and `-Token` headers, whose names carry none of the
-/// words [`SECRET_RE`] looks for. Covers a header line (`curl -H`, a header
-/// dump) and the JSON form an `.mcp.json` carries, escaped or not. The
-/// minimum-length bound keeps placeholders and prose unmasked.
+/// Loopback-credential sweep: the runner's own credential headers
+/// (`X-Coord-…` / `X-Qontinui-…` `-Key`, `-Token` and `-Proof`,
+/// `X-UI-Bridge-Auth` and `-Tab-Key`) and `QONTINUI_…` `KEY` / `NONCE`
+/// environment variables, most of which [`SECRET_RE`] has no word for. Covers
+/// header lines, `NAME=value`, JSON at any escape depth, quoted call arguments,
+/// indexed assignment, and a `${VAR:-default}` reference's default. The
+/// minimum-length bound keeps placeholders and prose unmasked. A bare value
+/// printed with no name beside it is not catchable here.
 static PROXY_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r#"(?i)\b(x-(?:coord|qontinui)-[a-z0-9-]*(?:key|token))((?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([A-Za-z0-9._~+/=-]{8,})"#,
-    )
+    Regex::new(concat!(
+        r#"(?i)\b(x-(?:coord|qontinui)-[a-z0-9-]*(?:key|token|proof)|x-ui-bridge-(?:auth|tab-key)"#,
+        r#"|qontinui_[a-z0-9_]*(?:key|nonce)[a-z0-9_]*)"#,
+        r#"((?:(?:\\*["'])?\]?\s*[:=]\s*(?:\\*["'])?|\\*["']\s*,\s*\\*["'])(?:\$\{[a-z0-9_]+:-)?)"#,
+        r#"([A-Za-z0-9._~+/=-]{8,})"#,
+    ))
     .expect("proxy header redaction regex is a valid literal")
 });
 
@@ -502,11 +508,22 @@ mod tests {
             "X-Coord-Mcp-Proxy-Key",
             "X-Qontinui-Loopback-Key",
             "x-qontinui-permreq-key",
+            "x-qontinui-terminal-proof",
+            "x-ui-bridge-auth",
+            "x-ui-bridge-tab-key",
+            "QONTINUI_PERMREQ_KEY",
+            "QONTINUI_PERMREQ_NONCE",
+            "QONTINUI_RUNNER_LOOPBACK_KEY",
         ] {
             for (before, after) in [
                 (format!("curl -H '{name}: "), "' http://127.0.0.1:9876"),
                 (format!("{{\"{name}\": \""), "\"}"),
                 (format!("{{\\\"{name}\\\":\\\""), "\\\"}"),
+                (format!("{{\\\\\\\"{name}\\\\\\\":\\\\\\\""), "\\\\\\\"}"),
+                (format!("{name}="), "\nPATH=/usr/bin"),
+                (format!("(\"{name}\", \""), "\")"),
+                (format!("$h['{name}'] = '"), "'"),
+                (format!("\"{name}\": \"${{SOME_VAR_1:-"), "}\""),
             ] {
                 let input = format!("{before}{key}{after}");
                 let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
