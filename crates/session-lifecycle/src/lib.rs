@@ -35,6 +35,7 @@ pub mod state;
 pub mod stray;
 #[cfg(test)]
 mod testkit;
+pub mod verdict;
 
 pub use classify_child::{
     classify_child, classify_child_with_strays, classify_session, classify_session_with_strays,
