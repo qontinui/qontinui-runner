@@ -675,7 +675,11 @@ gen_events_markdown_premise_violations() {
 gen_events_bundle_premise_violations() {
     local dir="$1" probe_failed=0 found=0 as_rust names schema tree_names line arm_rc
     as_rust="$(gen_events_premise_grep "$dir" -l -E "$GEN_EVENTS_AS_RUST_RE" | LC_ALL=C sort)" || probe_failed=1
-    names="$(gen_events_premise_grep "$dir" -l -E 'fleet_skills|\.(sh|py)"' | LC_ALL=C sort)" || probe_failed=1
+    # A quoted PATH ending in .sh or .py. No path in this tree holds a space, so
+    # a command line such as "bash x.sh" is not one and names no file here. Not
+    # seen: a literal with a space, or begun on an earlier line, that also spells
+    # fleet_skills in pieces.
+    names="$(gen_events_premise_grep "$dir" -l -E 'fleet_skills|"[^"[:space:]]*\.(sh|py)"' | LC_ALL=C sort)" || probe_failed=1
     schema="$(gen_events_premise_grep "$dir" -l -F 'JsonSchema' | LC_ALL=C sort)" || probe_failed=1
     tree_names="$(gen_events_premise_grep "$dir" -l -F 'fleet_skills' | LC_ALL=C sort)" || probe_failed=1
     # As in the markdown premise, a failed probe's ERROR line lands in the list
