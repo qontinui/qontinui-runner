@@ -108,14 +108,16 @@
 #
 # The rows that need no drive at all are observable on any boot:
 #
-#     workspace_root       always observed
+#     workspace_root       always observed. dev 'exe_relative_checkout' vs
+#                          published 'unresolved' is an allowlisted pair;
+#                          dev 'operator_checkout' vs 'unresolved' is a defect.
 #     bundled_resources    observed once the app handle exists
 #     spec_pages           observed only if the warm-up read succeeds
 #     session_cli          always observed -- probed read-only beside the exe,
 #                          on the cold door too (plan 2026-09-27, Phase 1d).
 #                          dev 'exe_relative_checkout' vs published
-#                          'bundle_resource' is the one allowlisted pair; see
-#                          lib/parity-diff.ps1.
+#                          'bundle_resource' is the other allowlisted pair;
+#                          see lib/parity-diff.ps1.
 #
 # The report prints observation per row, computed from the data rather than
 # asserted, so a reader can never mistake a thin observation for a clean bill
@@ -1419,9 +1421,12 @@ $observability = [PSCustomObject]@{
                                   "Nothing here fabricates an observation.")
     qontinui_root_env          = $(if ($env:QONTINUI_ROOT) { $env:QONTINUI_ROOT } else { "<unset>" })
     qontinui_root_note         = ("Recorded, not manipulated. Both legs are launched under the SAME environment; " +
-                                  "the difference the report measures must come from the artifact. A dev box with " +
-                                  "QONTINUI_ROOT set and a clean runner without it is exactly the parity class " +
-                                  "this plan describes, and workspace_root differing that way is a TRUE POSITIVE.")
+                                  "the difference the report measures must come from the artifact. workspace_root " +
+                                  "reading 'operator_checkout' on dev and 'unresolved' on published is a TRUE " +
+                                  "POSITIVE: the published build missed a root this environment declares or holds at its " +
+                                  "home default. " +
+                                  "'exe_relative_checkout' against 'unresolved' is expected: the dev exe runs " +
+                                  "inside a checkout, and an installed build with nothing declared has no root.")
 }
 
 $reportText = Format-ParityReportText -Result $result
