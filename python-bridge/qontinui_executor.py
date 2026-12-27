@@ -353,16 +353,15 @@ class QontinuiExecutor(
         if not config_data:
             return
 
-        from qontinui.state_machine.ui_bridge_runtime import UIBridgeRuntime
-
         from element_resolver import ElementResolver
+        from executor_commands.state_machine import build_sm_runtime
         from ui_bridge_http_client import ResolvingUIBridgeClient, UIBridgeHTTPClient
 
         inner_client = UIBridgeHTTPClient(self._get_runner_api_base())
         resolver = ElementResolver(persistence)
         client = ResolvingUIBridgeClient(inner_client, resolver)
 
-        runtime = UIBridgeRuntime.from_dict(config_data, client)
+        runtime = build_sm_runtime(config_data, client)
         self._ui_bridge_runtime = runtime
         self._element_resolver = resolver
         self.event_manager.emit_log("info", "Auto-reloaded persisted state machine")

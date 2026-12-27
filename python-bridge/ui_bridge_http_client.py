@@ -150,22 +150,35 @@ class UIBridgeHTTPClient:
 
         return active_ids
 
-    def click(self, element_id: str, **kwargs: Any) -> Any:
-        """Click an element by ID."""
-        return self._request(
-            "POST",
-            f"/ui-bridge/control/element/{element_id}/action",
-            {"action": "click", "params": kwargs if kwargs else None},
-        )
+    def execute_action(
+        self,
+        element_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        wait_visible: bool = False,
+        wait_enabled: bool = False,
+    ) -> Any:
+        """Run one UI Bridge element verb (``click``, ``type``, ``drag``, ...).
 
-    def type(self, element_id: str, text: str, **kwargs: Any) -> Any:
-        """Type text into an element by ID."""
-        params = {"text": text, **kwargs}
-        return self._request(
-            "POST",
-            f"/ui-bridge/control/element/{element_id}/action",
-            {"action": "type", "params": params},
-        )
+        ``wait_visible`` and ``wait_enabled`` are sent as the request's
+        ``waitOptions``; with neither, the UI Bridge acts without waiting.
+        """
+        request: dict[str, Any] = {"action": action}
+        if params:
+            request["params"] = params
+        wait_options: dict[str, Any] = {}
+        if wait_visible:
+            wait_options["visible"] = True
+        if wait_enabled:
+            wait_options["enabled"] = True
+        if wait_options:
+            request["waitOptions"] = wait_options
+        return self._request("POST", f"/ui-bridge/control/element/{element_id}/action", request)
+
+    def page_navigate(self, url: str) -> Any:
+        """Navigate the driven page to ``url``."""
+        return self._request("POST", "/ui-bridge/control/page/navigate", {"url": url})
 
     def execute_transition(self, transition_id: str) -> Any:
         """Execute a transition by ID.
@@ -192,7 +205,7 @@ class ResolvingUIBridgeClient:
     """Wraps UIBridgeHTTPClient with element ID resolution for cross-session stability.
 
     On the first find() call, builds an ID remap from stored element snapshots
-    to current elements. Subsequent click/type calls transparently resolve
+    to current elements. Subsequent execute_action calls transparently resolve
     old IDs to current ones. State detection also works because old IDs are
     injected as aliases into find() results.
     """
@@ -242,15 +255,32 @@ class ResolvingUIBridgeClient:
         """Delegate to inner client."""
         return self._inner.get_active_states()
 
-    def click(self, element_id: str, **kwargs: Any) -> Any:
-        """Click with resolved element ID."""
-        resolved_id = self._resolver.resolve_id(element_id)
-        return self._inner.click(resolved_id, **kwargs)
+    def execute_action(
+        self,
+        element_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        wait_visible: bool = False,
+        wait_enabled: bool = False,
+    ) -> Any:
+        """Run an element verb with the element, and a drag's drop target, resolved."""
+        resolved = dict(params or {})
+        target = resolved.get("target")
+        if isinstance(target, dict) and isinstance(target.get("elementId"), str):
+            target_id = self._resolver.resolve_id(target["elementId"])
+            resolved["target"] = {**target, "elementId": target_id}
+        return self._inner.execute_action(
+            self._resolver.resolve_id(element_id),
+            action,
+            resolved,
+            wait_visible=wait_visible,
+            wait_enabled=wait_enabled,
+        )
 
-    def type(self, element_id: str, text: str, **kwargs: Any) -> Any:
-        """Type with resolved element ID."""
-        resolved_id = self._resolver.resolve_id(element_id)
-        return self._inner.type(resolved_id, text, **kwargs)
+    def page_navigate(self, url: str) -> Any:
+        """Delegate to inner client."""
+        return self._inner.page_navigate(url)
 
     def execute_transition(self, transition_id: str) -> Any:
         """Delegate to inner client."""
