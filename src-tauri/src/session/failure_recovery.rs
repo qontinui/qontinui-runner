@@ -1526,6 +1526,11 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
         return Err(why);
     }
 
+    // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+    // session-load, Phase 4): the instant before the first attempt's pane
+    // exists. Every attempt's pane opens after it, so the stamp below lands on
+    // the record the PROVEN attempt opened (it is keyed by that terminal).
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
     let mut effects = CrashResume {
         first_bin: Some(first_bin),
         app,
@@ -1546,6 +1551,18 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
         released.refund();
     }
     let new_terminal_id = resumed_terminal(outcome)?;
+    // Run ledger: a crashed session resumed in place. Its closed record
+    // re-opens on the new terminal, so this is its next run (`run_seq + 1`).
+    crate::session::run_record_emitter::stamp_spawn_facts(
+        // `app` moved into the effects; the proven attempt spawned with it.
+        &effects.app,
+        &new_terminal_id,
+        crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::Respawn,
+        )
+        .spawn_kind("crash_resume"),
+        spawn_since,
+    );
     // Only now is the dead pane's row the new terminal's for good: a later
     // close naming the dead one answers `TerminalSuperseded`. Marking it at the
     // spawn would swallow an operator's close of its tab during the proof.
