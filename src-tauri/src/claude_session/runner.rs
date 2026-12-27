@@ -2791,7 +2791,7 @@ pub fn run_claude_session_interactive(
     emit_session_state(app_handle, task_run_id, session_id, session.state());
 
     // Send the initial prompt
-    session.send_initial_prompt(prompt)?;
+    session.send_initial_prompt(super::outgoing::Outgoing::unstored(prompt))?;
 
     // Emit "processing" state
     emit_session_state(app_handle, task_run_id, session_id, session.state());
