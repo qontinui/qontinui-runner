@@ -11,6 +11,7 @@ platform-specific work to per-OS adapters that all implement
 accessibility/
   mod.rs                  - AccessibilityManager facade, TreeCache, RefManager,
                             FusionEngine, event broadcast.
+  connections.rs          - One manager per HTTP client (see "Connections").
   traits.rs               - PlatformAdapter trait. The public contract every
                             adapter (including any future JAB adapter) meets.
   model.rs                - UnifiedNode, UnifiedRole, InteractionPattern, etc.
@@ -20,17 +21,56 @@ accessibility/
   events.rs               - A11yEvent channel types.
   fusion.rs               - Native-tree + DOM-tree fusion engine (reserved).
   interaction.rs          - Shared interaction plumbing.
-  integration_test.rs     - Smoke test against a live Notepad window (#[ignore]).
+  integration_test.rs     - Tests against live windows (#[ignore]): Notepad on
+                            Windows, two GTK windows on Linux.
   flaui_conformance_test.rs - Conformance suite cribbed from FlaUI.Core.UITests.
   adapters/
     mod.rs                - Platform-gated adapter dispatch (create_platform_adapter).
     uia/                  - Windows UIA (see below).
     atspi_adapter.rs      - Linux AT-SPI2 via atspi + zbus.
+    jab.rs                - Windows Java Access Bridge, for Swing/AWT windows.
+    java_refs.rs          - The Java references a JAB connection must release.
+    dll_calls.rs          - Taking turns with the JAB DLL.
     ax.rs                 - macOS AX via core-foundation FFI.
 ```
 
 A single `create_platform_adapter()` in `adapters/mod.rs` picks the adapter
 for the current target via `cfg`. No runtime OS branching.
+
+## Connections
+
+An `AccessibilityManager` holds one target, one tree and one set of refs, so
+two clients that share a manager replace each other's. `connections.rs` gives a
+client of the `/a11y/*` routes a manager of its own:
+
+| Request | Connection |
+|---|---|
+| `POST /a11y/connect` with `own_connection: true` | A new one. The answer carries its `connection_id` |
+| `POST /a11y/connect` with a `connection_id` | The same one, moved to the new target |
+| Any other route with a `connection_id` | That one |
+| No `connection_id` | One connection shared by all such requests |
+
+- An answer to a request with a `connection_id` repeats it.
+- An id that is unknown, disconnected or expired gives 404 with code
+  `a11y_connection_unknown`. It never means the shared connection.
+- An own connection ends on `POST /a11y/disconnect` with its id, or after 15
+  minutes without a request. A request still running keeps it open.
+- At most 32 own connections are open at once. One more gives 429 with code
+  `a11y_connection_limit`.
+- A failed first connect leaves nothing behind. A move ends the old connection
+  first, so if it fails or its client goes away, the id stays but is
+  disconnected until the next successful connect.
+- After a failed connect without an id, whether the shared connection still has
+  its previous window depends on the adapter: AT-SPI keeps it, UIA disconnects
+  first.
+- Own connections do not save refs to disk; the file is named after the backend
+  only.
+
+Several managers therefore live in one process, and an adapter must keep its
+state to itself. The one shared piece is the Java Access Bridge DLL, which is
+loaded once, never unloaded, and called by one connection at a time. A capture
+takes a turn per call, so it does not hold up the others.
+`integration_test.rs` has an ignored test with two AT-SPI managers.
 
 ## Windows UIA — split into a directory
 

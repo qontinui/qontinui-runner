@@ -1466,11 +1466,11 @@ pub async fn refuse_unsubstituted_placeholders(request: Request, next: Next) -> 
             "condition_secrets: refused a secret placeholder on {}, which never substitutes",
             parts.uri.path()
         );
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(non_substituting_refusal()),
-        )
-            .into_response();
+        let mut refusal = non_substituting_refusal();
+        if let Some(id) = a11y_connection_id(parts.uri.path(), &bytes) {
+            refusal["connection_id"] = Value::String(id);
+        }
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(refusal)).into_response();
     }
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
@@ -1495,6 +1495,24 @@ fn non_substituting_refusal() -> Value {
         "detail": NON_SUBSTITUTING_DETAIL,
         "retryable": false,
     })
+}
+
+/// The `connection_id` an `/a11y/*` request names, for its refusal to repeat:
+/// a client takes an answer without its id for a lost connection. Only a UUID
+/// as the runner writes them, so nothing else a caller sent is echoed.
+fn a11y_connection_id(path: &str, body: &[u8]) -> Option<String> {
+    path.starts_with("/a11y/")
+        .then(|| connection_id_in(body))
+        .flatten()
+}
+
+/// The accessibility `connection_id` in a JSON body, if it is a UUID as the
+/// runner writes them.
+pub(crate) fn connection_id_in(body: &[u8]) -> Option<String> {
+    let request: Value = serde_json::from_slice(body).ok()?;
+    let id = request.get("connection_id")?.as_str()?;
+    let uuid = uuid::Uuid::parse_str(id).ok()?.to_string();
+    (uuid == id).then_some(uuid)
 }
 
 /// The ref named by the first placeholder in a request's query or body. The
@@ -2419,6 +2437,26 @@ mod tests {
             (StatusCode::OK, typed.to_string()),
             "the substituting SDK element action is left to its own handler"
         );
+    }
+
+    /// Only an accessibility route's refusal repeats a `connection_id`, and
+    /// only one that is a UUID.
+    #[test]
+    fn a_refusal_repeats_only_an_accessibility_connection_id() {
+        let id = "8f6f3f0e-1111-4222-8333-444455556666";
+        let body = |id: &str| json!({ "connection_id": id, "text": "x" }).to_string();
+        let echoed = |path: &str, body: String| a11y_connection_id(path, body.as_bytes());
+
+        assert_eq!(echoed("/a11y/type_text", body(id)).as_deref(), Some(id));
+        assert_eq!(echoed("/ui-bridge/control/page/type-into", body(id)), None);
+        for other in [
+            "",
+            "{{secret:cs-ctl-pw}}",
+            "urn:uuid:8f6f3f0e-1111-4222-8333-444455556666",
+        ] {
+            assert_eq!(echoed("/a11y/type_text", body(other)), None, "{other}");
+        }
+        assert_eq!(echoed("/a11y/type_text", "not json".to_string()), None);
     }
 
     /// A dispatch route (and the SDK element action exempted from the SDK
