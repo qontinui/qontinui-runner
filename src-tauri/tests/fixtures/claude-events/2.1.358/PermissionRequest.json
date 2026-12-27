@@ -1,0 +1,35 @@
+{
+  "channel": "hook",
+  "cli_version": "2.1.358",
+  "event": "PermissionRequest",
+  "variants": [
+    {
+      "context_window": {
+        "context_window_size": "number"
+      },
+      "cwd": "string",
+      "effort": {
+        "level": "string"
+      },
+      "hook_event_name": "string",
+      "model": "string",
+      "permission_mode": "string",
+      "permission_suggestions": [
+        {
+          "destination": "string",
+          "mode": "string",
+          "type": "string"
+        }
+      ],
+      "prompt_id": "string",
+      "scratchpad_dir": "string",
+      "session_id": "string",
+      "tool_input": {
+        "content": "string",
+        "file_path": "string"
+      },
+      "tool_name": "string",
+      "transcript_path": "string"
+    }
+  ]
+}
