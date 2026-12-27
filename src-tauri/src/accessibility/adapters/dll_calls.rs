@@ -22,6 +22,7 @@ pub(super) type DllLock = tokio::sync::Mutex<()>;
 /// When a walk gives up.
 #[derive(Clone, Copy)]
 pub(super) struct WalkLimits {
+    /// Time spent in its own calls, not waiting for a turn.
     pub(super) total: Duration,
     /// A failed call that took this long waited for the application in vain.
     /// Quick failures are normal: some elements list children they do not have.
@@ -81,7 +82,8 @@ pub(super) struct Walk {
     lock: &'static DllLock,
     limits: WalkLimits,
     abandoned: Arc<AtomicBool>,
-    started: Instant,
+    /// Time spent in calls so far.
+    spent: Cell<Duration>,
     slow_failures: Cell<u32>,
 }
 
@@ -91,7 +93,7 @@ impl Walk {
             lock,
             limits,
             abandoned,
-            started: Instant::now(),
+            spent: Cell::new(Duration::ZERO),
             slow_failures: Cell::new(0),
         }
     }
@@ -115,18 +117,32 @@ impl Walk {
         if self.slow_failures.get() >= self.limits.slow_failures {
             return Err(Stopped::NotAnswering);
         }
-        if self.started.elapsed() >= self.limits.total {
+        if self.spent.get() >= self.limits.total {
             return Err(Stopped::TooLong);
         }
 
         let called = Instant::now();
         let result = dll_call();
+        let took = called.elapsed();
+        self.spent.set(self.spent.get() + took);
         if result.is_some() {
             self.slow_failures.set(0);
-        } else if called.elapsed() >= self.limits.slow {
+        } else if took >= self.limits.slow {
             self.slow_failures.set(self.slow_failures.get() + 1);
         }
         Ok(result)
+    }
+
+    /// Like [`Self::call`], for a call that does not say whether it worked. A
+    /// slow one counts as failed.
+    pub(super) fn call_unanswered(&self, dll_call: impl FnOnce()) -> Result<(), Stopped> {
+        let slow = self.limits.slow;
+        self.call(|| {
+            let called = Instant::now();
+            dll_call();
+            (called.elapsed() < slow).then_some(())
+        })
+        .map(|_| ())
     }
 }
 
@@ -222,15 +238,43 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_stops_at_its_time_limit() {
+    fn slow_calls_without_an_answer_stop_a_walk() {
+        static LOCK: DllLock = DllLock::const_new(());
+        let walk = Walk::unattended(&LOCK, LIMITS);
+        for _ in 0..10 {
+            assert_eq!(walk.call_unanswered(|| ()), Ok(()));
+        }
+        for _ in 0..LIMITS.slow_failures {
+            let slow = walk.call_unanswered(|| std::thread::sleep(LIMITS.slow));
+            assert_eq!(slow, Ok(()));
+        }
+        assert_eq!(walk.call_unanswered(|| ()), Err(Stopped::NotAnswering));
+    }
+
+    #[test]
+    fn a_walk_stops_when_its_own_calls_took_too_long() {
         static LOCK: DllLock = DllLock::const_new(());
         let limits = WalkLimits {
             total: MOMENT,
             ..LIMITS
         };
         let walk = Walk::unattended(&LOCK, limits);
+
+        // Waiting for the turn of another does not count.
+        let busy = LOCK.blocking_lock();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(MOMENT * 2);
+            drop(busy);
+        });
         assert_eq!(walk.call(|| Some(1)), Ok(Some(1)));
-        std::thread::sleep(MOMENT);
+        other.join().unwrap();
+        assert_eq!(walk.call(|| Some(1)), Ok(Some(1)));
+
+        let long = || {
+            std::thread::sleep(MOMENT);
+            Some(1)
+        };
+        assert_eq!(walk.call(long), Ok(Some(1)));
         assert_eq!(walk.call(|| Some(1)), Err(Stopped::TooLong));
     }
 }

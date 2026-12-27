@@ -4,6 +4,8 @@
 //! code is compiled. The `create_adapter` function returns the appropriate
 //! adapter for the current platform.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::traits::PlatformAdapter;
 
 // Platform-specific adapter modules (stubs for Phase 1).
@@ -25,6 +27,17 @@ pub mod atspi_adapter;
 
 #[cfg(target_os = "macos")]
 pub mod ax;
+
+/// A new handle for an element (`UnifiedNode::platform_handle`).
+///
+/// No handle is used twice in this process. The manager keeps its last tree
+/// when a capture is stopped, and over a connect of the shared connection. A
+/// ref of that tree must then find nothing, not whatever element got the same
+/// number since.
+fn next_handle() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Stub adapter that returns errors for all operations.
 ///
