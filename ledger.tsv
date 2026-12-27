@@ -8,3 +8,4 @@
 2026-12-27T13:54:30Z	evict	1	2026-12-27-devops-a-scope-that-outlives-its-cargo-loses-its-record-so-a-leaked-child-is-invisible	31ca43d60e44ec2893e93e75a99b77388df65b4a				31ca43d60e44ec2893e93e75a99b77388df65b4a	ref= evicted_session=497eb777-ec44-44af-ad25-0308bdafff1d
 2026-12-27T14:32:18Z	acquire	1	2026-12-22-terminal-trust-fence-reads-the-configured-workspace-root					31ca43d60e44ec2893e93e75a99b77388df65b4a	session=41d05ca5-7fdd-4057-bb91-256d2959db82 worktree=/data/qontinui/agent-worktrees/01a2b67f-406e-7da2-927b-391be6f68013/qontinui-runner
 2026-12-27T19:00:34Z	gates	1							close_gate=1658099a-800c-4aea-92e3-249de9dc8eb0 backstop_gate=dd88ca8f-b149-4c09-9af9-f2be3f2f8f9c pr_gate=none
+2026-12-27T23:29:34Z	gates	1							close_gate=f87f7ed8-7e1f-44e2-8b59-f3741ec20c2a backstop_gate=7cea2ffa-3ed6-4c94-8076-c0ee495cc871 pr_gate=none
