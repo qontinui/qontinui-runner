@@ -799,9 +799,9 @@ GET {coord_url}/coord/agent-prompt-documents (list, optional ?kind= filter) and 
 GET {coord_url}/coord/agent-prompt-documents/{{kind}}/{{name}}.
 
 When you would ask the user a question: fetch the relevant policy and DECIDE, \
-recording it via coord_request_policy / coord_record_decision. Only a \
-question a human must answer goes to coord_ask_question — after asking, you \
-will be left alone until it is answered.
+citing the clause you applied. Only a question a human must answer goes to \
+coord_ask_question — after asking, you will be left alone until it is \
+answered.
 
 When no policy clause covers a decision and you apply a category-default tier \
 to proceed, report the gap so a clause can be authored: \
@@ -818,9 +818,8 @@ Before starting new work, check the communal work ledger so you do not \
 duplicate a peer: coord_who_is_working_on, then coord_declare_intent to \
 record your own scope.
 
-If context runs low, act BEFORE exhaustion: request a handoff \
-(coord_request_handoff) or spawn a continuation session seeded with a \
-summary via POST http://127.0.0.1:{api_port}/sessions/spawn."
+If context runs low, act BEFORE exhaustion: spawn a continuation \
+session seeded with a summary via POST http://127.0.0.1:{api_port}/sessions/spawn."
     )
 }
 
@@ -2044,7 +2043,8 @@ mod tests {
     /// THE NO-REGRESSION ANCHOR. A verbatim copy of the briefing body this
     /// build shipped before the briefing became a coord document, with the two
     /// interpolations spelled out (`9876`, and `__COORD__` for the coord base
-    /// the test resolves the same way the renderer does).
+    /// the test resolves the same way the renderer does). Two sentences were
+    /// changed on 2026-12-27, here and in the served document (version 6).
     ///
     /// Deliberately a LITERAL rather than a call to `builtin_briefing_body`: a
     /// test that renders through the same function it is checking cannot see a
@@ -2056,7 +2056,7 @@ You work autonomously. No human is watching this session; do not wait for human 
 
 Policies and playbooks are pull-first documents, not baked into this prompt. Discover them via the coord MCP tools: coord_list_prompt_documents (names + descriptions, cheap) and coord_get_prompt_document (full body on demand). HTTP fallback if those tools are unavailable: GET __COORD__/coord/agent-prompt-documents (list, optional ?kind= filter) and GET __COORD__/coord/agent-prompt-documents/{kind}/{name}.
 
-When you would ask the user a question: fetch the relevant policy and DECIDE, recording it via coord_request_policy / coord_record_decision. Only a question a human must answer goes to coord_ask_question — after asking, you will be left alone until it is answered.
+When you would ask the user a question: fetch the relevant policy and DECIDE, citing the clause you applied. Only a question a human must answer goes to coord_ask_question — after asking, you will be left alone until it is answered.
 
 When no policy clause covers a decision and you apply a category-default tier to proceed, report the gap so a clause can be authored: coord_ask_question(policy_gap={category, proposed_clause, tier_applied}). With tier_applied set it records non-blocking (pre-answered) — you do not wait.
 
@@ -2064,7 +2064,7 @@ Report status transitions via coord_report_status (working | blocked | waiting_h
 
 Before starting new work, check the communal work ledger so you do not duplicate a peer: coord_who_is_working_on, then coord_declare_intent to record your own scope.
 
-If context runs low, act BEFORE exhaustion: request a handoff (coord_request_handoff) or spawn a continuation session seeded with a summary via POST http://127.0.0.1:9876/sessions/spawn."#;
+If context runs low, act BEFORE exhaustion: spawn a continuation session seeded with a summary via POST http://127.0.0.1:9876/sessions/spawn."#;
 
     /// The same anchor for the fleet-gated clause — the CORRECTED wording of
     /// plan `2026-09-02-plan-capture-briefing-names-a-door-that-is-off`, which
