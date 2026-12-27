@@ -50,6 +50,7 @@ import {
 } from "./resumeGate";
 import type { SessionOpenArgs } from "./sessionRecordArgs";
 import { captureZoneSessions } from "./zoneProfileStorage";
+import { resolveSavedProvider } from "./savedSessionProvider";
 
 const HOME = "/home/u/.claude";
 
@@ -428,6 +429,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
           claudeSessionId: "abc-123",
           configDir: HOME,
           provider: "claude",
+          savedProvider: "claude",
           recordOpen,
         },
       ),
@@ -460,6 +462,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
       claudeSessionId: "abc-123",
       configDir: "/home/u/.claude-x",
       provider: "claude",
+      savedProvider: "claude",
       recordOpen,
     });
     expect(verify.mock.calls[0][0].configDir).toBe("/home/u/.claude-x");
@@ -470,6 +473,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
         claudeSessionId: "abc-123",
         configDir: "/x/$(evil)",
         provider: "claude",
+        savedProvider: "claude",
         recordOpen,
       }),
     ).resolves.toMatchObject({ kind: "failed", failure: "needs-account" });
@@ -506,6 +510,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
               claudeSessionId: "abc-123",
               configDir: undefined,
               provider,
+              savedProvider: provider,
               recordOpen,
             },
           ),
@@ -520,10 +525,11 @@ describe("the default account's explicit path stays out of tabs and profiles", (
   });
 
   it.each([
-    ["was closed", undefined],
-    ["now holds another session", { claudeSessionId: "someone-else" }],
-  ])("leaves a tab alone that %s while the resume was being prepared", async (_, now) => {
+    ["was closed", undefined, 0],
+    ["now holds another session", { claudeSessionId: "someone-else" }, 1],
+  ])("leaves a tab alone that %s while the resume was being prepared", async (_, now, notices) => {
     const updateTab = vi.fn();
+    const notify = vi.fn();
     const verify = vi.fn(async () => "verified" as const);
     const invokeFn = vi.fn(async () => ({}));
     let tab: { claudeSessionId?: string } | undefined = {};
@@ -540,10 +546,17 @@ describe("the default account's explicit path stays out of tabs and profiles", (
             tab = now;
             return HOME;
           },
-          notify: vi.fn(),
+          notify,
           invokeFn,
         },
-        { tabId: "tab-9", claudeSessionId: "abc-123", configDir: HOME, provider, recordOpen },
+        {
+          tabId: "tab-9",
+          claudeSessionId: "abc-123",
+          configDir: HOME,
+          provider,
+          savedProvider: provider ?? undefined,
+          recordOpen,
+        },
       );
       await expect(attempt).resolves.toEqual({
         kind: "failed",
@@ -551,6 +564,10 @@ describe("the default account's explicit path stays out of tabs and profiles", (
         tabId: null,
       });
     }
+    // Told once per resume, except about a tab the operator closed.
+    expect(notify.mock.calls).toEqual(
+      Array.from({ length: notices * 2 }, () => [expect.stringContaining("holds another session")]),
+    );
     expect(updateTab).not.toHaveBeenCalled();
     expect(invokeFn).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
@@ -582,6 +599,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
           claudeSessionId: "abc-123",
           configDir: HOME,
           provider: "claude",
+          savedProvider: "claude",
           recordOpen,
         },
       ),
@@ -622,6 +640,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
           claudeSessionId: "abc-123",
           configDir: "/x/$(evil)",
           provider: "claude",
+          savedProvider: "claude",
           recordOpen: { ...recordOpen, title: "amber-otter" },
         },
       ),
@@ -649,6 +668,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
 interface BatchItem {
   claudeSessionId: string;
   provider?: string;
+  workingDir?: string;
 }
 const batchItem = (claudeSessionId: string): BatchItem => ({ claudeSessionId, provider: "claude" });
 
@@ -742,7 +762,7 @@ describe("a zone session saved without a provider", () => {
     const attempts: unknown[] = [];
     await resumeProfileBatch(items, {
       readLiveIds: async () => new Set<string>(),
-      resumeOne: async ({ claudeSessionId }, provider) => {
+      resumeOne: async ({ claudeSessionId, provider: savedProvider }, provider) => {
         attempts.push(
           await resumeProfileSession(
             {
@@ -759,6 +779,7 @@ describe("a zone session saved without a provider", () => {
               claudeSessionId,
               configDir: undefined,
               provider,
+              savedProvider,
               recordOpen: {
                 claudeSessionId,
                 configDir: undefined,
@@ -832,6 +853,20 @@ describe("a zone session saved without a provider", () => {
     },
   );
 
+  it("an unreadable record keeps a saved `unknown` on the parked tab, so a later Retry guesses no CLI", async () => {
+    serveRecords(null);
+    const { attempts, updateTab } = await restore([
+      { claudeSessionId: "sid", provider: "unknown" },
+    ]);
+    expect(attempts).toMatchObject([{ failure: "provider-unknown" }]);
+    const parked = updateTab.mock.calls[0][1].sessionProvider;
+    expect(parked).toBe("unknown");
+    serveRecords([]);
+    await expect(resolveSavedProvider({ claudeSessionId: "sid", provider: parked })).resolves.toBe(
+      "unknown",
+    );
+  });
+
   it("reads the records once for a whole batch, and not at all when every item names its CLI", async () => {
     serveRecords([]);
     const reads = () =>
@@ -840,11 +875,11 @@ describe("a zone session saved without a provider", () => {
     const before = reads();
     await restore([batchItem("a"), batchItem("b")]);
     expect(reads()).toBe(before);
-    await restore([{ claudeSessionId: "c" }, { claudeSessionId: "d" }]);
+    await restore([{ claudeSessionId: "c", workingDir: "/repo/c" }, { claudeSessionId: "d" }]);
     expect(reads()).toBe(before + 1);
     expect(invoke).toHaveBeenCalledWith("terminal_session_recorded_providers", {
       sessions: [
-        { claudeSessionId: "c", workingDir: undefined },
+        { claudeSessionId: "c", workingDir: "/repo/c" },
         { claudeSessionId: "d", workingDir: undefined },
       ],
     });
@@ -874,8 +909,13 @@ describe("a zone session saved without a provider", () => {
     expect(unrecorded.verify).not.toHaveBeenCalled();
     // Parked in its Retry with the reason said, and still no CLI claimed.
     expect(unrecorded.updateTab.mock.calls).toMatchObject([
-      ["tab-9", { claudeSessionId: "sid", sessionProvider: undefined, resumeFailed: true }],
+      ["tab-9", { claudeSessionId: "sid", sessionProvider: "unknown", resumeFailed: true }],
     ]);
+    // So its Retry, which asks again for the tab's provider, guesses none either.
+    const retried = unrecorded.updateTab.mock.calls[0][1].sessionProvider;
+    await expect(resolveSavedProvider({ claudeSessionId: "sid", provider: retried })).resolves.toBe(
+      "unknown",
+    );
     expect(unrecorded.notify.mock.calls).toEqual([
       [expect.stringContaining("no record of which CLI")],
     ]);
