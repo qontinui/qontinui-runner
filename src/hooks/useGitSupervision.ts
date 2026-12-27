@@ -122,11 +122,14 @@ function inferStateId(
   if (Array.isArray(p.files)) {
     for (const f of p.files) if (typeof f === "string") candidates.push(f);
   }
-  if (Array.isArray(p.changedFiles)) {
-    for (const cf of p.changedFiles) {
+  if (Array.isArray(p.changed_files)) {
+    for (const cf of p.changed_files) {
       if (cf && typeof cf === "object" && "path" in (cf as object)) {
         const v = (cf as { path?: unknown }).path;
-        if (typeof v === "string") candidates.push(v);
+        // Only a page spec file names a state. A source file can share its
+        // base name with a state by chance (`idle.rs` and the state `idle`).
+        if (typeof v === "string" && v.endsWith(".uibridge.json"))
+          candidates.push(v);
       }
     }
   }
