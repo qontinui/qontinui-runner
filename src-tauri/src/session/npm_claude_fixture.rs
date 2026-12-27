@@ -265,6 +265,8 @@ impl NpmClaudeFixture {
     /// whole life, so the child inherits no `CLAUDE_CONFIG_DIR` and the
     /// shared env lock keeps it from running while a fixture test is. The
     /// sites today: `wrappers::manager` tests (`node_sandbox`),
+    /// `playwright::executor` and `mcp::headless_browser` tests
+    /// (`playwright::checkout_with_playwright`),
     /// `mcp::code_semantics` `live_symbol_lookup_when_node_present`,
     /// `mcp::code_semantics::tsc_check`
     /// `live_tsc_observes_a_deliberate_type_error`, and `fleet`

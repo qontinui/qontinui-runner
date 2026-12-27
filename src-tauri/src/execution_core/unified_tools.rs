@@ -11,10 +11,14 @@
 //! Flow Designer to leverage the full power of the Unified Workflow executor.
 
 use super::results::StepExecutionResult;
+use crate::playwright::FlowScriptRun;
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use tokio::time::{timeout, Duration};
 use tracing::{error, info, warn};
 
@@ -119,35 +123,41 @@ impl UnifiedToolRegistry {
             }),
             "playwright_test" => Some(ToolSchema {
                 name: "playwright_test".to_string(),
-                description: "Execute a Playwright test script".to_string(),
+                description: "Execute a Playwright test script. It runs once, as an ES module (import, not require), and without stored snapshots, so toHaveScreenshot and toMatchSnapshot fail"
+                    .to_string(),
                 inputs: vec![
                     InputSchema {
                         name: "script_path".to_string(),
-                        description: "Path to the Playwright test script".to_string(),
+                        description: "Path to a Playwright script. The step runs a copy of it, so it cannot use files that lie next to it; a test of another project runs with shell_command"
+                            .to_string(),
                         required: false,
                         default: None,
                     },
                     InputSchema {
                         name: "script_content".to_string(),
-                        description: "Inline Playwright script content".to_string(),
+                        description: "Inline Playwright script, used instead of script_path. With import statements it runs as it is; without, it runs as the body of one test, with `page` open at target_url"
+                            .to_string(),
                         required: false,
                         default: None,
                     },
                     InputSchema {
                         name: "target_url".to_string(),
-                        description: "Target URL to test".to_string(),
+                        description: "Page to open for a script_content without import statements (default: about:blank)"
+                            .to_string(),
                         required: false,
                         default: None,
                     },
                     InputSchema {
                         name: "project".to_string(),
-                        description: "Playwright project to use (default: chromium)".to_string(),
+                        description: "Browser to run in: chromium, firefox or webkit (default: chromium)"
+                            .to_string(),
                         required: false,
                         default: Some(json!("chromium")),
                     },
                     InputSchema {
                         name: "timeout_secs".to_string(),
-                        description: "Timeout in seconds (default: 120)".to_string(),
+                        description: "Time limit of the tests in seconds, from 1 to 86400 (default: 120). Keep it 45 seconds below the time limit of the flow step (default: 300), which does not stop the script"
+                            .to_string(),
                         required: false,
                         default: Some(json!(120)),
                     },
@@ -542,169 +552,153 @@ async fn execute_api_request(
 // Playwright Test Execution
 // ============================================================================
 
+/// The browsers a `playwright_test` step can run in.
+const PLAYWRIGHT_BROWSERS: [&str; 3] = ["chromium", "firefox", "webkit"];
+
+/// A comment, or a text with its opening quote or backtick apart.
+static COMMENT_OR_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    let text = r#"(')(?:\\.|[^'\\\n])*'|(")(?:\\.|[^"\\\n])*"|(`)(?:\\.|[^`\\])*`"#;
+    Regex::new(&format!(r"(?s)/\*.*?\*/|//[^\n]*|{text}")).unwrap()
+});
+
+/// The start of an import statement.
+static IMPORT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?m)(?:^|;)[\s\u{feff}]*import\b\s*[\w$*{'"]"#).unwrap());
+
+/// Whether a script has an import statement. The body of a function cannot hold
+/// one, only `import(...)`, `import.meta` and the word as a name or in a text.
+fn has_import(script: &str) -> bool {
+    IMPORT.is_match(&COMMENT_OR_TEXT.replace_all(script, " $1$2$3"))
+}
+
 /// Execute a Playwright test.
 async fn execute_playwright_test(
     step_id: &str,
     inputs: &HashMap<String, Value>,
 ) -> StepExecutionResult {
-    let script_path = inputs.get("script_path").and_then(|v| v.as_str());
-    let script_content = inputs.get("script_content").and_then(|v| v.as_str());
-    let target_url = inputs.get("target_url").and_then(|v| v.as_str());
-    let project = inputs
-        .get("project")
-        .and_then(|v| v.as_str())
-        .unwrap_or("chromium");
+    // An empty text counts as left out.
+    let text = |name: &str| {
+        let text = inputs.get(name)?.as_str()?;
+        (!text.trim().is_empty()).then_some(text)
+    };
+    let script_path = text("script_path");
+    let script_content = text("script_content");
+    let target_url = text("target_url");
+    let browser = text("project").unwrap_or("chromium").to_string();
+    // At most a day: a timer in Node cannot hold much more than three weeks.
     let timeout_secs = inputs
         .get("timeout_secs")
         .and_then(|v| v.as_u64())
-        .unwrap_or(120);
+        .unwrap_or(120)
+        .clamp(1, 24 * 60 * 60);
 
-    // Either script_path or script_content is required
-    if script_path.is_none() && script_content.is_none() {
+    if !PLAYWRIGHT_BROWSERS.contains(&browser.as_str()) {
         return StepExecutionResult::failure(
             step_id,
-            "Either 'script_path' or 'script_content' is required",
+            format!("'project' must be chromium, firefox or webkit, not '{browser}'"),
         );
     }
+
+    let script = match (script_content, script_path) {
+        (Some(content), _) => playwright_script(content, target_url),
+        (None, Some(path)) => match tokio::fs::read_to_string(path).await {
+            Ok(script) => script,
+            Err(e) => {
+                return StepExecutionResult::failure(
+                    step_id,
+                    format!("Failed to read the script {path}: {e}"),
+                )
+            }
+        },
+        (None, None) => {
+            return StepExecutionResult::failure(
+                step_id,
+                "Either 'script_path' or 'script_content' is required",
+            )
+        }
+    };
 
     info!(
         step_id = %step_id,
         script_path = ?script_path,
         has_content = script_content.is_some(),
-        project = %project,
+        browser = %browser,
         timeout_secs = timeout_secs,
         "Executing Playwright test via unified tool"
     );
 
-    // If script_content is provided, write it to a temp file
-    let temp_script_path: Option<std::path::PathBuf> = if let Some(content) = script_content {
-        let temp_dir = std::env::temp_dir();
-        let script_file = temp_dir.join(format!("playwright_test_{}.spec.ts", step_id));
+    let start = std::time::Instant::now();
+    let limit = Duration::from_secs(timeout_secs);
+    let run = spawn_blocking_tracked(move || {
+        crate::playwright::run_flow_script(&script, &browser, limit)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let duration_ms = start.elapsed().as_millis() as u64;
 
-        // Wrap content if it doesn't have test structure
-        let full_content = if content.contains("test(") || content.contains("test.describe") {
-            content.to_string()
-        } else {
-            // Generate a simple test wrapper
-            let url = target_url.unwrap_or("about:blank");
-            format!(
-                r#"import {{ test, expect }} from '@playwright/test';
+    playwright_step_result(step_id, run).with_duration(duration_ms)
+}
+
+/// The script to run for `content`: `content` itself when it has an import
+/// statement, which a script with tests of its own needs here, or else one test
+/// that opens `target_url` and runs `content` on that page.
+fn playwright_script(content: &str, target_url: Option<&str>) -> String {
+    if has_import(content) {
+        return content.to_string();
+    }
+    format!(
+        r#"import {{ test, expect }} from '@playwright/test';
 
 test('Flow Designer Test', async ({{ page }}) => {{
-    await page.goto('{}');
+    await page.goto({});
     {}
 }});
 "#,
-                url, content
-            )
-        };
+        json!(target_url.unwrap_or("about:blank")),
+        content
+    )
+}
 
-        if let Err(e) = std::fs::write(&script_file, full_content) {
-            return StepExecutionResult::failure(
-                step_id,
-                format!("Failed to write temp script: {}", e),
-            );
-        }
-        Some(script_file)
-    } else {
-        None
-    };
-
-    let test_path = temp_script_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string())
-        .or_else(|| script_path.map(|s| s.to_string()))
-        .unwrap();
-
-    // Build the Playwright command
-    let mut cmd = crate::process_helpers::tokio_no_window("npx");
-    cmd.args([
-        "playwright",
-        "test",
-        &test_path,
-        "--project",
-        project,
-        "--reporter",
-        "json",
-    ]);
-
-    // Set environment variable to skip web server
-    cmd.env("SKIP_WEB_SERVER", "1");
-
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    // Execute with timeout
-    let start = std::time::Instant::now();
-    let timeout_duration = Duration::from_secs(timeout_secs);
-
-    let output_result = timeout(timeout_duration, cmd.output()).await;
-    let duration_ms = start.elapsed().as_millis() as u64;
-
-    // Clean up temp file
-    if let Some(temp_path) = temp_script_path {
-        let _ = std::fs::remove_file(temp_path);
-    }
-
-    match output_result {
-        Ok(Ok(output)) => {
-            let exit_code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let success = output.status.success();
-
+fn playwright_step_result(
+    step_id: &str,
+    run: Result<FlowScriptRun, String>,
+) -> StepExecutionResult {
+    match run {
+        Ok(FlowScriptRun {
+            exit_code,
+            report,
+            stdout,
+            stderr,
+            error,
+        }) => {
+            let exit_code = exit_code.unwrap_or(-1);
             info!(
                 step_id = %step_id,
-                success = success,
+                success = error.is_none(),
                 exit_code = exit_code,
-                duration_ms = duration_ms,
                 "Playwright test completed"
             );
 
-            // Try to parse JSON output
-            let test_results = serde_json::from_str::<Value>(&stdout).ok();
-
-            if success {
-                let mut result = StepExecutionResult::success(step_id, None)
-                    .with_output("exit_code", json!(exit_code))
-                    .with_output("stderr", json!(stderr))
-                    .with_duration(duration_ms);
-
-                if let Some(results) = test_results {
-                    result = result.with_output("results", results);
-                } else {
-                    result = result.with_output("stdout", json!(stdout));
-                }
-                result
-            } else {
-                let mut result = StepExecutionResult::failure(
+            // A flow keeps only the error of a failed step, so it has to say why.
+            let result = match error {
+                None => StepExecutionResult::success(step_id, None),
+                Some(why) => StepExecutionResult::failure(
                     step_id,
-                    format!("Playwright test failed with exit code {}", exit_code),
-                )
-                .with_output("exit_code", json!(exit_code))
-                .with_output("stderr", json!(stderr))
-                .with_duration(duration_ms);
+                    format!("Playwright test failed with exit code {exit_code}: {why}"),
+                ),
+            }
+            .with_output("exit_code", json!(exit_code))
+            .with_output("stdout", json!(stdout))
+            .with_output("stderr", json!(stderr));
 
-                if let Some(results) = test_results {
-                    result = result.with_output("results", results);
-                } else {
-                    result = result.with_output("stdout", json!(stdout));
-                }
-                result
+            match report.and_then(|report| serde_json::from_str::<Value>(&report).ok()) {
+                Some(results) => result.with_output("results", results),
+                None => result,
             }
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             error!(step_id = %step_id, error = %e, "Failed to execute Playwright test");
-            StepExecutionResult::failure(step_id, format!("Failed to execute Playwright: {}", e))
-                .with_duration(duration_ms)
-        }
-        Err(_) => {
-            warn!(step_id = %step_id, timeout_secs = timeout_secs, "Playwright test timed out");
-            StepExecutionResult::failure(
-                step_id,
-                format!("Playwright test timed out after {} seconds", timeout_secs),
-            )
-            .with_duration(duration_ms)
+            StepExecutionResult::failure(step_id, format!("Failed to execute Playwright: {e}"))
         }
     }
 }
@@ -883,5 +877,88 @@ mod tests {
         let result = result.unwrap();
         assert!(!result.success);
         assert!(result.error.as_ref().unwrap().contains("method"));
+    }
+
+    #[tokio::test]
+    async fn test_playwright_test_refuses_bad_inputs() {
+        for (inputs, expected) in [
+            (json!({}), "'script_content' is required"),
+            (
+                json!({"script_content": " "}),
+                "'script_content' is required",
+            ),
+            (
+                json!({"script_content": "", "script_path": "/no-such-script"}),
+                "/no-such-script",
+            ),
+            (json!({"project": "edge"}), "not 'edge'"),
+        ] {
+            let inputs = serde_json::from_value(inputs).unwrap();
+            let result = execute_unified_tool("step1", "playwright_test", &inputs, &HashMap::new())
+                .await
+                .unwrap();
+            let error = result.error.unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_playwright_script() {
+        let script = playwright_script("await page.click('a');", Some("http://localhost/it's"));
+        assert!(script.contains(r#"await page.goto("http://localhost/it's");"#));
+        assert!(script.contains("await page.click('a');"));
+
+        for whole in [
+            "import { test } from '@playwright/test';\ntest('t', () => {});",
+            "// Its own names\n  import * as pw from '@playwright/test';\npw.test('t', () => {});",
+            "import{\n  test as own_test\n}from'@playwright/test';\nown_test('t', () => {});",
+            "/* It's one. */ import {\n  test, // It's \"it\".\n} from \"@playwright/test\";",
+            "const { test } = pw;\nimport pw = require('@playwright/test');",
+            "\u{feff}import { test } from '@playwright/test';",
+            "'use strict'; import { test } from '@playwright/test';",
+        ] {
+            assert_eq!(playwright_script(whole, None), whole);
+        }
+        for body in [
+            "if (/a/.test(await page.title())) await getLatest(page);",
+            "test.skip(true, 'not today');",
+            "import('node:fs').then(() => {});\nimport.meta.url;\nimportant();",
+            "await editor.fill(`\nimport \\`x\\` from 'y';\nimport 'z';\n`);",
+            "/* Then\nimport a cart from 'Basket'. */ await send({\n  import: 'cart',\n});",
+        ] {
+            assert!(playwright_script(body, None).contains("page.goto"));
+        }
+    }
+
+    #[test]
+    fn test_playwright_step_result() {
+        let ended = |exit_code, report: Option<&str>, error: Option<&str>| {
+            Ok(FlowScriptRun {
+                exit_code: Some(exit_code),
+                report: report.map(String::from),
+                stdout: String::new(),
+                stderr: String::new(),
+                error: error.map(String::from),
+            })
+        };
+
+        let passed = playwright_step_result("s", ended(0, Some(r#"{"suites":[]}"#), None));
+        assert!(passed.success);
+        assert_eq!(passed.outputs["results"], json!({"suites": []}));
+
+        for (run, expected) in [
+            (
+                ended(1, None, Some("no browser")),
+                "Playwright test failed with exit code 1: no browser",
+            ),
+            (
+                Err("no node".to_string()),
+                "Failed to execute Playwright: no node",
+            ),
+        ] {
+            let failed = playwright_step_result("s", run);
+            assert!(!failed.success);
+            assert_eq!(failed.error.as_deref(), Some(expected));
+        }
     }
 }

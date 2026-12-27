@@ -1169,7 +1169,7 @@ pub fn run_with_timeout_detailed(
     cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<TimedRun> {
-    run_bounded(cmd, timeout, None)
+    run_bounded(cmd, timeout, None, Survivors::Release)
 }
 
 /// [`run_with_timeout_detailed`] for a child that reads a FIXED input on stdin
@@ -1206,7 +1206,12 @@ pub fn run_with_timeout_input(
     timeout: std::time::Duration,
     input: Vec<u8>,
 ) -> std::io::Result<TimedRun> {
-    run_bounded(cmd, timeout, Some((input, spawn_stdin_writer)))
+    run_bounded(
+        cmd,
+        timeout,
+        Some((input, spawn_stdin_writer)),
+        Survivors::Release,
+    )
 }
 
 /// Starts the detached thread that fills a child's stdin and then closes it.
@@ -1227,10 +1232,18 @@ fn spawn_stdin_writer(mut stdin: std::process::ChildStdin, input: Vec<u8>) -> st
         .map(drop)
 }
 
+/// What happens to the processes that a child leaves behind when it ends by
+/// itself. On expiry they are always killed.
+enum Survivors {
+    Release,
+    Kill,
+}
+
 fn run_bounded(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
     input: Option<(Vec<u8>, StdinWriter)>,
+    survivors: Survivors,
 ) -> std::io::Result<TimedRun> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -1299,6 +1312,14 @@ fn run_bounded(
     loop {
         match child.try_wait()? {
             Some(status) => {
+                let tree = match survivors {
+                    Survivors::Release => Some(tree),
+                    // Before the drain, which a survivor would hold up.
+                    Survivors::Kill => {
+                        drop(tree);
+                        None
+                    }
+                };
                 // Bounded drain, never a join — see the doc comment. If the
                 // grace expires, something still holds the write ends; we take
                 // the partial read and go, rather than parking this (usually
@@ -1324,7 +1345,9 @@ fn run_bounded(
                 }
                 // Release the tree WITHOUT killing it: this command succeeded
                 // on its own terms and may have left something running.
-                tree.disarm();
+                if let Some(tree) = tree {
+                    tree.disarm();
+                }
                 return Ok(TimedRun {
                     outcome: TimedOutput::Completed(std::process::Output {
                         status,
@@ -1429,7 +1452,27 @@ pub fn output_with_timeout_labeled(
     timeout: std::time::Duration,
     label: &str,
 ) -> std::io::Result<std::process::Output> {
-    match run_with_timeout_detailed(cmd, timeout).map(|r| r.outcome) {
+    labeled_output(run_with_timeout_detailed(cmd, timeout), timeout, label)
+}
+
+/// [`output_with_timeout_labeled`], except that what remains of the command's
+/// tree is killed also when the command ends by itself, and not only when its
+/// time is up. On Unix, a process that was started detached has left the tree.
+pub fn output_with_timeout_whole_tree(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+    label: &str,
+) -> std::io::Result<std::process::Output> {
+    let run = run_bounded(cmd, timeout, None, Survivors::Kill);
+    labeled_output(run, timeout, label)
+}
+
+fn labeled_output(
+    run: std::io::Result<TimedRun>,
+    timeout: std::time::Duration,
+    label: &str,
+) -> std::io::Result<std::process::Output> {
+    match run.map(|r| r.outcome) {
         Ok(TimedOutput::Completed(o)) => Ok(o),
         Ok(TimedOutput::TimedOut { pid, reaped }) => {
             tracing::warn!(
@@ -1753,6 +1796,7 @@ mod timeout_tests {
             cmd,
             Duration::from_secs(30),
             Some((vec![b'x'], at_the_ceiling)),
+            Survivors::Release,
         )
         .expect_err("a writer that cannot start is an error");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
@@ -2241,6 +2285,20 @@ mod timeout_tests {
             after <= before,
             "reader threads leaked: {before} before, {after} after"
         );
+    }
+
+    /// The same shape through the door that leaves nothing running. The
+    /// grandchild holds our pipes, so the output can be complete only once it
+    /// is dead.
+    #[cfg(unix)]
+    #[test]
+    fn a_surviving_grandchild_is_killed_when_the_caller_asks_for_it() {
+        let _serial = GAUGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = completed_with_surviving_grandchild(&dir.path().join("started"));
+        let run = run_bounded(cmd, Duration::from_secs(20), None, Survivors::Kill).expect("spawn");
+        assert!(matches!(run.outcome, TimedOutput::Completed(o) if o.status.success()));
+        assert!(run.truncation.is_none(), "{:?}", run.truncation);
     }
 
     /// **CRITICAL 3, timeout path.** Before the fix, `child.kill()` killed one

@@ -1001,8 +1001,8 @@ mod manifest_drift_tests {
         // Routes the SDK declares but the runner does not expose. The
         // 2026-05-07 Bucket C plan wired through the 14 entries that were
         // genuinely missing handlers — what remains here is intentional
-        // shape divergence (Bucket D) plus one deferred subsystem
-        // (spawn-headless, Bucket C7). Each remaining line documents the
+        // shape divergence (Bucket D) plus one route that the runner serves
+        // outside `route_manifest()`. Each remaining line documents the
         // reason it's NOT a simple alias.
         //
         // To remove a future entry: implement the runner handler in the
@@ -1016,9 +1016,9 @@ mod manifest_drift_tests {
             ("GET", "/ui-bridge/ai/analyze/data"),
             ("GET", "/ui-bridge/ai/analyze/regions"),
             ("GET", "/ui-bridge/ai/analyze/structured-data"),
-            // Spawn-headless — deferred (Bucket C7 of the 2026-05-07 plan).
-            // Real subsystem (CLI subprocess orchestration), not a handler;
-            // tracked separately.
+            // Spawn-headless — `mcp/headless_browser.rs` serves it, which
+            // `route_manifest()` does not list. Different shape: it needs an
+            // `appId` and answers with a session.
             ("POST", "/ui-bridge/control/sdk/spawn-headless"),
         ]
         .into_iter()
