@@ -84,7 +84,12 @@ jobs:
     name: gen-events hook suites
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 20
+    # The suites step takes 2-3 min on the msi-* runners and 8-17 min on the
+    # nawa-* and nilan-* ones. On 2026-12-26 a 20 min bound cancelled runs
+    # 51986182424 (main) and 51998285392 (a PR) in the second suite, after the
+    # first had passed. A cancelled suite prints nothing, so how long it needed
+    # is not known.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
