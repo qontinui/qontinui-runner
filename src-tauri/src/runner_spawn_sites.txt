@@ -120,8 +120,8 @@ orchestration_loop/fix_agent.rs | run_fix_agent | exempt | the fix step of an or
 reflection/trigger.rs | launch_project_reflection | autonomous | launch_project_reflection | n/a
 reflection/trigger.rs | launch_reflection | autonomous | launch_reflection | n/a
 reflection/trigger.rs | launch_ui_bridge_reflection | autonomous | launch_ui_bridge_reflection | n/a
-session/failure_recovery.rs | resume_in_place | autonomous | resume_in_place | pty
-session/failure_recovery.rs | spawn_next | helper | .spawn_next(
+session/failure_recovery/resume_in_place.rs | resume_in_place | autonomous | resume_in_place | pty
+session/failure_recovery/resume_in_place.rs | spawn_next | helper | .spawn_next(
 session/handoff.rs | materialize | autonomous | materialize | pty
 session/mod.rs | start | helper | .start(intent)
 session/mod.rs | start_inner | helper | .start_inner(
