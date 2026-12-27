@@ -36,6 +36,7 @@ use qontinui_types::cli_session::{
     IdentitySource, InstallCommands, RestoreTier, ResumeSpec, StructuredLane, TranscriptSpec,
     TrustDialog,
 };
+use session_lifecycle::verdict::{Source, StateCapabilities, StateClass};
 
 /// The provider id Claude sessions are recorded under — the same string as the
 /// lifecycle store's `DEFAULT_PROVIDER`.
@@ -48,6 +49,21 @@ pub const ID: &str = "claude";
 /// the manifest instead of restating them. A site that could be any CLI looks
 /// its profile up with [`super::profile_for`] / [`super::profile_for_program`].
 pub static PROFILE: LazyLock<CliProfile> = LazyLock::new(profile);
+
+/// Which agent states each source can report for Claude Code: its hooks report
+/// every one, its `sessions/<pid>.json` record running / waiting / at the
+/// prompt, and its transcript only that a turn is running.
+pub const STATE_CAPABILITIES: StateCapabilities = StateCapabilities::fallback_only()
+    .with(Source::Hook, &StateClass::ALL)
+    .with(
+        Source::Registry,
+        &[
+            StateClass::Working,
+            StateClass::NeedsYou,
+            StateClass::TurnEnded,
+        ],
+    )
+    .with(Source::Transcript, &[StateClass::Working]);
 
 /// Build the Claude Code profile. Called once, by [`PROFILE`].
 fn profile() -> CliProfile {
