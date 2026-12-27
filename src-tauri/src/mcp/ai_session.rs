@@ -803,6 +803,7 @@ pub(crate) async fn promote_session_inner(
             std::path::Path::new(&repo_path),
             app_handle,
             Some(session_ctx),
+            &session_manager,
         )
         .await;
 
