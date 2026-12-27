@@ -696,6 +696,7 @@ mod tests {
                 },
                 action_effects,
                 offers_click: true,
+                menu_item: false,
             },
         );
         idx

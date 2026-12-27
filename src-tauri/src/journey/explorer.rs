@@ -47,6 +47,14 @@
 //! counts a `sidebar` / `nav` parent context and would click a "Delete" button
 //! rendered in a sidebar.
 //!
+//! The explorer is stricter than D4 in one place: an undeclared `menuitem` is
+//! NOT activated. A menu's items are commands as often as links, and the
+//! acceptance target's own menus hold an undeclared "Delete" and "Log out"
+//! (qontinui-web `FolderTree.tsx`, `UserMenu.tsx`). Such an entry keeps its
+//! `not_yet_activated` row and is counted [`Unsettled::undrivable`], so it is
+//! reported and never reads as explored. A `menuitem` that declares `read` is
+//! activated like any other declared read.
+//!
 //! ## Accounting — nothing vanishes
 //!
 //! Every frontier entry the run SAW (at any node it stood on) ends in exactly
@@ -89,8 +97,12 @@
 //! look that closes an edge first waits out [`ACTION_SETTLE`], within that
 //! look's one deadline. When the time budget cuts the wait short the run stops
 //! `budget_time` rather than looking early, and the closing look waits out the
-//! rest. It is a fixed wait, not a proof of quiet: a route change slower than
-//! [`ACTION_SETTLE`] still reads `no_change`.
+//! rest. If the page then still shows what it showed before the action, the
+//! look is held back up to [`CHANGE_WAIT`] more while the page is peeked at
+//! ([`ExploreDriver::peek`], a snapshot the ledger ignores), and taken as soon
+//! as it changes. So an action that truly changes nothing costs the whole
+//! wait. It is a bound, not a proof of quiet: a route change slower than both
+//! together still reads `no_change`.
 //!
 //! ## Auth wall
 //!
@@ -110,8 +122,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use qontinui_types::ir::IrEffect;
 use qontinui_types::journey::{
-    build_graph, steps_to, FrontierEntry, FrontierReason, JourneyEdgeObservation, JourneyFilter,
-    JourneyGraph, JourneyGraphEdge, JourneyLedgerHealth, JourneyNode, LedgerState, RunKind,
+    build_graph, steps_to, ChokePoint, FrontierEntry, FrontierReason, JourneyEdgeObservation,
+    JourneyFilter, JourneyGraph, JourneyGraphEdge, JourneyLedgerHealth, JourneyNode, LedgerState,
+    RunKind,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -123,7 +136,10 @@ use super::capture::{
 };
 use super::cursor::CursorKey;
 use super::frontier::d4_reason;
-use super::node::{extract_affordances, is_navigation_affordance, unknown_node, AffordanceIndex};
+use super::node::{
+    extract_affordances, is_navigation_affordance, page_mark, unknown_node, AffordanceIndex,
+    PageMark,
+};
 
 // ---------------------------------------------------------------------------
 // Request
@@ -283,10 +299,26 @@ fn parse_start(v: &Value) -> Result<ExploreStart, Refusal> {
 ///
 /// A declared `write` / `destructive` effect is never replayed, whoever took
 /// it, and every replay re-checks D4 on the LIVE element before acting.
+///
+/// It must also be one the explorer CAN replay: a single action on an element.
+/// A component action is not driven, a batch is more than its first target,
+/// and an undeclared action other than `click` is never fired. An undeclared
+/// `menuitem` is refused as [`live_activation`] refuses it.
 pub(crate) fn replayable(edge: &JourneyEdgeObservation) -> bool {
     let trigger = &edge.trigger;
     let passed_live = edge.run_kind == RunKind::Explorer;
-    trigger.target_fingerprint.is_some()
+    let on_an_element = matches!(
+        trigger.choke_point,
+        ChokePoint::ElementAction | ChokePoint::SdkElementAction | ChokePoint::ExecuteWithDiff
+    ) && trigger
+        .target_fingerprint
+        .as_deref()
+        .is_some_and(|fp| !fp.starts_with("component:"));
+    let menu_item = menu_item_role(trigger.target_role.as_deref());
+    let fireable = trigger.declared_effect == Some(IrEffect::Read)
+        || (trigger.action_type == "click" && !menu_item);
+    on_an_element
+        && fireable
         && d4_reason(
             trigger.declared_effect,
             passed_live || is_navigation_affordance(trigger.target_role.as_deref(), None),
@@ -303,9 +335,9 @@ pub(crate) fn replayable(edge: &JourneyEdgeObservation) -> bool {
 ///   off the same snapshot layer the index was built from);
 /// - anything else → the frontier reason it stays under.
 ///
-/// Two refusals here are the explorer's own, not the ledger's: a navigation
-/// element that offers no `click`, and a read-declared element with no read
-/// action. Both answer `effect_undeclared` (nothing safe to fire), while the
+/// Three refusals here are the explorer's own, not the ledger's: an undeclared
+/// menu item (see the module's D4 section), a navigation element that offers no
+/// `click`, and a read-declared element with no read action. All answer `effect_undeclared` (nothing safe to fire), while the
 /// ledger row stays `not_yet_activated` ([`ledger_reason`]) — so the caller
 /// counts them as [`Unsettled::undrivable`], never as a classification.
 pub(crate) fn live_activation(
@@ -326,9 +358,26 @@ pub(crate) fn live_activation(
             .find(|(_, e)| **e == Some(IrEffect::Read))
             .map(|(id, _)| id.clone())
             .ok_or(FrontierReason::EffectUndeclared),
-        _ if el.offers_click => Ok("click".to_string()),
+        _ if el.offers_click && !el.menu_item => Ok("click".to_string()),
         _ => Err(FrontierReason::EffectUndeclared),
     }
+}
+
+/// What to fire to REPLAY an observed action on a live element: that same
+/// action, when D4 still allows it there — never a different safe one, which
+/// would lead somewhere the edge does not say. `None` = do not act.
+pub(crate) fn live_replay(
+    affordances: &AffordanceIndex,
+    element_id: &str,
+    action_type: &str,
+) -> Option<String> {
+    let allowed = live_activation(affordances, element_id).ok()?;
+    if allowed == action_type {
+        return Some(allowed);
+    }
+    let el = affordances.elements.get(element_id)?;
+    (el.action_effects.get(action_type) == Some(&Some(IrEffect::Read)))
+        .then(|| action_type.to_string())
 }
 
 /// The reason the producer writes for a live element's frontier row (plan D4
@@ -510,7 +559,8 @@ pub struct NotActivated {
 pub struct Unsettled {
     /// Activatable entries with no observed safe route (last selection) —
     /// those in the start's component, and those at a node the run stood on
-    /// that its routing graph cannot reach from the start.
+    /// that its routing graph cannot reach from the start, or that only a step
+    /// which did not hold this run leads to.
     pub unroutable: u32,
     /// D4-safe component actions the explorer does not drive (last
     /// selection): activatable frontier it left by construction.
@@ -519,11 +569,13 @@ pub struct Unsettled {
     /// account for: the replayed path did not hold, the element was not on
     /// the live page, or the app failed the activation.
     pub attempts_failed: u32,
-    /// Entries this run reached whose ledger row is still `not_yet_activated`
-    /// but whose live element offers nothing D4 lets it fire: a navigation
-    /// element with no `click`, or a read-declared element with no read
-    /// action ([`live_activation`]). The ledger keeps them open, so the run
-    /// left activatable frontier it could not drive.
+    /// Entries whose ledger row is still `not_yet_activated` but that offer
+    /// nothing the explorer may fire ([`live_activation`]): every undeclared
+    /// menu item in the start's component or at a node the run stood on (last
+    /// selection), and each entry this run reached whose live element is a
+    /// navigation element with no `click` or a read-declared one with no read
+    /// action. The ledger keeps them open, so the run left frontier it could
+    /// not drive.
     pub undrivable: u32,
     /// `activation_failed` rows (last selection) in the start's component or
     /// at a node the run stood on — this run's failures and any earlier run's
@@ -645,10 +697,16 @@ pub(crate) struct Selection {
     /// `activation_failed` rows in the start's component or at a node the run
     /// stood on, attempted this run or not ([`Unsettled::activation_failed_open`]).
     pub failed_open: u32,
+    /// Undeclared menu items in the start's component or at a `visited` node:
+    /// never candidates ([`Unsettled::undrivable`]).
+    pub menu_items: u32,
 }
 
 /// `(node_key, affordance_fingerprint)` — a frontier row's identity.
 pub(crate) type EntryKey = (String, String);
+
+/// `(from_key, to_key, fingerprint, action type)` — an observed step.
+pub(crate) type StepKey = (String, String, String, String);
 
 fn entry_key(e: &FrontierEntry) -> EntryKey {
     (e.node_key.clone(), e.affordance_fingerprint.clone())
@@ -665,6 +723,32 @@ pub(crate) fn routing_graph(
     let safe: Vec<JourneyEdgeObservation> =
         edges.iter().filter(|e| replayable(e)).cloned().collect();
     build_graph(&safe, frontier, ledger, &JourneyFilter::default())
+}
+
+/// The edges without the `broken` steps, those this run replayed without
+/// arriving: one that no longer holds must not shadow another way to the same
+/// node.
+pub(crate) fn without_broken(
+    edges: &[JourneyEdgeObservation],
+    broken: &BTreeSet<StepKey>,
+) -> Vec<JourneyEdgeObservation> {
+    edges
+        .iter()
+        .filter(|e| {
+            !broken.contains(&(
+                e.from_node.key(),
+                e.to_node.as_ref().map(|n| n.key()).unwrap_or_default(),
+                e.trigger.target_fingerprint.clone().unwrap_or_default(),
+                e.trigger.action_type.clone(),
+            ))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Is this role a menu item's? (`ElementAffordance::menu_item`, on the record.)
+fn menu_item_role(role: Option<&str>) -> bool {
+    role.is_some_and(|r| r.trim().eq_ignore_ascii_case("menuitem"))
 }
 
 /// Hop count from `from` to `to` over the graph's navigation edges, with the
@@ -703,6 +787,10 @@ fn hops(graph: &JourneyGraph, from: &str, to: &str) -> Option<(u32, Vec<JourneyG
 /// from the start, so it is not this run's frontier, and `frontier_exhausted`
 /// claims nothing about it — the claim, and any later `not_reachable`, is
 /// about the explored component only.
+///
+/// An undeclared menu item is not a candidate either: [`live_activation`]
+/// would refuse it, so no action is spent on the way to one and no budget is
+/// what kept it from the run. It is counted ([`Selection::menu_items`]).
 ///
 /// No candidate fits → `budget_actions`; none routable but some too deep →
 /// `budget_depth`; otherwise `frontier_exhausted` (unsettled by
@@ -765,12 +853,21 @@ pub(crate) fn select_next(
 
     let mut chosen: Option<(Box<FrontierEntry>, u32, Route)> = None;
     let mut routable_but_too_costly = false;
+    let mut menu_items = 0;
     for entry in candidates {
         let from_start = hops(graph, start_key, &entry.node_key);
         let stood_there = visited.contains(&entry.node_key);
         if entry.affordance_fingerprint.starts_with("component:") {
             if from_start.is_some() || stood_there {
                 skipped.component_actions += 1;
+            }
+            continue;
+        }
+        if menu_item_role(entry.affordance_role.as_deref())
+            && entry.declared_effect != Some(IrEffect::Read)
+        {
+            if from_start.is_some() || stood_there {
+                menu_items += 1;
             }
             continue;
         }
@@ -829,6 +926,7 @@ pub(crate) fn select_next(
         skipped,
         budget_left,
         failed_open,
+        menu_items,
     }
 }
 
@@ -1061,6 +1159,10 @@ pub(crate) trait ExploreDriver: Send {
     /// An unfiltered snapshot of the app, through the snapshot route (which
     /// also feeds it to the journey producer).
     async fn snapshot(&mut self) -> Result<Value, DriveFailure>;
+    /// The page as it is now, through a snapshot the ledger IGNORES: it closes
+    /// no edge and resolves no node. `None` when it could not be read; the look
+    /// that follows says why.
+    async fn peek(&mut self) -> Option<PageMark>;
     /// Fire `action` on element `element_id` through the element-action route.
     async fn activate(&mut self, element_id: &str, action: &str)
         -> Result<ActResult, DriveFailure>;
@@ -1100,8 +1202,14 @@ pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(5);
 /// (see the module's Settling section).
 pub(crate) const ACTION_SETTLE: Duration = Duration::from_secs(1);
 
+/// How much longer that look is held back while the page still shows what it
+/// showed before the action, and how often the page is peeked at meanwhile.
+pub(crate) const CHANGE_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const CHANGE_POLL: Duration = Duration::from_millis(500);
+
 // The closing look must be able to wait out a whole settle within its grace.
-const _: () = assert!(ACTION_SETTLE.as_millis() < POST_STOP_GRACE.as_millis());
+const _: () =
+    assert!(ACTION_SETTLE.as_millis() + CHANGE_WAIT.as_millis() < POST_STOP_GRACE.as_millis());
 
 /// What a finished loop reports.
 #[derive(Debug, Clone, PartialEq)]
@@ -1180,6 +1288,19 @@ struct Run<'a, D: ExploreDriver> {
     /// What the next look must still wait of the last action's
     /// [`ACTION_SETTLE`]; zero when no edge awaits one.
     settle_owed: Duration,
+    /// What the next look may still wait for the page to change
+    /// ([`CHANGE_WAIT`]); zero when no edge awaits a change.
+    change_owed: Duration,
+    /// The page at the last look.
+    mark: Option<PageMark>,
+    /// Steps this run replayed without arriving ([`without_broken`]).
+    broken: BTreeSet<StepKey>,
+    /// Nodes the observed paths reach from the start only over a `broken` step,
+    /// as of the last ledger read: still the start's component, so what is open
+    /// there is counted `unroutable`, never dropped.
+    cut_off: BTreeSet<String>,
+    /// Entries attempted whose live element offered nothing to fire.
+    undrivable_tried: u32,
 }
 
 enum Halt {
@@ -1368,11 +1489,50 @@ impl<D: ExploreDriver> Run<'_, D> {
         }
     }
 
+    /// The nodes whose open entries this run must account for although it has
+    /// no route to them: where it stood, and what a broken step cut off.
+    fn counted_nodes(&self) -> BTreeSet<String> {
+        self.visited.union(&self.cut_off).cloned().collect()
+    }
+
+    /// Hold the look back while the page still shows what it showed before the
+    /// last action, up to what is owed of [`CHANGE_WAIT`]. A wait `dl` cut short
+    /// keeps the rest owed and refuses the look, as [`Self::settle_within`].
+    async fn await_change(&mut self, dl: LookDeadline) -> Result<(), Halt> {
+        while !self.change_owed.is_zero() {
+            let Some(before) = self.mark.clone() else {
+                break;
+            };
+            // A page that cannot be read is not one that changed: it may be
+            // reloading, and the look it gets is the one after the wait. The
+            // peek's own time counts, so a slow app cannot stretch the wait.
+            let asked = tokio::time::Instant::now();
+            let bound = self.change_owed.min(dl.left());
+            let peeked = tokio::time::timeout(bound, self.d.peek()).await;
+            if matches!(&peeked, Ok(Some(now)) if *now != before) {
+                break;
+            }
+            self.change_owed = self.change_owed.saturating_sub(asked.elapsed());
+            if self.change_owed.is_zero() {
+                break;
+            }
+            let wait = CHANGE_POLL.min(self.change_owed).min(dl.left());
+            if wait.is_zero() {
+                return Err(self.wait_ran_out(dl, "the wait for the page to change"));
+            }
+            self.d.settle(wait).await;
+            self.change_owed = self.change_owed.saturating_sub(wait);
+        }
+        self.change_owed = Duration::ZERO;
+        Ok(())
+    }
+
     /// Settle, snapshot, then learn the node the producer resolved for it. An
     /// auth refusal or a login page stops the run here. Every wait shares the
     /// one deadline `dl`.
     async fn look_within(&mut self, dl: LookDeadline) -> Result<JourneyNode, Halt> {
         self.settle_within(dl).await?;
+        self.await_change(dl).await?;
         if self.snapshots_seen.is_none() {
             // Baseline, so the first look can tell a fresh node from a stale one.
             self.snapshots_seen = Some(self.reading(dl).await?.snapshots);
@@ -1407,6 +1567,7 @@ impl<D: ExploreDriver> Run<'_, D> {
             ));
         };
         self.affordances = extract_affordances(snapshot_view(&snapshot));
+        self.mark = Some(page_mark(snapshot_view(&snapshot)));
         self.visited.insert(node.key());
         self.node = Some(node.clone());
         self.fresh = true;
@@ -1439,6 +1600,11 @@ impl<D: ExploreDriver> Run<'_, D> {
         self.spend();
         let answered = self.d.activate(element_id, action).await;
         self.settle_owed = ACTION_SETTLE;
+        // An action the app says it did not take has no change to wait for.
+        self.change_owed = match &answered {
+            Ok(ActResult::Failed(_)) => Duration::ZERO,
+            _ => CHANGE_WAIT,
+        };
         match answered {
             Ok(r) => Ok(r),
             Err(f) => Err(self.drive_failed(f)),
@@ -1454,7 +1620,23 @@ impl<D: ExploreDriver> Run<'_, D> {
         // A ledger that is not `writing` may lack this run's own edges and
         // frontier rows: what was read is not the frontier the app has.
         self.unsettled.ledger_not_writing |= rows.ledger.state != LedgerState::Writing;
-        let graph = routing_graph(&rows.edges, &rows.frontier, &rows.ledger);
+        let mut graph = routing_graph(&rows.edges, &rows.frontier, &rows.ledger);
+        self.cut_off.clear();
+        if let (false, Some(start)) = (self.broken.is_empty(), self.start_key.as_deref()) {
+            let whole = graph;
+            graph = routing_graph(
+                &without_broken(&rows.edges, &self.broken),
+                &rows.frontier,
+                &rows.ledger,
+            );
+            self.cut_off = whole
+                .nodes
+                .iter()
+                .map(|n| &n.key)
+                .filter(|k| hops(&whole, start, k).is_some() && hops(&graph, start, k).is_none())
+                .cloned()
+                .collect();
+        }
         // Unreadable rows: unparsed ones, and rows that failed their contract
         // (an untrusted frontier row may be an open entry anywhere; an
         // untrusted edge, a route the run cannot see). Latest read wins.
@@ -1478,7 +1660,7 @@ impl<D: ExploreDriver> Run<'_, D> {
         let Some(id) = element_with_fingerprint(&self.affordances, fp) else {
             return Ok(false);
         };
-        let Ok(action) = live_activation(&self.affordances, &id) else {
+        let Some(action) = live_replay(&self.affordances, &id, &edge.trigger.action_type) else {
             return Ok(false);
         };
         self.check_time()?;
@@ -1491,9 +1673,23 @@ impl<D: ExploreDriver> Run<'_, D> {
 
     async fn go_to_start_url(&mut self, url: &str, first: bool) -> Result<JourneyNode, Halt> {
         self.check_time()?;
+        if first {
+            // No look came before: without the page the app is on now, a slow
+            // start would resolve THAT page as the start. At most half the
+            // time left, so a slow peek never keeps the run from starting.
+            let bound = CHANGE_WAIT.min(self.remaining() / 2);
+            self.mark = tokio::time::timeout(bound, self.d.peek())
+                .await
+                .ok()
+                .flatten();
+        }
         self.spend();
         let answered = self.d.navigate(url).await;
         self.settle_owed = ACTION_SETTLE;
+        self.change_owed = match &answered {
+            Ok(ActResult::Failed(_)) => Duration::ZERO,
+            _ => CHANGE_WAIT,
+        };
         let answered = match answered {
             Ok(r) => r,
             // Nothing explored yet and the outcome unknown: no stop word is
@@ -1550,6 +1746,11 @@ pub(crate) async fn explore<D: ExploreDriver>(
         budget_left: BTreeSet::new(),
         write_failures_at_start: 0,
         settle_owed: Duration::ZERO,
+        change_owed: Duration::ZERO,
+        mark: None,
+        broken: BTreeSet::new(),
+        cut_off: BTreeSet::new(),
+        undrivable_tried: 0,
     };
     run.write_failures_at_start = run.d.ledger_write_failures();
     // The explorer's cursor outlives a run: its last node is the previous
@@ -1558,11 +1759,19 @@ pub(crate) async fn explore<D: ExploreDriver>(
     // node, never from where another run left off; a node start's check
     // snapshots the app before anything else, and that snapshot must not
     // close a previous run's pending edge with where the app is now.
-    if run.d.forget_position().await.is_err() {
+    //
+    // It and the node start's check count against the time budget like any
+    // other wait. A budget that runs out here has explored nothing, so there is
+    // no row: `budget_time` would describe a run that never began.
+    let left = run.remaining();
+    if !matches!(
+        tokio::time::timeout(left, run.d.forget_position()).await,
+        Ok(Ok(()))
+    ) {
         return Err(NoRow {
             kind: NoRowKind::Internal,
-            detail: "the journey producer could not be told the run starts from an unknown \
-                     position; nothing was acted on"
+            detail: "the journey producer could not be told in time that the run starts from an \
+                     unknown position; nothing was acted on"
                 .into(),
             spent_actions: 0,
             edge_events: run.d.edge_events(),
@@ -1572,7 +1781,20 @@ pub(crate) async fn explore<D: ExploreDriver>(
     // any action is taken ([`check_node_start`], which relies on the forget
     // above and does not forget again).
     if let ExploreStart::Node(k) = &request.start {
-        if let Err(Refusal(status, detail)) = check_node_start(&mut *run.d, k).await {
+        let left = run.remaining();
+        let checked = tokio::time::timeout(left, check_node_start(&mut *run.d, k))
+            .await
+            .unwrap_or_else(|_| {
+                Err(Refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!(
+                        "the time budget ({} s) ran out before the start node could be checked; \
+                         nothing was acted on",
+                        request.budget.max_wall_clock_s
+                    ),
+                ))
+            });
+        if let Err(Refusal(status, detail)) = checked {
             return Err(NoRow {
                 kind: NoRowKind::StartCheck(status),
                 detail,
@@ -1666,9 +1888,10 @@ pub(crate) async fn explore<D: ExploreDriver>(
                         run.budget.max_depth,
                         run.budget.max_actions - run.spent_actions,
                         &run.attempted,
-                        &run.visited,
+                        &run.counted_nodes(),
                     );
                     run.unsettled.unroutable = again.skipped.unroutable;
+                    run.unsettled.undrivable = run.undrivable_tried + again.menu_items;
                     run.unsettled.component_actions = again.skipped.component_actions;
                     run.unsettled.activation_failed_open = again.failed_open;
                     run.unsettled.open_at_confirmation = Some(
@@ -1783,11 +2006,12 @@ async fn explore_inner<D: ExploreDriver>(
             run.budget.max_depth,
             run.budget.max_actions - run.spent_actions,
             &run.attempted,
-            &run.visited,
+            &run.counted_nodes(),
         );
         run.budget_left = selection.budget_left;
         *not_activated = selection.skipped;
         run.unsettled.unroutable = selection.skipped.unroutable;
+        run.unsettled.undrivable = run.undrivable_tried + selection.menu_items;
         run.unsettled.component_actions = selection.skipped.component_actions;
         run.unsettled.activation_failed_open = selection.failed_open;
         if let Err(h) = run.check_time() {
@@ -1838,6 +2062,12 @@ async fn explore_inner<D: ExploreDriver>(
                 match run.replay(edge).await {
                     Ok(true) => {}
                     Ok(false) => {
+                        run.broken.insert((
+                            edge.from_key.clone(),
+                            edge.to_key.clone(),
+                            edge.trigger.target_fingerprint.clone().unwrap_or_default(),
+                            edge.trigger.action_type.clone(),
+                        ));
                         arrived = false;
                         break;
                     }
@@ -1873,6 +2103,7 @@ async fn explore_inner<D: ExploreDriver>(
                 // no read action). Activatable frontier this run cannot do: it
                 // keeps the ledger's reason and unsettles any exhaustion claim.
                 run.accounting.remaining(key, entry.reason);
+                run.undrivable_tried += 1;
                 run.unsettled.undrivable += 1;
                 continue;
             }
@@ -2156,14 +2387,16 @@ pub(crate) fn check_restricts_stop_detail(definition: &str) -> bool {
 /// carries, so the row holds exactly the times the caller was told;
 /// `finished_at` is always sent (the `now()` default is a fallback only).
 /// `$15` (`stop_node`) and `$18` (`stop_detail`) bind `Option<Value>`: `None`
-/// is SQL NULL, never JSON `null`.
+/// is SQL NULL, never JSON `null`. A second attempt after one that timed out
+/// ([`persist_bounded`]) may find the row already there: that is the row.
 pub(crate) const EXPLORATION_INSERT_SQL: &str = r#"INSERT INTO project.journey_explorations
     (run_id, app_id, runner_build_id, runner_instance, started_at, finished_at, start,
      budget_max_actions, budget_max_depth, budget_max_wall_clock_s,
      spent_actions, spent_depth, spent_wall_clock_ms, stopped_because, stop_node,
      edges_added, frontier_remaining_by_reason, stop_detail)
 VALUES ($1, $2, $3, $4, $5::text::timestamptz, $6::text::timestamptz, $7::jsonb,
-        $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17::jsonb, $18::jsonb)"#;
+        $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17::jsonb, $18::jsonb)
+ON CONFLICT (run_id) DO NOTHING"#;
 
 /// Parameters [`EXPLORATION_INSERT_SQL`] binds.
 pub(crate) const EXPLORATION_INSERT_BINDS: usize = 18;
@@ -2232,6 +2465,47 @@ pub(crate) const EXPLORATION_SCHEMA_PROBE_SQL: &str =
      WHERE c.conrelid = to_regclass('project.journey_explorations') AND c.contype = 'c' \
      AND pg_get_constraintdef(c.oid) LIKE '%stop_detail%' \
      AND pg_get_constraintdef(c.oid) LIKE '%frontier_unsettled%')";
+
+/// How long one attempt to write the run's row may take, and how many there
+/// are: the app stays claimed until the last one ends.
+const PERSIST_TIMEOUT: Duration = Duration::from_secs(10);
+const PERSIST_ATTEMPTS: u32 = 2;
+
+/// Run `attempt` until it writes the row, says the table is absent, or
+/// [`PERSIST_ATTEMPTS`] have failed; each within [`PERSIST_TIMEOUT`], so a
+/// stalled database cannot hold the app's claim.
+pub(crate) async fn persist_bounded<F, Fut>(mut attempt: F) -> Persistence
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Persistence>,
+{
+    let mut last = None;
+    let mut timed_out = false;
+    for _ in 0..PERSIST_ATTEMPTS {
+        let p = tokio::time::timeout(PERSIST_TIMEOUT, attempt())
+            .await
+            .unwrap_or_else(|_| {
+                timed_out = true;
+                Persistence {
+                    state: PersistenceState::WriteFailed,
+                    detail: format!(
+                        "the database did not answer within {} s",
+                        PERSIST_TIMEOUT.as_secs()
+                    ),
+                }
+            });
+        if p.state != PersistenceState::WriteFailed {
+            return p;
+        }
+        last = Some(p);
+    }
+    let mut p = last.expect("PERSIST_ATTEMPTS > 0");
+    if timed_out {
+        p.detail
+            .push_str("; an attempt timed out, so whether the row was written is unknown");
+    }
+    p
+}
 
 async fn persist(pg: &crate::database::pg::PgDb, r: &ExplorationResult) -> Persistence {
     if let Err(e) = check_record(r) {
@@ -2533,6 +2807,26 @@ impl ExploreDriver for LiveDriver {
         classify_snapshot(status, body)
     }
 
+    async fn peek(&mut self) -> Option<PageMark> {
+        // `visibleOnly` marks the request filtered, so the ledger records
+        // nothing for it; `handle_snapshot` does not forward it, so the app
+        // answers with the same view a look gets.
+        let mut query = self.named();
+        query.insert("visibleOnly".to_string(), "true".to_string());
+        let resp = capture::as_explorer(
+            self.run.clone(),
+            crate::mcp::sdk_client::handle_snapshot(State(Arc::clone(&self.state)), Query(query)),
+        )
+        .await
+        .into_response();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .ok()?;
+        let body = classify_snapshot(status, serde_json::from_slice(&bytes).ok()?).ok()?;
+        Some(page_mark(snapshot_view(&body)))
+    }
+
     async fn activate(
         &mut self,
         element_id: &str,
@@ -2746,13 +3040,13 @@ pub(crate) async fn check_node_start<D: ExploreDriver>(
 ///   `%20`) is not an identifier and is refused, never silently rewritten:
 ///   no journey route normalizes the app id, so a trimmed one would be
 ///   written under a spelling the read routes would not find.
-/// - The runner's OWN webview (compared case-insensitively): D4 rule 3
-///   activates any undeclared `menuitem` / `link` / `tab`, and the runner's
-///   UI has `role="menuitem"` buttons with no declared effect that act — the
-///   wrapper card menu's "Stop" and "Uninstall"
-///   (`src/components/wrappers/WrapperCard.tsx`, `MenuItem`). If one is in a
-///   snapshot, D4 would fire it, so exploring the runner is not D4-safe. The
-///   plan's acceptance target is qontinui-web; this fails closed.
+/// - The runner's OWN webview (compared case-insensitively): it is the live
+///   control surface of this machine's sessions, and its controls carry no
+///   declared effect (the wrapper card menu's "Stop" and "Uninstall",
+///   `src/components/wrappers/WrapperCard.tsx`), so nothing on the record says
+///   which of them are safe. The plan's acceptance target is qontinui-web;
+///   this fails closed. [`registered_target`] refuses the same UI registered
+///   under another id.
 pub(crate) fn explore_app_id(app_id: &str) -> Result<String, Refusal> {
     if !super::observe::is_identifier(app_id) {
         return Err(unprocessable(
@@ -2761,12 +3055,63 @@ pub(crate) fn explore_app_id(app_id: &str) -> Result<String, Refusal> {
     }
     if app_id.eq_ignore_ascii_case(crate::spec_api::storage::RUNNER_APP_ID) {
         return Err(unprocessable(format!(
-            "the explorer does not drive {app_id}: the runner's own webview has menu items with \
-             no declared effect that act (e.g. a wrapper's \"Uninstall\"), which D4's \
-             navigation rule would activate"
+            "the explorer does not drive {app_id}: the runner's own webview is this machine's \
+             live control surface, and its controls have no declared effect to tell the safe \
+             ones by"
         )));
     }
     Ok(app_id.to_string())
+}
+
+/// The loopback ports runner instances bind (the primary and secondaries).
+const RUNNER_PORTS: std::ops::RangeInclusive<u16> = 9876..=9899;
+
+/// Is there an app to explore under this id, and is it another app than the
+/// runner itself?
+///
+/// - 404 when no registration holds the id, as the observe route answers: a
+///   misspelt id would otherwise store an `app_unreachable` run for an app that
+///   does not exist. A reserved row (a missed heartbeat) counts as held.
+/// - 422 when an HTTP app's registered URL is a runner's API on this machine
+///   (this one's port, or [`RUNNER_PORTS`]): dispatch would send the clicks to
+///   that runner's own webview.
+pub(crate) async fn registered_target(
+    registry: &crate::mcp::app_registry::AppRegistry,
+    app_id: &str,
+    runner_port: u16,
+) -> Result<(), Refusal> {
+    let Some(row) = registry.get_including_reservations(app_id).await else {
+        return Err(Refusal(
+            StatusCode::NOT_FOUND,
+            "no app with this id is registered; POST /ui-bridge/apps/register first".into(),
+        ));
+    };
+    let own_api = row.transport == crate::mcp::app_registry::AppTransport::Http
+        && url::Url::parse(&row.app.url).is_ok_and(|u| {
+            let loopback = match u.host() {
+                Some(url::Host::Domain(d)) => {
+                    let d = d.trim_end_matches('.').to_ascii_lowercase();
+                    d == "localhost" || d.ends_with(".localhost")
+                }
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+                Some(url::Host::Ipv6(ip)) => {
+                    ip.is_loopback()
+                        || ip.is_unspecified()
+                        || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+                None => false,
+            };
+            loopback
+                && u.port_or_known_default()
+                    .is_some_and(|p| p == runner_port || RUNNER_PORTS.contains(&p))
+        });
+    if own_api {
+        return Err(unprocessable(format!(
+            "the explorer does not drive {app_id}: it is registered at a runner's own API, so \
+             its clicks would land on that runner's webview"
+        )));
+    }
+    Ok(())
 }
 
 /// `POST /apps/{app_id}/journey/explore`.
@@ -2779,11 +3124,12 @@ pub(crate) fn explore_app_id(app_id: &str) -> Result<String, Refusal> {
 ///   answers; 422: a JSON body of the wrong shape — a missing budget field,
 ///   an unknown field, a bad `start` —, a node start that cannot be reached,
 ///   an app id that is not an identifier or names the runner's own app
-///   ([`explore_app_id`]), or a start the app refused — its start URL, or its
+///   ([`explore_app_id`], [`registered_target`]), or a start the app refused — its start URL, or its
 ///   first snapshot (no row: no stop word is true of a run that never began)
 ///   — or a node start behind an authentication wall;
 /// - 502: the app's answer to the start URL, the first snapshot, or the node
 ///   start check's snapshot could not be read (no row);
+/// - 404: no app is registered under this id ([`registered_target`]);
 /// - 409: a run is already exploring this app;
 /// - 503: the journey ledger is not `writing` (the explorer has no private
 ///   write path, so a run would add nothing), the runner itself failed
@@ -2808,6 +3154,10 @@ pub async fn post_explore(
         Ok(r) => r,
         Err(r) => return r.into_response(),
     };
+    let port = crate::mcp::types::bound_port();
+    if let Err(r) = registered_target(&state.app_registry, &app_id, port).await {
+        return r.into_response();
+    }
     let ledger = super::health::get_journey_health(State(Arc::clone(&state)), Path(app_id.clone()))
         .await
         .0
@@ -2837,8 +3187,9 @@ pub async fn post_explore(
 
 /// Run `run` on its own task, holding `guard` until it ends, and answer with
 /// what it answers. Dropping the returned future (a client that disconnected)
-/// leaves the task running, so a run never ends without its row while its edges
-/// keep a `run_id` nothing names, and the app stays claimed until it is done. A
+/// leaves the task running, and the app stays claimed until it is done. A run
+/// that ends with no row (its edges then carry a `run_id` no row names) is
+/// logged by [`run_and_persist`], since this answer may reach no one. A
 /// task that panicked answers a 500 and has released the claim.
 pub(crate) async fn run_detached<F>(guard: RunGuard, run_id: String, run: F) -> Response
 where
@@ -2896,6 +3247,15 @@ async fn run_and_persist(
                 }
                 NoRowKind::StartCheck(status) => (status, "the node start was refused"),
             };
+            tracing::warn!(
+                run_id = %run_id,
+                app_id = %app_id,
+                status = status.as_u16(),
+                spent_actions = no_row.spent_actions,
+                edges_added = no_row.edge_events.enqueued,
+                "journey exploration ended without a row: {what}: {}",
+                no_row.detail
+            );
             return (
                 status,
                 Json(json!({
@@ -2918,7 +3278,18 @@ async fn run_and_persist(
         driver.elapsed(),
         outcome,
     );
-    result.persistence = persist(&state.app_state.pg_db, &result).await;
+    result.persistence = persist_bounded(|| persist(&state.app_state.pg_db, &result)).await;
+    if result.persistence.state != PersistenceState::Written {
+        tracing::warn!(
+            run_id = %result.run_id,
+            app_id = %result.app_id,
+            stopped_because = result.stopped_because.as_str(),
+            spent_actions = result.spent.actions,
+            persistence = ?result.persistence.state,
+            "journey exploration row not fully written: {}",
+            result.persistence.detail
+        );
+    }
     Json(result).into_response()
 }
 
