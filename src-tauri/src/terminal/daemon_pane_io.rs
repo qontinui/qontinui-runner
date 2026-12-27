@@ -2937,9 +2937,9 @@ mod tests {
         pane.release(Duration::from_millis(10)).unwrap();
     }
 
-    /// `kill` asks the holder and fabricates nothing; a `release` before the
-    /// exit is reported returns at once, and once the settle window passes
-    /// with no exit it detaches and settles the exit as UNKNOWN, not 0.
+    /// `kill` asks the holder and fabricates nothing; once the settle window
+    /// passes after a `release` with no exit reported, the pane detaches and
+    /// settles the exit as UNKNOWN, not 0.
     #[test]
     fn pty_holder_kill_then_release_without_exit_is_unknown_not_detach() {
         let (link, mut pane) = recorded_pane();
@@ -2949,18 +2949,27 @@ mod tests {
             !pane.out.is_finished(),
             "kill must not settle the exit itself"
         );
-        let started = Instant::now();
         pane.release(Duration::from_millis(20)).unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(150),
-            "release does not wait out the settle window"
-        );
         let exit = pane.wait();
         assert!(exit.is_err(), "{exit:?}");
         assert_eq!(
             link.controls(),
             vec![HolderControl::Kill, HolderControl::Detach]
         );
+    }
+
+    /// The settle window is far longer than any delay of a busy machine, so the
+    /// clock tells a `release` that returns at once from one that waits it out.
+    #[test]
+    fn pty_holder_release_after_a_kill_does_not_wait_out_the_settle_window() {
+        let (_link, mut pane) = recorded_pane();
+        pane.kill_settle = Duration::from_secs(60);
+        pane.kill(Duration::from_millis(10)).unwrap();
+        let started = Instant::now();
+        pane.release(Duration::from_millis(20)).unwrap();
+        assert!(started.elapsed() < pane.kill_settle / 2);
+        // The exit report ends the thread that waits for it.
+        pane.out.settle(Ok(0));
     }
 
     /// Review finding 7: the exit a holder reports AFTER `release`'s (short,
