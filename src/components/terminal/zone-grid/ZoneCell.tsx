@@ -37,6 +37,7 @@ import { StructuredSessionCell } from "../StructuredSessionCell";
 import { SuggestionChip } from "../suggestions";
 import { ZoneHoverActions } from "../ZoneHoverActions";
 import { SessionInfoDropdown } from "../SessionInfoDropdown";
+import { isNeedsInputState, type AgentTruthEntry } from "../agentTruth";
 import { TenantBadge, tenantBadgeRendersWithoutSession } from "../TenantBadge";
 import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { ZonePromptsPanel } from "../ZonePromptsPanel";
@@ -100,6 +101,11 @@ export interface ZoneCellProps {
    */
   pageId: string;
   sessionStates: Record<string, SessionState>;
+  /**
+   * The runner's verdict for THIS cell's tab, not the whole map: a verdict
+   * change re-renders only the cell it concerns.
+   */
+  agentTruth?: AgentTruthEntry;
   terminalRefs: Map<string, RefObject<TerminalInstanceHandle | null>>;
   onZoneClick: (zoneIndex: number, ctrlKey?: boolean) => void;
   onZoneDoubleClick: (zoneIndex: number) => void;
@@ -212,6 +218,7 @@ export type ZoneCellPresentation = "zone" | "parked" | "maximized";
 export type ZoneCellSharedProps = Omit<
   ZoneCellProps,
   | "zone"
+  | "agentTruth"
   | "zoneIdx"
   | "isDropTarget"
   | "promptsOpen"
@@ -235,6 +242,7 @@ function ZoneCellInner({
   focusedZone,
   pageId,
   sessionStates,
+  agentTruth,
   terminalRefs,
   onZoneClick: _onZoneClick,
   onZoneDoubleClick,
@@ -401,7 +409,7 @@ function ZoneCellInner({
   );
 
   const isFocused = zoneIdx === focusedZone;
-  const state = (tab ? (sessionStates[tab.id as string] ?? "idle") : "idle") as SessionState;
+  const state = (tab ? (sessionStates[tab.id as string] ?? "unknown") : "unknown") as SessionState;
   const borderColor = isFocused
     ? STATE_BORDER_COLORS[state] === "#2a2d3d"
       ? "#7aa2f7"
@@ -539,7 +547,7 @@ function ZoneCellInner({
               : "none";
 
   const zoneShadow =
-    state === "needs-input" && baseBoxShadow === "none"
+    isNeedsInputState(state) && baseBoxShadow === "none"
       ? `inset 3px 0 8px -4px ${stateColor}40`
       : baseBoxShadow;
 
@@ -570,7 +578,7 @@ function ZoneCellInner({
                           ? "#e0af68"
                           : borderColor
               }`,
-              borderLeftWidth: state === "needs-input" ? "3px" : "2px",
+              borderLeftWidth: isNeedsInputState(state) ? "3px" : "2px",
               borderLeftColor: stateColor,
               borderStyle: isSwapSource
                 ? "dashed"
@@ -595,7 +603,7 @@ function ZoneCellInner({
                 ? 0.25
                 : outputSearchQuery && !searchMatch
                   ? 0.4
-                  : focusMode && !isFocused && state !== "needs-input" && state !== "error"
+                  : focusMode && !isFocused && !isNeedsInputState(state) && state !== "error"
                     ? 0.3
                     : 1,
               animation: isFlashing ? "zone-flash-border 1s ease-out" : undefined,
@@ -726,6 +734,7 @@ function ZoneCellInner({
               allTabs={tabs}
               assignments={assignments}
               sessionStates={sessionStates}
+              agentTruth={agentTruth}
               onAssignTab={onAssignTab}
               tagColor={firstTagColor}
             />
@@ -738,6 +747,7 @@ function ZoneCellInner({
               allTabs={tabs}
               assignments={assignments}
               sessionStates={sessionStates}
+              agentTruth={agentTruth}
               onAssignTab={onAssignTab}
               isPinned={isPinned}
               onTogglePin={togglePin}
@@ -765,6 +775,7 @@ function ZoneCellInner({
             <MaximizedHeader
               tab={tab}
               zoneIdx={zoneIdx}
+              agentTruth={agentTruth}
               nav={maximizedNav}
               onTogglePrompts={promptsAvailable ? handleTogglePrompts : undefined}
               promptsVisible={showPromptsPanel}
@@ -812,7 +823,11 @@ function ZoneCellInner({
                 claudeSessionId={tab.claudeSessionId}
                 zoneIndex={zoneIdx}
               />
-              <SessionInfoDropdown claudeSessionId={tab.claudeSessionId} zoneIndex={zoneIdx} />
+              <SessionInfoDropdown
+                claudeSessionId={tab.claudeSessionId}
+                zoneIndex={zoneIdx}
+                agentTruth={agentTruth}
+              />
               {/* The pending coord-message chip at parity with `ZoneLabel`:
                   a one-terminal page has no ZoneLabel, so without it the
                   layout most operators run never showed the badge. */}

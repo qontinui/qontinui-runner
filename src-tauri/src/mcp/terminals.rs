@@ -1523,6 +1523,19 @@ pub async fn reset_transport_stats_handler(
     ))
 }
 
+/// `GET /terminals/agent-state` — what the agent in each live terminal is
+/// doing, how the runner knows, and whether its hooks arrive
+/// ([`crate::terminal::agent_state`]). The same rows the Tauri command
+/// `get_terminal_agent_states` returns.
+pub async fn list_agent_states_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Json<ApiResponse<Vec<crate::terminal::agent_state::TerminalAgentState>>> {
+    let tm = get_terminal_manager(&state);
+    Json(ApiResponse::success(
+        crate::terminal::agent_state::read_all(&tm),
+    ))
+}
+
 /// `GET /terminals/cli-profiles` — every AI-CLI profile the runner knows
 /// (plan
 /// `2026-09-20-ai-session-handling-is-claude-shaped-provider-manifest-and-failure-taxonomy`,
@@ -1575,6 +1588,7 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
         // The per-CLI profile manifest. A static segment, so axum matches it
         // ahead of `/terminals/{id}` (which registers DELETE only).
         .route("/terminals/cli-profiles", get(list_cli_profiles_handler))
+        .route("/terminals/agent-state", get(list_agent_states_handler))
         .route("/terminals/{id}/write", post(write_terminal_handler))
         .route("/terminals/{id}/buffer", get(get_buffer_handler))
         // Alias — the cheatsheet and intuition both reach for `/output`.
@@ -1617,6 +1631,7 @@ pub fn route_entries() -> &'static [(&'static str, &'static str)] {
         ("GET", "/terminals/transport-stats"),
         ("POST", "/terminals/transport-stats"),
         ("GET", "/terminals/cli-profiles"),
+        ("GET", "/terminals/agent-state"),
         ("POST", "/terminals/{id}/write"),
         ("GET", "/terminals/{id}/buffer"),
         ("GET", "/terminals/{id}/output"),

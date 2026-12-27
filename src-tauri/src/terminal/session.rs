@@ -16,6 +16,7 @@ use super::transport_stats::{self, Leg};
 use portable_pty::CommandBuilder;
 use tauri::{AppHandle, Emitter};
 
+use crate::terminal::agent_state::AgentStateSlot;
 use crate::terminal::agent_status_sideband::ObservedAgentState;
 use tracing::{debug, info, warn};
 
@@ -2010,11 +2011,11 @@ pub struct TerminalSession {
     /// see the `terminal::scan_gate` module docs for why the ordering is
     /// load-bearing.
     grid_generation: Arc<AtomicU64>,
-    /// The last state-bearing OSC 9999 agent-status payload this pane reported
-    /// and when it arrived. Written by the reader thread
-    /// ([`crate::terminal::agent_status_sideband::dispatch`]); read by wind-down
-    /// eligibility through [`Self::last_agent_status`].
-    agent_status_last: Arc<Mutex<Option<ObservedAgentState>>>,
+    /// What the agent in this pane is doing, and how the runner knows
+    /// ([`crate::terminal::agent_state`]). The reader thread offers it the
+    /// OSC 9999 sideband; wind-down eligibility reads that source's own last
+    /// word back through [`Self::last_agent_status`].
+    agent_state: Arc<Mutex<AgentStateSlot>>,
     /// The latest OSC 9999 `session_start` report this pane's PTY carried —
     /// the provider session id (and launch argv) its `SessionStart` hook
     /// wrote (plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`,
@@ -2672,9 +2673,8 @@ impl TerminalSession {
         // a clone for the OSC 9999 agent-status sideband: a payload for a
         // terminal with no coord mirror has nowhere to go and is dropped.
         let coord_session_id: Arc<Mutex<Option<uuid::Uuid>>> = Arc::new(Mutex::new(None));
-        // Runner-local last OSC 9999 state, written by the reader thread even
-        // when there is no coord mirror (wind-down reads it, not coord).
-        let agent_status_last: Arc<Mutex<Option<ObservedAgentState>>> = Arc::new(Mutex::new(None));
+        // Written by the reader thread even when there is no coord mirror.
+        let agent_state = Arc::new(Mutex::new(AgentStateSlot::new(&id)));
         let session_start_report: Arc<
             Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>,
         > = Arc::new(Mutex::new(None));
@@ -2698,7 +2698,7 @@ impl TerminalSession {
         let reader_grid = grid.clone();
         let reader_grid_generation = grid_generation.clone();
         let reader_coord_session_id = coord_session_id.clone();
-        let reader_agent_status_last = agent_status_last.clone();
+        let reader_agent_state = agent_state.clone();
         let reader_session_start_report = session_start_report.clone();
         // Per-session OSC 9999 coalescer — see
         // `terminal::agent_status_sideband::SidebandRateLimiter`. Lives on the
@@ -3005,7 +3005,7 @@ impl TerminalSession {
                                     crate::terminal::agent_status_sideband::dispatch(
                                         &reader_id,
                                         &reader_coord_session_id,
-                                        &reader_agent_status_last,
+                                        &reader_agent_state,
                                         &reader_agent_status_limiter,
                                         payload,
                                     );
@@ -3156,7 +3156,7 @@ impl TerminalSession {
             permission_request_hook: std::sync::OnceLock::new(),
             holder_state: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
-            agent_status_last,
+            agent_state,
             session_start_report,
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
             screen_quiet_tracker: Mutex::new(
@@ -4566,6 +4566,14 @@ impl TerminalSession {
         } // writer lock released before the typed-line observation
 
         self.observe_input(data);
+        if !is_terminal_control_response(data) {
+            let answered = self.with_agent_state(|slot| {
+                slot.note_input(data, crate::terminal::agent_state::now())
+            });
+            if answered == Some(true) {
+                crate::terminal::agent_state::publish_soon(&self.id);
+            }
+        }
         Ok(())
     }
 
@@ -4826,6 +4834,9 @@ impl TerminalSession {
         // like every other fold, so it follows wire order.
         self.fold_submit_enter(caller);
         drop(writer);
+        self.with_agent_state(|slot| {
+            slot.note_prompt_submitted(crate::terminal::agent_state::now())
+        });
         // Both halves are on the wire, so this describes a write that really
         // happened rather than one that was merely predicted.
         Ok(submit_payload_of(&report))
@@ -5952,10 +5963,32 @@ impl TerminalSession {
     /// The last state-bearing OSC 9999 payload this pane reported. `Ok(None)`
     /// means it never reported one; `Err` means the slot could not be read.
     pub fn last_agent_status(&self) -> Result<Option<ObservedAgentState>, String> {
-        self.agent_status_last
+        self.agent_state
             .lock()
-            .map(|slot| slot.clone())
-            .map_err(|e| format!("agent-status slot poisoned: {e}"))
+            .map(|slot| slot.last_sideband())
+            .map_err(|e| format!("agent-state slot poisoned: {e}"))
+    }
+
+    /// [`write`](Self::write) an answer nobody chose for THIS pane (a bulk
+    /// approve, the auto-approve rule): only while an event says the pane is
+    /// asking for permission.
+    pub fn answer_permission(&self, data: &[u8], caller: PtyWriteCaller) -> Result<(), String> {
+        let asking =
+            self.with_agent_state(|slot| slot.take_permission_ask(super::agent_state::now()));
+        if asking != Some(true) {
+            return Err(format!(
+                "TERMINAL_NOT_ASKING: terminal {} is not asking for permission; nothing was typed",
+                self.id
+            ));
+        }
+        self.write(data, caller).inspect_err(|_| {
+            self.with_agent_state(|slot| slot.restore_permission_ask(super::agent_state::now()));
+        })
+    }
+
+    /// Run `f` on this pane's agent-state slot; `None` when it is poisoned.
+    pub fn with_agent_state<T>(&self, f: impl FnOnce(&mut AgentStateSlot) -> T) -> Option<T> {
+        self.agent_state.lock().ok().map(|mut slot| f(&mut slot))
     }
 
     /// Gracefully exit the `claude` in this pane (plan
@@ -7435,7 +7468,7 @@ pub(crate) mod tests {
             permission_request_hook: std::sync::OnceLock::new(),
             holder_state: std::sync::OnceLock::new(),
             permission_request_nonce: std::sync::OnceLock::new(),
-            agent_status_last: Arc::new(Mutex::new(None)),
+            agent_state: Arc::new(Mutex::new(AgentStateSlot::new("test"))),
             session_start_report: Arc::new(Mutex::new(None)),
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
             screen_quiet_tracker: Mutex::new(
@@ -7461,6 +7494,13 @@ pub(crate) mod tests {
     pub(crate) fn make_test_session_with_id(id: &str) -> TerminalSession {
         let mut session = make_test_session(Arc::new(Mutex::new(Vec::new())));
         session.id = id.to_string();
+        session
+    }
+
+    /// [`make_test_session_with_id`] whose pane is rooted at `pid`.
+    pub(crate) fn make_test_session_with_pid(id: &str, pid: u32) -> TerminalSession {
+        let mut session = make_test_session_with_id(id);
+        session.child_pid = Some(pid);
         session
     }
 

@@ -22,9 +22,7 @@ function input(over: Partial<EvaluateTransitionsInput> = {}): EvaluateTransition
     next: {},
     tabs: [],
     assignments: {},
-    autoApprovePatterns: [],
     autoRestart: false,
-    getLastOutputLines: () => [],
     ...over,
   };
 }
@@ -151,8 +149,8 @@ describe("evaluateTransitions — purity", () => {
     expect(tabs).toEqual([TAB("a", { exitCode: 0 })]);
   });
 
-  it("is idempotent across the stateful-looking branches (regex + restart)", () => {
-    // Deliberately exercises the approval regex path and the restart path —
+  it("is idempotent across the stateful-looking branches (restart)", () => {
+    // Deliberately exercises the restart path —
     // a default-args fixture would make this a restatement of the purity test
     // above rather than an independent check.
     const args = input({
@@ -161,11 +159,8 @@ describe("evaluateTransitions — purity", () => {
       tabs: [TAB("a"), TAB("b", { exitCode: 0 })],
       assignments: { 0: "a", 1: "b" },
       autoRestart: true,
-      autoApprovePatterns: ["proceed", "("],
-      getLastOutputLines: () => ["proceed?"],
     });
     const first = evaluateTransitions(args);
-    expect(first.approvals).toEqual(["a"]);
     expect(first.restarts).toHaveLength(1);
     expect(evaluateTransitions(args)).toEqual(first);
   });
@@ -232,92 +227,6 @@ describe("evaluateTransitions — edge detection", () => {
     const out = evaluateTransitions(input({ prev: { gone: "working" }, next: {} }));
     expect(out.stateChanges).toEqual([]);
     expect(out.newErrors).toEqual([]);
-  });
-});
-
-describe("evaluateTransitions — auto-approve", () => {
-  const needsInput = {
-    prev: { a: "working" as SessionState },
-    next: { a: "needs-input" as SessionState },
-  };
-
-  it("approves a tab whose trailing output matches", () => {
-    const out = evaluateTransitions(
-      input({
-        ...needsInput,
-        autoApprovePatterns: ["proceed\\?"],
-        getLastOutputLines: () => ["Do you want to proceed?"],
-      }),
-    );
-    expect(out.approvals).toEqual(["a"]);
-  });
-
-  it("does not approve when no pattern matches", () => {
-    const out = evaluateTransitions(
-      input({
-        ...needsInput,
-        autoApprovePatterns: ["proceed\\?"],
-        getLastOutputLines: () => ["something else entirely"],
-      }),
-    );
-    expect(out.approvals).toEqual([]);
-  });
-
-  it("never reads output when no patterns are configured", () => {
-    const reader = vi.fn(() => ["proceed?"]);
-    const out = evaluateTransitions({
-      ...input({ ...needsInput, autoApprovePatterns: [] }),
-      getLastOutputLines: reader,
-    });
-    expect(out.approvals).toEqual([]);
-    expect(reader).not.toHaveBeenCalled();
-  });
-
-  it("reads output ONLY for tabs on the needs-input edge", () => {
-    const reader = vi.fn(() => ["proceed?"]);
-    evaluateTransitions({
-      ...input({
-        prev: { a: "working", b: "working", c: "needs-input" },
-        next: { a: "needs-input", b: "error", c: "needs-input" },
-        autoApprovePatterns: ["proceed"],
-      }),
-      getLastOutputLines: reader,
-    });
-    expect(reader.mock.calls.map((c) => c[0])).toEqual(["a"]);
-  });
-
-  it("approves only on the EDGE — a tab already needs-input is not re-approved", () => {
-    const out = evaluateTransitions(
-      input({
-        prev: { a: "needs-input" },
-        next: { a: "needs-input" },
-        autoApprovePatterns: ["proceed"],
-        getLastOutputLines: () => ["proceed?"],
-      }),
-    );
-    expect(out.approvals).toEqual([]);
-  });
-
-  it("an invalid pattern does not throw and does not approve", () => {
-    const args = input({
-      ...needsInput,
-      autoApprovePatterns: ["("],
-      getLastOutputLines: () => ["proceed?"],
-    });
-    expect(() => evaluateTransitions(args)).not.toThrow();
-    // The name promises this second half; assert it rather than implying it.
-    expect(evaluateTransitions(args).approvals).toEqual([]);
-  });
-
-  it("an empty output read cannot match — the digest/tap feed supplies these lines", () => {
-    const out = evaluateTransitions(
-      input({
-        ...needsInput,
-        autoApprovePatterns: ["proceed"],
-        getLastOutputLines: () => [],
-      }),
-    );
-    expect(out.approvals).toEqual([]);
   });
 });
 
@@ -418,7 +327,7 @@ describe("evaluateTransitions — auto-restart", () => {
 });
 
 describe("evaluateTransitions — multi-tab", () => {
-  it("handles approvals and restarts together in one diff", () => {
+  it("handles every edge together in one diff", () => {
     const out = evaluateTransitions(
       input({
         prev: { a: "working", b: "working", c: "working" },
@@ -426,14 +335,11 @@ describe("evaluateTransitions — multi-tab", () => {
         tabs: [TAB("a"), TAB("b", { exitCode: 0 }), TAB("c")],
         assignments: { 0: "a", 1: "b", 2: "c" },
         autoRestart: true,
-        autoApprovePatterns: ["y/n"],
-        getLastOutputLines: (id) => (id === "a" ? ["continue? y/n"] : []),
       }),
     );
     expect(out.newNeedsInput).toEqual(["a"]);
     expect(out.newCompleted).toEqual(["b"]);
     expect(out.newErrors).toEqual(["c"]);
-    expect(out.approvals).toEqual(["a"]);
     expect(out.restarts).toEqual([{ zoneIdx: 1, tabId: "b", title: "title-b" }]);
     expect(out.stateChanges).toHaveLength(3);
   });
@@ -457,7 +363,6 @@ describe("evaluateTransitions — multi-tab", () => {
       newNeedsInput: [],
       newErrors: [],
       newCompleted: [],
-      approvals: [],
       restarts: [],
       stateChanges: [],
     });

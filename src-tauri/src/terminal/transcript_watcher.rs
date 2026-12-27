@@ -1693,6 +1693,11 @@ async fn tail_session(
             }
         }
 
+        // ── 4b. The context this session's last turn read ─────────────────
+        if let Some(context) = super::agent_metrics::context_in_batch(&bytes) {
+            super::agent_metrics::record_transcript_context(&session_id, context);
+        }
+
         // ── 5. Trigger commit-state emit if rows landed ───────────────────
         if rows_landed > 0 {
             crate::mcp::ai_session::emit_commit_state_for_session(

@@ -12,6 +12,7 @@ import { MessageSquare, ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import type { TerminalTab } from "../useTerminalManager";
 import { TabPaneLabel } from "../PaneLabelView";
 import { SessionInfoDropdown } from "../SessionInfoDropdown";
+import type { AgentTruthEntry } from "../agentTruth";
 import { TenantBadge } from "../TenantBadge";
 import { PendingMessagesBadge } from "../PendingMessagesBadge";
 import { MAXIMIZED_HEADER_HEIGHT_PX } from "./constants";
@@ -30,6 +31,8 @@ export interface MaximizedNav {
 interface MaximizedHeaderProps {
   tab: TerminalTab;
   zoneIdx: number;
+  /** The runner's verdict for this tab, for the dropdown's state-source row. */
+  agentTruth?: AgentTruthEntry;
   nav: MaximizedNav;
   /** Absent when the session has no prompts panel to offer. */
   onTogglePrompts?: () => void;
@@ -46,6 +49,7 @@ const NAV_BUTTON =
 export function MaximizedHeader({
   tab,
   zoneIdx,
+  agentTruth,
   nav,
   onTogglePrompts,
   promptsVisible,
@@ -69,7 +73,11 @@ export function MaximizedHeader({
         claudeSessionId={tab.claudeSessionId}
         zoneIndex={zoneIdx}
       />
-      <SessionInfoDropdown claudeSessionId={tab.claudeSessionId} zoneIndex={zoneIdx} />
+      <SessionInfoDropdown
+        claudeSessionId={tab.claudeSessionId}
+        zoneIndex={zoneIdx}
+        agentTruth={agentTruth}
+      />
       {/* Pending coord messages, at parity with the zone header. */}
       {!tab.remote && <PendingMessagesBadge terminalId={tab.id} zoneIndex={zoneIdx} />}
       {onTogglePrompts && (

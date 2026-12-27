@@ -11,6 +11,8 @@
 //! `CoordMcpDelivery`.
 
 pub mod account_migration;
+pub mod agent_metrics; // How full each terminal's context is and what its account has left (same plan, Phase 6)
+pub mod agent_state; // What the agent in each terminal is doing and how the runner knows (plan 2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping, Phases 3 and 4)
 pub mod agent_status_sideband;
 pub mod auto_response;
 pub mod auto_response_fleet;
@@ -25,6 +27,7 @@ pub mod exit_notice;
 pub mod focus_coalescer;
 pub mod graceful_exit;
 pub mod grid;
+mod headroom; // Which sessions should leave their account before its limit (same plan, Phase 8)
 pub mod holder_boot_sweep;
 pub mod holder_census;
 pub mod holder_relaunch; // Tier 2: a lost PTY holder's session handed to the restore for a `--resume` relaunch (plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions, Phase 6)
