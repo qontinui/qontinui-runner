@@ -2208,6 +2208,37 @@ mod tests {
         (client, driver)
     }
 
+    /// Ends, on drop, any postmaster proven to run in this data root
+    /// ([`test_harness::reap_postmaster`]). Every test that calls [`bootstrap`]
+    /// directly makes one BEFORE the call.
+    ///
+    /// It keys on the data directory, not on a handle, because the case it
+    /// exists for has no handle: a `bootstrap` that fails after its server
+    /// started releases the handle without stopping the server
+    /// ([`release_without_stopping`]), and the test's `expect` then panics.
+    ///
+    /// It finds the postmaster through `postmaster.pid`, so a test drops it
+    /// before removing the root. In a panic it drops after the test's
+    /// [`ManagedPg`], declared later, whose own drop stops an owned server
+    /// first; with nothing left running this does nothing.
+    struct ReapPostmaster(PathBuf);
+
+    impl Drop for ReapPostmaster {
+        fn drop(&mut self) {
+            use std::io::Write;
+            let ended = test_harness::reap_postmaster(&self.0, None);
+            if std::thread::panicking() {
+                // Not `eprintln!`, which panics when stderr is gone: a panic
+                // here would abort the whole test process.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "after a failed embedded-PG test: {ended}; root {} kept",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
     /// End-to-end: initdb → start → create db → apply the transformed canonical
     /// schema → connect → verify. Runs offline (the `bundled` archive is
     /// embedded at compile time, so `setup()` extracts from bytes, no network).
@@ -2218,6 +2249,7 @@ mod tests {
         let _guard = PG_TEST_LOCK.lock().await;
         let root = std::env::temp_dir().join(format!("qr-embedded-pg-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root); // clean any prior run
+        let reaper = ReapPostmaster(root.clone());
 
         let managed = bootstrap(root.clone(), "qontinui_test")
             .await
@@ -2262,6 +2294,7 @@ mod tests {
         drop(client);
         let _ = conn.await;
         stop(managed.handle).await;
+        drop(reaper);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2280,6 +2313,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root); // clean any prior run
+        let reaper = ReapPostmaster(root.clone());
 
         // First boot: initdb writes the real password to pg-pass.
         let managed = bootstrap(root.clone(), "qontinui_test2")
@@ -2312,6 +2346,7 @@ mod tests {
         drop(client);
         let _ = conn.await;
         stop(managed.handle).await;
+        drop(reaper);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2325,6 +2360,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("qr-embedded-pg-test-attach-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root); // clean any prior run
+        let reaper = ReapPostmaster(root.clone());
 
         // Instance A owns the cluster.
         let owner = bootstrap(root.clone(), "qontinui_test3")
@@ -2392,6 +2428,7 @@ mod tests {
         let _ = conn.await;
 
         stop(owner.handle).await;
+        drop(reaper);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2413,6 +2450,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("qr-embedded-pg-test-nostop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root); // clean any prior run
+        let reaper = ReapPostmaster(root.clone());
 
         // A real, running, owned cluster stands in for the peer.
         let peer = bootstrap(root.clone(), "qontinui_test4")
@@ -2465,6 +2503,7 @@ mod tests {
         // Restore the status line so the ordinary stop path sees a normal file.
         let _ = std::fs::write(&pid_path, original);
         stop(peer.handle).await;
+        drop(reaper);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2480,6 +2519,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root); // clean any prior run
+        let reaper = ReapPostmaster(root.clone());
 
         let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a squatter port");
         let taken = squatter.local_addr().expect("squatter addr").port();
@@ -2506,7 +2546,55 @@ mod tests {
 
         drop(squatter);
         stop(managed.handle).await;
+        drop(reaper);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `bootstrap` that fails AFTER its server started returns `Err` with the
+    /// server still running and no handle left to stop it. The test's
+    /// [`ReapPostmaster`] must end that server, or it outlives the test process.
+    #[tokio::test]
+    async fn a_bootstrap_that_fails_after_start_leaves_no_postmaster() {
+        let _guard = PG_TEST_LOCK.lock().await;
+        let root =
+            std::env::temp_dir().join(format!("qr-embedded-pg-test-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root); // clean any prior run
+        let reaper = ReapPostmaster(root.clone());
+
+        // PostgreSQL refuses a zero-length identifier, so the server starts and
+        // `CREATE DATABASE ""` then fails.
+        let err = bootstrap(root.clone(), "")
+            .await
+            .err()
+            .expect("CREATE DATABASE with an empty name must fail");
+        assert!(
+            err.starts_with("embedded Postgres create_database() failed"),
+            "the failure must come from the arm after the start: {err}"
+        );
+
+        let data_dir = root.join("pg-data");
+        let pid: u32 = std::fs::read_to_string(data_dir.join(POSTMASTER_PID))
+            .expect("the server is still running, so its pid file is there")
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse().ok())
+            .expect("a pid on the pid file's first line");
+        assert!(
+            test_harness::is_postmaster_of(pid, &data_dir)
+                && probe_running_cluster(&data_dir).await.is_some(),
+            "the server must still be up when bootstrap returns Err, or this test proves nothing"
+        );
+
+        drop(reaper);
+
+        // Clean up before asserting, so a red run leaves nothing behind either.
+        let survived = test_harness::is_postmaster_of(pid, &data_dir);
+        let ended = test_harness::reap_postmaster(&root, Some(pid));
+        let _ = test_harness::remove_dir_all_retrying(&root);
+        assert!(
+            !survived,
+            "postmaster {pid} outlived the test's guard (then: {ended})"
+        );
     }
 
     // -- the /health arm observable -------------------------------------
