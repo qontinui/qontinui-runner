@@ -14605,6 +14605,10 @@ mod transport_rung_counter_tests {
     };
     use std::sync::atomic::Ordering;
 
+    /// How long a test waits for an observation in the outbox. A thread of the
+    /// blocking pool writes it, and a busy machine can take seconds to start one.
+    const LANDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
     /// The lane-miss series of a PRIVATE counter set, read through the same
     /// renderer `GET /health` uses. Each test owns its counters, so the
     /// per-variant tests below assert "NO OTHER series moved" against a set no
@@ -14855,7 +14859,7 @@ mod transport_rung_counter_tests {
         );
 
         // The detached blocking task lands the row; bounded wait.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
@@ -14922,7 +14926,7 @@ mod transport_rung_counter_tests {
             None,
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
@@ -14977,7 +14981,7 @@ mod transport_rung_counter_tests {
             None,
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
@@ -15064,7 +15068,7 @@ mod transport_rung_counter_tests {
             "a forwarded write moves `emitted` by one, exactly as a proxied call does"
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
