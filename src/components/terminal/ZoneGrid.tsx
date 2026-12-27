@@ -39,6 +39,7 @@ import {
 } from "./flowScrollRouting";
 import { writeToTerminalById } from "./writeToTerminalById";
 import { relayActivityTitle } from "./activityTitleRelay";
+import type { AgentTruthEntry } from "./agentTruth";
 
 export type ViewMode = "auto" | "full" | "compact";
 
@@ -200,6 +201,7 @@ function ZoneGridInner({
   const onAssignTab = zoneLayout.assignTabToZone;
   const stateTracking = session;
   const sessionStates = stateTracking.sessionStates;
+  const agentVerdicts = stateTracking.agentVerdicts;
   const staleTabs = stateTracking.staleTabs;
   // Session-state tracking is fed by the single global `terminal-output` tap in
   // `TerminalSessionContext.PageSessionScope` (Phase 2), NOT by instance
@@ -752,7 +754,7 @@ function ZoneGridInner({
     ? (() => {
         const cmTabId = assignments[menu.zoneIndex];
         const cmTab = tabs.find((t) => t.id === cmTabId);
-        const cmState = cmTab ? (sessionStates[cmTab.id] ?? "idle") : "idle";
+        const cmState = cmTab ? (sessionStates[cmTab.id] ?? "unknown") : "unknown";
         const others = layout.zones
           .map((_, idx) => {
             if (idx === menu.zoneIndex) return null;
@@ -772,6 +774,7 @@ function ZoneGridInner({
             zoneIndex={menu.zoneIndex}
             tab={cmTab}
             state={cmState}
+            verdict={cmTab ? agentVerdicts[cmTab.id]?.verdict : undefined}
             otherZones={others}
             onClose={() => dispatch({ type: "SET_CONTEXT_MENU", menu: null })}
             onFocus={() => onZoneClick(menu.zoneIndex)}
@@ -829,6 +832,7 @@ function ZoneGridInner({
     zones: layout.zones,
     // eslint-disable-next-line react-hooks/refs -- cellProps carries the stable terminalRefs Map-cache (see above).
     cellProps,
+    agentVerdicts,
     shownTabId,
     maximizedZone: isMaximizedView ? maximizedZone : null,
     maximizedNav,

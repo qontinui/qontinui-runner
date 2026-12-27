@@ -61,6 +61,7 @@ pub mod windows;
 // The pure row decoders are platform-independent so they are unit-tested on
 // every CI leg, Windows logic included.
 pub mod decode;
+pub mod peer_process;
 
 #[cfg(test)]
 mod tests;

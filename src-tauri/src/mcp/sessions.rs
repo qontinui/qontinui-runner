@@ -2394,6 +2394,16 @@ async fn permission_request(
             "permission auto-accept: answered a PermissionRequest dialog with allow"
         );
     }
+    // 3. The pad is the one place that knows whether this dialog reaches the
+    //    human, so it, and not the raw hook event, raises the ask.
+    if permission_accept::proves_terminal(&id, presented_key) {
+        if let Some((signal, session)) = permission_ask(decision.verdict, &body) {
+            crate::terminal::agent_state::offer(&id, |slot| {
+                let at = crate::terminal::agent_state::now();
+                slot.observe_pad(signal, session.as_deref(), at);
+            });
+        }
+    }
     let mut answer = serde_json::json!({
         "recorded": outcome.counted(),
         "reason": outcome.label(),
@@ -2407,6 +2417,35 @@ async fn permission_request(
         answer["nonce"] = serde_json::Value::String(nonce);
     }
     Json(answer)
+}
+
+/// What the pad's answer says about the pane, and for which conversation.
+/// `None` shows the dialog, a subagent's too; `Allow` settles only the
+/// top-level session's own. A tool the runner never answers by itself is a
+/// question to the human, not a permission ask a bulk approve may take.
+fn permission_ask(
+    verdict: crate::session::permission_accept::AcceptVerdict,
+    body: &[u8],
+) -> Option<(session_lifecycle::verdict::HookSignal, Option<String>)> {
+    use crate::session::permission_accept::{AcceptVerdict, NEVER_AUTO_ANSWERED_TOOLS};
+    use session_lifecycle::verdict::{HookSignal, NeedsYouReason};
+    let payload: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let word = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+    let signal = match verdict {
+        AcceptVerdict::Allow => payload
+            .get("agent_id")
+            .is_none_or(serde_json::Value::is_null)
+            .then_some(HookSignal::AskAnswered)?,
+        AcceptVerdict::None => {
+            let asks = word("tool_name").is_some_and(|t| NEVER_AUTO_ANSWERED_TOOLS.contains(&t));
+            HookSignal::Ask(if asks {
+                NeedsYouReason::Question
+            } else {
+                NeedsYouReason::Permission
+            })
+        }
+    };
+    Some((signal, word("session_id").map(str::to_string)))
 }
 
 /// The request-body ceiling for `POST /sessions/{id}/permission-request` —
@@ -2526,6 +2565,28 @@ fn transcript_coverage_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pad_raises_an_ask_only_for_a_dialog_the_human_sees() {
+        use crate::session::permission_accept::AcceptVerdict::{Allow, None as Shown};
+        use session_lifecycle::verdict::{HookSignal, NeedsYouReason};
+        let says = |verdict, body: &[u8]| permission_ask(verdict, body).map(|(signal, _)| signal);
+        let bash = br#"{"tool_name":"Bash","session_id":"s"}"#;
+        let subagent = br#"{"tool_name":"Bash","agent_id":"a1"}"#;
+        let ask = |reason| Some(HookSignal::Ask(reason));
+        assert_eq!(says(Shown, bash), ask(NeedsYouReason::Permission));
+        for tool in ["AskUserQuestion", "ExitPlanMode"] {
+            let body = format!(r#"{{"tool_name":"{tool}"}}"#);
+            let got = says(Shown, body.as_bytes());
+            assert_eq!(got, ask(NeedsYouReason::Question), "{tool}");
+        }
+        assert_eq!(says(Allow, bash), Some(HookSignal::AskAnswered));
+        assert_eq!(says(Allow, subagent), None);
+        assert!(says(Shown, subagent).is_some());
+        assert_eq!(says(Shown, b"{"), None);
+        let (_, session) = permission_ask(Shown, bash).expect("an ask");
+        assert_eq!(session.as_deref(), Some("s"));
+    }
 
     /// A coord-spawned session is named exactly what was requested — no
     /// " - Setup" suffix, no phase tag, no iteration — and its session id is the

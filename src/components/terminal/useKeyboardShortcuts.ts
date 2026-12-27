@@ -5,6 +5,7 @@ import type { UIAction } from "./useUIState";
 import type { Metrics } from "./useEventHistory";
 import { deliverApprovals, type ApprovalWriteTarget } from "./approveAll";
 import { applyWorkModeRequest } from "./terminalWorkModeControl";
+import { isNeedsInputState, partitionPermissionAsks, type AgentTruthEntry } from "./agentTruth";
 import { runRegistryAction } from "./commands";
 import {
   GLOBAL_CHORDS,
@@ -76,6 +77,8 @@ interface UseKeyboardShortcutsParams {
     cosmeticZoneFor: (zoneIdx: number) => number | null;
   };
   sessionStates: Record<string, SessionState>;
+  /** Runner verdicts — Ctrl+Shift+Enter types only into `isAuthoritativePermissionAsk` panes. */
+  agentVerdicts: Record<string, AgentTruthEntry>;
   handleRestartInZone: (zoneIdx: number) => void;
   labelsAndTags: {
     allTags: string[];
@@ -150,6 +153,7 @@ export function useKeyboardShortcuts({
   setActiveId,
   zoneLayout,
   sessionStates,
+  agentVerdicts,
   handleRestartInZone,
   labelsAndTags,
   focusHistory,
@@ -254,11 +258,8 @@ export function useKeyboardShortcuts({
           // them: walk the tab list instead, needs-input first, then error —
           // the same fallback `focusNextNeedsInput` applies in grid mode.
           const target =
-            stepShownTab(
-              tabs,
-              zoneLayout.shownTabId,
-              1,
-              (id) => sessionStates[id] === "needs-input",
+            stepShownTab(tabs, zoneLayout.shownTabId, 1, (id) =>
+              isNeedsInputState(sessionStates[id]),
             ) ??
             stepShownTab(tabs, zoneLayout.shownTabId, 1, (id) => sessionStates[id] === "error");
           if (target) swapTo(target);
@@ -274,8 +275,9 @@ export function useKeyboardShortcuts({
         if (!sessionManager) return;
         const currentTab = zoneLayout.workMode === "tmux" ? zoneLayout.shownTabId : activeId;
         const current =
-          sessionManager.allSessions.find((s) => s.zoneTabId !== null && s.zoneTabId === currentTab) ??
-          null;
+          sessionManager.allSessions.find(
+            (s) => s.zoneTabId !== null && s.zoneTabId === currentTab,
+          ) ?? null;
         const next = nextInGroup(
           sessionManager.allSessions,
           current?.sessionId ?? null,
@@ -289,14 +291,16 @@ export function useKeyboardShortcuts({
       if (isCtrlShiftChord(e, "Backspace")) {
         e.preventDefault();
         if (!sessionManager) return;
-        void sessionManager.reopenLastClosed().then((result) =>
-          addHistoryEvent(
-            "Reopen closed session",
-            result ? result.detail : "nothing recently closed can be reopened",
-            undefined,
-            result?.state === "done" ? "#9ece6a" : "#e0af68",
-          ),
-        );
+        void sessionManager
+          .reopenLastClosed()
+          .then((result) =>
+            addHistoryEvent(
+              "Reopen closed session",
+              result ? result.detail : "nothing recently closed can be reopened",
+              undefined,
+              result?.state === "done" ? "#9ece6a" : "#e0af68",
+            ),
+          );
         return;
       }
       if (isCtrlShiftChord(e, "f")) {
@@ -330,19 +334,29 @@ export function useKeyboardShortcuts({
         // So the page's metrics card and event log recorded approvals that
         // reached no process — and those are exactly the numbers `/metrics`
         // and `/history` render. The counter now counts deliveries.
-        const waiting = tabs.filter((t) => sessionStates[t.id] === "needs-input");
+        // Only hook-reported permission asks are typed into; inferred panes are
+        // counted as skipped in the history entry.
+        const { actionable: waiting, skippedInferred } = partitionPermissionAsks(
+          tabs,
+          sessionStates,
+          agentVerdicts,
+        );
         void deliverApprovals(
           waiting.map((t) => t.id),
           terminalRefs,
           "y\r",
           "operator_action",
+          { onlyIfAsking: true },
         ).then((report) => {
           if (report.delivered > 0) incrementMetric("totalApprovals", report.delivered);
           addHistoryEvent(
             "Approve all",
-            report.delivered === report.targeted
+            (report.delivered === report.targeted
               ? `${report.delivered} sessions`
-              : `${report.delivered} of ${report.targeted} sessions`,
+              : `${report.delivered} of ${report.targeted} sessions`) +
+              (skippedInferred.length > 0
+                ? `; skipped ${skippedInferred.length} no hook reports as asking`
+                : ""),
             undefined,
             report.delivered === report.targeted ? "#9ece6a" : "#e0af68",
           );
@@ -573,6 +587,7 @@ export function useKeyboardShortcuts({
     workflowGen.setShowSidebar,
     zoneLayout,
     sessionStates,
+    agentVerdicts,
     swapSource,
     selectedZones,
     handleRestartInZone,

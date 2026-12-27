@@ -1401,6 +1401,9 @@ async fn post_shim_beacon(Json(req): Json<ShimBeaconRequest>) -> Json<ApiRespons
         &req,
         chrono::Utc::now().timestamp_millis(),
     );
+    if let (Some(terminal), Some(tool), Some(detail)) = (&req.terminal_id, &req.tool, &req.detail) {
+        crate::terminal::agent_state::note_shim_beacon(terminal, tool, detail);
+    }
     Json(ApiResponse::success(()))
 }
 

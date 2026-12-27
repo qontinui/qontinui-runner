@@ -37,6 +37,8 @@ import { describe, it, expect } from "vitest";
 import { sessionInfoElementId } from "../useSessionInfo";
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+/** Whitespace-collapsed, so a mount call prettier wraps across lines still matches. */
+const flat = (src: string) => src.replace(/\s+/g, " ");
 
 const COMPACT = read("./CompactZoneCard.tsx");
 const ZONE_LABEL = read("./ZoneLabel.tsx");
@@ -49,17 +51,19 @@ const MOUNT = "<SessionInfoDropdown claudeSessionId={tab.claudeSessionId}";
 describe("SessionInfoDropdown mount sites", () => {
   it("mounts in the compact zone card", () => {
     expect(COMPACT).toContain('import { SessionInfoDropdown } from "../SessionInfoDropdown";');
-    expect(COMPACT).toContain(`${MOUNT} zoneIndex={zoneIndex} />`);
+    expect(flat(COMPACT)).toContain(`${MOUNT} zoneIndex={zoneIndex} agentTruth={agentTruth} />`);
   });
 
   it("still mounts in the full zone header", () => {
-    expect(ZONE_LABEL).toContain(`${MOUNT} zoneIndex={zoneIndex} />`);
+    expect(flat(ZONE_LABEL)).toContain(`${MOUNT} zoneIndex={zoneIndex} agentTruth={agentTruth} />`);
   });
 
   it("still mounts in the single/maximized header and the solo strip", () => {
-    expect(MAXIMIZED_HEADER).toContain(`${MOUNT} zoneIndex={zoneIdx} />`);
+    expect(flat(MAXIMIZED_HEADER)).toContain(
+      `${MOUNT} zoneIndex={zoneIdx} agentTruth={agentTruth} />`,
+    );
     expect(ZONE_CELL).toContain("{isMaximizedPane && maximizedNav && (");
-    expect(ZONE_CELL).toContain(`${MOUNT} zoneIndex={zoneIdx} />`);
+    expect(flat(ZONE_CELL)).toContain(`${MOUNT} zoneIndex={zoneIdx} agentTruth={agentTruth} />`);
   });
 
   it("does NOT mount inside a parked cell", () => {

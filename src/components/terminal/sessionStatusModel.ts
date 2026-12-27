@@ -28,6 +28,7 @@
 
 import type { TerminalTab } from "./useTerminalManager";
 import type { SessionState } from "./useZoneLayout";
+import { isNeedsInputState } from "./agentTruth";
 
 // ── The two axes ─────────────────────────────────────────────────────────────
 
@@ -290,10 +291,8 @@ export interface FleetInput {
 }
 
 /**
- * The precedence-ranked state of plan
- * `2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping`
- * (`Hook` > `Sideband` > `Statusline`), consumed as the top activity source
- * when present.
+ * The runner's event-sourced verdict (`verdictToEventState`), the top activity
+ * source when present. `null` for a tab no event has reported.
  */
 export type EventState = "needs-input" | "working" | "idle";
 
@@ -426,11 +425,11 @@ function classifyActivity(inputs: SessionStatusInputs, location: SessionLocation
 
   const reg = registry.kind === "ok" ? registry.match : null;
 
-  // Highest precedence: event-sourced state, when that plan has landed.
-  if (events === "needs-input") return act("needs-you", "event: needs input");
+  // Highest precedence: event-sourced state.
+  if (isNeedsInputState(events)) return act("needs-you", "event: needs input");
   // Needs you — any source saying so wins.
   if (reg?.status === "waiting") return act("needs-you", "registry: waiting");
-  if (tab?.state === "needs-input") return act("needs-you", "tab: needs input");
+  if (isNeedsInputState(tab?.state)) return act("needs-you", "tab: needs input");
   if (tab?.lockWaiting) return act("waiting-on-lock", "waiting on a file lock");
   if (events === "working") return act("working", "event: working");
   if (reg?.status === "busy") return act("working", "registry: busy");

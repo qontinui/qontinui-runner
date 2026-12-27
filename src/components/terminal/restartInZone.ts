@@ -87,7 +87,7 @@ export async function restartInZone(
   const { zoneLayout } = deps;
   const oldTabId = zoneLayout.assignments[zoneIdx];
   const oldTab = deps.tabs.find((t) => t.id === oldTabId);
-  const state = oldTabId ? (deps.sessionStates[oldTabId] ?? "idle") : "idle";
+  const state = oldTabId ? (deps.sessionStates[oldTabId] ?? "unknown") : "unknown";
   if (oldTab?.remote != null) {
     return { restarted: false, reason: "remote-session", state };
   }

@@ -72,7 +72,7 @@ describe("session manager Resume", () => {
         updateTab: noop,
         renameTab: noop,
         createTerminal: async () => "t-resumed",
-        setSessionStates: noop,
+        offerInferredState: noop,
         terminalRefs: { current: new Map() },
         setRightPanelMode: noop,
         setSelectedTranscriptSessionId: noop,

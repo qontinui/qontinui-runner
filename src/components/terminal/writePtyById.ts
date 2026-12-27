@@ -48,3 +48,26 @@ export async function writePtyById(
     return buildWriteFailure(terminalId, exit, err);
   }
 }
+
+/**
+ * {@link writePtyById} for an answer to a permission ask nobody read pane by
+ * pane. The runner checks the ask and takes it in one step, so two answerers
+ * cannot both type into one dialog, and refuses with `TERMINAL_NOT_ASKING`
+ * when the pane is no longer asking.
+ */
+export async function answerPermissionById(
+  terminalId: string,
+  text: string,
+  exit: { exitCode: number | null } | null,
+  source: WriteSource,
+  invoker: (cmd: string, args: Record<string, unknown>) => Promise<unknown> = invoke,
+): Promise<TerminalWriteResult> {
+  if (exit) return buildWriteFailure(terminalId, exit, null);
+  const bytes = encoder.encode(text);
+  try {
+    await invoker("terminal_answer_permission", terminalWriteArgs(terminalId, bytes, source));
+    return { success: true, bytes: bytes.length };
+  } catch (err) {
+    return buildWriteFailure(terminalId, exit, err);
+  }
+}

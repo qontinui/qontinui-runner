@@ -68,9 +68,8 @@ describe("buildMetricsCardSpec", () => {
   });
 
   it("includes Auto-approved / Auto-restarted when counts > 0", () => {
-    const rows = buildMetricsCardSpec(
-      baseInput({ autoApproveCount: 3, autoRestartCount: 4 }),
-    ).sections![0].rows;
+    const rows = buildMetricsCardSpec(baseInput({ autoApproveCount: 3, autoRestartCount: 4 }))
+      .sections![0].rows;
     const auto = rows.filter((r) => r.label.startsWith("Auto-"));
     expect(auto).toEqual([
       { label: "Auto-approved", labelColor: "#9ece6a", value: "3" },
@@ -105,6 +104,7 @@ describe("buildMetricsCardSpec", () => {
 
   it("omits Time-in-state when stateTimeAccum is all-zero", () => {
     const stateTimeAccum: Record<SessionState, number> = {
+      unknown: 0,
       idle: 0,
       working: 0,
       "needs-input": 0,
@@ -117,6 +117,7 @@ describe("buildMetricsCardSpec", () => {
 
   it("includes + formats Time-in-state when working > 1000ms", () => {
     const stateTimeAccum: Record<SessionState, number> = {
+      unknown: 0,
       idle: 0,
       working: 65_000, // 1m5s
       "needs-input": 0,
@@ -131,9 +132,7 @@ describe("buildMetricsCardSpec", () => {
   });
 
   it("footer is 'Copy summary as Markdown' when tabs + assignments present", () => {
-    const spec = buildMetricsCardSpec(
-      baseInput({ tabs: [tab("a")], assignments: { 0: "a" } }),
-    );
+    const spec = buildMetricsCardSpec(baseInput({ tabs: [tab("a")], assignments: { 0: "a" } }));
     expect(spec.footer?.label).toBe("Copy summary as Markdown");
   });
 

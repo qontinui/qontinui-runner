@@ -255,7 +255,7 @@ export function ZoneHoverActions({
   // tmux mode already shows the one session at full size; maximize does
   // nothing there, so it is not offered.
   const canMaximize = zoneLayout.workMode !== "tmux";
-  const state = tabId ? (sessionStates[tabId] ?? "idle") : "idle";
+  const state = tabId ? (sessionStates[tabId] ?? "unknown") : "unknown";
   // A remote tab is never restartable from here: a restart spawns a LOCAL
   // terminal and retires the tab (see `restartInZone`), which for a remote pane
   // only detaches it. `handleRestartInZone` refuses it too; this greys the

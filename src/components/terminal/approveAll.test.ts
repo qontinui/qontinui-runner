@@ -23,7 +23,11 @@ import {
 } from "./approveAll";
 import { noteGesture, resetGesturesForTest } from "./gestureTrust";
 import { takeSourceVerdict, type TerminalWriteSource } from "./terminalWrite";
-import { TERMINAL_EXITED, type TerminalWriteResult } from "./terminalWriteResult";
+import {
+  buildWriteFailure,
+  TERMINAL_EXITED,
+  type TerminalWriteResult,
+} from "./terminalWriteResult";
 
 type Refs = ApprovalRefs;
 
@@ -246,5 +250,31 @@ describe("deliverApprovals — one verdict for every pane", () => {
     expect(live.current?.writeToTerminal).toHaveBeenCalledWith("y\r", {
       declared: "operator_action",
     });
+  });
+});
+
+describe("deliverApprovals onlyIfAsking", () => {
+  it("answers through the runner's guarded door even for a mounted pane, and reports a refusal", async () => {
+    const mounted = vi.fn();
+    const answered: string[] = [];
+    const report = await deliverApprovals(
+      ["asking", "moved-on"],
+      new Map([["asking", { current: { writeToTerminal: mounted } }]]),
+      "y\r",
+      "auto_approve",
+      {
+        onlyIfAsking: true,
+        answerById: async (id) => {
+          answered.push(id);
+          return id === "asking"
+            ? { success: true, bytes: 2 }
+            : buildWriteFailure(id, null, "TERMINAL_NOT_ASKING: not asking");
+        },
+      },
+    );
+    expect(mounted).not.toHaveBeenCalled();
+    expect(answered).toEqual(["asking", "moved-on"]);
+    expect(report.delivered).toBe(1);
+    expect(report.deliveries[1]).toMatchObject({ delivered: false, code: "TERMINAL_NOT_ASKING" });
   });
 });
