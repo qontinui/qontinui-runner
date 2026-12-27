@@ -19,6 +19,7 @@
  * Usage:
  *   node headless-launcher.js --url=URL [--headless] [--timeout=30000]
  *                             [--email=X] [--password=Y]
+ *                             [--exit-on-stdin-close]
  *
  * Env fallbacks:
  *   QONTINUI_TEST_AUTO_LOGIN_EMAIL     same as --email (a Cognito user)
@@ -36,10 +37,16 @@
  * The browser stays alive until SIGTERM/SIGINT/disconnect. CI workflows
  * spawn the launcher in the background, run spec-ci against the runner
  * (which now sees the SDK connected from this Chromium), then send
- * SIGTERM to tear down cleanly.
+ * SIGTERM to tear down cleanly. If its page is closed or crashes before
+ * that, the launcher ends with an error.
+ *
+ * With --exit-on-stdin-close it also ends when its stdin closes. The runner
+ * starts it that way and holds the other end of the pipe: it closes the pipe
+ * to end a session, and the pipe closes by itself when the runner ends, so no
+ * browser outlives the runner. Signals cannot do this on Windows.
  */
 
-const { chromium } = require("@playwright/test");
+import { chromium } from "@playwright/test";
 
 // Cognito CI app client — mirrors qontinui-web/frontend/tests/e2e/auth.setup.ts
 // and frontend/tests/spec-ci/run-spec-ci.ts. The id is a PUBLIC app-client id
@@ -127,6 +134,12 @@ async function main() {
 
   emit({ status: "launching", url, headless });
 
+  if (args["exit-on-stdin-close"]) {
+    // Playwright's own exit handler ends the browser and removes its profile.
+    process.stdin.on("close", () => process.exit(0));
+    process.stdin.resume();
+  }
+
   let browser;
   try {
     browser = await chromium.launch({
@@ -190,18 +203,29 @@ async function main() {
     // attempted. We don't fight that here — the consumer (the Spec-CI
     // executor) detects the login-page footprint via its precondition check
     // and aborts loudly.
-    await page.goto(url, { waitUntil: "networkidle", timeout });
+    //
+    // Not "networkidle": the SDK in the page keeps a request open, the stream
+    // that brings it commands, so its network never goes idle.
+    await page.goto(url, { waitUntil: "load", timeout });
 
-    emit({ status: "ready", pid: process.pid, finalUrl: page.url() });
-
-    await new Promise((resolve) => {
+    // Before "ready" is printed, because a signal may follow at once.
+    const ended = new Promise((resolve, reject) => {
       process.on("SIGTERM", resolve);
+      // Playwright ends the browser and Node then. Without this, the closed page
+      // would count as an error.
       process.on("SIGINT", resolve);
       process.on("disconnect", resolve);
+      // Also when the browser ends, or a user closes its window.
+      page.on("close", () => reject(new Error("The page was closed")));
+      page.on("crash", () => reject(new Error("The page crashed")));
     });
+    emit({ status: "ready", pid: process.pid, finalUrl: page.url() });
+    await ended;
 
     await browser.close();
     emit({ status: "closed" });
+    // An open stdin would keep Node running.
+    process.exit(0);
   } catch (err) {
     emit({ status: "error", message: err.message ?? String(err) });
     if (browser) {

@@ -46,7 +46,11 @@ pub use script_storage::{
 };
 
 // Re-export execution functions from executor module
-pub use executor::{run_script, run_script_inline};
+#[cfg(test)]
+pub use executor::checkout_with_playwright;
+pub use executor::{
+    find_playwright_dir, run_flow_script, run_script, run_script_inline, FlowScriptRun,
+};
 
 #[cfg(test)]
 mod tests {

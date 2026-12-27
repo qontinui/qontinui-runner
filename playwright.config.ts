@@ -7,14 +7,14 @@
 //
 // - `testDir: "./playwright-user-scripts"` resolves to a RUNTIME directory
 //   created by the Rust backend next to the runner's `node_modules` (exe
-//   ancestor walk-up, src-tauri/src/playwright/executor.rs:177,529). The
+//   ancestor walk-up, `find_playwright_dir` in src-tauri/src/playwright/executor.rs). The
 //   runner writes user-generated Playwright test files there and executes
 //   them against the users' own applications — a shipped product feature.
 //   The directory is gitignored (`playwright-user-scripts/`); in a dev build
 //   it materializes inside the checkout root at runtime.
-// - `@playwright/test` is a RUNTIME dependency: executor.rs:153-173 resolves
-//   it out of node_modules and hard-errors without it;
-//   scripts/headless-launcher.js:42 requires it for the MCP headless-browser
+// - `@playwright/test` is a RUNTIME dependency: `find_playwright_dir` finds
+//   it in node_modules and hard-errors without it;
+//   scripts/headless-launcher.js imports it for the MCP headless-browser
 //   path. Do not remove it when pruning devDependencies. (Keep it in
 //   devDependencies — moving it to dependencies is a packaging change with
 //   its own blast radius, not a cleanup.)

@@ -156,44 +156,12 @@ pub fn execute_playwright_test(test_def: &TestDefinition) -> TestExecutionResult
         .and_then(|p| p.as_u64())
         .unwrap_or(9222) as u16;
 
-    // Find the qontinui-runner directory
-    let exe_path = match std::env::current_exe() {
-        Ok(path) => path,
+    let runner_dir = match crate::playwright::find_playwright_dir() {
+        Ok(dir) => dir,
         Err(e) => {
-            return TestExecutionResult::error(
-                test_def.id.clone(),
-                test_def.name.clone(),
-                format!("Failed to get executable path: {}", e),
-            );
+            return TestExecutionResult::error(test_def.id.clone(), test_def.name.clone(), e);
         }
     };
-
-    // Walk up to find node_modules/@playwright directory
-    let mut runner_dir = exe_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default();
-
-    for _ in 0..10 {
-        if runner_dir.join("node_modules").join("@playwright").exists() {
-            break;
-        }
-        if let Some(parent) = runner_dir.parent() {
-            runner_dir = parent.to_path_buf();
-        } else {
-            break;
-        }
-    }
-
-    // Verify we found @playwright/test
-    if !runner_dir.join("node_modules").join("@playwright").exists() {
-        return TestExecutionResult::error(
-            test_def.id.clone(),
-            test_def.name.clone(),
-            "Could not find @playwright/test. Make sure it's installed in qontinui-runner."
-                .to_string(),
-        );
-    }
 
     // Create a directory for verification test scripts
     let test_scripts_dir = runner_dir.join("verification-test-scripts");
