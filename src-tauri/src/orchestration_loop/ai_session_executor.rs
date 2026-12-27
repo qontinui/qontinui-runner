@@ -737,7 +737,8 @@ pub async fn dispatch_subtask(
         }
 
         // 5. Submit the brief + report contract as the worker's first message.
-        if let Err(e) = session_mgr.send_user_message(&trid, &session, None, &first_message) {
+        let copy = crate::claude_session::outgoing::LogCopy::NotStored;
+        if let Err(e) = session_mgr.send_user_message(&trid, &session, None, &first_message, copy) {
             session_mgr.remove(&trid);
             let ctx = session.take_isolated_edit_ctx();
             let _ = session.close();

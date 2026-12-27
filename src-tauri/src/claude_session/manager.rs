@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
 
+use super::outgoing::{without_history, LogCopy, Outgoing};
 use super::session::ClaudeSession;
 use super::state::SessionState;
 
@@ -24,15 +25,9 @@ pub struct SessionManager {
     inline_pids: Mutex<HashMap<String, u32>>,
     /// Pending context to prepend to the next user message for a given task_run_id.
     /// Used for system notes that should be delivered with the next user message
-    /// rather than sent as standalone messages (which would trigger unwanted response turns).
-    pending_context: Mutex<HashMap<String, Vec<WaitingContext>>>,
-}
-
-/// Text waiting for a session's next user message.
-struct WaitingContext {
-    text: String,
-    /// It is a replayed conversation ([`SessionManager::set_waiting_history`]).
-    is_history: bool,
+    /// rather than sent as standalone messages (which would trigger unwanted response turns),
+    /// and for messages a restart may not start a turn for.
+    pending_context: Mutex<HashMap<String, Vec<Outgoing>>>,
 }
 
 impl SessionManager {
@@ -340,41 +335,59 @@ impl SessionManager {
 
     /// Add pending context that will be prepended to the next user message.
     /// This is used for system notes that Claude should see but that should NOT
-    /// trigger a standalone response turn.
+    /// trigger a standalone response turn. The caller has them in the
+    /// `output_log` as notes.
     pub fn push_pending_context(&self, task_run_id: &str, context: String) {
+        self.push_waiting(task_run_id, Outgoing::note(context));
+    }
+
+    /// [`Self::push_pending_context`] for a text that knows its origin.
+    pub(super) fn push_waiting(&self, task_run_id: &str, waiting: Outgoing) {
         if let Ok(mut guard) = self.pending_context.lock() {
-            let len = context.len();
+            info!(
+                "SessionManager: queued pending context for {} ({} chars)",
+                task_run_id,
+                waiting.text().len()
+            );
             guard
                 .entry(task_run_id.to_string())
                 .or_default()
-                .push(WaitingContext {
-                    text: context,
-                    is_history: false,
-                });
-            info!(
-                "SessionManager: queued pending context for {} ({} chars)",
-                task_run_id, len
-            );
+                .push(waiting);
         }
     }
 
     /// Set the replayed conversation that waits for the next user message, ahead
-    /// of all other context. It replaces the one an earlier restart left, which
-    /// it contains; `None` only takes that one away.
+    /// of all other context. It replaces every earlier replay still waiting,
+    /// which it contains; `None` only takes those away.
     pub fn set_waiting_history(&self, task_run_id: &str, history: Option<String>) {
         if let Ok(mut guard) = self.pending_context.lock() {
-            let contexts = guard.entry(task_run_id.to_string()).or_default();
-            contexts.retain(|waiting| !waiting.is_history);
+            let waiting = guard.entry(task_run_id.to_string()).or_default();
+            *waiting = without_history(std::mem::take(waiting));
             if let Some(text) = history {
-                let is_history = true;
-                contexts.insert(0, WaitingContext { text, is_history });
+                waiting.insert(0, Outgoing::history(text));
             }
         }
     }
 
+    /// The messages waiting for the next one whose copy is in the `output_log`,
+    /// as that has them.
+    pub(super) fn waiting_stored_texts(&self, task_run_id: &str) -> Vec<String> {
+        let guard = self
+            .pending_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(task_run_id)
+            .into_iter()
+            .flatten()
+            .flat_map(Outgoing::stored_texts)
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Take all pending context for a task_run_id, to prepend to the next user
     /// message.
-    fn drain_pending_context(&self, task_run_id: &str) -> Vec<WaitingContext> {
+    fn drain_pending_context(&self, task_run_id: &str) -> Vec<Outgoing> {
         let contexts = self
             .pending_context
             .lock()
@@ -393,47 +406,49 @@ impl SessionManager {
 
     /// Send a user message into `session`, registered as `task_run_id`: the ONE
     /// way in, so context waiting for the next message always goes with it.
-    /// The text is that context, then `note`, then `message`. Returns true if
-    /// sent at once, false if queued behind the running turn.
+    /// The text is that context, then `note`, then `message`. `copy` says whether
+    /// the caller has put `message` into the `output_log`. Returns true if sent
+    /// at once, false if queued behind the running turn.
     pub fn send_user_message(
         &self,
         task_run_id: &str,
         session: &ClaudeSession,
         note: Option<&str>,
         message: &str,
+        copy: LogCopy,
     ) -> Result<bool, String> {
-        self.deliver_with_pending_context(task_run_id, note, message, |text| {
-            session.send_user_message(text)
+        let message = Outgoing::message(message, copy);
+        self.deliver_with_pending_context(task_run_id, note, message, |outgoing| {
+            session.send_user_message(outgoing)
         })
     }
 
     /// [`Self::send_user_message`] with the send passed in. Context that did
     /// not go out waits for the next message again.
-    fn deliver_with_pending_context(
+    pub(super) fn deliver_with_pending_context(
         &self,
         task_run_id: &str,
         note: Option<&str>,
-        message: &str,
-        send: impl FnOnce(&str) -> Result<bool, String>,
+        message: Outgoing,
+        send: impl FnOnce(Outgoing) -> Result<bool, String>,
     ) -> Result<bool, String> {
-        let pending = self.drain_pending_context(task_run_id);
-        let parts: Vec<&str> = pending
+        let mut pending = self.drain_pending_context(task_run_id);
+        let outgoing = pending
             .iter()
-            .map(|context| context.text.as_str())
-            .chain(note)
-            .chain([message])
-            .collect();
-        let sent = send(&parts.join("\n\n"));
+            .cloned()
+            .chain(note.map(Outgoing::note))
+            .fold(Outgoing::default(), Outgoing::then)
+            .then(message);
+        let sent = send(outgoing);
         if sent.is_err() && !pending.is_empty() {
             if let Ok(mut guard) = self.pending_context.lock() {
                 let newer = guard.entry(task_run_id.to_string()).or_default();
-                let mut contexts = pending;
                 // A restart may have set a newer history meanwhile.
-                if newer.iter().any(|waiting| waiting.is_history) {
-                    contexts.retain(|waiting| !waiting.is_history);
+                if newer.iter().any(Outgoing::has_history) {
+                    pending = without_history(pending);
                 }
-                contexts.append(newer);
-                *newer = contexts;
+                pending.append(newer);
+                *newer = pending;
             }
         }
         sent
@@ -653,6 +668,7 @@ fn replace_entry_if<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude_session::turn_start::test_support::typed;
 
     /// No session under the id: nothing holds it, so a failed resume or an
     /// exiting process may end the run.
@@ -691,16 +707,17 @@ mod tests {
         let sm = SessionManager::new();
         sm.push_pending_context("s", "earlier conversation".into());
 
-        let refused =
-            sm.deliver_with_pending_context("s", None, "hi", |_| Err("session closed".into()));
+        let refused = sm
+            .deliver_with_pending_context("s", None, typed("hi"), |_| Err("session closed".into()));
         assert!(refused.is_err());
 
         let mut sent = Vec::new();
         for message in ["hello", "again"] {
-            let delivered = sm.deliver_with_pending_context("s", Some("note"), message, |text| {
-                sent.push(text.to_string());
-                Ok(true)
-            });
+            let delivered =
+                sm.deliver_with_pending_context("s", Some("note"), typed(message), |out| {
+                    sent.push(out.text());
+                    Ok(true)
+                });
             assert_eq!(delivered, Ok(true));
         }
         assert_eq!(
@@ -892,8 +909,8 @@ mod tests {
         let sm = SessionManager::new();
         let next = |sm: &SessionManager| {
             let mut sent = String::new();
-            sm.deliver_with_pending_context("s", None, "hi", |text| {
-                sent = text.to_string();
+            sm.deliver_with_pending_context("s", None, typed("hi"), |out| {
+                sent = out.text();
                 Ok(true)
             })
             .unwrap();
@@ -910,7 +927,7 @@ mod tests {
 
         // A restart while a message to the dead session is being refused.
         sm.set_waiting_history("s", Some("old".into()));
-        let refused = sm.deliver_with_pending_context("s", None, "hi", |_| {
+        let refused = sm.deliver_with_pending_context("s", None, typed("hi"), |_| {
             sm.set_waiting_history("s", Some("new".into()));
             Err("session closed".into())
         });

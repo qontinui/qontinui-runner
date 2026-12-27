@@ -15,6 +15,7 @@ pub mod dispatcher;
 pub mod federation;
 pub(crate) mod heartbeat;
 pub mod manager;
+pub mod outgoing; // Text on its way to the CLI, and whether each part is already in the stored history (plan 2026-12-26-crash-restart-replay-ordering-gaps, Phase 1)
 pub(crate) mod pane_row_owner;
 pub mod permission; // Typed permission requests: the by-subtype control-request answerer (plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 9)
 mod restored_conversation; // What an in-place restart restores and sends (plan 2026-12-26-structured-crash-resume-and-interrupt-race, Phase 1)

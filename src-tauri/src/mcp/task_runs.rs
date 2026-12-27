@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+use crate::claude_session::outgoing::{LogCopy, Outgoing};
 use crate::database::{CreateTaskRunInput, TaskRun};
 use crate::mcp::shared::{emit_ai_output, AiSessionContext};
 use crate::mcp::types::{ApiResponse, ApiState};
@@ -2103,9 +2104,13 @@ pub async fn send_message_to_session(
         .append_task_output_ex(&id, &msg, false, false)
         .await
         .err();
-    if let Some(e) = append_err {
-        warn!("Failed to persist user message to output_log: {}", e);
-    }
+    let copy = match append_err {
+        Some(e) => {
+            warn!("Failed to persist user message to output_log: {}", e);
+            LogCopy::NotStored
+        }
+        None => LogCopy::Stored,
+    };
 
     // First-interaction context switch
     let first_interaction = !session.has_user_interacted();
@@ -2117,7 +2122,7 @@ pub async fn send_message_to_session(
     }
     let note = first_interaction.then_some(crate::claude_session::manager::FIRST_INTERACTION_NOTE);
 
-    match session_manager.send_user_message(&id, &session, note, &req.message) {
+    match session_manager.send_user_message(&id, &session, note, &req.message, copy) {
         Ok(sent_immediately) => {
             let queued = !sent_immediately;
             let new_state = session.state();
@@ -2437,7 +2442,7 @@ pub async fn create_ai_session(
             );
 
             // Send the system prompt as initial prompt
-            if let Err(e) = session.send_initial_prompt(&system_prompt) {
+            if let Err(e) = session.send_initial_prompt(Outgoing::unstored(system_prompt)) {
                 warn!("Failed to send initial prompt for AI session: {}", e);
                 return Ok(Json(serde_json::json!({
                     "id": task_run_id,
