@@ -467,6 +467,19 @@ pub fn get_workflow_required_screens(
         }
     };
 
+    let screen_list = required_screens(&config.states, workflow);
+
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(serde_json::json!({
+            "screens": screen_list
+        })),
+    })
+}
+
+/// The screens that the images and places used by a workflow's actions are on.
+fn required_screens(states: &[serde_json::Value], workflow: &serde_json::Value) -> Vec<i32> {
     // Collect monitor associations from states
     let mut screens = HashSet::new();
 
@@ -475,21 +488,14 @@ pub fn get_workflow_required_screens(
     // Also build region/location/string -> monitors mapping
     let mut element_monitors_map: HashMap<String, Vec<i32>> = HashMap::new();
 
-    for state in &config.states {
+    for state in states {
         // Check stateImages for monitors field
         if let Some(state_images) = state.get("stateImages").and_then(|si| si.as_array()) {
             for state_image in state_images {
                 if let Some(state_image_id) = state_image.get("id").and_then(|id| id.as_str()) {
                     if let Some(monitors) = state_image.get("monitors").and_then(|m| m.as_array()) {
-                        let mut image_monitors = Vec::new();
-                        for monitor in monitors {
-                            if let Some(monitor_idx) = monitor.as_i64() {
-                                image_monitors.push(monitor_idx as i32);
-                            }
-                        }
+                        let image_monitors = monitor_indices(monitors);
                         if !image_monitors.is_empty() {
-                            image_monitors.sort();
-                            image_monitors.dedup();
                             stateimage_monitors_map
                                 .insert(state_image_id.to_string(), image_monitors);
                         }
@@ -504,15 +510,8 @@ pub fn get_workflow_required_screens(
                 for item in items {
                     if let Some(item_id) = item.get("id").and_then(|id| id.as_str()) {
                         if let Some(monitors) = item.get("monitors").and_then(|m| m.as_array()) {
-                            let mut item_monitors = Vec::new();
-                            for monitor in monitors {
-                                if let Some(monitor_idx) = monitor.as_i64() {
-                                    item_monitors.push(monitor_idx as i32);
-                                }
-                            }
+                            let item_monitors = monitor_indices(monitors);
                             if !item_monitors.is_empty() {
-                                item_monitors.sort();
-                                item_monitors.dedup();
                                 element_monitors_map.insert(item_id.to_string(), item_monitors);
                             }
                         }
@@ -598,7 +597,7 @@ pub fn get_workflow_required_screens(
 
     info!(
         "Workflow '{}' requires screens: {:?} (found {} stateImages with monitor info)",
-        workflow_id,
+        workflow.get("id").and_then(|id| id.as_str()).unwrap_or(""),
         screen_list,
         stateimage_monitors_map.len()
     );
@@ -608,11 +607,51 @@ pub fn get_workflow_required_screens(
     );
     debug!("Element -> monitors mapping: {:?}", element_monitors_map);
 
-    Ok(CommandResponse {
-        success: true,
-        message: None,
-        data: Some(serde_json::json!({
-            "screens": screen_list
-        })),
-    })
+    screen_list
+}
+
+/// The sorted monitors of a list. `-1` stands for all monitors and names none.
+fn monitor_indices(monitors: &[serde_json::Value]) -> Vec<i32> {
+    let mut indices: Vec<i32> = monitors
+        .iter()
+        .filter_map(|monitor| monitor.as_i64())
+        .filter(|&monitor| monitor >= 0)
+        .map(|monitor| monitor as i32)
+        .collect();
+    indices.sort();
+    indices.dedup();
+    indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::required_screens;
+    use serde_json::json;
+
+    fn screens_of(target: serde_json::Value, monitors: serde_json::Value) -> Vec<i32> {
+        let states = [json!({
+            "stateImages": [{"id": "image", "monitors": monitors}],
+            "regions": [{"id": "region", "monitors": monitors}],
+            "locations": [{"id": "location", "monitors": monitors}],
+        })];
+        let workflow = json!({"id": "w", "actions": [{"config": {"target": target}}]});
+        required_screens(&states, &workflow)
+    }
+
+    #[test]
+    fn all_monitors_is_not_a_required_screen() {
+        for target in [
+            json!({"imageIds": ["image"]}),
+            json!({"regionId": "region"}),
+            json!({"locationId": "location"}),
+        ] {
+            assert_eq!(screens_of(target.clone(), json!([-1])), [0], "{target}");
+            assert_eq!(screens_of(target.clone(), json!([-1, 2])), [2], "{target}");
+            assert_eq!(
+                screens_of(target.clone(), json!([2, 1, 2])),
+                [1, 2],
+                "{target}"
+            );
+        }
+    }
 }
