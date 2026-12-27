@@ -144,20 +144,18 @@ impl Drop for SendableAXElement {
 #[derive(Debug)]
 struct HandleTable {
     map: Mutex<HashMap<u64, SendableAXElement>>,
-    next_id: AtomicU64,
 }
 
 impl HandleTable {
     fn new() -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
         }
     }
 
     /// Insert an element, returning the assigned handle id. The element is CFRetain'd.
     fn insert(&self, element: AXUIElementRef) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = super::next_handle();
         let entry = SendableAXElement::retained(element);
         self.map.lock().unwrap().insert(id, entry);
         id

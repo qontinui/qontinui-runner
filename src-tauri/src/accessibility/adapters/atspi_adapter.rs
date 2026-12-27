@@ -228,8 +228,6 @@ pub struct AtspiAdapter {
     root_address: Option<AtspiAddress>,
     /// Maps u64 handles to (bus_name, object_path) for proxy reconstruction.
     handle_table: Arc<RwLock<HashMap<u64, AtspiAddress>>>,
-    /// Monotonic handle counter.
-    next_handle: AtomicU64,
     /// Monotonic ref counter for node ref IDs.
     next_ref: AtomicU64,
     connected: AtomicBool,
@@ -269,7 +267,6 @@ impl AtspiAdapter {
             connection: None,
             root_address: None,
             handle_table: Arc::new(RwLock::new(HashMap::new())),
-            next_handle: AtomicU64::new(1),
             next_ref: AtomicU64::new(1),
             connected: AtomicBool::new(false),
             event_listener: Mutex::new(None),
@@ -328,7 +325,7 @@ impl AtspiAdapter {
 
     /// Allocate a new platform handle and store the address mapping.
     async fn register_handle(&self, addr: AtspiAddress) -> u64 {
-        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let handle = super::next_handle();
         self.handle_table.write().await.insert(handle, addr);
         handle
     }
@@ -704,9 +701,8 @@ impl PlatformAdapter for AtspiAdapter {
         self.root_address = Some(root_addr);
         self.connected.store(true, Ordering::Release);
 
-        // Reset handle and ref counters for a fresh session.
+        // Reset handles and the ref counter for a fresh session.
         self.handle_table.write().await.clear();
-        self.next_handle.store(1, Ordering::Relaxed);
         self.next_ref.store(1, Ordering::Relaxed);
 
         Ok(())
@@ -1352,6 +1348,24 @@ mod tests {
         match event {
             Some(A11yEvent::FocusChanged { ref_id, node_name }) => Some((ref_id, node_name)),
             _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handle_of_an_earlier_connection_finds_nothing() {
+        let mut adapter = AtspiAdapter::new();
+        let address = |path: &str| AtspiAddress {
+            bus_name: ":1.1".to_string(),
+            object_path: path.to_string(),
+        };
+        let cancel = adapter.register_handle(address("/cancel")).await;
+        assert!(adapter.lookup_handle(cancel).await.is_ok());
+        adapter.disconnect().await.unwrap();
+
+        let delete = AtspiAdapter::new();
+        for adapter in [&adapter, &delete] {
+            assert_ne!(adapter.register_handle(address("/delete")).await, cancel);
+            assert!(adapter.lookup_handle(cancel).await.is_err());
         }
     }
 

@@ -9,22 +9,22 @@
 
 use std::collections::HashMap;
 
-/// The handle of the root element, in every capture.
-pub(super) const ROOT_ID: u64 = 1;
+use super::next_handle;
 
 pub(super) struct JavaRefs<R> {
     root: Option<R>,
+    /// The handle of the root, in every capture.
+    root_id: u64,
     /// By handle. Never holds the root.
     elements: HashMap<u64, R>,
-    next_id: u64,
 }
 
 impl<R: Copy> JavaRefs<R> {
     pub(super) fn new(root: R) -> Self {
         Self {
             root: Some(root),
+            root_id: next_handle(),
             elements: HashMap::new(),
-            next_id: ROOT_ID + 1,
         }
     }
 
@@ -32,16 +32,19 @@ impl<R: Copy> JavaRefs<R> {
         self.root
     }
 
+    pub(super) fn root_id(&self) -> u64 {
+        self.root_id
+    }
+
     /// Keep an element of the current capture and return its handle.
     pub(super) fn add_element(&mut self, element: R) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = next_handle();
         self.elements.insert(id, element);
         id
     }
 
     pub(super) fn get(&self, id: u64) -> Option<R> {
-        if id == ROOT_ID {
+        if id == self.root_id {
             return self.root;
         }
         self.elements.get(&id).copied()
@@ -49,7 +52,6 @@ impl<R: Copy> JavaRefs<R> {
 
     /// Take out what a new capture replaces, for the caller to release.
     pub(super) fn take_elements(&mut self) -> Vec<R> {
-        self.next_id = ROOT_ID + 1;
         self.elements.drain().map(|(_, element)| element).collect()
     }
 
@@ -71,9 +73,9 @@ mod tests {
         for _ in 0..2 {
             assert!(refs.take_elements().is_empty());
             let button = refs.add_element("button");
-            assert_ne!(button, ROOT_ID);
+            assert_ne!(button, refs.root_id());
             assert_eq!(refs.get(button), Some("button"));
-            assert_eq!(refs.get(ROOT_ID), Some("root"));
+            assert_eq!(refs.get(refs.root_id()), Some("root"));
 
             assert_eq!(refs.take_elements(), ["button"]);
             assert_eq!(refs.get(button), None);
@@ -83,6 +85,21 @@ mod tests {
         refs.add_element("button");
         assert_eq!(refs.take_all(), ["button", "root"]);
         assert!(refs.take_all().is_empty());
-        assert_eq!(refs.get(ROOT_ID), None);
+        assert_eq!(refs.get(refs.root_id()), None);
+    }
+    #[test]
+    fn a_handle_of_an_earlier_capture_or_connection_finds_nothing() {
+        let mut refs = JavaRefs::new("root");
+        let cancel = refs.add_element("cancel");
+        refs.take_elements();
+        for _ in 0..10 {
+            assert_ne!(refs.add_element("delete"), cancel);
+        }
+        assert_eq!(refs.get(cancel), None);
+
+        let mut next = JavaRefs::new("next root");
+        next.add_element("delete");
+        assert_eq!(next.get(cancel), None);
+        assert_eq!(next.get(refs.root_id()), None);
     }
 }
