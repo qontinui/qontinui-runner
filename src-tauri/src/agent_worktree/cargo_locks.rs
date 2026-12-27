@@ -1770,6 +1770,9 @@ lock:\t1: FLOCK  ADVISORY  WRITE 1351229 08:01:16669579 0 EOF\n";
             .find(|i| i.target_key == "qontinui-coord/target/debug")
             .expect("idle item");
         assert_eq!(idle.holder_kind, None);
+        // Release explicitly: a child that another test is starting still has
+        // the file open, and with it the lock, until its exec.
+        holder.unlock().unwrap();
         drop(holder);
         let after = probe_workspace_windows(tmp.path());
         assert!(
