@@ -1547,7 +1547,7 @@ mod tests {
                 "CLOSE_REASON_SUPERSEDED",
             ),
             (
-                "session/failure_recovery.rs",
+                "session/failure_recovery/resume_in_place.rs",
                 "forward_close_of_dead_pane",
                 "CLOSE_REASON_EXPLICIT",
             ),
