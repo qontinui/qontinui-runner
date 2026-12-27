@@ -1,0 +1,38 @@
+{
+  "channel": "hook",
+  "cli_version": "2.1.358",
+  "event": "PostToolUse",
+  "variants": [
+    {
+      "context_window": {
+        "context_window_size": "number"
+      },
+      "cwd": "string",
+      "duration_ms": "number",
+      "effort": {
+        "level": "string"
+      },
+      "hook_event_name": "string",
+      "model": "string",
+      "permission_mode": "string",
+      "prompt_id": "string",
+      "scratchpad_dir": "string",
+      "session_id": "string",
+      "tool_input": {
+        "content": "string",
+        "file_path": "string"
+      },
+      "tool_name": "string",
+      "tool_response": {
+        "content": "string",
+        "filePath": "string",
+        "originalFile": "null",
+        "structuredPatch": [],
+        "type": "string",
+        "userModified": "boolean"
+      },
+      "tool_use_id": "string",
+      "transcript_path": "string"
+    }
+  ]
+}
