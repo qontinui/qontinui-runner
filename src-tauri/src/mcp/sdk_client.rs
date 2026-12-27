@@ -959,12 +959,11 @@ async fn handle_connect(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<ConnectRequest>,
 ) -> Json<ApiResponse<ConnectResponse>> {
-    let url = crate::mcp::types::canonical_loopback_url(req.url.trim_end_matches('/'));
-    info!(url = %url, "Connecting to SDK app");
+    info!(url = %req.url, "Connecting to SDK app");
 
     match connect_or_reuse(
         &state.sdk_connection,
-        &url,
+        &req.url,
         ConnectHints {
             port: req.port,
             app_id: req.app_id,
@@ -1090,6 +1089,13 @@ pub fn spawn_stored_bearer_recheck(
     })
 }
 
+/// The address that the connection to the app at `url` is stored under: with
+/// `127.0.0.1` for `localhost`, and without a slash at its end. A route that is
+/// given an app's address by its caller finds the connection by this one.
+fn stored_url(url: &str) -> String {
+    crate::mcp::types::canonical_loopback_url(url.trim_end_matches('/'))
+}
+
 /// What `POST /ui-bridge/sdk/connect` does: make the stored connection to `url`
 /// active if its handshake still holds, and otherwise make a new handshake.
 pub(crate) async fn connect_or_reuse(
@@ -1097,6 +1103,7 @@ pub(crate) async fn connect_or_reuse(
     url: &str,
     hints: ConnectHints,
 ) -> Result<ConnectResponse, ConnectError> {
+    let url = &stored_url(url);
     let forward_list_known = refresh_forward_list_for(url).await;
 
     // Check if we're already connected to this URL
@@ -1964,13 +1971,14 @@ async fn try_health_check(
 /// If a URL is provided in the body, disconnect that specific connection.
 /// If no URL is provided, disconnect the active connection.
 async fn handle_disconnect(
-    State(state): State<Arc<ApiState>>,
+    State(state): State<crate::mcp::relay_binding::RelayState>,
     body: Option<Json<DisconnectRequest>>,
 ) -> Json<ApiResponse<String>> {
     let mut manager = state.sdk_connection.lock().await;
 
     let target_url = body
         .and_then(|b| b.0.url)
+        .map(|url| stored_url(&url))
         .or_else(|| manager.active_url.clone());
 
     match target_url {
@@ -4646,7 +4654,7 @@ pub(crate) async fn handle_switch(
     State(state): State<crate::mcp::relay_binding::RelayState>,
     Json(req): Json<SwitchRequest>,
 ) -> Json<ApiResponse<ConnectResponse>> {
-    let url = req.url.trim_end_matches('/').to_string();
+    let url = stored_url(&req.url);
     let forward_list_known = refresh_forward_list_for(&url).await;
     let mut manager = state.sdk_connection.lock().await;
 
@@ -11045,6 +11053,39 @@ mod connect_bearer_scope_tests {
         })
         .await;
         assert!(manager.reuse_stored_connection(&url, false).is_some());
+    }
+
+    /// An app at `localhost` is stored under `127.0.0.1`. A switch and a disconnect
+    /// find it by the address that the connect was given.
+    #[tokio::test]
+    async fn a_switch_and_a_disconnect_take_the_address_that_the_connect_was_given() {
+        let _door = crate::mcp::sdk_connect_door_tests::door();
+        let relay = crate::mcp::relay_binding::RelayState::standalone(Default::default());
+        for (host, end) in [("localhost", ""), ("LocalHost", "/"), ("127.0.0.1", "/")] {
+            let (port, _seen) = spawn_recorder().await;
+            let given = format!("http://{host}:{port}{end}");
+            let connected = connect_or_reuse(&relay.sdk_connection, &given, Default::default())
+                .await
+                .unwrap_or_else(|e| panic!("{given}: {}", e.message));
+            assert_eq!(connected.url, format!("http://127.0.0.1:{port}"));
+            relay.sdk_connection.lock().await.active_url = None;
+
+            let request = SwitchRequest { url: given.clone() };
+            let Json(switched) = handle_switch(State(relay.clone()), Json(request)).await;
+            assert!(switched.success, "{given}: {:?}", switched.error);
+            assert_eq!(
+                relay.sdk_connection.lock().await.active_url,
+                Some(connected.url)
+            );
+
+            let request = DisconnectRequest {
+                url: Some(given.clone()),
+            };
+            let Json(answer) = handle_disconnect(State(relay.clone()), Some(Json(request))).await;
+            let manager = relay.sdk_connection.lock().await;
+            assert!(manager.connections.is_empty(), "{given}: {:?}", answer.data);
+            assert_eq!(manager.active_url, None, "{given}");
+        }
     }
 
     /// No configured origin admits nothing but loopback.
