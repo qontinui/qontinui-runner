@@ -314,6 +314,32 @@ pub fn unsuccessful_but_not_failed(
     None
 }
 
+/// Take one frame into the ledger, the session state and the record of the
+/// running turn. `on_transition` runs once the frame has moved the state.
+fn settle_frame(
+    ledger: &mut FrameLedger,
+    msg: &ClaudeOutputMessage,
+    bytes: usize,
+    state_tracker: &SessionStateTracker,
+    turns: &TurnStarter,
+    on_transition: impl FnOnce(SessionState),
+) -> FrameOutcome {
+    if shows_the_message_was_read(msg) {
+        turns.first_frame_arrived();
+    }
+    // The transition lets another thread start the next turn at once.
+    let turn = turns.running_turn();
+    let outcome = observe_frame(ledger, msg, bytes, state_tracker);
+    if let Some(state) = outcome.transitioned_to {
+        on_transition(state);
+    }
+    if outcome.turn_ended && outcome.failure.is_none() {
+        // A turn that ended in a failure stays: its recovery tries it again.
+        turns.turn_finished(turn);
+    }
+    outcome
+}
+
 /// The turn is over once the session is `Ready`, so any interrupt of it is too:
 /// the broker parks and answers permission requests again.
 pub(super) fn release_interrupt_at_turn_end(permissions: &PermissionBroker, state: SessionState) {
@@ -522,22 +548,14 @@ pub fn dispatch_line(
         }
     };
 
-    if shows_the_message_was_read(&msg) {
-        turns.first_frame_arrived();
-    }
-    let outcome = observe_frame(ledger, &msg, line.len(), state_tracker);
-    if let Some(state) = outcome.transitioned_to {
+    let outcome = settle_frame(ledger, &msg, line.len(), state_tracker, turns, |state| {
         release_interrupt_at_turn_end(permissions, state);
-    }
+    });
     announce_outcome(
         &outcome,
         |signal| report_structured_failure(app_handle, session_ctx, ledger.session_key(), signal),
         |state| emit_state_if_possible(app_handle, session_ctx, state),
     );
-    if outcome.turn_ended && outcome.failure.is_none() {
-        // A turn that ended in a failure stays: its recovery tries it again.
-        turns.turn_finished();
-    }
     if outcome.turn_succeeded {
         failure_recovery::clear_on_evidence(ledger.session_key(), Evidence::TurnSucceeded);
     }
@@ -1463,6 +1481,47 @@ mod tests {
         line: &str,
     ) -> FrameOutcome {
         observe_frame(ledger, &decode_message(line).unwrap(), line.len(), tracker)
+    }
+
+    /// The CLI's first frame shows that it read the message.
+    #[test]
+    fn the_first_frame_marks_the_message_as_read() {
+        use crate::claude_session::turn_start::test_support::{harness, tracker_at, typed};
+        let tracker = tracker_at(&[SessionState::Initializing, SessionState::Ready]);
+        let h = harness(&tracker);
+        h.turns.send_or_queue(typed("task")).unwrap();
+        let line = r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#;
+        settle_frame(
+            &mut FrameLedger::new("dispatcher-test-first-frame"),
+            &decode_message(line).unwrap(),
+            line.len(),
+            &tracker,
+            &h.turns,
+            |_| {},
+        );
+        let owed = h.turns.take_undelivered();
+        assert_eq!((owed.messages, owed.started), (vec![], vec![typed("task")]));
+    }
+
+    /// Without state events a `result` leaves the session idle at once, so the
+    /// next turn can start before that frame is dealt with. The frame ends its
+    /// own turn, not that one.
+    #[test]
+    fn a_turn_started_while_the_last_one_ends_is_not_retired() {
+        use crate::claude_session::turn_start::test_support::{harness, tracker_at, typed};
+        let tracker = tracker_at(&[SessionState::Initializing, SessionState::Ready]);
+        let h = harness(&tracker);
+        h.turns.send_or_queue(typed("task")).unwrap();
+        let line = r#"{"type":"result","subtype":"success","is_error":false}"#;
+        settle_frame(
+            &mut FrameLedger::new("dispatcher-test-turn-race"),
+            &decode_message(line).unwrap(),
+            line.len(),
+            &tracker,
+            &h.turns,
+            |_| assert_eq!(h.turns.send_or_queue(typed("next")), Ok(true)),
+        );
+        assert_eq!(h.turns.take_undelivered().messages, [typed("next")]);
     }
 
     /// A non-allowed rate-limit status is a Confirmed structured failure;
