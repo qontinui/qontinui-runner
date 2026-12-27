@@ -1640,12 +1640,14 @@ mod tests {
 
     /// No production code outside the three files that implement the prompted
     /// launch may even name `PermissionMode::Prompt` — a new autonomous site
-    /// cannot opt into prompting by accident.
+    /// cannot opt into prompting by accident. The session tests are listed
+    /// because this scan reads their file like any other.
     #[test]
     fn only_the_structured_launch_names_prompt_mode() {
         let allowed = [
             "session/launch_spec.rs",
             "claude_session/permission.rs",
+            "claude_session/session/tests.rs",
             "commands/structured_session.rs",
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
