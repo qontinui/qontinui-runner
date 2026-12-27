@@ -288,6 +288,7 @@ mod tests {
                     },
                     action_effects: BTreeMap::new(),
                     offers_click: true,
+                    menu_item: false,
                 },
             );
         }
