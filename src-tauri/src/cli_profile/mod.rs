@@ -46,6 +46,19 @@ use qontinui_types::cli_session::{
     AccountIsolation, AutoApprove, CliProfile, GracefulExit, IdentitySource, RestoreTier,
     ResumeSpec,
 };
+use session_lifecycle::verdict::StateCapabilities;
+
+/// Which agent states each source can report for `profile`'s CLI. Kept beside
+/// the profiles rather than on [`CliProfile`]: the type is the lifecycle
+/// kernel's, which the shared schema crate cannot name. A CLI with no event
+/// source of its own gets the runner's observers alone, so a "needs you" for it
+/// is always labelled as read off the screen.
+pub fn state_capabilities(profile: Option<&CliProfile>) -> StateCapabilities {
+    match profile.map(|p| p.id.as_str()) {
+        Some(claude::ID) => claude::STATE_CAPABILITIES,
+        _ => StateCapabilities::fallback_only(),
+    }
+}
 
 /// The placeholder a [`ResumeSpec::ByIdArgv`] template carries where the
 /// session id goes.
@@ -340,6 +353,21 @@ mod tests {
         assert!(profile_for("").is_none());
         // Ids are exact: a program spelling is not an id.
         assert!(profile_for("Claude").is_none());
+    }
+
+    #[test]
+    fn only_a_cli_with_events_of_its_own_claims_a_hook_source() {
+        use session_lifecycle::verdict::{Source, StateClass};
+        let claude = state_capabilities(profile_for("claude"));
+        for class in StateClass::ALL {
+            assert!(claude.can_express(Source::Hook, class), "{class:?}");
+        }
+        for other in [profile_for("codex"), None] {
+            let caps = state_capabilities(other);
+            assert_eq!(caps, StateCapabilities::fallback_only());
+            assert!(!caps.can_express(Source::Hook, StateClass::NeedsYou));
+            assert!(caps.can_express(Source::Regex, StateClass::NeedsYou));
+        }
     }
 
     #[test]
