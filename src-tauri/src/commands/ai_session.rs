@@ -11,6 +11,7 @@ use tauri::{Emitter, Manager};
 use tracing::{error, info, warn};
 
 use crate::claude_session::manager::SessionManager;
+use crate::claude_session::outgoing::{LogCopy, Outgoing};
 use crate::claude_session::resume::{build_replay_prompt, parse_conversation};
 use crate::claude_session::state::SessionState;
 // Migrated to StorageCompartment (Workstream C) — 5 handlers.
@@ -295,13 +296,15 @@ pub async fn send_user_message(
     }
 
     // Persist user message to output_log for recap/summary generation
+    let mut copy = LogCopy::NotStored;
     if let Some(pg) = crate::database::pg::PgDb::try_global() {
         let formatted = format!("\n[USER_MESSAGE]\n{}\n[/USER_MESSAGE]\n", message);
-        if let Err(e) = pg
+        match pg
             .append_task_output_ex(&task_run_id, &formatted, false, false)
             .await
         {
-            warn!("Failed to persist user message to output_log: {}", e);
+            Ok(_) => copy = LogCopy::Stored,
+            Err(e) => warn!("Failed to persist user message to output_log: {}", e),
         }
     }
 
@@ -315,7 +318,7 @@ pub async fn send_user_message(
     }
     let note = first_interaction.then_some(crate::claude_session::manager::FIRST_INTERACTION_NOTE);
 
-    match session_manager.send_user_message(&task_run_id, &session, note, &message) {
+    match session_manager.send_user_message(&task_run_id, &session, note, &message, copy) {
         Ok(sent_immediately) => {
             let queued = !sent_immediately;
 
@@ -2064,15 +2067,12 @@ pub async fn resume_ai_sessions(
         // The replay prompt is only used on the summary fallback. When we have
         // a full transcript we send NO initial prompt (the --resume restores
         // the real conversation; injecting a summary would be redundant +
-        // lossy). `notes_prefix` carries any worktree SYSTEM_NOTEs onto
+        // lossy). `notes` carries any worktree SYSTEM_NOTEs onto
         // whichever initial turn we DO send.
-        let notes_prefix = if system_notes.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n\n", system_notes.join("\n\n"))
-        };
+        let notes =
+            (!system_notes.is_empty()).then(|| Outgoing::unstored(system_notes.join("\n\n")));
 
-        let initial_prompt: Option<String> = if can_full_resume {
+        let initial_prompt: Option<Outgoing> = if can_full_resume {
             info!(
                 "AI session resume: {} has an on-disk transcript — resuming losslessly via --resume",
                 task_run_id
@@ -2080,11 +2080,7 @@ pub async fn resume_ai_sessions(
             // Even on a lossless resume, surface worktree notes (if any) as a
             // standalone initial turn so the operator sees the conflict/WIP
             // status. No notes → no initial prompt at all.
-            if notes_prefix.is_empty() {
-                None
-            } else {
-                Some(notes_prefix.trim_end().to_string())
-            }
+            notes
         } else {
             let replay_prompt = build_replay_prompt(&turns, None);
             if replay_prompt.is_empty() {
@@ -2111,11 +2107,8 @@ pub async fn resume_ai_sessions(
             }
             // Honesty gate: label the lossy summary with the turn count it
             // covers, prefixed by any worktree notes.
-            Some(format!(
-                "{}{}",
-                notes_prefix,
-                build_honest_summary_prompt(&replay_prompt, turns.len())
-            ))
+            let summary = build_honest_summary_prompt(&replay_prompt, turns.len());
+            Some(notes.unwrap_or_default().then(Outgoing::history(summary)))
         };
 
         // Capture the per-session honesty signals BEFORE the spawn closure
@@ -2243,7 +2236,7 @@ pub async fn resume_ai_sessions(
             // user message still triggers the first-interaction context-switch
             // note. It does not append to output_log, so the next restart's
             // replay won't double-count.
-            if let Some(prompt) = initial_for_spawn.as_deref() {
+            if let Some(prompt) = initial_for_spawn {
                 if let Err(e) = session.send_initial_prompt(prompt) {
                     // door-scan: keep(handed-back) the failure carries the context to settle_resume_spawn
                     return Err(ResumeSpawnFailure {
