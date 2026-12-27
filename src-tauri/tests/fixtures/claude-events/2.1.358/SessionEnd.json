@@ -1,0 +1,16 @@
+{
+  "channel": "hook",
+  "cli_version": "2.1.358",
+  "event": "SessionEnd",
+  "variants": [
+    {
+      "cwd": "string",
+      "hook_event_name": "string",
+      "prompt_id": "string",
+      "reason": "string",
+      "scratchpad_dir": "string",
+      "session_id": "string",
+      "transcript_path": "string"
+    }
+  ]
+}
