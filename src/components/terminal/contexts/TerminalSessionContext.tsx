@@ -526,6 +526,7 @@ const PageSessionScope = memo(function PageSessionScope({
               claudeSessionId: s.claudeSessionId,
               configDir: s.claudeConfigDir,
               provider,
+              savedProvider: s.provider,
               recordOpen,
             },
           )

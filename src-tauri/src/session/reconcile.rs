@@ -2281,7 +2281,7 @@ mod tests {
     #[test]
     fn session_bound_payloads_projects_binds_only() {
         let dir = tempdir().unwrap();
-        let store = SessionLifecycleStore::open(&dir.path().join("sessions.json")).unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("sessions.json")).unwrap();
         for (session, terminal, provider) in [
             ("sess-1", "term-1", DEFAULT_PROVIDER),
             ("sess-4", "term-4", "codex"),

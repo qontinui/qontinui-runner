@@ -549,12 +549,15 @@ export interface ResumeProfileSessionDeps {
  * other — a terminal-only CLI, or one the runner serves no profile for — leaves
  * the zone its terminal and says so through the same note a boot restore shows.
  * A provider that is not known — unreadable (`null`), or `unknown` with no
- * record of the session — types nothing either: the reason is surfaced, the tab
- * is stamped with no provider and parked in its Retry, which asks again.
+ * record of the session — types nothing either: the reason is surfaced and the
+ * tab is parked in its Retry, which asks again. The tab then carries exactly
+ * what the profile saved, so a saved `unknown` is never mistaken for a row
+ * saved without a provider, which with no record reads as the legacy CLI.
  *
  * The caller chose the tab before several reads, so it is looked up again once
  * they are done (`tab-changed`): a tab closed or bound to another session in
- * the meantime is not stamped, and its session is neither marked nor typed.
+ * the meantime is not stamped, and its session is neither marked nor typed. The
+ * operator is told, unless the tab was closed: closing it was their answer.
  */
 export async function resumeProfileSession(
   deps: ResumeProfileSessionDeps,
@@ -564,6 +567,8 @@ export async function resumeProfileSession(
     configDir: string | undefined;
     /** Provider owning the session, as `resumeProfileBatch` settled it; `null` = unreadable. */
     provider: string | null;
+    /** The provider as the profile saved it, before it was settled. */
+    savedProvider: string | undefined;
     recordOpen: SessionOpenArgs;
   },
 ): Promise<ResumeAttempt> {
@@ -579,7 +584,10 @@ export async function resumeProfileSession(
   // Nothing is awaited between this check and the stamp below.
   const tab = deps.currentTab(tabId);
   if (!tab || (tab.claudeSessionId && tab.claudeSessionId !== claudeSessionId)) {
-    return { kind: "failed", failure: "tab-changed", tabId: null };
+    const changed: ResumeAttempt = { kind: "failed", failure: "tab-changed", tabId: null };
+    const notice = tab && resumeFailureNotice(changed, label);
+    if (notice) deps.notify(notice);
+    return changed;
   }
   if (
     provider !== null &&
@@ -606,7 +614,7 @@ export async function resumeProfileSession(
     claudeSessionId,
     claudeConfigDir: dirs.typedDir,
     claudeRecordConfigDir: dirs.recordDir,
-    sessionProvider: provider ?? undefined,
+    sessionProvider: provider ?? args.savedProvider,
     ...(provider === null && { isReconnecting: false, resumeFailed: true }),
   });
   // `boot: false`: an operator-initiated resume, not a boot restore — the

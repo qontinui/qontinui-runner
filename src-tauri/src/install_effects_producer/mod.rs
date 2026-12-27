@@ -2850,8 +2850,7 @@ mod tests {
     fn a_session_opens_tab_stamp_carries_the_recorded_provider() {
         use crate::session::session_lifecycle_store::SessionLifecycleStore;
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            SessionLifecycleStore::open(&dir.path().join("terminal-sessions.json")).unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
         let stamp = |terminal: &str, sid: &str, provider: Option<&str>| {
             let req = SessionOpenRequest {
                 provider: provider.map(str::to_string),
