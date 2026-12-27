@@ -57,6 +57,54 @@ except ImportError:
     logger.warning("UnifiedVisionExtractor not available - vision extraction will be skipped")
 
 
+def _single_state(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Put all extracted elements into one state.
+
+    The images get no search region: a region is a place on the screen, and an
+    element's box is a place on the web page.
+    """
+    state_images = []
+    for elem in elements:
+        elem_id = elem.get("id", "")
+        name = elem.get("name") or elem.get("text") or elem.get("element_type") or "Element"
+        if len(name) > 30:
+            name = name[:27] + "..."
+
+        state_images.append(
+            {
+                "id": f"stateimage-{elem_id}",
+                "name": name,
+                "patterns": [
+                    {
+                        "id": f"pattern-{elem_id}",
+                        "name": name,
+                        "searchRegions": [],
+                        "fixed": False,
+                    }
+                ],
+                "shared": False,
+                "searchRegions": [],
+                "bbox": elem.get("bbox", {"x": 0, "y": 0, "width": 100, "height": 30}),
+                "extractionCategory": elem.get("extraction_category", ""),
+            }
+        )
+
+    return [
+        {
+            "id": "state-page-elements",
+            "name": "Page Elements",
+            "description": "Interactive elements extracted from the page",
+            "stateImages": state_images,
+            "regions": [],
+            "locations": [],
+            "strings": [],
+            "position": {"x": 0, "y": 0},
+            "initial": True,
+            "isFinal": False,
+        }
+    ]
+
+
 class WebExtractionService:
     """
     Service for managing web extraction operations using the new extraction architecture.
@@ -1661,51 +1709,7 @@ class WebExtractionService:
                 logger.warning(
                     "[STATE_MACHINE] State machine builder not available - falling back to single state"
                 )
-                state_images = []
-                for elem in serialized_elements:
-                    elem_id = elem.get("id", "")
-                    elem_bbox = elem.get("bbox", {"x": 0, "y": 0, "width": 100, "height": 30})
-                    elem_name = (
-                        elem.get("name")
-                        or elem.get("text")
-                        or elem.get("element_type")
-                        or "Element"
-                    )
-                    if len(elem_name) > 30:
-                        elem_name = elem_name[:27] + "..."
-
-                    state_images.append(
-                        {
-                            "id": f"stateimage-{elem_id}",
-                            "name": elem_name,
-                            "patterns": [
-                                {
-                                    "id": f"pattern-{elem_id}",
-                                    "name": elem_name,
-                                    "searchRegions": [elem_bbox],
-                                    "fixed": False,
-                                }
-                            ],
-                            "shared": False,
-                            "searchRegions": [elem_bbox],
-                            "extractionCategory": elem.get("extraction_category", ""),
-                        }
-                    )
-
-                states_config = [
-                    {
-                        "id": "state-page-elements",
-                        "name": "Page Elements",
-                        "description": "Interactive elements extracted from the page",
-                        "stateImages": state_images,
-                        "regions": [],
-                        "locations": [],
-                        "strings": [],
-                        "position": {"x": 0, "y": 0},
-                        "initial": True,
-                        "isFinal": False,
-                    }
-                ]
+                states_config = _single_state(serialized_elements)
                 transitions_config = []
 
             logger.info(
