@@ -1130,7 +1130,9 @@ export function SchedulerTaskForm({
               {asScriptTask(initTask)?.command}
             </pre>
             <div>
-              Working directory: {asScriptTask(initTask)?.working_directory ?? "(runner default)"}
+              Working directory:{" "}
+              {asScriptTask(initTask)?.working_directory ??
+                "(the Workspace root, or the runner's scheduled-tasks folder when none is set)"}
             </div>
             <div>Timeout: {asScriptTask(initTask)?.timeout_seconds || 600}s</div>
           </div>
@@ -1180,7 +1182,7 @@ export function SchedulerTaskForm({
                 type="text"
                 value={commandFields.workingDirectory}
                 onChange={(e) => setCommandField("workingDirectory", e.target.value)}
-                placeholder="Leave blank for the runner's project root"
+                placeholder="Leave blank to use the Workspace root, or the runner's scheduled-tasks folder when none is set"
                 className="w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 text-sm"
               />
             </div>
@@ -1299,7 +1301,7 @@ export function SchedulerTaskForm({
                 type="text"
                 value={agentWorkingDirectory}
                 onChange={(e) => setAgentWorkingDirectory(e.target.value)}
-                placeholder="Leave blank for the runner's project root"
+                placeholder="Leave blank to use the Workspace root, or the runner's scheduled-tasks folder when none is set"
                 className="w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 text-sm"
               />
             </div>

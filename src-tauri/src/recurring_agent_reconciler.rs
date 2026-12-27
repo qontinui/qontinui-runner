@@ -1054,7 +1054,7 @@ fn is_plain_segment(seg: &str) -> bool {
 /// A served working directory is `{workspace_root}` or
 /// `{workspace_root}/<relative>` (coord refuses anything else for a custom
 /// agent, and every catalog template is the bare token). `None` stays `None`
-/// (the runner's project root).
+/// (the workspace root, or the runner's scheduled-tasks folder when none is set).
 fn resolve_working_directory(
     wd: Option<String>,
     ctx: &LocalContext<'_>,

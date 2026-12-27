@@ -180,29 +180,75 @@ pub(crate) fn scheduler_logs_root() -> Option<PathBuf> {
     qontinui_runner_lib::ambient::qontinui_dir().map(|d| d.join("scheduler-runs"))
 }
 
+/// The directory under `~/.qontinui` a scheduled run gets when neither the task
+/// nor the machine names one.
+const SCHEDULED_TASKS_DIR: &str = "scheduled-tasks";
+
+/// Which source answered [`resolve_workdir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkdirSource {
+    Configured,
+    WorkspaceRoot,
+    RunnerOwned,
+}
+
 /// The cwd the session runs in: the task's `working_directory`, else the
 /// workspace root (the directory whose depth-1 children are the primary
-/// checkouts — what `/return-to-main` needs), else the runner's own cwd.
+/// checkouts — what `/return-to-main` needs), else the runner's own
+/// `~/.qontinui/scheduled-tasks/`, created when absent.
+///
+/// The runner's process cwd is never used: on an installed build it is
+/// whatever the launcher started it in, which no task chose.
 ///
 /// A configured directory that does not exist is a launch FAILURE, not a
 /// silent fallback: the task named a place and it is not there.
 pub(crate) fn resolve_workdir(configured: Option<&str>) -> Result<PathBuf, String> {
+    let (dir, source) = resolve_workdir_from(
+        configured,
+        crate::workspace_paths::workspace_root,
+        qontinui_runner_lib::ambient::qontinui_dir,
+    )?;
+    info!(workdir = %dir.display(), ?source, "scheduled run: working directory resolved");
+    Ok(dir)
+}
+
+/// Core of [`resolve_workdir`] over injected sources. They are closures so a
+/// task that names its directory reads neither of the other two.
+fn resolve_workdir_from(
+    configured: Option<&str>,
+    workspace_root: impl FnOnce() -> Option<PathBuf>,
+    qontinui_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(PathBuf, WorkdirSource), String> {
     if let Some(dir) = configured.map(str::trim).filter(|d| !d.is_empty()) {
         let p = PathBuf::from(dir);
         return if p.is_dir() {
-            Ok(p)
+            Ok((p, WorkdirSource::Configured))
         } else {
             Err(format!(
                 "working_directory '{dir}' is not a directory on this device"
             ))
         };
     }
-    if let Some(root) = crate::workspace_paths::workspace_root() {
-        return Ok(root);
+    if let Some(root) = workspace_root() {
+        return Ok((root, WorkdirSource::WorkspaceRoot));
     }
-    std::env::current_dir().map_err(|e| {
-        format!("no working_directory, no workspace root, and the runner's cwd is unreadable: {e}")
-    })
+    const REMEDY: &str =
+        "Set the task's working directory, or the \"Workspace root\" setting, and run it again";
+    let Some(home) = qontinui_dir() else {
+        return Err(format!(
+            "this task names no working directory, no workspace root is set, and this device has \
+             no home directory to hold the runner's {SCHEDULED_TASKS_DIR} folder. {REMEDY}"
+        ));
+    };
+    let dir = home.join(SCHEDULED_TASKS_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!(
+            "this task names no working directory, no workspace root is set, and the runner's \
+             folder {} could not be created: {e}. {REMEDY}",
+            dir.display()
+        )
+    })?;
+    Ok((dir, WorkdirSource::RunnerOwned))
 }
 
 /// The prompt the child receives: the task prompt FIRST and verbatim, with the
@@ -396,8 +442,9 @@ pub(crate) async fn launch(
     // skills (`/return-to-main` among them) and the bundled subagent
     // definitions.
     //
-    // The working directory is the OPERATOR's choice, so the fleet trees go
-    // through the same gate the terminal chokepoint uses
+    // The working directory is the OPERATOR's choice (or, when nobody chose, the
+    // runner's own `scheduled-tasks` folder), so the fleet trees go through the
+    // same gate the terminal chokepoint uses
     // (`isolated_edit::provision_fleet_for_cwd`): where the cwd's `.claude/` is
     // tracked by its repository, commands and skills are skipped whole-tree,
     // and agent definitions are written only into an allocated agent worktree
@@ -1062,5 +1109,68 @@ mod tests {
     fn a_configured_directory_that_exists_is_used_verbatim() {
         let dir = std::env::temp_dir();
         assert_eq!(resolve_workdir(Some(dir.to_str().unwrap())).unwrap(), dir);
+    }
+
+    #[test]
+    fn no_directory_and_no_workspace_root_runs_in_the_runners_own_folder() {
+        let home = tempfile::tempdir().unwrap();
+        // Blank is the form's "not set", so it takes the same arm as absent.
+        for configured in [None, Some("  ")] {
+            let (dir, source) =
+                resolve_workdir_from(configured, || None, || Some(home.path().to_path_buf()))
+                    .unwrap();
+            assert_eq!(dir, home.path().join("scheduled-tasks"));
+            assert_eq!(source, WorkdirSource::RunnerOwned);
+            assert!(
+                dir.is_dir(),
+                "the folder must exist before a child runs in it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_workspace_root_wins_over_the_runners_own_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (dir, source) = resolve_workdir_from(
+            None,
+            || Some(root.path().to_path_buf()),
+            || Some(home.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(dir, root.path());
+        assert_eq!(source, WorkdirSource::WorkspaceRoot);
+        assert!(!home.path().join("scheduled-tasks").exists());
+    }
+
+    #[test]
+    fn no_home_or_an_uncreatable_folder_names_both_settings() {
+        let home = tempfile::tempdir().unwrap();
+        // A file where the home directory should be: nothing can be created in it.
+        let blocked = home.path().join("not-a-directory");
+        std::fs::write(&blocked, b"x").unwrap();
+        for qontinui_dir in [None, Some(blocked)] {
+            let err = resolve_workdir_from(None, || None, || qontinui_dir).unwrap_err();
+            assert!(err.contains("Workspace root"), "{err}");
+            assert!(err.contains("Set the task's working directory"), "{err}");
+        }
+    }
+
+    /// The public entry point hands its core the real sources, and the process
+    /// cwd is not one of them. Pinned on the source: a test process always has a
+    /// workspace root, so the fallback is unreachable through `resolve_workdir`.
+    #[test]
+    fn the_process_cwd_is_not_a_source() {
+        let src = include_str!("scheduler_remote_agent.rs").replace("\r\n", "\n");
+        let (_, body) = src
+            .split_once("pub(crate) fn resolve_workdir(")
+            .expect("resolve_workdir");
+        let (body, _) = body
+            .split_once("/// The prompt the child receives")
+            .expect("end");
+        assert!(!body.contains("current_dir("));
+        let (wiring, _) = body.split_once("fn resolve_workdir_from(").expect("core");
+        assert!(wiring.contains("crate::workspace_paths::workspace_root,"));
+        assert!(wiring.contains("qontinui_runner_lib::ambient::qontinui_dir,"));
     }
 }
