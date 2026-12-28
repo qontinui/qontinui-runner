@@ -1020,6 +1020,37 @@ fn build_step_executor(
 mod tests {
     use super::*;
 
+    /// The executors of the nodes and loop bodies, as the driver builds them.
+    #[tokio::test]
+    async fn the_nodes_of_a_run_share_its_accessibility_connection() {
+        let desktop = crate::mcp::accessibility::fake::Desktop::new();
+        let connections = desktop.connections(Arc::new(Instant::now));
+        let run = connections.start_run();
+        let config_storage = Arc::new(TokioMutex::new(ConfigStorage::new_degraded()));
+        let node = || {
+            build_step_executor(
+                AppState::new_for_test(),
+                config_storage.clone(),
+                None,
+                Some(run.connection()),
+            )
+        };
+        let step = |action: &str, target: Option<&str>| ExecutionStepConfig {
+            step_type: "native_accessibility".to_string(),
+            a11y_action: Some(action.to_string()),
+            a11y_target: target.map(str::to_string),
+            ..Default::default()
+        };
+
+        let capture = step("capture", Some("A"));
+        let (success, error, _, _) = node().execute_single_step(&capture).await;
+        assert!(success, "{error:?}");
+        let query = step("query", None);
+        let (success, error, _, output) = node().execute_single_step(&query).await;
+        assert!(success, "{error:?}");
+        assert_eq!(output.unwrap()["nodes"][0]["name"], "A");
+    }
+
     #[test]
     fn loop_body_journal_key_distinguishes_iterations() {
         let a = loop_body_journal_key("build", 3, "compile");

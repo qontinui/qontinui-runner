@@ -217,12 +217,35 @@ impl AccessibilityManager {
         let is_there = self
             .connected_target()
             .is_some_and(|current| current.is_same_as(&target));
-        if is_there {
-            match self.capture(max_depth, include_hidden).await {
-                Ok(snapshot) => return Ok(snapshot),
-                Err(e) => info!("Connecting to {} again, its capture failed: {}", target, e),
-            }
+        if !is_there {
+            return self
+                .move_and_capture(target, timeout_ms, max_depth, include_hidden)
+                .await;
         }
+        let first = match self.capture(max_depth, include_hidden).await {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(first) => first,
+        };
+        info!(
+            "Connecting to {} again, its capture failed: {}",
+            target, first
+        );
+        self.move_and_capture(target, timeout_ms, max_depth, include_hidden)
+            .await
+            .map_err(|second| {
+                anyhow::anyhow!(
+                    "{second:#} (tried again because the first capture failed: {first:#})"
+                )
+            })
+    }
+
+    async fn move_and_capture(
+        &mut self,
+        target: ConnectionTarget,
+        timeout_ms: u64,
+        max_depth: Option<u32>,
+        include_hidden: bool,
+    ) -> anyhow::Result<UnifiedSnapshot> {
         self.move_to(target, timeout_ms)
             .await
             .context("Failed to connect to accessibility source")?;

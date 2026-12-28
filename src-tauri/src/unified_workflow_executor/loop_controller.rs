@@ -36,7 +36,7 @@ use super::states::UnifiedWorkflowState;
 use super::types::{
     step_execution_to_record, AgenticOutcome, LoopConfig, LoopResult, PhaseResult, SweepResult,
 };
-use crate::step_executor::{get_parent_task_id, start_a11y_run};
+use crate::step_executor::{get_parent_task_id, share_a11y_run, start_a11y_run};
 use crate::str_utils::truncate_str;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -203,14 +203,14 @@ impl LoopController {
         // however the run is left: return, error, panic, or a cancel that drops
         // this future.
         let a11y = start_a11y_run(&self.app_handle);
-        let a11y_connection = a11y.as_ref().map(|run| run.connection());
-        self.setup_executor.set_a11y(a11y_connection.clone());
-        if let Some(ve) = Arc::get_mut(&mut self.verification_executor) {
-            ve.set_a11y(a11y_connection.clone());
-        } else {
-            warn!("verification executor is shared; it does not get the run's accessibility connection");
+        if let Some(run) = &a11y {
+            share_a11y_run(
+                run,
+                self.setup_executor.step_executor_mut(),
+                Arc::get_mut(&mut self.verification_executor).map(|ve| ve.step_executor_mut()),
+                self.completion_executor.step_executor_mut(),
+            );
         }
-        self.completion_executor.set_a11y(a11y_connection);
         if let Some(reg) = registrar.as_deref() {
             // The run's tenant follows its project's workspace + repo
             // (plan 2026-09-20 Phase 5); no project path is today's answer.
