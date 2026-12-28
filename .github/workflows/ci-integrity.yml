@@ -42,7 +42,7 @@
 #   * a STALE verdict. A check says what was true when its judge ran. An edit of the
 #     labels, the body or the base leaves it standing until the next judge starts,
 #     and for good if none does: when the PR's own trigger file dropped `labeled`,
-#     `unlabeled` or `edited`, or when the new check could not be created AND the
+#     `unlabeled` or `edited`, when the PR conflicts with its base, or when the new check could not be created AND the
 #     old one could not be revoked (that job is red).
 #   * a FORGED check. A check's name proves nothing about who wrote it. Any job
 #     NAMED like it, in any workflow that runs on the head, makes such a row with
@@ -138,7 +138,7 @@
 #   * `pull_request_target` was the trigger until 2026-12. GitHub now blocks it by
 #     default on public repositories: every run ended `startup_failure` with no
 #     check. A repository setting can allow it again, and it would close the
-#     ABSENCE and STALE gaps above, because a PR cannot stop it from starting. That setting is the
+#     ABSENCE gap above and most of STALE, because a PR cannot stop it from starting. That setting is the
 #     owner's decision; this design was chosen to need none.
 #   * `workflow_run` always runs the DEFAULT branch's copy.
 #
@@ -162,8 +162,8 @@
 # at all, and that pass must not survive a retarget to main. So only a PR into the
 # default branch is answered under the plain name, and any other base under
 # `... (stacked)`. Each check's `external_id` names its PR and base; a reader should
-# match both, because a commit judged for main keeps that check when its PR moves
-# to another base or another PR reuses the commit.
+# match both, because a commit judged for main keeps that check when another PR
+# reuses the commit, and when its PR moves to another base until it is judged there.
 #
 # WHAT A PR CAN STILL DO: stop the judge from starting (the ABSENCE list above).
 # The head then has NO check of this name. Detecting that is coord's part, Phase 3 of plan
@@ -383,31 +383,40 @@ jobs:
           # done before the verdict is published, so that the verdict is the newest.
           # Judging for the default branch: a `(stacked)` check no longer applies.
           # Judging for another base: a plain check that is red or unfinished was this
-          # judge's before it knew the base. A plain GREEN is never written here, and
-          # a plain check never becomes `neutral`, which a reader may count as a pass.
+          # judge's before it knew the base, and a plain green was for a base the PR
+          # has left. The greens go FIRST, and one that cannot be moved ends the
+          # judgement: moving a red that stands on top of it would uncover it. A plain
+          # check never becomes `neutral`, which a reader may count as a pass.
           settle() {
             local id="$1" name="$2" conclusion="$3"
             gh api -X PATCH "repos/${REPO}/check-runs/${id}" -f name="${name}" \
               -f status=completed -f conclusion="${conclusion}" \
               -f "output[title]=Replaced by a newer judgement" -f "output[summary]=See ${RUN_URL}" > /dev/null \
-              || echo "The earlier check ${id} could not be settled."
+              || { echo "The earlier check ${id} could not be settled."; return 1; }
           }
           EARLIER="$(gh api --paginate -X GET "repos/${REPO}/commits/${HEAD_SHA}/check-runs" \
             -f filter=all -f per_page=100 \
             --jq '.check_runs[] | select((.external_id // "") | startswith("ci-integrity ")) | [.id, .conclusion // "none", .name] | @tsv')"
+          if [ "${CHECK}" != "${PLAIN}" ]; then
+            while IFS=$'\t' read -r id was name; do
+              if [ "${name}|${was}" = "${PLAIN}|success" ]; then
+                settle "${id}" "${CHECK}" failure || exit 1
+              fi
+            done <<< "${EARLIER}"
+          fi
           while IFS=$'\t' read -r id was name; do
             [ -n "${id}" ] && [ "${id}" != "${CHECK_ID}" ] || continue
             case "${CHECK}|${name}|${was}" in
               "${PLAIN}|${PLAIN} (stacked)|neutral") ;;
-              "${PLAIN}|${PLAIN} (stacked)|"*)       settle "${id}" "${name}" neutral ;;
+              "${PLAIN}|${PLAIN} (stacked)|"*)       settle "${id}" "${name}" neutral || true ;;
               *"|${PLAIN}|success")                  ;;
-              "${CHECK}|${CHECK}|none")              settle "${id}" "${CHECK}" failure ;;
-              "${PLAIN} (stacked)|${PLAIN}|"*)       settle "${id}" "${CHECK}" failure ;;
+              "${CHECK}|${CHECK}|none")              settle "${id}" "${CHECK}" failure || true ;;
+              "${PLAIN} (stacked)|${PLAIN}|"*)       settle "${id}" "${CHECK}" failure || true ;;
             esac
           done <<< "${EARLIER}"
 
-          # How often the PR has changed its base. Read before anything else about the
-          # PR and again in `pass`: a base moved away and back looks unmoved by name.
+          # How often the PR has changed its base. Read before its files, labels
+          # and body, and again in `pass`: a base moved away and back looks unmoved by name.
           base_changes() {
             gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/timeline" \
               --jq '[.[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded")] | length' \
