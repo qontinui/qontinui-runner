@@ -77,6 +77,8 @@ if [ "${1:-}" = "api" ]; then
     "PATCH "*/check-runs/4242)
       [ -f "$FIXTURE/publish-fails" ] && exit 1
       echo "name=$name status=$status conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "PATCH "*/check-runs/75) [ -f "$FIXTURE/settle-fails" ] && exit 1
+      echo "old 75 name=$name conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
     "PATCH "*/check-runs/*) echo "old ${path##*/} name=$name conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
     "GET "*/issues/*/timeline)
       # The second reading is the one `pass` makes.
@@ -551,10 +553,16 @@ old 74 name=$G conclusion=failure"
 scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
 printf '%s\t%s\t%s\n' 71 failure "$G (stacked)" 72 none "$G (stacked)" 73 failure "$G" 74 none "$G" 75 success "$G" 4242 none "$G" > "$FIXTURE/old-checks.txt"
 CASE_CHECK="$G (stacked)" run_case "R8g a stacked PR is judged again after an error" 0 no "into feature"
-settled "R8g ...the red and dead plain checks move to the stacked name, a plain green is untouched" \
-  "old 72 name=$G (stacked) conclusion=failure
+settled "R8g ...every plain check moves to the stacked name as red, the green before the reds on top of it" \
+  "old 75 name=$G (stacked) conclusion=failure
+old 72 name=$G (stacked) conclusion=failure
 old 73 name=$G (stacked) conclusion=failure
 old 74 name=$G (stacked) conclusion=failure"
+
+scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
+printf '%s\t%s\t%s\n' 73 failure "$G" 75 success "$G" > "$FIXTURE/old-checks.txt"; : > "$FIXTURE/settle-fails"
+CASE_CHECK="$G (stacked)" run_case "R8h an earlier plain green cannot be moved -> RED" 1 no "earlier check 75 could not be settled"
+settled "R8h ...and the red on top of it stays" ""
 
 # GitHub cuts the list at 3000 files, and a newline in a name must not hide it.
 scoped; echo 3001 > "$FIXTURE/changed_files.txt"; echo 3000 > "$FIXTURE/page-lengths.txt"
