@@ -181,10 +181,8 @@ use crate::terminal::TerminalManager;
 /// `SessionRegistry::register_external_with_lineage_decided`), which coord's
 /// create refuses — so again no row, and never one under the pin. Either way
 /// every tenant-less outcome here (a budget miss, an unsettled repo, a
-/// refusal, a door that could not wait) costs the pane its row — and with it
-/// its git push credential helper, which needs a row coord has to issue a push
-/// token for (a fresh create's helper is skipped; an Undetermined resume still
-/// attempts it, since its persisted row may exist). Each create
+/// refusal, a door that could not wait) costs the pane its row, and its git
+/// push credential helper until a tenant is decided. Each create
 /// pays its own read (`repo_tenant` keeps answers, never failures), so a coord
 /// blip affects the panes created during it. And because the session
 /// still exists locally, every later row it emits — heartbeat, state_change,
@@ -442,6 +440,7 @@ pub(crate) fn spawn_tenant_redecision(
     registry: &Arc<SessionRegistry>,
     coord_id: Uuid,
     working_dir: Option<String>,
+    helper_dir: Option<String>,
     door: &'static str,
 ) {
     // Weak: a re-decision waiting out its delays must not keep the registry alive.
@@ -490,7 +489,9 @@ pub(crate) fn spawn_tenant_redecision(
                     return;
                 }
                 Redecision::Post(tenant) => {
-                    match registry.post_withheld_row_with_tenant(coord_id, tenant) {
+                    let posted = registry.post_withheld_row_with_tenant(coord_id, tenant);
+                    let install = matches!(posted, Ok(true));
+                    match posted {
                         Ok(true) => info!(
                             coord_session = %coord_id,
                             door,
@@ -516,6 +517,9 @@ pub(crate) fn spawn_tenant_redecision(
                             "terminal create: the withheld row's tenant was re-decided but the \
                              started row could not be queued"
                         ),
+                    }
+                    if let Some(dir) = helper_dir.as_deref().filter(|_| install) {
+                        install_credential_helper(Some(&registry), dir, coord_id).await;
                     }
                     return;
                 }
@@ -667,6 +671,44 @@ pub(crate) struct WiredRow {
     /// standing refusal: the create door re-decides it in the background
     /// ([`spawn_tenant_redecision`]) and posts the row once a tenant reads.
     pub(crate) redecide: bool,
+}
+
+/// The git push credential helper a create installs right away, as
+/// `(working dir, coord row id)`. None for a WITHHELD row: the push token is
+/// minted from the default-slot device credential, which a fresh pane whose
+/// tenant is refused or not yet decided must not hold. (An `Undetermined`
+/// resume is not withheld, since its row may exist, and installs as before.)
+/// For a transient `Undetermined` fresh create
+/// the re-decision installs it once a tenant reads
+/// ([`spawn_tenant_redecision`]).
+fn helper_install_at_create(
+    wired: Option<WiredRow>,
+    working_dir: Option<String>,
+) -> Option<(String, Uuid)> {
+    let row = wired.filter(|row| !row.withheld)?;
+    Some((working_dir?, row.id))
+}
+
+/// Install the git push credential helper for coord row `sid`, and remove it
+/// again if the session closed meanwhile: `close_by_id` marks the record
+/// Closed before it cleans up, so a close that ran first is seen here and one
+/// that runs later cleans up the finished install. An unknown id is not treated
+/// as closed, since a create whose registration failed has no record.
+async fn install_credential_helper(registry: Option<&Arc<SessionRegistry>>, dir: &str, sid: Uuid) {
+    let session_id_str = sid.to_string();
+    crate::credential_helper::setup_credential_helper(dir, &session_id_str).await;
+    let closed = registry.is_some_and(|registry| {
+        registry
+            .describe_by_id(sid)
+            .is_ok_and(|d| matches!(d.state, crate::session::SessionState::Closed))
+    });
+    if closed {
+        // Off this worker: the cleanup runs git children.
+        crate::credential_helper::spawn_cleanup_credential_helper_within(
+            session_id_str,
+            Duration::from_secs(1),
+        );
+    }
 }
 
 /// [`wire_coord_session`] under a tenant decision, with an optional
@@ -1454,7 +1496,13 @@ pub(crate) async fn finish_terminal_create(
     let withheld = wired.is_some_and(|row| row.withheld);
     if let (Some(row), Some(registry)) = (wired, registry) {
         if row.redecide {
-            spawn_tenant_redecision(registry, row.id, working_dir.clone(), door);
+            spawn_tenant_redecision(
+                registry,
+                row.id,
+                working_dir.clone(),
+                working_dir.clone(),
+                door,
+            );
         }
     }
 
@@ -1466,21 +1514,19 @@ pub(crate) async fn finish_terminal_create(
         });
     }
 
-    // Hard-requires coord to already know the session, so it runs after
-    // registration; off the critical path. A WITHHELD row is one coord will
-    // never know (it refuses the null-tenant create), so the helper's push-token
-    // fetch could only fail: it is skipped, and said so.
+    // After registration; off the critical path.
     if withheld {
         warn!(
             terminal_id = %terminal_id,
             door,
-            "terminal create: this pane has no git push credential helper — its tenant was \
-             not decided, so coord has no row to issue a push token for"
+            "terminal create: this pane has no git push credential helper — its tenant is not \
+             decided, so no push token is minted for it"
         );
-    } else if let (Some(dir), Some(sid)) = (working_dir, coord_session_id) {
-        let session_id_str = sid.to_string();
+    }
+    if let Some((dir, sid)) = helper_install_at_create(wired, working_dir) {
+        let registry = registry.cloned();
         tokio::spawn(async move {
-            crate::credential_helper::setup_credential_helper(&dir, &session_id_str).await;
+            install_credential_helper(registry.as_ref(), &dir, sid).await;
         });
     }
 
@@ -2638,6 +2684,29 @@ mod terminal_tenant_decision_tests {
         let total: Duration = TENANT_REDECISION_BACKOFF.iter().sum();
         assert!(total < Duration::from_secs(3600));
         assert!(TENANT_REDECISION_BUDGET > TERMINAL_TENANT_BUDGET);
+    }
+
+    /// No withheld row, refused or merely undecided, gets the push credential
+    /// helper at create; a row with a tenant and a working dir does.
+    #[test]
+    fn a_withheld_row_gets_no_credential_helper_at_create() {
+        let row = |withheld, redecide| {
+            Some(WiredRow {
+                id: Uuid::nil(),
+                closed: false,
+                withheld,
+                redecide,
+            })
+        };
+        let dir = || Some("/w".to_string());
+        assert_eq!(
+            helper_install_at_create(row(false, false), dir()),
+            Some(("/w".to_string(), Uuid::nil()))
+        );
+        assert_eq!(helper_install_at_create(row(true, true), dir()), None);
+        assert_eq!(helper_install_at_create(row(true, false), dir()), None);
+        assert_eq!(helper_install_at_create(row(false, false), None), None);
+        assert_eq!(helper_install_at_create(None, dir()), None);
     }
 
     /// A decision that outlasts the budget is `Undetermined` — never the pin —
