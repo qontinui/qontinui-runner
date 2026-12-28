@@ -656,6 +656,37 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_spans_are_masked_once_and_whole() {
+        let value = ["01234567", "89abcdef"].concat().repeat(2);
+        for (input, expected) in [
+            (
+                format!("password=https://u:{value}@h/"),
+                format!("password={MASK}"),
+            ),
+            (
+                format!("https://u:token={value}@h/"),
+                format!("https://{MASK}"),
+            ),
+        ] {
+            let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn a_long_non_ascii_value_is_masked_whole() {
+        // The scan resumes inside the value; an odd and an even offset make
+        // one of the two land in the middle of a character.
+        for name in ["password=", "xpassword="] {
+            for tail in ["", "z"] {
+                let input = format!("{name}{}{tail}", "é".repeat(200));
+                let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
+                assert_eq!(out, format!("{name}{MASK}"));
+            }
+        }
+    }
+
+    #[test]
     fn short_values_and_non_credential_names_are_not_masked() {
         for input in [
             "X-Coord-Mcp-Proxy-Key: abc1234",
