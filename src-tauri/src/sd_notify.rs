@@ -772,7 +772,8 @@ pub enum WatchdogDecision {
 
 /// Pure keepalive decision.
 ///
-/// `backend_wedged` is `health_monitor::backend_wedged()`; `monitor_fresh` is
+/// `backend_wedged` is `health_monitor::backend_wedged()`, or a boot past its
+/// grace whose `/livez` has never answered; `monitor_fresh` is
 /// whether the self-probe thread's heartbeat is within
 /// `WATCHDOG_MONITOR_STALL_SECS` (a stalled probe thread's `backend_wedged`
 /// is stale, so it counts as not healthy); `ci_builds` is
