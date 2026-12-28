@@ -28,6 +28,7 @@ class Browsers:
         self.acts: list[tuple[Any, ...]] = []
         self.act_succeeds = True
         self.capture_succeeds = True
+        self.page_name = "Pay"
         # Wait for it before the tree of this tab is read
         self.hold: dict[str, asyncio.Event] = {}
 
@@ -72,13 +73,19 @@ class FakeCapture:
         if self.at[1] in self.browsers.hold:
             await self.browsers.hold[self.at[1]].wait()
         root = AccessibilityNode(
-            ref="@e0", role=AccessibilityRole.DOCUMENT, name="Pay", is_interactive=True
+            ref="@e0",
+            role=AccessibilityRole.DOCUMENT,
+            name=self.browsers.page_name,
+            is_interactive=True,
         )
         # In the order of a page: what holds or labels a control comes before it
         self.nodes = {
             "@e0": root,
             "": AccessibilityNode(ref="", role=AccessibilityRole.STATIC_TEXT, name="Only read"),
             "label": AccessibilityNode(ref="", role=AccessibilityRole.STATIC_TEXT, name="Email"),
+            "@d1": AccessibilityNode(
+                ref="@d1", role=AccessibilityRole.DIALOG, name="Pay", is_interactive=True
+            ),
             "@e1": AccessibilityNode(
                 ref="@e1", role=AccessibilityRole.BUTTON, name="Pay", is_interactive=True
             ),
@@ -101,7 +108,14 @@ class FakeCapture:
         return ""
 
     async def find_nodes(self, selector: Any) -> list[AccessibilityNode]:
-        return [node for node in self.nodes.values() if node.name == selector.name]
+        roles = selector.role if isinstance(selector.role, list) else [selector.role]
+        return [
+            node
+            for node in self.nodes.values()
+            if (selector.role is None or node.role in roles)
+            and (selector.name is None or node.name == selector.name)
+            and (selector.name_contains or "") in (node.name or "")
+        ]
 
     async def get_node_by_ref(self, ref: str) -> AccessibilityNode | None:
         return self.nodes.get(ref)

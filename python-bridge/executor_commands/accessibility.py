@@ -17,14 +17,21 @@ from ._shared import AccessibilityCaptureService
 logger = logging.getLogger(__name__)
 
 
-def _result_of(future: Future[dict[str, Any]], limit_s: float) -> dict[str, Any]:
-    """Wait for a command, and end it when it takes too long."""
+def _result_of(
+    future: Future[dict[str, Any]], limit_s: float, what_it_does: str = ""
+) -> dict[str, Any]:
+    """Wait for a command, and end it when it takes too long.
+
+    What a command does to a page is named, because ending it does not undo that.
+    """
     try:
         return future.result(timeout=limit_s)
     except TimeoutError:
         if not future.cancel():
-            raise
-        raise TimeoutError(f"It took longer than {limit_s} seconds and was ended") from None
+            # It was done just now
+            return future.result()
+        done = f". The {what_it_does} may already have happened" if what_it_does else ""
+        raise TimeoutError(f"It took longer than {limit_s} seconds and was ended{done}") from None
 
 
 class AccessibilityCommands(ExecutorHost):
@@ -139,7 +146,7 @@ class AccessibilityCommands(ExecutorHost):
 
             loop = self._get_or_create_async_loop()
             future = asyncio.run_coroutine_threadsafe(service.click_ref(ref), loop)
-            result = _result_of(future, 30)
+            result = _result_of(future, 30, "click")
 
             self.event_manager.emit_log(
                 "info" if result.get("success") else "warning",
@@ -179,7 +186,7 @@ class AccessibilityCommands(ExecutorHost):
             future = asyncio.run_coroutine_threadsafe(
                 service.fill_ref(ref, value, clear_first=clear_first), loop
             )
-            result = _result_of(future, 30)
+            result = _result_of(future, 30, "typing")
 
             self.event_manager.emit_log(
                 "info" if result.get("success") else "warning",

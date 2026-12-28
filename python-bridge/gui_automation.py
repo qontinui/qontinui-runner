@@ -10,10 +10,14 @@ Single Responsibility: Handle GUI interaction and action execution
 - Handle accessibility-based targeting via AccessibilityCaptureService
 """
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
+
+from pydantic import BaseModel, ValidationError
 
 from ai_prompt_executor import AIPromptExecutor
 from gemini_executor import GeminiExecutor
@@ -27,7 +31,6 @@ _CONTAINER_ROLES = {
     "alertdialog",
     "application",
     "dialog",
-    "document",
     "form",
     "group",
     "main",
@@ -48,35 +51,90 @@ def _rank(element: dict[str, Any]) -> int:
     return 0 if element["is_interactive"] else 2
 
 
-# What the elements of a page can do nothing with, and the values that ask for nothing
-_UNSUPPORTED_OPTIONS: dict[str, dict[str, tuple[Any, ...]]] = {
-    "CLICK": {
-        "mouseButton": ("LEFT",),
-        "numberOfClicks": (1,),
-        "pressDuration": (0,),
-        "pauseAfterPress": (0,),
-        "pauseAfterRelease": (0,),
-        "verify": ({"mode": "none"},),
-    },
-    "TYPE": {"modifiers": ([],), "clickTarget": ()},
-}
-
-
-def _is_accessibility_type(action_type: str | None, config: dict[str, Any]) -> bool:
-    target = config.get("target")
-    return (
-        action_type == "TYPE" and isinstance(target, dict) and target.get("type") == "accessibility"
-    )
-
-
 try:
     from qontinui import Location, navigation_api, registry
+    from qontinui.config import AccessibilityTarget, ClickActionConfig, TypeActionConfig
     from qontinui_schemas.config.models import Action
 
     QONTINUI_AVAILABLE = True
 except ImportError:
     QONTINUI_AVAILABLE = False
     logger.debug("Qontinui library not available")
+
+# Options that an element of a page does not support, and the value that asks for nothing
+_UNSUPPORTED_OPTIONS: dict[str, dict[str, Any]] = {
+    "CLICK": {
+        "mouse_button": "left",
+        "number_of_clicks": 1,
+        "press_duration": 0,
+        "pause_after_press": 0,
+        "pause_after_release": 0,
+        "verify": "none",
+    },
+    "TYPE": {"modifiers": [], "click_target": None},
+}
+
+# The number of the run that the current workflow belongs to
+_run_of_workflow: ContextVar[int | None] = ContextVar("run_of_workflow", default=None)
+
+
+def _is_accessibility(target: Any) -> bool:
+    return isinstance(target, dict) and target.get("type") == "accessibility"
+
+
+def _name_of(model: type[BaseModel], field: str) -> str:
+    return model.model_fields[field].alias or field
+
+
+def _option(model: type[BaseModel], field: str, config: dict[str, Any]) -> Any:
+    """Read one option as its model does, in both spellings.
+
+    The model as a whole would also refuse a config for a field that is not used here,
+    such as the textSource that the web app starts a TYPE with.
+    """
+    value = config.get(_name_of(model, field))
+    if value is None:
+        value = config.get(field)
+    if value is None:
+        return None
+    try:
+        return getattr(model.model_validate({field: value}), field)
+    except ValidationError:
+        return value
+
+
+def _refuse_unsupported(action_type: str, model: type[BaseModel], config: dict[str, Any]) -> None:
+    """Raise if the action asks for what an element of a page does not support."""
+    for field, nothing in _UNSUPPORTED_OPTIONS.get(action_type, {}).items():
+        value = _option(model, field, config)
+        if field == "verify":
+            value = value.get("mode") if isinstance(value, dict) else getattr(value, "mode", value)
+        value = getattr(value, "value", value)
+        if isinstance(value, str):
+            value = value.lower()
+        if value is not None and value != nothing:
+            raise RuntimeError(
+                f"{action_type} on an element of a page does not support {_name_of(model, field)}"
+                + (f" {value}" if isinstance(value, str | int) else "")
+            )
+
+
+def _accessibility_target(config: dict[str, Any]) -> "AccessibilityTarget":
+    """Read the target as the library does, without quoting it when it is refused."""
+    # The search options are not used here, and null stands for a field that is left out
+    given = {
+        field: value
+        for field, value in config["target"].items()
+        if value is not None and field not in ("searchOptions", "search_options")
+    }
+    try:
+        return AccessibilityTarget.model_validate(given)
+    except ValidationError as e:
+        reasons = [
+            ": ".join([*map(str, error["loc"]), error["msg"].removeprefix("Value error, ")])
+            for error in e.errors(include_input=False, include_url=False)
+        ]
+    raise RuntimeError(f"The accessibility target is not valid: {'; '.join(reasons)}")
 
 
 class GUIAutomation:
@@ -130,8 +188,11 @@ class GUIAutomation:
         self.get_image_name = get_image_name_fn
         self.get_action_definition = get_action_definition_fn
         self.is_running = False
-        # A run began, and has not used a browser yet
-        self._is_new_run = False
+        # Counts the runs, and the run that the browser tabs were chosen in
+        self._run = 0
+        self._run_of_tabs = 0
+        # An action must find and use its element before another one changes the tab
+        self._accessibility_turn = asyncio.Lock()
         self._is_paused = False
         self._pause_event = None  # Will be set by executor
         self._last_find_location = None
@@ -207,36 +268,42 @@ class GUIAutomation:
         Raises:
             RuntimeError: If the action failed, saying why
         """
+        run = _run_of_workflow.get()
+        if run is None:
+            run = self._run
+        async with self._accessibility_turn:
+            await self._act_on_element(action_type, config, run)
+
+    def _check_run(self, run: int) -> None:
+        """Raise if the run was stopped and another one has begun."""
+        if run != self._run:
+            raise RuntimeError("The run of this action was stopped")
+
+    async def _act_on_element(self, action_type: str, config: dict[str, Any], run: int) -> None:
+        self._check_run(run)
         service = self._get_accessibility_service()
 
-        target = config["target"]
-        ref = target.get("ref")
-        role = target.get("role")
-        name = target.get("name")
-        name_contains = target.get("nameContains")
+        _refuse_unsupported(
+            action_type, TypeActionConfig if action_type == "TYPE" else ClickActionConfig, config
+        )
+        target = _accessibility_target(config)
+        ref, role = target.ref, target.role
         # Never the first tab as it comes: without an address there must be only one
         tab: dict[str, Any] = {
-            "target": target.get("cdpPageUrl"),
-            "cdp_host": target.get("cdpHost") or "localhost",
-            "cdp_port": target.get("cdpPort") or 9222,
+            "target": target.cdp_page_url,
+            "cdp_host": target.cdp_host or "localhost",
+            "cdp_port": target.cdp_port or 9222,
         }
-        for option, defaults in _UNSUPPORTED_OPTIONS.get(action_type, {}).items():
-            value = config.get(option)
-            if value is not None and value not in defaults:
-                raise RuntimeError(
-                    f"{action_type} on an element of a page does not support {option}"
-                    + (f" {value}" if isinstance(value, str | int) else "")
-                )
         text = config.get("text") or ""
         if action_type == "TYPE" and not text:
             raise RuntimeError("TYPE has no text to type")
 
-        if self._is_new_run:
+        if self._run_of_tabs != run:
             # Not the tabs of the last run: they may be closed or show other pages
-            self._is_new_run = False
+            self._run_of_tabs = run
             await service.disconnect()
 
-        if target.get("captureFirst", True) or not service.has_snapshot_of(**tab):
+        if target.capture_first or not service.has_snapshot_of(**tab):
             self.emit_log(
                 "info",
                 f"Capturing accessibility tree from {tab['cdp_host']}:{tab['cdp_port']}",
@@ -246,27 +313,39 @@ class GUIAutomation:
                 raise RuntimeError(f"Failed to capture accessibility tree: {result.get('error')}")
 
         if not ref:
-            self.emit_log("info", f"Finding element by selector: role={role}, name={name}")
+            self.emit_log("info", f"Finding element by selector: role={role}, name={target.name}")
             found = await service.find_elements(
                 role=role,
-                name=name,
-                name_contains=name_contains,
-                is_interactive=target.get("isInteractive"),
+                name=target.name,
+                name_contains=target.name_contains,
+                is_interactive=target.is_interactive,
             )
             if not found.get("success"):
                 raise RuntimeError(f"Failed to find elements: {found.get('error')}")
             # Only elements with a ref can be acted on
             usable = [element for element in found["elements"] if element.get("ref")]
+            if not role:
+                # As in the library. A page has the name of its title, which is often that
+                # of a button in it; with a role, the order of the page decides
+                usable = [
+                    element
+                    for element in usable
+                    if element["role"] != "document" or element["state"]["is_editable"]
+                ]
+                usable.sort(key=_rank)
             if not usable:
                 raise RuntimeError("No elements found matching selector")
-            ref = (usable[0] if role else min(usable, key=_rank))["ref"]
+            ref = usable[0]["ref"]
             self.emit_log("info", f"Found element: {ref}")
 
+        self._check_run(run)
         if action_type == "CLICK":
             result = await service.click_ref(ref)
         elif action_type == "TYPE":
-            clear_first = bool(config.get("clearFirst") or config.get("clearBefore"))
-            press_enter = bool(config.get("pressEnter"))
+            clear_first = bool(
+                config.get("clearFirst") or _option(TypeActionConfig, "clear_before", config)
+            )
+            press_enter = bool(_option(TypeActionConfig, "press_enter", config))
             result = await service.fill_ref(ref, text, clear_first, press_enter)
         else:
             result = await service.focus_ref(ref)
@@ -292,7 +371,8 @@ class GUIAutomation:
 
         # What is told and recorded of it. A field of a page may take a password
         told_config = config
-        if _is_accessibility_type(action_type, config) and config.get("text"):
+        fields = (config.get(name) for name in ("target", "clickTarget", "click_target"))
+        if action_type == "TYPE" and config.get("text") and any(map(_is_accessibility, fields)):
             told_config = {**config, "text": "***"}
 
         # Get action definition from registry
@@ -445,8 +525,7 @@ class GUIAutomation:
             # Check for accessibility target before normal action delegation
             elif action_type in ("CLICK", "TYPE", "FOCUS"):
                 # Check if action has an accessibility target
-                target = config.get("target", {})
-                if isinstance(target, dict) and target.get("type") == "accessibility":
+                if _is_accessibility(config.get("target")):
                     # Handle via accessibility service
                     self.emit_log("info", f"Handling {action_type} with accessibility target")
                     await self._handle_accessibility_action(action_type, config)
@@ -675,6 +754,9 @@ class GUIAutomation:
 
         success = True
 
+        # A workflow within a workflow belongs to the same run
+        run = _run_of_workflow.get()
+        outer = _run_of_workflow.set(self._run if run is None else run)
         try:
             for _, action in enumerate(actions):
                 if not self.is_running:
@@ -716,6 +798,8 @@ class GUIAutomation:
             self.execution_tree.end_workflow(actual_workflow_id, success=False, error=str(e))
             self.emit_tree_event("workflow_failed", node, {"error": str(e)})
             success = False
+        finally:
+            _run_of_workflow.reset(outer)
 
         return success
 
@@ -856,7 +940,7 @@ class GUIAutomation:
             is_running: True to set running, False to stop
         """
         if is_running and not self.is_running:
-            self._is_new_run = True
+            self._run += 1
         self.is_running = is_running
 
     def set_paused(self, is_paused: bool):
