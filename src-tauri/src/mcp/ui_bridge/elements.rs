@@ -652,7 +652,7 @@ pub async fn ui_bridge_batch_actions_handler(
 ///
 /// Exactly the SDK's built-in verbs, in its order: `BUILT_IN_ACTION_VERBS` in
 /// `@qontinui/ui-bridge` `packages/ui-bridge/src/core/action-verbs.ts`
-/// (0.91.0, ui-bridge `a07bb172`), which the SDK checks with an exact
+/// (0.94.0, ui-bridge `25f5bbf2`), which the SDK checks with an exact
 /// `Set.has` before dispatching anything. This is also the `allowedActions`
 /// list the shape-error hints serve (`types.rs`, `page.rs`), so every name in
 /// it must be one the SDK actually performs —
@@ -692,8 +692,8 @@ pub(crate) const SUPPORTED_ACTION_NAMES: &[&str] = &[
     "submit",
     "reset",
     "autocomplete",
-    // Attach files to a file input or a drop target. Added SDK-side after
-    // 0.88.0; forwarded as-is. A write verb (`recovery_executor::WRITE_ACTIONS`).
+    // Hand the page files as bytes: set on an `<input type="file">`, dropped on
+    // any other element. A write verb (`recovery_executor::WRITE_ACTIONS`).
     "setFiles",
 ];
 
@@ -1050,7 +1050,8 @@ pub(crate) fn as_action_failure(
 
     match result {
         Err((status, Json(mut body))) => {
-            if status == StatusCode::BAD_REQUEST {
+            // 409 is a covered target (`UB-ELEM-BLOCKED`), an action outcome too.
+            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
                 let message = body
                     .error
                     .clone()
@@ -4226,7 +4227,7 @@ pub(crate) const CLICK_BY_SELECTOR_IPC_KEYS: &[&str] = &["selector", "index", "p
 // These handlers used to inject private JS that matched and echoed raw
 // `textContent`. A miss is now an error (400, `ELEMENT_NOT_FOUND`), not HTTP
 // 200 `clicked:false`; `index` on click-by-text is gone (the primitive clicks
-// the first match).
+// the first rendered match).
 // =========================================================================
 
 /// Find elements by visible text content.
@@ -4290,13 +4291,13 @@ async fn ui_bridge_click_by_text_handler_dispatch(
         ));
     }
 
-    // The primitive clicks the first match; a caller-supplied `index` would be
+    // The primitive clicks the first rendered match; a caller-supplied `index` would be
     // silently ignored (a wrong-element click), so refuse it.
     if body.get("index").is_some_and(|v| !v.is_null()) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(api_error(
-                "'index' is not supported on click-by-text (the first match is clicked); use click-by-selector with 'index'",
+                "'index' is not supported on click-by-text (the first rendered match is clicked); use click-by-selector with 'index'",
             )),
         ));
     }
@@ -6520,10 +6521,10 @@ mod is_builtin_action_tests {
 
     /// `BUILT_IN_ACTION_VERBS` in `@qontinui/ui-bridge`
     /// `packages/ui-bridge/src/core/action-verbs.ts` at ui-bridge
-    /// `a07bb172` (0.91.0), in its order — the verbs the SDK accepts, checked
+    /// `25f5bbf2` (0.94.0), in its order — the verbs the SDK accepts, checked
     /// with an exact `Set.has` before any dispatch. A literal, so a change on
     /// either side fails here rather than passing a tautology.
-    const SDK_SUPPORTED_ACTIONS_0_46: &[&str] = &[
+    const SDK_SUPPORTED_ACTIONS: &[&str] = &[
         "click",
         "hoverClick",
         "doubleClick",
@@ -6554,7 +6555,7 @@ mod is_builtin_action_tests {
     fn supported_action_names_are_the_sdk_verbs() {
         // The `allowedActions` hint serves this list, so it must name exactly
         // what the SDK performs: no alias it refuses, no verb it is missing.
-        assert_eq!(SUPPORTED_ACTION_NAMES, SDK_SUPPORTED_ACTIONS_0_46);
+        assert_eq!(SUPPORTED_ACTION_NAMES, SDK_SUPPORTED_ACTIONS);
     }
 
     #[test]
@@ -6565,11 +6566,11 @@ mod is_builtin_action_tests {
                 "{alias} must pass the unknown-verb gate"
             );
             assert!(
-                !SDK_SUPPORTED_ACTIONS_0_46.contains(alias),
+                !SDK_SUPPORTED_ACTIONS.contains(alias),
                 "{alias} is an SDK verb, so it belongs in SUPPORTED_ACTION_NAMES"
             );
             assert!(
-                SDK_SUPPORTED_ACTIONS_0_46.contains(canonical),
+                SDK_SUPPORTED_ACTIONS.contains(canonical),
                 "{alias} must mean an SDK verb, not {canonical}"
             );
         }
@@ -6786,7 +6787,7 @@ mod action_not_supported_tests {
         advertise_custom_actions_in_element_response, advertise_custom_actions_in_payload,
         api_error_detailed, as_action_failure, classify_transport_error, extract_custom_actions,
         extract_supported_actions, fold_custom_actions_into_element, is_action_advertised,
-        recovery_is_genuine, ActionResult, Json, StatusCode, UiBridgeError,
+        recovery_is_genuine, wrap_ipc_result, ActionResult, Json, StatusCode, UiBridgeError,
     };
     use crate::mcp::types::ApiResponse;
     use crate::mcp::ui_bridge::recovery_executor::{RecoveryOutcome, RecoveryVia, RetryOutcome};
@@ -7385,6 +7386,52 @@ mod action_not_supported_tests {
             wire.pointer("/error_detail/context/recovery").is_some(),
             "the recovery audit trail is still surfaced: {text}"
         );
+    }
+
+    /// A click the SDK refused, in the executor's own result shape: the code is
+    /// only in `failureDetails.errorCode`. It keeps its meaning through the
+    /// whole route, with the recovery trail attached, the 409 included.
+    #[test]
+    fn a_refused_element_click_keeps_the_sdks_reason() {
+        for (sent, expected_status, expected_code) in [
+            (
+                "UB-ELEM-DISABLED",
+                StatusCode::BAD_REQUEST,
+                "ELEMENT_NOT_ENABLED",
+            ),
+            (
+                "UB-ELEM-NOT-VISIBLE",
+                StatusCode::BAD_REQUEST,
+                "ELEMENT_NOT_VISIBLE",
+            ),
+            ("UB-ELEM-BLOCKED", StatusCode::CONFLICT, "ACTION_REJECTED"),
+            // Not a refusal: the action ran and failed.
+            ("UB-ACTION-FAILED", StatusCode::BAD_REQUEST, "ACTION_FAILED"),
+        ] {
+            let result = wrap_ipc_result(Ok(serde_json::json!({
+                "success": false,
+                "error": "click was not dispatched",
+                "failureDetails": { "errorCode": sent },
+            })));
+            let (status, Json(body)) = as_action_failure(
+                result,
+                "click",
+                "save-btn",
+                serde_json::json!({ "recovered": false }),
+            )
+            .expect_err("a refusal is never a 200");
+            let wire = serde_json::to_value(&body).unwrap();
+            assert_eq!(status, expected_status, "{sent}");
+            assert_eq!(
+                wire.pointer("/error_detail/code").and_then(|v| v.as_str()),
+                Some(expected_code),
+                "{sent}"
+            );
+            assert!(
+                wire.pointer("/error_detail/context/recovery").is_some(),
+                "{sent}"
+            );
+        }
     }
 
     /// A message the classifier DID recognise keeps its more specific code —

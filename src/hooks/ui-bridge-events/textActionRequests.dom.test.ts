@@ -123,6 +123,23 @@ describe("click_by_text index", () => {
   });
 });
 
+describe("a click the SDK refuses", () => {
+  it("answers why on both doors, clicking nothing", async () => {
+    mount(`<button id="a" disabled>Go now</button>`);
+    const el = document.getElementById("a")!;
+    const onPress = vi.fn();
+    el.addEventListener("pointerdown", onPress);
+    el.addEventListener("click", onPress);
+    for (const r of [
+      await runClickByTextRequest({ text: "go now", tag: "button" }),
+      await runClickBySelectorRequest({ selector: "#a" }),
+    ]) {
+      expect(r).toMatchObject({ success: false, code: "UB-ELEM-DISABLED" });
+    }
+    expect(onPress).not.toHaveBeenCalled();
+  });
+});
+
 describe("click position", () => {
   function box(el: HTMLElement): void {
     el.getBoundingClientRect = () =>
