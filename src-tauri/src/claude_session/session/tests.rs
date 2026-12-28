@@ -633,6 +633,24 @@ fn the_waiter_observes_before_it_changes_anything() {
     assert!(at.is_sorted(), "{steps:?} at {at:?}");
 }
 
+/// A session restarted in place is still in the worktree it was promoted into.
+/// A spawn needs a running app, so this reads the two places that hand it on.
+#[test]
+fn a_restart_in_place_keeps_the_worktree_record() {
+    let src = include_str!("../session.rs");
+    let after = |start: &str| src.split_once(start).expect(start).1;
+    assert!(src.contains(concat!("let worktree_for_waiter = ", "worktree.clone();")));
+    let waiter = after(concat!(
+        "let restart = Arc::new(Structured",
+        "LaneRestart {"
+    ));
+    let captured = waiter.split_once("});").expect("the record").0;
+    assert!(captured.contains("worktree: worktree_for_waiter.clone()"));
+    let respawn = after(concat!("let new_session = match Self::", "spawn_body("));
+    let args = respawn.split_once(") {").expect("its arguments").0;
+    assert!(args.contains("dead.worktree.clone(),"), "{args}");
+}
+
 /// `child_started` flips exactly once, in the `Ok` arm of the CLI
 /// process spawn — never before it (a pre-child refusal would then keep
 /// its tree for no reason) and nowhere else.

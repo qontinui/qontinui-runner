@@ -168,8 +168,13 @@ pub struct OwningSession {
 ///
 /// # Arguments
 /// * `repo_path` — Path to the git repository
-/// * `execution_id` — Unique ID for naming the branch and directory
+/// * `execution_id` — ID for naming the branch and directory (first 8 characters)
 /// * `workflow_name` — For the branch name (sanitized)
+///
+/// Two runs can ask for the same name: workflow run ids share their first 8
+/// characters. The later one gets `-2`, `-3` and so on. Nothing already there is
+/// reused or removed, because it may be in use or hold unsaved work. `/worktrees`
+/// lists the worktrees that are left over.
 pub fn create_worktree(
     repo_path: &Path,
     execution_id: &str,
@@ -200,12 +205,8 @@ pub fn create_worktree(
         .collect();
 
     let short_id = truncate_str(execution_id, 8);
-    let branch_name = format!("worktree/{}-{}", sanitized_name, short_id);
-
     // Create worktree directory
     let worktrees_dir = repo_path.join(".worktrees");
-    let worktree_dir_name = format!("{}-{}", sanitized_name, short_id);
-    let worktree_path = worktrees_dir.join(&worktree_dir_name);
 
     // Ensure .worktrees directory exists
     if let Err(e) = std::fs::create_dir_all(&worktrees_dir) {
@@ -227,23 +228,32 @@ pub fn create_worktree(
         }
     }
 
-    // Remove existing worktree at this path if it exists (stale from a previous run)
-    if worktree_path.exists() {
-        info!("Removing stale worktree at {}", worktree_path.display());
-        let _ = run_git_command(
+    // Take the first free name by creating its branch. Git does that atomically,
+    // so of several runs asking at once each gets a name of its own.
+    let base_name = format!("{}-{}", sanitized_name, short_id);
+    let mut n = 1;
+    let (worktree_path, branch_name) = loop {
+        let name = match n {
+            1 => base_name.clone(),
+            n => format!("{base_name}-{n}"),
+        };
+        n += 1;
+        let worktree_path = worktrees_dir.join(&name);
+        let branch_name = format!("worktree/{name}");
+        if worktree_path.exists() || branch_exists(repo_path, &branch_name)? {
+            continue;
+        }
+        match run_git_command(
             repo_path,
-            &[
-                "worktree",
-                "remove",
-                "--force",
-                &worktree_path.to_string_lossy(),
-            ],
-        );
-        // Also try deleting the branch
-        let _ = run_git_command(repo_path, &["branch", "-D", &branch_name]);
-    }
+            &["branch", "--no-track", &branch_name, &source_commit],
+        ) {
+            Ok(_) => break (worktree_path, branch_name),
+            // Another run took it since the check.
+            Err(_) if branch_exists(repo_path, &branch_name)? => continue,
+            Err(e) => return Err(e),
+        }
+    };
 
-    // Create the worktree with a new branch
     info!(
         "Creating worktree: branch={}, path={}, from={}@{}",
         branch_name,
@@ -252,17 +262,11 @@ pub fn create_worktree(
         truncate_str(&source_commit, 8)
     );
 
-    let output = run_git_command(
-        repo_path,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &branch_name,
-            &worktree_path.to_string_lossy(),
-            "HEAD",
-        ],
-    )?;
+    let path_arg = worktree_path.to_string_lossy();
+    let output = run_git_command(repo_path, &["worktree", "add", &path_arg, &branch_name])
+        .inspect_err(|_| {
+            take_back_failed_worktree(repo_path, &path_arg, &branch_name, &source_commit)
+        })?;
 
     info!("Worktree created successfully: {}", output.trim());
 
@@ -272,6 +276,39 @@ pub fn create_worktree(
         source_commit,
         source_branch,
     })
+}
+
+/// Undo a `git worktree add` that failed, for a branch the caller has just created.
+///
+/// Only a worktree on that branch is removed: another one can be registered at the
+/// same path while its directory is missing. The force is needed for a tree git was
+/// still building (locked) or a hook wrote into, and nobody has been told of the
+/// tree yet. The branch goes only while it is still at `commit`.
+fn take_back_failed_worktree(repo_path: &Path, path: &str, branch_name: &str, commit: &str) {
+    let branch_ref = format!("refs/heads/{branch_name}");
+    let ours = format!("branch {branch_ref}");
+    let undo = run_git_command(repo_path, &["worktree", "list", "--porcelain"])
+        .and_then(|list| match list.lines().any(|line| line == ours) {
+            true => run_git_command(repo_path, &["worktree", "remove", "-f", "-f", path]),
+            false => Ok(String::new()),
+        })
+        .and_then(|_| run_git_command(repo_path, &["update-ref", "-d", &branch_ref, commit]));
+    if let Err(e) = undo {
+        warn!("Could not clean up failed worktree {path}: {e}");
+    }
+}
+
+fn branch_exists(repo_path: &Path, branch_name: &str) -> Result<bool, String> {
+    let branch_ref = format!("refs/heads/{branch_name}");
+    let found = run_git_command(repo_path, &["for-each-ref", &branch_ref])?;
+    Ok(!found.trim().is_empty())
+}
+
+/// A row id for a new [`WorktreeRecord`]. A run or session that is started again
+/// under its old id gets another worktree, and that one needs its own row: replay
+/// and rollback act on the newest row of the run.
+pub fn new_record_id(owner_id: &str) -> String {
+    format!("{owner_id}-{}", uuid::Uuid::new_v4())
 }
 
 /// Remove a git worktree and optionally delete its branch.
@@ -1177,6 +1214,150 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// Creating a worktree under a name that is in use gives a new one and leaves
+    /// the first exactly as it was, whatever it holds.
+    #[test]
+    fn creating_a_worktree_again_leaves_the_first_alone() {
+        let (dir, _, _) = init_repo_with_branch();
+        let repo = dir.path();
+        // Two runs of one workflow: the ids differ only after 8 characters.
+        let first = create_worktree(repo, "unified-workflow-a-1", "My Flow").expect("first");
+        fs::write(first.worktree_path.join("foo.rs"), "// committed\n").unwrap();
+        run(&first.worktree_path, &["commit", "-q", "-am", "work"]);
+        fs::write(first.worktree_path.join("foo.rs"), "// edited\n").unwrap();
+        fs::write(first.worktree_path.join("new.rs"), "// untracked\n").unwrap();
+        let state = |wt: &Path| {
+            run(wt, &["rev-parse", "HEAD"]) + &run(wt, &["status", "--porcelain", "--branch"])
+        };
+        let before = state(&first.worktree_path);
+
+        let second = create_worktree(repo, "unified-workflow-a-2", "My Flow").expect("second");
+        let third = create_worktree(repo, "unified-workflow-a-3", "My Flow").expect("third");
+
+        assert_eq!(state(&first.worktree_path), before);
+        let read = |name: &str| fs::read_to_string(first.worktree_path.join(name)).unwrap();
+        assert_eq!(read("foo.rs"), "// edited\n");
+        assert_eq!(read("new.rs"), "// untracked\n");
+        assert_eq!(second.branch_name, format!("{}-2", first.branch_name));
+        assert_eq!(third.branch_name, format!("{}-3", first.branch_name));
+        for new in [&second, &third] {
+            let head = run(&new.worktree_path, &["rev-parse", "HEAD"]);
+            assert_eq!(head.trim(), new.source_commit);
+        }
+    }
+
+    /// A branch whose directory is gone, or empty, still holds its commits.
+    #[test]
+    fn creating_a_worktree_keeps_a_branch_left_without_its_directory() {
+        for leave_empty_dir in [false, true] {
+            let (dir, _, _) = init_repo_with_branch();
+            let repo = dir.path();
+            let first = create_worktree(repo, "0123456789", "wf").expect("first");
+            run(
+                &first.worktree_path,
+                &["commit", "-q", "--allow-empty", "-m", "work"],
+            );
+            let work = run(repo, &["rev-parse", &first.branch_name]);
+            run(
+                repo,
+                &["worktree", "remove", &first.worktree_path.to_string_lossy()],
+            );
+            if leave_empty_dir {
+                fs::create_dir(&first.worktree_path).unwrap();
+            }
+
+            let second = create_worktree(repo, "0123456789", "wf").expect("second");
+
+            assert_ne!(second.branch_name, first.branch_name);
+            assert_eq!(run(repo, &["rev-parse", &first.branch_name]), work);
+        }
+    }
+
+    /// Runs that ask for one name at the same moment each get their own worktree.
+    #[test]
+    fn worktrees_created_at_the_same_moment_get_different_names() {
+        const RUNS: usize = 6;
+        let (dir, _, _) = init_repo_with_branch();
+        let repo = dir.path();
+        let start = std::sync::Barrier::new(RUNS);
+        let created: std::collections::HashSet<PathBuf> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..RUNS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        create_worktree(repo, "unified-1", "wf").expect("created")
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|run| run.join().unwrap().worktree_path)
+                .collect()
+        });
+        assert_eq!(created.len(), RUNS, "{created:?}");
+        assert!(created.iter().all(|path| path.join("foo.rs").is_file()));
+    }
+
+    fn write_post_checkout_hook(repo: &Path, script: &str) {
+        let hooks = repo.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        run(repo, &["config", "core.hooksPath", ".git/hooks"]);
+        let hook = hooks.join("post-checkout");
+        fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A checkout that fails gives git's error and leaves no branch or directory.
+    #[test]
+    fn a_worktree_that_cannot_be_checked_out_leaves_nothing_behind() {
+        let cases: [(&str, fn(&Path)); 3] = [
+            ("filter", |repo| {
+                fs::create_dir_all(repo.join(".git/info")).unwrap();
+                fs::write(repo.join(".git/info/attributes"), "*.rs filter=broken\n").unwrap();
+                run(repo, &["config", "filter.broken.smudge", "exit 1"]);
+                run(repo, &["config", "filter.broken.required", "true"]);
+            }),
+            ("hook", |repo| write_post_checkout_hook(repo, "exit 1")),
+            ("hook that writes a file", |repo| {
+                write_post_checkout_hook(repo, "echo x > made-by-hook\nexit 1")
+            }),
+        ];
+        for (name, break_checkout) in cases {
+            let (dir, _, _) = init_repo_with_branch();
+            let repo = dir.path();
+            break_checkout(repo);
+            let result = create_worktree(repo, "0123456789", "wf");
+            assert!(result.is_err(), "{name}: {result:?}");
+            assert_eq!(run(repo, &["branch", "--list", "worktree/*"]), "", "{name}");
+            let left = fs::read_dir(repo.join(".worktrees")).unwrap().count();
+            assert_eq!(left, 0, "{name}");
+            let registered = run(repo, &["worktree", "list", "--porcelain"]);
+            assert_eq!(registered.matches("worktree ").count(), 1, "{name}");
+        }
+    }
+
+    /// A worktree whose directory is missing for now keeps its registration, which
+    /// is all that holds the commits of its detached HEAD.
+    #[test]
+    fn a_failed_creation_keeps_another_worktree_registered_at_the_path() {
+        let (dir, _, _) = init_repo_with_branch();
+        let repo = dir.path();
+        let first = create_worktree(repo, "0123456789", "wf").expect("first");
+        run(&first.worktree_path, &["checkout", "-q", "--detach"]);
+        run(repo, &["branch", "-D", &first.branch_name]);
+        let moved = repo.join("moved-away");
+        fs::rename(&first.worktree_path, &moved).unwrap();
+
+        create_worktree(repo, "0123456789", "wf").expect_err("the path is registered");
+
+        fs::rename(&moved, &first.worktree_path).unwrap();
+        run(&first.worktree_path, &["rev-parse", "HEAD"]);
+        assert_eq!(run(repo, &["branch", "--list", "worktree/*"]), "");
     }
 
     /// Build a repo with main + an initial committed `foo.rs`. Then create a
