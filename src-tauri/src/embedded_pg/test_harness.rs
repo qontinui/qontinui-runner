@@ -166,7 +166,8 @@ pub const HARNESS_DIR_ENV: &str = "QONTINUI_TEST_PG_DIR";
 
 /// Runs every harness database on this EXTERNAL server instead of the bundled
 /// cluster: a `postgres://` or `postgresql://` URL whose role may create
-/// databases, on PostgreSQL 13 or newer (`DROP DATABASE … WITH (FORCE)`),
+/// databases, on PostgreSQL 16 or newer (the artifact queries call
+/// `pg_input_is_valid`; `DROP DATABASE … WITH (FORCE)` alone needs 13),
 /// reachable without TLS. The role must also be able to create the extensions
 /// the canonical schema creates for itself — `pgcrypto`, and `vector` where the
 /// server offers it: the harness's template is a copy of `template0`, so an

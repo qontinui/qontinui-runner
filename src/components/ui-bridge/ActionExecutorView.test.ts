@@ -45,6 +45,7 @@ describe("availableActionsFor", () => {
       "sendKeys",
       "scroll",
       "drag",
+      "setFiles",
     ]);
   });
 
@@ -132,13 +133,13 @@ describe("paramsFor", () => {
   });
 });
 
-describe("structured-param verbs (scroll, drag, autocomplete)", () => {
-  it("offers all three where advertised, through the JSON field", () => {
+describe("structured-param verbs (scroll, drag, autocomplete, setFiles)", () => {
+  it("offers them all where advertised, through the JSON field", () => {
     const offered = availableActionsFor({
       type: "input",
       actions: servedActions.autoRegisteredTextInput,
     });
-    for (const id of ["scroll", "drag", "autocomplete"]) {
+    for (const id of ["scroll", "drag", "autocomplete", "setFiles"]) {
       const action = offered.find((a) => a.id === id);
       expect(action?.requiresParams).toBe(true);
       expect(action?.paramType).toBe("json");
@@ -148,7 +149,8 @@ describe("structured-param verbs (scroll, drag, autocomplete)", () => {
   it("never guesses them from the kind", () => {
     for (const type of ["input", "textarea", "button", "select"]) {
       const offered = ids({ type });
-      for (const id of ["scroll", "drag", "autocomplete"]) expect(offered).not.toContain(id);
+      for (const id of ["scroll", "drag", "autocomplete", "setFiles"])
+        expect(offered).not.toContain(id);
     }
   });
 

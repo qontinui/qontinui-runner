@@ -167,6 +167,71 @@ pub(crate) fn record_sdk_result(
     response: &serde_json::Value,
     action: ActionSpec,
 ) {
+    record_sdk_verdict(
+        state,
+        active_app,
+        scope,
+        ipc_fallback,
+        response,
+        action,
+        answered_failure(response),
+    );
+}
+
+/// [`record_sdk_result`] for a WORKFLOW run's answer, whose verdict is
+/// three-valued ([`workflow_run_failed`]). The route has no IPC fallback.
+pub(crate) fn record_sdk_workflow_result(
+    state: &Arc<crate::mcp::types::ApiState>,
+    active_app: Option<(String, Option<String>)>,
+    scope: Option<&str>,
+    response: &serde_json::Value,
+    action: ActionSpec,
+) {
+    record_sdk_verdict(
+        state,
+        active_app,
+        scope,
+        false,
+        response,
+        action,
+        workflow_run_failed(response),
+    );
+}
+
+/// Does the answer's envelope say outright that it failed?
+fn answered_failure(response: &serde_json::Value) -> bool {
+    response.get("success") == Some(&serde_json::Value::Bool(false))
+}
+
+/// Did a workflow run FAIL? An envelope's `success` cannot say: a relayed run
+/// answers `success: false` whenever it did not pass, one whose `outcome` is
+/// `unknown` (nothing it checked was refuted) included, while an app serving
+/// the route itself answers `success: true` for a request it handled, whatever
+/// the run came to. The run's own `outcome` decides, and only `failed` is a
+/// failure. It sits under `data` in an envelope, or at the top level of a bare
+/// run. An answer that states none of the three outcomes (no run came back, or
+/// the SDK predates `outcome`) is read by its envelope.
+pub(crate) fn workflow_run_failed(response: &serde_json::Value) -> bool {
+    let outcome = response
+        .pointer("/data/outcome")
+        .or_else(|| response.get("outcome"))
+        .and_then(serde_json::Value::as_str);
+    match outcome {
+        Some("failed") => true,
+        Some("passed" | "unknown") => false,
+        _ => answered_failure(response),
+    }
+}
+
+fn record_sdk_verdict(
+    state: &Arc<crate::mcp::types::ApiState>,
+    active_app: Option<(String, Option<String>)>,
+    scope: Option<&str>,
+    ipc_fallback: bool,
+    response: &serde_json::Value,
+    action: ActionSpec,
+    failed: bool,
+) {
     let Some((key, app_version)) = sdk_action_target(active_app, scope, ipc_fallback, response)
     else {
         return;
@@ -180,7 +245,7 @@ pub(crate) fn record_sdk_result(
             run_id: None,
             ..Default::default()
         },
-        response.get("success") == Some(&serde_json::Value::Bool(false)),
+        failed,
     );
 }
 
@@ -1782,6 +1847,46 @@ mod tests {
             &json!({"success": false, "error": "click missed"})
         ));
         assert!(!sdk_refusal(&json!({"success": true})));
+    }
+
+    // ---- workflow runs: a three-valued verdict -------------------------------
+
+    #[test]
+    fn a_workflow_run_failed_only_when_its_outcome_says_so() {
+        use crate::mcp::app_dispatch::ws_result_envelope;
+        // The SDK's `runWorkflow` relay answer: the run with `success` (and
+        // `error`) laid over it. Over WebSocket the dispatcher envelopes it.
+        for (answer, failed) in [
+            (json!({"outcome": "passed", "success": true}), false),
+            (
+                json!({"outcome": "failed", "success": false, "error": "workflow outcome failed"}),
+                true,
+            ),
+            (
+                json!({"outcome": "unknown", "success": false, "error": "workflow outcome unknown"}),
+                false,
+            ),
+        ] {
+            assert_eq!(workflow_run_failed(&answer), failed, "bare {answer}");
+            let enveloped = ws_result_envelope(answer.clone());
+            assert_eq!(enveloped["success"], answer["success"]);
+            assert_eq!(workflow_run_failed(&enveloped), failed, "ws {enveloped}");
+        }
+        // An HTTP envelope can report the REQUEST's success beside a failed run.
+        assert!(workflow_run_failed(
+            &json!({"success": true, "data": {"outcome": "failed"}})
+        ));
+    }
+
+    #[test]
+    fn a_workflow_answer_with_no_outcome_is_read_by_its_envelope() {
+        for no_run in [
+            json!({"success": false, "error": "Workflows not available"}),
+            json!({"success": false, "data": {"outcome": "aborted"}}),
+        ] {
+            assert!(workflow_run_failed(&no_run), "{no_run}");
+        }
+        assert!(!workflow_run_failed(&json!({"success": true, "data": {}})));
     }
 
     // ---- diff outcome hint (M5, m4) -----------------------------------------

@@ -23,7 +23,7 @@ use crate::mcp::types::{api_error, ApiResponse, ApiState};
 use crate::spec_api::storage::RUNNER_APP_ID;
 
 use super::helpers::compute_snapshot_diff;
-use super::request::{handle_ui_bridge_response, ui_bridge_request_sync};
+use super::request::{handle_ui_bridge_response, ui_bridge_request_sync, wrap_ipc_result};
 use super::types::{classify_transport_error, UiBridgeError};
 
 // ============================================================================
@@ -887,43 +887,74 @@ pub async fn ui_bridge_get_element_state_handler(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
-    use crate::mcp::element_state_projection::{ipc_args_for, StateProjection, REFUSAL_CODE};
+    use crate::mcp::element_state_projection::{ipc_args_for, StateProjection};
     info!("UI Bridge API: Getting element state for {}", id);
 
     let projection = match StateProjection::from_raw_query(raw.as_deref()) {
         Ok(p) => p,
-        Err(refusal) => {
-            let typed = crate::mcp::refusal_envelope::refusal_for_envelope(
-                REFUSAL_CODE,
-                StatusCode::BAD_REQUEST,
-                Some(&refusal.message),
-                None,
-                None,
-            );
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ApiResponse::<()>::error_with_refusal(
-                    refusal.message,
-                    REFUSAL_CODE,
-                    typed,
-                )),
-            ));
-        }
+        Err(refusal) => return Err(element_state_projection_refusal(refusal.message)),
     };
 
-    match ui_bridge_request_sync(
-        &state,
-        "get_element_state",
-        ipc_args_for(projection.as_ref(), &id),
+    element_state_answer(
+        &id,
+        ui_bridge_request_sync(
+            &state,
+            "get_element_state",
+            ipc_args_for(projection.as_ref(), &id),
+        )
+        .await,
     )
-    .await
-    {
-        Ok(data) => Ok(Json(ApiResponse::success(data))),
-        Err(e) => {
-            error!("UI Bridge API: {}", e);
-            Err((StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(e))))
+}
+
+/// The 400 for a projection the element-state route cannot read, whether the
+/// runner refused it or the page did.
+fn element_state_projection_refusal(message: String) -> (StatusCode, Json<ApiResponse<()>>) {
+    use crate::mcp::element_state_projection::REFUSAL_CODE;
+    let typed = crate::mcp::refusal_envelope::refusal_for_envelope(
+        REFUSAL_CODE,
+        StatusCode::BAD_REQUEST,
+        Some(&message),
+        None,
+        None,
+    );
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiResponse::<()>::error_with_refusal(
+            message,
+            REFUSAL_CODE,
+            typed,
+        )),
+    )
+}
+
+/// The element-state route's answer for the page's reply. A refusal is never a
+/// success: an unknown id is a 404 `ELEMENT_NOT_FOUND`, as on
+/// `GET /control/element/{id}`, and a projection the page refused reads like
+/// one the runner refused.
+fn element_state_answer(
+    id: &str,
+    reply: Result<serde_json::Value, String>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    if let Ok(data) = &reply {
+        if data.get("success").and_then(|v| v.as_bool()) == Some(false) {
+            let error = data.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            let code = data.get("code").and_then(|v| v.as_str());
+            if code == Some(crate::mcp::element_state_projection::REFUSAL_CODE) {
+                return Err(element_state_projection_refusal(error.to_string()));
+            }
+            if error.to_lowercase().contains("not found") {
+                let detail = UiBridgeError::element_not_found_by_id(id);
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(crate::mcp::types::api_error_detailed(
+                        detail.message.clone(),
+                        detail,
+                    )),
+                ));
+            }
         }
     }
+    wrap_ipc_result(reply)
 }
 
 // ============================================================================
@@ -1773,6 +1804,54 @@ pub fn route_entries() -> &'static [(&'static str, &'static str)] {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+mod element_state_answer_tests {
+    use super::element_state_answer;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    fn refused(reply: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let (status, body) =
+            element_state_answer("typo", Ok(reply)).expect_err("a refusal is never a success");
+        (status, serde_json::to_value(&body.0).expect("serialize"))
+    }
+
+    #[test]
+    fn an_unknown_id_is_a_404_not_a_defect() {
+        let (status, body) = refused(json!({
+            "success": false,
+            "error": "Element not found: typo",
+        }));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error_detail"]["code"], json!("ELEMENT_NOT_FOUND"));
+        assert_eq!(body["error_detail"]["context"]["elementId"], json!("typo"));
+    }
+
+    #[test]
+    fn a_projection_the_page_refused_is_a_validation_error() {
+        let (status, body) = refused(json!({
+            "success": false,
+            "error": "element state properties must be names",
+            "code": "UB-VALIDATION-ERROR",
+        }));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], json!("UB-VALIDATION-ERROR"));
+        assert_eq!(
+            body["error"],
+            json!("element state properties must be names")
+        );
+    }
+
+    #[test]
+    fn a_state_is_served_as_the_data() {
+        let state = json!({ "visible": true });
+        let body = element_state_answer("save", Ok(state.clone())).expect("a state");
+        let body = serde_json::to_value(&body.0).expect("serialize");
+        assert_eq!(body["success"], json!(true));
+        assert_eq!(body["data"], state);
+    }
+}
 
 #[cfg(test)]
 mod pong_provenance_tests {
