@@ -255,8 +255,13 @@ pub fn get_dev_logs_dir_string() -> String {
 /// Resolve a working directory path, converting relative paths to absolute.
 ///
 /// If the path is already absolute, returns it unchanged.
-/// If relative, resolves against the workspace root (the parent directory of qontinui-runner).
-/// Falls back to the current working directory if workspace detection fails.
+/// If relative, resolves against `<workspace root>/qontinui-runner`, then the
+/// workspace root. Falls back to the current working directory if neither holds it.
+///
+/// A `..` in a relative path is folded by NAME, before any link is followed, so
+/// `..` is the workspace root and `../qontinui-web` is the entry of that name in
+/// it, also where `<workspace root>/qontinui-runner` is a symlink to a checkout
+/// elsewhere.
 ///
 /// Always returns an absolute path with normalized separators. On Windows,
 /// returning a relative path to `Command::current_dir()` causes OS error 267
@@ -264,18 +269,28 @@ pub fn get_dev_logs_dir_string() -> String {
 /// can't be resolved by CreateProcessW. Mixed path separators (forward and
 /// back slashes) can also cause issues with some Windows process APIs.
 pub fn resolve_working_directory(wd: &str) -> PathBuf {
+    let workspace_root = crate::mcp::shared::get_workspace_paths_internal()
+        .ok()
+        .map(|(root, _, _)| root);
+    resolve_working_directory_in(wd, workspace_root)
+}
+
+/// [`resolve_working_directory`] over an injected workspace root.
+fn resolve_working_directory_in(wd: &str, workspace_root: Option<PathBuf>) -> PathBuf {
     let path = PathBuf::from(wd);
     if path.is_absolute() {
         return normalize_path_separators(path);
     }
 
-    // Get workspace paths: workspace_root is parent of runner_dir
-    let workspace_paths = crate::mcp::shared::get_workspace_paths_internal().ok();
-    let workspace_root = workspace_paths.as_ref().map(|(root, _, _)| root.clone());
-    // runner_dir = workspace_root/qontinui-runner (the runner project directory)
-    let runner_dir = workspace_root
+    // `wd` against `<workspace root>/qontinui-runner` (the runner project
+    // directory), when that exists. Folded before anything resolves a link: the
+    // kernel would follow a symlinked `qontinui-runner` first and take `..` from
+    // wherever its target lives.
+    let from_runner = workspace_root
         .as_ref()
-        .map(|root| root.join("qontinui-runner"));
+        .map(|root| root.join("qontinui-runner"))
+        .filter(|runner| runner.exists())
+        .map(|runner| qontinui_runner_lib::instance_env::lexically_normalized(&runner.join(&path)));
 
     // For the default "." path, prefer workspace root so that cross-repo steps
     // (e.g., `test -d ui-bridge/packages/ui-bridge`) resolve correctly.
@@ -290,17 +305,12 @@ pub fn resolve_working_directory(wd: &str) -> PathBuf {
 
     // Try runner_dir for relative paths like ".." or subdirectories.
     // E.g. ".." from runner_dir goes to workspace_root.
-    if let Some(ref runner) = runner_dir {
-        if runner.exists() {
-            let resolved = runner.join(&path);
-            if resolved.exists() {
-                // Canonicalize to resolve ".." components — embedded ".." in paths
-                // can break npx/cmd.exe module resolution on Windows
-                if let Ok(canonical) = std::fs::canonicalize(&resolved) {
-                    return normalize_path_separators(canonical);
-                }
-                return normalize_path_separators(resolved);
+    if let Some(ref resolved) = from_runner {
+        if resolved.exists() {
+            if let Ok(canonical) = std::fs::canonicalize(resolved) {
+                return normalize_path_separators(canonical);
             }
+            return normalize_path_separators(resolved.clone());
         }
     }
 
@@ -329,18 +339,15 @@ pub fn resolve_working_directory(wd: &str) -> PathBuf {
     // Neither resolved to an existing path, but we MUST return an absolute path.
     // Prefer runner-dir-based path, then workspace-root-based, over a relative path,
     // since relative paths cause OS error 267 on Windows.
-    if let Some(runner) = runner_dir {
-        if runner.exists() {
-            let absolute = runner.join(&path);
-            tracing::warn!(
-                "resolve_working_directory: '{}' not found at '{}' — returning unverified path. \
-                 If targeting a sibling repo, use working_directory: \"..\" to resolve from \
-                 workspace root, or use an absolute path like the repo's full path.",
-                wd,
-                absolute.display()
-            );
-            return normalize_path_separators(absolute);
-        }
+    if let Some(absolute) = from_runner {
+        tracing::warn!(
+            "resolve_working_directory: '{}' not found at '{}' — returning unverified path. \
+             If targeting a sibling repo, use working_directory: \"..\" to resolve from \
+             workspace root, or use an absolute path like the repo's full path.",
+            wd,
+            absolute.display()
+        );
+        return normalize_path_separators(absolute);
     }
 
     if let Some(root) = workspace_root {
@@ -385,7 +392,9 @@ pub enum PathScopePolicy {
     /// Current behavior: permissive fallback chain, warnings only.
     #[default]
     Permissive,
-    /// Must resolve within the workspace root directory.
+    /// Must resolve within the workspace root directory, or within a primary
+    /// checkout the workspace links to under its own name
+    /// ([`crate::claude_session::allocation_containment::within_managed_primary`]).
     WorkspaceScoped,
     /// Must resolve within the specified directory boundary.
     Strict(PathBuf),
@@ -401,17 +410,38 @@ pub fn resolve_working_directory_scoped(
     wd: &str,
     policy: &PathScopePolicy,
 ) -> Result<PathBuf, String> {
-    let resolved = resolve_working_directory(wd);
+    let workspace_root =
+        crate::mcp::shared::get_workspace_paths_internal().map(|(root, _, _)| root);
+    resolve_working_directory_scoped_in(wd, policy, workspace_root)
+}
+
+/// [`resolve_working_directory_scoped`] over an injected workspace root (`Err`
+/// when none resolved).
+fn resolve_working_directory_scoped_in(
+    wd: &str,
+    policy: &PathScopePolicy,
+    workspace_root: Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let resolved = resolve_working_directory_in(wd, workspace_root.as_ref().ok().cloned());
 
     match policy {
         PathScopePolicy::Permissive => Ok(resolved),
 
         PathScopePolicy::WorkspaceScoped => {
-            let workspace_root = crate::mcp::shared::get_workspace_paths_internal()
-                .map(|(root, _, _)| root)
+            let workspace_root = workspace_root
                 .map_err(|e| format!("Cannot determine workspace root for scope check: {}", e))?;
 
-            check_path_containment(&resolved, &workspace_root, wd)
+            check_path_containment(&resolved, &workspace_root, wd).or_else(|outside| {
+                if !crate::claude_session::allocation_containment::within_managed_primary(
+                    &resolved,
+                    &workspace_root,
+                ) {
+                    return Err(outside);
+                }
+                std::fs::canonicalize(&resolved)
+                    .map(normalize_path_separators)
+                    .map_err(|_| outside)
+            })
         }
 
         PathScopePolicy::Strict(boundary) => check_path_containment(&resolved, boundary, wd),
@@ -426,7 +456,9 @@ fn check_path_containment(
     original_wd: &str,
 ) -> Result<PathBuf, String> {
     // Canonicalize both paths for reliable comparison.
-    // If canonicalization fails (path doesn't exist yet), use the raw paths.
+    // If canonicalization fails (path doesn't exist yet), use the raw paths —
+    // `resolved` with its `..` folded by name first, since `<boundary>/../x`
+    // begins with `<boundary>` while it names a directory beside it.
     // Normalize symmetrically across both branches: on Windows, `canonicalize`
     // adds a `\\?\` UNC prefix that `normalize_path_separators` strips. If we
     // only normalize on the success branch, a non-existent `resolved` whose
@@ -435,16 +467,14 @@ fn check_path_containment(
     // and the `starts_with` check at the bottom of this function spuriously
     // fails.
     let canonical_resolved = normalize_path_separators(
-        std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf()),
+        std::fs::canonicalize(resolved)
+            .unwrap_or_else(|_| qontinui_runner_lib::instance_env::lexically_normalized(resolved)),
     );
     let canonical_boundary = normalize_path_separators(
         std::fs::canonicalize(boundary).unwrap_or_else(|_| boundary.to_path_buf()),
     );
 
-    let resolved_str = canonical_resolved.to_string_lossy().to_lowercase();
-    let boundary_str = canonical_boundary.to_string_lossy().to_lowercase();
-
-    if resolved_str.starts_with(&boundary_str) {
+    if is_at_or_beneath(&canonical_resolved, &canonical_boundary) {
         Ok(normalize_path_separators(canonical_resolved))
     } else {
         Err(format!(
@@ -453,6 +483,18 @@ fn check_path_containment(
             canonical_resolved.display(),
             canonical_boundary.display(),
         ))
+    }
+}
+
+/// Is `path` the directory `boundary`, or beneath it? Compared name by name, so
+/// `/x/workspace-evil` is not beneath `/x/workspace`. Case folds only on
+/// Windows, where the filesystem's lookup does.
+fn is_at_or_beneath(path: &Path, boundary: &Path) -> bool {
+    if cfg!(windows) {
+        let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        folded(path).starts_with(folded(boundary))
+    } else {
+        path.starts_with(boundary)
     }
 }
 
@@ -627,6 +669,126 @@ mod tests {
             result.unwrap_err().contains("outside the allowed boundary"),
             "Error should mention boundary violation"
         );
+    }
+
+    /// A name prefix is not containment, for either policy that contains.
+    #[test]
+    fn containment_needs_a_name_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        let evil = tmp.path().join("workspace-evil");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&evil).unwrap();
+        let evil_wd = evil.to_string_lossy();
+
+        assert!(check_path_containment(&ws, &ws, "ws").is_ok());
+        assert!(resolve_working_directory_scoped_in(
+            &evil_wd,
+            &PathScopePolicy::WorkspaceScoped,
+            Ok(ws.clone())
+        )
+        .is_err());
+        assert!(resolve_working_directory_scoped_in(
+            &evil_wd,
+            &PathScopePolicy::Strict(ws.clone()),
+            Ok(ws)
+        )
+        .is_err());
+    }
+
+    /// Off Windows `/x/Work` and `/x/work` are two directories.
+    #[cfg(not(windows))]
+    #[test]
+    fn containment_does_not_fold_case_off_windows() {
+        assert!(!is_at_or_beneath(
+            Path::new("/x/Work/repo"),
+            Path::new("/x/work")
+        ));
+    }
+
+    /// A path that does not exist cannot be canonicalized, so its `..` is folded
+    /// by name before it is compared.
+    #[test]
+    fn a_missing_path_cannot_climb_out_of_the_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let scoped = |wd: &str| {
+            resolve_working_directory_scoped_in(
+                wd,
+                &PathScopePolicy::WorkspaceScoped,
+                Ok(ws.clone()),
+            )
+        };
+
+        let escape = ws.join("x").join("..").join("..").join("other");
+        assert!(scoped(&escape.to_string_lossy()).is_err());
+        let inside = ws.join("x").join("..").join("other");
+        assert!(scoped(&inside.to_string_lossy()).is_ok());
+    }
+
+    /// `strict_cwd` where the workspace's checkouts, `qontinui-runner` among
+    /// them, are symlinks onto a data volume.
+    #[cfg(unix)]
+    mod linked_workspace {
+        use super::super::*;
+        use crate::claude_session::allocation_containment::test_fixtures::LinkedWorkspace;
+        use crate::test_env::isolated_ambient;
+
+        fn scoped(l: &LinkedWorkspace, wd: &str) -> Result<PathBuf, String> {
+            resolve_working_directory_scoped_in(
+                wd,
+                &PathScopePolicy::WorkspaceScoped,
+                Ok(l.ws.clone()),
+            )
+        }
+
+        #[test]
+        fn a_linked_managed_primary_is_within_the_workspace_scope() {
+            let _amb = isolated_ambient();
+            let l = LinkedWorkspace::new();
+            l.managed("qontinui-runner");
+            let (link, web) = l.managed("qontinui-web");
+            assert_eq!(scoped(&l, "qontinui-web"), Ok(web.clone()));
+            assert_eq!(scoped(&l, "../qontinui-web"), Ok(web.clone()));
+            assert_eq!(scoped(&l, &link.to_string_lossy()), Ok(web));
+        }
+
+        #[test]
+        fn dotdot_is_the_workspace_root_when_the_runner_checkout_is_a_link() {
+            let _amb = isolated_ambient();
+            let l = LinkedWorkspace::new();
+            l.managed("qontinui-runner");
+            assert_eq!(scoped(&l, ".."), Ok(l.ws.clone()));
+            assert_eq!(
+                resolve_working_directory_in("../absent", Some(l.ws.clone())),
+                l.ws.join("absent")
+            );
+        }
+
+        #[test]
+        fn an_arbitrary_link_out_of_the_workspace_is_refused() {
+            let _amb = isolated_ambient();
+            let l = LinkedWorkspace::new();
+            l.managed("qontinui-runner");
+            let elsewhere = l.data.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            l.link("elsewhere", &elsewhere);
+            let err = scoped(&l, "elsewhere").unwrap_err();
+            assert!(err.contains("outside the allowed boundary"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_unresolved_workspace_root_refuses_the_workspace_scope() {
+        let dir = std::env::temp_dir();
+        let err = resolve_working_directory_scoped_in(
+            &dir.to_string_lossy(),
+            &PathScopePolicy::WorkspaceScoped,
+            Err("no root".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("Cannot determine workspace root"), "{err}");
     }
 
     #[test]

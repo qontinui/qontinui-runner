@@ -69,6 +69,7 @@ use once_cell::sync::Lazy;
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
+use super::allocation_containment::same_resolved;
 use super::spawn_preconditions::TrustVerdict;
 use super::workspace_trust::{self, TrustOutcome};
 
@@ -1053,28 +1054,6 @@ fn resolved_within(child: &Path, root: &Path) -> bool {
     } else {
         child.starts_with(root)
     }
-}
-
-/// Do two resolved paths name one directory? Compared exactly, as paths, on
-/// every OS: no name is case folded. On Windows `Path` equality folds only
-/// the drive letter, which `canonicalize` reports in one case anyway.
-///
-/// [`path_is_within`]'s second reading asks this of the resolved target of an
-/// entry of the root and an ancestor of the resolved child. Both come from
-/// `std::fs::canonicalize`, which on Windows reports a directory by its final
-/// path, verbatim prefix included. On a local volume each name is spelled as
-/// the file system stores it. On a network path the server and share are
-/// spelled as the route it was opened through named them, so two routes to
-/// one directory can spell it differently (a short host name and its full
-/// one, say); the compare then refuses, which is the side conjunct 1 must
-/// fail on. A fold here, as [`resolved_within`] folds on Windows, would read a
-/// directory beside that target, or beside one of its ancestors, whose name
-/// folds to that directory's name (in a case-sensitive place, or U+212A KELVIN
-/// SIGN against `k`) as that directory, and a tree beneath it as under the
-/// root. Creating one takes write access on the target's side, typically a
-/// data volume.
-fn same_resolved(a: &Path, b: &Path) -> bool {
-    a == b
 }
 
 /// Is `child`, as given, `root` as given, or beneath it? [`path_is_within`]
@@ -2718,48 +2697,6 @@ mod tests {
             Path::new(r"\\?\c:\WS\agent-worktrees\0f1"),
             Path::new(r"C:\ws\agent-worktrees"),
         ));
-    }
-
-    /// `same_resolved`, the compare the second reading of `path_is_within`
-    /// makes between the resolved target of a root's entry and an ancestor of
-    /// the resolved child, is exact on every OS. A case fold there would read
-    /// a directory beside the target, or beside one of its ancestors as every
-    /// pair here does, whose name folds to that directory's name (a
-    /// case-sensitive place on Windows, or U+212A KELVIN SIGN against `k`) as
-    /// that directory, so a tree beneath it would read as under the root. This
-    /// pins the compare, not the reading's use of it: the filesystem tests of
-    /// the reading run off Windows only. Pure paths: none of them need exist.
-    #[test]
-    fn the_entry_reading_compares_resolved_paths_exactly() {
-        for path in [
-            r"\\?\D:\data\worktrees-data\01a0-uuid",
-            "/data/worktrees-data/01a0-uuid",
-        ] {
-            assert!(same_resolved(Path::new(path), Path::new(path)));
-        }
-        for (target, beside) in [
-            (
-                r"\\?\D:\data\worktrees-data\01a0-uuid",
-                r"\\?\D:\data\Worktrees-Data\01a0-uuid",
-            ),
-            (
-                r"\\?\D:\data\worktrees-data\01a0-uuid",
-                "\\\\?\\D:\\data\\wor\u{212A}trees-data\\01a0-uuid",
-            ),
-            (
-                "/data/worktrees-data/01a0-uuid",
-                "/data/wor\u{212A}trees-data/01a0-uuid",
-            ),
-            (
-                "/data/worktrees-data/01a0-uuid",
-                "/data/Worktrees-Data/01a0-uuid",
-            ),
-        ] {
-            assert!(
-                !same_resolved(Path::new(target), Path::new(beside)),
-                "{beside} is not {target}"
-            );
-        }
     }
 
     /// Off Windows a pair compared as given (a side did not resolve) is

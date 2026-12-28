@@ -295,11 +295,16 @@ type CoordBindObserver = Box<dyn Fn(&str, &str, uuid::Uuid) + Send + Sync>;
 /// the machine would permanently mark that directory trusted in every account,
 /// including the operator's own later interactive sessions.
 ///
-/// Two populations are in scope:
+/// Three populations are in scope:
 ///
 /// - the fleet's own checkouts: the workspace root and everything beneath it,
 ///   which is where every managed repo and every allocated agent worktree
 ///   lives;
+/// - a primary checkout the workspace NAMES but holds elsewhere: `<ws>/<repo>`
+///   is a symlink onto a data volume, so the checkout resolves outside the root.
+///   Judged by structure
+///   ([`crate::claude_session::allocation_containment::within_managed_primary`]),
+///   never by following links in general;
 /// - the runner's OWN looping-agent home dirs
 ///   (`qontinui_runner_lib::looping_agent::home_root()`), which the runner
 ///   creates and provisions itself and which sit under the runner data dir,
@@ -310,7 +315,7 @@ type CoordBindObserver = Box<dyn Fn(&str, &str, uuid::Uuid) + Send + Sync>;
 ///
 /// Being in scope only means the trust ARM runs — on the pinned arm that is
 /// the trust gate, so the tenant's autonomy dial still decides whether trust
-/// is minted. Anything outside both keeps the dialog, which is the correct
+/// is minted. Anything outside all three keeps the dialog, which is the correct
 /// default for a directory nobody has vouched for.
 fn workspace_trust_scope(dir: &str) -> Option<&'static str> {
     trust_scope_for(
@@ -320,7 +325,12 @@ fn workspace_trust_scope(dir: &str) -> Option<&'static str> {
     )
 }
 
-/// The pure rule behind [`workspace_trust_scope`], over injected roots.
+/// The scope of a primary checkout the workspace names but holds elsewhere.
+/// The one way into the fence from outside both roots, so
+/// [`establish_spawn_trust`] logs it at `info`.
+const MANAGED_PRIMARY_SCOPE: &str = "managed-primary";
+
+/// The rule behind [`workspace_trust_scope`], over injected roots.
 /// `workspace_root` is `None` when no workspace root resolved — then only the
 /// looping-agent root can bring a directory in scope.
 fn trust_scope_for(
@@ -330,6 +340,14 @@ fn trust_scope_for(
 ) -> Option<&'static str> {
     if workspace_root.is_some_and(|root| is_within(dir, root)) {
         return Some("workspace-root");
+    }
+    if workspace_root.is_some_and(|root| {
+        crate::claude_session::allocation_containment::within_managed_primary(
+            std::path::Path::new(dir),
+            std::path::Path::new(root),
+        )
+    }) {
+        return Some(MANAGED_PRIMARY_SCOPE);
     }
     // A STRICT child only: the root itself holds every agent's home, and a
     // trust grant on it would reach all of them through Claude's
@@ -388,7 +406,8 @@ fn add_dir_trust_scope(dir: &str) -> Option<&'static str> {
 /// a spawn may legitimately be the root, but a sibling directory handed to the
 /// CLI must be a STRICT child — trust on the root would reach every repo beneath
 /// it through the CLI's parent-directory inheritance, the same reason the
-/// looping-agent root is excluded in [`trust_scope_for`].
+/// looping-agent root is excluded in [`trust_scope_for`]. A managed primary
+/// passes here as it does there: it is one repo, not the root.
 fn add_dir_scope_for(
     dir: &str,
     workspace_root: Option<&str>,
@@ -564,7 +583,9 @@ fn add_dir_siblings(command: &[String]) -> Vec<String> {
 /// `scope` ([`workspace_trust_scope`] in production), each sibling through the
 /// stricter `sibling_scope` ([`add_dir_trust_scope`], which also excludes the
 /// workspace root itself and its ancestors); both are injected by tests. In scope,
-/// its trust arm runs and a refusal refuses the spawn; out of scope, the skip is
+/// its trust arm runs and a refusal refuses the spawn — logged at `debug`, except
+/// a [`MANAGED_PRIMARY_SCOPE`] admission, which is logged at `info` because the
+/// directory resolves outside the workspace root. Out of scope, the skip is
 /// logged — at `info` on the pinned arm, where it is an unattended interactive
 /// `claude` that may raise a dialog nobody answers (coord finding `9089767f`),
 /// at `debug` for an operator shell.
@@ -583,7 +604,8 @@ fn establish_spawn_trust(
             account = account.as_deref().unwrap_or("<ambient default>"),
             "terminal: workspace trust NOT pre-accepted — the directory is outside the \
              trust scope (outside the workspace root and the runner's looping-agent homes, \
-             or, for an add-dir sibling, the workspace root itself or an ancestor of it), \
+             and not a primary checkout linked into the workspace under its own name; or, \
+             for an add-dir sibling, the workspace root itself or an ancestor of it), \
              so the trust gate did not run; an interactive `claude` here may raise the \
              workspace-trust dialog"
         ),
@@ -594,15 +616,30 @@ fn establish_spawn_trust(
              trust scope"
         ),
     };
-
-    match scope(working_dir) {
-        Some(scope) => {
+    let in_scope = |dir: &str, role: &'static str, scope: &'static str| {
+        if scope == MANAGED_PRIMARY_SCOPE {
+            info!(
+                dir = %dir,
+                role,
+                scope,
+                trust_arm = ?trust,
+                "terminal: workspace trust in scope through a primary checkout linked into \
+                 the workspace — applying the trust arm"
+            );
+        } else {
             debug!(
-                working_dir = %working_dir,
+                dir = %dir,
+                role,
                 scope,
                 trust_arm = ?trust,
                 "terminal: workspace trust in scope — applying the trust arm"
             );
+        }
+    };
+
+    match scope(working_dir) {
+        Some(scope) => {
+            in_scope(working_dir, "working_dir", scope);
             apply_trust_arm(working_dir, trust, child_pin)?;
         }
         None => out_of_scope(working_dir, "working_dir"),
@@ -614,12 +651,7 @@ fn establish_spawn_trust(
         }
         match sibling_scope(&sibling) {
             Some(scope) => {
-                debug!(
-                    sibling = %sibling,
-                    scope,
-                    trust_arm = ?trust,
-                    "terminal: add-dir sibling in trust scope — applying the trust arm"
-                );
+                in_scope(&sibling, "add_dir_sibling", scope);
                 apply_sibling_trust_arm(&sibling, trust, child_pin)?;
             }
             None => out_of_scope(&sibling, "add_dir_sibling"),
@@ -884,7 +916,7 @@ impl TerminalManager {
         // builder is not a complete chokepoint, but every one of them first
         // creates a terminal here. WHICH arm runs is the caller's statement
         // (`trust`, see [`TrustArm`]); the scope fence confines both arms to
-        // the workspace root and beneath it.
+        // the populations [`workspace_trust_scope`] names.
         //
         // Until the follow-up to `2026-08-20-worktree-spawn-autonomy-and-trust-
         // preconditions` this seam was the one minting site NOT routed through
@@ -3571,6 +3603,111 @@ mod workspace_trust_scope_tests {
             &escape.to_string_lossy(),
             &root.to_string_lossy()
         ));
+    }
+}
+
+/// Plan `2026-12-22-terminal-trust-fence-reads-the-configured-workspace-root`:
+/// a primary checkout linked into the workspace from a data volume is in scope
+/// by structure. The refusals are pinned one by one beside the reading itself,
+/// in `claude_session::allocation_containment`.
+#[cfg(all(test, unix))]
+mod managed_primary_trust_scope_tests {
+    use std::path::Path;
+
+    use super::{
+        add_dir_scope_for, establish_spawn_trust, trust_scope_for, TrustArm, MANAGED_PRIMARY_SCOPE,
+    };
+    use crate::claude_session::allocation_containment::test_fixtures::{
+        linked_worktree, LinkedWorkspace,
+    };
+    use crate::test_env::isolated_ambient;
+
+    #[test]
+    fn a_linked_managed_primary_is_in_scope() {
+        let _amb = isolated_ambient();
+        let l = LinkedWorkspace::new();
+        let (link, checkout) = l.managed("repo");
+        let sub = checkout.join("src");
+        std::fs::create_dir(&sub).unwrap();
+        let wt = linked_worktree(&checkout.join("wt").join("a1"), &checkout);
+        let ws = l.ws.to_string_lossy().to_string();
+        let la_root = l.data.join("looping-agents");
+        let scope = |d: &Path| trust_scope_for(&d.to_string_lossy(), Some(&ws), &la_root);
+
+        for dir in [&link, &checkout, &sub, &wt] {
+            assert_eq!(scope(dir), Some(MANAGED_PRIMARY_SCOPE), "{}", dir.display());
+        }
+        assert_eq!(scope(&l.ws), Some("workspace-root"));
+        assert_eq!(scope(&l.data), None);
+        // With no workspace root there is nothing to name the checkout.
+        assert_eq!(
+            trust_scope_for(&link.to_string_lossy(), None, &la_root),
+            None
+        );
+    }
+
+    #[test]
+    fn the_add_dir_fence_admits_a_managed_primary_but_never_the_root() {
+        let _amb = isolated_ambient();
+        let l = LinkedWorkspace::new();
+        let (link, checkout) = l.managed("repo");
+        let ws = l.ws.to_string_lossy().to_string();
+        let la_root = l.data.join("looping-agents");
+        let scope = |d: &Path| add_dir_scope_for(&d.to_string_lossy(), Some(&ws), &la_root);
+
+        assert_eq!(scope(&link), Some(MANAGED_PRIMARY_SCOPE));
+        assert_eq!(scope(&checkout), Some(MANAGED_PRIMARY_SCOPE));
+        assert_eq!(scope(&l.ws), None);
+        assert_eq!(scope(l.ws.parent().unwrap()), None);
+    }
+
+    /// What this thread logs at `info` and above when `sibling` is admitted
+    /// under `scope`. The arm derives nothing for a sibling, so no account
+    /// config is written.
+    fn info_log_admitting(sibling: &str, scope: &'static str) -> String {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            establish_spawn_trust(
+                "/cwd-out-of-scope",
+                Some(&["claude".to_string(), format!("--add-dir={sibling}")]),
+                &TrustArm::AccountChosenLater,
+                None,
+                |_| None,
+                |_| Some(scope),
+            )
+        })
+        .unwrap();
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn only_a_managed_primary_admission_is_logged_at_info() {
+        const ADMITTED: &str = "workspace trust in scope";
+        let managed = info_log_admitting("/data/repo", MANAGED_PRIMARY_SCOPE);
+        assert!(
+            managed.contains(ADMITTED) && managed.contains(MANAGED_PRIMARY_SCOPE),
+            "{managed}"
+        );
+        let physical = info_log_admitting("/ws/repo", "workspace-root");
+        assert!(!physical.contains(ADMITTED), "{physical}");
     }
 }
 

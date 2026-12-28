@@ -2453,6 +2453,12 @@ mod tests {
              `autoUpdatesChannel` — not runner state",
         ),
         (
+            "claude_session/allocation_containment.rs",
+            1,
+            "refuses the user's home directory (or an ancestor of it) as a managed primary \
+             (a check, not a store)",
+        ),
+        (
             "claude_session/trust_gate.rs",
             1,
             "the ambient Claude config (`~/.claude.json`) a child with no account reads",
