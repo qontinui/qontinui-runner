@@ -75,14 +75,17 @@ type ScopeValue = {
   labels: ReturnType<typeof useZoneLabelsAndTags>;
   setInitialized: (v: boolean) => void;
   tabs: Tab[];
-  createTerminal: () => Promise<string>;
+  createTerminal: (...args: unknown[]) => Promise<string>;
 };
 type Api = {
   zone: ScopeValue["zone"];
   tabs: Tab[];
   setTabs: (update: (tabs: Tab[]) => Tab[]) => void;
-  createTerminal: () => Promise<string>;
+  createTerminal: (...args: unknown[]) => Promise<string>;
 };
+
+/** What each terminal was asked for with. */
+let spawnSources: unknown[] = [];
 
 let reconnectRuns = 0;
 let reconnectIndeterminate = false;
@@ -133,11 +136,13 @@ const Scope = memo(function Scope({
     tabIds,
   );
   const createTerminal = useMemo(
-    () => async () => {
-      const id = `tab${nextTab++}`;
-      setTabs((p) => [...p, { id, isAlive: true }]);
-      return id;
-    },
+    () =>
+      async (...args: unknown[]) => {
+        spawnSources.push(args[3]);
+        const id = `tab${nextTab++}`;
+        setTabs((p) => [...p, { id, isAlive: true }]);
+        return id;
+      },
     [],
   );
   useEffect(() => {
@@ -231,6 +236,7 @@ function mount(): Api {
 beforeEach(() => {
   reconnectRuns = 0;
   reconnectIndeterminate = false;
+  spawnSources = [];
   api.current = null;
   vi.spyOn(console, "warn").mockImplementation(NOOP);
   vi.spyOn(console, "error").mockImplementation(NOOP);
@@ -250,6 +256,22 @@ function saveLayout(origin: "auto" | "operator", page = PAGE, layoutId = "six-pa
     layoutOrigin: origin,
   });
 }
+
+describe("a restored tab", () => {
+  it("is nobody's wish, whatever the person does in the window meanwhile", async () => {
+    Object.defineProperty(navigator, "userActivation", {
+      configurable: true,
+      value: { isActive: true, hasBeenActive: true },
+    });
+    fake.invoke = async (cmd) =>
+      cmd === "terminal_session_list_open"
+        ? { success: true, data: { sessions: [record(5, 0)], deferredByDrain: null } }
+        : { success: true, data: { settled: true, held: [] } };
+    mount();
+    await until("the restored tab", () => spawnSources.length > 0);
+    expect(spawnSources).toEqual([{ label: "session restore", queued: 1, startedByPerson: false }]);
+  });
+});
 
 describe("restore runs and the trim hold", () => {
   it("does not re-run a deferred restore in a loop while the drain lasts", async () => {

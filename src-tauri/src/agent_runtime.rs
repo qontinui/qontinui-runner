@@ -4616,10 +4616,10 @@ impl ContinuationRegistry {
     /// **A finished session holds no anchor.** The dedup exists so one piece
     /// of work is not run by two sessions at once. A session that has marked
     /// itself `finished` (`POST /sessions/{id}/finish`, the `/finish-session`
-    /// door) has said its work is over; its pane can still be open for hours
-    /// — the finished-close wind-down refuses while the pane has tool-shell
-    /// children — and keyed on pane liveness alone it kept refusing the very
-    /// continuation it re-armed for itself (dossier
+    /// door) has said its work is over; its pane can still be open for hours,
+    /// for as long as something it started still runs, and keyed on pane
+    /// liveness alone it kept refusing the very continuation it re-armed for
+    /// itself (dossier
     /// `continuation-anchor-dedup-drops-distinct-work`; the measured case is
     /// gate 3bc561ef's `/stack-prod-apply` re-run, deferred against the idle
     /// pane of the session that registered it).

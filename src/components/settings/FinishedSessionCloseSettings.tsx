@@ -4,20 +4,11 @@ import { DoorClosed } from "lucide-react";
 import type { LogFunction } from "./types";
 
 /**
- * `sessions.finished_session_close` — whether the runner closes a FINISHED
- * terminal session's window by itself (plan
- * `2026-10-03-finished-runner-sessions-close-their-window-without-a-drain`,
- * D3). The wind-down executor's `finished_close` arm graceful-`/exit`s a
- * session that was marked finished, has sat idle past the grace period, and
- * whose every attributable worktree — its directory's repo, its
- * coord-allocated worktrees and its isolated-edit worktrees — is clean and
- * pushed; no drain needed. Because it acts
- * on the user's behalf, its off switch lives here and not only in the
- * environment. The transcript survives the close.
- *
- * `eligibility` is not the close: `terminal/graceful_exit.rs` still refuses any
- * session whose `claude` holds a child process, its MCP servers included, so
- * the `on` text below must not promise a close for such a session.
+ * `sessions.finished_session_close`: whether the runner closes the tab of a
+ * finished session by itself. What may hold a tab open is decided in one place,
+ * `decide` in crates/session-lifecycle/src/closing/; this panel only switches the
+ * closing on and off. The runner acts on the user's behalf, so its off switch is
+ * here and not only in the environment.
  *
  * `QONTINUI_FINISHED_SESSION_CLOSE=0` in the runner's environment is a machine
  * kill switch that wins over this value; the panel shows when it is engaged.
@@ -35,20 +26,18 @@ export const FINISHED_SESSION_CLOSE_OPTIONS: ReadonlyArray<{
   {
     value: "on",
     label: "On",
-    explain:
-      "A finished session idle past the grace period, holding no child process (an MCP server counts), with every attributable worktree clean, pushed and outside a primary checkout, is closed.",
+    explain: "The tab of a finished session closes by itself as soon as nothing holds it any more.",
   },
   {
     value: "shadow",
     label: "Shadow",
     explain:
-      "The runner logs the finished sessions that pass the idleness and custody checks and closes none; one whose only children are MCP servers it started directly at boot is logged, though On would not close it.",
+      "For a trial: finished sessions are judged and listed as with On, and none closes by itself.",
   },
   {
     value: "off",
     label: "Off",
-    explain:
-      "Finished sessions stay open until you close them, or until a drain winds down one holding no child process.",
+    explain: "No finished session closes by itself. They stay open until you close them.",
   },
 ];
 
@@ -138,17 +127,15 @@ export function FinishedSessionCloseSettings({ onLog }: { onLog: LogFunction }) 
         <DoorClosed className="w-4 h-4" />
         Sessions
       </h4>
-      <div className="text-sm font-medium">Close finished sessions after grace</div>
+      <div className="text-sm font-medium">Close the tabs of finished sessions</div>
       <p className="text-xs text-muted-foreground">
-        When a session is marked finished and sits idle past the grace period, the runner checks
-        every worktree it can attribute to the session: the repository its directory is in, the
-        worktrees coord allocated to it, and the worktrees its isolated-edit context created. If all
-        of them are committed and pushed, none is a primary checkout and the session holds no child
-        process, the runner exits it with <code>/exit</code> and closes its window. This setting
-        never closes a session holding any child process (an MCP server counts), with uncommitted,
-        untracked or unpushed work in any of them, or whose state cannot be read. A drain does not
-        check worktrees, but it does refuse a session holding a child process. The transcript is
-        kept.
+        A session that has reported finished keeps its tab only while something holds it: a command,
+        an agent or a monitor that still runs, a wake-up or a repeating job, unsent text or an open
+        dialog, a question that waits for your answer, work that exists only in its own worktree,
+        and for two hours at most the first CI result of its pull request. When nothing does and the
+        tab has been quiet for ten minutes, or for an hour when a person started it or typed in it,
+        the runner types <code>/exit</code> and closes the tab. The session list on the terminal
+        page says what holds each tab that is still open. The conversation, files and branches stay.
       </p>
       {loadError && (
         <p

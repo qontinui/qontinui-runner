@@ -541,12 +541,9 @@ describe("the restart trigger is the SCOPE, not the callback's identity", () => 
   });
 
   it("leaves `limit` out of the scope fingerprint itself", () => {
-    // `sessionStatus` joined the fingerprint with coord's Phase 4 filter (plan
-    // `2026-09-30-close-remote-sessions-from-the-local-runner`); `limit` still
-    // stays out.
     const fingerprint = /return JSON\.stringify\(\[([^\]]*)\]\);/.exec(codeOf(DISCOVERY))?.[1];
     expect(fingerprint?.replace(/\s+/g, " ").trim()).toBe(
-      "scope.deviceId, scope.state, scope.includeClosed, scope.tenantId, scope.sessionStatus ?? null,",
+      "scope.deviceId, scope.state, scope.includeClosed, scope.tenantId",
     );
   });
 });
@@ -761,5 +758,19 @@ describe("the merged view shows every tenant's rows and every tenant's failure",
   it("counts devices, not groups, and names the tenant count of a merged read", () => {
     expect(SOURCE).toContain("devices: devicesShown,");
     expect(SOURCE).toContain("tenants: merged ? servedTenants.length : undefined,");
+  });
+});
+
+describe("“Close all finished” says which part it could not read", () => {
+  it("a part that was not read is told to the dialog, not taken for an empty one", () => {
+    expect(SOURCE).toContain('{ own: own === null, elsewhere: read.kind !== "ok" }');
+    expect(SOURCE).toMatch(/own: own \?\? \[\],\s+notRead,/);
+    expect(SOURCE).toContain('partlyUnread: read.kind === "ok" && read.partlyUnread,');
+    expect(SOURCE).toMatch(/<CloseAllFinishedDialog\s+\{\.\.\.bulk\}/);
+  });
+
+  it("a press that finds nothing to ask about is answered", () => {
+    expect(SOURCE).toContain("setBulkNothing(nothingToClose(notRead));");
+    expect(SOURCE).toMatch(/role="status"\s+data-ui-bridge-id=\{FLEET_NOTHING_TO_CLOSE_ID\}/);
   });
 });

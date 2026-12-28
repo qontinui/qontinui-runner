@@ -432,6 +432,47 @@ pub(crate) const SHIPPED_AGENTS: &[&str] = &[
     "user-advocate.md 0a3ec73c45928e084e0d000acb890d21d2d68b57 0b4e3746d11f512bddb8705d324fa19984781fbf 185ec6745b7001a91d7a52ba145efbf40e18d983",
 ];
 
+/// What this binary and earlier ones wrote as one definition.
+#[derive(Debug, Clone)]
+pub(crate) struct ShippedAgent {
+    /// The file name, with its `.md`.
+    pub name: String,
+    /// The blob this binary writes. `None`: it is retired.
+    pub now: Option<String>,
+    /// Every blob it ever shipped as.
+    pub ever: Vec<String>,
+}
+
+/// Every definition a runner ever wrote into a workdir by itself. With it, a
+/// copy is known for the runner's own on a device without any checkout.
+pub(crate) fn shipped_agents() -> Vec<ShippedAgent> {
+    let bundled = |name: &str| {
+        let mut files = FLEET_AGENTS.files();
+        let file = files.find(|f| f.path().file_name().is_some_and(|n| n == name))?;
+        Some(crate::provenance::git_blob_id(file.contents()))
+    };
+    let lines = SHIPPED_AGENTS.iter().chain(RETIRED_AGENTS);
+    let one = |line: &&str| {
+        let (name, ever) = parse_retired_line(line);
+        ShippedAgent {
+            name: name.to_string(),
+            now: bundled(name),
+            ever: ever.into_iter().map(str::to_string).collect(),
+        }
+    };
+    lines.map(one).collect()
+}
+
+/// The file names and texts this binary writes.
+#[cfg(test)]
+pub(crate) fn bundled_texts() -> Vec<(String, String)> {
+    let texts = FLEET_AGENTS.files().map(|file| {
+        let name = file.path().file_name().unwrap().to_string_lossy();
+        (name.into_owned(), file.contents_utf8().unwrap().to_string())
+    });
+    texts.collect()
+}
+
 /// How long the overlay checkout's history may take to say whether its
 /// definition's path held a blob before the probe is taken as UNANSWERED (and
 /// the file kept). A whole-history `git log --all` over a large repository is
@@ -777,7 +818,7 @@ fn shipped_blob(bytes: &[u8], shipped: &[&str]) -> Result<String, String> {
 }
 
 /// `bytes` with every CRLF pair folded to LF. A lone CR is kept.
-fn fold_crlf(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn fold_crlf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {

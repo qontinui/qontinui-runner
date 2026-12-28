@@ -27,6 +27,7 @@ function item(id: string, tabId: string | null = `tab-${id}`, tabAlive = true): 
     processMayStillRun: false,
     sessionKey: `key-${id}`,
     resumeCmd: `claude --resume ${id}`,
+    lastMessage: null,
   };
 }
 
@@ -104,7 +105,13 @@ describe("closeSessionsGracefully", () => {
       "tab-d": { outcome: "close_outcome_unknown", waited_ms: 1, claude_pids: [], detail: "x" },
     });
     const results = await closeSessionsGracefully(
-      [item("a"), item("b"), item("c"), item("d"), item("e", null)],
+      [
+        { ...item("a"), lastMessage: "Both pull requests have landed." },
+        item("b"),
+        item("c"),
+        item("d"),
+        item("e", null),
+      ],
       fx,
     );
     expect(results.map((r) => [r.sessionId, r.state])).toEqual([
@@ -134,6 +141,8 @@ describe("closeSessionsGracefully", () => {
             title: "Session a",
             closedAt: 1000,
             resumeCmd: "claude --resume a",
+            closedBy: "person",
+            lastMessage: "Both pull requests have landed.",
           },
         ],
       ],
@@ -217,6 +226,8 @@ describe("forceCloseSessions", () => {
             title: "Session k",
             closedAt: 1000,
             resumeCmd: "claude --resume k",
+            closedBy: "person",
+            lastMessage: null,
           },
         ],
       ],

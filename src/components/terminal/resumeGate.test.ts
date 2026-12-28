@@ -308,8 +308,8 @@ describe("runClickResume — the funnel", () => {
   });
 
   it.each<[ResumeGateChoice, ResumeOutcome, unknown]>([
-    ["go-to-pane", "skipped-live", null],
-    ["fork", "resumed", { fork: true, allowLive: true, forkTitle: "fork of maxim · 9b40e22d" }],
+    ["go-to-pane", "went-to-pane", null],
+    ["fork", "forked", { fork: true, allowLive: true, forkTitle: "fork of maxim · 9b40e22d" }],
     ["resume-anyway", "resumed", { fork: false, allowLive: true }],
     ["cancel", "cancelled", null],
   ])("live + %s → %s", async (choice, outcome, mode) => {
@@ -410,7 +410,7 @@ describe("runGatedRetry — the restore-failed Retry", () => {
   it("cancel and go-to-pane leave the tab untyped", async () => {
     for (const [choice, expected] of [
       ["cancel", "cancelled"],
-      ["go-to-pane", "skipped-live"],
+      ["go-to-pane", "went-to-pane"],
     ] as const) {
       const retry = vi.fn(async () => "verified" as const);
       await expect(
@@ -446,7 +446,7 @@ describe("refusals at the pre-type re-read (review W1)", () => {
   it.each<[string, string | null, ResumeOutcome]>([
     ["already-running", null, "skipped-live"],
     ["liveness-unknown", null, "skipped-unknown"],
-    ["in-flight", null, "skipped-live"],
+    ["in-flight", null, "in-flight"],
     ["invalid-session-id", null, "refused"],
     ["needs-account", null, "refused"],
     ["not-created", null, "refused"],
@@ -519,7 +519,7 @@ describe("resumes in flight (review M3)", () => {
     const d = clickDeps([], { readLive: vi.fn(() => live.promise), onInFlight });
     const first = runClickResume(d, target);
     const second = runClickResume(d, target);
-    await expect(second).resolves.toBe("skipped-live");
+    await expect(second).resolves.toBe("in-flight");
     expect(onInFlight).toHaveBeenCalledWith(target);
     // The claim was taken before the FIRST liveness read: only one read.
     expect(d.readLive).toHaveBeenCalledTimes(1);
@@ -534,7 +534,7 @@ describe("resumes in flight (review M3)", () => {
     const outcome = runClickResume(d, target);
     await flush();
     expect(isResumeInFlight(ID)).toBe(true);
-    await expect(runClickResume(clickDeps([]), target)).resolves.toBe("skipped-live");
+    await expect(runClickResume(clickDeps([]), target)).resolves.toBe("in-flight");
     choice.resolve("cancel");
     await expect(outcome).resolves.toBe("cancelled");
     expect(isResumeInFlight(ID), "a cancel opened nothing: no grace").toBe(false);

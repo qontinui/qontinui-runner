@@ -1,8 +1,10 @@
 use super::*;
-use crate::model::{Budgets, ContinueCap, Dial, ItemKind, ItemState, Owner, SemVer, WakeBudget};
+use crate::model::{
+    Budgets, ContinueCap, Dial, GuardId, ItemKind, ItemState, Owner, SemVer, WakeBudget,
+};
 use crate::state::{
     ApiErrorKind, AuthError, ContinueRecord, ContinueSource, DialogKind, ExitInitiator, Hold,
-    Instance, Latch, NextMoveIntervention, Observed, OwnedAxis, PaneWrite, TypedExit,
+    Instance, NextMoveIntervention, Observed, OwnedAxis, PaneWrite, TypedExit,
 };
 use crate::testkit::*;
 
@@ -244,7 +246,6 @@ fn d10_no_budget_schedules_against_the_reset_and_reports_exhaustion() {
         }
     ));
     assert!(dec.caps.iter().any(|c| matches!(c, Cap::AlsoReport(_))));
-    assert!(!dec.action.is_close());
 }
 
 #[test]
@@ -519,7 +520,7 @@ fn d15_an_impeded_item_is_not_owed_and_an_unknown_one_triggers_nothing() {
     // unfinished session gets D16's closeout request, never D15's owed list.
     let dec = d(&s, std::slice::from_ref(&impeded));
     assert_eq!(rule(&dec), RuleId::D16);
-    // Not terminal either: a finished session holding it never closes (T21).
+    // Not terminal either: a finished session holding it never clears (T21).
     let dec = d(&closable(), &[impeded]);
     assert_eq!(rule(&dec), RuleId::D19);
     // An item whose state is Unknown fires nothing: the phase is not Owing.
@@ -727,12 +728,21 @@ fn d19b_a_finished_session_pinned_by_strays_is_told_to_stop_them_and_never_close
 // ---- D20 -------------------------------------------------------------------
 
 #[test]
-fn d20_a_cleared_finished_session_closes_after_the_grace_and_waits_inside_it() {
-    let s = closable();
-    let dec = d(&s, &[done("w")]);
-    assert_eq!(rule(&dec), RuleId::D20);
-    assert!(dec.action.is_close());
-    assert!(dec.guards.iter().all(|g| g.value.is_true()));
+fn d20_a_finished_session_that_owes_nothing_is_left_alone_whatever_the_guard_reads() {
+    let left_alone = |s: &SessionState| {
+        let dec = d(s, &[done("w")]);
+        assert_eq!(rule(&dec), RuleId::D20);
+        assert_eq!(
+            dec.action,
+            Action::Observe {
+                why: ObserveWhy::NothingOwed
+            }
+        );
+        clears(&dec)
+    };
+    assert!(left_alone(&closable()));
+    // Inside its grace window, or while coord's row says something else, the
+    // guard clears nothing, and nobody is told: nothing here waits for it.
     let mut early = closable();
     early.activity = Observed::new(
         Activity::Idle {
@@ -741,38 +751,10 @@ fn d20_a_cleared_finished_session_closes_after_the_grace_and_waits_inside_it() {
         },
         NOW,
     );
-    let dec = d(&early, &[done("w")]);
-    assert!(
-        matches!(dec.action, Action::Observe { why: ObserveWhy::GraceRunning { until } } if until == Timestamp(NOW.0 + 5 * MIN))
-    );
-}
-
-#[test]
-fn d20_a_refused_close_observes_then_reports_after_thirty_minutes() {
-    let mut s = closable();
-    s.coord_finished = Observed::new(Tri::False, NOW);
-    let dec = d(&s, &[done("w")]);
-    assert!(matches!(
-        dec.action,
-        Action::Observe {
-            why: ObserveWhy::Gated(_)
-        }
-    ));
-    s.ledger
-        .unknown_since
-        .insert("close_not_cleared".into(), Timestamp(NOW.0 - 31 * MIN));
-    assert!(matches!(d(&s, &[done("w")]).action, Action::Report { .. }));
-}
-
-#[test]
-fn the_dials_gate_the_close() {
-    let s = closable();
-    let mut di = dials();
-    di.close = Dial::Off;
-    assert!(!decide(&s, &[done("w")], &di, X, NOW).action.is_close());
-    let mut di = dials();
-    di.latch = Latch::Tripped;
-    assert!(!decide(&s, &[done("w")], &di, X, NOW).action.is_close());
+    assert!(!left_alone(&early));
+    let mut unsaid = closable();
+    unsaid.coord_finished = Observed::new(Tri::False, NOW);
+    assert!(!left_alone(&unsaid));
 }
 
 // ---- D21 and budgets -------------------------------------------------------
@@ -1497,7 +1479,7 @@ fn sweep() -> Vec<Decision> {
 }
 
 #[test]
-fn s2_an_unknown_axis_never_closes_withdraws_migrates_or_continues_into_unknown_input() {
+fn s2_an_unknown_axis_never_clears_withdraws_migrates_or_continues_into_unknown_input() {
     for (s, items) in bases() {
         for a in 0..AXES {
             let u = unknownify(&s, a);
@@ -1506,9 +1488,9 @@ fn s2_an_unknown_axis_never_closes_withdraws_migrates_or_continues_into_unknown_
                 // Exited hosting needs no live axis: the unknown axes that the
                 // closed path does not read leave its (resume / report) answer
                 // alone; none of the forbidden actions are reachable from it.
-                assert!(!dec.action.is_close(), "axis {a}: {dec:?}");
+                assert!(!clears(&dec), "axis {a}: {dec:?}");
                 // Every axis: no WithdrawFinish or Migrate. R (8) and the coord
-                // row (9) gate only finish / revival / close decisions, so an
+                // row (9) gate only finish and revival decisions, so an
                 // unfinished session is still served its Continue; every other
                 // axis also withholds the Continue.
                 assert!(
@@ -1526,9 +1508,10 @@ fn s2_an_unknown_axis_never_closes_withdraws_migrates_or_continues_into_unknown_
 #[test]
 fn monotone_in_safety_unknown_conjuncts_only_move_toward_observe_or_report() {
     let (s, items) = (closable(), vec![done("w")]);
-    assert!(d(&s, &items).action.is_close());
+    assert!(clears(&d(&s, &items)));
     for a in 0..AXES {
         let dec = decide(&unknownify(&s, a), &items, &dials(), X, NOW);
+        assert!(!clears(&dec), "axis {a}: {dec:?}");
         assert!(
             matches!(dec.action, Action::Observe { .. } | Action::Report { .. }),
             "axis {a}: {:?}",
@@ -1538,8 +1521,19 @@ fn monotone_in_safety_unknown_conjuncts_only_move_toward_observe_or_report() {
 }
 
 #[test]
-fn s5_capacity_only_moves_a_closes_timing_never_creates_one() {
-    for (s, items) in bases() {
+fn s5_capacity_changes_no_answer_and_clears_only_what_is_short_of_its_grace() {
+    let mut waiting = closable();
+    waiting.activity = Observed::new(
+        Activity::Idle {
+            since_turn_end: NOW,
+            grace_from: Timestamp(NOW.0 - 3 * MIN),
+        },
+        NOW,
+    );
+    let mut cases = bases();
+    cases.push((waiting, vec![done("w")]));
+    let mut cleared_sooner = 0;
+    for (s, items) in cases {
         let base = decide(&s, &items, &dials(), X, NOW);
         for ov in [
             Some(Dur::mins(2)),
@@ -1550,27 +1544,22 @@ fn s5_capacity_only_moves_a_closes_timing_never_creates_one() {
             let mut di = dials();
             di.grace_override = ov;
             let dec = decide(&s, &items, &di, X, NOW);
-            if dec.action.is_close() {
-                assert!(
-                    base.action.is_close()
-                        || matches!(
-                            base.action,
-                            Action::Observe {
-                                why: ObserveWhy::GraceRunning { .. }
-                            }
-                        ),
-                    "capacity created a close: {base:?} -> {dec:?}"
-                );
-            } else {
-                assert_eq!(
-                    std::mem::discriminant(&dec.action),
-                    std::mem::discriminant(&base.action),
-                    "capacity changed a non-close action"
-                );
-                assert_eq!(dec.rule, base.rule);
+            assert_eq!(dec.rule, base.rule, "{ov:?}");
+            assert_eq!(dec.action, base.action, "{ov:?}");
+            if clears(&dec) && !clears(&base) {
+                cleared_sooner += 1;
+                let open: Vec<&GuardId> = base
+                    .guards
+                    .iter()
+                    .filter(|g| !g.value.is_true())
+                    .map(|g| &g.id)
+                    .collect();
+                assert_eq!(open, [&GuardId::G3], "{ov:?}");
             }
         }
     }
+    // Two of the four are shorter than the three minutes it has waited.
+    assert_eq!(cleared_sooner, 2);
     // Capacity never shortens a first-verdict hold.
     let s = closable();
     let mut hold = item(
@@ -1581,7 +1570,7 @@ fn s5_capacity_only_moves_a_closes_timing_never_creates_one() {
     hold.inside_first_verdict_hold = true;
     let mut di = dials();
     di.grace_override = Some(Dur::mins(2));
-    assert!(!decide(&s, &[hold], &di, X, NOW).action.is_close());
+    assert!(!clears(&decide(&s, &[hold], &di, X, NOW)));
 }
 
 #[test]
@@ -1644,7 +1633,7 @@ fn deterministic_and_version_stamped() {
             a.fn_version,
             SemVer {
                 major: 0,
-                minor: 2,
+                minor: 3,
                 patch: 0
             }
         );
@@ -1654,15 +1643,6 @@ fn deterministic_and_version_stamped() {
     let a = d(&s, &[done("w")]);
     let b = d(&s, &[done("w2")]);
     assert_ne!(a.inputs_digest, b.inputs_digest);
-}
-
-#[test]
-fn a_close_only_ever_has_every_guard_true() {
-    for dec in sweep() {
-        if dec.action.is_close() {
-            assert!(dec.guards.iter().all(|g| g.value.is_true()), "{dec:?}");
-        }
-    }
 }
 
 #[test]
@@ -1691,7 +1671,7 @@ fn phases_are_covered_by_some_rule() {
 // ---- A1: W, the coord row and R must be fresh ------------------------------
 
 #[test]
-fn a_stale_w_coord_row_or_r_never_closes() {
+fn a_stale_w_coord_row_or_r_never_clears() {
     let old = Timestamp(NOW.0 - 30 * MIN);
     for (name, f) in [
         (
@@ -1711,7 +1691,7 @@ fn a_stale_w_coord_row_or_r_never_closes() {
         let mut s = closable();
         f(&mut s);
         let dec = d(&s, &[done("w")]);
-        assert!(!dec.action.is_close(), "{name}: {dec:?}");
+        assert!(!clears(&dec), "{name}: {dec:?}");
         assert!(
             dec.guards.iter().any(|g| !g.value.is_true()) || rule(&dec) == RuleId::D0,
             "{name}"
@@ -1760,14 +1740,10 @@ fn a_turn_opening_invalidates_r_and_the_coord_row_until_re_read() {
 // ---- A2: a Close in flight ---------------------------------------------------
 
 #[test]
-fn a_second_tick_during_the_ack_window_emits_no_second_close() {
+fn a_close_in_flight_is_left_alone_through_its_ack_window_then_judged_again() {
     use crate::state::{fold, Event, EventKind};
-    let s = closable();
-    let first = d(&s, &[done("w")]);
-    assert!(first.action.is_close());
-    // The actuator issues it: the fold records it in flight.
     let issued = fold(
-        s,
+        closable(),
         &[Event {
             at: NOW,
             seq: 1,
@@ -1800,11 +1776,11 @@ fn a_second_tick_during_the_ack_window_emits_no_second_close() {
         );
     }
     // Past its timeout the session is Stopped again: `close_unconfirmed` rides
-    // beside the decision ONCE, and a new Close waits out the backoff.
+    // beside the decision ONCE.
     let late = Timestamp(NOW.0 + 6 * MIN);
     let at_late = refresh(&issued, late);
     let dec = decide(&at_late, &[done("w")], &dials(), X, late);
-    assert!(!dec.action.is_close());
+    assert!(clears(&dec), "{dec:?}");
     assert!(dec.caps.iter().any(|c| matches!(c,
         Cap::AlsoReport(d) if d.kind == DetectionKind::CloseUnconfirmed)));
     // Settling the close (or the host exiting) clears the in-flight fact.
@@ -1850,7 +1826,7 @@ fn issued_at(t: Timestamp) -> SessionState {
 }
 
 #[test]
-fn a_wedged_close_recovers_and_may_close_again_after_the_backoff() {
+fn a_wedged_close_is_reported_once_and_the_session_is_judged_again() {
     // No CloseSettled ever arrives.
     let s = issued_at(NOW);
     let ack_end = NOW.0 + 5 * MIN;
@@ -1862,15 +1838,10 @@ fn a_wedged_close_recovers_and_may_close_again_after_the_backoff() {
             why: ObserveWhy::CloseInFlight
         }
     ));
-    // Past the timeout, inside the backoff: reported once, no Close.
+    // Past the timeout: judged like any other session, and reported once.
     let t1 = Timestamp(ack_end + MIN);
     let dec = decide(&refresh(&s, t1), &[done("w")], &dials(), X, t1);
-    assert!(matches!(
-        dec.action,
-        Action::Observe {
-            why: ObserveWhy::Backoff { .. }
-        }
-    ));
+    assert!(clears(&dec), "{dec:?}");
     assert!(dec
         .caps
         .iter()
@@ -1883,10 +1854,6 @@ fn a_wedged_close_recovers_and_may_close_again_after_the_backoff() {
         .insert(format!("close_unconfirmed:{}", NOW.0), t1);
     let dec = decide(&recorded, &[done("w")], &dials(), X, t1);
     assert!(!dec.caps.iter().any(|c| matches!(c, Cap::AlsoReport(_))));
-    // After the backoff the session may close again.
-    let t2 = Timestamp(ack_end + CLOSE_BACKOFF.0 + MIN);
-    let dec = decide(&refresh(&s, t2), &[done("w")], &dials(), X, t2);
-    assert!(dec.action.is_close(), "{dec:?}");
     // The fold's own record of the unconfirmed close works the same way.
     use crate::state::{fold, Event, EventKind};
     let folded = fold(
@@ -1898,22 +1865,8 @@ fn a_wedged_close_recovers_and_may_close_again_after_the_backoff() {
         }],
     );
     assert_eq!(folded.closing, None);
-    assert_eq!(folded.close_backoff_until, Some(t1.plus(CLOSE_BACKOFF)));
     let dec = decide(&refresh(&folded, t1), &[done("w")], &dials(), X, t1);
-    assert!(matches!(
-        dec.action,
-        Action::Observe {
-            why: ObserveWhy::Backoff { .. }
-        }
-    ));
-    let dec = decide(
-        &refresh(&folded, t2.plus(Dur::mins(5))),
-        &[done("w")],
-        &dials(),
-        X,
-        t2.plus(Dur::mins(5)),
-    );
-    assert!(dec.action.is_close());
+    assert!(clears(&dec), "{dec:?}");
 }
 
 #[test]
@@ -2024,11 +1977,11 @@ fn an_unreadable_coord_row_does_not_stop_an_unfinished_session_being_served() {
     let dec = d(&o, &[owed("pr-1")]);
     assert_eq!(rule(&dec), RuleId::D15);
     assert!(dec.action.is_continue());
-    // A FINISHED session with it Unknown never closes nor withdraws (S2).
+    // A FINISHED session with it Unknown never clears nor withdraws (S2).
     let mut f = closable();
     f.coord_finished = unk();
     let dec = d(&f, &[owed("pr-1")]);
-    assert!(!dec.action.is_close() && dec.action != Action::WithdrawFinish);
+    assert!(!clears(&dec) && dec.action != Action::WithdrawFinish);
     // ... and a Migrate waits too.
     let mut l = closable();
     unfinish(&mut l);

@@ -8,8 +8,7 @@
 //!   pane, plus I1's `paste` admission for its cell (read-only).
 //! - `paste send <terminal-id> --text T [--act]` — the registry-gated paste.
 //! - `own-tasks [--claude-pid N]` — a session's live background tasks.
-//! - `exit <terminal-id> [--act]` — the typed exit (architecture §4.3).
-//! - `residue <terminal-id> [--act]` — clear this host's own `/exit` residue.
+//! - `residue <terminal-id> [--act]` — clear the `/exit` a killed host left.
 //! - `revive <session-id> [--act]` — the revival remedy.
 //! - `drafts sweep` — delete rescued drafts past the 14-day retention.
 //! - `lease take|renew|release --prepare-id <id>` — the restart executor's
@@ -36,7 +35,7 @@
 //! reading) or, for `own-tasks`, no live background task; 2 usage error
 //! (clap's own); `own-tasks`: 3 a live task refuses the finish, 4 UNKNOWN;
 //! `paste send`: 3 refused (a gate named), 4 the runner's OS is unprovable or
-//! not this host's, 5 the door failed after admission. `exit`, `residue` and
+//! not this host's, 5 the door failed after admission. `residue` and
 //! `revive` use the same: 3 refused (shadow reports 0), 4 host unprovable, 5 a
 //! step failed after the pane was touched. `lease`: 0 every live session
 //! leased (or released), 3 some session's tenant is unproven (listed, not
@@ -51,8 +50,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-use session_lifecycle_cli::act::doors::{HostDoors, PaneDoors};
-use session_lifecycle_cli::act::exit::{admit_exit, ExitRun};
+use session_lifecycle_cli::act::doors::HostDoors;
 use session_lifecycle_cli::act::journal::Journal;
 use session_lifecycle_cli::act::paste as act_paste;
 use session_lifecycle_cli::act::remedy;
@@ -125,21 +123,13 @@ enum Command {
         #[command(subcommand)]
         command: PasteCommand,
     },
-    /// Close one pane with the typed exit (shadow unless `--act`).
-    Exit {
-        terminal_id: String,
-        #[arg(long)]
-        act: bool,
-        /// Where the journal lives (default `~/.qontinui/lifecycle`).
-        #[arg(long)]
-        lifecycle_dir: Option<std::path::PathBuf>,
-    },
-    /// Clear this host's own `/exit` residue from one pane (shadow unless
-    /// `--act`). Run it before any other action on a relaunched pane.
+    /// Clear the `/exit` a killed host left in one pane's composer (shadow
+    /// unless `--act`). Run it before any other action on a relaunched pane.
     Residue {
         terminal_id: String,
         #[arg(long)]
         act: bool,
+        /// Where the journal lives (default `~/.qontinui/lifecycle`).
         #[arg(long)]
         lifecycle_dir: Option<std::path::PathBuf>,
     },
@@ -384,17 +374,6 @@ fn paste_admission(
     host_os: HostOs,
     c: &session_lifecycle_cli::paste::Check,
 ) -> session_lifecycle_cli::build_id::Admission {
-    admission(runner, host_os, &c.facts, Admit::Paste)
-}
-
-/// I1's admission of `action` for the cell `facts` read, against the running
-/// build.
-fn admission(
-    runner: &Runner,
-    host_os: HostOs,
-    facts: &session_lifecycle_cli::paste::PaneFacts,
-    action: Admit,
-) -> session_lifecycle_cli::build_id::Admission {
     let list = Allowlist::compiled();
     let prov = runner
         .health()
@@ -403,11 +382,11 @@ fn admission(
     let build = build_match(prov.as_ref(), &list);
     let key = CellKey {
         host_os: Some(host_os),
-        cc_version: facts.cc_version.clone(),
-        launch: facts.launch,
-        hosting: facts.hosting,
+        cc_version: c.facts.cc_version.clone(),
+        launch: c.facts.launch,
+        hosting: c.facts.hosting,
     };
-    admitted(&build, &key, action, &list)
+    admitted(&build, &key, Admit::Paste, &list)
 }
 
 /// `--lifecycle-dir`, else `$HOME/.qontinui/lifecycle`. With neither, no path:
@@ -652,86 +631,6 @@ fn paste_now_secs() -> i64 {
 fn open_journal(runner: &Runner, dir: &Option<std::path::PathBuf>) -> Result<Journal, String> {
     let device = device_id(runner)?;
     Journal::at(&lifecycle_dir(dir)?, &device).map_err(|e| e.to_string())
-}
-
-fn facts_of(
-    runner: &Runner,
-    proc: &Proc,
-    terminal_id: &str,
-) -> Result<session_lifecycle_cli::paste::PaneFacts, String> {
-    paste_check(
-        runner,
-        terminal_id,
-        proc,
-        &default_stopcap(&None),
-        home().as_deref(),
-        None,
-    )
-    .map(|c| c.facts)
-}
-
-fn exit_command(
-    runner: &Runner,
-    coord: &CoordArgs,
-    terminal_id: &str,
-    act: bool,
-    dir: &Option<std::path::PathBuf>,
-) -> i32 {
-    let host_os = match same_host(runner) {
-        Ok(os) => os,
-        Err(e) => {
-            print(&json!({"refused": "host", "reason": e}));
-            return 4;
-        }
-    };
-    let proc = Proc::linux();
-    let facts = match facts_of(runner, &proc, terminal_id) {
-        Ok(f) => f,
-        Err(e) => {
-            print(&json!({"error": e}));
-            return 2;
-        }
-    };
-    let i1 = admission(runner, host_os, &facts, Admit::Close);
-    let doors = HostDoors {
-        runner,
-        proc: &proc,
-    };
-    let composer = doors.read_pane(terminal_id).reading;
-    let admitted = match admit_exit(terminal_id, &i1, &composer) {
-        Ok(a) => a,
-        Err(r) => {
-            print(&json!({"closed": false, "refused": r, "i1": i1}));
-            return 3;
-        }
-    };
-    if !act {
-        print(&json!({"closed": false, "shadow": true, "would_close": true, "i1": i1}));
-        return 0;
-    }
-    let journal = match open_journal(runner, dir) {
-        Ok(j) => j,
-        Err(e) => {
-            print(&json!({"closed": false, "refused": {"by": "journal", "reason": e}}));
-            return 3;
-        }
-    };
-    let http = coord_http(coord);
-    let lease = CoordLease::new(http.as_ref(), runner, || coord.stage());
-    let run = ExitRun {
-        doors: &doors,
-        lease: &lease,
-        journal: &journal,
-    };
-    let out = run.typed_exit(admitted, &op_id("exit"));
-    print(
-        &json!({"result": out, "journal": journal.path(), "lease_release_failures": *lease.release_failures.borrow()}),
-    );
-    match out {
-        session_lifecycle_cli::act::exit::Outcome::Closed { .. } => 0,
-        session_lifecycle_cli::act::exit::Outcome::Refused(_) => 3,
-        session_lifecycle_cli::act::exit::Outcome::Failed { .. } => 5,
-    }
 }
 
 fn residue_command(
@@ -1008,17 +907,6 @@ fn main() {
     match &cli.command {
         Command::Paste { command } => std::process::exit(paste_command(&runner, command)),
         Command::OwnTasks { claude_pid } => std::process::exit(own_tasks_command(*claude_pid)),
-        Command::Exit {
-            terminal_id,
-            act,
-            lifecycle_dir,
-        } => std::process::exit(exit_command(
-            &runner,
-            &coord,
-            terminal_id,
-            *act,
-            lifecycle_dir,
-        )),
         Command::Residue {
             terminal_id,
             act,

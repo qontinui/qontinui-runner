@@ -1132,9 +1132,10 @@ pub fn refuse_remote_frame<P: FnOnce() -> AcceptRemoteAttach>(
 /// role), pure over the grant table and a terminal resolver: parse the
 /// `remote` block (REQUIRED — a frame with none is refused
 /// `remote_block_required`, because [`gate_remote_frame`] passes such frames
-/// as the operator-web path), look the grant up (source device
-/// cross-checked), and resolve the grant ROW's session — never the frame's —
-/// to a local terminal through `resolve_terminal`. Binds nothing.
+/// as the operator-web path; an end without one never comes this far), look the
+/// grant up (source device cross-checked), and resolve the grant ROW's session —
+/// never the frame's — to a local terminal through `resolve_terminal`. Binds
+/// nothing.
 ///
 /// `Ok` carries the block, the grant, and the resolver's answer: `None` when no
 /// local terminal hosts that session, which each caller answers in its own
@@ -1336,7 +1337,10 @@ pub enum AdmittedEnd<T> {
 ///   disagreement is refused `attach_terminal_mismatch`;
 /// - a grant already bound to a terminal (an open tab's grant) must be bound
 ///   to the resolved one, or it is refused the same way;
-/// - a frame with no `remote` block is refused `remote_block_required`;
+/// - a frame with no `remote` block is refused `operator_stamp_required`: the
+///   owner's own end carries that stamp and is carried out before this
+///   ([`crate::mcp::owner_end`]). Not `remote_block_required`, which the source's
+///   operator dialog answers with a hard close of the tab;
 /// - it BINDS NOTHING. A grant bound only to end a session and then answered
 ///   `refused` would keep `is_terminal_attached` forwarding that terminal's
 ///   output to a relay with no listener until the grant expired. An open
@@ -1353,6 +1357,16 @@ where
     P: FnOnce() -> AcceptRemoteAttach,
     R: FnOnce(Uuid) -> Option<(String, T)>,
 {
+    if parse_remote_block(data).is_none() {
+        return Err(json!({
+            "type": "error",
+            "code": "operator_stamp_required",
+            "message": "a terminal_end without a grant is taken only from the session's owner, \
+                        as stamped by the web backend",
+            "request_id": data.get("request_id"),
+            "remote": remote_echo(data),
+        }));
+    }
     let (block, grant, resolved) = resolve_remote_grant_session(
         grants,
         preference,
@@ -1619,12 +1633,12 @@ pub fn graceful_end_step(
         )),
         Ok(G::Refused { reason, .. }) => refused(format!("refused: {reason}")),
         // R0a: a live `claude` is in the pane and a relay end carries no close
-        // authority (only the lifecycle Closer will mint one), so the primitive
+        // authority (only the closer and a person's order mint one), so the primitive
         // refused before typing anything. NOT `CloseBareShell`: the pane holds
         // a live session, so the bare-shell close must never follow.
         Ok(G::NoCloseAuthority { claude_pids }) => refused(format!(
-            "no_close_authority: a graceful end needs a close authority, which only the \
-             lifecycle Closer will mint (plan Phase 93); the session was left running (live \
+            "no_close_authority: a graceful end needs a close authority, which this door \
+             does not have; the session was left running (live \
              claude pids {}, nothing typed)",
             pids(claude_pids)
         )),
@@ -7194,19 +7208,19 @@ mod tests {
         assert!(!table.is_terminal_attached("term-B", NOW));
     }
 
+    /// The source's operator dialog answers `remote_block_required` with a hard
+    /// close, so an end never hears that word.
     #[test]
-    fn terminal_end_without_a_remote_block_is_refused() {
+    fn terminal_end_without_a_grant_asks_for_the_owners_stamp() {
         let table = RemoteAttachGrants::new();
         table.insert(grant("j1", None, NOW + 600), NOW);
-        let err = end_admit(
-            &table,
-            &end_frame(None, Some("term-A")),
-            &StdMutex::new(vec![]),
-        )
-        .expect_err("remote_block_required");
+        let asked = StdMutex::new(vec![]);
+        let err =
+            end_admit(&table, &end_frame(None, Some("term-A")), &asked).expect_err("no grant");
         assert_eq!(err["type"], "error");
-        assert_eq!(err["code"], "remote_block_required");
+        assert_eq!(err["code"], "operator_stamp_required");
         assert_eq!(err["request_id"], "end-1");
+        assert!(asked.lock().unwrap().is_empty(), "no terminal was resolved");
     }
 
     #[test]
@@ -8019,6 +8033,7 @@ mod tests {
         let client = Arc::new(RemoteAttachClient::new());
         for (msg_type, code) in [
             ("remote_terminal_error", "remote_block_required"),
+            ("remote_terminal_error", "operator_stamp_required"),
             ("remote_terminal_error", "attach_terminal_mismatch"),
             ("error", "end_already_pending"),
             ("error", "listener_lost"),

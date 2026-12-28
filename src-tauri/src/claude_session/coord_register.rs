@@ -498,6 +498,31 @@ impl AiCoordRegistrar {
         Ok(Some(session_id))
     }
 
+    /// Queue what the closer of finished sessions decided about, or did to, the
+    /// session of `session_id` (plan
+    /// `2026-12-23-finished-sessions-close-themselves`). `event` goes to coord
+    /// word for word. `tenant_id` is whose session it is as far as the caller
+    /// knows: when its tab is gone, this registrar has forgotten it.
+    pub fn record_lifecycle_event(
+        &self,
+        session_id: Uuid,
+        tenant_id: Option<Uuid>,
+        event: serde_json::Value,
+    ) -> std::io::Result<()> {
+        let mut payload = json!({ "event": event });
+        if let Some(tenant_id) = tenant_id {
+            payload["tenant_id"] = json!(tenant_id);
+        }
+        let payload = self.stamp_tenant(session_id, payload);
+        self.inner.outbox.record(
+            self.inner.machine_id,
+            session_id,
+            SessionEventKind::LifecycleEvent,
+            payload,
+        )?;
+        Ok(())
+    }
+
     /// Resolve the coord row of harness id `claude_session_id` ITSELF, across
     /// every runner-hosted plane:
     ///
@@ -640,7 +665,7 @@ impl AiCoordRegistrar {
                 }
                 sync
             }
-            None => self.unfinish_session_on(&rec.claude_session_id, resolved),
+            None => self.unfinish_session_on(&rec.claude_session_id, resolved, "working"),
         }
     }
 
@@ -2075,11 +2100,35 @@ impl AiCoordRegistrar {
     /// same [`FinishSync`] verdict. Best-effort; never disturbs the session.
     pub fn unfinish_session(&self, claude_session_id: &str) -> FinishSync {
         let resolved = self.resolve_coord_session_id(claude_session_id);
-        self.unfinish_session_on(claude_session_id, resolved)
+        self.unfinish_session_on(claude_session_id, resolved, "working")
     }
 
-    /// [`Self::unfinish_session`] against an already-resolved coord row.
-    fn unfinish_session_on(&self, claude_session_id: &str, resolved: Option<Uuid>) -> FinishSync {
+    /// Tell coord that the finish this session reported does not stand, and
+    /// what it is instead: `working`, or `waiting_human` for one that waits for
+    /// an answer from the operator (plan
+    /// `2026-12-23-finished-sessions-close-themselves`, D4). Addresses the row
+    /// exactly as [`Self::forward_finish_change`] does. Called from inside
+    /// `SessionLifecycleStore::take_finish_back`, so it cannot be overtaken by
+    /// a new finish of the same session.
+    pub fn unfinish_session_as(
+        &self,
+        rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+        status: &'static str,
+    ) -> FinishSync {
+        self.repair_onto_live_pane(&rec.claude_session_id);
+        let resolved =
+            self.resolve_record(&rec.claude_session_id, rec.adopted_from.as_deref(), None);
+        self.unfinish_session_on(&rec.claude_session_id, resolved, status)
+    }
+
+    /// [`Self::unfinish_session`] against an already-resolved coord row, as
+    /// `status`.
+    fn unfinish_session_on(
+        &self,
+        claude_session_id: &str,
+        resolved: Option<Uuid>,
+        status: &'static str,
+    ) -> FinishSync {
         let Some(session_id) = resolved else {
             warn!(
                 "ai_coord_register: unfinish for {} stays local-only — no coord session \
@@ -2090,7 +2139,7 @@ impl AiCoordRegistrar {
         };
         let payload = self.stamp_tenant(
             session_id,
-            json!({ "id": session_id, "session_status": "working" }),
+            json!({ "id": session_id, "session_status": status }),
         );
         match self.inner.outbox.record(
             self.inner.machine_id,
@@ -2100,8 +2149,8 @@ impl AiCoordRegistrar {
         ) {
             Ok(_) => {
                 info!(
-                    "ai_coord_register: unfinish (working) queued for {} (coord {}) — not yet delivered",
-                    claude_session_id, session_id
+                    "ai_coord_register: unfinish ({}) queued for {} (coord {}) — not yet delivered",
+                    status, claude_session_id, session_id
                 );
                 FinishSync::Queued {
                     coord_session_id: session_id,

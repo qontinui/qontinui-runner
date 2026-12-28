@@ -44,6 +44,7 @@ import {
   useZoneMetadata,
   TransitionEffectsProvider,
   useTransitionEffects,
+  usePageSessionGetter,
   UIStateProvider,
   useUIStateCx,
 } from "./contexts";
@@ -107,6 +108,9 @@ import { dismissSessionFailure, useSessionFailures } from "./useSessionFailures"
 import { structuredLaunchCwd } from "./providerLaunchModel";
 import { RemoteRestoreBanner } from "./RemoteRestoreBanner";
 import { useZoneActions } from "./useZoneActions";
+import { personActsNow, personBehind, type SpawnSource } from "./spawnSource";
+import { useTerminalInFront } from "./terminalInFront";
+import { useGoToPane } from "./useGoToPane";
 import { writeWhenReady as writeWhenReadyHelper } from "./writeWhenReady";
 import { setTerminalSessions, type TerminalSessionEntry } from "@/lib/terminal-sessions-registry";
 import { UIBridgeComponentScope } from "@qontinui/ui-bridge";
@@ -138,6 +142,11 @@ import { WaitingLockBanner } from "./WaitingLockBanner";
 import { DeconflictAdvisoryBanner } from "./DeconflictAdvisoryBanner";
 import { CoordWarningBanner } from "./CoordWarningBanner";
 import { SessionCountBanner } from "./SessionCountBanner";
+import { closingList } from "./closing/closingStore";
+import { FinishedOpenDialog } from "./closing/FinishedOpenDialog";
+import { otherComputers } from "./closing/otherComputers";
+import { PileLine } from "./closing/PileLine";
+import { useReadWhileSeen } from "./closing/readStore";
 import { loadPerfCaps } from "@/lib/perfCaps";
 import { ProjectFolderChip } from "./ProjectFolderChip";
 import { useApplyZoneProfile } from "./useApplyZoneProfile";
@@ -146,6 +155,9 @@ import { useHotField } from "./useTerminalHotStore";
 import { memberOf } from "./useSessionOrg";
 
 const logger = createLogger("TerminalPage");
+
+/** What this page reads again and again while somebody can see it. */
+const READ_WHILE_SEEN = [closingList, otherComputers];
 
 /**
  * The CLI profile id of Claude Code. The page's account roster
@@ -270,6 +282,9 @@ function TerminalPageInner({
   // Result-card surface — the ResultCardProvider wraps TerminalPageInner
   // (see line ~71). `/metrics` + `/history` slash actions pop a card here.
   const { showCard } = useResultCard();
+
+  useTerminalInFront();
+  useReadWhileSeen(pageRootRef, READ_WHILE_SEEN);
 
   // Per-page / per-terminal window detach actions (pop-out-page UI Bridge action).
   const { popOutPage } = useTerminalWindowActions();
@@ -784,6 +799,7 @@ function TerminalPageInner({
   // the contention toast, matching its visual language.
   const [dismissedBanners, setDismissedBanners] = useState<Set<string>>(new Set());
   const [showDocFinder, setShowDocFinder] = useState(false);
+  const [showFinishedOpen, setShowFinishedOpen] = useState(false);
   // Prompt-library modal (`/prompt`). `promptFocusSlug` preselects one
   // prompt when a dynamic `/<slug>` command with parameters opens it.
   const [showPrompt, setShowPrompt] = useState(false);
@@ -1082,6 +1098,8 @@ function TerminalPageInner({
     [tabs, zoneLayout.assignments, stateTracking.sessionStates],
   );
 
+  const goToPane = useGoToPane();
+  const getPageSession = usePageSessionGetter();
   const transitionEffects = useTransitionEffects();
   const { handleRestartInZone } = transitionEffects;
 
@@ -1406,6 +1424,7 @@ function TerminalPageInner({
   };
 
   const handleQuickLaunch = async (count: number, autoCommand?: string): Promise<string[]> => {
+    const startedByPerson = personActsNow();
     growForLaunch(count);
     const title = autoCommand ? autoCommand.slice(0, 20) : undefined;
     // Plain shells have no `--tenant` grammar (F3 is `/spawn-ai` only), so
@@ -1413,7 +1432,9 @@ function TerminalPageInner({
     const spawnTenant = resolveTenantForSpawn();
     const createdTabIds: string[] = [];
     for (let i = 0; i < count; i++) {
-      const tabId = await createAndAssignTerminal(title, undefined, spawnTenant);
+      const tabId = await createAndAssignTerminal(title, undefined, spawnTenant, {
+        startedByPerson,
+      });
       if (tabId) createdTabIds.push(tabId);
     }
     if (autoCommand && createdTabIds.length > 0) {
@@ -1463,10 +1484,15 @@ function TerminalPageInner({
     /**
      * Session Manager "New session in group": the working dir to spawn in,
      * and a callback with each launched tab's pinned Claude session id (the
-     * key the group files it under).
+     * key the group files it under). `startedByPerson` is for a caller that
+     * has waited for something since it was asked.
      */
-    placement?: { workingDir?: string; onPinned?: (claudeSessionId: string) => void },
+    options?: Pick<SpawnSource, "startedByPerson"> & {
+      workingDir?: string;
+      onPinned?: (claudeSessionId: string) => void;
+    },
   ): Promise<string[]> => {
+    const startedByPerson = personBehind(options);
     growForLaunch(count);
     const spawnTenant = resolveTenantForSpawn(tenantId);
 
@@ -1478,7 +1504,9 @@ function TerminalPageInner({
     const label = launchTabLabel(provider, configDir, descriptor?.displayName);
     const createdTabIds: string[] = [];
     for (let i = 0; i < count; i++) {
-      const tabId = await createAndAssignTerminal(label, placement?.workingDir, spawnTenant);
+      const tabId = await createAndAssignTerminal(label, options?.workingDir, spawnTenant, {
+        startedByPerson,
+      });
       if (tabId) createdTabIds.push(tabId);
     }
     // Tabs that actually received a launch command. A build failure disposes
@@ -1520,7 +1548,7 @@ function TerminalPageInner({
           });
           rememberSessionId(tabId, pinnedSessionId, accountDir);
           recordSessionOpen(tabId, pinnedSessionId, accountDir, "authoritative", provider);
-          placement?.onPinned?.(pinnedSessionId);
+          options?.onPinned?.(pinnedSessionId);
         } else if (descriptor?.readsIdBack) {
           // The CLI mints its own id; the runner's read-back capture records it
           // and stamps the tab. Nothing to guess here.
@@ -1559,9 +1587,9 @@ function TerminalPageInner({
     configDir: string,
     context?: string,
     tenantId?: string,
-    placement?: { workingDir?: string; onPinned?: (claudeSessionId: string) => void },
+    options?: Parameters<typeof launchAiSessions>[5],
   ): Promise<string[]> =>
-    launchAiSessions(count, CLAUDE_PROVIDER, configDir, context, tenantId, placement);
+    launchAiSessions(count, CLAUDE_PROVIDER, configDir, context, tenantId, options);
 
   /**
    * The provider launch menu (`ProviderLaunchMenu`): one session of
@@ -1672,7 +1700,10 @@ function TerminalPageInner({
   // weekly capacity is closest to expiring — among accounts under their
   // projected pace, the one furthest through its 7-day window, since unused
   // capacity does not roll over past the reset (`compareByUsageHeadroom`).
-  const spawnWithPromptText = async (text: string): Promise<void> => {
+  const spawnWithPromptText = async (
+    text: string,
+    options?: Pick<SpawnSource, "startedByPerson">,
+  ): Promise<void> => {
     const configDir = [...spawnAccounts].sort(compareByUsageHeadroom)[0]?.config_dir;
     if (!configDir) {
       workflowGen.setNotification({
@@ -1681,7 +1712,7 @@ function TerminalPageInner({
       });
       return;
     }
-    await handleLaunchAiSession(1, configDir, text);
+    await handleLaunchAiSession(1, configDir, text, undefined, options);
   };
 
   // Prefill (NO trailing \r — the operator reviews before submitting).
@@ -1724,7 +1755,9 @@ function TerminalPageInner({
       const seed = planSeedPrompt(hint);
       if (!seed) return;
       markSeedConsumed(seed.id);
-      void spawnSeedRef.current(seed.prompt);
+      // The click was on another tab, maybe in another window: it cannot be
+      // read here any more.
+      void spawnSeedRef.current(seed.prompt, { startedByPerson: null });
     };
     consume(getActiveProjectHint());
     return subscribeActiveProject(consume);
@@ -1884,6 +1917,10 @@ function TerminalPageInner({
             reads the threshold from the caps store itself, so this page does
             not subscribe to it. */}
           <SessionCountBanner openPaneCount={tabs.length} />
+          <PileLine
+            onShowHere={() => setShowFinishedOpen(true)}
+            onFailed={(message) => workflowGen.setNotification({ message, type: "error" })}
+          />
 
           {uiState.showTimeline && zoneLayout.isMultiZone && (
             <ZoneTimeline
@@ -1945,6 +1982,7 @@ function TerminalPageInner({
                 onViewChange={setSessionPanelView}
                 onLaunchProvider={handleLaunchProvider}
                 onLaunchStructured={(provider) => void handleLaunchStructured(provider)}
+                onShowFinishedOpen={() => setShowFinishedOpen(true)}
               />
             )}
 
@@ -2174,6 +2212,23 @@ function TerminalPageInner({
             click gate when a Resume names a conversation a live process holds,
             or when liveness could not be read. */}
           <ResumeGateHost />
+
+          {showFinishedOpen && (
+            <FinishedOpenDialog
+              pages={pages ?? []}
+              onGoToTab={({ terminalId, page, name }) => {
+                if (goToPane({ terminalId, pageId: page }) === "revealed") return;
+                workflowGen.setNotification({
+                  message:
+                    getPageSession(page) === null
+                      ? `“${name}” is on a page that this window does not show.`
+                      : `“${name}” is not on its page any more: its tab has ended or was moved.`,
+                  type: "error",
+                });
+              }}
+              onDismiss={() => setShowFinishedOpen(false)}
+            />
+          )}
 
           <TerminalOverlays onSortZones={handleSortZones} onExport={handleExportOutput} />
 

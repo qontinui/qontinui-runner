@@ -78,7 +78,7 @@
 //!   * **G-dirty** — a worktree with uncommitted work has an
 //!     [`SkipReason::WorktreeDirty`] verdict for every build dir inside it. This
 //!     takes worktree-reclaim's inviolable G1 authority where it applies, using
-//!     the SAME predicate ([`super::dirty::porcelain_is_dirty`]) so the two
+//!     the SAME predicate ([`super::dirty::verdict_of_porcelain`]) so the two
 //!     engines can never disagree about whether a tree is dirty.
 //!
 //! So the old "can never race those guards" property is **preserved and now
@@ -1651,7 +1651,7 @@ const DIRTY_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRTY_PROBE_POLL: Duration = Duration::from_millis(25);
 
 /// Whether `path` is a git worktree with reclaim-scoped uncommitted work.
-/// Delegates to [`super::dirty::porcelain_is_dirty`] — the same predicate the
+/// Delegates to [`super::dirty::verdict_of_porcelain`] — the same predicate the
 /// census and [`super::reclaim`] use, so the engines can never disagree.
 ///
 /// **Fail-safe direction:** anything short of a clean, successful, in-time run
@@ -1721,10 +1721,10 @@ pub fn worktree_is_dirty(path: &Path) -> DirtyProbe {
                 let Ok(Some(out)) = drain.join() else {
                     return DirtyProbe::Unknown;
                 };
-                return if super::dirty::porcelain_is_dirty(&out) {
-                    DirtyProbe::Dirty
-                } else {
-                    DirtyProbe::Clean
+                return match super::dirty::verdict_of_porcelain(path, &out, deadline) {
+                    super::dirty::DirtyVerdict::Dirty => DirtyProbe::Dirty,
+                    super::dirty::DirtyVerdict::Clean => DirtyProbe::Clean,
+                    super::dirty::DirtyVerdict::Unknown => DirtyProbe::Unknown,
                 };
             }
             Ok(None) => {

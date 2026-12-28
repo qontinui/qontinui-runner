@@ -5,7 +5,6 @@ import {
   fleetErrorCode,
   fleetErrorMessage,
   normalizeFleetCursor,
-  type FleetErrorCode,
 } from "./fleetDiscovery";
 import { stampServedTenant } from "./fleetWalker";
 import type { RemoteSessionEndOutcome, RemoteSessionEndResult } from "./remoteTabs";
@@ -58,6 +57,7 @@ export const FLEET_CLOSE_ALL_FINISHED_CANCEL_ID = "terminal.fleet-close-all-fini
 export const FLEET_CLOSE_ALL_FINISHED_RESULTS_ID = "terminal.fleet-close-all-finished-results";
 /** Shown beside the bulk button when the finished read could not be made. */
 export const FLEET_FINISHED_UNAVAILABLE_ID = "terminal.fleet-finished-unavailable";
+export const FLEET_NOTHING_TO_CLOSE_ID = "terminal.fleet-nothing-to-close";
 /** The note naming rows hidden because THIS UI saw them end. */
 export const FLEET_ENDED_HIDDEN_ID = "terminal.fleet-ended-hidden";
 
@@ -69,19 +69,14 @@ export function fleetCloseAllFinishedResultId(sessionId: string): string {
 // The finished guard
 // ---------------------------------------------------------------------------
 
-/** The value the fleet filter is asked for. */
-export const FINISHED_SESSION_STATUS = "finished";
-
 /**
  * True when a row's WORK-axis status means finished.
  *
- * `done` is the legacy spelling coord still stores on older rows, and its
- * `session_status=finished` filter matches both — so both count here.
+ * `done` is the legacy spelling coord still stores on older rows.
  *
- * This is ALSO the belt-and-braces guard: an older coord ignores
- * `?session_status=` and serves an unfiltered page, and a bulk end must never
- * be offered for a session that is not finished because of it. Null (unset or
- * degraded) is not finished.
+ * A session that took its finish back is still in the list of those that are
+ * left open, and a bulk end must never be offered for it. Null (unset or
+ * degraded) is not finished either.
  */
 export function isFinishedSessionStatus(v: string | null | undefined): boolean {
   const s = v?.trim().toLowerCase();
@@ -325,50 +320,62 @@ export type FinishedFleetRead =
   | {
       kind: "ok";
       sessions: FleetSession[];
+      /** There are more than were read. */
       capped: boolean;
+      /** An organisation could not be read, so there may be more. */
+      partlyUnread: boolean;
       pages: number;
       /** The device coord authenticated this runner as — never null on `ok`. */
       callerDeviceId: string;
     }
+  /** `message` is one for the reader. */
   | { kind: "unavailable"; message: string }
-  | { kind: "error"; message: string; code: FleetErrorCode | null };
+  /** `message` is one for the log. */
+  | { kind: "error"; message: string };
 
-/** One page fetch, as the walk needs it — injected so the walk is testable. */
-export type FinishedPageFetch = (args: {
-  sessionStatus: string;
+/** What is asked for each page: only what is left open, and the summary of the computers. */
+export interface LeftOpenPageArgs {
+  leftOpen: true;
+  computers: true;
   limit: number;
   cursor: string | null;
-}) => Promise<FleetSessionsResponse>;
+}
+
+/** One page fetch, as the walk needs it — injected so the walk is testable. */
+export type FinishedPageFetch = (args: LeftOpenPageArgs) => Promise<FleetSessionsResponse>;
+
+const NOT_KNOWN = "Which finished sessions are still open on other computers is not known:";
+
+/** Shown when the answer has no summary: such a server ignores the whole question. */
+export const SERVER_TOO_OLD_MESSAGE =
+  "The server is too old to tell which finished sessions are still open on other computers. " +
+  "It can after its next update.";
 
 /** Why the bulk read is unavailable when coord did not name this runner's device. */
-export const CALLER_DEVICE_UNKNOWN_MESSAGE =
-  "Close all finished is unavailable: coord did not say which device this runner is, so its " +
-  "own sessions cannot be told apart from remote ones.";
+export const CALLER_DEVICE_UNKNOWN_MESSAGE = `${NOT_KNOWN} the server did not say which computer this one is.`;
 
 /** Why the bulk read is unavailable when coord could not read the device columns. */
-export const CALLER_DEVICE_COLUMNS_UNAVAILABLE_MESSAGE =
-  "Close all finished is unavailable: coord could not read the device identity columns, so " +
-  "this runner's own sessions cannot be told apart from remote ones.";
+export const CALLER_DEVICE_COLUMNS_UNAVAILABLE_MESSAGE = `${NOT_KNOWN} the server could not say which computer each session runs on.`;
 
 /** Why the bulk read is unavailable when pages disagree about the caller device. */
-export const CALLER_DEVICE_CHANGED_MESSAGE =
-  "Close all finished is unavailable: coord named a different caller device part-way through " +
-  "the read.";
+export const CALLER_DEVICE_CHANGED_MESSAGE = `${NOT_KNOWN} the server named two different computers as this one.`;
+
+/** Why the bulk read is unavailable when coord could not read the work status. */
+export const WORK_STATUS_UNREADABLE_MESSAGE = `${NOT_KNOWN} the server cannot tell right now which sessions have finished.`;
 
 /** Enough pages to be the whole set on any real tenant, bounded all the same. */
 export const FINISHED_WALK_MAX_PAGES = 10;
 
 /**
- * Walk `?session_status=finished` to the end (bounded), keeping only rows the
- * guard says are finished.
+ * Walk coord's list of the finished sessions that are left open to the end
+ * (bounded), keeping only rows the guard says are finished.
  *
+ * - A page without `computers` is `unavailable`: that coord predates the filter,
+ *   ignores it and serves every session, so nothing of the page may be used.
  * - A `503 work_axis_columns_absent` / `work_axis_columns_unknown` (coord
  *   could not read, or could not probe, the column) is `unavailable`, never an
- *   empty set: an
- *   empty list would read as "no finished sessions".
- * - A page served with `workAxisColumnsPresent: false` is `unavailable` too —
- *   an older coord that ignored the filter and could not read the column would
- *   otherwise produce a guard-filtered zero with the same false meaning.
+ *   empty set: an empty list would read as "no finished sessions". So is a page
+ *   served with `workAxisColumnsPresent: false`.
  * - A page with no `callerDeviceId` (an operator principal, or a coord that
  *   did not say), with `deviceIdentityColumnsPresent: false`, or whose caller
  *   device disagrees with an earlier page's, is `unavailable`: without a known
@@ -391,17 +398,20 @@ export async function walkFinishedFleetSessions(
   for (;;) {
     let page: FleetSessionsResponse;
     try {
-      page = await fetchPage({ sessionStatus: FINISHED_SESSION_STATUS, limit, cursor });
+      page = await fetchPage({ leftOpen: true, computers: true, limit, cursor });
     } catch (err) {
       const code = fleetErrorCode(err);
       if (code === "work_axis_columns_absent" || code === "work_axis_columns_unknown") {
-        return { kind: "unavailable", message: fleetErrorMessage(code, err) };
+        return { kind: "unavailable", message: WORK_STATUS_UNREADABLE_MESSAGE };
       }
-      return { kind: "error", message: fleetErrorMessage(code, err), code };
+      return { kind: "error", message: fleetErrorMessage(code, err) };
     }
     pages += 1;
+    if (!Array.isArray(page.computers)) {
+      return { kind: "unavailable", message: SERVER_TOO_OLD_MESSAGE };
+    }
     if (page.workAxisColumnsPresent === false) {
-      return { kind: "unavailable", message: fleetErrorMessage("work_axis_columns_absent", null) };
+      return { kind: "unavailable", message: WORK_STATUS_UNREADABLE_MESSAGE };
     }
     if (page.deviceIdentityColumnsPresent === false) {
       return { kind: "unavailable", message: CALLER_DEVICE_COLUMNS_UNAVAILABLE_MESSAGE };
@@ -419,10 +429,24 @@ export async function walkFinishedFleetSessions(
     }
     const next = normalizeFleetCursor(page.nextCursor);
     if (next === null) {
-      return { kind: "ok", sessions: [...byId.values()], capped: false, pages, callerDeviceId };
+      return {
+        kind: "ok",
+        sessions: [...byId.values()],
+        capped: false,
+        partlyUnread: false,
+        pages,
+        callerDeviceId,
+      };
     }
     if (fleetCursorStalled(cursor, next) || pages >= maxPages) {
-      return { kind: "ok", sessions: [...byId.values()], capped: true, pages, callerDeviceId };
+      return {
+        kind: "ok",
+        sessions: [...byId.values()],
+        capped: true,
+        partlyUnread: false,
+        pages,
+        callerDeviceId,
+      };
     }
     cursor = next;
   }
@@ -439,8 +463,8 @@ export async function walkFinishedFleetSessions(
  *
  * - One tenant is exactly the single walk.
  * - Several: every `ok` read contributes its rows. A tenant that could not be
- *   read makes the result `capped` (the count becomes a floor, "N+") rather
- *   than being dropped silently; with NO `ok` read the first failure is
+ *   read makes the result `partlyUnread` (the count becomes a floor, "N+")
+ *   rather than being dropped silently; with NO `ok` read the first failure is
  *   returned as is.
  * - Two `ok` reads naming different caller devices make the whole read
  *   `unavailable`: the caller device is how a local session is told from a
@@ -448,10 +472,7 @@ export async function walkFinishedFleetSessions(
  */
 export async function walkFinishedAcrossTenants(
   tenants: readonly (string | null)[],
-  fetchPage: (
-    tenant: string | null,
-    args: { sessionStatus: string; limit: number; cursor: string | null },
-  ) => Promise<FleetSessionsResponse>,
+  fetchPage: (tenant: string | null, args: LeftOpenPageArgs) => Promise<FleetSessionsResponse>,
   opts: { limit?: number; maxPages?: number } = {},
 ): Promise<FinishedFleetRead> {
   const walkSet = tenants.length > 0 ? tenants : [null];
@@ -474,45 +495,11 @@ export async function walkFinishedAcrossTenants(
   return {
     kind: "ok",
     sessions: [...byId.values()],
-    capped: oks.some((r) => r.capped) || oks.length < reads.length,
+    capped: oks.some((r) => r.capped),
+    partlyUnread: oks.length < reads.length,
     pages: oks.reduce((n, r) => n + r.pages, 0),
     callerDeviceId,
   };
-}
-
-/**
- * The bulk button's label. Only an `ok` read yields a number; a failed or
- * unavailable read says so rather than showing 0.
- */
-export function closeAllFinishedLabel(read: FinishedFleetRead, candidates: number): string {
-  switch (read.kind) {
-    case "loading":
-      return "Close all finished (…)";
-    case "unavailable":
-      return "Close all finished (unavailable)";
-    case "error":
-      return "Close all finished (?)";
-    case "ok":
-      return `Close all finished (${candidates}${read.capped ? "+" : ""})`;
-  }
-}
-
-/** The bulk button's tooltip — WHY it is disabled, or what it will do. */
-export function closeAllFinishedTitle(read: FinishedFleetRead, candidates: number): string {
-  switch (read.kind) {
-    case "loading":
-      return "Reading which remote sessions are finished…";
-    case "unavailable":
-    case "error":
-      return read.message;
-    case "ok":
-      if (candidates === 0) return "No remote session is marked finished.";
-      return (
-        `End ${candidates}${read.capped ? "+" : ""} finished session(s) on other devices, ` +
-        "each through a graceful /exit. Busy or wedged sessions are refused and left running." +
-        (read.capped ? " More finished sessions exist than one read covers." : "")
-      );
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -549,7 +536,7 @@ export function endedHiddenMessage(count: number): string | null {
   if (count <= 0) return null;
   return (
     `${count} session${count === 1 ? "" : "s"} ended from here ${count === 1 ? "is" : "are"} ` +
-    "hidden. coord learns a device's close late, so the fleet list may still show " +
+    "hidden. This list learns of a closed tab late, so it may still show " +
     `${count === 1 ? "it" : "them"} until it catches up.`
   );
 }

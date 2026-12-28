@@ -7,7 +7,6 @@ import {
   IS_VALUES,
   WHERE_VALUES,
   collectTextQueries,
-  evaluateClosable,
   filterSessions,
   findToken,
   hasToken,
@@ -30,17 +29,6 @@ function match(query: string, f: SessionFacts, c: QueryContext = ctx): boolean |
   if (r.matched.length === 1) return true;
   if (r.unknown.length === 1) return "unknown";
   return false;
-}
-
-function pr(over: Partial<PrFact> = {}): PrFact {
-  return {
-    repo: "qontinui/qontinui-runner",
-    number: 1,
-    ci: "green",
-    authorActs: false,
-    reason: null,
-    ...over,
-  };
 }
 
 describe("tokenizeQuery", () => {
@@ -253,68 +241,19 @@ describe("is:", () => {
 });
 
 describe("is:closable", () => {
-  const exited0 = { activity: known("exited" as const), exitCode: 0, finished: known(false) };
-
-  it("the finished marker alone is closable", () => {
-    expect(evaluateClosable(facts({ finished: known(true) })).value).toBe(true);
+  it("is what the runner says, unknown while its list is not read", () => {
+    expect(match("is:closable", facts({ closable: known(true) }))).toBe(true);
+    expect(match("is:closable", facts({ closable: known(false) }))).toBe(false);
+    const unread = facts({ closable: unknownFact("the finished sessions could not be read") });
+    const r = filterSessions("is:closable", [unread], ctx);
+    expect(r.ok && r.unknown.map(({ reason }) => reason)).toEqual([
+      expect.stringContaining("could not be read"),
+    ]);
   });
 
-  it("exited 0 with every PR green, landed or closed is closable", () => {
-    const f = facts({
-      ...exited0,
-      prs: known([pr(), pr({ number: 2, ci: "landed" }), pr({ number: 3, ci: "closed" })]),
-    });
-    expect(match("is:closable", f)).toBe(true);
-  });
-
-  it("exited 0 with no PRs (and a scanned ledger) is closable", () => {
-    expect(match("is:closable", facts({ ...exited0, prs: known([]) }))).toBe(true);
-  });
-
-  it("author_acts is owed work: not closable, even when finished", () => {
-    const owed = known([pr({ authorActs: true })]);
-    expect(match("is:closable", facts({ ...exited0, prs: owed }))).toBe(false);
-    expect(match("is:closable", facts({ finished: known(true), prs: owed }))).toBe(false);
-  });
-
-  it("a PR with no CI source is unknown, never closable", () => {
-    const f = facts({
-      ...exited0,
-      prs: known([pr({ ci: "unknown", reason: "coord unreachable" })]),
-    });
-    const r = filterSessions("is:closable", [f], ctx);
-    expect(r.ok && r.unknown.length).toBe(1);
-    if (r.ok) expect(r.unknown[0].reason).toContain("coord unreachable");
-  });
-
-  it("a red PR is unknown (attribution not established); a pending one is not closable", () => {
-    expect(match("is:closable", facts({ ...exited0, prs: known([pr({ ci: "red" })]) }))).toBe(
-      "unknown",
-    );
-    expect(match("is:closable", facts({ ...exited0, prs: known([pr({ ci: "pending" })]) }))).toBe(
-      false,
-    );
-  });
-
-  it("an unknown PR ledger after a clean exit is unknown", () => {
-    expect(match("is:closable", facts({ ...exited0, prs: unknownFact("ledger down") }))).toBe(
-      "unknown",
-    );
-  });
-
-  it("a live, unfinished session is not closable", () => {
-    expect(match("is:closable", facts())).toBe(false);
-  });
-
-  it("a non-zero exit is not closable; an unknown exit code is unknown", () => {
-    expect(
-      match("is:closable", facts({ ...exited0, activity: known("exited-error"), exitCode: 2 })),
-    ).toBe(false);
-    expect(match("is:closable", facts({ ...exited0, exitCode: null }))).toBe("unknown");
-  });
-
-  it("live with an unknown finished marker is unknown, not 'not closable'", () => {
-    expect(match("is:closable", facts({ finished: unknownFact("no info") }))).toBe("unknown");
+  it("has no opinion of its own: not from the finished marker, not from an exit", () => {
+    const looksDone = facts({ finished: known(true), activity: known("exited"), prs: known([]) });
+    expect(match("is:closable", looksDone)).toBe(false);
   });
 });
 
@@ -384,7 +323,8 @@ describe("organization and identity fields", () => {
   });
 
   it("pr: matches an authored PR number", () => {
-    const f = facts({ prs: known([pr({ number: 42 })]) });
+    const authored = { repo: "qontinui/qontinui-runner", number: 42, ci: "green", reason: null };
+    const f = facts({ prs: known([authored as PrFact]) });
     expect(match("pr:42", f)).toBe(true);
     expect(match("pr:#42", f)).toBe(true);
     expect(match("pr:43", f)).toBe(false);
@@ -499,7 +439,10 @@ describe("text:", () => {
       const f = filterSessions(
         "text:coord",
         [facts()],
-        withText("coord", textSearchResultFrom(resp({ scanned: 0, total: 0, missing: ["sid"] }), true)),
+        withText(
+          "coord",
+          textSearchResultFrom(resp({ scanned: 0, total: 0, missing: ["sid"] }), true),
+        ),
       );
       expect(f.ok && f.unknown.map((u) => u.reason)).toEqual([
         "no transcript found on this runner",

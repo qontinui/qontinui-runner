@@ -14,7 +14,8 @@
 //!   `measured_p3`) reproduce the CL-14 pipeline from its own readings: they are
 //!   the measurement the architecture quotes, re-derived so a drift in the
 //!   distilled rows is caught.
-//! * **The kernel rungs** run `decide()` on a state built from each row:
+//! * **The kernel rungs** run `decide()` on a state built from each row and
+//!   count the sessions its guard clears (what the ladder calls a close):
 //!   `kernel_conditions` with R not gating (conditions 1-3, the "29" rung read
 //!   by the kernel's own custody rules), and `kernel` with §2.1's R (peer,
 //!   own-child and scheduled turns counted; only compaction summaries and
@@ -34,13 +35,13 @@ use crate::evaluate::{custody_axis, revived, RecordKind, Scope, TranscriptRecord
 use crate::state::{
     Activity, CustodyAxis, Declared, FinishKind, Observed, SessionState, Timestamp, Tri, Unk,
 };
-use crate::testkit::{closable, dials, NOW, X};
+use crate::testkit::{clears, closable, dials, NOW, X};
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LadderSpec {
     pub expect: LadderExpect,
-    /// The ids `kernel` closes, in fixture order: a count alone would let two
+    /// The ids `kernel` clears, in fixture order: a count alone would let two
     /// compensating errors pass.
     pub kernel_closes: Vec<String>,
     /// How many of `kernel_closes` rest on a CL-14 R reading that excluded
@@ -179,10 +180,14 @@ fn state(s: &LadderSession, r_gates: bool) -> SessionState {
     st
 }
 
-fn kernel_closes(s: &LadderSession, r_gates: bool) -> bool {
-    crate::decide::decide(&state(s, r_gates), &[], &dials(), X, NOW)
-        .action
-        .is_close()
+fn kernel_clears(s: &LadderSession, r_gates: bool) -> bool {
+    clears(&crate::decide::decide(
+        &state(s, r_gates),
+        &[],
+        &dials(),
+        X,
+        NOW,
+    ))
 }
 
 /// One rung's count and the ids that pass it.
@@ -199,7 +204,7 @@ pub(super) fn rungs(spec: &LadderSpec) -> Rungs {
     let idle = |s: &LadderSession| s.record == "idle" && !s.work_child;
     let kernel_ids: Vec<String> = ss
         .iter()
-        .filter(|s| kernel_closes(s, true))
+        .filter(|s| kernel_clears(s, true))
         .map(|s| s.id.clone())
         .collect();
     let r_ids: Vec<String> = ss
@@ -231,7 +236,7 @@ pub(super) fn rungs(spec: &LadderSpec) -> Rungs {
             measured_p3: count(&|s| {
                 idle(s) && matches!(s.physical.as_str(), "clean" | "dirty_patch_equivalent")
             }),
-            kernel_conditions: count(&|s| kernel_closes(s, false)),
+            kernel_conditions: count(&|s| kernel_clears(s, false)),
             kernel: kernel_ids.len(),
         },
         kernel_ids,
@@ -333,21 +338,16 @@ fn print_cl14_ladder() {
         }
     }
     for s in &spec.sessions {
-        let st = state(s, true);
-        let d = crate::decide::decide(&st, &[], &dials(), X, NOW);
-        let g = crate::guard::evaluate(&st, &[], &dials(), X, NOW);
-        let st0 = state(s, false);
-        let g0 = crate::guard::evaluate(&st0, &[], &dials(), X, NOW);
-        println!(
-            "{} {:?} first_not_true={:?} | r_off: {:?}",
-            s.id,
-            d.rule,
-            g.first_not_true().map(|g| (&g.id, &g.note, &g.value)),
-            g0.guards
-                .iter()
+        let open = |r_gates: bool| {
+            let d = crate::decide::decide(&state(s, r_gates), &[], &dials(), X, NOW);
+            let open: Vec<_> = d
+                .guards
+                .into_iter()
                 .filter(|g| !g.value.is_true())
-                .map(|g| (&g.id, &g.value))
-                .collect::<Vec<_>>()
-        );
+                .map(|g| (g.id, g.note, g.value))
+                .collect();
+            (d.rule, open)
+        };
+        println!("{} {:?} | r_off: {:?}", s.id, open(true), open(false));
     }
 }

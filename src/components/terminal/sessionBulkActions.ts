@@ -285,6 +285,9 @@ export interface ResumeEffects {
 /** Why the click gate did not resume an item; `null` = it resumed. */
 const RESUME_NOT_DONE: Record<ResumeOutcome, string | null> = {
   resumed: null,
+  forked: "a copy of it was opened instead",
+  "went-to-pane": "it is still running, and its tab was shown instead",
+  "in-flight": "it is being resumed already",
   "skipped-live": "it is still running — a resume would fork it",
   "skipped-unknown": "whether it is still running is unknown — a resume could fork it",
   cancelled: "cancelled",
@@ -310,7 +313,7 @@ export async function bulkResumeItems(
     if (spawned) await effects.sleep(effects.gapMs ?? 500);
     try {
       const outcome = await effects.resume(item);
-      spawned = outcome === "resumed" || outcome === "failed";
+      spawned = outcome === "resumed" || outcome === "forked" || outcome === "failed";
       const notDone = outcome === null ? "there was nothing to resume" : RESUME_NOT_DONE[outcome];
       out.push(
         notDone
