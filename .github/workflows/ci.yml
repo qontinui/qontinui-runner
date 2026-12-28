@@ -330,7 +330,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RUNNER_CI_LINUX_LANE: ${{ vars.RUNNER_CI_LINUX_LANE }}
+          RUNNER_CI_LINUX_LANE: self-hosted
           RUNNER_CI_LINUX_LANE_SOURCE: repo variable RUNNER_CI_LINUX_LANE
           RUNNER_CI_LINUX_HOSTED_LABEL: ubuntu-22.04
           RUNNER_CI_LINUX_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -2003,12 +2003,13 @@ jobs:
           # cargo's own, and `binaryIdFromAnnouncementLine` splits on `[\\/]`
           # so it reads either spelling.
           run_all() {
-            local b exe
+            local b exe rc=0
             for b in "${BINS[@]}"; do
               printf '     Running `%s`\n' "$b"
               exe="${b//\\//}"
-              "$exe" || return $?
+              "$exe" || rc=$?
             done
+            return "$rc"
           }
           run_all 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-output.log"
 
