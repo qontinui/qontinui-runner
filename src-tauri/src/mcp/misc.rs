@@ -56,8 +56,9 @@ pub struct StatusResponse {
     pub executor_state: String,
     pub config_loaded: bool,
     pub config_path: Option<String>,
-    /// Whether an AI analysis is currently in progress
-    pub ai_analysis_running: bool,
+    /// Whether an AI analysis is currently in progress. `null` when the
+    /// database read failed — unknown, never `false`.
+    pub ai_analysis_running: Option<bool>,
 }
 
 /// Tool version response for MCP caching
@@ -712,14 +713,15 @@ pub async fn get_status(
         )
     })?;
 
-    // Check AI analysis status via PG
-    let ai_running = !state
-        .app_state
-        .pg_db
-        .get_running_task_runs(None)
-        .await
-        .unwrap_or_default()
-        .is_empty();
+    // Check AI analysis status via PG. A failed read is UNKNOWN (`null`),
+    // never `false`: a down database must not read as "no AI running".
+    let ai_running = match state.app_state.pg_db.get_running_task_runs(None).await {
+        Ok(runs) => Some(!runs.is_empty()),
+        Err(e) => {
+            tracing::debug!("/status: ai_analysis_running unknown: {}", e);
+            None
+        }
+    };
 
     let instance_name = crate::instance::instance_name();
     let api_port = state
