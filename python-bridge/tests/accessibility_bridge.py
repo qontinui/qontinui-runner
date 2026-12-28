@@ -15,6 +15,7 @@ from qontinui_schemas.accessibility import (
 
 from execution_tree import ExecutionTree
 from gui_automation import GUIAutomation
+from services.unified_data_collector import UnifiedDataCollector
 
 
 class Browsers:
@@ -26,6 +27,9 @@ class Browsers:
         # (what, port, tab, ref, ...)
         self.acts: list[tuple[Any, ...]] = []
         self.act_succeeds = True
+        self.capture_succeeds = True
+        # Wait for it before the tree of this tab is read
+        self.hold: dict[str, asyncio.Event] = {}
 
 
 class FakeCapture:
@@ -62,8 +66,19 @@ class FakeCapture:
 
     async def capture_tree(self, _options: Any = None) -> AccessibilitySnapshot:
         assert self.at is not None
+        if not self.browsers.capture_succeeds:
+            raise RuntimeError("The tree could not be read")
         url = self.browsers.tabs[self.at[0]][self.at[1]]
+        if self.at[1] in self.browsers.hold:
+            await self.browsers.hold[self.at[1]].wait()
+        root = AccessibilityNode(
+            ref="@e0", role=AccessibilityRole.DOCUMENT, name="Pay", is_interactive=True
+        )
+        # In the order of a page: what holds or labels a control comes before it
         self.nodes = {
+            "@e0": root,
+            "": AccessibilityNode(ref="", role=AccessibilityRole.STATIC_TEXT, name="Only read"),
+            "label": AccessibilityNode(ref="", role=AccessibilityRole.STATIC_TEXT, name="Email"),
             "@e1": AccessibilityNode(
                 ref="@e1", role=AccessibilityRole.BUTTON, name="Pay", is_interactive=True
             ),
@@ -71,9 +86,7 @@ class FakeCapture:
                 ref="@e2", role=AccessibilityRole.TEXTBOX, name="Email", is_interactive=True
             ),
         }
-        root = AccessibilityNode(
-            ref="", role=AccessibilityRole.DOCUMENT, name=url, children=[*self.nodes.values()]
-        )
+        root.children = [node for ref, node in self.nodes.items() if ref != "@e0"]
         return AccessibilitySnapshot(
             root=root,
             timestamp=0,
@@ -107,6 +120,9 @@ class FakeCapture:
     async def type_by_ref(self, ref: str, text: str, *, clear_first: bool = False) -> bool:
         return self._act("type", ref, text, clear_first)
 
+    async def press_enter(self) -> bool:
+        return self._act("enter", "")
+
 
 def action_on(kind: str, config: dict[str, Any] | None = None, **target: Any) -> dict[str, Any]:
     """An action on an accessibility target: the Pay button, unless it names another."""
@@ -123,11 +139,14 @@ class Bridge:
         self.errors: list[str | None] = []
         # What the library was asked for, which has the real mouse
         self.library: list[str] = []
+        # All that the events of the actions told, and the timeline
+        self.events: list[str] = []
+        self.timeline: list[dict[str, Any]] = []
         self.gui = GUIAutomation(
             emit_log_fn=lambda _level, message: self.logs.append(message),
             emit_tree_event_fn=self._note,
             execution_tree=ExecutionTree(),
-            unified_data_collector=None,
+            unified_data_collector=UnifiedDataCollector(None),
             action_executor=self,
             state_executor=None,
             workflows={},
@@ -138,7 +157,10 @@ class Bridge:
             ),
         )
 
-    def _note(self, event: str, node: Any, _data: Any) -> None:
+        self.gui.set_timeline_capture_fn(self.timeline.append)
+
+    def _note(self, event: str, node: Any, data: Any) -> None:
+        self.events.append(repr((event, node.to_dict(include_children=False), data)))
         if event != "action_started":
             self.errors.append(node.error)
 

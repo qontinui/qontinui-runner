@@ -21,6 +21,54 @@ from services.accessibility_capture_service import AccessibilityCaptureService
 
 logger = logging.getLogger(__name__)
 
+# Roles that hold other elements. A selector means the "Login" button, not the page or
+# the dialog of that name
+_CONTAINER_ROLES = {
+    "alertdialog",
+    "application",
+    "dialog",
+    "document",
+    "form",
+    "group",
+    "main",
+    "navigation",
+    "pane",
+    "region",
+    "tabpanel",
+    "window",
+}
+
+
+def _rank(element: dict[str, Any]) -> int:
+    """Order controls before disabled ones, and those before anything else."""
+    if element["role"] in _CONTAINER_ROLES:
+        return 2
+    if element["state"]["is_disabled"]:
+        return 1
+    return 0 if element["is_interactive"] else 2
+
+
+# What the elements of a page can do nothing with, and the values that ask for nothing
+_UNSUPPORTED_OPTIONS: dict[str, dict[str, tuple[Any, ...]]] = {
+    "CLICK": {
+        "mouseButton": ("LEFT",),
+        "numberOfClicks": (1,),
+        "pressDuration": (0,),
+        "pauseAfterPress": (0,),
+        "pauseAfterRelease": (0,),
+        "verify": ({"mode": "none"},),
+    },
+    "TYPE": {"modifiers": ([],), "clickTarget": ()},
+}
+
+
+def _is_accessibility_type(action_type: str | None, config: dict[str, Any]) -> bool:
+    target = config.get("target")
+    return (
+        action_type == "TYPE" and isinstance(target, dict) and target.get("type") == "accessibility"
+    )
+
+
 try:
     from qontinui import Location, navigation_api, registry
     from qontinui_schemas.config.models import Action
@@ -82,6 +130,8 @@ class GUIAutomation:
         self.get_image_name = get_image_name_fn
         self.get_action_definition = get_action_definition_fn
         self.is_running = False
+        # A run began, and has not used a browser yet
+        self._is_new_run = False
         self._is_paused = False
         self._pause_event = None  # Will be set by executor
         self._last_find_location = None
@@ -104,94 +154,34 @@ class GUIAutomation:
         self._emit_timeline_capture = fn
 
     def _emit_capture_for_action(self, action_type: str, success: bool) -> None:
-        """Emit a rich activity timeline capture after an action completes.
+        """Emit an activity timeline capture after an action completes.
 
-        Screenpipe-inspired: captures real screen content (accessibility tree text
-        or OCR) and emits it to the Rust side for searchable timeline storage.
-
-        Uses a paired-capture approach:
-        1. Try accessibility tree text (fast, structured) if connected
-        2. Fall back to action summary if a11y not available
+        It tells the action, its outcome and the state, for the searchable timeline on
+        the Rust side. What the screen or a page holds is not in it.
         """
         if not self._emit_timeline_capture:
             return
 
         try:
-            text_content = ""
-            source_type = "accessibility"
-            element_count = 0
-            confidence = 1.0 if success else 0.0
-            app_name = None
-            window_title = None
-            url = None
-
-            # Try to capture rich text from the accessibility tree
-            a11y_service = self._accessibility_service
-            if a11y_service and a11y_service.is_connected():
-                try:
-                    import asyncio
-
-                    # Capture a11y tree snapshot
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        # We're already in an async context — use create_task
-                        import concurrent.futures
-
-                        with concurrent.futures.ThreadPoolExecutor() as pool:
-                            snapshot = pool.submit(asyncio.run, a11y_service.capture_tree()).result(
-                                timeout=3.0
-                            )
-                    else:
-                        snapshot = asyncio.run(a11y_service.capture_tree())
-
-                    # Extract text from tree nodes
-                    text_parts = []
-                    self._walk_a11y_tree(snapshot.root, text_parts, depth=0)
-                    text_content = " ".join(text_parts)
-                    element_count = snapshot.total_nodes
-                    url = snapshot.url
-                    window_title = snapshot.title
-                    confidence = snapshot.interactive_nodes / max(snapshot.total_nodes, 1)
-                except Exception as e:
-                    self.emit_log("debug", f"A11y tree capture failed, using summary: {e}")
-
-            # Fallback: action summary with context
-            if not text_content:
-                source_type = "ocr"  # Mark as lower-quality source
-                confidence = 0.5
-                # Include action context for searchability
-                state_name = ""
-                if self.state_executor and self.state_executor.current_state:
-                    state_name = f" in state '{self.state_executor.current_state}'"
-                text_content = f"Action: {action_type} (success={success}){state_name}"
+            # Include action context for searchability
+            state_name = ""
+            if self.state_executor and self.state_executor.current_state:
+                state_name = f" in state '{self.state_executor.current_state}'"
+            text_content = f"Action: {action_type} (success={success}){state_name}"
 
             capture_data = {
                 "textContent": text_content[:5000],  # Cap at 5KB
-                "sourceType": source_type,
+                "sourceType": "ocr",  # The lower-quality source
                 "captureMode": "black_box",
-                "appName": app_name,
-                "windowTitle": window_title,
-                "url": url,
-                "elementCount": element_count,
-                "confidence": confidence,
+                "appName": None,
+                "windowTitle": None,
+                "url": None,
+                "elementCount": 0,
+                "confidence": 0.5,
             }
             self._emit_timeline_capture(capture_data)
         except Exception as e:
             self.emit_log("debug", f"Timeline capture failed (non-fatal): {e}")
-
-    @staticmethod
-    def _walk_a11y_tree(node, parts: list, depth: int = 0) -> None:
-        """Recursively extract text from accessibility tree nodes."""
-        if depth > 200:
-            return
-        if node.name:
-            parts.append(node.name)
-        if node.value and node.value != node.name:
-            parts.append(node.value)
-        if node.description and node.description not in (node.name, node.value):
-            parts.append(node.description)
-        for child in node.children:
-            GUIAutomation._walk_a11y_tree(child, parts, depth + 1)
 
     def _get_accessibility_service(self) -> AccessibilityCaptureService:
         """Get or create the accessibility capture service (lazy initialization)."""
@@ -230,9 +220,21 @@ class GUIAutomation:
             "cdp_host": target.get("cdpHost") or "localhost",
             "cdp_port": target.get("cdpPort") or 9222,
         }
+        for option, defaults in _UNSUPPORTED_OPTIONS.get(action_type, {}).items():
+            value = config.get(option)
+            if value is not None and value not in defaults:
+                raise RuntimeError(
+                    f"{action_type} on an element of a page does not support {option}"
+                    + (f" {value}" if isinstance(value, str | int) else "")
+                )
         text = config.get("text") or ""
         if action_type == "TYPE" and not text:
             raise RuntimeError("TYPE has no text to type")
+
+        if self._is_new_run:
+            # Not the tabs of the last run: they may be closed or show other pages
+            self._is_new_run = False
+            await service.disconnect()
 
         if target.get("captureFirst", True) or not service.has_snapshot_of(**tab):
             self.emit_log(
@@ -254,16 +256,18 @@ class GUIAutomation:
             if not found.get("success"):
                 raise RuntimeError(f"Failed to find elements: {found.get('error')}")
             # Only elements with a ref can be acted on
-            ref = next((e["ref"] for e in found["elements"] if e.get("ref")), None)
-            if not ref:
+            usable = [element for element in found["elements"] if element.get("ref")]
+            if not usable:
                 raise RuntimeError("No elements found matching selector")
+            ref = (usable[0] if role else min(usable, key=_rank))["ref"]
             self.emit_log("info", f"Found element: {ref}")
 
         if action_type == "CLICK":
             result = await service.click_ref(ref)
         elif action_type == "TYPE":
             clear_first = bool(config.get("clearFirst") or config.get("clearBefore"))
-            result = await service.fill_ref(ref, text, clear_first=clear_first)
+            press_enter = bool(config.get("pressEnter"))
+            result = await service.fill_ref(ref, text, clear_first, press_enter)
         else:
             result = await service.focus_ref(ref)
         if not result.get("success"):
@@ -285,6 +289,11 @@ class GUIAutomation:
         action_type = action_data.get("type")
         action_id = action_data.get("id", f"action-{action_type}-{id(action_data)}")
         config = action_data.get("config", {})
+
+        # What is told and recorded of it. A field of a page may take a password
+        told_config = config
+        if _is_accessibility_type(action_type, config) and config.get("text"):
+            told_config = {**config, "text": "***"}
 
         # Get action definition from registry
         action_def = self.get_action_definition(action_type)  # type: ignore[arg-type]
@@ -313,7 +322,7 @@ class GUIAutomation:
             action_id,
             action_type,
             metadata={
-                "config": config,
+                "config": told_config,
                 "is_expandable": action_def.is_expandable,
                 "action_definition": action_def.to_dict(),
             },
@@ -513,14 +522,14 @@ class GUIAutomation:
 
             # Enrich FIND action config with human-readable image names
             if action_type == "FIND":
-                config = self._enrich_find_action_config(config)
-                node.metadata["config"] = config
+                told_config = self._enrich_find_action_config(config)
+                node.metadata["config"] = told_config
 
             # Create ActionExecutionRecord with UnifiedDataCollector
             if self.unified_data_collector:
                 record = self.unified_data_collector.create_record(
                     action_type=action_type,
-                    config=config,
+                    config=told_config,
                     start_time=start_time,
                     end_time=end_time,
                     success=success,
@@ -846,6 +855,8 @@ class GUIAutomation:
         Args:
             is_running: True to set running, False to stop
         """
+        if is_running and not self.is_running:
+            self._is_new_run = True
         self.is_running = is_running
 
     def set_paused(self, is_paused: bool):

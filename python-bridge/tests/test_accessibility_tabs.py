@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from accessibility_bridge import Bridge, Browsers, FakeCapture, action_on, in_bridge
 
+import executor_commands.accessibility as commands_module
 import services.accessibility_capture_service as service_module
 from executor_commands.accessibility import AccessibilityCommands
 from services.accessibility_capture_service import AccessibilityCaptureService
@@ -164,6 +165,176 @@ def test_type_types_into_the_element_and_logs_no_text(
     assert browsers.acts == [("type", 1, "S", "@e2", "s3cret", bool(clears))] * 2
 
 
+def test_the_events_and_the_record_of_type_mask_the_text(browsers: Browsers) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def work(bridge: Bridge) -> None:
+        assert not await bridge.run("TYPE", {"text": "s3cret"}, cdpPort=1)
+        browsers.act_succeeds = False
+        assert await bridge.run("TYPE", {"text": "s3cret"}, cdpPort=1)
+        assert len(bridge.events) == 4
+        for event in bridge.events:
+            assert "s3cret" not in event and "'text': '***'" in event
+        assert "execution_record" in bridge.events[1]
+        assert "s3cret" not in str(bridge.timeline)
+
+    in_bridge(work)
+    assert [act[4] for act in browsers.acts] == ["s3cret"] * 2
+
+
+@pytest.mark.parametrize("presses", [True, False])
+def test_type_presses_enter_when_asked(browsers: Browsers, presses: bool) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def work(bridge: Bridge) -> None:
+        config = {"text": "ann", "pressEnter": presses}
+        assert not await bridge.run("TYPE", config, cdpPort=1, name="Email")
+
+    in_bridge(work)
+    assert [act[0] for act in browsers.acts] == ["type", "enter"][: 1 + presses]
+
+
+def test_enter_that_is_not_pressed_fails_the_action(
+    browsers: Browsers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def not_pressed(_self: FakeCapture) -> bool:
+        return False
+
+    monkeypatch.setattr(FakeCapture, "press_enter", not_pressed)
+
+    async def work(bridge: Bridge) -> None:
+        config = {"text": "ann", "pressEnter": True}
+        assert "Enter was not pressed" in await bridge.run("TYPE", config, cdpPort=1)
+
+    in_bridge(work)
+
+
+@pytest.mark.parametrize(
+    "kind, option, value",
+    [
+        ("CLICK", "mouseButton", "RIGHT"),
+        ("CLICK", "numberOfClicks", 2),
+        ("CLICK", "pressDuration", 100),
+        ("CLICK", "pauseAfterPress", 100),
+        ("CLICK", "pauseAfterRelease", 100),
+        ("CLICK", "verify", {"mode": "imageAppears"}),
+        ("TYPE", "modifiers", ["ctrl"]),
+        ("TYPE", "clickTarget", {"type": "coordinates"}),
+    ],
+)
+def test_an_option_that_a_page_element_does_not_support_fails(
+    browsers: Browsers, kind: str, option: str, value: Any
+) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def work(bridge: Bridge) -> None:
+        error = await bridge.run(kind, {"text": "ann", option: value}, cdpPort=1)
+        assert f"{kind} on an element of a page does not support {option}" in error
+
+    in_bridge(work)
+    assert browsers.acts == []
+
+
+def test_click_options_that_ask_for_nothing_more_are_taken(browsers: Browsers) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+    config = {"mouseButton": "LEFT", "numberOfClicks": 1, "pressDuration": 0, "verify": None}
+
+    async def work(bridge: Bridge) -> None:
+        assert not await bridge.run("CLICK", config, cdpPort=1)
+
+    in_bridge(work)
+    assert len(browsers.acts) == 1
+
+
+def test_a_selector_means_the_control_and_not_the_page_of_that_name(browsers: Browsers) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def work(bridge: Bridge) -> None:
+        assert not await bridge.run("CLICK", cdpPort=1, name="Pay")
+
+    in_bridge(work)
+    assert browsers.acts == [("click", 1, "S", "@e1")]
+
+
+def test_a_match_without_a_ref_is_not_acted_on(browsers: Browsers) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def work(bridge: Bridge) -> None:
+        assert "No elements found" in await bridge.run("CLICK", cdpPort=1, name="Only read")
+        # Its label comes first and has none
+        assert not await bridge.run("FOCUS", cdpPort=1, name="Email")
+
+    in_bridge(work)
+    assert browsers.acts == [("focus", 1, "S", "@e2")]
+
+
+def test_a_failed_capture_leaves_no_old_tree_to_act_on(browsers: Browsers) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def work(bridge: Bridge) -> None:
+        assert not await bridge.run("CLICK", cdpPort=1)
+        browsers.capture_succeeds = False
+        assert "could not be read" in await bridge.run("CLICK", cdpPort=1)
+        assert "could not be read" in await bridge.run("CLICK", cdpPort=1, captureFirst=False)
+
+    in_bridge(work)
+    assert len(browsers.acts) == 1
+
+
+def test_the_query_of_an_address_is_told_to_nobody(
+    browsers: Browsers, caplog: pytest.LogCaptureFixture
+) -> None:
+    browsers.tabs = {1: {"S": SHOP + "?token=s3cret", "B": BANK + "?token=s3cret"}}
+
+    async def work(bridge: Bridge) -> None:
+        with caplog.at_level("DEBUG"):
+            for page in (None, "test", "x"):
+                error = await bridge.run("CLICK", cdpPort=1, cdpPageUrl=page)
+                assert SHOP in error and BANK in error
+            assert not await bridge.run("CLICK", cdpPort=1, cdpPageUrl="shop")
+            browsers.tabs[1] = {"B": BANK + "?token=s3cret"}
+            assert BANK in await bridge.run("CLICK", cdpPort=1, cdpPageUrl="shop")
+        assert "s3cret" not in caplog.text + str(bridge.logs + bridge.events + bridge.timeline)
+
+    in_bridge(work)
+
+
+def test_a_new_run_chooses_its_tabs_anew(browsers: Browsers) -> None:
+    async def work(bridge: Bridge) -> None:
+        gui = bridge.gui
+        browsers.tabs = {1: {"S": SHOP}, 2: {"T": SHOP}}
+        gui.set_running(True)
+        assert not await bridge.run("CLICK", cdpPort=1, cdpPageUrl="shop")
+        assert not await bridge.run("CLICK", cdpPort=2)
+        # The shop's tab went on to the bank, and the other browser started again
+        browsers.tabs = {1: {"S": BANK, "S2": SHOP}, 2: {"T2": SHOP}}
+        gui.set_running(True)
+        assert not await bridge.run("CLICK", cdpPort=1, cdpPageUrl="shop")
+        gui.set_running(False)
+        gui.set_running(True)
+        assert not await bridge.run("CLICK", cdpPort=1, cdpPageUrl="shop", captureFirst=False)
+        assert not await bridge.run("CLICK", cdpPort=2)
+
+    in_bridge(work)
+    assert [act[2] for act in browsers.acts] == ["S", "T", "S", "S2", "T2"]
+
+
+def test_every_action_gets_a_timeline_entry_without_what_the_page_holds(
+    browsers: Browsers,
+) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+
+    async def work(bridge: Bridge) -> None:
+        assert not await bridge.run("CLICK", cdpPort=1)
+        assert not await bridge.run("FOCUS", cdpPort=1)
+        told = [entry["textContent"] for entry in bridge.timeline]
+        assert told == ["Action: CLICK (success=True)", "Action: FOCUS (success=True)"]
+
+    in_bridge(work)
+
+
 def test_type_without_a_text_fails(browsers: Browsers) -> None:
     browsers.tabs = {1: {"S": SHOP}}
 
@@ -184,24 +355,107 @@ def test_a_click_that_fails_never_uses_the_real_mouse(browsers: Browsers) -> Non
     assert in_bridge(work).library == []
 
 
-@pytest.mark.parametrize("target", [{}, {"target": "auto"}, {"target": None}])
-def test_the_capture_command_reads_the_first_of_several_tabs(
-    browsers: Browsers, target: dict[str, Any]
-) -> None:
-    browsers.tabs = {1: {"S": SHOP, "B": BANK}}
+@pytest.fixture
+def commands() -> Iterator[Any]:
     loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_forever, daemon=True).start()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
     commands: Any = AccessibilityCommands()
     commands._accessibility_capture_service = AccessibilityCaptureService()
     commands._get_or_create_async_loop = lambda: loop
     commands.event_manager = SimpleNamespace(emit_log=lambda *_: None)
-    try:
-        capture = commands._handle_capture_accessibility
-        first = capture({"cdp_port": 1, **target})
-        assert first["success"] and first["stats"]["url"] == SHOP
-        assert capture({"cdp_port": 1, "target": "bank"})["stats"]["url"] == BANK
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
+    yield commands
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(10)
+    loop.close()
+
+
+@pytest.mark.parametrize("target", [{}, {"target": "auto"}, {"target": None}])
+def test_the_capture_command_reads_the_tab_that_is_first_now(
+    browsers: Browsers, commands: Any, target: dict[str, Any]
+) -> None:
+    browsers.tabs = {1: {"S": SHOP, "B": BANK}}
+    capture = commands._handle_capture_accessibility
+    first = capture({"cdp_port": 1, **target})
+    assert first["success"] and first["stats"]["url"] == SHOP
+    browsers.tabs[1] = {"B": BANK, "S": SHOP}
+    assert capture({"cdp_port": 1, **target})["stats"]["url"] == BANK
+    # No connection is left open to the tab that was first
+    assert [c.at for c in browsers.captures] == [None, (1, "B")]
+
+
+@pytest.mark.parametrize("target", [1, "1", "bank"])
+def test_the_capture_command_takes_an_index_or_an_address(
+    browsers: Browsers, commands: Any, target: str | int
+) -> None:
+    browsers.tabs = {1: {"S": SHOP, "B": BANK}}
+    result = commands._handle_capture_accessibility({"cdp_port": 1, "target": target})
+    assert result["stats"]["url"] == BANK
+
+
+def test_a_command_that_passes_its_time_limit_is_ended(
+    browsers: Browsers, commands: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browsers.tabs = {1: {"S": SHOP, "B": BANK}}
+    browsers.hold = {"S": asyncio.Event()}
+    wait = commands_module._result_of
+    monkeypatch.setattr(commands_module, "_result_of", lambda future, _limit: wait(future, 0.3))
+    capture = commands._handle_capture_accessibility
+    slow = capture({"cdp_port": 1, "target": "shop"})
+    assert not slow["success"] and "took longer than 0.3 seconds" in slow["error"]
+    # It would hold up the next one if it still ran
+    assert capture({"cdp_port": 1, "target": "bank"})["stats"]["url"] == BANK
+    assert commands._handle_click_ref({"ref": "@e1"})["success"]
+    assert browsers.acts == [("click", 1, "B", "@e1")]
+    assert [c.at for c in browsers.captures] == [None, (1, "B")]
+
+
+def test_overlapping_captures_and_actions_take_turns(browsers: Browsers) -> None:
+    browsers.tabs = {1: {"S": SHOP, "B": BANK}}
+
+    async def steps() -> None:
+        browsers.hold = {"S": asyncio.Event()}
+        service = AccessibilityCaptureService()
+        shop = asyncio.create_task(service.capture_accessibility_tree("shop", cdp_port=1))
+        await asyncio.sleep(0.01)
+        click = asyncio.create_task(service.click_ref("@e1"))
+        bank = asyncio.create_task(service.capture_accessibility_tree("bank", cdp_port=1))
+        await asyncio.sleep(0.01)
+        assert browsers.acts == [] and len(browsers.captures) == 1
+        browsers.hold["S"].set()
+        assert (await shop)["stats"]["url"] == SHOP
+        assert (await click)["success"]
+        assert (await bank)["stats"]["url"] == BANK
+        assert service.get_current_snapshot()["stats"]["url"] == BANK
+        assert service.has_snapshot_of("bank", "localhost", 1)
+        await service.disconnect()
+
+    asyncio.run(steps())
+    assert browsers.acts == [("click", 1, "S", "@e1")]
+    assert [c.at for c in browsers.captures] == [None, None]
+
+
+def test_a_cancelled_connect_leaves_no_connection(
+    browsers: Browsers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browsers.tabs = {1: {"S": SHOP}}
+    connect = FakeCapture.connect
+
+    async def connect_slowly(self: FakeCapture, *args: Any, **kwargs: Any) -> bool:
+        await connect(self, *args, **kwargs)
+        await asyncio.sleep(60)
+        return True
+
+    monkeypatch.setattr(FakeCapture, "connect", connect_slowly)
+
+    async def steps() -> None:
+        service = AccessibilityCaptureService()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service.capture_accessibility_tree("shop", cdp_port=1), 0.05)
+        assert not service.is_connected
+
+    asyncio.run(steps())
+    assert [c.at for c in browsers.captures] == [None]
 
 
 def test_auto_connect_reads_the_first_of_several_tabs(
@@ -287,7 +541,8 @@ def start_browser(tmp_path: Path) -> Iterator[Callable[[], RealBrowser]]:
             self.wfile.write(
                 f"<!doctype html><title>{name}</title>"
                 f"<button onclick=\"document.title='paid in {name}'\">Pay</button>"
-                "<input aria-label=Email oninput='document.title=this.value'>".encode()
+                "<input aria-label=Email oninput='document.title=this.value'"
+                ' onkeydown=\'if (event.key == "Enter") document.title += " sent"\'>'.encode()
             )
 
         def log_message(self, *_args: Any) -> None:
@@ -328,7 +583,7 @@ def start_browser(tmp_path: Path) -> Iterator[Callable[[], RealBrowser]]:
 
 def test_real_browsers_and_tabs_are_told_apart(start_browser: Callable[[], RealBrowser]) -> None:
     first, second = start_browser(), start_browser()
-    first.show("shop", "bank")
+    first.show("shop", "bank", "Pay")
     second.show("other")
 
     async def work(bridge: Bridge) -> None:
@@ -337,8 +592,14 @@ def test_real_browsers_and_tabs_are_told_apart(start_browser: Callable[[], RealB
         assert not await bridge.run("CLICK", cdpPort=second.port, captureFirst=False)
         named = {"name": "Email", "captureFirst": False}
         assert not await bridge.run(
-            "TYPE", {"text": "ann"}, cdpPort=first.port, cdpPageUrl="/bank", **named
+            "TYPE",
+            {"text": "ann", "pressEnter": True},
+            cdpPort=first.port,
+            cdpPageUrl="/bank",
+            **named,
         )
+        # The page has the name of its button
+        assert not await bridge.run("CLICK", cdpPort=first.port, cdpPageUrl="/Pay")
         # Several tabs, and none named
         error = await bridge.run("CLICK", cdpPort=first.port)
         assert "Several browser tabs are open" in error
@@ -346,8 +607,9 @@ def test_real_browsers_and_tabs_are_told_apart(start_browser: Callable[[], RealB
 
     bridge = in_bridge(work)
     until(lambda: first.title("shop") == "paid in shop")
+    until(lambda: first.title("Pay") == "paid in Pay")
     until(lambda: second.title("other") == "paid in other")
-    until(lambda: first.title("bank") == "ann")
+    until(lambda: first.title("bank") == "ann sent")
     assert bridge.library == []
 
 
@@ -364,6 +626,7 @@ def test_auto_connect_works_with_several_real_tabs(
         finally:
             await service.disconnect()
 
+    first = next(tab for tab in browser.ask("") if tab["type"] == "page")
     result = asyncio.run(steps())
     assert result["success"], result
-    assert result["target"]["title"] in ("shop", "bank")
+    assert result["target"]["title"] == first["title"]

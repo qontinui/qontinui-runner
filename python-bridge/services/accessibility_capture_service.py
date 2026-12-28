@@ -12,8 +12,10 @@ Key features:
 """
 
 import asyncio
+import functools
 import logging
-from typing import Any
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any, Concatenate
 
 from qontinui.hal.implementations.accessibility import CDPAccessibilityCapture
 from qontinui.hal.implementations.accessibility.cdp_pages import ClosedTabError
@@ -29,6 +31,24 @@ logger = logging.getLogger(__name__)
 
 # The index of the first tab, for looking around in a browser without naming a tab
 FIRST_TAB = 0
+
+
+def _one_at_a_time[**P, T](
+    method: Callable[Concatenate["AccessibilityCaptureService", P], Awaitable[T]],
+) -> Callable[Concatenate["AccessibilityCaptureService", P], Coroutine[Any, Any, T]]:
+    """Let a method of the service wait until another one is done.
+
+    Otherwise the tree of one tab could end up beside the connection to another.
+    """
+
+    @functools.wraps(method)
+    async def in_turn(
+        self: "AccessibilityCaptureService", /, *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        async with self._turn:
+            return await method(self, *args, **kwargs)
+
+    return in_turn
 
 
 class AccessibilityCaptureService:
@@ -60,17 +80,21 @@ class AccessibilityCaptureService:
         self._current_snapshot: AccessibilitySnapshot | None = None
         # So that coming back to a browser comes back to the same tab
         self._tabs = ChosenTabs()
+        self._turn = asyncio.Lock()
 
     async def _connected_capture(
         self, target: str | int | None, host: str, port: int
     ) -> CDPAccessibilityCapture | None:
         """Get a capture that is connected to this tab, or None if there is no browser.
 
+        An index means the tab that has it now, so that always connects anew.
+
         Raises:
             UnclearTabError: If the open tabs do not tell which one is meant
         """
         wanted = (host, port, target)
-        if self._capture and self.is_connected and self._connected_to == wanted:
+        is_index = isinstance(target, int)
+        if self._capture and self.is_connected and self._connected_to == wanted and not is_index:
             return self._capture
         await self._drop_connection()
 
@@ -84,9 +108,11 @@ class AccessibilityCaptureService:
         try:
             if not await capture.connect(target=target, host=host, port=port):
                 return None
-        except ClosedTabError:
-            if key and capture.tab_id:
+        except BaseException as e:
+            # Also when it was cancelled, as after the time limit of a command
+            if isinstance(e, ClosedTabError) and key and capture.tab_id:
                 self._tabs.note_closed(key, capture.tab_id)
+            await self._close(capture)
             raise
         if key and capture.tab_id:
             self._tabs.set(key, capture.tab_id)
@@ -98,11 +124,16 @@ class AccessibilityCaptureService:
         capture, self._capture = self._capture, None
         self._connected_to = self._current_snapshot = None
         if capture:
-            try:
-                await capture.disconnect()
-            except Exception:
-                logger.warning("Failed to close the connection to a browser", exc_info=True)
+            await self._close(capture)
 
+    @staticmethod
+    async def _close(capture: CDPAccessibilityCapture) -> None:
+        try:
+            await capture.disconnect()
+        except Exception:
+            logger.warning("Failed to close the connection to a browser", exc_info=True)
+
+    @_one_at_a_time
     async def capture_accessibility_tree(
         self,
         target: str | int | None = FIRST_TAB,
@@ -189,6 +220,7 @@ class AccessibilityCaptureService:
                 "error": str(e),
             }
 
+    @_one_at_a_time
     async def click_ref(self, ref: str) -> dict[str, Any]:
         """Click an element by its ref.
 
@@ -234,13 +266,17 @@ class AccessibilityCaptureService:
                 "error": str(e),
             }
 
-    async def fill_ref(self, ref: str, value: str, clear_first: bool = False) -> dict[str, Any]:
+    @_one_at_a_time
+    async def fill_ref(
+        self, ref: str, value: str, clear_first: bool = False, press_enter: bool = False
+    ) -> dict[str, Any]:
         """Type text into an element by its ref.
 
         Args:
             ref: Reference ID (e.g., "@e2")
             value: Text to type
             clear_first: Clear existing content before typing
+            press_enter: Press Enter after typing
 
         Returns:
             Dictionary with:
@@ -264,15 +300,19 @@ class AccessibilityCaptureService:
                     "error": f"Element not found: {ref}",
                 }
 
-            typed = await self._capture.type_by_ref(ref, value, clear_first=clear_first)
+            error = None
+            if not await self._capture.type_by_ref(ref, value, clear_first=clear_first):
+                error = "Type action failed"
+            elif press_enter and not await self._capture.press_enter():
+                error = "The text was typed, but Enter was not pressed"
 
             return {
-                "success": typed,
+                "success": error is None,
                 "ref": ref,
                 "value": value,
                 "element_name": node.name,
                 "element_role": node.role.value,
-                "error": None if typed else "Type action failed",
+                "error": error,
             }
 
         except Exception as e:
@@ -282,6 +322,7 @@ class AccessibilityCaptureService:
                 "error": str(e),
             }
 
+    @_one_at_a_time
     async def focus_ref(self, ref: str) -> dict[str, Any]:
         """Focus an element by its ref.
 
@@ -406,6 +447,7 @@ class AccessibilityCaptureService:
             "ai_context": ai_context,
         }
 
+    @_one_at_a_time
     async def find_elements(
         self,
         role: str | list[str] | None = None,
@@ -463,6 +505,7 @@ class AccessibilityCaptureService:
                 "error": str(e),
             }
 
+    @_one_at_a_time
     async def disconnect(self) -> dict[str, Any]:
         """Disconnect from the accessibility source.
 

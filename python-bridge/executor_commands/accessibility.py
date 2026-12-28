@@ -8,12 +8,23 @@ name to its handler method.
 """
 
 import logging
+from concurrent.futures import Future
 from typing import Any, ClassVar
 
 from ._host import ExecutorHost
 from ._shared import AccessibilityCaptureService
 
 logger = logging.getLogger(__name__)
+
+
+def _result_of(future: Future[dict[str, Any]], limit_s: float) -> dict[str, Any]:
+    """Wait for a command, and end it when it takes too long."""
+    try:
+        return future.result(timeout=limit_s)
+    except TimeoutError:
+        if not future.cancel():
+            raise
+        raise TimeoutError(f"It took longer than {limit_s} seconds and was ended") from None
 
 
 class AccessibilityCommands(ExecutorHost):
@@ -74,6 +85,8 @@ class AccessibilityCommands(ExecutorHost):
             target = params.get("target")
             if target in (None, "auto"):
                 target = 0
+            elif isinstance(target, str) and target.isdecimal():
+                target = int(target)
             cdp_host = params.get("cdp_host", "localhost")
             cdp_port = params.get("cdp_port", 9222)
             interactive_only = params.get("interactive_only", False)
@@ -92,7 +105,7 @@ class AccessibilityCommands(ExecutorHost):
                 ),
                 loop,
             )
-            result = future.result(timeout=60)
+            result = _result_of(future, 60)
 
             self.event_manager.emit_log(
                 "info" if result.get("success") else "error",
@@ -126,7 +139,7 @@ class AccessibilityCommands(ExecutorHost):
 
             loop = self._get_or_create_async_loop()
             future = asyncio.run_coroutine_threadsafe(service.click_ref(ref), loop)
-            result = future.result(timeout=30)
+            result = _result_of(future, 30)
 
             self.event_manager.emit_log(
                 "info" if result.get("success") else "warning",
@@ -166,7 +179,7 @@ class AccessibilityCommands(ExecutorHost):
             future = asyncio.run_coroutine_threadsafe(
                 service.fill_ref(ref, value, clear_first=clear_first), loop
             )
-            result = future.result(timeout=30)
+            result = _result_of(future, 30)
 
             self.event_manager.emit_log(
                 "info" if result.get("success") else "warning",
@@ -200,7 +213,7 @@ class AccessibilityCommands(ExecutorHost):
 
             loop = self._get_or_create_async_loop()
             future = asyncio.run_coroutine_threadsafe(service.focus_ref(ref), loop)
-            result = future.result(timeout=30)
+            result = _result_of(future, 30)
 
             self.event_manager.emit_log(
                 "info" if result.get("success") else "warning",
@@ -307,7 +320,7 @@ class AccessibilityCommands(ExecutorHost):
                 ),
                 loop,
             )
-            result = future.result(timeout=30)
+            result = _result_of(future, 30)
 
             return result
 
@@ -328,7 +341,7 @@ class AccessibilityCommands(ExecutorHost):
 
             loop = self._get_or_create_async_loop()
             future = asyncio.run_coroutine_threadsafe(service.disconnect(), loop)
-            result = future.result(timeout=10)
+            result = _result_of(future, 10)
 
             self.event_manager.emit_log("info", "Accessibility capture disconnected")
 
@@ -364,7 +377,7 @@ class AccessibilityCommands(ExecutorHost):
                 service.scan_cdp_ports(host, ports, timeout),
                 loop,
             )
-            result = future.result(timeout=30)
+            result = _result_of(future, 30)
 
             self.event_manager.emit_log(
                 "info",
@@ -401,7 +414,7 @@ class AccessibilityCommands(ExecutorHost):
                 service.list_browser_targets(host, port),
                 loop,
             )
-            result = future.result(timeout=10)
+            result = _result_of(future, 10)
 
             self.event_manager.emit_log(
                 "info",
@@ -438,7 +451,7 @@ class AccessibilityCommands(ExecutorHost):
                 service.auto_connect(host, preferred_ports),
                 loop,
             )
-            result = future.result(timeout=60)
+            result = _result_of(future, 60)
 
             if result.get("success"):
                 target = result.get("target", {})
