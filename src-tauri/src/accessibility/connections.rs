@@ -1,4 +1,5 @@
-//! The accessibility connections of the runner's HTTP clients.
+//! The accessibility connections of the runner's HTTP clients, its
+//! Accessibility Explorer and its workflow runs.
 //!
 //! A client that asks for its own connection gets one [`AccessibilityManager`]
 //! to itself, named by an id the runner makes. Its target, tree and refs cannot
@@ -12,6 +13,11 @@
 //! [`IDLE_LIMIT`] without a request. It always ends through
 //! `AccessibilityManager::disconnect` on a task of the runtime, because an
 //! adapter's `Drop` cannot await the release of its event registrations.
+//!
+//! The Explorer and each workflow run have a connection too, found by its
+//! [`Owner`] and not by an id. It never expires and does not count toward
+//! [`MAX_OWN_CONNECTIONS`]. The Explorer's ends when it disconnects, a run's
+//! when the run ends (see [`OwnerHold`] and [`EndOnDrop`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +64,16 @@ pub enum OpenError {
     Connect(anyhow::Error),
 }
 
+/// Who a connection that has no id belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Owner {
+    /// The Accessibility Explorer page.
+    Explorer,
+    /// A workflow run, by its task run id, or a step executor without one, by
+    /// an id of its own.
+    Run(String),
+}
+
 /// A newly opened own connection.
 #[derive(Debug)]
 pub struct OpenedConnection {
@@ -76,6 +92,14 @@ struct Inner {
     adapters: AdapterFactory,
     clock: Clock,
     own: Mutex<OwnConnections>,
+    owners: Mutex<HashMap<Owner, OwnerEntry>>,
+}
+
+/// Exists while there is a hold on it or a connection in it.
+#[derive(Default)]
+struct OwnerEntry {
+    holds: usize,
+    connection: Option<Arc<Connection>>,
 }
 
 #[derive(Default)]
@@ -152,6 +176,14 @@ impl OwnConnections {
     }
 }
 
+/// Wait until a connection has ended, as [`Connection::end`] began it.
+async fn ended(task: Option<JoinHandle<anyhow::Result<()>>>) -> anyhow::Result<()> {
+    match task {
+        Some(task) => task.await?,
+        None => Ok(()),
+    }
+}
+
 /// Not waited for: a disconnect that hangs must not hold up other clients.
 fn end_expired(expired: Vec<Arc<Connection>>) {
     if !expired.is_empty() {
@@ -188,6 +220,7 @@ impl A11yConnections {
                 adapters,
                 clock,
                 own: Mutex::new(OwnConnections::default()),
+                owners: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -256,13 +289,67 @@ impl A11yConnections {
             own.open.remove(id);
             connection
         };
-        Ok(match connection.end() {
-            Some(task) => match task.await {
-                Ok(result) => result,
-                Err(e) => Err(e.into()),
-            },
-            None => Ok(()),
-        })
+        Ok(ended(connection.end()).await)
+    }
+
+    /// The connection of `owner`, made on first use. It starts disconnected.
+    pub fn lease_owner(&self, owner: &Owner) -> ConnectionLease {
+        let connection = {
+            let mut owners = lock(&self.inner.owners);
+            owners
+                .entry(owner.clone())
+                .or_default()
+                .connection
+                .get_or_insert_with(|| {
+                    let manager = AccessibilityManager::with_adapter((self.inner.adapters)());
+                    Connection::new(manager, (self.inner.clock)())
+                })
+                .clone()
+        };
+        self.lease_of(connection)
+    }
+
+    /// End the connection of `owner` now, without waiting for it. Anyone who
+    /// still holds the owner starts with a new connection.
+    pub fn end_owner(&self, owner: &Owner) {
+        drop(self.take_owner(owner).and_then(Connection::end));
+    }
+
+    /// Like [`Self::end_owner`], and wait for the disconnect.
+    pub async fn close_owner(&self, owner: &Owner) -> anyhow::Result<()> {
+        ended(self.take_owner(owner).and_then(Connection::end)).await
+    }
+
+    /// Take the connection of `owner` out of the registry.
+    fn take_owner(&self, owner: &Owner) -> Option<Arc<Connection>> {
+        let mut owners = lock(&self.inner.owners);
+        let entry = owners.get_mut(owner)?;
+        let connection = entry.connection.take();
+        if entry.holds == 0 {
+            owners.remove(owner);
+        }
+        connection
+    }
+
+    /// Keep the connection of `owner` until the last hold on it is dropped.
+    pub fn hold_owner(&self, owner: Owner) -> OwnerHold {
+        lock(&self.inner.owners)
+            .entry(owner.clone())
+            .or_default()
+            .holds += 1;
+        OwnerHold {
+            connections: self.clone(),
+            owner,
+        }
+    }
+
+    /// A guard that ends the connection of `owner` however its scope is left:
+    /// return, error, panic, or a future that is dropped.
+    pub fn end_on_drop(&self, owner: Owner) -> EndOnDrop {
+        EndOnDrop {
+            connections: self.clone(),
+            owner,
+        }
     }
 
     /// Look `id` up, ending it first if it has expired but was not swept yet.
@@ -333,6 +420,64 @@ impl Drop for Unopened<'_> {
         if let Some(connection) = connection {
             drop(connection.end());
         }
+    }
+}
+
+/// A share in the connection of an [`Owner`]. The connection ends when the last
+/// one is dropped, so the executors of one run can share it, and one that is
+/// forgotten or dropped halfway leaves nothing open.
+pub struct OwnerHold {
+    connections: A11yConnections,
+    owner: Owner,
+}
+
+impl OwnerHold {
+    /// See [`A11yConnections::lease_owner`].
+    pub fn lease(&self) -> ConnectionLease {
+        self.connections.lease_owner(&self.owner)
+    }
+
+    /// A hold on another owner's connection in the same registry.
+    pub fn for_owner(&self, owner: Owner) -> Self {
+        self.connections.hold_owner(owner)
+    }
+}
+
+impl Clone for OwnerHold {
+    fn clone(&self) -> Self {
+        self.for_owner(self.owner.clone())
+    }
+}
+
+impl Drop for OwnerHold {
+    fn drop(&mut self) {
+        let last = {
+            let mut owners = lock(&self.connections.inner.owners);
+            let Some(entry) = owners.get_mut(&self.owner) else {
+                return;
+            };
+            entry.holds -= 1;
+            if entry.holds > 0 {
+                return;
+            }
+            owners.remove(&self.owner)
+        };
+        if let Some(connection) = last.and_then(|entry| entry.connection) {
+            drop(connection.end());
+        }
+    }
+}
+
+/// See [`A11yConnections::end_on_drop`].
+#[must_use = "dropping it ends the connection"]
+pub struct EndOnDrop {
+    connections: A11yConnections,
+    owner: Owner,
+}
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.connections.end_owner(&self.owner);
     }
 }
 
@@ -472,6 +617,115 @@ mod tests {
             assert_eq!(open.load(Ordering::SeqCst), 0);
             assert!(!is_sweeping(&registry));
         }
+    }
+
+    fn run(id: &str) -> Owner {
+        Owner::Run(id.to_string())
+    }
+
+    fn owner_count(registry: &A11yConnections) -> usize {
+        lock(&registry.inner.owners).len()
+    }
+
+    async fn connect(lease: &ConnectionLease) {
+        let mut manager = lease.manager().await.unwrap();
+        manager.connect(ConnectionTarget::Desktop, 1).await.unwrap();
+    }
+
+    /// Let the disconnects that nobody waits for run.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owners_connection_neither_expires_nor_counts_toward_the_limit() {
+        let (registry, open) = registry();
+        let hold = registry.hold_owner(run("a"));
+        connect(&hold.lease()).await;
+        connect(&registry.lease_owner(&Owner::Explorer)).await;
+        for _ in 0..MAX_OWN_CONNECTIONS {
+            registry.open(ConnectionTarget::Desktop, 1).await.unwrap();
+        }
+        assert_eq!(open.load(Ordering::SeqCst), MAX_OWN_CONNECTIONS + 2);
+
+        tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+        assert_eq!(own_count(&registry), 0);
+        assert_eq!(open.load(Ordering::SeqCst), 2);
+        for lease in [hold.lease(), registry.lease_owner(&Owner::Explorer)] {
+            assert!(lease.manager().await.unwrap().is_connected());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_keeps_its_connection_until_its_last_hold_is_dropped() {
+        let (registry, open) = registry();
+        let setup = registry.hold_owner(run("a"));
+        let verification = setup.clone();
+        connect(&setup.lease()).await;
+        drop(setup);
+        settle().await;
+        assert!(verification.lease().manager().await.unwrap().is_connected());
+
+        drop(verification);
+        settle().await;
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+        assert_eq!(owner_count(&registry), 0);
+    }
+
+    /// The run's executors, which outlive it here, do not keep it open.
+    #[tokio::test(start_paused = true)]
+    async fn a_runs_connection_is_gone_after_success_failure_cancel_and_panic() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Exit {
+            Success,
+            Failure,
+            Cancel,
+            Panic,
+        }
+        for exit in [Exit::Success, Exit::Failure, Exit::Cancel, Exit::Panic] {
+            let (registry, open) = registry();
+            let executor = registry.hold_owner(run("a"));
+            let lease = executor.lease();
+            let end = registry.end_on_drop(run("a"));
+            let task = tokio::spawn(async move {
+                let _end = end;
+                connect(&lease).await;
+                drop(lease);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                match exit {
+                    Exit::Success => Ok(()),
+                    Exit::Failure => Err("a step failed"),
+                    Exit::Cancel => std::future::pending().await,
+                    Exit::Panic => panic!("a step panicked"),
+                }
+            });
+            settle().await;
+            assert_eq!(open.load(Ordering::SeqCst), 1, "{exit:?}");
+
+            if exit == Exit::Cancel {
+                task.abort();
+            }
+            let left = task.await;
+            assert_eq!(left.is_ok(), matches!(exit, Exit::Success | Exit::Failure));
+            settle().await;
+            assert_eq!(open.load(Ordering::SeqCst), 0, "{exit:?}");
+            assert!(!executor.lease().manager().await.unwrap().is_connected());
+            drop(executor);
+            assert_eq!(owner_count(&registry), 0, "{exit:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_explorer_can_connect_again_after_a_disconnect() {
+        let (registry, open) = registry();
+        for _ in 0..2 {
+            connect(&registry.lease_owner(&Owner::Explorer)).await;
+            assert_eq!(open.load(Ordering::SeqCst), 1);
+            registry.close_owner(&Owner::Explorer).await.unwrap();
+            assert_eq!(open.load(Ordering::SeqCst), 0);
+            assert_eq!(owner_count(&registry), 0);
+        }
+        registry.close_owner(&Owner::Explorer).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

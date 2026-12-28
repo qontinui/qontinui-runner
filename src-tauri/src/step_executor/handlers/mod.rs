@@ -67,6 +67,7 @@ use crate::config_storage::ConfigStorage;
 use crate::orchestrator::context_propagation::{RuntimeContext, SharedVariableStore};
 use crate::str_utils::truncate_str;
 use async_trait::async_trait;
+use qontinui_runner_lib::accessibility::connections::OwnerHold;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex as TokioMutex;
@@ -259,6 +260,9 @@ pub struct HandlerContext {
     /// Format: ["ENV_NAME=QCRED_placeholder_token", ...].
     /// Set when CredentialProxy is active.
     pub credential_placeholder_env: Vec<String>,
+    /// The accessibility connection of this run, for `native_accessibility`
+    /// steps. `None` outside the Tauri app.
+    pub a11y: Option<OwnerHold>,
     /// The workflow's own account pick, carried into the session context of
     /// any AI session a handler spawns. `None`: the spawn seam's no-choice arm.
     pub account: Option<crate::ai_provider::AccountChoice>,
@@ -301,6 +305,7 @@ impl HandlerContext {
             audit_logger: crate::security::audit::AuditLogger::noop(),
             network_proxy_url: None,
             credential_placeholder_env: vec![],
+            a11y: None,
             account: None,
             _network_mediator: None,
         }
@@ -342,6 +347,7 @@ impl HandlerContext {
             audit_logger: crate::security::audit::AuditLogger::noop(),
             network_proxy_url: None,
             credential_placeholder_env: vec![],
+            a11y: None,
             account: None,
             _network_mediator: None,
         }
@@ -350,6 +356,12 @@ impl HandlerContext {
     /// Set the path scope policy for working directory resolution.
     pub fn with_path_scope_policy(mut self, policy: crate::paths::PathScopePolicy) -> Self {
         self.path_scope_policy = policy;
+        self
+    }
+
+    /// Set the run's accessibility connection.
+    pub fn with_a11y(mut self, a11y: Option<OwnerHold>) -> Self {
+        self.a11y = a11y;
         self
     }
 

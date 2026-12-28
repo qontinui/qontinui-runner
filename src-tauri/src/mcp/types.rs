@@ -369,7 +369,9 @@ pub struct ApiState {
     /// so the graph rebuilds on next access even if the TTL hasn't expired.
     pub graph_cache_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The accessibility connections of the `/a11y/*` clients: one shared by
-    /// requests that name none, and one per client that opened its own.
+    /// requests that name none, and one per client that opened its own. The same
+    /// registry as in Tauri's managed state, which also holds the connections of
+    /// the Explorer and of workflow runs.
     pub a11y_connections: qontinui_runner_lib::accessibility::connections::A11yConnections,
     /// Registry of physical mobile devices across all transports
     pub physical_device_registry: Arc<crate::mcp::physical_device::PhysicalDeviceRegistry>,

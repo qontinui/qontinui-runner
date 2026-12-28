@@ -45,6 +45,7 @@ use crate::step_executor::log_events::{
 // Handler system imports
 use super::breakpoint::{BreakpointManager, StalenessCheck};
 use super::handlers::{HandlerContext, HandlerRegistry};
+use qontinui_runner_lib::accessibility::connections::{A11yConnections, Owner, OwnerHold};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -414,6 +415,21 @@ pub struct StepExecutor {
     /// AI step's session runs under the workflow's account
     /// (`HandlerContext::account`).
     pub(crate) account: Option<crate::ai_provider::AccountChoice>,
+    /// The accessibility connection of `native_accessibility` steps: the task
+    /// run's, which all executors of the run share, or this executor's own
+    /// without a run id. It ends with the last executor that holds it. `None`
+    /// without an app handle.
+    pub(crate) a11y: Option<OwnerHold>,
+}
+
+/// Hold the accessibility connection of the task run `run_id`.
+pub(crate) fn hold_a11y_connection(
+    app_handle: &tauri::AppHandle,
+    run_id: String,
+) -> Option<OwnerHold> {
+    use tauri::Manager;
+    let connections = app_handle.try_state::<A11yConnections>()?;
+    Some(connections.hold_owner(Owner::Run(run_id)))
 }
 
 impl StepExecutor {
@@ -432,6 +448,7 @@ impl StepExecutor {
             path_scope_policy: crate::paths::PathScopePolicy::default(),
             workflow_security_profile: None,
             account: None,
+            a11y: None,
         }
     }
 
@@ -441,6 +458,7 @@ impl StepExecutor {
         config_storage: Arc<TokioMutex<ConfigStorage>>,
         app_handle: tauri::AppHandle,
     ) -> Self {
+        let a11y = hold_a11y_connection(&app_handle, uuid::Uuid::new_v4().to_string());
         Self {
             action_service: UnifiedActionService::new(app_state.clone(), config_storage.clone()),
             app_state,
@@ -454,6 +472,7 @@ impl StepExecutor {
             path_scope_policy: crate::paths::PathScopePolicy::default(),
             workflow_security_profile: None,
             account: None,
+            a11y,
         }
     }
 
@@ -461,8 +480,7 @@ impl StepExecutor {
     ///
     /// When set, AWAS step results will be saved to the database.
     pub fn with_task_run_id(mut self, task_run_id: String) -> Self {
-        self.runtime_context = RuntimeContext::with_task_run_id(&task_run_id);
-        self.task_run_id = Some(task_run_id);
+        self.set_task_run_id(task_run_id);
         self
     }
 
@@ -485,6 +503,10 @@ impl StepExecutor {
     ///
     /// Same as `with_task_run_id` but takes `&mut self` for use after construction.
     pub fn set_task_run_id(&mut self, task_run_id: String) {
+        self.a11y = self
+            .a11y
+            .take()
+            .map(|own| own.for_owner(Owner::Run(task_run_id.clone())));
         self.runtime_context = RuntimeContext::with_task_run_id(&task_run_id);
         self.task_run_id = Some(task_run_id);
     }
@@ -537,6 +559,7 @@ impl StepExecutor {
         )
         .with_path_scope_policy(self.path_scope_policy.clone())
         .with_account(self.account.clone())
+        .with_a11y(self.a11y.clone())
         .with_security_policy(security_policy.clone())
         .with_audit_logger(audit_logger.clone());
 

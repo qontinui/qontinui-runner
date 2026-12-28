@@ -11,7 +11,8 @@ platform-specific work to per-OS adapters that all implement
 accessibility/
   mod.rs                  - AccessibilityManager facade, TreeCache, RefManager,
                             FusionEngine, event broadcast.
-  connections.rs          - One manager per HTTP client (see "Connections").
+  connections.rs          - One manager per HTTP client, workflow run and the
+                            Explorer (see "Connections").
   traits.rs               - PlatformAdapter trait. The public contract every
                             adapter (including any future JAB adapter) meets.
   model.rs                - UnifiedNode, UnifiedRole, InteractionPattern, etc.
@@ -40,8 +41,9 @@ for the current target via `cfg`. No runtime OS branching.
 ## Connections
 
 An `AccessibilityManager` holds one target, one tree and one set of refs, so
-two clients that share a manager replace each other's. `connections.rs` gives a
-client of the `/a11y/*` routes a manager of its own:
+two clients that share a manager replace each other's. `connections.rs` holds
+the one registry of them, which is Tauri managed state. It gives a client of the
+`/a11y/*` routes a manager of its own:
 
 | Request | Connection |
 |---|---|
@@ -63,8 +65,26 @@ client of the `/a11y/*` routes a manager of its own:
 - After a failed connect without an id, whether the shared connection still has
   its previous window depends on the adapter: AT-SPI keeps it, UIA disconnects
   first.
-- Own connections do not save refs to disk; the file is named after the backend
-  only.
+- Only the shared connection saves refs to disk; the file is named after the
+  backend only.
+
+Inside the runner a connection is found by its `Owner`. It does not expire and
+does not count toward the 32:
+
+| Owner | Ends |
+|---|---|
+| The Accessibility Explorer | When it disconnects |
+| A workflow run, by its task run id | When the run ends, also by an error, a cancel or a panic |
+| A step executor without a run id | With the executor |
+
+- All step executors of a run hold the run's connection, so a capture in setup
+  can be used in verification. `LoopController::run` ends it when it returns.
+- A `native_accessibility` capture that names another target than the connected
+  one moves there. Without a target it stays, or reads the desktop if nothing is
+  connected.
+- The other actions use the last capture. One that names another target is
+  refused, because its ref belongs to the captured target.
+- The durable (Restate) executor has no app handle, so these steps fail there.
 
 Several managers therefore live in one process, and an adapter must keep its
 state to itself. The one shared piece is the Java Access Bridge DLL, which is

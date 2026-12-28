@@ -234,7 +234,7 @@ steps:
 \`\`\`
 
 **Available actions:**
-- \`capture\` — connect + capture tree (auto-connects if not connected)
+- \`capture\` — connect to the step's target + capture tree
 - \`click\` / \`type\` / \`focus\` — interact with an element by ref
 - \`query\` — find elements by role/label
 - \`ai_context\` — generate the AI-readable tree summary
