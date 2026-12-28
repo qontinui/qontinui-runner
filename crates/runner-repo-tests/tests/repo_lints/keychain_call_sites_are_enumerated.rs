@@ -41,7 +41,7 @@
 //! named here. It makes the ordinary way of adding one impossible to
 //! merge unnoticed. Plan `2026-10-05-runner-unit-tests-write-to-the-real-os-keychain`.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

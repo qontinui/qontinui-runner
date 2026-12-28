@@ -67,7 +67,7 @@
 //! declaration. What still argues for a `cargo test` is that it runs
 //! unconditionally, with no `paths:` filter of its own to keep honest.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

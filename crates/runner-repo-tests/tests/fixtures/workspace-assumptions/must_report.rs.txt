@@ -1,7 +1,7 @@
 // Positive fixture: every cfg'd construct below ENDS early (a field, a
 // variant, a match arm), so each production hit after it MUST be reported.
 // Also the lexer's hard cases. Read as TEXT by
-// tests/workspace_assumptions_are_enumerated.rs; never compiled.
+// tests/repo_lints/workspace_assumptions_are_enumerated.rs; never compiled.
 struct Handles {
     #[cfg(target_os = "windows")]
     stdout_raw_handle: Option<isize>,

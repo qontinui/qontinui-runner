@@ -1232,7 +1232,7 @@ mod server_mode_gate_tests {
         // is unset and reads as `false` ("has a webview") — the same default
         // asserted by `webview_recovery::server_mode_flag_defaults_to_false_when_unset`.
         // That default is exactly why the ordering guard in
-        // `tests/server_mode_flag_precedes_http_listener.rs` exists: if the
+        // `tests/repo_lints/server_mode_flag_precedes_http_listener.rs` exists: if the
         // HTTP listener could ever bind before `set_server_mode`, this gate
         // would silently read `false` on a headless runner and the 30-second
         // hang would come straight back.

@@ -484,7 +484,7 @@ So `gh workflow run <workflow> --ref main` — the obvious way to refresh a stal
 
 **"PRs are landing" is not evidence the gate is clear.** `main-red` is consulted at **enqueue**, not at land. Already-queued PRs sail through a frozen red while every new one is refused, so the train looks alive from the outside the entire time.
 
-The remedy, and the invariant that makes it available: every paths-filtered workflow lists **its own file** in its `paths:`, so editing the workflow is itself a valid thaw — landing that edit fires a fresh `push` run. That also means a PR editing a paths-filtered gate actually runs the gate, instead of landing unexercised. `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs` enforces both halves; if you add a `paths:` filter, add the workflow's own path to it.
+The remedy, and the invariant that makes it available: every paths-filtered workflow lists **its own file** in its `paths:`, so editing the workflow is itself a valid thaw — landing that edit fires a fresh `push` run. That also means a PR editing a paths-filtered gate actually runs the gate, instead of landing unexercised. `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs` enforces both halves; if you add a `paths:` filter, add the workflow's own path to it.
 
 Use a dispatch to learn whether a drift is really fixed. Use a push to tell coord.
 
