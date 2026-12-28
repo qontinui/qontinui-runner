@@ -4,6 +4,9 @@
  * dropped and recorded, and Force close is its own path.
  */
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -282,5 +285,33 @@ describe("a dead tab whose session may still be running", () => {
       expect(fx.dropTab).not.toHaveBeenCalled();
       expect(fx.recordClosed).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe("graceful outcome coverage", () => {
+  /** `GracefulExitOutcome`'s variants, as their serde `snake_case` tags. */
+  function rustOutcomeTags(): string[] {
+    const src = readFileSync(
+      resolve(process.cwd(), "src-tauri/src/terminal/graceful_exit.rs"),
+      "utf8",
+    );
+    const body = /pub enum GracefulExitOutcome \{\r?\n([\s\S]*?)\r?\n\}/.exec(src)?.[1] ?? "";
+    return [...body.matchAll(/^ {4}([A-Z]\w*)/gm)].map((m) =>
+      m[1].replace(/(?!^)([A-Z])/g, "_$1").toLowerCase(),
+    );
+  }
+
+  it("has a worded result for every outcome the runner can answer", () => {
+    const tags = rustOutcomeTags();
+    expect(tags).toContain("no_close_authority");
+    for (const outcome of tags) {
+      expect(describeGracefulOutcome({ outcome }).detail).not.toMatch(/unrecognised/);
+    }
+  });
+
+  it("reads a missing close authority as not closed, never unknown", () => {
+    const r = describeGracefulOutcome({ outcome: "no_close_authority", claude_pids: [7] });
+    expect(r.state).toBe("not-closed");
+    expect(r.detail).toContain("Force close");
   });
 });
