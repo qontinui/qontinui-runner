@@ -272,7 +272,7 @@ name: forbid untimed subprocess waits
 # call explicitly.
 #
 # SELF-PROTECTION — BOTH THIS FILE AND THE CHECKER HAVE IT, COMPARED DIFFERENTLY.
-# ci-integrity.yml triggers on `.github/workflows/**`, `.github/actions/**` and
+# ci-integrity.yml guards `.github/workflows/**`, `.github/actions/**` and
 # `scripts/check_untimed_subprocess.py`. This file is digested as PARSED YAML —
 # WHOLE mappings, not a chosen list of fields, which is what makes new Actions
 # syntax captured by default. So a PR that deletes this workflow or changes its
@@ -301,7 +301,8 @@ name: forbid untimed subprocess waits
 # repo that actively stacks PRs (stacked-pr-fastlane.yml) — and a later
 # re-target fires the `edited` activity type, which a default
 # `pull_request_target` trigger does not listen for. #1253 removed that base
-# filter; ci-integrity.yml's own header records why.
+# filter. The guard now starts from ci-integrity-trigger.yml, which has no filter
+# and listens for `edited`; ci-integrity.yml's own header records why.
 
 # A RE-RUN PICKS UP *LIVE* INPUTS ONLY — AND THE TREE IS NOT ONE OF THEM.
 #

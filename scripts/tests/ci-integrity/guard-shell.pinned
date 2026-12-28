@@ -1,4 +1,92 @@
 set -euo pipefail
+if ! [[ "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+echo "::error::The triggering run names no commit sha; nothing can be judged."
+exit 1
+fi
+CHECK_ID=""
+for attempt in 1 2 3; do
+if CHECK_ID="$(gh api -X POST "repos/${REPO}/check-runs" \
+-f name='Guard gating workflows from self-edits' \
+-f head_sha="${HEAD_SHA}" -f status=in_progress \
+-f details_url="${RUN_URL}" --jq '.id')" && [[ "${CHECK_ID}" =~ ^[0-9]+$ ]]; then
+break
+fi
+CHECK_ID=""
+sleep "$((attempt * 5))"
+done
+if [ -z "${CHECK_ID}" ]; then
+echo "::error::Could not create the check run on ${HEAD_SHA}."
+exit 1
+fi
+VERDICT=""
+GUARD_LOG="${RUNNER_TEMP}/guard.log"
+exec 3>&1 > "${GUARD_LOG}" 2>&1
+finish() {
+local rc=$? conclusion=failure title='Undeclared or unverifiable gating change' attempt summary
+trap - EXIT
+set +e
+exec 1>&3 2>&1
+cat "${GUARD_LOG}"
+if [ "${rc}" -eq 0 ] && [ "${VERDICT}" = pass ]; then
+conclusion=success
+title='CI integrity intact'
+fi
+summary="$(tail -n 200 "${GUARD_LOG}" | tail -c 30000 | sed 's/^/    /')"
+for attempt in 1 2 3; do
+if gh api -X PATCH "repos/${REPO}/check-runs/${CHECK_ID}" \
+-f status=completed -f conclusion="${conclusion}" \
+-f "output[title]=${title}" -f "output[summary]=${summary}" > /dev/null; then
+echo "Published '${conclusion}' on ${HEAD_SHA}."
+exit 0
+fi
+sleep "$((attempt * 5))"
+done
+echo "::error::Could not publish '${conclusion}'; the check on ${HEAD_SHA} stays in_progress."
+exit 1
+}
+trap finish EXIT
+LISTED="$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '.[].number')"
+SEEN=" "; OPEN_PRS=""; CLOSED_PRS=""
+for n in ${RUN_PRS} ${LISTED}; do
+if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
+echo "::error::Not a pull request number: refusing to guess."
+exit 1
+fi
+case "${SEEN}" in *" ${n} "*) continue ;; esac
+SEEN="${SEEN}${n} "
+ROW="$(gh api "repos/${REPO}/pulls/${n}" --jq '[.head.sha, .base.sha, .state] | join(" ")')"
+read -r row_head row_base row_state <<< "${ROW}"
+[ "${row_head}" = "${HEAD_SHA}" ] || continue
+if [ "${row_state}" = open ]; then
+OPEN_PRS="${OPEN_PRS}${n} ${row_base}"$'\n'
+else
+CLOSED_PRS="${CLOSED_PRS}${n} ${row_base}"$'\n'
+fi
+done
+PRS="${OPEN_PRS:-${CLOSED_PRS}}"
+if [ "$(grep -c . <<< "${PRS}" || true)" -ne 1 ]; then
+echo "::error::Need exactly one pull request whose head is ${HEAD_SHA}; found:"
+printf '%s\n' "${PRS:-  none}"
+echo "None: the PR has moved on, and its new head gets its own check."
+echo "Several: close all but one, or push a different commit to one of them."
+exit 1
+fi
+read -r PR_NUMBER BASE_SHA <<< "${PRS}"
+if ! [[ "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+echo "::error::Could not read the base of PR ${PR_NUMBER}."
+exit 1
+fi
+echo "Judging PR ${PR_NUMBER} at ${HEAD_SHA}"
+pass() {
+local now
+now="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+if [ "${now}" != "${HEAD_SHA}" ]; then
+echo "::error::The PR's head moved while it was judged; the new head gets its own check."
+exit 1
+fi
+VERDICT=pass
+exit 0
+}
 read -r -d '' NON_GATING <<'NONGATING' || true
 CHANGED="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
 --jq '.[] | .filename, (.previous_filename // empty)')"
@@ -35,7 +123,7 @@ HIT_PATHS="${HIT_PATHS}${f}"$'\n'
 done <<< "${CHANGED}"
 if [ -z "${HIT_PATHS}" ]; then
 echo "No gating workflow modified — CI integrity intact."
-exit 0
+pass
 fi
 echo "Gating file(s) touched by this PR:"
 printf '%s' "${HIT_PATHS}" | sed 's/^/  - /'
@@ -108,8 +196,8 @@ if [ -z "${DECLARED}" ]; then
 echo "::error::This PR changes gating workflow(s) without declaring it:"
 printf '%s' "${HIT_PATHS}" | sed 's/^/  - /'
 echo ""
-echo "Declare it, then RE-RUN this job — applying a label does not"
-echo "re-trigger this workflow on its own:"
+echo "Declare it; applying the label or editing the PR body starts a new"
+echo "judge by itself:"
 if [ -n "${FINDINGS}" ]; then
 echo "  gh pr edit ${PR_NUMBER} --add-label 'ci:gate-change=alters-a-gate'"
 echo ""
@@ -162,7 +250,7 @@ echo "and add exactly these line(s) to the PR body:"
 printf '%s' "${MISSING}"
 echo ""
 fi
-echo "Then re-run this job. No operator is involved."
+echo "Either edit starts a new judge by itself. No operator is involved."
 exit 1
 fi
 fi
@@ -186,7 +274,15 @@ echo "No existing gate surface was altered — this change is purely additive."
 fi
 } > "${RUNNER_TEMP}/notice.md"
 cat "${RUNNER_TEMP}/notice.md" >> "${GITHUB_STEP_SUMMARY}"
+NOTICE_SHA="$(sha256sum < "${RUNNER_TEMP}/notice.md")"
+MARKER="<!-- ci-integrity ${NOTICE_SHA%% *} -->"
+POSTED="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+--jq '.[] | select(.user.login == "github-actions[bot]") | .body')"
+if ! grep -qF -- "${MARKER}" <<< "${POSTED}"; then
+printf '\n%s\n' "${MARKER}" >> "${RUNNER_TEMP}/notice.md"
 gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body-file "${RUNNER_TEMP}/notice.md"
+fi
 echo ""
 echo "Gating change declared, verified and recorded — CI integrity intact."
-PY body sha256 652a615f92617c3252406db51d30b4dfaaf62096d4a4458021ae9b1ee89748cf
+pass
+PY body sha256 ff60dd418919de7ab64a3f5bf05bc8a465358c42e1f692b1acbe1efcd2a2b275
