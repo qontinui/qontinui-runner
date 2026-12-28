@@ -518,6 +518,7 @@ where
 /// registry.
 #[cfg(test)]
 pub(crate) mod fake {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -537,6 +538,9 @@ pub(crate) mod fake {
         pub(crate) log: Mutex<Vec<String>>,
         /// A capture of the window "Slow" waits for a permit.
         pub(crate) slow: Semaphore,
+        /// How often the applications have restarted. What connected before the
+        /// last time holds windows that are gone.
+        restarts: AtomicUsize,
     }
 
     impl Desktop {
@@ -544,7 +548,12 @@ pub(crate) mod fake {
             Arc::new(Self {
                 log: Mutex::new(Vec::new()),
                 slow: Semaphore::new(0),
+                restarts: AtomicUsize::new(0),
             })
+        }
+
+        pub(crate) fn restart_applications(&self) {
+            self.restarts.fetch_add(1, Ordering::SeqCst);
         }
 
         /// A registry whose adapters see these windows, timed by `clock`.
@@ -554,6 +563,7 @@ pub(crate) mod fake {
                 Box::new(FakeAdapter {
                     desktop: desktop.clone(),
                     window: None,
+                    restarts: 0,
                 })
             });
             A11yConnections::with_adapters(adapters, clock)
@@ -578,10 +588,12 @@ pub(crate) mod fake {
     /// Reads a window with one button. Like the AT-SPI adapter, it sets its
     /// target at the end of a connect, so it keeps the old one when the new one
     /// is not found. Connecting to "Stuck" and disconnecting "Lingering" never
-    /// end.
+    /// end. "Broken" can be connected to but not read.
     struct FakeAdapter {
         desktop: Arc<Desktop>,
         window: Option<String>,
+        /// `Desktop::restarts` at the last connect.
+        restarts: usize,
     }
 
     fn node(name: String, role: UnifiedRole, children: Vec<UnifiedNode>) -> UnifiedNode {
@@ -619,7 +631,12 @@ pub(crate) mod fake {
         }
 
         async fn connect(&mut self, target: ConnectionTarget, _: u64) -> anyhow::Result<()> {
+            self.restarts = self.desktop.restarts.load(Ordering::SeqCst);
             match target {
+                ConnectionTarget::Desktop => {
+                    self.window = Some("Desktop".to_string());
+                    Ok(())
+                }
                 ConnectionTarget::WindowTitle(title) if title != "Missing" => {
                     if title == "Stuck" {
                         std::future::pending::<()>().await;
@@ -648,6 +665,10 @@ pub(crate) mod fake {
 
         async fn capture_tree(&self, _: Option<u32>, _: bool) -> anyhow::Result<UnifiedNode> {
             let window = self.window.clone().expect("a capture without a window");
+            let restarts = self.desktop.restarts.load(Ordering::SeqCst);
+            if window == "Broken" || self.restarts != restarts {
+                anyhow::bail!("{window} could not be read");
+            }
             if window == "Slow" {
                 self.desktop.slow.acquire().await?.forget();
             }

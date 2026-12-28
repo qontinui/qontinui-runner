@@ -43,11 +43,12 @@ use crate::commands::AppState;
 use crate::config_storage::ConfigStorage;
 use crate::database::pg::event_log::EventType;
 use crate::step_executor::executor_types::ExecutionStepConfig;
-use crate::step_executor::{hold_a11y_connection, StepExecutor};
+use crate::step_executor::{start_a11y_run, StepExecutor};
 use crate::workflow::dag_executor::NodeOutcome;
 use crate::workflow::dag_parser::dag_to_step_configs;
 use crate::workflow::dag_runtime::{DagRuntime, DagWorkflowResult, LayerAdvance};
 use crate::workflow::dag_schema::{ContextMode, DagNodeDef, DagWorkflowDef};
+use qontinui_runner_lib::accessibility::connections::RunConnection;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -88,14 +89,9 @@ pub async fn execute_dag_workflow(
     let pg_db = deps.app_state.pg_db.clone();
     let execution_id = deps.execution_id.clone();
 
-    // Each node has a step executor of its own. This keeps the run's
-    // accessibility connection from one node to the next, and ends it however
-    // the workflow is left.
-    let _a11y = deps
-        .app_handle
-        .as_ref()
-        .zip(deps.task_run_id.clone())
-        .and_then(|(app_handle, run_id)| hold_a11y_connection(app_handle, run_id));
+    // Each node has a step executor of its own; this is the accessibility
+    // connection they share. It ends however the workflow is left.
+    let a11y = deps.app_handle.as_ref().and_then(start_a11y_run);
 
     // ── Build runtime ────────────────────────────────────────────────────────
     let mut runtime =
@@ -332,6 +328,7 @@ pub async fn execute_dag_workflow(
                         let app_state_loop = deps.app_state.clone();
                         let config_storage_loop = deps.config_storage.clone();
                         let app_handle_loop = deps.app_handle.clone();
+                        let a11y_loop = a11y.as_ref().map(|run| run.connection());
                         let task_run_id_loop = deps.task_run_id.clone();
                         let pg_log_loop = pg.clone();
                         let exec_id_log_loop = exec_id.clone();
@@ -348,6 +345,7 @@ pub async fn execute_dag_workflow(
                                         app_state_loop,
                                         config_storage_loop,
                                         app_handle_loop,
+                                        a11y_loop,
                                         task_run_id_loop,
                                         &pg_log_loop,
                                         &exec_id_log_loop,
@@ -404,6 +402,7 @@ pub async fn execute_dag_workflow(
                     let app_state = deps.app_state.clone();
                     let config_storage = deps.config_storage.clone();
                     let app_handle = deps.app_handle.clone();
+                    let a11y = a11y.as_ref().map(|run| run.connection());
                     let task_run_id = deps.task_run_id.clone();
                     let pg_log = pg.clone();
                     let exec_id_log = exec_id.clone();
@@ -415,7 +414,7 @@ pub async fn execute_dag_workflow(
                     let fut = async move {
                         // Build a fresh StepExecutor for this node.
                         let mut executor =
-                            build_step_executor(app_state, config_storage, app_handle);
+                            build_step_executor(app_state, config_storage, app_handle, a11y);
                         if let Some(ref id) = task_run_id {
                             executor.set_task_run_id(id.clone());
                         }
@@ -610,6 +609,7 @@ async fn execute_loop_node(
     app_state: Arc<AppState>,
     config_storage: Arc<TokioMutex<ConfigStorage>>,
     app_handle: Option<tauri::AppHandle>,
+    a11y: Option<RunConnection>,
     task_run_id: Option<String>,
     pg_db: &crate::database::pg::PgDb,
     execution_id: &str,
@@ -682,6 +682,7 @@ async fn execute_loop_node(
                 app_state.clone(),
                 config_storage.clone(),
                 app_handle.clone(),
+                a11y.clone(),
             );
             if let Some(ref id) = task_run_id {
                 executor.set_task_run_id(id.clone());
@@ -994,17 +995,21 @@ async fn journal_append(
 ///
 /// Each parallel node task creates its own executor to avoid shared mutable
 /// state across concurrent futures. Because all expensive resources
-/// (`AppState`, `ConfigStorage`) are behind `Arc`, this is cheap.
+/// (`AppState`, `ConfigStorage`) are behind `Arc`, this is cheap. `a11y` is the
+/// accessibility connection the nodes of one run share.
 fn build_step_executor(
     app_state: Arc<AppState>,
     config_storage: Arc<TokioMutex<ConfigStorage>>,
     app_handle: Option<tauri::AppHandle>,
+    a11y: Option<RunConnection>,
 ) -> StepExecutor {
-    if let Some(handle) = app_handle {
+    let mut executor = if let Some(handle) = app_handle {
         StepExecutor::with_app_handle(app_state, config_storage, handle)
     } else {
         StepExecutor::new(app_state, config_storage)
-    }
+    };
+    executor.set_a11y(a11y);
+    executor
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
