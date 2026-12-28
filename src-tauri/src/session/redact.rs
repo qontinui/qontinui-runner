@@ -36,14 +36,19 @@ static SECRET_RE: Lazy<Regex> = Lazy::new(|| {
 /// `COORD_PROXY_KEY` / `QONTINUI_…` credential environment variables, most of
 /// which [`SECRET_RE`] has no word for or misses behind an escaped quote.
 /// Covers header lines, `NAME=value`, JSON at any escape depth, quoted call
-/// arguments, indexed assignment, and a `${VAR:-default}` reference's default.
+/// arguments, indexed assignment, a one-element array, and a
+/// `${VAR:-default}` reference's default. An unquoted value must be on the
+/// name's own line, so an empty credential never takes the next line's name
+/// for its value.
 ///
 /// The name has no leading `\b`: raw transcript JSONL spells a line break as
 /// `\` + `n`, and that `n` is a word character sitting right before the name.
 ///
 /// The minimum-length bound keeps short or bracketed placeholders unmasked; a
-/// longer word after `name:` is masked, which is the safe direction. Not caught:
-/// a bare value with no name beside it, a `{"name": …, "value": …}` pair, a
+/// longer word after the separator, or the next name in a quoted list, is
+/// masked, which is the safe direction. Known gaps, among others: a bare value
+/// with no name beside it, a `{"name": …, "value": …}` pair, whitespace-only
+/// (table) separation, a value wrapped in a call (`Some("…")`) or backticks, a
 /// colour code between name and value, and a value cut from its name by a PTY
 /// read boundary.
 static PROXY_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
@@ -51,7 +56,7 @@ static PROXY_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
         r#"(?i)(x-(?:coord|qontinui)-[a-z0-9-]*(?:key|token|proof|secret)"#,
         r#"|x-ui-bridge-(?:auth|tab-key)|x-device-machine-key|coord_proxy_key"#,
         r#"|qontinui_[a-z0-9_]*(?:key|token|secret|password|nonce(?:_[a-z0-9_]+)?))"#,
-        r#"((?:(?:\\*["'])?\]?\s*(?:=>|[:=])\s*(?:\$?\\*["'])?|\\*["']\s*,\s*\\*["'])(?:\$\{[a-z0-9_]+:-)?)"#,
+        r#"((?:(?:\\*["'])?\]?\s*(?:=>|[:=])(?:\s*\[?\s*\$?\\*["']|[ \t]*\[?)|\\*["']\s*,\s*\\*["'])(?:\$\{[a-z0-9_]+:-)?)"#,
         r#"([A-Za-z0-9._~+/=-]{8,})"#,
     ))
     .expect("proxy header redaction regex is a valid literal")
@@ -209,11 +214,13 @@ pub fn redact_secrets(bytes: &[u8]) -> Vec<u8> {
     // PEM first: a key block's body is not `key=value`-shaped, and masking
     // it whole before the other sweeps keeps them from half-matching it.
     let masked = redact_pem(&text);
-    let masked = SECRET_RE.replace_all(&masked, |caps: &regex::Captures| {
-        // Keep the key + separator, mask only the value.
+    // Before SECRET_RE, whose separator crosses line breaks: after an empty
+    // `password:` it would mask a credential's name and leave its value.
+    let masked = PROXY_HEADER_RE.replace_all(&masked, |caps: &regex::Captures| {
         format!("{}{}{}", &caps[1], &caps[2], MASK)
     });
-    let masked = PROXY_HEADER_RE.replace_all(&masked, |caps: &regex::Captures| {
+    let masked = SECRET_RE.replace_all(&masked, |caps: &regex::Captures| {
+        // Keep the key + separator, mask only the value.
         format!("{}{}{}", &caps[1], &caps[2], MASK)
     });
     let masked = BEARER_RE.replace_all(&masked, |caps: &regex::Captures| {
@@ -537,6 +544,9 @@ mod tests {
                 (format!("$h['{name}'] = '"), "'"),
                 (format!("\"{name}\" => \""), "\""),
                 (format!("{name}=$'"), "'"),
+                (format!("{{\"{name}\": [\""), "\"]}"),
+                (format!("map[{name}:["), "]]"),
+                (format!("{{\"{name}\":\n  \""), "\"}"),
                 // A word character directly before the name.
                 (format!("PATH=/bin\\n{name}="), "\\nHOME=/x"),
                 (format!("Host: a\\r\\n{name}: "), "\\r\\n"),
@@ -555,11 +565,43 @@ mod tests {
     #[test]
     fn redacts_credential_names_behind_escaped_quotes() {
         let value = ["01234567", "89abcdef"].concat().repeat(2);
-        for name in ["X-Coord-Admin-Secret", "QONTINUI_SAMPLE_TOKEN"] {
+        for name in [
+            "X-Coord-Admin-Secret",
+            "X-Qontinui-Sample-Token",
+            "QONTINUI_SAMPLE_TOKEN",
+            "QONTINUI_SAMPLE_SECRET",
+            "QONTINUI_SAMPLE_PASSWORD",
+        ] {
             let input = format!("{{\\\"{name}\\\":\\\"{value}\\\"}}");
             let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
             assert_eq!(out, format!("{{\\\"{name}\\\":\\\"{MASK}\\\"}}"));
         }
+    }
+
+    #[test]
+    fn an_empty_credential_does_not_hide_the_next_line() {
+        let value = ["01234567", "89abcdef"].concat().repeat(2);
+        for (before, after) in [
+            ("X-Coord-Mcp-Proxy-Key:\nX-Qontinui-Loopback-Key: ", ""),
+            (
+                "QONTINUI_RUNNER_LOOPBACK_KEY=\nQONTINUI_PERMREQ_KEY=\"",
+                "\"",
+            ),
+        ] {
+            let input = format!("{before}{value}{after}");
+            let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
+            assert_eq!(out, format!("{before}{MASK}{after}"));
+        }
+        // SECRET_RE still over-masks across the break; the value must not leak.
+        for before in [
+            "Password:\nX-Coord-Mcp-Proxy-Key: ",
+            "QONTINUI_API_TOKEN=\nQONTINUI_PERMREQ_KEY=\"",
+        ] {
+            let out = redact_secrets(format!("{before}{value}").as_bytes());
+            assert!(!String::from_utf8(out).unwrap().contains(&value));
+        }
+        let input: &[u8] = b"QONTINUI_PERMREQ_KEY=\nQONTINUI_HOME=/home/user";
+        assert_eq!(redact_secrets(input), input);
     }
 
     #[test]
