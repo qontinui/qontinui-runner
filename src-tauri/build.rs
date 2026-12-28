@@ -926,7 +926,7 @@ fn guard_bundled_postgres_pin() {
             "\n\nqontinui-runner: {reason}\n\n\
              Start cargo inside the qontinui-runner checkout (its .cargo/config.toml \
              sets the pin), or export the pin yourself, e.g.\n\
-             \x20   POSTGRESQL_VERSION='=18.6.0' cargo build --manifest-path ...\n\n\
+             \x20   POSTGRESQL_VERSION='=18.7.0' cargo build --manifest-path ...\n\n\
              A runner that embeds another PostgreSQL major cannot open an existing \
              cluster's data dir.\n"
         ),
