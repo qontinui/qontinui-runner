@@ -80,7 +80,11 @@
 # 207 -> 206 (qontinui-runner#2920): claude_resume_sniff.rs is_claude_program's
 # unreviewed suffix list went with the move to CLI profiles; its successor,
 # cli_profile program_stem, is reviewed below as fallback_correct. A fall, held.
-unreviewed_ceiling = 206
+# 206 -> 204 (plan 2026-12-27-accessibility-capture-reads-the-wrong-scope): two
+# unreviewed cfg(windows) rows of accessibility/mod.rs, last_connected_target_is_jvm
+# and window_class_for_target, are gone with their functions. The three functions
+# that replaced them are reviewed below as fallback_correct. A fall, held.
+unreviewed_ceiling = 204
 
 # First triage pass (plan 2026-09-20-published-runner-parity-count-comes-from-a-run-not-from-reports Phase 4):
 # every supervisor_dependency, tenant_literal and machine_path key. The
@@ -1188,4 +1192,39 @@ disposition = "fallback_correct"
 note = "Keeps an account command that names a script launcher (.cmd/.bat/.ps1) as an opaque alias, so the operator's own wrapper runs as typed. A string check on the configured command; on every other OS such names do not occur and the check never matches. No Windows tool is invoked."
 reviewed = [
     "if [\".cmd\", \".bat\", \".ps1\"].iter().any(|x| lower.ends_with(x)) {",
+]
+
+# The accessibility manager's choice between two adapters. Only Windows has two:
+# UIA, and the Java Access Bridge (JAB) for Java windows, which UIA reads as
+# empty. The cfg(not(windows)) arm of connect_adapter connects the one platform
+# adapter to every target.
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/accessibility/mod.rs"
+symbol = "AccessibilityManager::replace_adapter"
+disposition = "fallback_correct"
+note = "Swaps UIA for JAB or back and disconnects the outgoing one; called only from the cfg(windows) arm of connect_adapter. Linux (AT-SPI) and macOS (AX) have one adapter for all windows, Java ones included, so the manager keeps the one it was made with and there is nothing to swap."
+reviewed = [
+    "cfg(windows)-only fn `replace_adapter` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/accessibility/mod.rs"
+symbol = "resolve_window"
+disposition = "fallback_correct"
+note = "Finds the HWND of a target for its window class, which picks UIA or JAB, and its pid, for the jabswitch hint. Not how a target is found: every adapter, UIA too, looks its target up itself in connect(). Linux and macOS have no adapter to pick and no jabswitch, so nothing there needs it."
+reviewed = [
+    "cfg(windows)-only fn `resolve_window` has no cfg(not(windows)) sibling in this file",
+]
+
+[[disposition]]
+class = "os_bound_tooling"
+file = "src/accessibility/mod.rs"
+symbol = "window_class"
+disposition = "fallback_correct"
+note = "GetClassNameW on the window that resolve_window found, compared with the Swing, AWT and SWT class names. A Win32 window class has no counterpart in AT-SPI or AX, and no adapter choice depends on it there. A class that cannot be read is None and leaves the window to UIA."
+reviewed = [
+    "cfg(windows)-only fn `window_class` has no cfg(not(windows)) sibling in this file",
 ]
