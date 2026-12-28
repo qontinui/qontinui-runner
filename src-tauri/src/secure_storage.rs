@@ -674,6 +674,67 @@ struct StoredTokens {
     interactive_signed_out: bool,
 }
 
+/// The credentials the store held at one moment, taken by a background mint
+/// BEFORE it presents one of them, so the write that follows can tell whether
+/// the person signed out, or signed in again, while the request was running.
+///
+/// No `Debug`: every field is a bearer.
+#[derive(Clone, Default)]
+pub struct CredentialSnapshot {
+    access_token: Option<String>,
+    oauth_access_token: Option<String>,
+    oauth_refresh_token: Option<String>,
+    device_machine_key: Option<String>,
+    tenant_device_jwts: std::collections::BTreeMap<String, String>,
+    interactive_signed_out: bool,
+    /// Matches no store: what is being presented is already not what the store
+    /// holds, or the store could not be read.
+    superseded: bool,
+}
+
+impl CredentialSnapshot {
+    /// A snapshot no later store matches, so nothing is written against it.
+    pub fn superseded() -> Self {
+        Self {
+            superseded: true,
+            ..Self::default()
+        }
+    }
+
+    /// The device JWT in the default (`access_token`) slot.
+    pub fn access_token(&self) -> Option<&str> {
+        self.access_token.as_deref()
+    }
+
+    /// Whether the person had signed out when the snapshot was taken.
+    pub fn signed_out(&self) -> bool {
+        self.interactive_signed_out
+    }
+
+    /// This snapshot, for a mint that presents the Cognito `bearer`. A bearer
+    /// that is not the one the store held belongs to a session that ended
+    /// before the snapshot was taken.
+    pub fn presenting_cognito(self, bearer: Option<&str>) -> Self {
+        match bearer {
+            Some(b) if self.oauth_access_token.as_deref().map(str::trim) != Some(b.trim()) => {
+                Self::superseded()
+            }
+            _ => self,
+        }
+    }
+
+    /// Does the store still hold the credentials this snapshot was taken from?
+    /// The Cognito ACCESS token is left out: it is renewed hourly inside one
+    /// session, and the refresh token is what names the session.
+    fn still_held(&self, now: &StoredTokens) -> bool {
+        !self.superseded
+            && self.access_token == now.access_token
+            && self.oauth_refresh_token == now.oauth_refresh_token
+            && self.device_machine_key == now.device_machine_key
+            && self.interactive_signed_out == now.interactive_signed_out
+    }
+}
+
 /// Write posture for a read-modify-write over a possibly-unreadable store.
 ///
 /// Every credential writer here is read-modify-write: load the whole struct,
@@ -981,6 +1042,80 @@ impl SecureStorage {
         let out = modify(&mut tokens);
         self.save_tokens(&tokens)?;
         Ok(out)
+    }
+
+    /// [`Self::locked_rmw`] that writes only when `unchanged` still holds under
+    /// the store lock. `Ok(false)` = the store moved on, and nothing was
+    /// written. Refuses over an unreadable store, like every background write.
+    fn locked_write_if(
+        &self,
+        unchanged: impl FnOnce(&StoredTokens) -> bool,
+        modify: impl FnOnce(&mut StoredTokens),
+    ) -> Result<bool> {
+        let _guard = self.lock_store()?;
+        let mut tokens = self.load_tokens_for_write()?;
+        if !unchanged(&tokens) {
+            return Ok(false);
+        }
+        modify(&mut tokens);
+        self.save_tokens(&tokens)?;
+        Ok(true)
+    }
+
+    /// The credentials the store holds now. See [`CredentialSnapshot`].
+    pub fn credential_snapshot(&self) -> Result<CredentialSnapshot> {
+        let t = self.load_tokens()?;
+        Ok(CredentialSnapshot {
+            access_token: t.access_token,
+            oauth_access_token: t.oauth_access_token,
+            oauth_refresh_token: t.oauth_refresh_token,
+            device_machine_key: t.device_machine_key,
+            tenant_device_jwts: t.tenant_device_jwts,
+            interactive_signed_out: t.interactive_signed_out,
+            superseded: false,
+        })
+    }
+
+    /// Store a re-minted device JWT in the `access_token` slot, only if the
+    /// store still holds the credentials in `held`. `Ok(false)` = a sign-out or
+    /// a new sign-in came first, and nothing was written.
+    ///
+    /// The token is also filed under `mirror`'s tenant slot in the same write,
+    /// if that slot still holds what `held` saw there: a slot removed or
+    /// replaced meanwhile is left as it is.
+    #[track_caller]
+    pub fn store_access_token_if_unchanged(
+        &self,
+        held: &CredentialSnapshot,
+        access_token: &str,
+        mirror: Option<uuid::Uuid>,
+    ) -> Result<bool> {
+        let caller = std::panic::Location::caller();
+        let mut mirrored = false;
+        let stored = self.locked_write_if(
+            |now| held.still_held(now),
+            |tokens| {
+                tokens.access_token = Some(access_token.to_string());
+                tokens.refresh_token = Some(String::new());
+                let Some(key) = mirror.map(|t| Self::tenant_device_jwt_key(&t)) else {
+                    return;
+                };
+                if tokens.tenant_device_jwts.get(&key) == held.tenant_device_jwts.get(&key) {
+                    tokens
+                        .tenant_device_jwts
+                        .insert(key, access_token.trim().to_string());
+                    mirrored = true;
+                }
+            },
+        )?;
+        if stored {
+            info!(
+                "Re-minted device JWT stored in secure file storage (tenant={mirror:?} \
+                 mirrored={mirrored} caller={caller} {})",
+                process_attribution()
+            );
+        }
+        Ok(stored)
     }
 
     /// `true` iff the store file EXISTS but cannot be read/decrypted/parsed.
@@ -1418,6 +1553,28 @@ impl SecureStorage {
         Ok(())
     }
 
+    /// Store a refreshed Cognito session, only if the store still holds the
+    /// refresh token that was `presented` for it. `Ok(false)` = that session
+    /// was signed out or replaced meanwhile, and nothing was written.
+    pub fn store_oauth_tokens_if_unchanged(
+        &self,
+        presented: &str,
+        access_token: &str,
+        id_token: &str,
+        refresh_token: &str,
+        expires_at: i64,
+    ) -> Result<bool> {
+        self.locked_write_if(
+            |now| now.oauth_refresh_token.as_deref() == Some(presented),
+            |tokens| {
+                tokens.oauth_access_token = Some(access_token.to_string());
+                tokens.oauth_id_token = Some(id_token.to_string());
+                tokens.oauth_refresh_token = Some(refresh_token.to_string());
+                tokens.oauth_expires_at = Some(expires_at);
+            },
+        )
+    }
+
     /// Retrieves the Cognito access token.
     pub fn get_oauth_access_token(&self) -> Result<String> {
         let tokens = self.load_tokens()?;
@@ -1661,6 +1818,74 @@ impl SecureStorage {
             process_attribution()
         );
         Ok(())
+    }
+
+    /// Replace one tenant's device JWT, only if its slot still holds
+    /// `observed`, the token that was presented for the new one. `Ok(false)` =
+    /// the slot was cleared or replaced meanwhile, and nothing was written.
+    #[track_caller]
+    pub fn store_tenant_device_jwt_if_unchanged(
+        &self,
+        tenant_id: &uuid::Uuid,
+        observed: &str,
+        jwt: &str,
+    ) -> Result<bool> {
+        let caller = std::panic::Location::caller();
+        let key = Self::tenant_device_jwt_key(tenant_id);
+        let stored = self.locked_write_if(
+            |now| now.tenant_device_jwts.get(&key).map(String::as_str) == Some(observed),
+            |tokens| {
+                tokens
+                    .tenant_device_jwts
+                    .insert(key.clone(), jwt.to_string());
+            },
+        )?;
+        if stored {
+            info!(
+                "Per-tenant device JWT stored for tenant {tenant_id} (conditional; \
+                 caller={caller} {})",
+                process_attribution()
+            );
+        }
+        Ok(stored)
+    }
+
+    /// Fill one tenant's slot with a JWT minted by presenting ANOTHER
+    /// credential of this store: only if the slot still holds `observed`, and
+    /// only while `presenter` is still held. `Ok(false)` = either changed, and
+    /// nothing was written.
+    #[track_caller]
+    pub fn seed_tenant_device_jwt_if_unchanged(
+        &self,
+        tenant_id: &uuid::Uuid,
+        observed: Option<&str>,
+        presenter: &str,
+        jwt: &str,
+    ) -> Result<bool> {
+        let caller = std::panic::Location::caller();
+        let key = Self::tenant_device_jwt_key(tenant_id);
+        let stored = self.locked_write_if(
+            |now| {
+                now.tenant_device_jwts.get(&key).map(String::as_str) == observed
+                    && now
+                        .access_token
+                        .iter()
+                        .chain(now.tenant_device_jwts.values())
+                        .any(|held| held.trim() == presenter.trim())
+            },
+            |tokens| {
+                tokens
+                    .tenant_device_jwts
+                    .insert(key.clone(), jwt.to_string());
+            },
+        )?;
+        if stored {
+            info!(
+                "Per-tenant device JWT stored for tenant {tenant_id} (seeded; caller={caller} {})",
+                process_attribution()
+            );
+        }
+        Ok(stored)
     }
 
     /// Retrieve the device JWT for one tenant binding. `Ok(None)` when no
