@@ -4058,9 +4058,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         .manage(instance_manager) // For multi-instance management (dev feature)
         .manage(session_manager) // For interactive AI session commands
         .manage(terminal_manager) // For embedded PTY terminal sessions
-        .manage(tokio::sync::Mutex::new(
-            qontinui_runner_lib::accessibility::AccessibilityManager::default(),
-        )) // Native cross-platform accessibility API
+        // The accessibility connections of the Explorer, workflow runs and, through
+        // `mcp_api::create_router`, the HTTP clients.
+        .manage(qontinui_runner_lib::accessibility::connections::A11yConnections::native())
         .manage(std::sync::Arc::new(
             commands::spec_sync_state::SpecSyncStateBus::new(),
         )) // P2 SSE remediation: useSpecSync progress mirror, consumed by /ui-bridge/sdk/spec-sync/{status,stream}

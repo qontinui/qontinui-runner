@@ -12649,8 +12649,10 @@ pub fn create_router(
         ui_bridge_event_sequence: std::sync::atomic::AtomicI64::new(0),
         knowledge_graph_cache: Arc::new(tokio::sync::RwLock::new(None)),
         graph_cache_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        a11y_connections: qontinui_runner_lib::accessibility::connections::A11yConnections::native(
-        ),
+        a11y_connections: app_handle
+            .state::<qontinui_runner_lib::accessibility::connections::A11yConnections>()
+            .inner()
+            .clone(),
         physical_device_registry: Arc::new(
             crate::mcp::physical_device::PhysicalDeviceRegistry::new(),
         ),

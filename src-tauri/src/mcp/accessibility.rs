@@ -250,8 +250,8 @@ async fn handle_connect(
 }
 
 async fn connect(clients: &A11yClients, req: &ConnectRequest) -> Result<Value, Refusal> {
-    let target = parse_connection_target(&req.target)
-        .map_err(|e| Refusal::new(StatusCode::BAD_REQUEST, e))?;
+    let target = ConnectionTarget::parse(&req.target)
+        .map_err(|e| Refusal::new(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     if req.own_connection && req.connection_id.is_none() {
         let OpenedConnection { id, backend } = clients.0.open(target, CONNECT_TIMEOUT_MS).await?;
@@ -514,60 +514,57 @@ where
         ))
 }
 
-// ============================================================================
-// Helpers
-// ============================================================================
-
-/// Parse a user-facing target string into a `ConnectionTarget`.
-fn parse_connection_target(target: &str) -> Result<ConnectionTarget, String> {
-    let lower = target.to_lowercase();
-
-    if lower == "desktop" {
-        return Ok(ConnectionTarget::Desktop);
-    }
-
-    if let Some(pid_str) = lower.strip_prefix("pid:") {
-        let pid: u32 = pid_str
-            .trim()
-            .parse()
-            .map_err(|_| format!("Invalid PID: {}", pid_str))?;
-        return Ok(ConnectionTarget::ProcessId(pid));
-    }
-
-    Ok(ConnectionTarget::WindowTitle(target.to_string()))
-}
-
+/// Windows and an adapter that reads them, for the tests of every caller of the
+/// registry.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+pub(crate) mod fake {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use axum::http::Request;
-    use qontinui_runner_lib::accessibility::connections::{IDLE_LIMIT, MAX_OWN_CONNECTIONS};
+    use qontinui_runner_lib::accessibility::connections::{A11yConnections, AdapterFactory, Clock};
     use qontinui_runner_lib::accessibility::events::A11yEvent;
     use qontinui_runner_lib::accessibility::model::{
-        InteractionPattern, NodeSource, UnifiedNode, UnifiedState,
+        InteractionPattern, NodeSource, UnifiedNode, UnifiedRole, UnifiedState,
     };
-    use qontinui_runner_lib::accessibility::traits::{InteractionParams, PlatformAdapter};
+    use qontinui_runner_lib::accessibility::traits::{
+        ConnectionTarget, InteractionParams, InteractionResult, PlatformAdapter,
+    };
     use tokio::sync::{mpsc, Semaphore};
-    use tower::ServiceExt;
 
     /// The windows every fake adapter of one test sees.
-    struct Desktop {
+    pub(crate) struct Desktop {
         /// What was done, in order: `click A`, `type hello into A`, `disconnect A`.
-        log: Mutex<Vec<String>>,
+        pub(crate) log: Mutex<Vec<String>>,
         /// A capture of the window "Slow" waits for a permit.
-        slow: Semaphore,
+        pub(crate) slow: Semaphore,
     }
 
     impl Desktop {
-        fn log(&self) -> Vec<String> {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                log: Mutex::new(Vec::new()),
+                slow: Semaphore::new(0),
+            })
+        }
+
+        /// A registry whose adapters see these windows, timed by `clock`.
+        pub(crate) fn connections(self: &Arc<Self>, clock: Clock) -> A11yConnections {
+            let desktop = self.clone();
+            let adapters: AdapterFactory = Arc::new(move || -> Box<dyn PlatformAdapter> {
+                Box::new(FakeAdapter {
+                    desktop: desktop.clone(),
+                    window: None,
+                })
+            });
+            A11yConnections::with_adapters(adapters, clock)
+        }
+
+        pub(crate) fn log(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
         }
 
         /// Wait for `entry`: idle connections are ended on tasks of their own.
-        async fn logged(&self, entry: &str) {
+        pub(crate) async fn logged(&self, entry: &str) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !self.log().iter().any(|e| e == entry) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -681,6 +678,18 @@ mod tests {
             vec![]
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::Desktop;
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use axum::http::Request;
+    use qontinui_runner_lib::accessibility::connections::{IDLE_LIMIT, MAX_OWN_CONNECTIONS};
+    use tower::ServiceExt;
 
     /// The real router over fake adapters and a clock the test moves.
     struct Runner {
@@ -691,26 +700,12 @@ mod tests {
 
     impl Runner {
         fn new() -> Self {
-            let desktop = Arc::new(Desktop {
-                log: Mutex::new(Vec::new()),
-                slow: Semaphore::new(0),
-            });
+            let desktop = Desktop::new();
             let now = Arc::new(Mutex::new(Instant::now()));
-            let connections = A11yConnections::with_adapters(
-                {
-                    let desktop = desktop.clone();
-                    Arc::new(move || -> Box<dyn PlatformAdapter> {
-                        Box::new(FakeAdapter {
-                            desktop: desktop.clone(),
-                            window: None,
-                        })
-                    })
-                },
-                {
-                    let now = now.clone();
-                    Arc::new(move || *now.lock().unwrap())
-                },
-            );
+            let connections = desktop.connections({
+                let now = now.clone();
+                Arc::new(move || *now.lock().unwrap())
+            });
             Self {
                 app: router().with_state(A11yClients(connections)),
                 desktop,
