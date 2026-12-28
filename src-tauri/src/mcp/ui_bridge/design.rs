@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     response::Json,
 };
@@ -29,6 +29,7 @@ use crate::mcp::types::{ApiResponse, ApiState};
 use super::request::{
     get_ui_bridge_timeout_ms, ui_bridge_request_sync, wrap_ipc_result, TARGET_WINDOW_FIELD,
 };
+use super::vision_routes::limit_untrusted_vision_body;
 
 /// The IPC payload for a request the frontend answers through ui-bridge's
 /// shared request runtime: the HTTP body under `params`, the same wrapping the
@@ -244,6 +245,46 @@ pub async fn ui_bridge_design_tokens_drift_handler(
     )
 }
 
+/// The request-body ceiling of the four compare / fingerprint routes (these two
+/// and their `/ui-bridge/sdk/design/*` proxies), raised from axum's 2 MiB
+/// `Json` default: a `design/compare` body can carry two stored captures, which
+/// ui-bridge caps by element count to fit under 4 MiB (`MAX_COMPARE_ELEMENTS`).
+/// The page answers an over-cap capture with a typed refusal naming that cap,
+/// so this limit is only the outer guard.
+///
+/// It applies to a NonBrowser or FirstParty requester only: each of the four
+/// also mounts the vision routes' `limit_untrusted_vision_body`, which holds
+/// every other one to 2 MiB. That rule applies here for the same reason: these
+/// routes are not credential doors, so a Foreign browser page the origin guard
+/// admits can POST them, and it gets no more input than axum's default gives.
+pub(crate) const DESIGN_COMPARE_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Compare a target page with a reference, dimension by dimension (SDK action
+/// `compareDesigns`, `POST /design/compare`). Same relay shape as the infer
+/// route; a `live` side is captured in the webview.
+pub async fn ui_bridge_design_compare_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    info!("UI Bridge API: Design - compare designs");
+
+    wrap_ipc_result(ui_bridge_request_sync(&state, "design_compare", params_payload(body)).await)
+}
+
+/// Report one page's per-component style vector and, with `against`, its
+/// per-component distance to another (SDK action `styleFingerprint`,
+/// `POST /design/style-fingerprint`). Same relay shape as the compare route.
+pub async fn ui_bridge_design_style_fingerprint_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    info!("UI Bridge API: Design - style fingerprint");
+
+    wrap_ipc_result(
+        ui_bridge_request_sync(&state, "design_style_fingerprint", params_payload(body)).await,
+    )
+}
+
 /// Manual design-review routes (does not include the macro-generated
 /// `design/evaluate*` family — those stay in `mod.rs`).
 pub fn routes() -> axum::Router<Arc<ApiState>> {
@@ -318,6 +359,18 @@ pub fn routes() -> axum::Router<Arc<ApiState>> {
             post(ui_bridge_design_tokens_drift_handler),
         )
         .route(
+            "/ui-bridge/design/compare",
+            post(ui_bridge_design_compare_handler)
+                .layer(DefaultBodyLimit::max(DESIGN_COMPARE_BODY_LIMIT))
+                .layer(axum::middleware::from_fn(limit_untrusted_vision_body)),
+        )
+        .route(
+            "/ui-bridge/design/style-fingerprint",
+            post(ui_bridge_design_style_fingerprint_handler)
+                .layer(DefaultBodyLimit::max(DESIGN_COMPARE_BODY_LIMIT))
+                .layer(axum::middleware::from_fn(limit_untrusted_vision_body)),
+        )
+        .route(
             "/ui-bridge/design/style-guide/load",
             post(ui_bridge_design_load_style_guide_handler),
         )
@@ -353,6 +406,8 @@ pub fn route_entries() -> &'static [(&'static str, &'static str)] {
         ("POST", "/ui-bridge/design/audit"),
         ("POST", "/ui-bridge/design/style-guide/infer"),
         ("POST", "/ui-bridge/design/tokens/drift"),
+        ("POST", "/ui-bridge/design/compare"),
+        ("POST", "/ui-bridge/design/style-fingerprint"),
         ("POST", "/ui-bridge/design/style-guide/load"),
         ("GET", "/ui-bridge/design/style-guide"),
         ("DELETE", "/ui-bridge/design/style-guide"),
@@ -475,6 +530,192 @@ mod params_payload_tests {
         if let Some(ms) = pinned_sdk_const("server/relay-handlers.ts", "ROOT_WIDTH_RELAY_MARGIN_MS")
         {
             assert_eq!(ms, ROOT_WIDTH_MARGIN_MS);
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_name_tests {
+    //! A `design_*` request name the frontend does not know is answered with a
+    //! 400, which `contract-smoke.ps1` accepts, so the names are compared here.
+    use std::collections::BTreeSet;
+
+    fn names(pattern: &str, src: &str) -> BTreeSet<String> {
+        regex::Regex::new(pattern)
+            .expect("pattern compiles")
+            .captures_iter(src)
+            .map(|c| c[1].to_string())
+            .collect()
+    }
+
+    /// Every `design_*` request this module sends is a member of the frontend's
+    /// event union and has a `case` in `useDesignEvents`.
+    #[test]
+    fn every_design_request_sent_is_one_the_frontend_handles() {
+        let (sender, _) = include_str!("design.rs")
+            .split_once("#[cfg(test)]")
+            .expect("the test modules follow the handlers");
+        // Every send names its request as a literal this scan can read (not a
+        // constant or a `format!`); two handlers may send the same one.
+        let sends = regex::Regex::new(r"ui_bridge_request_sync\(\s*&state")
+            .expect("pattern compiles")
+            .find_iter(sender)
+            .count();
+        let named = r#"ui_bridge_request_sync\(\s*&state,\s*"(design_[a-z_]+)""#;
+        let readable = regex::Regex::new(named)
+            .expect("pattern compiles")
+            .find_iter(sender)
+            .count();
+        assert!(sends > 0, "no ui_bridge_request_sync call found");
+        assert_eq!(readable, sends, "a send names no design_* literal");
+        let sent = names(named, sender);
+        for name in ["design_compare", "design_style_fingerprint"] {
+            assert!(sent.contains(name), "{name} is not sent: {sent:?}");
+        }
+
+        let declared = names(
+            r#"\|\s*"(design_[a-z_]+)""#,
+            include_str!("../../../../src/hooks/ui-bridge-events/types.ts"),
+        );
+        let handled = names(
+            r#"\bcase\s+"(design_[a-z_]+)"\s*:"#,
+            include_str!("../../../../src/hooks/ui-bridge-events/useDesignEvents.ts"),
+        );
+        let undeclared: Vec<_> = sent.difference(&declared).collect();
+        assert!(undeclared.is_empty(), "not in types.ts: {undeclared:?}");
+        let unhandled: Vec<_> = sent.difference(&handled).collect();
+        assert!(
+            unhandled.is_empty(),
+            "no case in useDesignEvents.ts: {unhandled:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod compare_body_limit_tests {
+    use super::{limit_untrusted_vision_body, DESIGN_COMPARE_BODY_LIMIT};
+    use crate::mcp::origin_guard::{OriginClass, RequesterPrincipal};
+    use axum::{
+        body::Body, extract::DefaultBodyLimit, http::StatusCode, response::Json, routing::post,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    /// The status a JSON body of `len` bytes gets from a stand-in handler with
+    /// the real handlers' body extractor, mounted as the four real routes are (the
+    /// real handlers take an `ApiState` this crate's tests cannot build;
+    /// `all_four_compare_routes_mount_the_body_limits` pins the mounts).
+    async fn status_for(class: Option<OriginClass>, len: usize) -> StatusCode {
+        let handler = |_: Option<Json<serde_json::Value>>| async { StatusCode::OK };
+        let route = post(handler)
+            .layer(DefaultBodyLimit::max(DESIGN_COMPARE_BODY_LIMIT))
+            .layer(axum::middleware::from_fn(limit_untrusted_vision_body));
+        let mut app: Router = Router::new().route("/compare", route);
+        if let Some(class) = class {
+            app = app.layer(axum::Extension(RequesterPrincipal {
+                class,
+                origin: None,
+            }));
+        }
+        let body = format!("\"{}\"", "a".repeat(len - 2));
+        assert_eq!(body.len(), len);
+        let request = axum::http::Request::post("/compare")
+            .header("content-type", "application/json")
+            .header("content-length", len)
+            .body(Body::from(body))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    /// Two stored captures (up to 4 MiB) fit, which axum's 2 MiB default would
+    /// refuse; a body past the raised limit does not.
+    #[tokio::test]
+    async fn a_trusted_requester_gets_the_raised_limit() {
+        for class in [OriginClass::NonBrowser, OriginClass::FirstParty] {
+            for len in [4 * 1024 * 1024, DESIGN_COMPARE_BODY_LIMIT] {
+                assert_eq!(
+                    status_for(Some(class), len).await,
+                    StatusCode::OK,
+                    "{class:?}, {len}"
+                );
+            }
+            assert_eq!(
+                status_for(Some(class), DESIGN_COMPARE_BODY_LIMIT + 1).await,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{class:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_requester_stays_at_the_untrusted_limit() {
+        let limit = super::super::vision_routes::UNTRUSTED_VISION_BODY_LIMIT;
+        for class in [
+            None,
+            Some(OriginClass::Foreign),
+            Some(OriginClass::Extension),
+            Some(OriginClass::Trusted),
+        ] {
+            assert_eq!(status_for(class, limit).await, StatusCode::OK, "{class:?}");
+            assert_eq!(
+                status_for(class, limit + 1).await,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{class:?}"
+            );
+        }
+    }
+
+    /// The code of `src`'s `routes()`, comments and whitespace removed. (No
+    /// string in either `routes()` holds a `//`.)
+    fn routes_code(src: &str) -> String {
+        let (_, rest) = src.split_once("\npub fn routes()").expect("routes()");
+        let (body, _) = rest.split_once("\n}\n").expect("the end of routes()");
+        body.lines()
+            .filter_map(|line| line.split("//").next())
+            .flat_map(str::split_whitespace)
+            .collect()
+    }
+
+    /// All four routes raise the limit, under the untrusted one: without the
+    /// first, a two-capture body is refused at axum's 2 MiB default. And no
+    /// other route in either `routes()` raises it without the untrusted limit.
+    #[test]
+    fn all_four_compare_routes_mount_the_body_limits() {
+        let raised = regex::Regex::new(
+            r"\.layer\((?:\w+::)*DefaultBodyLimit::max\((?:\w+::)*DESIGN_COMPARE_BODY_LIMIT,?\),?\)",
+        )
+        .expect("pattern compiles");
+        let guard = regex::Regex::new(
+            r"\.layer\((?:\w+::)*from_fn\((?:\w+::)*limit_untrusted_vision_body,?\),?\)",
+        )
+        .expect("pattern compiles");
+        for (src, prefix) in [
+            (include_str!("design.rs"), "/ui-bridge/design"),
+            (include_str!("../sdk_client.rs"), "/ui-bridge/sdk/design"),
+        ] {
+            let routes = routes_code(src);
+            for path in ["compare", "style-fingerprint"] {
+                let path = format!("{prefix}/{path}");
+                let (_, rest) = routes
+                    .split_once(&format!(".route(\"{path}\","))
+                    .unwrap_or_else(|| panic!("{path} is not mounted"));
+                let mount = rest.split(".route(").next().unwrap_or(rest);
+                let at = |layer: &regex::Regex| {
+                    layer
+                        .find(mount)
+                        .unwrap_or_else(|| panic!("{path}: no `{layer}` in {mount}"))
+                        .start()
+                };
+                assert!(
+                    at(&raised) < at(&guard),
+                    "{path}: the untrusted limit wraps the raised one: {mount}"
+                );
+            }
+            assert_eq!(
+                routes.matches("DefaultBodyLimit::max(").count(),
+                guard.find_iter(&routes).count(),
+                "{prefix}: a route that raises the body limit needs the untrusted limit too"
+            );
         }
     }
 }

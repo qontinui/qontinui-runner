@@ -88,7 +88,7 @@ let reconnectRuns = 0;
 let reconnectIndeterminate = false;
 const reconnect = async () => {
   reconnectRuns++;
-  return reconnectIndeterminate ? null : [];
+  return reconnectIndeterminate ? null : { reconnectedTabIds: [], held: {} };
 };
 
 function Page({ value, pageId = PAGE }: { value: ScopeValue; pageId?: string }) {

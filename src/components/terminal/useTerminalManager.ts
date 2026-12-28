@@ -113,6 +113,150 @@ export type RelaunchWithheldReason =
   /** The webview's restore re-run declined the relaunch (review r2, N3). */
   | "restore-declined";
 
+/**
+ * A terminal, dead or about to read dead, that the runner's lost-holder
+ * relaunch path owns (Rust
+ * `holder_relaunch::HeldPane`, `terminal_list`'s `heldRelaunchesByTerminal`).
+ * Closing one cancels its relaunch decision or drops its not-relaunched
+ * banner, so a restore leaves it — and its tab — alone.
+ *
+ * - `pending`: whether a live process still hosts the session is being read;
+ * - `withheld`: not relaunched, `reason` says why;
+ * - `released`: handed to the restore, which closes the pane once its
+ *   replacement exists.
+ */
+export interface HeldRelaunch {
+  sessionId: string;
+  pageId: string;
+  state: "pending" | "withheld" | "released";
+  reason: Exclude<RelaunchWithheldReason, "restore-declined"> | null;
+}
+
+/** `terminal_list`'s `heldRelaunchesByTerminal`; `{}` when absent or malformed. */
+export type HeldRelaunches = Record<string, HeldRelaunch>;
+
+function heldRelaunchesFrom(data: unknown): HeldRelaunches {
+  const m = (data as { heldRelaunchesByTerminal?: unknown } | null | undefined)
+    ?.heldRelaunchesByTerminal;
+  return m && typeof m === "object" ? (m as HeldRelaunches) : {};
+}
+
+/**
+ * Put the not-relaunched banner on every tab whose pane the runner holds as
+ * `withheld`. The runner also announces each one, but only the window's ACTIVE
+ * page hears that event, and a reloaded webview not at all. A tab that already
+ * has a banner keeps it, and one whose banner this webview took down to
+ * relaunch it (`null`) does not get it back. `pageId` is the tabs' own page:
+ * the pane may have moved since the runner recorded one. Returns the SAME array
+ * when nothing changed. Exported for tests.
+ */
+export function applyHeldBanners(
+  tabs: TerminalTab[],
+  held: HeldRelaunches,
+  pageId: string,
+): TerminalTab[] {
+  let changed = false;
+  const next = tabs.map((t) => {
+    const h = held[t.id];
+    if (h?.state !== "withheld" || !h.reason || t.relaunchWithheld !== undefined) return t;
+    changed = true;
+    return {
+      ...t,
+      relaunchWithheld: { sessionId: h.sessionId, pageId, reason: h.reason },
+    };
+  });
+  return changed ? next : tabs;
+}
+
+/**
+ * The tab list after a reconnect: the page's live terminals, rebuilt (what only
+ * the webview knows of one carries over, {@link carryOverTab}), plus the dead
+ * panes the lost-holder relaunch path owns, in the backend's order (`order`).
+ * A held pane keeps the tab it has — its session id and banner are set on it —
+ * and gets one only when it has none. Tabs the backend cannot list
+ * ({@link isUnlistedTab}) are kept too: a re-run does not recreate them. With
+ * nothing live the list is left as it is, held panes added. Pure + exported for
+ * tests.
+ */
+export function mergeReconnectedTabs(
+  prev: TerminalTab[],
+  alive: readonly TerminalTab[],
+  heldTabs: readonly TerminalTab[],
+  order: readonly string[],
+): TerminalTab[] {
+  const kept = heldTabs.map((h) => {
+    const tab = prev.find((t) => t.id === h.id);
+    if (!tab) return h;
+    return {
+      ...tab,
+      // A pane that died while its page was not mounted still reads alive.
+      isAlive: false,
+      exitCode: h.exitCode ?? tab.exitCode,
+      // One the mount re-sync added knows no session yet.
+      claudeSessionId: tab.claudeSessionId ?? h.claudeSessionId,
+    };
+  });
+  if (alive.length === 0) {
+    const keptById = new Map(kept.map((k) => [k.id, k]));
+    const added = kept.filter((k) => !prev.some((t) => t.id === k.id));
+    return [...prev.map((t) => keptById.get(t.id) ?? t), ...added];
+  }
+  const rank = new Map(order.map((id, i) => [id, i]));
+  const rebuilt = alive.map((a) =>
+    carryOverTab(
+      a,
+      prev.find((t) => t.id === a.id),
+    ),
+  );
+  const listed = [...rebuilt, ...kept].sort(
+    (a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0),
+  );
+  return [...listed, ...prev.filter((t) => isUnlistedTab(t) && !rank.has(t.id))];
+}
+
+/**
+ * A live tab rebuilt from the backend list, with what the list does not say
+ * taken from the tab it replaces: the tenant, a failed resume, and — while the
+ * runner has no CONFIRMED session for the pane, as for one whose `--resume` is
+ * still being verified — the session and account, without which its Retry has
+ * nothing to resume.
+ */
+function carryOverTab(next: TerminalTab, was: TerminalTab | undefined): TerminalTab {
+  if (!was) return next;
+  const sameSession = !next.claudeSessionId || next.claudeSessionId === was.claudeSessionId;
+  return {
+    ...next,
+    tenantId: was.tenantId,
+    ...(sameSession && {
+      claudeSessionId: was.claudeSessionId,
+      sessionProvider: was.sessionProvider,
+      claudeConfigDir: next.claudeConfigDir ?? was.claudeConfigDir,
+      claudeRecordConfigDir: was.claudeRecordConfigDir,
+      resumeFailed: was.resumeFailed,
+      restoreTerminalOnly: was.restoreTerminalOnly,
+    }),
+  };
+}
+
+/**
+ * A tab `terminal_list` structurally cannot name, so its absence there says
+ * nothing: a plan tab (no PTY), a test fixture, or a Conductor worker (its
+ * liveness is the SessionManager's, read by `StructuredSessionCell`).
+ */
+function isUnlistedTab(t: TerminalTab): boolean {
+  return (
+    t.type === "plan" || t.id.startsWith("plan-") || t.__synthetic === true || !!t.sessionBacked
+  );
+}
+
+/** What {@link useTerminalManager}'s `reconnectToExistingSessions` read. */
+export interface ReconnectResult {
+  /** The LIVE terminals of this page, reconnected. */
+  reconnectedTabIds: string[];
+  /** The page's dead panes left to the lost-holder relaunch path, by terminal id. */
+  held: HeldRelaunches;
+}
+
 export interface TerminalTab {
   id: string;
   title: string;
@@ -194,13 +338,16 @@ export interface TerminalTab {
    * Phase 6): a live process still hosts the session, its liveness could not
    * be read, or the holder could not be ended (its `claude` may still be
    * running). `RelaunchWithheldNote` shows it with a Resume action, which
-   * re-checks liveness before anything is typed.
+   * re-checks liveness before anything is typed. `null`: the banner was taken
+   * down because a relaunch was asked for — running, or waiting for a drain to
+   * lift — so the runner's record of the withheld pane must not put it back
+   * ({@link applyHeldBanners}).
    */
   relaunchWithheld?: {
     sessionId: string;
     pageId: string | null;
     reason: RelaunchWithheldReason;
-  };
+  } | null;
   /**
    * F1/F2 — the tenant this session was spawned under, as sent to
    * `terminal_create` (and therefore exactly what the Rust registry stamped
@@ -701,12 +848,7 @@ export function reconcileTabsWithBackend(
 
   const kept = tabs.filter((t) => {
     if (backendById.has(t.id)) return true;
-    // Tabs the backend structurally cannot list.
-    if (t.type === "plan" || t.id.startsWith("plan-")) return true;
-    if (t.__synthetic) return true;
-    // A Conductor worker has no PTY; `terminal_list` is the wrong census for
-    // it (its liveness is the SessionManager's, read by `StructuredSessionCell`).
-    if (t.sessionBacked) return true;
+    if (isUnlistedTab(t)) return true;
     // The runner has already announced this terminal's exit, so its absence
     // from the list is a real teardown, not a create the snapshot predates.
     if (settledIds.has(t.id)) return false;
@@ -1390,12 +1532,18 @@ export function useTerminalManager(
   /**
    * Reconnect to existing Rust PTY sessions that survived a React remount.
    *
+   * Closes the page's dead panes, except those the lost-holder relaunch path
+   * owns: `terminal_close` cancels a relaunch decision, so closing them here
+   * silently lost every other session whose holder died with the one this
+   * restore re-runs for (coord finding 8f4fb0b5). They are returned as `held`.
+   *
    * Return contract (P1 restore idempotence — the restore path aborts on
    * `null`, so the two cases must never be conflated):
-   * - `string[]` (possibly EMPTY) — the backend terminal list was read
-   *   successfully; the array is the definitive ordered set of reconnected
-   *   tab ids for this page. `[]` means "definitely nothing to reconnect"
-   *   (e.g. a cold start), and the caller may safely cold-restore records.
+   * - a {@link ReconnectResult} — the backend terminal list was read
+   *   successfully; `reconnectedTabIds` is the definitive ordered set of
+   *   reconnected tab ids for this page. EMPTY means "definitely nothing to
+   *   reconnect" (e.g. a cold start), and the caller may safely cold-restore
+   *   records.
    * - `null` — INDETERMINATE: the list could not be read (invoke failed or
    *   the response was unsuccessful/malformed). Callers must NOT treat this
    *   as "nothing alive": cold-respawning `claude --resume` for records
@@ -1404,7 +1552,7 @@ export function useTerminalManager(
    *   process). `useTerminalInitialization` aborts restore on `null` and
    *   retries on the next activation.
    */
-  const reconnectToExistingSessions = useCallback(async (): Promise<string[] | null> => {
+  const reconnectToExistingSessions = useCallback(async (): Promise<ReconnectResult | null> => {
     try {
       const result = await invoke<CommandResponse>("terminal_list");
       if (!result.success || !result.data) return null;
@@ -1413,7 +1561,7 @@ export function useTerminalManager(
       // Malformed payload (no `terminals` key) is indeterminate — never
       // claim "definitely empty" off a shape we didn't understand.
       if (!terminals) return null;
-      if (terminals.length === 0) return [];
+      if (terminals.length === 0) return { reconnectedTabIds: [], held: {} };
 
       // `TerminalInfo` carries no Claude session id, so a reconnected tab
       // would otherwise come back with `claudeSessionId: undefined` and any
@@ -1432,18 +1580,33 @@ export function useTerminalManager(
       // Filter to terminals belonging to this page
       const pageTerminals = terminals.filter((t) => (t.pageId || "default") === pageId);
 
-      // Only reconnect to alive sessions; silently close dead ones
+      // Only reconnect to alive sessions; silently close dead ones, except the
+      // lost-holder panes still being decided, bannered or replaced. One whose
+      // close is counting down gets no tab — the operator closed it — but is
+      // reported undecided, so a full restore does not bring its session back.
+      const heldByTerminal = heldRelaunchesFrom(result.data);
       const dead = pageTerminals.filter((t) => !t.isAlive);
+      const heldPanes = excludePendingCloses(
+        dead.filter((t) => heldByTerminal[t.id] !== undefined),
+        pendingCloseStateRef.current,
+      );
+      const held: HeldRelaunches = {};
+      for (const t of dead) {
+        const h = heldByTerminal[t.id];
+        if (h === undefined) continue;
+        held[t.id] = heldPanes.includes(t) ? h : { ...h, state: "pending", reason: null };
+      }
       const alive = pageTerminals.filter((t) => t.isAlive);
       seedTotalBytesFromList(getTerminalHotStore(pageId), alive);
 
       for (const t of dead) {
+        if (heldByTerminal[t.id] !== undefined) continue;
         invoke("terminal_close", { terminalId: t.id }).catch(() => {});
       }
 
       // List read fine, nothing alive on this page — a DEFINITIVE empty
       // result (cold start), not an indeterminate one.
-      if (alive.length === 0) return [];
+      if (alive.length === 0 && heldPanes.length === 0) return { reconnectedTabIds: [], held };
 
       logger.info(`Reconnecting to ${alive.length} existing PTY session(s)`);
 
@@ -1488,11 +1651,32 @@ export function useTerminalManager(
         }
       }
 
-      setTabs(reconnectedTabs);
-      // Select the last tab (most recently created)
-      setActiveId(reconnectedTabs[reconnectedTabs.length - 1].id);
+      const heldTabs = heldPanes.map<TerminalTab>((info) => ({
+        id: info.id,
+        title: info.title,
+        spawnName: spawnNameOf(info) ?? spawnNamesByTerminal[info.id],
+        pid: info.pid ?? null,
+        isAlive: false,
+        exitCode: info.exitCode ?? null,
+        workingDir: info.workingDir || undefined,
+        createdAt: info.createdAt,
+        claudeSessionId: held[info.id].sessionId,
+      }));
+      const order = pageTerminals.map((t) => t.id);
+      setTabs((prev) =>
+        applyHeldBanners(
+          mergeReconnectedTabs(prev, reconnectedTabs, heldTabs, order),
+          held,
+          pageId,
+        ),
+      );
+      // Select the last live tab (most recently created); with none, keep the
+      // selection there is.
+      const lastId = reconnectedTabs.at(-1)?.id;
+      if (lastId !== undefined) setActiveId(lastId);
+      else setActiveId((current) => current ?? heldTabs.at(-1)?.id ?? null);
 
-      return reconnectedTabs.map((t) => t.id);
+      return { reconnectedTabIds: reconnectedTabs.map((t) => t.id), held };
     } catch (err) {
       console.error("[TerminalManager] Failed to reconnect:", err);
       return null;
@@ -1531,11 +1715,22 @@ export function useTerminalManager(
       const map =
         (result.data as { sessionIdsByTerminal?: SessionIdsByTerminal }).sessionIdsByTerminal ?? {};
       const spawnNames = spawnNamesFrom(result.data);
-      if (Object.keys(map).length === 0 && Object.keys(spawnNames).length === 0) return;
+      const held = heldRelaunchesFrom(result.data);
+      if (
+        Object.keys(map).length === 0 &&
+        Object.keys(spawnNames).length === 0 &&
+        Object.keys(held).length === 0
+      ) {
+        return;
+      }
       setTabs((prev) =>
-        applySpawnNames(
-          Object.keys(map).length === 0 ? prev : backfillClaudeSessionIds(prev, map),
-          spawnNames,
+        applyHeldBanners(
+          applySpawnNames(
+            Object.keys(map).length === 0 ? prev : backfillClaudeSessionIds(prev, map),
+            spawnNames,
+          ),
+          held,
+          pageId,
         ),
       );
     } catch {
