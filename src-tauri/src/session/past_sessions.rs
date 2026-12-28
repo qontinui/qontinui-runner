@@ -235,7 +235,7 @@ pub(crate) fn resolve_transcript_path(
 /// [`crate::session::session_ledger::resolve_config_dir`] fed with the config
 /// dirs whose transcript for the session exists. The scan runs only when the
 /// record carries no `config_dir` of its own.
-fn resume_config_dir(
+pub(crate) fn resume_config_dir(
     recorded: Option<&str>,
     working_dir: Option<&str>,
     session_id: &str,

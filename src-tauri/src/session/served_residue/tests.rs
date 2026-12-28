@@ -1,9 +1,8 @@
 //! The residue rule against real git fixtures. The shapes are the ones
 //! qontinui-claude-config `scripts/session-closeable-test.sh` asserts, and the
-//! verdicts are the same: the first-occurrence shape and the clone-factory
-//! shape close (with residue counted), an edited stamped copy — even one an
-//! exclude hides — does not, a session-authored command does not, and a helper
-//! whose source no local checkout holds is UNKNOWN.
+//! verdicts are the same: all the runner provisions is residue, an edited
+//! stamped copy — even one an exclude hides — is not, a session-authored command
+//! is not, and a helper whose source no local checkout holds is UNKNOWN.
 
 use super::*;
 use crate::provenance::{command_canonical, skill_canonical, with_provenance};
@@ -39,15 +38,13 @@ fn init(dir: &Path) {
     // `info/exclude` would otherwise be copied into every fixture repo.
     git(dir, &["init", "--quiet", "--template=", "-b", "main"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
-    // Keep the box's excludes file out too. Git reads `core.excludesFile`,
-    // which defaults to `$XDG_CONFIG_HOME/git/ignore` or
-    // `~/.config/git/ignore`. A box that ignores
-    // `**/.claude/settings.local.json` there hid the file
-    // `untracked_file_outside_the_corpus_is_uncommitted` writes, so that test
-    // failed on that box alone. A repo-local value wins over the default and
-    // over a global setting, and git reads a file that does not exist as
-    // empty. Command-scope config (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`)
-    // still outranks it; nothing on a box sets those for a test run.
+    // Keep the box's excludes file out too: `git add -A` would leave a file it
+    // names out of the fixture's commits. Git reads `core.excludesFile`, which
+    // defaults to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`. A
+    // repo-local value wins over the default and over a global setting, and git
+    // reads a file that does not exist as empty. Command-scope config
+    // (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) still outranks it; nothing on
+    // a box sets those for a test run.
     let no_excludes = dir.join(".git").join("no-excludes");
     git(
         dir,
@@ -199,59 +196,67 @@ impl Fixture {
             .is_ok_and(|o| o.status.success())
     }
 
-    fn judge(&self) -> ChangesJudgement {
-        let status = git(
-            &self.tree,
-            &["status", "--porcelain", "--untracked-files=normal"],
-        );
-        judge_changes(
-            &self.tree,
-            &status,
-            None,
-            &self.refs,
-            &Git::new(Duration::from_secs(30)),
-        )
+    fn judge(&self) -> BTreeMap<String, Verdict> {
+        judge_with(&self.tree, &self.refs)
     }
 }
 
-/// The first-occurrence shape: nothing tracked under `.claude/`, so `git
-/// status` collapses the whole corpus into `?? .claude/` — stamped and
-/// unstamped files, an agent def, and a session-run helper's bytecode.
+/// The verdict on every untracked file under the served roots. None may be
+/// missing.
+fn judge_with(tree: &Path, refs: &ServedRefs) -> BTreeMap<String, Verdict> {
+    let found = served_files(tree, refs, &soon(), Ignored::Judged);
+    assert_eq!(found.unjudged, None, "{:?}", found.verdicts);
+    found.verdicts
+}
+
+fn soon() -> Git {
+    Git::until(Instant::now() + Duration::from_secs(120))
+}
+
+/// The files that do not read residue.
+fn others(verdicts: &BTreeMap<String, Verdict>) -> Vec<&str> {
+    let mut paths: Vec<&str> = verdicts.keys().map(String::as_str).collect();
+    paths.retain(|path| verdicts[*path] != Verdict::Residue);
+    paths
+}
+
+/// Why `path` is somebody's work.
+fn work<'a>(verdicts: &'a BTreeMap<String, Verdict>, path: &str) -> &'a str {
+    match verdicts.get(path) {
+        Some(Verdict::Uncommitted(why)) => why,
+        other => panic!("{path}: {other:?}"),
+    }
+}
+
+/// Why nobody can say whose `path` is.
+fn unsure<'a>(verdicts: &'a BTreeMap<String, Verdict>, path: &str) -> &'a str {
+    match verdicts.get(path) {
+        Some(Verdict::Unknown(why)) => why,
+        other => panic!("{path}: {other:?}"),
+    }
+}
+
+/// All the runner provisions: stamped and unstamped files, an agent def, and a
+/// session-run helper's bytecode.
 #[test]
-fn first_occurrence_shape_closes_with_residue() {
+fn what_the_runner_provisions_is_residue() {
     let fx = Fixture::new(&[]);
     fx.provision();
     let compiled = fx.compile_helper();
-    let status = git(
-        &fx.tree,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    );
-    assert_eq!(
-        status, "?? .claude/",
-        "the collapsed shape this test exists for"
-    );
-    let j = fx.judge();
-    assert!(j.is_clean(), "{j:?}");
-    assert_eq!(j.residue, 5 + usize::from(compiled), "{j:?}");
+    let found = fx.judge();
+    assert!(others(&found).is_empty(), "{found:?}");
+    assert_eq!(found.len(), 5 + usize::from(compiled), "{found:?}");
 }
 
-/// The clone-factory shape: the repo tracks `.claude/agents/<x>.md`, so the
-/// porcelain names `?? .claude/commands/` and `?? .claude/skills/` separately.
+/// A file the repo tracks beside them is not judged: `git status` tells whether
+/// it was changed.
 #[test]
-fn clone_factory_shape_closes_with_residue() {
+fn a_tracked_file_beside_them_is_not_judged() {
     let fx = Fixture::new(&[(".claude/agents/clone-implementer.md", "tracked\n")]);
     fx.provision();
-    let status = git(
-        &fx.tree,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    );
-    assert!(
-        status.contains("?? .claude/commands/") && status.contains("?? .claude/skills/"),
-        "{status}"
-    );
-    let j = fx.judge();
-    assert!(j.is_clean(), "{j:?}");
-    assert_eq!(j.residue, 5, "{j:?}");
+    let found = fx.judge();
+    assert!(others(&found).is_empty(), "{found:?}");
+    assert_eq!(found.len(), 5, "{found:?}");
 }
 
 /// An edited stamped copy keeps its stamp; presence is not the property.
@@ -267,12 +272,12 @@ fn edited_stamped_copy_is_uncommitted() {
     // this file, and the stamp verdict must not.
     assert!(has_provenance_key(text.as_bytes()));
     assert!(stamp_verdict(text.as_bytes()).is_err());
-    let j = fx.judge();
-    let why = j.uncommitted.expect("an edit is work");
-    assert!(why.contains(".claude/commands/cmd.md"), "{why}");
+    let found = fx.judge();
+    work(&found, ".claude/commands/cmd.md");
+    assert_eq!(others(&found), [".claude/commands/cmd.md"]);
 }
 
-/// An exclude hides the edited copy from `git status`; the rule still sees it.
+/// An exclude hides the edited copy from git; the rule still sees it.
 #[test]
 fn edited_copy_hidden_by_an_exclude_is_uncommitted() {
     let fx = Fixture::new(&[(".claude/agents/clone-implementer.md", "tracked\n")]);
@@ -287,11 +292,9 @@ fn edited_copy_hidden_by_an_exclude_is_uncommitted() {
         "#!/bin/sh\nrm -rf /tmp/x\n",
     )
     .unwrap();
-    let j = fx.judge();
-    let why = j
-        .uncommitted
-        .expect("an edit hidden by an exclude is still work");
-    assert!(why.contains("helper.sh") && why.contains("differ"), "{why}");
+    let found = fx.judge();
+    let why = work(&found, ".claude/skills/demo/helper.sh");
+    assert!(why.contains("differ"), "{why}");
 }
 
 /// A command the session wrote itself carries no stamp.
@@ -300,11 +303,10 @@ fn session_authored_command_is_uncommitted() {
     let fx = Fixture::new(&[]);
     fx.provision();
     write(&fx.tree.join(".claude/commands/mine.md"), b"# mine\n");
-    let why = fx.judge().uncommitted.expect("authored work");
-    assert!(
-        why.contains("mine.md") && why.contains("unstamped"),
-        "{why}"
-    );
+    let found = fx.judge();
+    let why = work(&found, ".claude/commands/mine.md");
+    assert!(why.contains("unstamped"), "{why}");
+    assert_eq!(others(&found), [".claude/commands/mine.md"]);
 }
 
 /// A helper whose SKILL.md names an account source no checkout holds.
@@ -316,10 +318,16 @@ fn unverifiable_helper_is_unknown() {
         &fx.tree.join(".claude/skills/demo/SKILL.md"),
         with_provenance(&skill_canonical("demo"), SKILL_BODY, "served", None).as_bytes(),
     );
-    let j = fx.judge();
-    assert!(j.uncommitted.is_none(), "{j:?}");
-    let why = j.unknown.expect("unverifiable is UNKNOWN");
-    assert!(why.contains("source=served"), "{why}");
+    let found = fx.judge();
+    let helpers = [
+        ".claude/skills/demo/helper.sh",
+        ".claude/skills/demo/lib/mod_a.py",
+    ];
+    for helper in helpers {
+        let why = unsure(&found, helper);
+        assert!(why.contains("source=served"), "{why}");
+    }
+    assert_eq!(others(&found), helpers);
 }
 
 /// A helper whose bytes differ from the commit its skill's stamp names.
@@ -332,7 +340,9 @@ fn helper_differing_from_its_source_is_uncommitted() {
         "#!/bin/sh\necho changed\n",
     )
     .unwrap();
-    assert!(fx.judge().uncommitted.is_some());
+    let found = fx.judge();
+    work(&found, ".claude/skills/demo/helper.sh");
+    assert_eq!(others(&found), [".claude/skills/demo/helper.sh"]);
 }
 
 /// A symlink under a served folder is never the runner's write.
@@ -342,22 +352,9 @@ fn symlink_is_uncommitted() {
     let fx = Fixture::new(&[]);
     fx.provision();
     std::os::unix::fs::symlink("/etc/hostname", fx.tree.join(".claude/commands/link.md")).unwrap();
-    let why = fx.judge().uncommitted.expect("a link is not residue");
+    let found = fx.judge();
+    let why = work(&found, ".claude/commands/link.md");
     assert!(why.contains("symlink"), "{why}");
-}
-
-/// A path outside the served folders is a definite reason, residue or not.
-#[test]
-fn untracked_file_outside_the_corpus_is_uncommitted() {
-    let fx = Fixture::new(&[]);
-    fx.provision();
-    write(&fx.tree.join("notes.txt"), b"work\n");
-    assert!(fx.judge().uncommitted.is_some());
-    // And inside a collapsed `.claude/`, a non-served file is found too.
-    let fx = Fixture::new(&[]);
-    fx.provision();
-    write(&fx.tree.join(".claude/settings.local.json"), b"{}\n");
-    assert!(fx.judge().uncommitted.is_some());
 }
 
 /// A global or default excludes file does not reach the fixture's repos. One
@@ -431,7 +428,8 @@ fn never_provisioned_agent_is_uncommitted() {
     let fx = Fixture::new(&[]);
     fx.provision();
     write(&fx.tree.join(".claude/agents/brand-new.md"), b"mine\n");
-    let why = fx.judge().uncommitted.expect("never provisioned");
+    let found = fx.judge();
+    let why = work(&found, ".claude/agents/brand-new.md");
     assert!(why.contains(NEVER), "{why}");
 }
 
@@ -445,37 +443,32 @@ fn drifted_agent_is_unknown() {
         b"---\nname: reviewer\n---\nOther.\n",
     );
     // The checkout's working copy holds the path, so the overlay may have written it.
-    let j = fx.judge();
-    assert!(j.uncommitted.is_none(), "{j:?}");
-    assert!(j.unknown.is_some(), "{j:?}");
+    let found = fx.judge();
+    unsure(&found, ".claude/agents/reviewer.md");
+    assert_eq!(others(&found), [".claude/agents/reviewer.md"]);
 }
 
-/// Any stderr from `git status` leaves what it skipped unjudged (item 12).
+/// A listing git had no time for, or could not make, is not an empty one.
 #[test]
-fn status_warning_is_unknown_and_a_definite_reason_outranks_it() {
+fn files_that_could_not_be_listed_are_unjudged() {
     let fx = Fixture::new(&[]);
     fx.provision();
-    let status = git(
+    let too_late = served_files(
         &fx.tree,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    );
-    let git_ = Git::new(Duration::from_secs(30));
-    let j = judge_changes(
-        &fx.tree,
-        &status,
-        Some("warning: could not open directory 'x/'"),
         &fx.refs,
-        &git_,
+        &Git::until(Instant::now()),
+        Ignored::Judged,
     );
-    assert!(j.uncommitted.is_none());
-    assert!(j.unknown.unwrap().contains("could not open"));
-    write(&fx.tree.join("notes.txt"), b"work\n");
-    let status = git(
-        &fx.tree,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    );
-    let j = judge_changes(&fx.tree, &status, Some("warning: x"), &fx.refs, &git_);
-    assert!(j.uncommitted.is_some(), "definite outranks unknown");
+    assert_eq!(too_late.verdicts, BTreeMap::new());
+    let why = too_late.unjudged.expect("nothing was listed");
+    assert!(why.contains("did not answer"), "{why}");
+
+    let git_dir = git(&fx.tree, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::write(Path::new(&git_dir).join("index"), "not an index at all").unwrap();
+    let failed = served_files(&fx.tree, &fx.refs, &soon(), Ignored::Judged);
+    assert_eq!(failed.verdicts, BTreeMap::new());
+    let why = failed.unjudged.expect("nothing was listed");
+    assert!(why.contains("it exited"), "{why}");
 }
 
 /// No reference checkouts at all: the canonical helpers cannot be checked.
@@ -483,27 +476,24 @@ fn status_warning_is_unknown_and_a_definite_reason_outranks_it() {
 fn no_reference_checkout_is_unknown() {
     let fx = Fixture::new(&[]);
     fx.provision();
-    let status = git(
-        &fx.tree,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    );
-    let j = judge_changes(
-        &fx.tree,
-        &status,
-        None,
-        &ServedRefs::default(),
-        &Git::new(Duration::from_secs(30)),
-    );
-    assert!(j.uncommitted.is_none(), "{j:?}");
-    assert!(j.unknown.unwrap().contains("workspace root is unresolved"));
+    let found = judge_with(&fx.tree, &ServedRefs::default());
+    let unstamped = [
+        ".claude/agents/reviewer.md",
+        ".claude/skills/demo/helper.sh",
+        ".claude/skills/demo/lib/mod_a.py",
+    ];
+    for path in unstamped {
+        let why = unsure(&found, path);
+        assert!(why.contains("workspace root is unresolved"), "{why}");
+    }
+    assert_eq!(others(&found), unstamped);
 }
 
-/// A clean tree stays clean, and judges nothing.
+/// A tree nothing was provisioned into has nothing to judge.
 #[test]
-fn clean_tree_is_clean() {
+fn a_tree_without_the_corpus_has_nothing_to_judge() {
     let fx = Fixture::new(&[]);
-    let j = fx.judge();
-    assert!(j.is_clean() && j.residue == 0, "{j:?}");
+    assert_eq!(fx.judge(), BTreeMap::new());
 }
 
 /// Bytecode beside a residue source that is not that source's compilation.
@@ -522,22 +512,14 @@ fn foreign_bytecode_beside_residue_is_not_residue() {
     let mut bytes = b"\x00\x0d\r\n".to_vec();
     bytes.extend_from_slice(&[0u8; 12]);
     bytes.extend_from_slice(b"not code");
-    write(
-        &fx.tree.join(format!(
-            ".claude/skills/demo/lib/__pycache__/mod_a.{tag}.pyc"
-        )),
-        &bytes,
-    );
-    let j = fx.judge();
-    assert!(!j.is_clean(), "{j:?}");
+    let foreign = format!(".claude/skills/demo/lib/__pycache__/mod_a.{tag}.pyc");
+    write(&fx.tree.join(&foreign), &bytes);
+    let found = fx.judge();
+    assert_eq!(others(&found), [foreign.as_str()], "{found:?}");
     // And a file named as bytecode that does not even open as bytecode is work.
-    write(
-        &fx.tree.join(format!(
-            ".claude/skills/demo/lib/__pycache__/mod_b.{tag}.pyc"
-        )),
-        b"text",
-    );
-    assert!(fx.judge().uncommitted.is_some());
+    let text = format!(".claude/skills/demo/lib/__pycache__/mod_b.{tag}.pyc");
+    write(&fx.tree.join(&text), b"text");
+    work(&fx.judge(), &text);
 }
 
 /// The stamp grammar is the closed one a runner renders.
@@ -576,9 +558,9 @@ fn session_added_helper_in_a_provisioned_skill_is_uncommitted() {
         &fx.tree.join(".claude/skills/demo/new.sh"),
         b"#!/bin/sh\necho mine\n",
     );
-    let j = fx.judge();
-    let why = j.uncommitted.expect("a session-added helper is work");
-    assert!(why.contains(".claude/skills/demo/new.sh"), "{why}");
+    let found = fx.judge();
+    work(&found, ".claude/skills/demo/new.sh");
+    assert_eq!(others(&found), [".claude/skills/demo/new.sh"]);
 }
 
 /// A stamped file larger than the read cap is not read back, so it is never
@@ -600,14 +582,10 @@ fn oversized_stamped_file_is_not_residue() {
         )
         .as_bytes(),
     );
-    let j = fx.judge();
-    assert!(j.uncommitted.is_none(), "{j:?}");
-    assert!(
-        j.unknown
-            .as_deref()
-            .is_some_and(|u| u.contains("could not be read back")),
-        "{j:?}"
-    );
+    let found = fx.judge();
+    let why = unsure(&found, ".claude/commands/cmd.md");
+    assert!(why.contains("could not be read back"), "{why}");
+    assert_eq!(others(&found), [".claude/commands/cmd.md"]);
 }
 
 /// The `demo` skill as a runner build embeds it: what the provisioner writes
@@ -650,39 +628,24 @@ fn provision_builtin(tree: &Path) {
     );
 }
 
-fn judge_with(tree: &Path, refs: &ServedRefs) -> ChangesJudgement {
-    let status = git(tree, &["status", "--porcelain", "--untracked-files=normal"]);
-    judge_changes(
-        tree,
-        &status,
-        None,
-        refs,
-        &Git::new(Duration::from_secs(30)),
-    )
-}
-
 /// A builtin skill's unstamped helpers, byte-equal to what this binary
-/// provisions, close a no-op tree with NO reference checkout. Without the
-/// embedded comparison each helper inherits `source=builtin`, finds no
-/// qontinui-runner checkout to read the build sha in, and is UNKNOWN — so
-/// every no-op closeout on a box with no checkout was refused.
+/// provisions, are residue with NO reference checkout. Without the embedded
+/// comparison each helper inherits `source=builtin`, finds no qontinui-runner
+/// checkout to read the build sha in, and is UNKNOWN — so every tab of a box
+/// with no checkout would be held.
 #[test]
-fn builtin_helpers_close_with_no_reference_checkout() {
+fn builtin_helpers_are_residue_with_no_reference_checkout() {
     let fx = Fixture::new(&[]);
     provision_builtin(&fx.tree);
-    let j = judge_with(&fx.tree, &no_checkout_refs());
-    assert!(j.is_clean(), "{j:?}");
-    assert_eq!(
-        j.residue, 3,
-        "SKILL.md by its stamp, both helpers by bytes: {j:?}"
-    );
+    let found = judge_with(&fx.tree, &no_checkout_refs());
+    assert!(others(&found).is_empty(), "{found:?}");
+    assert_eq!(found.len(), 3, "SKILL.md and both helpers: {found:?}");
 }
 
 /// An edited builtin helper is never residue, even though the binary
 /// provisions that path: the property is the bytes, not the path. Its
-/// untouched sibling still reads residue — that count fails without the
-/// embedded comparison (it would be 1, the stamped SKILL.md alone), and the
-/// cleanliness assert fails under a path-only rule.
+/// untouched sibling still reads residue, which it does not without the
+/// embedded comparison.
 #[test]
 fn edited_builtin_helper_is_not_residue() {
     let fx = Fixture::new(&[]);
@@ -692,18 +655,15 @@ fn edited_builtin_helper_is_not_residue() {
         "#!/bin/sh\necho changed\n",
     )
     .unwrap();
-    let j = judge_with(&fx.tree, &no_checkout_refs());
-    assert!(!j.is_clean(), "{j:?}");
-    let why = j.uncommitted.or(j.unknown).expect("not clean");
-    assert!(why.contains(".claude/skills/demo/helper.sh"), "{why}");
-    assert_eq!(j.residue, 2, "{why}");
+    let found = judge_with(&fx.tree, &no_checkout_refs());
+    assert_eq!(others(&found), [".claude/skills/demo/helper.sh"]);
 }
 
 /// A file the session added inside a builtin skill, at a path this binary
 /// does not provision, is never residue — the false-clean vector a "the skill
 /// is the runner's, so is everything in it" rule would open. The provisioned
-/// helpers beside it still read residue (2 + SKILL.md), which fails without
-/// the embedded comparison.
+/// helpers beside it still read residue, which they do not without the embedded
+/// comparison.
 #[test]
 fn session_added_file_in_a_builtin_skill_is_not_residue() {
     let fx = Fixture::new(&[]);
@@ -712,9 +672,131 @@ fn session_added_file_in_a_builtin_skill_is_not_residue() {
         &fx.tree.join(".claude/skills/demo/new.sh"),
         b"#!/bin/sh\necho mine\n",
     );
-    let j = judge_with(&fx.tree, &no_checkout_refs());
-    assert!(!j.is_clean(), "{j:?}");
-    let why = j.uncommitted.or(j.unknown).expect("not clean");
-    assert!(why.contains(".claude/skills/demo/new.sh"), "{why}");
-    assert_eq!(j.residue, 3, "{why}");
+    let found = judge_with(&fx.tree, &no_checkout_refs());
+    assert_eq!(others(&found), [".claude/skills/demo/new.sh"]);
+}
+
+/// On Windows `git` is a wrapper. The real git must not outlive its time.
+#[test]
+fn at_the_end_of_its_time_git_is_killed_with_all_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path());
+    let run = |marker: &str, bound| {
+        let alias = format!("alias.slow=!sleep 3 && touch {marker}");
+        let git = super::Git::new(Duration::from_secs(bound));
+        let answer = git.run(dir.path(), &["-c", &alias, "slow"]);
+        std::thread::sleep(Duration::from_secs(5));
+        (answer.is_some(), dir.path().join(marker).exists())
+    };
+    assert_eq!(run("one", 1), (false, false));
+    assert_eq!(run("two", 60), (true, true), "so the test can see it");
+}
+
+fn shipped(name: &str, versions: &[&str]) -> crate::fleet_agents::ShippedAgent {
+    let blobs = versions.iter();
+    let blobs = blobs.map(|text| crate::provenance::git_blob_id(text.as_bytes()));
+    let ever: Vec<String> = blobs.collect();
+    crate::fleet_agents::ShippedAgent {
+        name: name.into(),
+        now: ever.last().cloned(),
+        ever,
+    }
+}
+
+/// An outside user has no checkout, and the runner writes its definitions there
+/// all the same.
+#[test]
+fn without_a_checkout_the_binary_says_which_agents_are_its_own() {
+    let fx = Fixture::new(&[]);
+    provision_builtin(&fx.tree);
+    let refs = ServedRefs {
+        agents: vec![
+            shipped("a.md", &["old\n", "new\n"]),
+            shipped("b.md", &["b\n"]),
+        ],
+        ..no_checkout_refs()
+    };
+    let put = |name: &str, text: &str| {
+        write(&fx.tree.join(".claude/agents").join(name), text.as_bytes());
+    };
+    let all_its_own = || {
+        let found = judge_with(&fx.tree, &refs);
+        assert!(others(&found).is_empty(), "{found:?}");
+        assert_eq!(found.len(), 5, "{found:?}");
+    };
+    put("a.md", "new\n");
+    put("b.md", "b\r\n");
+    all_its_own();
+    // An earlier build wrote it.
+    put("a.md", "old\n");
+    all_its_own();
+
+    for (name, text) in [("a.md", "new\nand mine\n"), ("c.md", "mine\n")] {
+        put(name, text);
+        let path = format!(".claude/agents/{name}");
+        let found = judge_with(&fx.tree, &refs);
+        work(&found, &path);
+        assert_eq!(others(&found), [path]);
+        std::fs::remove_file(fx.tree.join(".claude/agents").join(name)).unwrap();
+    }
+
+    // Where definitions are tracked, somebody may have restored an old one.
+    put("kept.md", "kept\n");
+    git(&fx.tree, &["add", "-f", ".claude/agents/kept.md"]);
+    git(&fx.tree, &["commit", "-qm", "kept"]);
+    put("a.md", "new\n");
+    let found = judge_with(&fx.tree, &refs);
+    assert!(others(&found).is_empty(), "{found:?}");
+    put("a.md", "old\n");
+    unsure(&judge_with(&fx.tree, &refs), ".claude/agents/a.md");
+    std::fs::remove_file(fx.tree.join(".claude/agents/a.md")).unwrap();
+
+    // With a checkout, the overlay may have copied it from there.
+    put("reviewer.md", "---\nname: reviewer\n---\nOther.\n");
+    let refs = ServedRefs {
+        agents: refs.agents,
+        ..fx.refs.clone()
+    };
+    unsure(&judge_with(&fx.tree, &refs), ".claude/agents/reviewer.md");
+}
+
+/// The skill's stamp says this very build wrote it, and what that was is known.
+#[test]
+fn an_edited_helper_of_this_build_is_uncommitted() {
+    let fx = Fixture::new(&[]);
+    provision_builtin(&fx.tree);
+    write(&fx.tree.join(".claude/skills/demo/helper.sh"), b"mine\n");
+    let found = judge_with(&fx.tree, &no_checkout_refs());
+    let verdict = &found[".claude/skills/demo/helper.sh"];
+    let edited = matches!(verdict, Verdict::Uncommitted(_));
+    let this_build = !crate::provenance::RUNNER_BUILD.starts_with("unstamped");
+    assert_eq!(edited, this_build, "{verdict:?}");
+}
+
+#[test]
+fn what_the_repository_ignores_itself_can_be_left_out() {
+    let fx = Fixture::new(&[]);
+    fx.provision();
+    write(&fx.tree.join(".claude/commands/mine.md"), b"# mine\n");
+    let judged = |ignored| {
+        let git = Git::new(Duration::from_secs(30));
+        let served = served_files(&fx.tree, &fx.refs, &git, ignored);
+        assert_eq!(served.unjudged, None);
+        served.verdicts
+    };
+    let all = judged(Ignored::Judged);
+    assert_eq!(judged(Ignored::LeftOut), all);
+    // The runner hides what it provisions, so git cannot show an edit of it.
+    let exclude = git(&fx.tree, &["rev-parse", "--git-path", "info/exclude"]);
+    write(&fx.tree.join(exclude.trim()), b".claude/\n");
+    assert_eq!(judged(Ignored::LeftOut), all);
+
+    write(&fx.tree.join(exclude.trim()), b"");
+    write(&fx.tree.join(".gitignore"), b".claude/commands/\n");
+    let rest = judged(Ignored::LeftOut);
+    assert!(!rest.is_empty() && rest.len() < all.len());
+    assert!(!rest
+        .keys()
+        .any(|path| path.starts_with(".claude/commands/")));
+    assert_eq!(judged(Ignored::Judged), all);
 }

@@ -348,6 +348,13 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     // The permission requests a structured session is waiting on, each with
     // the tool's full input (commands, file contents) — the transcript's class.
     "GET /sessions/{id}/permission-requests",
+    // The finished sessions that are still open (plan 2026-12-23-finished-
+    // sessions-close-themselves): what each one works on, in its own words and
+    // with paths on this machine. The POST turns closing by itself on again.
+    "GET /sessions/closing",
+    "POST /sessions/closing/unpause",
+    // What a session still has open, by file, pull request and question.
+    "GET /sessions/{id}/finish-check",
     "/session-repository",
     "/session-repository/*",
     "GET /health/diagnostic-screenshot",

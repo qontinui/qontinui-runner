@@ -1,6 +1,15 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 
-import { sameEntries, sameNames } from "./useLiveClaudeSessions";
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
+import {
+  __resetLiveClaudeSessionsForTest,
+  lastLookAtLiveSessions,
+  refreshLiveClaudeSessions,
+  sameEntries,
+  sameNames,
+} from "./useLiveClaudeSessions";
 
 /**
  * `sameNames` is the invariant the whole polling design rests on: the store
@@ -79,10 +88,11 @@ describe("sameNames", () => {
 });
 
 describe("sameEntries", () => {
-  const e = (pid: number, status: string, runnerManaged: boolean) => ({
+  const e = (pid: number, status: string, runnerManaged: boolean, resumeCommand = "resume") => ({
     pid,
     status,
     runnerManaged,
+    resumeCommand,
   });
 
   it("is true for equal content in distinct maps", () => {
@@ -91,10 +101,36 @@ describe("sameEntries", () => {
     ).toBe(true);
   });
 
-  it("is false when a status, pid or runnerManaged changed — each must republish", () => {
+  it("is false when a status, pid, runnerManaged or resume line changed — each must republish", () => {
     const base = new Map([["a", e(1, "idle", true)]]);
     expect(sameEntries(base, new Map([["a", e(1, "busy", true)]]))).toBe(false);
     expect(sameEntries(base, new Map([["a", e(2, "idle", true)]]))).toBe(false);
     expect(sameEntries(base, new Map([["a", e(1, "idle", false)]]))).toBe(false);
+    expect(sameEntries(base, new Map([["a", e(1, "idle", true, "other")]]))).toBe(false);
+  });
+});
+
+describe("lastLookAtLiveSessions", () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** One look, begun at `began`; the runner takes four seconds over it. */
+  async function look(began: number, answer: unknown) {
+    vi.setSystemTime(began);
+    invoke.mockImplementation(async () => {
+      vi.setSystemTime(began + 4_000);
+      return answer;
+    });
+    await refreshLiveClaudeSessions();
+  }
+
+  it("is when the last look that was answered began", async () => {
+    vi.useFakeTimers();
+    __resetLiveClaudeSessionsForTest();
+    expect(lastLookAtLiveSessions()).toBeNull();
+    await look(1_000, { success: true, data: { sessions: [] } });
+    expect(lastLookAtLiveSessions()).toBe(1_000);
+    await look(31_000, { success: false });
+    await look(61_000, Promise.reject(new Error("no answer")));
+    expect(lastLookAtLiveSessions()).toBe(1_000);
   });
 });

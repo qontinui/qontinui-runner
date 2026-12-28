@@ -695,8 +695,8 @@ impl OutboxWriter {
             {
                 continue;
             }
-            // A lifecycle row (`started` / `state_change` / `closed` /
-            // `finished`) is a few hundred bytes of the only record that
+            // A lifecycle row (`is_lifecycle_kind`) is a few hundred bytes of
+            // the only record that
             // defines coord's session row; the drain now holds them across a
             // quarantine, so they are the OLDEST unacked rows and the first the
             // trim would eat. Trim the disposable rows around them instead.

@@ -285,35 +285,3 @@ export function SessionBulkOutcome({
     </div>
   );
 }
-
-/** Chrome's Declutter: `N sessions are finished`, and Review opens the close confirmation. */
-export function ReadyToCloseBanner({
-  text,
-  count,
-  onReview,
-}: {
-  text: string;
-  count: number;
-  onReview: () => void;
-}) {
-  return (
-    <div
-      {...sessionOrgControlAttrs("readyToClose")}
-      data-ready-count={count}
-      className="flex items-center gap-2 px-3 py-1 text-[10px] text-[#9ece6a] bg-[#9ece6a]/5 border-b border-[#2a2d3d]"
-    >
-      <CheckCircle2 className="w-3 h-3 shrink-0" />
-      <span className="flex-1 truncate" title={text}>
-        {text}
-      </span>
-      <button
-        {...sessionOrgControlAttrs("readyToCloseReview")}
-        onClick={onReview}
-        className="px-1.5 py-0.5 rounded font-medium hover:bg-[#9ece6a]/15"
-        title="List them with why each is finished, and close the ones you keep ticked"
-      >
-        Review…
-      </button>
-    </div>
-  );
-}

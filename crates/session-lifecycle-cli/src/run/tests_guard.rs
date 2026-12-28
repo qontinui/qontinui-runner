@@ -64,18 +64,13 @@ fn the_run_loop_names_no_actuator_and_no_write_door() {
         ".write(",
         ".delete(",
         "write_terminal",
-        "delete_terminal",
         // The lease (take, renew, release) and the per-pane lock.
         "Lease",
         "acquire",
         "release_session_lease",
         "restart_lease",
         "PaneLock",
-        // The typed exit, the residue clear, paste, the remedies.
-        "act::exit",
-        "admit_exit",
-        "typed_exit",
-        "ExitRun",
+        // The residue clear, paste, the remedies.
         "act::residue",
         "ResidueRun",
         "recover(",
@@ -160,9 +155,8 @@ const DELEGATED: [(&str, &str); 13] = [
 
 /// The runner's write doors (all `pub(crate)` on `Runner`), coord's non-GET
 /// methods, the raw request verbs, and the lease and draft writers.
-const WRITE_DOORS: [&str; 15] = [
+const WRITE_DOORS: [&str; 14] = [
     "write_terminal",
-    "delete_terminal",
     "set_finished",
     "resume_sessions",
     "post_json",

@@ -16,8 +16,8 @@
  * reason, or unknown — and never one "done" for a partial batch (served
  * policy `ux-priorities` `an-action-must-acknowledge-itself`).
  *
- * A close over several rows (the bulk bar's Close, the Ready-to-close review)
- * opens with every row included and lets each be left out. Whatever the button
+ * A close over several rows (the bulk bar's Close) opens with every row
+ * included and lets each be left out. Whatever the button
  * showed, the confirm itself re-reads the rows as they are at that instant
  * (`idsToClose`): a row that turned `Needs you` between the last render and
  * the click is left OUT of the close and answered "not closed" with why, while
@@ -332,11 +332,6 @@ function TargetList({
               </span>
               <span className="shrink-0 text-[10px] text-[#565f89]">{t.activityWord}</span>
             </div>
-            {t.reason && (
-              <span className="block text-[10px] text-[#9ece6a]" title={t.reason}>
-                {t.reason}
-              </span>
-            )}
             {!t.closable && (
               <span className="block text-[10px] text-[#565f89]">
                 no live tab in this window — nothing to close

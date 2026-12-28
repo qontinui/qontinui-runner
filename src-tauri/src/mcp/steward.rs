@@ -33,7 +33,7 @@ use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tauri::Manager;
 use tracing::{debug, error, info, warn};
@@ -223,14 +223,15 @@ fn steward_meta_store() -> &'static Mutex<HashMap<String, StewardMeta>> {
 /// Terminal ids of every steward session this runner started and still
 /// tracks — the steward half of wind-down's session-kind resolution
 /// (`mcp/restart_readiness.rs`). May name a terminal that has since exited;
-/// callers join it against live terminals. A poisoned store yields an empty
-/// set, which classifies every session as an ordinary terminal session — the
-/// strictest kind, since it alone must be declared `finished`.
+/// callers join it against live terminals. A poisoned store is read all the
+/// same: an empty set would hand a steward's tab to the closer of finished ones.
 pub(crate) fn steward_terminal_ids() -> std::collections::HashSet<String> {
     steward_meta_store()
         .lock()
-        .map(|guard| guard.keys().cloned().collect())
-        .unwrap_or_default()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect()
 }
 
 /// The steward KIND a terminal hosts, when this runner started one there.
@@ -1570,7 +1571,7 @@ pub fn stops_at_boundary(at: Option<&str>) -> bool {
 /// authority, answered as the stop route's body.
 ///
 /// No authority, because a steward stop is an HTTP door any local process
-/// reaches, and only the lifecycle Closer will mint one (plan
+/// reaches, and only the closer and a person's order mint one (plan
 /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). So while the
 /// steward's `claude` is in the pane, this is refused `no_close_authority`
 /// before a byte is typed. The answer is `stopped: false` with that outcome,

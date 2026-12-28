@@ -20,7 +20,8 @@ import { groupSessions, type SessionSection } from "./sessionGrouping";
 import { SessionGroupHeader } from "./SessionGroupHeader";
 import { GroupMenuItems, type MenuPage } from "./SessionOrgMenus";
 import { SessionCloseDialog } from "./SessionCloseDialog";
-import { ReadyToCloseBanner, SessionBulkBar, SessionBulkOutcome } from "./SessionBulkBar";
+import { SessionBulkBar, SessionBulkOutcome } from "./SessionBulkBar";
+import { FinishedOpenBanner } from "./closing/FinishedOpenBanner";
 import { RecentlyClosedSection } from "./RecentlyClosedSection";
 import { SessionQueryUnknownTail } from "./SessionQueryUnknownTail";
 import type { SessionQueryBarProps } from "./SessionQueryBar";
@@ -88,6 +89,8 @@ interface SessionManagerPanelProps {
   onLaunchProvider?: (provider: string) => void;
   /** Launch a structured (permission-prompting) session of `provider` (plan Phase 9). */
   onLaunchStructured?: (provider: string) => void;
+  /** Opens the list of the finished sessions that are still open. */
+  onShowFinishedOpen: () => void;
 }
 
 /** The panel's three views. */
@@ -113,6 +116,7 @@ export function SessionManagerPanel({
   onViewChange: setView,
   onLaunchProvider,
   onLaunchStructured,
+  onShowFinishedOpen,
 }: SessionManagerPanelProps) {
   const {
     sessions,
@@ -567,14 +571,7 @@ export function SessionManagerPanel({
             </div>
           )}
 
-          {/* Ready to close (Chrome's Declutter): `is:closable` rows with a tab here */}
-          {triage.readyBanner && (
-            <ReadyToCloseBanner
-              text={triage.readyBanner}
-              count={triage.readyCount}
-              onReview={triage.reviewReadyToClose}
-            />
-          )}
+          <FinishedOpenBanner onShow={onShowFinishedOpen} />
 
           {/* Bulk action bar */}
           {selectionMode && (

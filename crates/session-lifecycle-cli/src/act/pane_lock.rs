@@ -4,8 +4,8 @@
 //!
 //! **Why local.** Coord's session lease is a non-exclusive message withhold (a
 //! holder on the same device renews it), so it cannot keep two actuators of
-//! this host off one pane. This lock can: a typed exit and a residue clear of
-//! the same pane never overlap (both lock the terminal id), two revivals of
+//! this host off one pane. This lock can: two residue clears of the same pane
+//! never overlap (both lock the terminal id), two revivals of
 //! the same session never overlap (a revival has no pane, so it locks the
 //! session id and excludes only other revivals), and a second acquirer is REFUSED at
 //! once rather than queued (an actuator that waits on a pane would act on a

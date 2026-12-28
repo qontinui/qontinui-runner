@@ -1175,6 +1175,9 @@ pub enum PtyWriteCaller {
     /// in order to END it, so it gets its own tag rather than riding one of
     /// the keystroke variants above.
     GracefulExit,
+    /// The closer of finished sessions telling a session that its finish was
+    /// taken back (`session/closing/remind.rs`). A `submit_prompt` producer.
+    FinishTakenBack,
     /// Unit-test fixtures only.
     #[cfg(test)]
     Test,
@@ -1210,6 +1213,7 @@ impl PtyWriteCaller {
             Self::HttpCreateInitialCommand => "http_create_initial_command",
             Self::StewardLaunchCommand => "steward_launch_command",
             Self::GracefulExit => "graceful_exit",
+            Self::FinishTakenBack => "finish_taken_back",
             #[cfg(test)]
             Self::Test => "test",
         })
@@ -1305,12 +1309,15 @@ impl PtyInputSlots {
 }
 
 /// Does `data` consist SOLELY of terminal control-response sequences — bytes a
-/// terminal emulator writes back in answer to a query, never text a person
-/// typed?
+/// terminal emulator writes by itself, in answer to a query or because it was
+/// asked to report something, never what a person typed or clicked?
 ///
 /// Recognized, each as a complete sequence, in any concatenation:
 ///
 /// - focus reports `ESC [ I` / `ESC [ O`;
+/// - reports that the mouse moved while no button was held
+///   ([`is_hover_report`]). Claude Code asks for them, so a pointer on its way
+///   to somewhere else sends dozens to every pane it crosses;
 /// - CSI reports by final byte: `c` (primary/secondary/tertiary device
 ///   attributes, e.g. `ESC [ ? 1 ; 2 c`, `ESC [ > 0 ; 276 ; 0 c`), `n` (device
 ///   status), `R` with two parameters (cursor position, including the `?` DEC
@@ -1321,8 +1328,8 @@ impl PtyInputSlots {
 /// - DCS replies `ESC P … ESC \` (DECRQSS, XTGETTCAP).
 ///
 /// Everything else is input: arrows, function and editing keys (`A`–`D`, `H`,
-/// `F`, `Z`, `~` finals), bracketed-paste markers, mouse reports, and any
-/// printable or control byte. A chunk mixing a reply with anything else is
+/// `F`, `Z`, `~` finals), bracketed-paste markers, mouse buttons, the wheel and
+/// dragging, and any printable or control byte. A chunk mixing a reply with anything else is
 /// input. One known ambiguity is accepted: some terminals encode a MODIFIED F3
 /// as `ESC [ 1 ; <mod> R`, the shape of a cursor-position report; misreading
 /// that one key as a reply costs at worst a phantom-turn warn line, while
@@ -1374,6 +1381,7 @@ pub fn is_terminal_control_response(data: &[u8]) -> bool {
                     }
                     b'y' => intermediates == b"$",
                     b'u' => intermediates.is_empty() && params.first() == Some(&b'?'),
+                    b'M' => intermediates.is_empty() && is_hover_report(params),
                     _ => false,
                 };
                 if !is_reply {
@@ -1405,6 +1413,19 @@ pub fn is_terminal_control_response(data: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Are these the parameters of a mouse report (`< button ; column ; row`) that
+/// says that the pointer moved with no button held? In the button number 32 stands
+/// for a movement, 3 in the lowest two bits for no button, and 4, 8 and 16 for the
+/// keys Shift, Alt and Ctrl.
+fn is_hover_report(params: &[u8]) -> bool {
+    let Some(report) = params.strip_prefix(b"<") else {
+        return false;
+    };
+    let button = report.split(|b| *b == b';').next();
+    let button = button.and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<u32>().ok());
+    button.is_some_and(|button| button & !(4 | 8 | 16) == 32 | 3)
 }
 
 /// The first 8 hex chars of `HMAC-SHA256(key, body)` under a per-process random
@@ -2007,6 +2028,11 @@ pub struct TerminalSession {
     /// grid generation has not moved between observations
     /// ([`qontinui_runner_lib::wind_down::GridIdleTracker`]).
     grid_idle_tracker: Mutex<qontinui_runner_lib::wind_down::GridIdleTracker>,
+    /// Since when THIS process has seen the screen unchanged — the per-process
+    /// floor of the wind-down grace clock
+    /// ([`qontinui_runner_lib::wind_down::ScreenQuietTracker`]). A pane adopted
+    /// after a runner start gets a fresh one, so its window starts here.
+    screen_quiet_tracker: Mutex<qontinui_runner_lib::wind_down::ScreenQuietTracker>,
     /// Unix timestamp in milliseconds when the session was created.
     created_at: u64,
     /// Broadcast channel for HTTP/SSE subscribers to receive base64-encoded output chunks.
@@ -2115,6 +2141,15 @@ pub struct TerminalSession {
     /// terminal last emitted an operator-input event for. Lives and dies
     /// with the terminal. See [`super::operator_input`].
     operator_input: super::operator_input::InputEpisodes,
+    /// See [`super::operator_input::PersonsUse`].
+    persons_use: super::operator_input::PersonsUse,
+    /// WALL-CLOCK time (unix millis) of the last INPUT written to this PTY —
+    /// a write or a submit from any producer, operator or runner; never a
+    /// terminal control response. `0` means none since this process created
+    /// the session. The wind-down grace clock's input floor
+    /// ([`Self::last_input_at_ms`]): it catches operator activity that leaves
+    /// the screen as it was between two observations.
+    last_input_wall_ms: std::sync::atomic::AtomicI64,
 }
 
 /// The settled screen behind a [`TerminalSession::idle_quiescence_probe`].
@@ -3124,6 +3159,9 @@ impl TerminalSession {
             agent_status_last,
             session_start_report,
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
+            screen_quiet_tracker: Mutex::new(
+                qontinui_runner_lib::wind_down::ScreenQuietTracker::new(),
+            ),
             on_exit,
             exit_snapshot,
             isolated_edit_ctx: Arc::new(Mutex::new(None)),
@@ -3131,6 +3169,8 @@ impl TerminalSession {
             input_line_buf: Arc::new(Mutex::new(String::new())),
             last_input: Mutex::new(PtyInputSlots::default()),
             operator_input: Default::default(),
+            persons_use: Default::default(),
+            last_input_wall_ms: std::sync::atomic::AtomicI64::new(0),
             pinned_session_id,
             wire_flow,
         })
@@ -4599,6 +4639,14 @@ impl TerminalSession {
         slots.funnel.mark_observed_from_spawn();
     }
 
+    /// When input was last written to this PTY (wall clock, unix millis),
+    /// through either choke point and from any producer; `None` when none has
+    /// been since this process created the session. Never a terminal control
+    /// response.
+    pub fn last_input_at_ms(&self) -> Option<i64> {
+        Some(self.last_input_wall_ms.load(Ordering::Acquire)).filter(|&ms| ms > 0)
+    }
+
     /// A snapshot of who last wrote to this PTY, through either choke point.
     pub fn last_input(&self) -> PtyInputSlots {
         self.last_input
@@ -4626,6 +4674,13 @@ impl TerminalSession {
         kind: super::input_funnel::InputKind,
         data: &[u8],
     ) {
+        if slot != InputSlot::ControlResponse && obs.bytes > 0 {
+            // Every producer counts, the runner's own automated writes
+            // included: for the wind-down floor an extra restart only fails
+            // closed.
+            self.last_input_wall_ms
+                .fetch_max(chrono::Utc::now().timestamp_millis(), Ordering::AcqRel);
+        }
         let mut slots = self.last_input.lock().unwrap_or_else(|e| e.into_inner());
         slots
             .funnel
@@ -5679,12 +5734,12 @@ impl TerminalSession {
     }
 
     /// Every worktree the parked `IsolatedEditContext` materialized — empty
-    /// when none is parked. Read by the wind-down executor's custody gate,
-    /// which must judge every worktree this session could have edited.
+    /// when none is parked: part of what a session could have edited, for the
+    /// question whether it left work that exists only on this computer.
     ///
     /// `Err` on a poisoned slot: "could not read the context" must stay
-    /// distinguishable from "no context is parked", because the custody gate
-    /// reads the second as "nothing more to check".
+    /// distinguishable from "no context is parked", which says that there is
+    /// nothing more to check.
     pub fn isolated_edit_worktree_paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
         let slot = self
             .isolated_edit_ctx
@@ -5753,6 +5808,11 @@ impl TerminalSession {
         &self.operator_input
     }
 
+    /// When a person last used this terminal, and when it last had the keyboard.
+    pub fn persons_use(&self) -> &super::operator_input::PersonsUse {
+        &self.persons_use
+    }
+
     /// The rendered grid with the cursor position — the input the graceful-exit
     /// screen checks read. Lock-poison tolerant, like [`Self::grid_text`].
     pub fn grid_screen(&self) -> crate::terminal::graceful_exit::ScreenText {
@@ -5765,6 +5825,28 @@ impl TerminalSession {
             cursor_row: snap.cursor_row,
             cursor_col: snap.cursor_col,
         }
+    }
+
+    /// One screen read for the wind-down verdict: the input-area screen the
+    /// grid's veto judges, and since when this process has seen the screen
+    /// unchanged (`None` on a poisoned tracker — never a fresh window, which
+    /// would be a confident "quiet since now" on a failure).
+    pub fn observe_screen_quiet(
+        &self,
+    ) -> (crate::terminal::graceful_exit::ScreenText, Option<i64>) {
+        let screen = self.grid_screen();
+        let fingerprint = qontinui_runner_lib::looping_agent::idle::screen_fingerprint(
+            &screen.lines,
+            screen.cursor_row,
+            screen.cursor_col,
+        );
+        let observed_at_ms = chrono::Utc::now().timestamp_millis();
+        let since = self
+            .screen_quiet_tracker
+            .lock()
+            .ok()
+            .map(|mut tracker| tracker.observe(fingerprint, observed_at_ms));
+        (screen, since)
     }
 
     /// Debounced idle gate: the grid looks idle
@@ -5822,7 +5904,8 @@ impl TerminalSession {
     /// bracketed by two reads of the grid generation, timestamped when it was
     /// read, folded through this pane's
     /// [`qontinui_runner_lib::wind_down::GridIdleTracker`]. A generation that
-    /// moved during the read counts as busy; the tracker extends an idle window
+    /// moved during the read counts as busy (evidence `generation_moved`; any
+    /// other busy read carries the clause of the predicate that vetoed idle); the tracker extends an idle window
     /// only across observations with an unchanged generation, which is what
     /// stands in for a quiescence debounce. A poisoned tracker is
     /// `GridIdle::Unknown`, never a fresh window.
@@ -5846,21 +5929,22 @@ impl TerminalSession {
     /// they disagree — so a stepped window is refused rather than acted on. See
     /// that module's "Hazard 1" section.
     pub fn observe_grid_idle(&self) -> qontinui_runner_lib::wind_down::GridIdle {
-        use qontinui_runner_lib::looping_agent::idle::snapshot_looks_idle;
+        use qontinui_runner_lib::looping_agent::idle::idle_verdict;
+        use qontinui_runner_lib::wind_down::GridBusyEvidence;
 
         let generation_before = self.grid_generation();
         let (lines, cursor_row) = self.grid_text();
         let observed_at_ms = chrono::Utc::now().timestamp_millis();
         let generation_after = self.grid_generation();
-        let looks_idle =
-            generation_before == generation_after && snapshot_looks_idle(&lines, cursor_row);
+        let busy = GridBusyEvidence::of_observation(
+            generation_before,
+            generation_after,
+            idle_verdict(&lines, cursor_row),
+        );
         match self.grid_idle_tracker.lock() {
-            Ok(mut tracker) => tracker.observe(
-                looks_idle,
-                generation_before,
-                generation_after,
-                observed_at_ms,
-            ),
+            Ok(mut tracker) => {
+                tracker.observe(busy, generation_before, generation_after, observed_at_ms)
+            }
             Err(_) => qontinui_runner_lib::wind_down::GridIdle::Unknown,
         }
     }
@@ -5885,10 +5969,11 @@ impl TerminalSession {
     /// found a live `claude` and before any byte is typed. See
     /// [`crate::terminal::close_authority`].
     ///
-    /// `exempt` is the child-gate policy: the direct children of the `claude`
-    /// it admits are not counted against the close. It reaches the FIRST probe
-    /// only, the one whose child count the gate reads; every later probe
-    /// (the wait for `claude` to leave) counts nothing and needs none.
+    /// `exempt` is the child-gate policy: what it leaves out is not counted
+    /// against the close. It reaches the FIRST probe only, the one whose child
+    /// count the gate reads. Every later probe (the wait for `claude` to leave)
+    /// leaves nothing out, so the pane is not closed over a helper process that
+    /// is still there.
     pub(super) async fn graceful_exit_then<C, CF>(
         &self,
         deadline: std::time::Duration,
@@ -5959,8 +6044,7 @@ impl TerminalSession {
                 pids = ?claude_pids,
                 outcome = outcome.word(),
                 "graceful_exit: refused no_close_authority — a live claude is in the pane and \
-                 the caller presented no CloseAuthority (none can be minted before the \
-                 lifecycle Closer); nothing typed, nothing closed"
+                 the caller presented no CloseAuthority; nothing typed, nothing closed"
             ),
             GracefulExitOutcome::ExitStuck { claude_pids, .. } => warn!(
                 terminal_id = %self.id,
@@ -7293,6 +7377,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`make_test_session`], marked alive so a paste reaches its writer.
+    pub(crate) fn make_live_test_session(buf: Arc<Mutex<Vec<u8>>>) -> TerminalSession {
+        let session = make_test_session(buf);
+        session.is_alive.store(true, Ordering::SeqCst);
+        session
+    }
+
     /// Construct a minimum-viable `TerminalSession` whose `writer` field
     /// is a `CapturingWriter` and whose other fields are inert. The
     /// reader/waiter threads are NOT spawned — `submit_prompt` only
@@ -7347,6 +7438,9 @@ pub(crate) mod tests {
             agent_status_last: Arc::new(Mutex::new(None)),
             session_start_report: Arc::new(Mutex::new(None)),
             grid_idle_tracker: Mutex::new(qontinui_runner_lib::wind_down::GridIdleTracker::new()),
+            screen_quiet_tracker: Mutex::new(
+                qontinui_runner_lib::wind_down::ScreenQuietTracker::new(),
+            ),
             on_exit: Arc::new(Mutex::new(None)),
             isolated_edit_ctx: Arc::new(Mutex::new(None)),
             // No real Tauri app in unit fixtures — the input-line warn
@@ -7355,6 +7449,8 @@ pub(crate) mod tests {
             input_line_buf: Arc::new(Mutex::new(String::new())),
             last_input: Mutex::new(PtyInputSlots::default()),
             operator_input: Default::default(),
+            persons_use: Default::default(),
+            last_input_wall_ms: std::sync::atomic::AtomicI64::new(0),
             pinned_session_id: "test-pinned-session".to_string(),
         }
     }
@@ -7593,9 +7689,14 @@ pub(crate) mod tests {
     /// * [`npm_claude_pane`] — a shell running ONE `node` process that a Claude
     ///   Code registry record names: an npm-installed `claude` (plan Phase 15 /
     ///   R0c-2). Its image alone reads as a bare shell; the registry witness
-    ///   is what makes every caller see it as the live `claude` it is. Unlike
-    ///   the two above, its probe runs the PRODUCTION derivation (registry
-    ///   read included) over a scripted table.
+    ///   is what makes every caller see it as the live `claude` it is.
+    /// * [`live_claude_pane_with_child`] — ONE live `claude` with one direct
+    ///   child, and no session record: it may be at work.
+    /// * [`idle_claude_pane_with_child`] — the same, called idle by its
+    ///   session record.
+    ///
+    /// Unlike the first two, the last three run the PRODUCTION derivation
+    /// (registry read included) over a scripted table.
     ///
     /// The probe is the production `probe_claude_under`, answering from the
     /// scripted table (`graceful_exit::fake_process_table`) under a root pid no
@@ -7637,23 +7738,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// `children`: the direct children of the top-level `claude`, each counted
-    /// against a close unless the caller's exemptions admit it.
     fn scripted_pane(
         subtree_claude: Vec<crate::terminal::graceful_exit::ProcIdentity>,
-        children: Vec<u32>,
     ) -> ScriptedPane {
         let claude_pids = subtree_claude.iter().map(|id| id.pid).collect();
-        let scripted = crate::terminal::graceful_exit::fake_process_table::register_with_children(
+        let scripted = crate::terminal::graceful_exit::fake_process_table::register(
             crate::terminal::graceful_exit::PaneProcesses {
                 subtree_claude,
                 provider: Some("claude".to_string()),
                 top_level_children: 0,
-                exempted_children: Vec::new(),
                 tracked_alive: Vec::new(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
+                session: None,
             },
-            children,
         );
         let (session, io, typed) = live_prompt_parts(EMPTY_PROMPT, true, Some(scripted.root_pid));
         ScriptedPane {
@@ -7683,26 +7780,53 @@ pub(crate) mod tests {
     /// under its own id, so the two never differ there; a test that goes
     /// through `list` (the steward roster does) needs them equal too.
     pub(crate) fn npm_claude_pane_as(id: &str) -> ScriptedPane {
+        claude_pane(id, (NPM_CLAUDE_PID, "node"), true, &[])
+    }
+
+    /// A shell running one `claude` (its pid and image), and under that
+    /// `claude` its `children`. `idle`: a session record names it and calls it
+    /// idle. Without one nothing says what it is doing.
+    fn claude_pane(
+        id: &str,
+        (claude, image): (u32, &str),
+        idle: bool,
+        children: &[(u32, &str)],
+    ) -> ScriptedPane {
+        let registry = tempfile::tempdir().unwrap();
+        let config_dir = registry.path().join(".claude-one");
+        std::fs::create_dir_all(config_dir.join("sessions")).unwrap();
+        // The process began at 20 s; `startedAt` is one second later, inside
+        // the +0.9 s to +78 s lag `claude_activity::START_LEAD_MS` documents
+        // as measured, so the record's identity check accepts it.
+        if idle {
+            std::fs::write(
+                config_dir.join("sessions").join(format!("{claude}.json")),
+                format!(r#"{{"pid":{claude},"sessionId":"npm-session","status":"idle","startedAt":21000}}"#),
+            )
+            .unwrap();
+        }
+        let of_claude = children.iter().map(|&(pid, name)| (pid, claude, name, 30));
+        let own = std::iter::once((claude, ROOT, image, 20));
+        let processes: Vec<_> = own.chain(of_claude).collect();
+        table_pane(id, vec![claude], registry, config_dir, &processes)
+    }
+
+    /// Stands for the pane's shell as the parent of a process in [`table_pane`].
+    const ROOT: u32 = 0;
+
+    /// A shell and `processes` (pid, parent, image, start), over a scripted table.
+    fn table_pane(
+        id: &str,
+        claude_pids: Vec<u32>,
+        registry: tempfile::TempDir,
+        config_dir: std::path::PathBuf,
+        processes: &[(u32, u32, &str, i64)],
+    ) -> ScriptedPane {
         use crate::process_capture::process_tree::ProcessSnapshot;
 
         fn no_kernel(_: u32) -> Option<String> {
             None
         }
-        let registry = tempfile::tempdir().unwrap();
-        let config_dir = registry.path().join(".claude-npm");
-        std::fs::create_dir_all(config_dir.join("sessions")).unwrap();
-        // The process began at 20 s; `startedAt` is one second later, inside
-        // the +0.9 s to +78 s lag `claude_activity::START_LEAD_MS` documents
-        // as measured, so the record's identity check accepts it.
-        std::fs::write(
-            config_dir
-                .join("sessions")
-                .join(format!("{NPM_CLAUDE_PID}.json")),
-            format!(
-                r#"{{"pid":{NPM_CLAUDE_PID},"sessionId":"npm-session","status":"idle","startedAt":21000}}"#
-            ),
-        )
-        .unwrap();
         let scripted = crate::terminal::graceful_exit::fake_process_table::register_table(|root| {
             // A live read: `Default` alone is a stale table, which the probe
             // reads as UNKNOWN.
@@ -7710,9 +7834,9 @@ pub(crate) mod tests {
                 stale: false,
                 ..ProcessSnapshot::default()
             };
-            for (pid, ppid, name, started) in
-                [(root, 1, "bash", 10), (NPM_CLAUDE_PID, root, "node", 20)]
-            {
+            let shell = std::iter::once((root, 1, "bash", 10));
+            for (pid, ppid, name, started) in shell.chain(processes.iter().copied()) {
+                let ppid = if ppid == ROOT { root } else { ppid };
                 snapshot.parent_map.entry(ppid).or_default().push(pid);
                 snapshot.creation_times.insert(pid, started);
                 snapshot.names.insert(pid, name.to_string());
@@ -7728,7 +7852,7 @@ pub(crate) mod tests {
         session.id = id.to_string();
         ScriptedPane {
             session: Arc::new(session),
-            claude_pids: vec![NPM_CLAUDE_PID],
+            claude_pids,
             io,
             typed,
             _scripted: scripted,
@@ -7736,32 +7860,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// One live `claude`, ZERO children — see [`ScriptedPane`].
-    pub(crate) fn live_claude_pane() -> ScriptedPane {
-        scripted_pane(
-            vec![crate::terminal::graceful_exit::ProcIdentity {
-                pid: 4242,
-                started_at: 1_000,
-            }],
-            Vec::new(),
-        )
+    /// No `claude` in the pane: a shell and, under it, the `programs`.
+    pub(crate) fn shell_pane_with(programs: &[(u32, &str)]) -> ScriptedPane {
+        let registry = tempfile::tempdir().unwrap();
+        let config_dir = registry.path().join(".claude-one");
+        let of_shell = programs.iter().map(|&(pid, name)| (pid, ROOT, name, 20));
+        let processes: Vec<_> = of_shell.collect();
+        table_pane("test", Vec::new(), registry, config_dir, &processes)
     }
 
-    /// One live `claude` whose ONLY direct child is `child` — refused for its
-    /// child unless the caller's exemptions admit it. See [`ScriptedPane`].
+    /// One live `claude`, ZERO children — see [`ScriptedPane`].
+    pub(crate) fn live_claude_pane() -> ScriptedPane {
+        scripted_pane(vec![CLAUDE_ID])
+    }
+
+    /// One live `claude` whose ONLY direct child is `child`, and no session
+    /// record: refused, unless the caller vouches that its transcript has ended.
+    /// See [`ScriptedPane`].
     pub(crate) fn live_claude_pane_with_child(child: u32) -> ScriptedPane {
-        scripted_pane(
-            vec![crate::terminal::graceful_exit::ProcIdentity {
-                pid: 4242,
-                started_at: 1_000,
-            }],
-            vec![child],
-        )
+        claude_pane("test", (CLAUDE_ID.pid, "claude"), false, &[(child, "bash")])
+    }
+
+    /// One idle `claude` whose ONLY direct child is `child` — refused for its
+    /// child, unless the caller asks for an idle session. See
+    /// [`ScriptedPane`].
+    pub(crate) fn idle_claude_pane_with_child(child: u32) -> ScriptedPane {
+        claude_pane("test", (CLAUDE_ID.pid, "claude"), true, &[(child, "bash")])
     }
 
     /// No `claude` in the pane: a bare shell — see [`ScriptedPane`].
     pub(crate) fn bare_shell_pane() -> ScriptedPane {
-        scripted_pane(Vec::new(), Vec::new())
+        scripted_pane(Vec::new())
     }
 
     const EMPTY_PROMPT: &str = "done.\r\n\u{276f} ";
@@ -7790,9 +7919,9 @@ pub(crate) mod tests {
                 subtree_claude: subtree.to_vec(),
                 provider: (!subtree.is_empty()).then(|| "claude".to_string()),
                 top_level_children: 0,
-                exempted_children: Vec::new(),
                 tracked_alive: alive.to_vec(),
                 root: crate::terminal::graceful_exit::PaneRoot::default(),
+                session: None,
             },
         )
     }
@@ -7888,20 +8017,18 @@ pub(crate) mod tests {
         assert!(pane.session.is_alive());
     }
 
-    /// The child-gate exemptions reach the FIRST probe only: the one whose child
-    /// count the gate reads. The wait loop that follows probes many more times
-    /// (the scripted `claude` never leaves, so the run ends `ExitStuck` at the
-    /// deadline after a probe every poll interval) and must consult the
-    /// exemptions — which, for a stray, is a `/proc` re-proof — not once more.
+    /// What the child gate leaves out of an idle session is left out of the FIRST
+    /// probe only. The wait that follows counts every `claude` in the pane, the
+    /// session's own search helper too, or the pane would be closed while that
+    /// one is still there. (The scripted processes never leave, so the run ends
+    /// `ExitStuck` at the deadline, after a probe every poll interval.)
     #[tokio::test(start_paused = true)]
-    async fn graceful_exit_then_applies_exemptions_on_the_first_probe_only() {
-        use crate::terminal::graceful_exit::{
-            AdmissionCounter, ChildExemption, ChildExemptions, GracefulExitOutcome,
-        };
+    async fn graceful_exit_then_leaves_a_helper_out_of_the_first_probe_only() {
+        use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome};
 
-        const CHILD: u32 = 5252;
-        let pane = live_claude_pane_with_child(CHILD);
-        let counter = AdmissionCounter::default();
+        const HELPER: u32 = 5252;
+        let helpers = [(HELPER, "claude")];
+        let pane = claude_pane("test", (CLAUDE_ID.pid, "claude"), true, &helpers);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_flag = Arc::clone(&closed);
         let outcome = pane
@@ -7913,27 +8040,24 @@ pub(crate) mod tests {
                     crate::terminal::graceful_exit::CloseTabResult::Closed
                 },
                 Some(crate::terminal::close_authority::CloseAuthority::for_test()),
-                ChildExemptions::for_test(vec![
-                    ChildExemption::AdmitForTest(CHILD),
-                    ChildExemption::CountAdmissions(counter.clone()),
-                ]),
+                ChildExemptions::of_an_idle_session(false),
             )
             .await;
 
-        // Past the child gate (the admitted child), `/exit` typed, then a full
-        // deadline of wait probes.
+        // Two `claude` in the pane are a refusal, so the first probe left the
+        // helper out; the last one names both.
         match &outcome {
-            GracefulExitOutcome::ExitStuck { waited_ms, .. } => {
-                assert!(*waited_ms >= 60_000, "{outcome:?}")
+            GracefulExitOutcome::ExitStuck {
+                waited_ms,
+                claude_pids,
+                ..
+            } => {
+                assert!(*waited_ms >= 60_000, "{outcome:?}");
+                assert_eq!(*claude_pids, vec![CLAUDE_ID.pid, HELPER]);
             }
             other => panic!("expected ExitStuck past the child gate, got {other:?}"),
         }
         assert_eq!(pane.typed(), b"/exit\r");
-        assert_eq!(
-            counter.count(),
-            1,
-            "the exemptions were consulted on a probe other than the first"
-        );
         assert!(!closed.load(Ordering::SeqCst));
         assert_eq!(pane.kills(), 0);
     }
@@ -8175,6 +8299,100 @@ pub(crate) mod tests {
             panic!("still idle");
         };
         assert!(restarted > first, "{restarted} > {first}");
+    }
+
+    /// The input floor: input written to the PTY is timestamped even when the
+    /// screen ends up exactly as it was (a draft typed and deleted), while a
+    /// terminal emulator's own control replies are not input.
+    #[test]
+    fn input_is_timestamped_but_control_responses_are_not() {
+        let session = make_live_test_session(Arc::new(Mutex::new(Vec::new())));
+        assert_eq!(session.last_input_at_ms(), None);
+        session.write(b"\x1b[I", PtyWriteCaller::Test).unwrap();
+        assert_eq!(
+            session.last_input_at_ms(),
+            None,
+            "a focus report is not input"
+        );
+        let before = chrono::Utc::now().timestamp_millis();
+        session.write(b"x\x7f", PtyWriteCaller::Test).unwrap();
+        let at = session.last_input_at_ms().expect("a keystroke is input");
+        assert!(at >= before, "{at} >= {before}");
+    }
+
+    /// The grace floor: the first observation by this process starts it, an
+    /// unchanged screen keeps it, a typed character restarts it.
+    #[test]
+    fn observe_screen_quiet_floors_at_first_sight_and_restarts_on_change() {
+        let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        let feed = |bytes: &str| {
+            let grid = session.grid();
+            let mut g = grid.lock().unwrap();
+            g.feed(&mut vte::Parser::new(), bytes.as_bytes());
+        };
+        feed(EMPTY_PROMPT);
+        let (_, first) = session.observe_screen_quiet();
+        let first = first.expect("a healthy tracker answers");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(session.observe_screen_quiet().1, Some(first));
+        feed("x");
+        std::thread::sleep(Duration::from_millis(5));
+        let (_, after) = session.observe_screen_quiet();
+        assert!(after.unwrap() > first);
+    }
+
+    /// A busy observation carries the clause that vetoed idle, and a
+    /// completed-turn line above the prompt no longer does (plan
+    /// `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`).
+    #[test]
+    fn observe_grid_idle_reports_the_busy_clause() {
+        use qontinui_runner_lib::wind_down::{GridBusyEvidence, GridIdle};
+
+        fn observe(frame: &str) -> GridIdle {
+            let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+            {
+                let grid = session.grid();
+                let mut g = grid.lock().unwrap();
+                let mut parser = vte::Parser::new();
+                g.feed(&mut parser, frame.as_bytes());
+            }
+            session.observe_grid_idle()
+        }
+
+        assert_eq!(
+            observe("\u{273b} Cooking\u{2026} (12s \u{b7} esc to interrupt)\r\n\u{276f} "),
+            GridIdle::Busy {
+                evidence: GridBusyEvidence::Screen(
+                    qontinui_runner_lib::looping_agent::idle::IdleVeto::Indicator {
+                        indicator: "esc to interrupt",
+                        row: 0
+                    }
+                )
+            }
+        );
+        assert_eq!(
+            observe("\u{2736} Pondering\r\n\u{276f} "),
+            GridIdle::Busy {
+                evidence: GridBusyEvidence::Screen(
+                    qontinui_runner_lib::looping_agent::idle::IdleVeto::Glyph {
+                        glyph: '\u{2736}',
+                        row: 0
+                    }
+                )
+            }
+        );
+        assert_eq!(
+            observe("just output"),
+            GridIdle::Busy {
+                evidence: GridBusyEvidence::Screen(
+                    qontinui_runner_lib::looping_agent::idle::IdleVeto::NoPrompt
+                )
+            }
+        );
+        assert!(matches!(
+            observe("\u{273b} Cooked for 5m 33s \u{b7} done 8:55 PM\r\n\u{276f} "),
+            GridIdle::Idle { .. }
+        ));
     }
 
     /// `idle_quiescence_probe` is the ONE debounce, and it hands back the
@@ -10689,6 +10907,7 @@ pub(crate) mod tests {
             PtyWriteCaller::HttpCreateInitialCommand,
             PtyWriteCaller::StewardLaunchCommand,
             PtyWriteCaller::GracefulExit,
+            PtyWriteCaller::FinishTakenBack,
         ]
     }
 
@@ -10727,6 +10946,7 @@ pub(crate) mod tests {
                 "http_create_initial_command",
                 "steward_launch_command",
                 "graceful_exit",
+                "finish_taken_back",
             ]
         );
         let distinct: BTreeSet<&String> = tags.iter().collect();
@@ -10883,6 +11103,9 @@ pub(crate) mod tests {
             b"\x1b[12;2$y",
             b"\x1b[8;50;200t",
             b"\x1b[?1u",
+            // The pointer passes by, once with Ctrl held.
+            b"\x1b[<35;10;5M",
+            b"\x1b[<51;10;5M\x1b[<35;11;5M",
             b"\x1b]11;rgb:0000/0000/0000\x07",
             b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
             b"\x1bP1$r0m\x1b\\",
@@ -10908,6 +11131,11 @@ pub(crate) mod tests {
             b"\x1b[Z",
             b"\x1b[200~is\x1b[201~",
             b"\x1b[<0;10;5M",
+            b"\x1b[<0;10;5m",
+            b"\x1b[<32;10;5M",
+            b"\x1b[<64;10;5M",
+            b"\x1b[<35;10;5M\x1b[<0;10;5M",
+            b"\x1b[35;10;5M",
             b"\x1b[5R",
             b"\x1b[97;5u",
             b"\x1b[2004y",

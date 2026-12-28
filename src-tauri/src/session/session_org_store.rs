@@ -39,6 +39,11 @@
 //! fails, the in-memory org is left as it was and the apply errors, so memory
 //! and disk never disagree.
 //!
+//! The Recently closed list is too long for that: it has a file of its own
+//! ([`super::closed_sessions`]), written when a session closes. This file, the
+//! change event and every answer carry its newest [`RECENTLY_CLOSED_SHOWN`]
+//! lines; [`SessionOrgStore::snapshot`] hands out more to who asks.
+//!
 //! A MISSING file is a fresh install: a known, empty org. An UNREADABLE file is
 //! not: it loads as [`SessionOrgStatus::Unknown`] and is LEFT IN PLACE, so every
 //! later start reads it as Unknown too. Every op is refused until a client sends
@@ -57,6 +62,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::session::closed_sessions::{self, ClosedBy, ClosedSession, ClosedSessions};
 use crate::session::pane_store::PaneKey;
 
 /// On-disk schema version. Bumped only for a change an older build would
@@ -65,10 +71,10 @@ use crate::session::pane_store::PaneKey;
 /// them on its first write.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Recently-closed entries kept. The list is reported as `shown / total`
-/// (`recentlyClosed.len()` / `recentlyClosedTotal`) so a trimmed list never
-/// reads as the whole history.
-pub const RECENTLY_CLOSED_CAP: usize = 200;
+/// How many of the closed sessions the file, the change event and every answer
+/// carry when nobody asks for more. `recentlyClosedTotal` beside them says how
+/// many there are.
+pub const RECENTLY_CLOSED_SHOWN: usize = 50;
 
 /// Longest group title / view name / tag accepted, in chars.
 const MAX_LABEL_CHARS: usize = 120;
@@ -157,21 +163,6 @@ impl MemberOrg {
     }
 }
 
-/// One closed session, for the Recently closed list (Chrome Ctrl+Shift+T).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClosedSession {
-    pub session_key: String,
-    pub title: String,
-    /// Unix millis.
-    pub closed_at: i64,
-    pub resume_cmd: Option<String>,
-    /// The group the session was in when it closed, so a reopen can restore
-    /// membership (Phase 5).
-    #[serde(default)]
-    pub group_id: Option<String>,
-}
-
 /// A named query string (Phase 4's grammar). Keyed by `name`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -192,9 +183,9 @@ pub struct SessionOrg {
     pub revision: u64,
     pub groups: Vec<SessionGroup>,
     pub members: BTreeMap<String, MemberOrg>,
-    /// Newest first, at most [`RECENTLY_CLOSED_CAP`].
+    /// The newest of the closed sessions, newest first.
     pub recently_closed: Vec<ClosedSession>,
-    /// Every close ever recorded, including the ones trimmed off the list.
+    /// How many closed sessions there are.
     pub recently_closed_total: u64,
     pub saved_views: Vec<SavedView>,
     /// Deterministic suggestion keys (Phase 6) the operator dismissed.
@@ -330,6 +321,16 @@ pub enum SessionOrgOp {
         closed_at: i64,
         #[serde(default)]
         resume_cmd: Option<String>,
+        #[serde(default)]
+        closed_by: Option<ClosedBy>,
+        /// The last thing the session said. Any length: the list shortens it.
+        #[serde(default)]
+        last_message: Option<String>,
+        /// Where it ran, and under which account.
+        #[serde(default)]
+        working_dir: Option<String>,
+        #[serde(default)]
+        config_dir: Option<String>,
     },
     /// Save (or overwrite, by name) a named query.
     SaveView {
@@ -404,9 +405,40 @@ pub fn session_key(claude_session_id: Option<&str>, pane: &PaneKey) -> String {
     }
 }
 
+/// An organization that could be read, with the whole Recently closed list
+/// beside it. `org.recently_closed` is empty in here; [`Self::with_closed`]
+/// fills it for the file and for every reader.
+#[derive(Debug, Clone, PartialEq)]
+struct Known {
+    org: SessionOrg,
+    closed: ClosedSessions,
+}
+
+impl Known {
+    /// `path` is the organization's own file.
+    fn new(mut org: SessionOrg, path: &Path, now: i64) -> Self {
+        let beside = std::mem::take(&mut org.recently_closed);
+        let list = path.with_file_name(closed_sessions::FILE_NAME);
+        Known {
+            org,
+            closed: ClosedSessions::open(list, beside, now),
+        }
+    }
+
+    /// The organization with the newest `most` closed sessions.
+    fn with_closed(&self, most: usize, now: i64) -> SessionOrg {
+        let (recently_closed, recently_closed_total) = self.closed.newest(most, now);
+        SessionOrg {
+            recently_closed,
+            recently_closed_total,
+            ..self.org.clone()
+        }
+    }
+}
+
 /// Load result: the org, or why it could not be read.
 enum Loaded {
-    Known(SessionOrg),
+    Known(Known),
     Unknown {
         reason: String,
         preserved_at: Option<PathBuf>,
@@ -455,10 +487,24 @@ impl SessionOrgStore {
         }
     }
 
-    pub fn snapshot(&self) -> SessionOrgSnapshot {
+    /// The org as it is, with the newest `closed` of the closed sessions, or
+    /// else with as many as every change event carries.
+    pub fn snapshot(&self, closed: Option<usize>) -> SessionOrgSnapshot {
+        self.snapshot_at(closed.unwrap_or(RECENTLY_CLOSED_SHOWN), now_ms())
+    }
+
+    fn snapshot_at(&self, closed: usize, now: i64) -> SessionOrgSnapshot {
         match self.state.lock() {
-            Ok(state) => snapshot_of(&state),
+            Ok(state) => snapshot_of(&state, closed, now),
             Err(e) => unknown_snapshot(format!("store lock poisoned: {e}"), None),
+        }
+    }
+
+    /// The whole Recently closed list. `None` while the org is Unknown.
+    pub fn closed_sessions(&self) -> Option<ClosedSessions> {
+        match &*self.state.lock().ok()? {
+            Loaded::Known(known) => Some(known.closed.clone()),
+            Loaded::Unknown { .. } => None,
         }
     }
 
@@ -473,14 +519,14 @@ impl SessionOrgStore {
             .lock()
             .map_err(|e| format!("session_org: store lock poisoned: {e}"))?;
 
-        let mut working: Option<SessionOrg> = match &*state {
-            Loaded::Known(org) => {
-                let mut org = org.clone();
+        let mut working: Option<Known> = match &*state {
+            Loaded::Known(known) => {
+                let mut known = known.clone();
                 // A file written by hand (or by an older build) may hold
                 // default members; prune them up front so `before` below
                 // compares like with like.
-                prune_default_members(&mut org);
-                Some(org)
+                prune_default_members(&mut known.org);
+                Some(known)
             }
             Loaded::Unknown { .. } => None,
         };
@@ -488,17 +534,17 @@ impl SessionOrgStore {
         let mut changed = false;
         for op in ops {
             match working.as_mut() {
-                Some(org) => {
-                    let before = org.clone();
-                    let result = apply_op(org, op, now);
+                Some(known) => {
+                    let before = known.clone();
+                    let result = apply_op(known, op, now);
                     // Ops reach members through `entry().or_default()`, so a
                     // no-op (`setPinned false` on a non-member) leaves a
                     // default member behind. It carries no information and is
                     // dropped on persist anyway — prune it BEFORE comparing,
                     // or a no-op bumps the revision, rewrites the file and
                     // broadcasts a change for nothing.
-                    prune_default_members(org);
-                    if *org != before {
+                    prune_default_members(&mut known.org);
+                    if *known != before {
                         changed = true;
                     }
                     results.push(result);
@@ -522,7 +568,7 @@ impl SessionOrgStore {
                             *preserved_at = Some(aside);
                         }
                     }
-                    working = Some(SessionOrg::default());
+                    working = Some(Known::new(SessionOrg::default(), &self.path, now));
                     changed = true;
                     results.push(SessionOrgOpResult::ok());
                 }
@@ -531,15 +577,22 @@ impl SessionOrgStore {
         }
 
         if changed {
-            if let Some(org) = working.as_mut() {
-                prune_default_members(org);
-                org.revision += 1;
-                write_atomic(&self.path, org)
+            if let Some(known) = working.as_mut() {
+                prune_default_members(&mut known.org);
+                known.org.revision += 1;
+                // The list first: the other file keeps only its newest lines.
+                known
+                    .closed
+                    .save(now)
+                    .and_then(|()| {
+                        let org = known.with_closed(RECENTLY_CLOSED_SHOWN, now);
+                        write_atomic(&self.path, &org)
+                    })
                     .map_err(|e| format!("session_org: persist failed: {e}"))?;
-                *state = Loaded::Known(org.clone());
+                *state = Loaded::Known(known.clone());
             }
         }
-        let snapshot = snapshot_of(&state);
+        let snapshot = snapshot_of(&state, RECENTLY_CLOSED_SHOWN, now);
         drop(state);
 
         if changed {
@@ -557,11 +610,11 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn snapshot_of(state: &Loaded) -> SessionOrgSnapshot {
+fn snapshot_of(state: &Loaded, closed: usize, now: i64) -> SessionOrgSnapshot {
     match state {
-        Loaded::Known(org) => SessionOrgSnapshot {
+        Loaded::Known(known) => SessionOrgSnapshot {
             status: SessionOrgStatus::Known,
-            org: Some(org.clone()),
+            org: Some(known.with_closed(closed, now)),
             reason: None,
             preserved_at: None,
         },
@@ -585,7 +638,7 @@ fn load(path: &Path) -> Loaded {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Loaded::Known(SessionOrg::default())
+            return Loaded::Known(Known::new(SessionOrg::default(), path, now_ms()))
         }
         Err(e) => {
             // Left in place: an I/O error is not evidence the bytes are bad.
@@ -615,7 +668,7 @@ fn load(path: &Path) -> Loaded {
                 preserved_at: Some(path.to_path_buf()),
             }
         }
-        Ok(org) => Loaded::Known(org),
+        Ok(org) => Loaded::Known(Known::new(org, path, now_ms())),
         Err(e) => {
             warn!(error = %e, path = %path.display(), "session_org: unreadable file — org is Unknown, file left in place");
             Loaded::Unknown {
@@ -741,9 +794,9 @@ fn renumber_groups(org: &mut SessionOrg) {
     }
 }
 
-/// Apply one op to `org`. Pure apart from `now`; refusals leave `org`
+/// Apply one op. Pure apart from `now`; refusals leave `org` and `closed`
 /// untouched.
-fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpResult {
+fn apply_op(Known { org, closed }: &mut Known, op: &SessionOrgOp, now: i64) -> SessionOrgOpResult {
     use SessionOrgOp as Op;
     match op {
         Op::CreateGroup {
@@ -930,23 +983,28 @@ fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpRe
             title,
             closed_at,
             resume_cmd,
+            closed_by,
+            last_message,
+            working_dir,
+            config_dir,
         } => {
-            let Some(keys) = clean_keys(std::slice::from_ref(session_key)) else {
+            let session_key = session_key.trim();
+            if session_key.is_empty() {
                 return SessionOrgOpResult::refused("invalid_session_key");
+            }
+            let member = org.members.get(session_key);
+            let session = ClosedSession {
+                session_key: session_key.to_string(),
+                title: title.trim().to_string(),
+                closed_at: *closed_at,
+                resume_cmd: resume_cmd.clone(),
+                group_id: member.and_then(|m| m.group_id.clone()),
+                closed_by: *closed_by,
+                last_message: last_message.clone(),
+                working_dir: working_dir.clone(),
+                config_dir: config_dir.clone(),
             };
-            let group_id = org.members.get(&keys[0]).and_then(|m| m.group_id.clone());
-            org.recently_closed.insert(
-                0,
-                ClosedSession {
-                    session_key: keys[0].clone(),
-                    title: title.trim().to_string(),
-                    closed_at: *closed_at,
-                    resume_cmd: resume_cmd.clone(),
-                    group_id,
-                },
-            );
-            org.recently_closed.truncate(RECENTLY_CLOSED_CAP);
-            org.recently_closed_total += 1;
+            closed.record(session, now);
             SessionOrgOpResult::ok()
         }
         Op::SaveView { name, query } => {
@@ -1037,7 +1095,7 @@ mod tests {
     }
 
     fn known(store: &SessionOrgStore) -> SessionOrg {
-        let snap = store.snapshot();
+        let snap = store.snapshot(None);
         assert_eq!(snap.status, SessionOrgStatus::Known, "{snap:?}");
         snap.org.unwrap()
     }
@@ -1170,7 +1228,7 @@ mod tests {
         std::fs::write(&path, bad).unwrap();
         let store = SessionOrgStore::open(&path).unwrap();
 
-        let snap = store.snapshot();
+        let snap = store.snapshot(None);
         assert_eq!(snap.status, SessionOrgStatus::Unknown);
         assert!(
             snap.org.is_none(),
@@ -1184,7 +1242,7 @@ mod tests {
 
         // A restart before anyone resets reads the same bytes as Unknown.
         let restarted = SessionOrgStore::open(&path).unwrap();
-        assert_eq!(restarted.snapshot().status, SessionOrgStatus::Unknown);
+        assert_eq!(restarted.snapshot(None).status, SessionOrgStatus::Unknown);
         drop(restarted);
 
         let resp = store
@@ -1238,7 +1296,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
 
         let store = SessionOrgStore::open(&path).unwrap();
-        let snap = store.snapshot();
+        let snap = store.snapshot(None);
         assert_eq!(snap.status, SessionOrgStatus::Unknown);
         assert!(snap.org.is_none());
         assert!(snap.reason.unwrap().contains("newer build"));
@@ -1264,7 +1322,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("marker"), b"keep").unwrap();
         let store = SessionOrgStore::open(&path).unwrap();
-        let snap = store.snapshot();
+        let snap = store.snapshot(None);
         assert_eq!(snap.status, SessionOrgStatus::Unknown);
         assert_eq!(
             snap.preserved_at.as_deref(),
@@ -1359,7 +1417,7 @@ mod tests {
         let aside = corrupt_aside_path(&path, reset_at);
         assert_eq!(std::fs::read(&aside).unwrap(), b"second copy");
         assert!(!path.exists());
-        let snap = store.snapshot();
+        let snap = store.snapshot(None);
         assert_eq!(snap.status, SessionOrgStatus::Unknown);
         assert_eq!(
             snap.preserved_at.as_deref(),
@@ -1569,51 +1627,142 @@ mod tests {
         assert_eq!(m.snoozed_until, Some(T0 + 99));
     }
 
-    #[test]
-    fn session_org_recently_closed_is_bounded_and_reports_total() {
-        let dir = tempdir().unwrap();
-        let store = store_in(dir.path());
-        store.apply_at(&[create("g1", "A", &["s0"])], T0).unwrap();
-        let ops: Vec<SessionOrgOp> = (0..RECENTLY_CLOSED_CAP + 5)
-            .map(|i| SessionOrgOp::RecordClosed {
-                session_key: format!("s{i}"),
-                title: format!("t{i}"),
-                closed_at: T0 + i as i64,
-                resume_cmd: Some(format!("claude --resume s{i}")),
-            })
-            .collect();
-        store.apply_at(&ops, T0).unwrap();
-        let org = known(&store);
-        assert_eq!(org.recently_closed.len(), RECENTLY_CLOSED_CAP);
-        assert_eq!(org.recently_closed_total, (RECENTLY_CLOSED_CAP + 5) as u64);
-        assert_eq!(
-            org.recently_closed[0].session_key,
-            format!("s{}", RECENTLY_CLOSED_CAP + 4)
-        );
-        let oldest_kept = org.recently_closed.last().unwrap();
-        assert_eq!(oldest_kept.session_key, "s5", "the 5 oldest were trimmed");
+    /// A close as the window sends it.
+    fn close(key: &str, at: i64) -> SessionOrgOp {
+        serde_json::from_value(serde_json::json!({
+            "op": "recordClosed", "sessionKey": key, "title": key, "closedAt": at,
+            "resumeCmd": format!("claude --resume {key}"),
+        }))
+        .unwrap()
+    }
+
+    fn org_at(store: &SessionOrgStore, closed: usize, now: i64) -> SessionOrg {
+        store.snapshot_at(closed, now).org.unwrap()
     }
 
     #[test]
-    fn session_org_close_records_group_membership() {
+    fn session_org_carries_the_newest_closed_sessions_and_their_number() {
         let dir = tempdir().unwrap();
         let store = store_in(dir.path());
-        store
-            .apply_at(
-                &[
-                    create("g1", "A", &["s1"]),
-                    SessionOrgOp::RecordClosed {
-                        session_key: "s1".into(),
-                        title: "One".into(),
-                        closed_at: T0,
-                        resume_cmd: None,
-                    },
-                ],
-                T0,
-            )
+        // The store looks at the clock itself when it is opened.
+        let now = now_ms();
+        let all = RECENTLY_CLOSED_SHOWN + 150;
+        let ops: Vec<SessionOrgOp> = (0..all)
+            .map(|i| close(&format!("s{i}"), now + i as i64))
+            .collect();
+        let told = store.apply_at(&ops, now).unwrap().snapshot.org.unwrap();
+        assert_eq!(told.recently_closed.len(), RECENTLY_CLOSED_SHOWN);
+        assert_eq!(told.recently_closed_total, all as u64);
+        assert_eq!(told.recently_closed[0].session_key, format!("s{}", all - 1));
+
+        // Its own file is as short, so looking at another tab stays cheap; and
+        // after a restart the rest is there as well.
+        let path = dir.path().join(STORE_FILE_NAME);
+        let on_disk: SessionOrg = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, told);
+        let store = store_in(dir.path());
+        let more = org_at(&store, usize::MAX, now);
+        assert_eq!(more.recently_closed.len(), all);
+        assert_eq!(more.recently_closed_total, all as u64);
+        assert_eq!(org_at(&store, 0, now).recently_closed, []);
+    }
+
+    /// The file of a build whose list stood in it: 200 lines without the two new
+    /// fields. All of them survive this build's first writing.
+    #[test]
+    fn session_org_takes_the_closed_sessions_of_an_older_file_over() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE_NAME);
+        let now = now_ms();
+        let mut older = serde_json::to_value(SessionOrg::default()).unwrap();
+        let line = |i: i64| {
+            serde_json::json!({
+                "sessionKey": format!("s{i}"), "title": "t", "closedAt": now - i,
+                "resumeCmd": null, "groupId": null,
+            })
+        };
+        older["recentlyClosed"] = (0..200).map(line).collect();
+        // One of a newer build, whose word this one does not know.
+        older["recentlyClosed"][0]["closedBy"] = serde_json::json!("moved");
+        older["recentlyClosedTotal"] = serde_json::json!(712);
+        std::fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+
+        let store = SessionOrgStore::open(&path).unwrap();
+        let org = org_at(&store, usize::MAX, now);
+        assert_eq!(org.recently_closed_total, 200);
+        assert_eq!(org.recently_closed[0].session_key, "s0");
+        assert_eq!(org.recently_closed[0].closed_by, None);
+        store.apply_at(&[create("g1", "A", &[])], now).unwrap();
+        let again = SessionOrgStore::open(&path).unwrap();
+        let org = org_at(&again, usize::MAX, now);
+        assert_eq!((org.recently_closed.len(), org.groups.len()), (200, 1));
+    }
+
+    #[test]
+    fn session_org_a_close_keeps_the_group_and_says_who_ended_it() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        let ops = serde_json::json!([
+            {"op": "createGroup", "groupId": "g1", "title": "A", "sessionKeys": ["s1"]},
+            {"op": "recordClosed", "sessionKey": " s1 ", "title": " One ", "closedAt": T0,
+             "closedBy": "runner", "lastMessage": format!("{}end", "word ".repeat(200)),
+             "workingDir": "C:/50%", "configDir": "C:/one"},
+            {"op": "recordClosed", "sessionKey": " ", "title": "", "closedAt": T0},
+        ]);
+        let ops: Vec<SessionOrgOp> = serde_json::from_value(ops).unwrap();
+        let answer = store.apply_at(&ops, T0).unwrap();
+        assert_eq!(
+            answer.results[2].error.as_deref(),
+            Some("invalid_session_key")
+        );
+        let org = answer.snapshot.org.unwrap();
+        assert_eq!(org.recently_closed_total, 1);
+        let line = &org.recently_closed[0];
+        assert_eq!(
+            (line.session_key.as_str(), line.title.as_str()),
+            ("s1", "One")
+        );
+        assert_eq!(line.group_id.as_deref(), Some("g1"));
+        assert_eq!(line.closed_by, Some(ClosedBy::Runner));
+        assert_eq!(line.last_message.as_ref().unwrap().chars().count(), 500);
+        let shown = serde_json::to_value(line).unwrap();
+        assert_eq!(
+            (&shown["workingDir"], &shown["configDir"]),
+            (&serde_json::json!("C:/50%"), &serde_json::json!("C:/one"))
+        );
+        let unknown = serde_json::json!({
+            "op": "recordClosed", "sessionKey": "s", "title": "", "closedAt": T0,
+            "closedBy": "nobody",
+        });
+        assert!(serde_json::from_value::<SessionOrgOp>(unknown).is_err());
+    }
+
+    /// The same close reported twice is no news, and nothing is sent for it.
+    #[test]
+    fn session_org_a_close_told_twice_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.apply_at(&[close("s", T0)], T0).unwrap();
+        let again = store.apply_at(&[close("s", T0)], T0).unwrap();
+        assert_eq!(again.snapshot.org.unwrap().revision, 1);
+        assert!(!store.closed_sessions().unwrap().lacks("s", T0, T0));
+    }
+
+    /// The list is a file of its own, so what becomes of an unreadable
+    /// organization does not touch it.
+    #[test]
+    fn session_org_a_reset_keeps_the_closed_sessions() {
+        let dir = tempdir().unwrap();
+        store_in(dir.path())
+            .apply_at(&[close("s", T0)], T0)
             .unwrap();
-        let org = known(&store);
-        assert_eq!(org.recently_closed[0].group_id.as_deref(), Some("g1"));
+        std::fs::write(dir.path().join(STORE_FILE_NAME), "not json").unwrap();
+        let store = store_in(dir.path());
+        assert!(store.closed_sessions().is_none());
+        let answer = store
+            .apply_at(&[SessionOrgOp::ResetAfterUnknown], T0)
+            .unwrap();
+        assert_eq!(answer.snapshot.org.unwrap().recently_closed_total, 1);
     }
 
     #[test]

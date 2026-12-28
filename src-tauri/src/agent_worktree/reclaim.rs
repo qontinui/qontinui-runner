@@ -827,7 +827,7 @@ fn is_session_uuid_dir(path: &Path) -> bool {
 
 /// Re-verify dirtiness at execution time (defense in depth — the pull may
 /// be stale). Reclaim-scoped: `git status --porcelain` MINUS the runner's own
-/// untracked scaffolding, via [`super::dirty::porcelain_is_dirty`] — the same
+/// untracked scaffolding, via [`super::dirty::verdict_of_porcelain`] — the same
 /// predicate the census reports with, so the two can never disagree and
 /// strand a worktree as "clean per coord, dirty per the runner" forever.
 ///

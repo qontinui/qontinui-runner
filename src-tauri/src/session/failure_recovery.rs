@@ -737,6 +737,10 @@ fn plan_for_with(
                 if let Err(why) = resume_in_place_supported(record) {
                     return Plan::Declined(why);
                 }
+                // Asked again before the spawn: it may finish while this waits.
+                if record.finished_at.is_some() {
+                    return Plan::Declined(SESSION_HAD_FINISHED.into());
+                }
                 // Coord re-delivers a crashed gate continuation: its exit hook
                 // reports it, right after this. A second runner of the same
                 // work could not even answer the gate.
@@ -1376,8 +1380,12 @@ fn resume_in_place_supported(record: &TerminalSessionRecord) -> Result<(), Strin
     Ok(())
 }
 
+/// Why a finished session is not brought back after a crash.
+const SESSION_HAD_FINISHED: &str = "the session had finished";
+
 /// Why a crash resume that waited must not spawn after all: the operator
-/// closed the session, or it already runs in another pane. `None` when its row
+/// closed the session, it had finished its work, or it already runs in another
+/// pane. `None` when its row
 /// still describes the pane that died (open on it, or closed by its death).
 ///
 /// `dead_pane_listed`: the dead pane is still in the terminal manager. An
@@ -1395,6 +1403,11 @@ fn resume_overtaken(
     let Some(row) = store.get(&record.claude_session_id) else {
         return Some("the session's record is gone");
     };
+    // Nobody waits for a finished session, and its tab was about to be closed.
+    // Every other mover leaves it alone too.
+    if row.finished_at.is_some() {
+        return Some(SESSION_HAD_FINISHED);
+    }
     if row.state == "open" {
         return (row.terminal_id != record.terminal_id)
             .then_some("the session already runs in another pane");
@@ -2933,6 +2946,17 @@ mod tests {
         ));
         crate::agent_runtime::deregister_continuation_for_test(&term);
         assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume(_)));
+
+        // One that had finished is not announced as coming back.
+        store.set_finished(&sid, true, None).unwrap();
+        let finished = RecoveryTarget::Pty {
+            terminal_id: term,
+            record: store.get(&sid).map(Box::new),
+        };
+        assert!(matches!(
+            plan_for(&finished, &f, now),
+            Plan::Declined(why) if why == SESSION_HAD_FINISHED
+        ));
     }
 
     fn open_claude_row(
@@ -3102,6 +3126,14 @@ mod tests {
             None,
             "the pane's own death does not cancel its resume"
         );
+        // A session that had finished has nothing to come back for.
+        store.set_finished("sess", true, None).unwrap();
+        assert_eq!(
+            resume_overtaken(&store, &record, true),
+            Some("the session had finished")
+        );
+        store.set_finished("sess", false, None).unwrap();
+        assert_eq!(resume_overtaken(&store, &record, true), None);
         // The operator closes the dead tab: the row's reason stays `pty-exit`.
         store.record_close_checked("sess", Some("dead"), CLOSE_REASON_EXPLICIT);
         assert_eq!(resume_overtaken(&store, &record, true), None);

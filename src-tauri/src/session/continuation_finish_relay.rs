@@ -6,8 +6,9 @@
 //! ## Why
 //!
 //! A `run_skill` gate continuation is an interactive `claude` that sits at its
-//! prompt once its skill ends. The close path (wind-down) may only close a
-//! session whose coord row reads `finished` (served `finished-criteria`
+//! prompt once its skill ends. The closer of finished sessions
+//! ([`crate::session::closing`]) closes only a session that reported `finished`
+//! (served `finished-criteria`
 //! `the-product-closes-only-a-finished-custody-clean-session`), so a
 //! continuation that never wrote its session status holds its continuation
 //! slot forever. Some continuations DO report their work outcome on their own
@@ -17,8 +18,7 @@
 //!
 //! ## What one tick does
 //!
-//! Every [`TICK`], on its OWN ticker — never the drain-gated wind-down
-//! executor, which acts only while coord holds the device drained:
+//! Every [`TICK`], on its OWN ticker, drained or not:
 //!
 //! 1. Snapshot the live gate continuations from the runner's own registry
 //!    ([`crate::agent_runtime::live_gate_continuations`]). None ⇒ nothing else
@@ -41,8 +41,8 @@
 //!   outcome, a missing row, a non-2xx or an undecodable answer: a session that
 //!   said nothing stays open (served `verification-and-evidence`
 //!   `unknown-must-not-render-as-a-default`).
-//! - It never closes anything. Closing stays with wind-down under the four
-//!   served conditions; this only records what the session already stated.
+//! - It never closes anything. That stays with the closer; this only records
+//!   what the session already stated.
 //! - It never reports success it did not get: a `set_finished` whose coord
 //!   write was not queued (`no_coord_session`, …) is logged UNRELAYED.
 //! - It never holds silently. Every per-gate hold is `debug`, so on its own a
@@ -282,7 +282,7 @@ pub fn idle_past_grace(grid: GridIdle, now_ms: i64, grace: Duration) -> bool {
         GridIdle::Idle { since_ms } => {
             now_ms.saturating_sub(since_ms) >= i64::try_from(grace.as_millis()).unwrap_or(i64::MAX)
         }
-        GridIdle::Busy | GridIdle::Unknown => false,
+        GridIdle::Busy { .. } | GridIdle::Unknown => false,
     }
 }
 
@@ -702,24 +702,29 @@ fn mark_one(
             claude_session_id,
             "continuation_finish_relay: hold — the session finished itself during this tick"
         ),
-        Ok(outcome) => match outcome.coord {
-            FinishSync::Queued { coord_session_id } => info!(
-                terminal_id,
-                gate_id = %gate_id,
-                claude_session_id,
-                coord_session_id = %coord_session_id,
-                reason = %reason,
-                "continuation_finish_relay: RELAYED the session's own gate outcome as session_status finished (coord write queued)"
-            ),
-            FinishSync::LocalOnly(why) => warn!(
-                terminal_id,
-                gate_id = %gate_id,
-                claude_session_id,
-                coord_reason = why.as_str(),
-                reason = %reason,
-                "continuation_finish_relay: UNRELAYED — marked finished locally but no coord write was queued"
-            ),
-        },
+        Ok(outcome) => {
+            if let Some(app) = crate::tauri_app_handle::current() {
+                super::closing::finish_check::look_after_a_finish(&app, claude_session_id);
+            }
+            match outcome.coord {
+                FinishSync::Queued { coord_session_id } => info!(
+                    terminal_id,
+                    gate_id = %gate_id,
+                    claude_session_id,
+                    coord_session_id = %coord_session_id,
+                    reason = %reason,
+                    "continuation_finish_relay: RELAYED the session's own gate outcome as session_status finished (coord write queued)"
+                ),
+                FinishSync::LocalOnly(why) => warn!(
+                    terminal_id,
+                    gate_id = %gate_id,
+                    claude_session_id,
+                    coord_reason = why.as_str(),
+                    reason = %reason,
+                    "continuation_finish_relay: UNRELAYED — marked finished locally but no coord write was queued"
+                ),
+            }
+        }
         Err(e) => warn!(
             terminal_id,
             gate_id = %gate_id,
@@ -1130,7 +1135,17 @@ mod tests {
             RelayDecision::Hold(_)
         ));
         assert!(matches!(
-            decide(GridIdle::Busy, NR, NOW, GRACE, &done),
+            decide(
+                GridIdle::Busy {
+                    evidence: wind_down::GridBusyEvidence::Screen(
+                        qontinui_runner_lib::looping_agent::idle::IdleVeto::NoPrompt
+                    ),
+                },
+                NR,
+                NOW,
+                GRACE,
+                &done
+            ),
             RelayDecision::Hold(_)
         ));
         assert!(matches!(
