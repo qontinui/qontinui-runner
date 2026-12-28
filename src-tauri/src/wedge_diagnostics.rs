@@ -3791,16 +3791,24 @@ mod tests {
 
     #[test]
     fn the_child_census_runs_and_counts_a_real_child() {
-        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
+        // The child must outlive the census, and on a loaded box the census's
+        // process walks can take longer than a few seconds. It is spawned
+        // directly, not through a shell, so the `kill` below ends it.
+        let mut child = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" })
             .args(if cfg!(windows) {
-                vec!["/C", "ping -n 6 127.0.0.1 >NUL"]
+                vec!["-n", "600", "127.0.0.1"]
             } else {
-                vec!["5"]
+                vec!["600"]
             })
+            .stdout(std::process::Stdio::null())
             .spawn()
             .expect("spawn a child");
 
-        let c = capture_child_census().expect("a native child census");
+        // Ended before any assertion can leave it running.
+        let census = capture_child_census();
+        let _ = child.kill();
+        let _ = child.wait();
+        let c = census.expect("a native child census");
         assert!(
             c.total >= 1,
             "the census missed a child this test just spawned"
@@ -3813,9 +3821,6 @@ mod tests {
             c.by_name.len() <= MAX_CHILD_NAMES,
             "the name-tally cap is not holding"
         );
-
-        let _ = child.kill();
-        let _ = child.wait();
     }
 
     /// **A spinning child must not report 0.0%.**
