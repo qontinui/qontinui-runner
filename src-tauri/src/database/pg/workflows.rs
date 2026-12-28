@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use super::{parse_workflow_id, PgDb};
-use crate::unified_workflows::UnifiedWorkflow;
+use crate::unified_workflows::{CreateUnifiedWorkflowRequest, UnifiedWorkflow};
+use qontinui_db::client::async_::GenericClient;
 
 /// Convert Clorinde empty-string (from NULL) to Option::None.
 fn non_empty(s: String) -> Option<String> {
@@ -132,6 +133,266 @@ macro_rules! row_to_workflow {
     }};
 }
 
+/// `trigger` of the `workflow_versions` row that keeps a workflow's local copy
+/// from before web's copy first replaced it.
+const WEB_SYNC_VERSION_TRIGGER: &str = "web_sync";
+
+/// What [`PgDb::apply_web_workflow`] did with one workflow read from web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebWorkflowApplied {
+    /// No local row had this id; web's copy was inserted under it.
+    Inserted,
+    /// Web's copy was newer and replaced the local row.
+    Replaced,
+    /// Both copies carry the same modification time.
+    Unchanged,
+    /// The local row holds an edit that was not sent yet, and was kept.
+    KeptPending,
+    /// The local row was changed later than web's copy; it was kept and is now
+    /// marked to be sent.
+    KeptNewer,
+    /// The local row is generated from a file on this machine and was kept.
+    KeptFromFile,
+}
+
+/// What a backup restore did with one workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowRestored {
+    Written,
+    Skipped,
+}
+
+/// [`CreateUnifiedWorkflowRequest`] in the form the insert statements bind:
+/// JSON columns serialised, optional fields resolved to their defaults.
+struct WorkflowColumns {
+    tags: serde_json::Value,
+    setup: serde_json::Value,
+    verification: serde_json::Value,
+    agentic: serde_json::Value,
+    completion: serde_json::Value,
+    log_selection: serde_json::Value,
+    context_ids: serde_json::Value,
+    disabled_context_ids: serde_json::Value,
+    health_check_urls: serde_json::Value,
+    stages: serde_json::Value,
+    model_overrides: serde_json::Value,
+    constraint_overrides: serde_json::Value,
+    tool_tags: String,
+    timeout_seconds: Option<i64>,
+    /// None → NULL in DB (= unlimited); Some(n) → n as i64.
+    max_iterations: Option<i64>,
+    max_sweep_iterations: i64,
+    dependency_graph: Option<String>,
+    cost_annotations: Option<String>,
+    quality_report: Option<String>,
+    acceptance_criteria: Option<String>,
+    workflow_architecture: Option<String>,
+    rollback_policy: String,
+}
+
+impl WorkflowColumns {
+    fn of(request: &CreateUnifiedWorkflowRequest) -> Self {
+        let tags = serde_json::to_value(&request.tags).unwrap_or_else(|_| serde_json::json!([]));
+        let setup =
+            serde_json::to_value(&request.setup_steps).unwrap_or_else(|_| serde_json::json!([]));
+        let verification = serde_json::to_value(&request.verification_steps)
+            .unwrap_or_else(|_| serde_json::json!([]));
+        let agentic =
+            serde_json::to_value(&request.agentic_steps).unwrap_or_else(|_| serde_json::json!([]));
+        let completion = serde_json::to_value(&request.completion_steps)
+            .unwrap_or_else(|_| serde_json::json!([]));
+        let log_selection = request
+            .log_source_selection
+            .as_ref()
+            .map(|ls| serde_json::to_value(ls).unwrap_or_else(|_| serde_json::json!("default")))
+            .unwrap_or_else(|| serde_json::json!("default"));
+        let context_ids = request
+            .context_ids
+            .as_ref()
+            .map(|ids| serde_json::to_value(ids).unwrap_or_else(|_| serde_json::json!([])))
+            .unwrap_or_else(|| serde_json::json!([]));
+        let disabled_context_ids = request
+            .disabled_context_ids
+            .as_ref()
+            .map(|ids| serde_json::to_value(ids).unwrap_or_else(|_| serde_json::json!([])))
+            .unwrap_or_else(|| serde_json::json!([]));
+        let health_check_urls = request
+            .health_check_urls
+            .as_ref()
+            .map(|urls| serde_json::to_value(urls).unwrap_or_else(|_| serde_json::json!([])))
+            .unwrap_or_else(|| serde_json::json!([]));
+        let stages =
+            serde_json::to_value(&request.stages).unwrap_or_else(|_| serde_json::json!([]));
+        let model_overrides =
+            serde_json::to_value(&request.model_overrides.clone().unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!({}));
+        let constraint_overrides =
+            serde_json::to_value(&request.constraint_overrides.clone().unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!({}));
+        let tool_tags =
+            serde_json::to_string(&request.tool_tags).unwrap_or_else(|_| "[]".to_string());
+        let timeout_seconds: Option<i64> = request.timeout_seconds.map(|t| t as i64);
+        let max_iterations: Option<i64> = request.max_iterations.map(|n| n as i64);
+        let max_sweep_iterations = request.max_sweep_iterations.unwrap_or(5) as i64;
+        let dependency_graph = request.dependency_graph.as_ref().map(|v| v.to_string());
+        let cost_annotations = request.cost_annotations.as_ref().map(|v| v.to_string());
+        let quality_report = request.quality_report.as_ref().map(|v| v.to_string());
+        let acceptance_criteria = request.acceptance_criteria.as_ref().map(|v| v.to_string());
+        let workflow_architecture = request.workflow_architecture.as_ref().map(|a| {
+            serde_json::to_value(a)
+                .ok()
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| format!("{:?}", a).to_lowercase())
+        });
+        let rollback_policy = request
+            .rollback_policy
+            .clone()
+            .unwrap_or_else(|| "none".to_string());
+
+        Self {
+            tags,
+            setup,
+            verification,
+            agentic,
+            completion,
+            log_selection,
+            context_ids,
+            disabled_context_ids,
+            health_check_urls,
+            stages,
+            model_overrides,
+            constraint_overrides,
+            tool_tags,
+            timeout_seconds,
+            max_iterations,
+            max_sweep_iterations,
+            dependency_graph,
+            cost_annotations,
+            quality_report,
+            acceptance_criteria,
+            workflow_architecture,
+            rollback_policy,
+        }
+    }
+}
+
+/// Load one workflow by id on `client`, which may be an open transaction.
+async fn workflow_by_uuid<C: GenericClient>(
+    client: &C,
+    id: &uuid::Uuid,
+) -> Result<Option<UnifiedWorkflow>, String> {
+    let row = qontinui_db::queries::workflows::get_unified_workflow()
+        .bind(client, id)
+        .opt()
+        .await
+        .map_err(|e| crate::database::pg::pg_err("PG get_unified_workflow", &e))?;
+    Ok(row.map(|r| row_to_workflow!(r)))
+}
+
+/// Write `workflow` as one full row under its own id. Returns whether a row was
+/// written: a row holding an unsent edit is left alone (see the query).
+async fn upsert_full_row<C: GenericClient>(
+    client: &C,
+    id: &uuid::Uuid,
+    workflow: &UnifiedWorkflow,
+    modified_at: &chrono::DateTime<chrono::FixedOffset>,
+) -> Result<bool, String> {
+    let request = crate::unified_workflows::unified_workflow_to_create_request(workflow);
+    let c = WorkflowColumns::of(&request);
+    let created_at =
+        chrono::DateTime::parse_from_rfc3339(&workflow.created_at).unwrap_or(*modified_at);
+    let written = qontinui_db::queries::workflows::upsert_unified_workflow_from_web()
+        .bind(
+            client,
+            id,
+            &request.name.as_str(),
+            &Some(request.description.as_str()),
+            &request.category.as_str(),
+            &c.tags,
+            &c.setup,
+            &c.verification,
+            &c.agentic,
+            &c.completion,
+            &c.max_iterations,
+            &c.timeout_seconds,
+            &request.provider.as_deref(),
+            &request.model.as_deref(),
+            &request.skip_ai_summary,
+            &c.log_selection,
+            &c.context_ids,
+            &c.disabled_context_ids,
+            &request.auto_include_contexts.unwrap_or(true),
+            &request.prompt_template.as_deref(),
+            &request.log_watch_enabled.unwrap_or(true),
+            &request.health_check_enabled.unwrap_or(true),
+            &c.health_check_urls,
+            &request.preflight_check_enabled.unwrap_or(true),
+            &request.generated_by_task_run_id.as_deref(),
+            &request.enable_sweep.unwrap_or(false),
+            &c.max_sweep_iterations,
+            &c.stages,
+            &request.stop_on_failure.unwrap_or(false),
+            &request.reflection_mode.unwrap_or(true),
+            &c.model_overrides,
+            &request.approval_gate.unwrap_or(false),
+            &request.completion_prompts_first.unwrap_or(false),
+            &c.dependency_graph.as_deref(),
+            &c.cost_annotations.as_deref(),
+            &c.quality_report.as_deref(),
+            &c.acceptance_criteria.as_deref(),
+            &c.constraint_overrides,
+            &request.ai_reviewed.unwrap_or(true),
+            &c.workflow_architecture.as_deref(),
+            &request.strict_cwd,
+            &c.tool_tags.as_str(),
+            &Some(c.rollback_policy.as_str()),
+            &request.enforce_token_budget.unwrap_or(false),
+            &request.flow_control_json.as_deref(),
+            &request.phase_timeouts_json.as_deref(),
+            &request.htn_enabled,
+            &request.htn_ui_bridge_url.as_deref(),
+            &request.htn_state_machine_path.as_deref(),
+            &workflow.is_favorite,
+            &created_at,
+            modified_at,
+        )
+        .opt()
+        .await
+        .map_err(|e| crate::database::pg::pg_err("PG upsert_unified_workflow_from_web", &e))?;
+    Ok(written.is_some())
+}
+
+/// Whether the workflow holds no step at all, in no stage and no phase.
+fn is_empty_workflow(w: &UnifiedWorkflow) -> bool {
+    w.stages.is_empty()
+        && w.setup_steps.is_empty()
+        && w.verification_steps.is_empty()
+        && w.agentic_steps.is_empty()
+        && w.completion_steps.is_empty()
+}
+
+/// Whether two copies differ in anything a local row can hold. Timestamps are
+/// not content; the fields without a column are constants on one side; and a
+/// task run id this database does not hold is stored as NULL.
+fn content_differs(local: &UnifiedWorkflow, web: &UnifiedWorkflow) -> bool {
+    let content = |w: &UnifiedWorkflow| {
+        let mut value = serde_json::to_value(w).unwrap_or_default();
+        if let Some(map) = value.as_object_mut() {
+            for key in crate::unified_workflows::FIELDS_WITHOUT_A_COLUMN {
+                map.remove(key);
+            }
+            for key in ["createdAt", "modified_at", "generatedByTaskRunId"] {
+                map.remove(key);
+            }
+            // An absent policy is stored as "none".
+            map.entry("rollbackPolicy")
+                .or_insert_with(|| serde_json::json!("none"));
+        }
+        value
+    };
+    content(local) != content(web)
+}
+
 impl PgDb {
     /// List all unified workflows, ordered by favorite then updated_at.
     pub async fn list_unified_workflows(&self) -> Result<Vec<UnifiedWorkflow>, String> {
@@ -164,13 +425,7 @@ impl PgDb {
             .get()
             .await
             .map_err(|e| format!("PG pool error: {}", e))?;
-        let row = qontinui_db::queries::workflows::get_unified_workflow()
-            .bind(&conn, &id_uuid)
-            .opt()
-            .await
-            .map_err(|e| crate::database::pg::pg_err("PG get_unified_workflow", &e))?;
-
-        Ok(row.map(|r| row_to_workflow!(r)))
+        workflow_by_uuid(&conn, &id_uuid).await
     }
 
     /// Get a unified workflow by name (first match).
@@ -192,20 +447,26 @@ impl PgDb {
         Ok(row.map(|r| row_to_workflow!(r)))
     }
 
-    /// Create a new unified workflow.
+    /// Create a unified workflow that stays on this machine: a demo, a
+    /// meta-workflow, a slash command, or one a generator wrote. It is not
+    /// marked for sending to web. A workflow the user made goes through
+    /// [`Self::create_unified_workflow_with_id`] with `sync_pending` set.
     pub async fn create_unified_workflow(
         &self,
         request: &crate::unified_workflows::CreateUnifiedWorkflowRequest,
     ) -> Result<UnifiedWorkflow, String> {
         let id = uuid::Uuid::new_v4().to_string();
-        self.create_unified_workflow_with_id(&id, request).await
+        self.create_unified_workflow_with_id(&id, request, false)
+            .await
     }
 
-    /// Create a unified workflow with a specific ID (for imports).
+    /// Create a unified workflow with a specific ID. `sync_pending` marks it as
+    /// an edit web does not have yet.
     pub async fn create_unified_workflow_with_id(
         &self,
         id: &str,
         request: &crate::unified_workflows::CreateUnifiedWorkflowRequest,
+        sync_pending: bool,
     ) -> Result<UnifiedWorkflow, String> {
         let conn = self
             .pool
@@ -214,119 +475,60 @@ impl PgDb {
             .map_err(|e| format!("PG pool error: {}", e))?;
         let id_uuid = parse_workflow_id(id)?;
 
-        let tags_json =
-            serde_json::to_value(&request.tags).unwrap_or_else(|_| serde_json::json!([]));
-        let setup_json =
-            serde_json::to_value(&request.setup_steps).unwrap_or_else(|_| serde_json::json!([]));
-        let verification_json = serde_json::to_value(&request.verification_steps)
-            .unwrap_or_else(|_| serde_json::json!([]));
-        let agentic_json =
-            serde_json::to_value(&request.agentic_steps).unwrap_or_else(|_| serde_json::json!([]));
-        let completion_json = serde_json::to_value(&request.completion_steps)
-            .unwrap_or_else(|_| serde_json::json!([]));
-        let log_sel_json = request
-            .log_source_selection
-            .as_ref()
-            .map(|ls| serde_json::to_value(ls).unwrap_or_else(|_| serde_json::json!("default")))
-            .unwrap_or_else(|| serde_json::json!("default"));
-        let ctx_json = request
-            .context_ids
-            .as_ref()
-            .map(|ids| serde_json::to_value(ids).unwrap_or_else(|_| serde_json::json!([])))
-            .unwrap_or_else(|| serde_json::json!([]));
-        let dis_ctx_json = request
-            .disabled_context_ids
-            .as_ref()
-            .map(|ids| serde_json::to_value(ids).unwrap_or_else(|_| serde_json::json!([])))
-            .unwrap_or_else(|| serde_json::json!([]));
-        let hc_urls_json = request
-            .health_check_urls
-            .as_ref()
-            .map(|urls| serde_json::to_value(urls).unwrap_or_else(|_| serde_json::json!([])))
-            .unwrap_or_else(|| serde_json::json!([]));
-        let stages_json =
-            serde_json::to_value(&request.stages).unwrap_or_else(|_| serde_json::json!([]));
-        let model_ov_json =
-            serde_json::to_value(&request.model_overrides.clone().unwrap_or_default())
-                .unwrap_or_else(|_| serde_json::json!({}));
-        let constraint_ov_json =
-            serde_json::to_value(&request.constraint_overrides.clone().unwrap_or_default())
-                .unwrap_or_else(|_| serde_json::json!({}));
-        let tool_tags_json =
-            serde_json::to_string(&request.tool_tags).unwrap_or_else(|_| "[]".to_string());
-        let timeout_secs: Option<i64> = request.timeout_seconds.map(|t| t as i64);
-        // None → NULL in DB (= unlimited); Some(n) → n as i64.
-        let max_iters: Option<i64> = request.max_iterations.map(|n| n as i64);
-        let max_sweep = request.max_sweep_iterations.unwrap_or(5) as i64;
-        let dep_graph_str = request.dependency_graph.as_ref().map(|v| v.to_string());
-        let cost_ann_str = request.cost_annotations.as_ref().map(|v| v.to_string());
-        let quality_str = request.quality_report.as_ref().map(|v| v.to_string());
-        let accept_str = request.acceptance_criteria.as_ref().map(|v| v.to_string());
-        let arch_str = request.workflow_architecture.as_ref().map(|a| {
-            serde_json::to_value(a)
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| format!("{:?}", a).to_lowercase())
-        });
-        let rollback = request
-            .rollback_policy
-            .clone()
-            .unwrap_or_else(|| "none".to_string());
-
-        let desc_opt: Option<&str> = Some(request.description.as_str());
-        let rollback_opt: Option<&str> = Some(rollback.as_str());
+        let c = WorkflowColumns::of(request);
 
         qontinui_db::queries::workflows::create_unified_workflow()
             .bind(
                 &conn,
                 &id_uuid,
                 &request.name.as_str(),
-                &desc_opt,
+                &Some(request.description.as_str()),
                 &request.category.as_str(),
-                &tags_json,
-                &setup_json,
-                &verification_json,
-                &agentic_json,
-                &completion_json,
-                &max_iters,
-                &timeout_secs,
+                &c.tags,
+                &c.setup,
+                &c.verification,
+                &c.agentic,
+                &c.completion,
+                &c.max_iterations,
+                &c.timeout_seconds,
                 &request.provider.as_deref(),
                 &request.model.as_deref(),
                 &request.skip_ai_summary,
-                &log_sel_json,
-                &ctx_json,
-                &dis_ctx_json,
+                &c.log_selection,
+                &c.context_ids,
+                &c.disabled_context_ids,
                 &request.auto_include_contexts.unwrap_or(true),
                 &request.prompt_template.as_deref(),
                 &request.log_watch_enabled.unwrap_or(true),
                 &request.health_check_enabled.unwrap_or(true),
-                &hc_urls_json,
+                &c.health_check_urls,
                 &request.preflight_check_enabled.unwrap_or(true),
                 &request.generated_by_task_run_id.as_deref(),
                 &request.enable_sweep.unwrap_or(false),
-                &max_sweep,
-                &stages_json,
+                &c.max_sweep_iterations,
+                &c.stages,
                 &request.stop_on_failure.unwrap_or(false),
                 &request.reflection_mode.unwrap_or(true),
-                &model_ov_json,
+                &c.model_overrides,
                 &request.approval_gate.unwrap_or(false),
                 &request.completion_prompts_first.unwrap_or(false),
-                &dep_graph_str.as_deref(),
-                &cost_ann_str.as_deref(),
-                &quality_str.as_deref(),
-                &accept_str.as_deref(),
-                &constraint_ov_json,
+                &c.dependency_graph.as_deref(),
+                &c.cost_annotations.as_deref(),
+                &c.quality_report.as_deref(),
+                &c.acceptance_criteria.as_deref(),
+                &c.constraint_overrides,
                 &request.ai_reviewed.unwrap_or(true),
-                &arch_str.as_deref(),
+                &c.workflow_architecture.as_deref(),
                 &request.strict_cwd,
-                &tool_tags_json.as_str(),
-                &rollback_opt,
+                &c.tool_tags.as_str(),
+                &Some(c.rollback_policy.as_str()),
                 &request.enforce_token_budget.unwrap_or(false),
                 &request.flow_control_json.as_deref(),
                 &request.phase_timeouts_json.as_deref(),
                 &request.htn_enabled,
                 &request.htn_ui_bridge_url.as_deref(),
                 &request.htn_state_machine_path.as_deref(),
+                &sync_pending,
             )
             .one()
             .await
@@ -768,34 +970,227 @@ impl PgDb {
         Ok(rows.into_iter().map(|r| row_to_workflow!(r)).collect())
     }
 
-    /// Clear sync_pending flag for a workflow.
-    pub async fn clear_sync_pending(&self, id: &str) -> Result<(), String> {
+    /// Load a workflow if it exists and holds an edit web does not have yet.
+    pub async fn get_pending_workflow(&self, id: &str) -> Result<Option<UnifiedWorkflow>, String> {
+        let Ok(id_uuid) = parse_workflow_id(id) else {
+            return Ok(None);
+        };
         let conn = self
             .pool
             .get()
             .await
             .map_err(|e| format!("PG pool error: {}", e))?;
-        let id_uuid = parse_workflow_id(id)?;
-        qontinui_db::queries::workflows::clear_sync_pending()
-            .bind(&conn, &id_uuid)
+        let pending = conn
+            .query_opt(
+                "SELECT 1 FROM unified_workflows WHERE id = $1 AND sync_pending = true",
+                &[&id_uuid],
+            )
             .await
-            .map_err(|e| crate::database::pg::pg_err("PG clear_sync_pending", &e))?;
-        Ok(())
+            .map_err(|e| crate::database::pg::pg_err("PG get_pending_workflow", &e))?;
+        if pending.is_none() {
+            return Ok(None);
+        }
+        workflow_by_uuid(&conn, &id_uuid).await
     }
 
-    /// Set sync_pending flag for a workflow.
-    pub async fn set_sync_pending(&self, id: &str) -> Result<(), String> {
+    /// Record that web holds the copy that was read at `pushed_updated_at`, and
+    /// that web dates it `web_modified_at`. Returns `false`, leaving the row
+    /// pending, when the row was edited again while the push was in flight.
+    pub async fn mark_workflow_pushed(
+        &self,
+        id: &str,
+        pushed_updated_at: &str,
+        web_modified_at: &chrono::DateTime<chrono::FixedOffset>,
+    ) -> Result<bool, String> {
+        let id_uuid = parse_workflow_id(id)?;
+        let pushed = chrono::DateTime::parse_from_rfc3339(pushed_updated_at)
+            .map_err(|e| format!("invalid updated_at '{}': {}", pushed_updated_at, e))?;
         let conn = self
             .pool
             .get()
             .await
             .map_err(|e| format!("PG pool error: {}", e))?;
-        let id_uuid = parse_workflow_id(id)?;
-        qontinui_db::queries::workflows::set_sync_pending()
-            .bind(&conn, &id_uuid)
+        let marked = qontinui_db::queries::workflows::mark_workflow_pushed()
+            .bind(&conn, web_modified_at, &id_uuid, &pushed)
             .await
-            .map_err(|e| crate::database::pg::pg_err("PG set_sync_pending", &e))?;
-        Ok(())
+            .map_err(|e| crate::database::pg::pg_err("PG mark_workflow_pushed", &e))?;
+        Ok(marked > 0)
+    }
+
+    /// Store a workflow read from web under web's id, unless the local row is
+    /// one that must be kept. One transaction holds the row lock from the
+    /// decision to the write, so an edit made meanwhile is never overwritten.
+    pub async fn apply_web_workflow(
+        &self,
+        web: &UnifiedWorkflow,
+    ) -> Result<WebWorkflowApplied, String> {
+        let err =
+            |e: tokio_postgres::Error| crate::database::pg::pg_err("PG apply_web_workflow", &e);
+        let id = parse_workflow_id(&web.id)?;
+        let web_modified_at = chrono::DateTime::parse_from_rfc3339(&web.updated_at)
+            .map_err(|e| format!("invalid modified_at '{}': {}", web.updated_at, e))?;
+
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| format!("PG pool error: {}", e))?;
+        let tx = conn.transaction().await.map_err(err)?;
+        let row = tx
+            .query_opt(
+                "SELECT COALESCE(sync_pending, false), \
+                        source_file_path IS NOT NULL OR source_yaml IS NOT NULL, \
+                        updated_at \
+                 FROM unified_workflows WHERE id = $1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(err)?;
+
+        let Some(row) = row else {
+            // `false`: a row holding an unsent edit appeared since the read.
+            let inserted = upsert_full_row(&tx, &id, web, &web_modified_at).await?;
+            tx.commit().await.map_err(err)?;
+            return Ok(if inserted {
+                WebWorkflowApplied::Inserted
+            } else {
+                WebWorkflowApplied::KeptPending
+            });
+        };
+
+        let pending: bool = row.try_get(0).map_err(err)?;
+        let from_file: bool = row.try_get(1).map_err(err)?;
+        let local_modified_at: chrono::DateTime<chrono::FixedOffset> =
+            row.try_get(2).map_err(err)?;
+
+        if from_file {
+            return Ok(WebWorkflowApplied::KeptFromFile);
+        }
+        if pending {
+            if web_modified_at > local_modified_at {
+                tracing::warn!(
+                    "Workflow '{}' ({}) was edited here and, later, on web. The edit made here \
+                     was not sent yet and will overwrite web's edit.",
+                    web.name,
+                    web.id
+                );
+            }
+            return Ok(WebWorkflowApplied::KeptPending);
+        }
+        if web_modified_at == local_modified_at {
+            return Ok(WebWorkflowApplied::Unchanged);
+        }
+
+        let local = workflow_by_uuid(&tx, &id)
+            .await?
+            .ok_or_else(|| format!("Unified workflow not found: {}", web.id))?;
+        let local_was_emptied = is_empty_workflow(&local) && !is_empty_workflow(web);
+        if local_modified_at > web_modified_at && !local_was_emptied {
+            qontinui_db::queries::workflows::mark_workflow_pending()
+                .bind(&tx, &id)
+                .await
+                .map_err(err)?;
+            tx.commit().await.map_err(err)?;
+            return Ok(WebWorkflowApplied::KeptNewer);
+        }
+
+        if content_differs(&local, web) {
+            let versions = tx
+                .query_one(
+                    "SELECT COALESCE(MAX(version_number), 0) + 1, \
+                            COALESCE(BOOL_OR(trigger = $2), false) \
+                     FROM workflow_versions WHERE workflow_id = $1",
+                    &[&id, &WEB_SYNC_VERSION_TRIGGER],
+                )
+                .await
+                .map_err(err)?;
+            let next_version: i32 = versions.try_get(0).map_err(err)?;
+            let already_kept: bool = versions.try_get(1).map_err(err)?;
+            if !already_kept {
+                let local_json = serde_json::to_string(&local)
+                    .map_err(|e| format!("Failed to serialize workflow {}: {}", web.id, e))?;
+                tx.execute(
+                    "INSERT INTO workflow_versions \
+                         (id, workflow_id, version_number, workflow_json, trigger) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        &format!("wv-{}", uuid::Uuid::new_v4()),
+                        &id,
+                        &next_version,
+                        &local_json,
+                        &WEB_SYNC_VERSION_TRIGGER,
+                    ],
+                )
+                .await
+                .map_err(err)?;
+                tracing::warn!(
+                    "Workflow '{}' ({}) differs from web's newer copy and was replaced by it. \
+                     The copy from this machine is kept as version {}.",
+                    local.name,
+                    web.id,
+                    next_version
+                );
+            }
+        }
+        upsert_full_row(&tx, &id, web, &web_modified_at).await?;
+        tx.commit().await.map_err(err)?;
+        Ok(WebWorkflowApplied::Replaced)
+    }
+
+    /// Write one workflow of a backup file, every column, under its own id.
+    ///
+    /// Without `overwrite` an existing row is left alone, and a new one keeps
+    /// the backup's modification time and is not marked for sending. With
+    /// `overwrite` the restored copy is an edit made now.
+    pub async fn restore_workflow(
+        &self,
+        workflow: &UnifiedWorkflow,
+        overwrite: bool,
+    ) -> Result<WorkflowRestored, String> {
+        let err = |e: tokio_postgres::Error| crate::database::pg::pg_err("PG restore_workflow", &e);
+        let id = parse_workflow_id(&workflow.id)?;
+        let modified_at = chrono::DateTime::parse_from_rfc3339(&workflow.updated_at)
+            .unwrap_or_else(|_| chrono::Utc::now().fixed_offset());
+
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| format!("PG pool error: {}", e))?;
+        let tx = conn.transaction().await.map_err(err)?;
+        let exists = tx
+            .query_opt(
+                "SELECT 1 FROM unified_workflows WHERE id = $1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(err)?
+            .is_some();
+        if exists && !overwrite {
+            return Ok(WorkflowRestored::Skipped);
+        }
+        if exists {
+            // Overwriting is what was asked for, an unsent edit included.
+            tx.execute(
+                "UPDATE unified_workflows SET sync_pending = false WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .map_err(err)?;
+        }
+        let written = upsert_full_row(&tx, &id, workflow, &modified_at).await?;
+        if written && overwrite {
+            qontinui_db::queries::workflows::mark_workflow_restored()
+                .bind(&tx, &id)
+                .await
+                .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)?;
+        Ok(if written {
+            WorkflowRestored::Written
+        } else {
+            WorkflowRestored::Skipped
+        })
     }
 
     /// List all slash command workflow sources.
