@@ -1,16 +1,17 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { deliverApprovals, type ApprovalWriteTarget } from "./approveAll";
-import { evaluateTransitions } from "./transitionAutomation";
+import { autoRestartZone, evaluateTransitions, type TransitionTab } from "./transitionAutomation";
 import { instanceStorage } from "@/lib/instance-storage";
 import type { SessionState } from "./useZoneLayout";
 import { playNeedsInputChime, playCompletionChime, playErrorAlert } from "./notificationSound";
 import { audibleNeedsInput } from "./sessionMute";
+import type { RestartOutcome } from "./restartInZone";
 
 export interface UseStateTransitionEffectsParams {
   sessionStates: Record<string, SessionState>;
   prevSessionStatesRef: React.MutableRefObject<Record<string, SessionState>>;
-  /** `remote` must be carried through: `isRestartable` refuses a remote tab on it. */
-  tabs: Array<{ id: string; title: string; exitCode?: number | null; remote?: unknown }>;
+  /** `remote` and `claudeSessionId` must be carried through: `isRestartable` refuses on them. */
+  tabs: TransitionTab[];
   assignments: Record<number, string>;
   /**
    * Lazy reader for a tab's last rendered lines. A stable function (backed by
@@ -25,7 +26,7 @@ export interface UseStateTransitionEffectsParams {
   stateEntryTimeRef: React.MutableRefObject<Record<string, number>>;
   stateTimeAccumRef: React.MutableRefObject<Record<SessionState, number>>;
   setFocusedZone: (z: number) => void;
-  handleRestartInZone: (zoneIdx: number) => void;
+  handleRestartInZone: (zoneIdx: number) => Promise<Pick<RestartOutcome, "restarted">>;
   addHistoryEvent: (type: string, session: string, zone?: number, color?: string) => void;
   /**
    * Tabs whose session the operator muted (`sessionMute.ts`). Their
@@ -102,7 +103,7 @@ export function useStateTransitionEffects(
     () => instanceStorage.getItem("zone-auto-restart") === "true",
   );
   const [autoRestartCount, setAutoRestartCount] = useState(0);
-  const handleRestartInZoneRef = useRef<(zoneIdx: number) => void>(() => {});
+  const handleRestartInZoneRef = useRef(handleRestartInZone);
   useEffect(() => {
     handleRestartInZoneRef.current = handleRestartInZone;
   });
@@ -245,9 +246,10 @@ export function useStateTransitionEffects(
       setPendingRestarts((prev) => ({ ...prev, [zoneIdx]: restartAt }));
 
       const timer = setTimeout(() => {
-        handleRestartInZoneRef.current(zoneIdx);
-        setAutoRestartCount((c) => c + 1);
-        addHistoryEvent("Auto-restarted", title, zoneIdx, "#7dcfff");
+        void autoRestartZone(zoneIdx, handleRestartInZoneRef.current, () => {
+          setAutoRestartCount((c) => c + 1);
+          addHistoryEvent("Auto-restarted", title, zoneIdx, "#7dcfff");
+        });
         setPendingRestarts((prev) => {
           const next = { ...prev };
           delete next[zoneIdx];

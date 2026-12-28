@@ -14,6 +14,7 @@ import {
   resumeFailureNotice,
   resumeInNewTab,
   resumeThrownNotice,
+  describeResumeFailure,
   type ResumeAttempt,
   type ResumeInNewTabDeps,
   type ResumeTarget,
@@ -165,6 +166,21 @@ export interface ResumeSessionOptions {
   interactive?: boolean;
 }
 
+/** What {@link useShellIntegration}'s `resumeClickInTab` came to. */
+export interface ResumeInTabResult {
+  outcome: ResumeOutcome;
+  /** The tab the attempt opened, `null` when it opened none. */
+  tabId: string | null;
+  /**
+   * The new tab is the conversation's only writer: it verified, and no live
+   * process held the id right before it was typed. `false` for a fork and for
+   * "Resume anyway", where the original may still be running.
+   */
+  tookOver: boolean;
+  /** Why the attempt failed, when it did. */
+  detail?: string;
+}
+
 export interface UseShellIntegrationResult {
   commandHistories: Record<string, CommandHistoryEntry[]>;
   handleShellIntegration: (tabId: string, event: ShellIntegrationEvent) => void;
@@ -178,6 +194,11 @@ export interface UseShellIntegrationResult {
   ) => Promise<ResumeOutcome>;
   /** Resume any target through the click gate (Previous Sessions). */
   resumeClick: (target: ResumeTarget, opts?: ClickResumeOptions) => Promise<ResumeOutcome>;
+  /**
+   * {@link resumeClick}, with what a caller needs to put the resumed tab in
+   * another one's place (restart-in-zone); see {@link ResumeInTabResult}.
+   */
+  resumeClickInTab: (target: ResumeTarget, opts?: ClickResumeOptions) => Promise<ResumeInTabResult>;
   /**
    * The "Since restart" queue's resume — `resumeInNewTab` with its own pre-type
    * liveness refusal (live → `already-running`, unreadable →
@@ -416,15 +437,18 @@ export function useShellIntegration({
       target: ResumeTarget,
       opts: ClickResumeOptions = {},
       beforeStart?: () => void,
+      onAttempt?: (attempt: ResumeAttempt, mode: StartResumeMode) => void,
     ): Promise<ResumeOutcome> => {
       // A non-interactive (bulk) caller reports failures in its own summary.
       const say = opts.interactive === false ? undefined : notify;
       return runClickResume(
         {
           readLive: readLiveSessions ?? fetchLiveClaudeHolders,
-          start: (t, mode) => {
+          start: async (t, mode) => {
             beforeStart?.();
-            return startResume(t, mode);
+            const started = await startResume(t, mode);
+            onAttempt?.(started, mode);
+            return started;
           },
           ask: askResumeGate,
           onFailed: (attempt, t) => {
@@ -455,6 +479,21 @@ export function useShellIntegration({
   const resumeClick = useCallback(
     (target: ResumeTarget, opts?: ClickResumeOptions): Promise<ResumeOutcome> =>
       gatedResume(target, opts),
+    [gatedResume],
+  );
+
+  const resumeClickInTab = useCallback(
+    async (target: ResumeTarget, opts?: ClickResumeOptions): Promise<ResumeInTabResult> => {
+      let made: Omit<ResumeInTabResult, "outcome"> = { tabId: null, tookOver: false };
+      const outcome = await gatedResume(target, opts, undefined, (attempt, mode) => {
+        made = {
+          tabId: attempt.tabId,
+          tookOver: attempt.kind === "verified" && !mode.fork && !mode.allowLive,
+          ...(attempt.kind === "failed" ? { detail: describeResumeFailure(attempt.failure) } : {}),
+        };
+      });
+      return { outcome, ...made };
+    },
     [gatedResume],
   );
 
@@ -500,6 +539,7 @@ export function useShellIntegration({
     handleShellIntegration,
     handleResumeSession,
     resumeClick,
+    resumeClickInTab,
     resumeTarget,
     resumeGatePrompt,
     askResumeGate,

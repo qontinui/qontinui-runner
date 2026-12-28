@@ -70,6 +70,8 @@ export interface TransitionTab {
   exitCode?: number | null;
   /** Present on a REMOTE tab (any non-nullish value). Only its presence is read. */
   remote?: unknown;
+  /** The Claude session the tab ran, when it ran one. Only its presence is read. */
+  claudeSessionId?: string;
 }
 
 export interface EvaluateTransitionsInput {
@@ -163,7 +165,9 @@ export function matchesApprovalPattern(
  * interactive shell — the alternative would be to never restart those, which
  * is the common case. A non-zero code is a failure the operator should see,
  * so it is deliberately NOT restarted; `error`-state panes are excluded by the
- * caller's state predicate for the same reason. A remote tab is never eligible.
+ * caller's state predicate for the same reason. A remote tab is never eligible,
+ * and neither is one that ran a Claude session: a restart RESUMES that session,
+ * and one that exited cleanly was usually ended on purpose.
  */
 export function isRestartable(tab: TransitionTab | undefined): boolean {
   if (!tab) return false;
@@ -172,7 +176,25 @@ export function isRestartable(tab: TransitionTab | undefined): boolean {
   // code), which reads as a clean exit, and a restart would replace the remote
   // tab with a LOCAL shell (`remoteParity.ts`, row `restart`).
   if (tab.remote != null) return false;
+  if (tab.claudeSessionId) return false;
   return tab.exitCode === 0 || tab.exitCode === null || tab.exitCode === undefined;
+}
+
+/**
+ * Run one due auto-restart, and report it only when the pane really was
+ * replaced: a refused spawn, or a pane that is no longer finished, restarts
+ * nothing. Never rejects — it is fired from a timer.
+ */
+export async function autoRestartZone(
+  zoneIdx: number,
+  restart: (zoneIdx: number) => Promise<{ restarted: boolean }>,
+  onRestarted: () => void,
+): Promise<void> {
+  try {
+    if ((await restart(zoneIdx)).restarted) onRestarted();
+  } catch (err: unknown) {
+    console.warn(`[TransitionEffects] auto-restart of zone ${zoneIdx + 1} failed:`, err);
+  }
 }
 
 /** zone index for a tabId, or `undefined` when the tab is unassigned. */
@@ -190,15 +212,8 @@ function zoneOf(assignments: Readonly<Record<number, string>>, tabId: string): n
  * header — deliberately does NOT advance `prev`.
  */
 export function evaluateTransitions(input: EvaluateTransitionsInput): TransitionOutcome {
-  const {
-    prev,
-    next,
-    tabs,
-    assignments,
-    autoApprovePatterns,
-    autoRestart,
-    getLastOutputLines,
-  } = input;
+  const { prev, next, tabs, assignments, autoApprovePatterns, autoRestart, getLastOutputLines } =
+    input;
 
   const newNeedsInput: string[] = [];
   const newErrors: string[] = [];
@@ -228,12 +243,7 @@ export function evaluateTransitions(input: EvaluateTransitionsInput): Transition
       // Auto-restart is armed on the completed edge only, and only for a zone
       // the tab actually occupies — a restart is a ZONE operation, so an
       // unassigned tab has nowhere to be restarted into.
-      if (
-        state === "completed" &&
-        autoRestart &&
-        zoneIdx !== undefined &&
-        isRestartable(tab)
-      ) {
+      if (state === "completed" && autoRestart && zoneIdx !== undefined && isRestartable(tab)) {
         restarts.push({ zoneIdx, tabId, title: tab?.title ?? tabId });
       }
     }

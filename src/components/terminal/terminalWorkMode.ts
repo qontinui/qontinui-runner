@@ -573,8 +573,8 @@ export function replaceTabInAssignments(
 /**
  * {@link replaceTabInAssignments} for the grid tmux mode returns to: the
  * replaced pane's grid zone now holds the new tab. The zone's recorded session
- * key was the OLD session's, which the replacement does not continue, so it is
- * replaced by the new tab's key (`newKey`) or dropped. Returns `snapshot`
+ * key was the OLD tab's, so it is replaced by the new tab's key (`newKey`: the
+ * same session when the new tab resumes it) or dropped. Returns `snapshot`
  * itself when `oldId` is in no zone of it.
  */
 export function replaceTabInGridSnapshot(

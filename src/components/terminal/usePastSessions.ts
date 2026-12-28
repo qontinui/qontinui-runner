@@ -162,6 +162,22 @@ function extractSessions(data: unknown): PastSession[] | null {
 }
 
 /**
+ * One session's record by id, `null` when the runner has none. Throws when the
+ * history cannot be read: an unreadable history is UNKNOWN, not "no record".
+ * `includeShells`, so a session whose transcript is gone is still found.
+ */
+export async function readPastSession(claudeSessionId: string): Promise<PastSession | null> {
+  const result = await invoke<CommandResponse>("terminal_session_list_history", {
+    opts: { includeShells: true } satisfies PastSessionsQuery,
+  });
+  const sessions = result.success ? extractSessions(result.data) : null;
+  if (sessions === null) {
+    throw new Error(result.message || "the session history could not be read");
+  }
+  return sessions.find((s) => s.claudeSessionId === claudeSessionId) ?? null;
+}
+
+/**
  * Load the runner's previous-sessions history (durable registry + transcript
  * snapshots) via the `terminal_session_list_history` Tauri command. Mirrors
  * {@link useTranscriptSessions}: loads once on mount (guarded by a ref so a

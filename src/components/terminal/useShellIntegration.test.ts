@@ -57,6 +57,16 @@ vi.mock("./useTerminalInitialization", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./useTerminalInitialization")>()),
   runVerifiedResume,
 }));
+// A fork that verifies, without a pane to type into. `null` runs the real one.
+const fork = vi.hoisted(() => ({ attempt: null as ResumeAttempt | null }));
+vi.mock("./resumeInNewTab", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./resumeInNewTab")>();
+  return {
+    ...actual,
+    forkInNewTab: async (...args: Parameters<typeof actual.forkInNewTab>) =>
+      fork.attempt ?? actual.forkInNewTab(...args),
+  };
+});
 
 import {
   resumeCheckingNotice,
@@ -64,6 +74,7 @@ import {
   withdrawNoticeUpdate,
 } from "./useShellIntegration";
 import { clearResumesInFlight } from "./resumeGate";
+import { describeResumeFailure, type ResumeAttempt } from "./resumeInNewTab";
 import type { TranscriptSession } from "./useTranscriptSessions";
 import { PaneOutputStream } from "./paneOutputStream";
 import { shellMarksSink } from "./shellIntegrationEvents";
@@ -136,6 +147,7 @@ const recordOpens = () =>
 beforeEach(() => {
   invoke.mockClear();
   runVerifiedResume.mockClear();
+  fork.attempt = null;
   // The in-flight registry is module state; each test starts with none held.
   clearResumesInFlight();
   vi.stubGlobal("navigator", { platform: "Linux x86_64" } as Navigator);
@@ -552,5 +564,70 @@ describe("useShellIntegration tracks marks across loss and remount", () => {
     marks.osc633("A"); // live: the prompt the replayed capability belongs to
     expect(hook.lastPromptMark("t")).toBe("prompt_start");
     expect(hook.announcesCommandStarts("t")).toBe(true);
+  });
+});
+
+describe("resumeClickInTab (restart-in-zone)", () => {
+  const target = {
+    claudeSessionId: SESSION_ID,
+    displayName: "fix the bug",
+    workingDir: "/repo",
+    configDir: "/home/u/.claude-work",
+  };
+
+  it("names the tab a verified resume opened", async () => {
+    registry([]);
+    const { hook } = useShellIntegrationWith(vi.fn(async () => "tab-new"));
+
+    expect(await hook.resumeClickInTab(target)).toStrictEqual({
+      outcome: "resumed",
+      tabId: "tab-new",
+      tookOver: true,
+    });
+  });
+
+  it("names the tab a resume that did not verify left behind", async () => {
+    registry([]);
+    runVerifiedResume.mockImplementationOnce((async () => "failed") as never);
+    const { hook } = useShellIntegrationWith(vi.fn(async () => "tab-new"));
+
+    expect(await hook.resumeClickInTab(target)).toStrictEqual({
+      outcome: "failed",
+      tabId: "tab-new",
+      tookOver: false,
+      detail: describeResumeFailure("not-verified"),
+    });
+  });
+
+  it.each(["fork", "resume-anyway"] as const)(
+    "does not take over from a live original on '%s'",
+    async (choice) => {
+      registry([holder()]);
+      fork.attempt = { kind: "verified", tabId: "tab-new" };
+      const { hook } = useShellIntegrationWith(vi.fn(async () => "tab-new"));
+
+      const result = hook.resumeClickInTab(target);
+      await flush();
+      hook.answerResumeGate(choice);
+
+      expect(await result).toStrictEqual({
+        outcome: "resumed",
+        tabId: "tab-new",
+        tookOver: false,
+      });
+    },
+  );
+
+  it("names no tab when nothing was opened", async () => {
+    registry([holder()]);
+    const newTab = vi.fn(async () => "tab-new");
+    const { hook } = useShellIntegrationWith(newTab);
+
+    expect(await hook.resumeClickInTab(target, { interactive: false })).toStrictEqual({
+      outcome: "skipped-live",
+      tabId: null,
+      tookOver: false,
+    });
+    expect(newTab).not.toHaveBeenCalled();
   });
 });
