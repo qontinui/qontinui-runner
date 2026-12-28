@@ -974,7 +974,8 @@ impl PgDb {
             )
         })?;
 
-        // spec-multi-app Stream B: project.apps — multi-tenant app registry.
+        // spec-multi-app Stream B: project.apps — the registry of the apps on this
+        // machine. It has no tenant column.
         //
         // Authored declaratively in `atlas/schema.hcl`; mirrored here as a
         // CREATE TABLE IF NOT EXISTS self-heal so a fresh PG without Atlas
