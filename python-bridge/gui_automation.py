@@ -199,118 +199,78 @@ class GUIAutomation:
             self._accessibility_service = AccessibilityCaptureService()
         return self._accessibility_service
 
-    async def _handle_accessibility_action(self, action_type: str, target: dict[str, Any]) -> bool:
-        """Handle actions with accessibility targets.
+    async def _handle_accessibility_action(self, action_type: str, config: dict[str, Any]) -> None:
+        """Perform an action on the accessibility target in its config.
 
         This method:
-        1. Captures accessibility tree if needed
+        1. Captures the accessibility tree of the tab that is meant, if needed
         2. Finds the element by ref or selector
         3. Performs the action (click, type, focus)
 
+        An element of a page is never clicked with the real mouse instead: its place in
+        the page is not its place on the screen.
+
         Args:
             action_type: The action type (CLICK, TYPE, FOCUS)
-            target: Accessibility target config with ref or selector
+            config: Action config whose target has a ref or a selector
 
-        Returns:
-            True if action succeeded, False otherwise
+        Raises:
+            RuntimeError: If the action failed, saying why
         """
         service = self._get_accessibility_service()
 
-        # Extract target config
+        target = config["target"]
         ref = target.get("ref")
         role = target.get("role")
         name = target.get("name")
         name_contains = target.get("nameContains")
-        is_interactive = target.get("isInteractive")
-        capture_first = target.get("captureFirst", True)
-        cdp_host = target.get("cdpHost", "localhost")
-        cdp_port = target.get("cdpPort", 9222)
+        # Never the first tab as it comes: without an address there must be only one
+        tab: dict[str, Any] = {
+            "target": target.get("cdpPageUrl"),
+            "cdp_host": target.get("cdpHost") or "localhost",
+            "cdp_port": target.get("cdpPort") or 9222,
+        }
+        text = config.get("text") or ""
+        if action_type == "TYPE" and not text:
+            raise RuntimeError("TYPE has no text to type")
 
-        try:
-            # Capture tree if needed
-            if capture_first or not service.has_snapshot:
-                self.emit_log("info", f"Capturing accessibility tree from {cdp_host}:{cdp_port}")
-                result = await service.capture_accessibility_tree(
-                    cdp_host=cdp_host,
-                    cdp_port=cdp_port,
-                    interactive_only=True,
-                )
-                if not result.get("success"):
-                    self.emit_log(
-                        "error", f"Failed to capture accessibility tree: {result.get('error')}"
-                    )
-                    return False
+        if target.get("captureFirst", True) or not service.has_snapshot_of(**tab):
+            self.emit_log(
+                "info",
+                f"Capturing accessibility tree from {tab['cdp_host']}:{tab['cdp_port']}",
+            )
+            result = await service.capture_accessibility_tree(**tab, interactive_only=True)
+            if not result.get("success"):
+                raise RuntimeError(f"Failed to capture accessibility tree: {result.get('error')}")
 
-            # If we have a direct ref, use it
-            if ref:
-                target_ref = ref
-            else:
-                # Find element by selector
-                self.emit_log("info", f"Finding element by selector: role={role}, name={name}")
-                find_result = await service.find_elements(
-                    role=role,
-                    name=name,
-                    name_contains=name_contains,
-                    is_interactive=is_interactive,
-                )
-                if not find_result.get("success") or find_result.get("count", 0) == 0:
-                    self.emit_log("error", "No elements found matching selector")
-                    return False
+        if not ref:
+            self.emit_log("info", f"Finding element by selector: role={role}, name={name}")
+            found = await service.find_elements(
+                role=role,
+                name=name,
+                name_contains=name_contains,
+                is_interactive=target.get("isInteractive"),
+            )
+            if not found.get("success"):
+                raise RuntimeError(f"Failed to find elements: {found.get('error')}")
+            # Only elements with a ref can be acted on
+            ref = next((e["ref"] for e in found["elements"] if e.get("ref")), None)
+            if not ref:
+                raise RuntimeError("No elements found matching selector")
+            self.emit_log("info", f"Found element: {ref}")
 
-                # Use the first match
-                elements = find_result.get("elements", [])
-                if not elements:
-                    return False
-                target_ref = elements[0].get("ref")
-                self.emit_log("info", f"Found element: {target_ref}")
-
-            # Perform the action via UIA/CDP ref (fastest path)
-            if action_type == "CLICK":
-                result = await service.click_ref(target_ref)
-            elif action_type == "TYPE":
-                # For TYPE actions, we need the text from the action config
-                # This will be passed separately - for now just focus
-                result = await service.focus_ref(target_ref)
-            elif action_type == "FOCUS":
-                result = await service.focus_ref(target_ref)
-            else:
-                self.emit_log("warning", f"Unknown accessibility action type: {action_type}")
-                return False
-
-            success = bool(result.get("success", False))
-
-            # Fallback: if ref-based action failed, try coordinate-based click
-            # using the element's bounds from the accessibility tree
-            if not success and action_type == "CLICK":
-                self.emit_log("info", "Ref-based click failed, falling back to coordinate click")
-                bounds = await service.get_element_bounds(target_ref)
-                if bounds and QONTINUI_AVAILABLE:
-                    cx = bounds["x"] + bounds["width"] // 2
-                    cy = bounds["y"] + bounds["height"] // 2
-                    self.emit_log("info", f"Coordinate fallback: clicking at ({cx}, {cy})")
-                    try:
-                        from qontinui import Location
-
-                        await self.action_executor.click_at(Location(cx, cy))
-                        success = True
-                    except Exception as coord_err:
-                        self.emit_log("debug", f"Coordinate fallback failed: {coord_err}")
-
-            if success:
-                self.emit_log(
-                    "info", f"Accessibility action {action_type} on {target_ref} succeeded"
-                )
-            else:
-                self.emit_log(
-                    "error",
-                    f"Accessibility action {action_type} on {target_ref} failed: {result.get('error')}",
-                )
-
-            return success
-
-        except Exception as e:
-            self.emit_log("error", f"Accessibility action failed: {e}")
-            return False
+        if action_type == "CLICK":
+            result = await service.click_ref(ref)
+        elif action_type == "TYPE":
+            clear_first = bool(config.get("clearFirst") or config.get("clearBefore"))
+            result = await service.fill_ref(ref, text, clear_first=clear_first)
+        else:
+            result = await service.focus_ref(ref)
+        if not result.get("success"):
+            raise RuntimeError(
+                f"Accessibility action {action_type} on {ref} failed: {result.get('error')}"
+            )
+        self.emit_log("info", f"Accessibility action {action_type} on {ref} succeeded")
 
     async def execute_action(self, action_data: dict[str, Any]) -> bool:
         """
@@ -480,19 +440,8 @@ class GUIAutomation:
                 if isinstance(target, dict) and target.get("type") == "accessibility":
                     # Handle via accessibility service
                     self.emit_log("info", f"Handling {action_type} with accessibility target")
-                    success = await self._handle_accessibility_action(action_type, target)
-
-                    # For TYPE actions with accessibility targets, also type the text
-                    if action_type == "TYPE" and success:
-                        text = config.get("text", "")
-                        if text:
-                            service = self._get_accessibility_service()
-                            target_ref = target.get("ref")
-                            if target_ref:
-                                fill_result = await service.fill_ref(
-                                    target_ref, text, clear_first=config.get("clearFirst", False)
-                                )
-                                success = fill_result.get("success", False)
+                    await self._handle_accessibility_action(action_type, config)
+                    success = True
                 else:
                     # Normal action delegation to library
                     success = await self.action_executor.execute_action(action)

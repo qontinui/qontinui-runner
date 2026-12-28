@@ -50,7 +50,8 @@ class AccessibilityCommands(ExecutorHost):
 
         Args:
             params: Command parameters:
-                - target: Target to capture ("auto", URL, or page index)
+                - target: The tab: "auto" for the first one, its address or a text in
+                  it, or its index
                 - cdp_host: CDP host (default: localhost)
                 - cdp_port: CDP port (default: 9222)
                 - interactive_only: Only include interactive elements
@@ -70,7 +71,9 @@ class AccessibilityCommands(ExecutorHost):
         try:
             service = self._get_accessibility_capture_service()
 
-            target = params.get("target", "auto")
+            target = params.get("target")
+            if target in (None, "auto"):
+                target = 0
             cdp_host = params.get("cdp_host", "localhost")
             cdp_port = params.get("cdp_port", 9222)
             interactive_only = params.get("interactive_only", False)

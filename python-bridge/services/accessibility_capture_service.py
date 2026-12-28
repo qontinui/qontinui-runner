@@ -16,9 +16,9 @@ import logging
 from typing import Any
 
 from qontinui.hal.implementations.accessibility import CDPAccessibilityCapture
-from qontinui.hal.interfaces import IAccessibilityCapture
+from qontinui.hal.implementations.accessibility.cdp_pages import ClosedTabError
+from qontinui.hal.services.chosen_tabs import ChosenTabs, TabKey
 from qontinui_schemas.accessibility import (
-    AccessibilityBackend,
     AccessibilityCaptureOptions,
     AccessibilityConfig,
     AccessibilitySelector,
@@ -26,6 +26,9 @@ from qontinui_schemas.accessibility import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The index of the first tab, for looking around in a browser without naming a tab
+FIRST_TAB = 0
 
 
 class AccessibilityCaptureService:
@@ -50,13 +53,59 @@ class AccessibilityCaptureService:
 
     def __init__(self) -> None:
         """Initialize the AccessibilityCaptureService."""
-        self._capture: IAccessibilityCapture | None = None
+        self._capture: CDPAccessibilityCapture | None = None
+        # What the capture was connected for: host, port and target
+        self._connected_to: tuple[str, int, str | int | None] | None = None
+        # Of the tab that the capture is connected to
         self._current_snapshot: AccessibilitySnapshot | None = None
-        self._is_connected: bool = False
+        # So that coming back to a browser comes back to the same tab
+        self._tabs = ChosenTabs()
+
+    async def _connected_capture(
+        self, target: str | int | None, host: str, port: int
+    ) -> CDPAccessibilityCapture | None:
+        """Get a capture that is connected to this tab, or None if there is no browser.
+
+        Raises:
+            UnclearTabError: If the open tabs do not tell which one is meant
+        """
+        wanted = (host, port, target)
+        if self._capture and self.is_connected and self._connected_to == wanted:
+            return self._capture
+        await self._drop_connection()
+
+        capture = CDPAccessibilityCapture(AccessibilityConfig(cdp_host=host, cdp_port=port))
+        key: TabKey | None = None if isinstance(target, int) else ("cdp", host, port, target)
+        if key:
+            capture.tab_id = self._tabs.get(key)
+            # An address tells which tab takes the place of a closed one. Without one, the
+            # action that finds it closed fails, and the next one chooses again
+            capture.may_replace_tab = target is not None or self._tabs.was_closed(key)
+        try:
+            if not await capture.connect(target=target, host=host, port=port):
+                return None
+        except ClosedTabError:
+            if key and capture.tab_id:
+                self._tabs.note_closed(key, capture.tab_id)
+            raise
+        if key and capture.tab_id:
+            self._tabs.set(key, capture.tab_id)
+        self._capture, self._connected_to = capture, wanted
+        return capture
+
+    async def _drop_connection(self) -> None:
+        """Disconnect, and forget the tree that was read over the connection."""
+        capture, self._capture = self._capture, None
+        self._connected_to = self._current_snapshot = None
+        if capture:
+            try:
+                await capture.disconnect()
+            except Exception:
+                logger.warning("Failed to close the connection to a browser", exc_info=True)
 
     async def capture_accessibility_tree(
         self,
-        target: str = "auto",
+        target: str | int | None = FIRST_TAB,
         cdp_host: str = "localhost",
         cdp_port: int = 9222,
         interactive_only: bool = False,
@@ -66,14 +115,15 @@ class AccessibilityCaptureService:
         """Capture the accessibility tree from a browser.
 
         This method:
-        1. Connects to the browser via CDP (if not already connected)
+        1. Connects to the browser via CDP, unless it is connected to this tab already
         2. Captures the full accessibility tree
         3. Assigns refs to nodes (@e1, @e2, etc.)
         4. Generates AI-friendly context
         5. Returns structured result for IPC
 
         Args:
-            target: Target to capture: "auto", page URL, or index.
+            target: The browser tab: its address, or a text in the address of only that
+                tab; its index; or None for the only open tab.
             cdp_host: CDP host (default: localhost).
             cdp_port: CDP port (default: 9222).
             interactive_only: Only include interactive elements in refs.
@@ -89,47 +139,28 @@ class AccessibilityCaptureService:
             - error: Error message if failed
         """
         try:
-            # Create capture instance if not exists
-            if self._capture is None:
-                config = AccessibilityConfig(
-                    backend=AccessibilityBackend.CDP,
-                    cdp_host=cdp_host,
-                    cdp_port=cdp_port,
-                    interactive_only=interactive_only,
-                    include_hidden=include_hidden,
-                    max_depth=max_depth,
-                )
-                self._capture = CDPAccessibilityCapture(config)
-
-            # Connect if not connected
-            if not self._is_connected:
-                target_spec = None if target == "auto" else target
-                connected = await self._capture.connect(
-                    target=target_spec,
-                    host=cdp_host,
-                    port=cdp_port,
-                )
-                if not connected:
-                    return {
-                        "success": False,
-                        "error": f"Failed to connect to CDP at {cdp_host}:{cdp_port}",
-                    }
-                self._is_connected = True
+            capture = await self._connected_capture(target, cdp_host, cdp_port)
+            if capture is None:
+                return {
+                    "success": False,
+                    "error": f"Failed to connect to CDP at {cdp_host}:{cdp_port}",
+                }
 
             # Capture tree
             options = AccessibilityCaptureOptions(
-                target=target,
                 config=AccessibilityConfig(
                     interactive_only=interactive_only,
                     include_hidden=include_hidden,
                     max_depth=max_depth,
                 ),
             )
-            snapshot = await self._capture.capture_tree(options)
+            # Its refs end when a new tree is read, also when that fails
+            self._current_snapshot = None
+            snapshot = await capture.capture_tree(options)
             self._current_snapshot = snapshot
 
             # Generate AI context
-            ai_context = self._capture.to_ai_context(
+            ai_context = capture.to_ai_context(
                 snapshot,
                 max_elements=100,
                 interactive_only=True,
@@ -172,7 +203,7 @@ class AccessibilityCaptureService:
             - element_role: Role of clicked element
             - error: Error message if failed
         """
-        if not self._capture or not self._is_connected:
+        if not self._capture or not self.is_connected:
             return {
                 "success": False,
                 "error": "Not connected to accessibility source",
@@ -219,7 +250,7 @@ class AccessibilityCaptureService:
             - element_name: Name of element
             - error: Error message if failed
         """
-        if not self._capture or not self._is_connected:
+        if not self._capture or not self.is_connected:
             return {
                 "success": False,
                 "error": "Not connected to accessibility source",
@@ -264,7 +295,7 @@ class AccessibilityCaptureService:
             - element_name: Name of focused element
             - error: Error message if failed
         """
-        if not self._capture or not self._is_connected:
+        if not self._capture or not self.is_connected:
             return {
                 "success": False,
                 "error": "Not connected to accessibility source",
@@ -321,46 +352,6 @@ class AccessibilityCaptureService:
             "success": True,
             "element": node.model_dump(),
         }
-
-    async def get_element_bounds(self, ref: str) -> dict[str, int] | None:
-        """Get the bounding rectangle of an element by its ref.
-
-        Used as a fallback for coordinate-based interaction when ref-based
-        actions (click_by_ref) fail.
-
-        Args:
-            ref: Reference ID (e.g., "@e3")
-
-        Returns:
-            Dict with x, y, width, height keys, or None if not found.
-        """
-        if not self._capture or not self._is_connected:
-            return None
-
-        try:
-            node = await self._capture.get_node_by_ref(ref)
-            if not node or not node.bounds:
-                return None
-
-            bounds = node.bounds
-            if hasattr(bounds, "x"):
-                return {
-                    "x": bounds.x,
-                    "y": bounds.y,
-                    "width": bounds.width,
-                    "height": bounds.height,
-                }
-            elif isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
-                return {
-                    "x": int(bounds[0]),
-                    "y": int(bounds[1]),
-                    "width": int(bounds[2]),
-                    "height": int(bounds[3]),
-                }
-        except Exception as e:
-            logger.debug(f"Failed to get bounds for ref {ref}: {e}")
-
-        return None
 
     def get_current_snapshot(self) -> dict[str, Any]:
         """Get the current cached snapshot.
@@ -478,28 +469,25 @@ class AccessibilityCaptureService:
         Returns:
             Dictionary with disconnect status
         """
-        try:
-            if self._capture:
-                await self._capture.disconnect()
-            self._is_connected = False
-            self._current_snapshot = None
-            return {"success": True}
-        except Exception as e:
-            logger.exception("Failed to disconnect")
-            return {
-                "success": False,
-                "error": str(e),
-            }
+        await self._drop_connection()
+        self._tabs = ChosenTabs()
+        return {"success": True}
 
     @property
     def is_connected(self) -> bool:
         """Check if connected to an accessibility source."""
-        return self._is_connected
+        return self._capture is not None and self._capture.is_connected()
 
-    @property
-    def has_snapshot(self) -> bool:
-        """Check if a snapshot is available."""
-        return self._current_snapshot is not None
+    def has_snapshot_of(self, target: str | int | None, cdp_host: str, cdp_port: int) -> bool:
+        """Check if there is a snapshot of this tab whose elements can be acted on.
+
+        The arguments are those of capture_accessibility_tree().
+        """
+        return (
+            self._current_snapshot is not None
+            and self.is_connected
+            and self._connected_to == (cdp_host, cdp_port, target)
+        )
 
     async def scan_cdp_ports(
         self,
@@ -767,19 +755,24 @@ class AccessibilityCaptureService:
 
         # Connect to first available port
         port = available[0]
-        targets = scan_result.get("targets", {}).get(port, [])
 
         result = await self.capture_accessibility_tree(
+            target=FIRST_TAB,
             cdp_host=host,
             cdp_port=port,
         )
 
         if result.get("success"):
-            target_info = targets[0] if targets else {"title": "Unknown", "url": ""}
+            # What was read: the first of the scan can be a page that is not a tab
+            stats = result["stats"]
             return {
                 "success": True,
                 "port": port,
-                "target": target_info,
+                "target": {
+                    "title": stats["title"] or "Unknown",
+                    "url": stats["url"] or "",
+                    "type": "page",
+                },
                 "snapshot": result.get("snapshot"),
                 "ai_context": result.get("ai_context"),
             }
