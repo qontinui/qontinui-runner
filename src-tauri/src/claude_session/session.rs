@@ -77,6 +77,10 @@ struct StructuredLaneRestart {
     session_id: String,
     session_ctx: Option<AiSessionContext>,
     working_dir: String,
+    /// The worktree the dead session was promoted into. Its replacement runs in
+    /// the same directory, so it must know that too: without the record, a second
+    /// promotion would try to create the same worktree again.
+    worktree: Option<WorktreeInfo>,
     /// The account the dead session ran under, in the form a respawn
     /// re-carries it ([`ClaudeSession::carried_account`]); `None` when it
     /// inherited the ambient default.
@@ -1452,6 +1456,7 @@ impl ClaudeSession {
         let writer_for_waiter = stdin_writer.clone();
         let session_id_for_waiter = session_id.to_string();
         let working_dir_for_waiter = working_dir.to_string();
+        let worktree_for_waiter = worktree.clone();
         let pid_tracker_for_waiter = pid_tracker.clone();
         let child_pid_for_waiter = child_pid;
         let app_handle_for_waiter = app_handle.clone();
@@ -1604,6 +1609,7 @@ impl ClaudeSession {
                     session_id: session_id_for_waiter.clone(),
                     session_ctx: session_ctx_for_waiter.clone(),
                     working_dir: working_dir_for_waiter.clone(),
+                    worktree: worktree_for_waiter.clone(),
                     account: account_for_waiter.clone(),
                     permission,
                     dead_instance: state_for_waiter.clone(),
@@ -2263,7 +2269,7 @@ impl ClaudeSession {
     /// 1. Guard against double-promotion (early return if `worktree.is_some()`).
     /// 2. Transition state Ready -> Promoting.
     /// 3. Create the worktree on disk via `crate::worktree::create_worktree`.
-    /// 4. Persist a `worktrees` row (id = session_id + "-wt") via PG.
+    /// 4. Persist a `worktrees` row via PG, under an id of its own.
     /// 5. Read the conversation history (shared helper).
     /// 6. Close the existing CLI process (cwd is immutable — kill + respawn).
     /// 7. Spawn a fresh CLI with `cwd = worktree.path` and `worktree = Some(...)`.
@@ -2303,7 +2309,7 @@ impl ClaudeSession {
                     format!("worktree creation failed: {}", e)
                 })?;
 
-        let worktree_id = format!("{}-wt", self.session_id);
+        let worktree_id = crate::worktree::new_record_id(&self.session_id);
         let worktree_path = create_result.worktree_path.clone();
         let worktree_path_str = worktree_path.to_string_lossy().to_string();
         let branch_name = create_result.branch_name.clone();
@@ -2593,11 +2599,11 @@ impl ClaudeSession {
             session_id,
             app_handle,
             new_session_ctx,
-            None, // finding_ctx
-            None, // progress_ctx
-            None, // pid_tracker
-            None, // model_override
-            None, // worktree (an in-place restart preserves the original cwd)
+            None,                  // finding_ctx
+            None,                  // progress_ctx
+            None,                  // pid_tracker
+            None,                  // model_override
+            dead.worktree.clone(), // same cwd, so still the same worktree
             None, // tool_policy (an in-place restart preserves the original policy-less spawn)
             cli_session_ctx.as_ref(),
             // agent_log_emitter — this associated fn has no `self` handle to the
