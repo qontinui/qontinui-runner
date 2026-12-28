@@ -128,6 +128,7 @@ impl PgDb {
         &self,
         req: &CreateKnownIssueRequest,
     ) -> Result<KnownIssue, String> {
+        req.validate()?;
         let conn = self
             .pool
             .get()
@@ -142,6 +143,7 @@ impl PgDb {
         let detection_config_json = serde_json::to_string(
             &req.detection_config
                 .clone()
+                .filter(|v| !v.is_null())
                 .unwrap_or(serde_json::json!({})),
         )
         .unwrap_or_else(|_| "{}".to_string());
@@ -154,6 +156,7 @@ impl PgDb {
         let verification_step_template_json = req
             .verification_step_template
             .as_ref()
+            .filter(|v| !v.is_null())
             .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()));
 
         let provenance = req
@@ -232,6 +235,7 @@ impl PgDb {
         id: &str,
         req: &UpdateKnownIssueRequest,
     ) -> Result<KnownIssue, String> {
+        req.validate()?;
         let existing = self
             .get_known_issue(id)
             .await?
@@ -280,14 +284,10 @@ impl PgDb {
             .unwrap_or(&existing.detection_method)
             .as_str()
             .to_string();
-        let detection_config_json = req
-            .detection_config
-            .as_ref()
-            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
-            .unwrap_or_else(|| {
-                serde_json::to_string(&existing.detection_config)
-                    .unwrap_or_else(|_| "{}".to_string())
-            });
+        // `None` keeps the stored column. Never rebuild this one from
+        // `existing`: a stored non-object is SERVED as absent, so writing the
+        // served value back would erase it on an unrelated update.
+        let detection_config_json = supplied_json(req.detection_config.as_ref());
         let pattern_template_id = req
             .pattern_template_id
             .as_ref()
@@ -324,11 +324,10 @@ impl PgDb {
             .as_ref()
             .or(existing.verification_hint.as_ref())
             .cloned();
-        let verification_step_template_json = req
-            .verification_step_template
-            .as_ref()
-            .or(existing.verification_step_template.as_ref())
-            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()));
+        // `None` keeps the stored column, for the reason given on
+        // `detection_config_json`.
+        let verification_step_template_json =
+            supplied_json(req.verification_step_template.as_ref());
 
         let resolved_at = if status == "resolved" && existing.status != IssueStatus::Resolved {
             Some(now.clone())
@@ -346,7 +345,7 @@ impl PgDb {
                 scope_value = $6,
                 scope_tags = $7,
                 detection_method = $8,
-                detection_config = $9,
+                detection_config = COALESCE($9, detection_config),
                 pattern_template_id = $10,
                 reproduction_context = $11,
                 trigger_conditions = $12,
@@ -354,7 +353,7 @@ impl PgDb {
                 status = $14,
                 confidence = $15,
                 verification_hint = $16,
-                verification_step_template = $17,
+                verification_step_template = COALESCE($17, verification_step_template),
                 resolved_at = $18::TEXT::TIMESTAMPTZ,
                 updated_at = $19::TEXT::TIMESTAMPTZ
             WHERE id = $1
@@ -809,7 +808,11 @@ impl PgDb {
             description: row.get(2),
             category: row.get(3),
             detection_type: row.get(4),
-            step_template: step_template_json.and_then(|s| serde_json::from_str(&s).ok()),
+            step_template: stored_json_object(
+                "issue_pattern_templates.step_template",
+                &row.get::<_, String>(0),
+                step_template_json.as_deref(),
+            ),
             ai_prompt_template: row.get(6),
             parameters: serde_json::from_str(&parameters_json).unwrap_or_default(),
             built_in: built_in_val,
@@ -890,8 +893,12 @@ impl PgDb {
             scope_tags: serde_json::from_str(&scope_tags_json).unwrap_or_default(),
             detection_method: DetectionMethod::from_str(&row.get::<_, String>(7))
                 .unwrap_or(DetectionMethod::AiJudgment),
-            detection_config: serde_json::from_str(&detection_config_json)
-                .unwrap_or(serde_json::json!({})),
+            detection_config: stored_json_object(
+                "known_issues.detection_config",
+                &row.get::<_, String>(0),
+                Some(&detection_config_json),
+            )
+            .unwrap_or(serde_json::json!({})),
             pattern_template_id: row.get(9),
             reproduction_context: row.get(10),
             trigger_conditions: serde_json::from_str(&trigger_conditions_json).unwrap_or_default(),
@@ -904,8 +911,11 @@ impl PgDb {
             source_finding_ids: serde_json::from_str(&source_finding_ids_json).unwrap_or_default(),
             source_task_run_id: row.get(17),
             verification_hint: row.get(18),
-            verification_step_template: verification_step_json
-                .and_then(|s| serde_json::from_str(&s).ok()),
+            verification_step_template: stored_json_object(
+                "known_issues.verification_step_template",
+                &row.get::<_, String>(0),
+                verification_step_json.as_deref(),
+            ),
             times_detected: times_detected as u32,
             times_checked: times_checked as u32,
             last_detected_at,
@@ -913,6 +923,118 @@ impl PgDb {
             resolved_at,
             created_at,
             updated_at,
+        }
+    }
+}
+
+/// The column text for a JSON field an update request supplies. An omitted
+/// field and an explicit `null` are both `None`: leave the column as stored.
+fn supplied_json(value: Option<&serde_json::Value>) -> Option<String> {
+    value.filter(|v| !v.is_null()).map(|v| v.to_string())
+}
+
+/// Read a stored JSON-object column for serving. The published schema says
+/// these fields are objects, and writes have been checked since the
+/// session-4e change, but a row stored before that may hold any JSON (or
+/// text that does not parse). Such a value is served as ABSENT (the caller
+/// picks `{}` or `None`) and logged, rather than forwarded as a shape the
+/// schema says cannot occur. NULL is absent without a log.
+fn stored_json_object(column: &str, row_id: &str, raw: Option<&str>) -> Option<serde_json::Value> {
+    let raw = raw?;
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(v) if v.is_object() => Some(v),
+        Ok(serde_json::Value::Null) => None,
+        Ok(_) | Err(_) => {
+            tracing::warn!("{column} of row {row_id} is not a JSON object; serving it as absent");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod stored_json_object_tests {
+    use super::{stored_json_object, supplied_json};
+
+    #[test]
+    fn an_update_writes_only_the_json_it_was_given() {
+        assert_eq!(supplied_json(None), None);
+        assert_eq!(supplied_json(Some(&serde_json::Value::Null)), None);
+        assert_eq!(
+            supplied_json(Some(&serde_json::json!({"a": 1}))).as_deref(),
+            Some(r#"{"a":1}"#)
+        );
+    }
+
+    /// A stored non-object is served as absent. An update that does not
+    /// supply the field must not write that served value back.
+    #[tokio::test]
+    async fn an_unrelated_update_keeps_a_stored_non_object() {
+        use crate::known_issues::types::{CreateKnownIssueRequest, UpdateKnownIssueRequest};
+        const STORED: &str = r#"["a","b"]"#;
+
+        let db = crate::database::pg::PgDb::new_for_test().await;
+        let create: CreateKnownIssueRequest = serde_json::from_value(serde_json::json!({
+            "title": "t",
+            "description": "d",
+            "category": "other",
+            "scope_type": "global",
+            "severity": "low",
+            "detection_method": "ai_judgment",
+        }))
+        .unwrap();
+        let id = db.create_known_issue(&create).await.unwrap().id;
+        let conn = db.pool.get().await.unwrap();
+        conn.execute(
+            "UPDATE known_issues
+             SET detection_config = $2, verification_step_template = $2 WHERE id = $1",
+            &[&id, &STORED],
+        )
+        .await
+        .unwrap();
+
+        let columns = "SELECT detection_config, verification_step_template
+                       FROM known_issues WHERE id = $1";
+        let rename: UpdateKnownIssueRequest =
+            serde_json::from_value(serde_json::json!({ "title": "t2" })).unwrap();
+        let served = db.update_known_issue(&id, &rename).await.unwrap();
+        assert_eq!(served.title, "t2");
+        assert_eq!(served.detection_config, serde_json::json!({}));
+        assert_eq!(served.verification_step_template, None);
+        let row = conn.query_one(columns, &[&id]).await.unwrap();
+        assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(STORED));
+        assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some(STORED));
+
+        let supply: UpdateKnownIssueRequest = serde_json::from_value(serde_json::json!({
+            "detection_config": { "k": 1 },
+            "verification_step_template": { "s": 2 },
+        }))
+        .unwrap();
+        db.update_known_issue(&id, &supply).await.unwrap();
+        let row = conn.query_one(columns, &[&id]).await.unwrap();
+        assert_eq!(
+            row.get::<_, Option<String>>(0).as_deref(),
+            Some(r#"{"k":1}"#)
+        );
+        assert_eq!(
+            row.get::<_, Option<String>>(1).as_deref(),
+            Some(r#"{"s":2}"#)
+        );
+    }
+
+    #[test]
+    fn serves_only_objects() {
+        assert_eq!(
+            stored_json_object("c", "r", Some(r#"{"a":1}"#)),
+            Some(serde_json::json!({"a": 1}))
+        );
+        for raw in [
+            None,
+            Some("null"),
+            Some("[1]"),
+            Some("\"x\""),
+            Some("not json"),
+        ] {
+            assert_eq!(stored_json_object("c", "r", raw), None, "{raw:?}");
         }
     }
 }
