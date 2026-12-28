@@ -1,0 +1,42 @@
+# CI Integrity trigger — starts ci-integrity.yml's judge for a pull request.
+#
+# This file judges nothing. GitHub runs a `pull_request` workflow from the
+# PULL REQUEST's copy, so any verdict made here could be edited by the PR it
+# judges. It exists only so that a completed run named `CI Integrity trigger`
+# starts `ci-integrity.yml` through `workflow_run`, which GitHub always runs
+# from the default branch's copy.
+#
+# NO `paths:` AND NO `branches:` FILTER, deliberately: the judge posts its check
+# on every PR head whatever the base (stacked PRs too), so a head WITHOUT that
+# check is one no judge looked at.
+#
+# WHAT THIS CANNOT STOP: a PR that deletes, renames or filters this file, or
+# makes its job skip, starts no judge. The PR then carries NO `Guard gating
+# workflows from self-edits` check, which is not a pass. Turning that absence
+# into a hold is coord's part: Phase 3 of plan
+# 2026-12-13-runner-ci-integrity-guard-cannot-start-because-github-restricts-pull-request-target-on-public-repos.
+#
+# `labeled`, `unlabeled` and `edited` are here so a declaration that is added or
+# withdrawn later is judged again without anyone re-running a job. The job's
+# `if:` skips the ones that cannot change a verdict (coord's own labels, a title
+# edit); a skipped run concludes `skipped`, which the judge ignores.
+name: CI Integrity trigger
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  start-judge:
+    name: Start the CI Integrity judge
+    if: >-
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled' && github.event.action != 'edited') ||
+      startsWith(github.event.label.name, 'ci:gate-change=') ||
+      (github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.base != null))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Nothing to do here
+        run: echo "ci-integrity.yml judges this pull request from the default branch's copy."

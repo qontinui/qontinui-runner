@@ -31,11 +31,18 @@
 # NOT DETECTED, and no claim is made otherwise:
 #   * anything a gate SHELLS OUT TO. A step is compared by its `run:` TEXT, so
 #     `run: bash scripts/foo.sh` is unchanged when `scripts/foo.sh` is gutted,
-#     and files the trigger does not name (its two globs and its one exact path)
-#     never reach this job at all.
+#     and a changed file the scope filter below does not name is not looked at.
 #   * `.github/CODEOWNERS`, a merge gate under the ruleset that lives in
-#     `.github/` but NOT under `workflows/` or `actions/`, so it does not even
-#     trigger this workflow.
+#     `.github/` but NOT under `workflows/` or `actions/`, so the scope filter
+#     drops it.
+#   * its own ABSENCE. A PR that deletes, renames or filters
+#     ci-integrity-trigger.yml, or makes its job skip, starts no judge and gets
+#     no check at all. No check is NOT a pass. See "WHY workflow_run" below.
+#   * a FORGED check. A branch in this repo can add a workflow that itself holds
+#     `checks: write` and posts a green row under this check's name. Adding it is
+#     a gating-file change, so the judge still reds or records it, but the newer
+#     row can be the forged one. The real row's `details_url` is a run of THIS
+#     workflow with event `workflow_run`; a reader that must be sure checks that.
 #   * repository/organisation VARIABLES and SECRETS, `environments` and their
 #     protection rules, and the branch RULESET itself — none of which live in
 #     these files. (Job-level `env:`/`environment:` DO live here and ARE
@@ -111,11 +118,42 @@
 #     required contexts). Enforce gate integrity as red CI instead, never as
 #     branch protection. Keep `required_status_checks.contexts: []` (matches web).
 #
-# WHY pull_request_target: GitHub runs the workflow file from the BASE branch
-# (trusted main), not the PR's copy — so a PR cannot neuter THIS check by
-# editing its own ci-integrity.yml. We never check out or execute PR code. We
-# read the PR's changed-file LIST and the CONTENT of gating files via the API
-# and parse that YAML as DATA with `yaml.safe_load`; nothing from the PR runs.
+# ---------------------------------------------------------------------------
+# WHY workflow_run, AND NOT pull_request OR pull_request_target
+# ---------------------------------------------------------------------------
+#
+# The judge must never run from a copy the judged PR can edit.
+#   * `pull_request` runs the PR's own copy of this file, so a PR could replace
+#     the job with `exit 0`. Fetching the base ref's script inside such a job
+#     does not help: the PR edits the line that fetches it.
+#   * `pull_request_target` was the trigger until 2026-12. GitHub blocks it by
+#     default on public repositories since 2026-12-02 (every run here ended
+#     `startup_failure`, with zero check rows). It also ran the BASE branch's
+#     copy, which for a stacked PR is another agent's feature branch.
+#   * `workflow_run` always runs the DEFAULT branch's copy.
+#
+# So ci-integrity-trigger.yml (`pull_request`, judges nothing) completes, and
+# that starts this file from main. This job never checks out or executes PR
+# code. It reads the PR's changed-file LIST and the CONTENT of gating files via
+# the API and parses that YAML as DATA with `yaml.safe_load`. The triggering run
+# is PR-controlled, so nothing it says is believed: only its head sha and its PR
+# numbers are read (both set by GitHub), through `env:` and never spliced into
+# the script, and each PR number counts only if the API says that PR's head IS
+# that sha.
+#
+# A `workflow_run` job's own check row lands on the default branch's head, not
+# on the PR. The verdict is therefore a check run this job POSTS on the PR's
+# head sha: `in_progress` before anything else, completed on exit. A judge that
+# dies in between leaves it `in_progress`, which reads as pending, never as a
+# pass. The JOB is green when it delivered a verdict of either colour, so an
+# undeclared edit on some PR does not put a red row on main's head.
+#
+# WHAT A PR CAN STILL DO: stop the judge from starting (delete, rename or filter
+# the trigger file, or skip its job). The head then has NO check of this name.
+# Detecting that absence is coord's part, Phase 3 of plan
+# 2026-12-13-runner-ci-integrity-guard-cannot-start-because-github-restricts-pull-request-target-on-public-repos.
+# Until it lands, a missing check on a PR that touches gating files is
+# UNVERIFIED.
 #
 # WHY `ci:` AND NOT `coord:`. The obvious precedent was coord's version-bump
 # gate honouring `coord:version-bump=deliberate-release` — but that label and
@@ -126,15 +164,16 @@
 # it is read here by GitHub Actions from the labels API with nothing but a
 # GITHUB_TOKEN, and this job cannot reach coord (that needs device auth).
 #
-# WHAT COUNTS AS GATING: everything this workflow triggers on. The scope used to
+# WHAT COUNTS AS GATING: what the scope filter in the job names. It used to
 # be a hand-maintained allowlist, which drifted in the dangerous direction — it
 # once named a `secret-scan.yml` that did not exist, the entry was dropped as
 # dead, the file later came BACK carrying the required `Gitleaks Secret
 # Detection` context, and from then until 2026-08-06 the repo's secret-scanning
 # gate was the one merge-gate an agent PR could weaken with this guard staying
 # green. An allowlist fails open for every file nobody remembered to add. The
-# scope is now the trigger itself, minus an explicit NON_GATING exception list
-# whose entries each need a justification.
+# scope is now whole directories, plus the few scripts a gate delegates its whole
+# verdict to, minus an explicit NON_GATING exception list whose entries each need
+# a justification.
 #
 # Cross-check against the ruleset rather than intuition, since a workflow's own
 # header comment can drift:
@@ -145,85 +184,39 @@
 # 404 reads misleadingly like "no gates at all".)
 name: CI Integrity
 
-# NO BASE-BRANCH FILTER, deliberately. This used to read
-# `pull_request_target: branches: [main]`, which produces NO run at all on a
-# STACKED PR whose base is another feature branch — and this repo actively
-# stacks PRs (stacked-pr-fastlane.yml). That meant a PR editing a gating
-# workflow, or `scripts/check_untimed_subprocess.py`, got no integrity signal
-# for as long as it sat in a stack. Re-targeting it to `main` later does NOT
-# rescue that: a re-target fires the `edited` activity type, and a
-# `pull_request_target` trigger with no explicit `types:` listens only for
-# `opened`, `synchronize` and `reopened`. So the guard would only ever fire on
-# the next PUSH to the stacked branch, if one happened at all.
-#
-# forbid-untimed-subprocess.yml delegates its entire verdict to a guarded
-# SCRIPT and cites this guard as its self-protection, so the filter became
-# load-bearing and is removed rather than reasoned around. The job is an API
-# read of one PR's changed-file list; running it on stacked PRs too costs
-# seconds. (qontinui-runner#1253)
+# NO `branches:` FILTER, deliberately: it would match the PR's HEAD branch, a
+# name the PR chooses. Stacked PRs are judged like any other
+# (qontinui-runner#1253).
 on:
-  pull_request_target:
-    paths:
-      - '.github/workflows/**'
-      # Composite actions are gate logic too: a gating workflow that delegates a
-      # decision to `uses: ./.github/actions/...` executes that action's shell
-      # inside required contexts. Without this glob a PR touching ONLY an action
-      # would not even trigger this guard.
-      - '.github/actions/**'
-      # Same argument one level out: forbid-untimed-subprocess.yml delegates its
-      # entire verdict to a script in scripts/. A PR that edits ONLY that script
-      # — narrowing BLOCKING_WAITS, loosening the receiver resolver, widening
-      # what suppresses a finding — would not match either glob above, so the
-      # guard would never even run. Listed explicitly rather than globbing
-      # scripts/**, which is full of non-gating tooling. The scope filter in the
-      # job body carries the same path as a `case` arm — a `paths:` entry alone
-      # would trigger the run and then be silently dropped by that filter — and
-      # WHOLE_FILE_GATES names it too, or a non-YAML path can never pass. Add a path
-      # to all three, keeping that table on one line because the suite lifts it as
-      # one: scripts/tests/ci-integrity/test-surface.py section 7 fails when they
-      # disagree, and it compares the globs above the same way.
-      - 'scripts/check_untimed_subprocess.py'
-      # The same argument for ci.yml's `security` job: its `pnpm audit gate` step
-      # delegates its whole verdict to this script, and runs these unit tests
-      # first. A PR that edits only them (dropping an arm, widening the grace
-      # window, deleting the test that pins it) would otherwise stay green here.
-      # NOT listed, deliberately: scripts/pnpm-audit-waivers.json. Adding a
-      # waiver is routine dependency work, not a gate edit, and the script
-      # itself bounds every entry (an expiry at most 30 days out, a GHSA id, a
-      # package and a reason, else the gate fails), so the script is the gate
-      # and the waivers file is data it judges.
-      - 'scripts/ci-pnpm-audit-gate.mjs'
-      - 'scripts/__tests__/ci-pnpm-audit-gate.test.mjs'
+  workflow_run:
+    workflows: [CI Integrity trigger]
+    types: [completed]
 
+# `checks: write` posts the verdict on the PR's head, `pull-requests: write` posts
+# the notice. This token never meets PR code.
 permissions:
   contents: read
+  checks: write
   pull-requests: write
 
-# PR-SCOPED SUPERSESSION (shared hosted-job cap relief, 2026-10-05). A FIRST-
-# attempt `pull_request_target` run joins a per-workflow, per-PR group and cancels the
-# run it supersedes there: a `synchronize` cancels the older head's run, and a
-# `reopened` cancels the same-head run it re-does (coord's ci-abandoned
-# recovery is a close+reopen). Every OTHER run -- whichever of push (main,
-# develop, merge-candidate*/** -- coord's candidate CI), schedule,
-# workflow_dispatch and workflow_run this file has, and EVERY re-run (run_attempt > 1) -- gets a
-# group unique to its run id + attempt, so it is never cancelled, never reaped
-# while pending, and never queues behind anything.
-# The group is ONE expression on purpose: coord models a group template by
-# interpolating only `github.event_name` / `github.ref` and collapsing every
-# other expression to "" (qontinui-coord ci_observer.rs resolve_group_template),
-# and run_is_reaper_at_risk never matches an empty group, so no push run here is
-# modelled as reapable by a land.
-# RESIDUAL: two pushes seconds apart can have
-# their runs CREATED out of order, so the older head's run cancels the newer
-# head's; the next push (or a close+reopen) heals it.
-# Pattern: qontinui-claude-config#1475.
+# One judge at a time per head sha, and never cancelled while it runs (a
+# cancelled one would leave its check `in_progress`). A newer event for the same
+# head waits, so the newest declaration is judged last. GitHub keeps only the
+# newest WAITING run of a group, so runs this job skips stay out of it: a label
+# that means nothing here must not push out a judge that is waiting.
 concurrency:
-  group: ${{ (github.event_name == 'pull_request_target' && github.run_attempt == 1) && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}-{2}', github.workflow, github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && github.run_attempt == 1 }}
+  group: ci-integrity-${{ github.event.workflow_run.head_sha }}-${{ (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'skipped') && 'judge' || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   guard-gating-workflows:
-    name: Guard gating workflows from self-edits
+    # Not the check's name: this job's own row lands on main's head.
+    name: Judge a pull request's gating-workflow edits
+    # The only two runs with nothing to judge: a non-PR event under the trigger's
+    # name, and a trigger run whose job skipped itself.
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'skipped'
+    # GitHub-hosted on purpose: this job holds write scopes and reads PR-supplied
+    # bytes, so it does not run on a persistent, shared fleet machine.
     runs-on: ubuntu-latest
     # Bounded so a malformed head file cannot pin a runner for the repo default
     # (up to 6h): `yaml.safe_load` has no alias-expansion limit, so a ~200-byte
@@ -233,14 +226,122 @@ jobs:
       - name: Verify and record gating-workflow changes
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_PRS: ${{ join(github.event.workflow_run.pull_requests.*.number, ' ') }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
 
-          # Paths under the trigger that are NOT gate logic. Every entry
+          if ! [[ "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The triggering run names no commit sha; nothing can be judged."
+            exit 1
+          fi
+
+          # Post the check as `in_progress` before any logic runs. If this never
+          # succeeds the job is red and the head has no check: not a pass.
+          CHECK_ID=""
+          for attempt in 1 2 3; do
+            if CHECK_ID="$(gh api -X POST "repos/${REPO}/check-runs" \
+                -f name='Guard gating workflows from self-edits' \
+                -f head_sha="${HEAD_SHA}" -f status=in_progress \
+                -f details_url="${RUN_URL}" --jq '.id')" && [[ "${CHECK_ID}" =~ ^[0-9]+$ ]]; then
+              break
+            fi
+            CHECK_ID=""
+            sleep "$((attempt * 5))"
+          done
+          if [ -z "${CHECK_ID}" ]; then
+            echo "::error::Could not create the check run on ${HEAD_SHA}."
+            exit 1
+          fi
+
+          # From here every exit is a verdict. Output goes to a file so the PR's
+          # check can carry it; `finish` prints it to the job log as well.
+          # `success` needs BOTH exit 0 and VERDICT=pass, which only `pass` sets,
+          # so a path that merely falls off the end is a failure.
+          VERDICT=""
+          GUARD_LOG="${RUNNER_TEMP}/guard.log"
+          exec 3>&1 > "${GUARD_LOG}" 2>&1
+          finish() {
+            local rc=$? conclusion=failure title='Undeclared or unverifiable gating change' attempt summary
+            trap - EXIT
+            set +e
+            exec 1>&3 2>&1
+            cat "${GUARD_LOG}"
+            if [ "${rc}" -eq 0 ] && [ "${VERDICT}" = pass ]; then
+              conclusion=success
+              title='CI integrity intact'
+            fi
+            # Indented, so file names from the PR render as text, not as markdown.
+            summary="$(tail -n 200 "${GUARD_LOG}" | tail -c 30000 | sed 's/^/    /')"
+            for attempt in 1 2 3; do
+              if gh api -X PATCH "repos/${REPO}/check-runs/${CHECK_ID}" \
+                  -f status=completed -f conclusion="${conclusion}" \
+                  -f "output[title]=${title}" -f "output[summary]=${summary}" > /dev/null; then
+                echo "Published '${conclusion}' on ${HEAD_SHA}."
+                exit 0
+              fi
+              sleep "$((attempt * 5))"
+            done
+            echo "::error::Could not publish '${conclusion}'; the check on ${HEAD_SHA} stays in_progress."
+            exit 1
+          }
+          trap finish EXIT
+
+          # Which PR is this? A number counts only if that PR's head IS this sha:
+          # `pull_requests` is empty for a fork, and can name a PR of another
+          # repository, or one that has moved on.
+          LISTED="$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '.[].number')"
+          SEEN=" "; OPEN_PRS=""; CLOSED_PRS=""
+          for n in ${RUN_PRS} ${LISTED}; do
+            if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Not a pull request number: refusing to guess."
+              exit 1
+            fi
+            case "${SEEN}" in *" ${n} "*) continue ;; esac
+            SEEN="${SEEN}${n} "
+            ROW="$(gh api "repos/${REPO}/pulls/${n}" --jq '[.head.sha, .base.sha, .state] | join(" ")')"
+            read -r row_head row_base row_state <<< "${ROW}"
+            [ "${row_head}" = "${HEAD_SHA}" ] || continue
+            if [ "${row_state}" = open ]; then
+              OPEN_PRS="${OPEN_PRS}${n} ${row_base}"$'\n'
+            else
+              CLOSED_PRS="${CLOSED_PRS}${n} ${row_base}"$'\n'
+            fi
+          done
+          PRS="${OPEN_PRS:-${CLOSED_PRS}}"
+          # One sha carries one verdict, and each PR has its own base and its own
+          # declaration, so two PRs on one head cannot both be answered here.
+          if [ "$(grep -c . <<< "${PRS}" || true)" -ne 1 ]; then
+            echo "::error::Need exactly one pull request whose head is ${HEAD_SHA}; found:"
+            printf '%s\n' "${PRS:-  none}"
+            echo "None: the PR has moved on, and its new head gets its own check."
+            echo "Several: close all but one, or push a different commit to one of them."
+            exit 1
+          fi
+          read -r PR_NUMBER BASE_SHA <<< "${PRS}"
+          if ! [[ "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not read the base of PR ${PR_NUMBER}."
+            exit 1
+          fi
+          echo "Judging PR ${PR_NUMBER} at ${HEAD_SHA}"
+
+          # The file list, labels and body below are read by PR NUMBER, so they
+          # describe the PR's head at that moment. If it moved meanwhile they are
+          # not this sha's, and this sha gets no pass from them.
+          pass() {
+            local now
+            now="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+            if [ "${now}" != "${HEAD_SHA}" ]; then
+              echo "::error::The PR's head moved while it was judged; the new head gets its own check."
+              exit 1
+            fi
+            VERDICT=pass
+            exit 0
+          }
+
+          # Paths in the scope filter that are NOT gate logic. Every entry
           # needs a justification, because anything listed here is invisible to
           # this guard. Empty is the correct default: a file earns a place only
           # once someone can say why weakening it could not affect a merge.
@@ -289,7 +390,20 @@ jobs:
             exit 1
           fi
 
-          # Scope = the trigger's paths, minus NON_GATING.
+          # Scope = the arms of the `case` below, minus NON_GATING. The two
+          # directory arms take whole directories: workflows, and the composite
+          # actions a gating workflow runs inside required contexts. Each single
+          # file is a script some gate delegates its WHOLE verdict to; a PR that
+          # edits only that script would otherwise stay green here. They are listed
+          # one by one rather than as scripts/*, which is full of non-gating
+          # tooling. Name a new one here AND in WHOLE_FILE_GATES (on its one line,
+          # the suite lifts it as one), or a non-YAML path can never pass:
+          # scripts/tests/ci-integrity/test-surface.py section 7 fails when the two
+          # disagree. NOT listed, deliberately: scripts/pnpm-audit-waivers.json.
+          # Adding a waiver is routine dependency work, and the audit script itself
+          # bounds every entry (an expiry at most 30 days out, a GHSA id, a package
+          # and a reason, else the gate fails), so the script is the gate and the
+          # waivers file is data it judges.
           #
           # NO PIPE into `grep -q` anywhere in this job, deliberately.
           # `printf ... | grep -q` is a silent fail-OPEN under `set -o pipefail`:
@@ -307,8 +421,7 @@ jobs:
             case "${f}" in
               .github/workflows/*|.github/actions/*) ;;
               # The one script that IS a gate: forbid-untimed-subprocess.yml's
-              # whole verdict lives in it. Kept in step with the `paths:`
-              # trigger above — either half alone guards nothing.
+              # whole verdict lives in it.
               scripts/check_untimed_subprocess.py) ;;
               # ci.yml `security`'s pnpm audit gate: its whole verdict, and the
               # unit tests that step runs before it. Same rule as above.
@@ -330,15 +443,15 @@ jobs:
 
           if [ -z "${HIT_PATHS}" ]; then
             echo "No gating workflow modified — CI integrity intact."
-            exit 0
+            pass
           fi
 
           echo "Gating file(s) touched by this PR:"
           printf '%s' "${HIT_PATHS}" | sed 's/^/  - /'
           echo ""
 
-          # The MERGE BASE, not the base-branch tip. `base.sha` is where main was
-          # when the event fired, so a branch merely BEHIND main would report
+          # The MERGE BASE, not the base-branch tip. `base.sha` is a point on the
+          # base branch, so a branch merely BEHIND main would report
           # every job main has added since as "removed" — a false red that also
           # trains agents to write Gate-Removal lines for jobs they never
           # touched, destroying the signal this design depends on.
@@ -354,6 +467,7 @@ jobs:
           export HIT_PATHS MERGE_BASE
           python3 - <<'PY' > "${RUNNER_TEMP}/findings.tsv"
           import base64, hashlib, json, os, subprocess
+          from urllib.parse import quote
 
           # No pip install. PyYAML ships on ubuntu-latest, and installing
           # unpinned third-party code into a job holding `pull-requests: write`
@@ -374,8 +488,10 @@ jobs:
               instead, so the two sides are asymmetric and only this one is
               dangerous. An exception exits non-zero -> red, which is the right
               answer when the truth is unknown."""
+              # Quoted: the path comes from the PR, and an unquoted `?` in a file
+              # name would choose its own `ref`.
               p = subprocess.run(
-                  ["gh", "api", f"repos/{repo}/contents/{path}?ref={ref}", "--jq", ".content"],
+                  ["gh", "api", f"repos/{repo}/contents/{quote(path)}?ref={ref}", "--jq", ".content"],
                   capture_output=True, text=True)
               if p.returncode != 0:
                   err = p.stderr or ""
@@ -1030,8 +1146,8 @@ jobs:
             echo "::error::This PR changes gating workflow(s) without declaring it:"
             printf '%s' "${HIT_PATHS}" | sed 's/^/  - /'
             echo ""
-            echo "Declare it, then RE-RUN this job — applying a label does not"
-            echo "re-trigger this workflow on its own:"
+            echo "Declare it; applying the label or editing the PR body starts a new"
+            echo "judge by itself:"
             # The findings are already computed, so name the declaration that will
             # pass. Printing the weak label for an altered surface only earns a second
             # red (qontinui-runner#2485).
@@ -1101,7 +1217,7 @@ jobs:
                 printf '%s' "${MISSING}"
                 echo ""
               fi
-              echo "Then re-run this job. No operator is involved."
+              echo "Either edit starts a new judge by itself. No operator is involved."
               exit 1
             fi
           fi
@@ -1129,7 +1245,17 @@ jobs:
           } > "${RUNNER_TEMP}/notice.md"
 
           cat "${RUNNER_TEMP}/notice.md" >> "${GITHUB_STEP_SUMMARY}"
-          gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body-file "${RUNNER_TEMP}/notice.md"
+          # One head can be judged many times (each label or body edit), so the
+          # same record is posted once: its digest rides along as a marker.
+          NOTICE_SHA="$(sha256sum < "${RUNNER_TEMP}/notice.md")"
+          MARKER="<!-- ci-integrity ${NOTICE_SHA%% *} -->"
+          POSTED="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')"
+          if ! grep -qF -- "${MARKER}" <<< "${POSTED}"; then
+            printf '\n%s\n' "${MARKER}" >> "${RUNNER_TEMP}/notice.md"
+            gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body-file "${RUNNER_TEMP}/notice.md"
+          fi
 
           echo ""
           echo "Gating change declared, verified and recorded — CI integrity intact."
+          pass

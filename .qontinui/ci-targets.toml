@@ -273,10 +273,11 @@ observes = [
 # ---------------------------------------------------------------------------
 
 [[targets]]
-# ci-integrity (pull_request_target, paths .github/workflows/**,
-# .github/actions/**, scripts/check_untimed_subprocess.py,
-# scripts/ci-pnpm-audit-gate.mjs and its unit tests).
-name = "ci-integrity:guard-gating-workflows"
+# ci-integrity-trigger: unfiltered `pull_request`. It judges nothing itself; its
+# completed run starts ci-integrity.yml (`workflow_run`, the default branch's
+# copy), whose verdict on the PR depends on the paths below, the scope filter in
+# that file's job.
+name = "ci-integrity-trigger"
 observes = [
   ".github/workflows/**",
   ".github/actions/**",

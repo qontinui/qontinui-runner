@@ -794,28 +794,30 @@ eq("a YAML workflow still goes through surface()",
 eq("token() is unchanged for a .py.yml workflow (no new collision)",
    "ci.py#test", token(".github/workflows/ci.py.yml", "test"))
 
-print("\n7. The trigger, the scope filter and WHOLE_FILE_GATES stay in step, and the job around them stays pinned.")
-# A gating path is named more than once, and each name does a different job. The
-# `paths:` trigger decides whether the run fires at all. The scope filter's `case`
-# arm decides whether the run drops the path before scanning it; the workflow says
-# "either half alone guards nothing". WHOLE_FILE_GATES decides whether a non-YAML
-# path is compared or hits the `!PARSE` deadlock section 6 exists for. Each of these
-# fails silently: the guard reports "No gating workflow modified" for a path the
-# filter dropped, and a table entry alone reads as guarded while guarding nothing.
+print("\n7. The scope filter and WHOLE_FILE_GATES stay in step, and the job and its trigger stay pinned.")
+# A gating path is named twice, and each name does a different job. The scope
+# filter's `case` arm decides whether the run drops the path before scanning it.
+# WHOLE_FILE_GATES decides whether a non-YAML path is compared or hits the `!PARSE`
+# deadlock section 6 exists for. Each fails silently: the guard reports "No gating
+# workflow modified" for a path the filter dropped, and a table entry alone reads as
+# guarded while guarding nothing.
 #
-# Agreement between the lists is not enough, so the shape of each is pinned too. An
-# arm that `continue`s, or one placed after the default, drops a path while every
-# list still names it. And a glob reading the same on both sides need not match the
-# same paths, because GitHub's `*` stops at a `/` and the shell's does not. That is
-# why a trigger glob must be `<dir>/**`, which does mean what its arm `<dir>/*` means.
+# Agreement is not enough, so the filter's shape is pinned too. An arm that
+# `continue`s, or one placed after the default, drops a path while both lists still
+# name it. And the directory arms must be exactly GATE_DIRECTORIES: there is no
+# `paths:` list any more to disagree with an arm narrowed to a subdirectory.
 #
-# Agreement and shape still leave the rest of the job open, so its posture is
-# pinned too. The workflow, job and step may carry only the keys they carry now
-# (no `if:`, `continue-on-error`, `shell:`, `defaults` or `BASH_ENV`), and the
-# run block's shell is pinned line for line, its Python by digest. Each of those
-# edits passes the self-guard under an honest `alters-a-gate` declaration, which
-# names the edit but cannot judge it; this suite goes red on it unless the same
-# PR also edits the suite or the pin (see the note at PIN below).
+# That still leaves the rest of the job open, so its posture is pinned too: its
+# `on:`, `permissions:`, `concurrency:` and job `if:` by value, the keys the
+# workflow, job and step may carry (no `continue-on-error`, `shell:`, `defaults` or
+# `BASH_ENV`), and the run block's shell line for line, its Python by digest. Each
+# of those edits passes the self-guard under an honest `alters-a-gate` declaration,
+# which names the edit but cannot judge it; this suite goes red on it unless the
+# same PR also edits the suite or the pin (see the note at PIN below).
+#
+# The trigger workflow (ci-integrity-trigger.yml) is pinned whole. GitHub runs it
+# from the PR's copy, so this cannot stop a PR from starting no judge for ITSELF; it
+# makes a change that would land on main and start none for everyone else go red.
 SCOPE_FILTER_OPEN = 'case "${f}" in'
 # GitHub only runs workflows from the first, and `uses: ./` actions live in the second.
 GATE_DIRECTORIES = {".github/workflows/", ".github/actions/"}
@@ -825,9 +827,6 @@ def gate_lists(wf_text):
     """Every name for a gating path in one workflow's text."""
     doc = yaml.safe_load(wf_text)
     body = doc["jobs"]["guard-gating-workflows"]["steps"][0]["run"].split("\n")
-    # YAML 1.1 parses a bare `on:` key as the boolean True.
-    event = (doc.get(True) or doc.get("on") or {})["pull_request_target"]
-    trigger = event["paths"]
     # Only the scope filter's own `case`. Scanning the whole run block let an empty
     # arm in any other `case` stand in for a removed scope arm (a false green), and
     # let an unrelated empty arm read as scope-filter drift (a false red).
@@ -854,21 +853,14 @@ def gate_lists(wf_text):
     def is_glob(p):
         return any(c in p for c in "*?[")
 
-    plain = [p for p in trigger if not p.startswith("!")]
-    trigger_globs = [p for p in plain if is_glob(p)]
     case_globs = [a for a in arms if is_glob(a)]
     table = next((l.strip() for l in body if l.lstrip().startswith("WHOLE_FILE_GATES = ")), None)
     table = ast.literal_eval(table.split(" = ", 1)[1]) if table else {}
     return {
-        "event_keys": sorted(event),
         "opens": len(opens),
         "shape": shape,
-        "negated": sorted(p for p in trigger if p.startswith("!")),
-        "odd_globs": sorted(p for p in trigger_globs if not re.match(r"^[^*?\[]+/\*\*$", p)),
-        "trigger_exact": sorted(p for p in plain if not is_glob(p)),
-        "trigger_globs": sorted(p.rstrip("*") for p in trigger_globs),
         "case_exact": sorted(a for a in arms if not is_glob(a)),
-        "case_globs": sorted(a.rstrip("*") for a in case_globs),
+        "case_globs": sorted(case_globs),
         "gates": sorted(table),
         "tokens": list(table.values()),
         **guard_posture(doc, body, opens),
@@ -878,13 +870,32 @@ def gate_lists(wf_text):
 # Everything the guard's job may carry. An allowlist rather than a list of
 # forbidden keys, for the reason surface() captures whole mappings: a job-level
 # `if: false` or `continue-on-error: true`, a step `shell:` that drops `-e`, a
-# `defaults.run.shell`, or a `BASH_ENV` in any env mapping each leave the trigger,
-# the scope filter and WHOLE_FILE_GATES in perfect agreement while the guard no
-# longer gates, and the next way to do that is one nobody has named yet.
+# `defaults.run.shell`, or a `BASH_ENV` in any env mapping each leave the scope
+# filter and WHOLE_FILE_GATES in perfect agreement while the guard no longer gates, and the next way to do that is one nobody has named yet.
 GUARD_WF_KEYS = {"name", True, "on", "permissions", "concurrency", "jobs"}
-GUARD_JOB_KEYS = {"name", "runs-on", "timeout-minutes", "steps"}
+GUARD_JOB_KEYS = {"name", "if", "runs-on", "timeout-minutes", "steps"}
 GUARD_STEP_KEYS = {"name", "env", "run"}
-GUARD_STEP_ENV = {"GH_TOKEN", "PR_NUMBER", "REPO", "BASE_SHA", "HEAD_SHA"}
+# By value: every one of these comes from GitHub, none from text a PR writes, and
+# HEAD_SHA is what the verdict is posted on.
+GUARD_STEP_ENV = {
+    "GH_TOKEN": "${{ github.token }}",
+    "REPO": "${{ github.repository }}",
+    "HEAD_SHA": "${{ github.event.workflow_run.head_sha }}",
+    "RUN_PRS": "${{ join(github.event.workflow_run.pull_requests.*.number, ' ') }}",
+    "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+}
+TRIGGER_NAME = "CI Integrity trigger"
+GUARD_ON = {"workflow_run": {"workflows": [TRIGGER_NAME], "types": ["completed"]}}
+GUARD_PERMISSIONS = {"contents": "read", "checks": "write", "pull-requests": "write"}
+# The job's one legitimate condition. A looser one judges runs that carry no PR; a
+# tighter one skips a judgement, and a skipped judge posts no check at all.
+GUARD_IF = ("github.event.workflow_run.event == 'pull_request' && "
+            "github.event.workflow_run.conclusion != 'skipped'")
+GUARD_CONCURRENCY = {
+    "group": "ci-integrity-${{ github.event.workflow_run.head_sha }}-${{ (" + GUARD_IF +
+             ") && 'judge' || github.run_id }}",
+    "cancel-in-progress": False,
+}
 # The run block's heredocs: NON_GATING's data and the embedded Python. Any other
 # `<<WORD` is reported rather than skipped, so a `: $((1<<true))` cannot hide the
 # lines after it from the pin below.
@@ -920,49 +931,55 @@ def guard_posture(doc, body, opens):
     job = doc["jobs"]["guard-gating-workflows"]
     steps = job.get("steps") or [{}]
     return {
+        # YAML 1.1 parses a bare `on:` key as the boolean True.
+        "on": doc.get(True, doc.get("on")),
+        "permissions": doc.get("permissions"),
+        "concurrency": doc.get("concurrency"),
+        "job_if": job.get("if"),
+        "runs_on": job.get("runs-on"),
         "wf_keys": sorted(str(k) for k in doc if k not in GUARD_WF_KEYS),
         "job_keys": sorted(k for k in job if k not in GUARD_JOB_KEYS),
         "steps": len(steps),
         "step_keys": sorted(k for k in steps[0] if k not in GUARD_STEP_KEYS),
-        "step_env": sorted(k for k in (steps[0].get("env") or {}) if k not in GUARD_STEP_ENV),
+        "step_env": steps[0].get("env"),
     }
 
 
-ONLY_PATHS = "the trigger filters on `paths:` alone (no base-branch or `types:` filter)"
+ON = "the guard runs on the completed trigger workflow and nothing else (no `branches:`)"
+PERMISSIONS = "the guard's token holds contents:read, checks:write and pull-requests:write only"
+CONCURRENCY = "judges of one head queue behind each other and are never cancelled"
+JOB_IF = "the guard job's `if:` skips only non-PR and skipped trigger runs"
+RUNS_ON = "the guard job runs on a GitHub-hosted machine"
 ONE_FILTER = "exactly one scope filter was found (else its arms measure nothing)"
 SHAPE = "the scope filter is fall-through arms, then one `*) continue ;;`"
-EXACT_ANY = "the trigger names at least one exact path (else this section is vacuous)"
-COVERS = "the trigger covers every workflow and composite action"
-NEGATED = "the trigger has no `!` entry (NON_GATING is the one exception list)"
-GLOB_FORM = "every trigger glob is `<dir>/**`"
-TRIG_EXACT = "scope-filter exact arms == trigger exact paths"
-TRIG_GLOB = "scope-filter glob arms == trigger globs"
-TABLE_KEYS = "WHOLE_FILE_GATES keys == trigger exact paths"
+EXACT_ANY = "the scope filter names at least one exact path (else this section is vacuous)"
+COVERS = "the scope filter's directory arms are every workflow and composite action"
+TABLE_KEYS = "WHOLE_FILE_GATES keys == scope-filter exact arms"
 TOKENS = "WHOLE_FILE_GATES tokens are distinct"
 WF_KEYS = "the guard's workflow carries only name/on/permissions/concurrency/jobs (no `defaults`, no `env`)"
-JOB_KEYS = "the guard job carries no key beyond name/runs-on/timeout-minutes/steps (no `if`, `continue-on-error`)"
+JOB_KEYS = "the guard job carries no key beyond name/if/runs-on/timeout-minutes/steps (no `continue-on-error`)"
 STEPS = "the guard job is one step (no earlier step can poison GITHUB_ENV)"
 STEP_KEYS = "the guard step carries only name/env/run (no `if`, `continue-on-error`, `shell`)"
-STEP_ENV = "the guard step's env names only the five values it reads (no BASH_ENV)"
+STEP_ENV = "the guard step's env is exactly the five values it reads (no BASH_ENV)"
 # (name, expected, actual) per check. One table, so the live workflow and every
 # mutation below are judged by the same rules.
 LIST_CHECKS = [
-    (ONLY_PATHS, lambda l: ["paths"], lambda l: l["event_keys"]),
+    (ON, lambda l: GUARD_ON, lambda l: l["on"]),
+    (PERMISSIONS, lambda l: GUARD_PERMISSIONS, lambda l: l["permissions"]),
+    (CONCURRENCY, lambda l: GUARD_CONCURRENCY, lambda l: l["concurrency"]),
+    (JOB_IF, lambda l: GUARD_IF, lambda l: l["job_if"]),
+    (RUNS_ON, lambda l: "ubuntu-latest", lambda l: l["runs_on"]),
     (ONE_FILTER, lambda l: 1, lambda l: l["opens"]),
     (SHAPE, lambda l: [], lambda l: l["shape"]),
-    (EXACT_ANY, lambda l: True, lambda l: bool(l["trigger_exact"])),
-    (COVERS, lambda l: [], lambda l: sorted(GATE_DIRECTORIES - set(l["trigger_globs"]))),
-    (NEGATED, lambda l: [], lambda l: l["negated"]),
-    (GLOB_FORM, lambda l: [], lambda l: l["odd_globs"]),
-    (TRIG_EXACT, lambda l: l["trigger_exact"], lambda l: l["case_exact"]),
-    (TRIG_GLOB, lambda l: l["trigger_globs"], lambda l: l["case_globs"]),
-    (TABLE_KEYS, lambda l: l["trigger_exact"], lambda l: l["gates"]),
+    (EXACT_ANY, lambda l: True, lambda l: bool(l["case_exact"])),
+    (COVERS, lambda l: sorted(d + "*" for d in GATE_DIRECTORIES), lambda l: l["case_globs"]),
+    (TABLE_KEYS, lambda l: l["case_exact"], lambda l: l["gates"]),
     (TOKENS, lambda l: len(l["tokens"]), lambda l: len(set(l["tokens"]))),
     (WF_KEYS, lambda l: [], lambda l: l["wf_keys"]),
     (JOB_KEYS, lambda l: [], lambda l: l["job_keys"]),
     (STEPS, lambda l: 1, lambda l: l["steps"]),
     (STEP_KEYS, lambda l: [], lambda l: l["step_keys"]),
-    (STEP_ENV, lambda l: [], lambda l: l["step_env"]),
+    (STEP_ENV, lambda l: GUARD_STEP_ENV, lambda l: l["step_env"]),
 ]
 live_lists = gate_lists(io.open(WF, encoding="utf-8").read())
 for name, want, got in LIST_CHECKS:
@@ -970,10 +987,39 @@ for name, want, got in LIST_CHECKS:
 # From this file, not from WF: a workflow copy passed as argv[1] for mutation
 # testing lives outside the tree, and the scripts it names do not.
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
-# A renamed or deleted script leaves all three lists agreeing on a path that no
-# longer exists: the trigger then never fires for the script that replaced it.
+# A renamed or deleted script leaves both lists agreeing on a path that no longer
+# exists: the script that replaced it is then not looked at.
 eq("every WHOLE_FILE_GATES path exists in the tree", [],
    sorted(p for p in live_lists["gates"] if not os.path.isfile(os.path.join(REPO, p))))
+
+# The trigger workflow, whole. Its `name:` is what the guard's `workflow_run` names,
+# so a rename alone stops every judge; a `paths:` or `branches:` filter, a dropped
+# type or a tighter `if:` stops some of them.
+TRIGGER_IF = (
+    "(github.event.action != 'labeled' && github.event.action != 'unlabeled' && github.event.action != 'edited') || "
+    "startsWith(github.event.label.name, 'ci:gate-change=') || "
+    "(github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.base != null))")
+trigger = yaml.safe_load(io.open(
+    os.path.join(REPO, ".github", "workflows", "ci-integrity-trigger.yml"), encoding="utf-8").read())
+eq("ci-integrity-trigger.yml starts a judge for every PR and does nothing else", {
+    "name": TRIGGER_NAME,
+    "on": {"pull_request": {"types": ["opened", "synchronize", "reopened", "edited", "labeled", "unlabeled"]}},
+    "permissions": {},
+    "jobs": {"start-judge": {
+        "name": "Start the CI Integrity judge",
+        "if": TRIGGER_IF,
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 5,
+        "steps": [{
+            "name": "Nothing to do here",
+            "run": "echo \"ci-integrity.yml judges this pull request from the default branch's copy.\"",
+        }],
+    }},
+}, {("on" if k is True else k): v for k, v in trigger.items()})
+eq("only ci-integrity-trigger.yml carries the name the guard listens for", ["ci-integrity-trigger.yml"],
+   sorted(f for f in os.listdir(os.path.join(REPO, ".github", "workflows")) if f.endswith((".yml", ".yaml"))
+          and (yaml.safe_load(io.open(os.path.join(REPO, ".github", "workflows", f), encoding="utf-8").read())
+               or {}).get("name") == TRIGGER_NAME))
 
 # The run block's shell, pinned line for line in guard-shell.pinned (its comment
 # lines, blank lines and indentation excluded), plus the embedded Python's digest,
@@ -1093,6 +1139,14 @@ for name, edits, fired in [
     ("MERGE_BASE set to the head", [(EXPORT, 'MERGE_BASE="${HEAD_SHA}"\n' + EXPORT)], [SHELL_PIN]),
     ("HIT_PATHS rewritten",
      [(EXPORT, 'HIT_PATHS="$(grep -v ci.yml <<< "${HIT_PATHS}" || true)"\n' + EXPORT)], [SHELL_PIN]),
+    # Around the verdict.
+    ("a pass that nothing earned", [("trap finish EXIT\n", "trap finish EXIT\npass\n")], [SHELL_PIN]),
+    ("`finish` publishes success for any exit",
+     [("conclusion=failure title", "conclusion=success title")], [SHELL_PIN]),
+    ("the verdict goes to another sha",
+     [('-f head_sha="${HEAD_SHA}"', '-f head_sha="${BASE_SHA}"')], [SHELL_PIN]),
+    ("a PR counts without its head being this sha",
+     [('[ "${row_head}" = "${HEAD_SHA}" ] || continue\n', "")], [SHELL_PIN]),
     ("`|| true` on the Python", [(PY_OPEN, PY_OPEN + " || true")], [SHELL_PIN]),
     ("an early `sys.exit(0)` in the Python",
      [("import base64, hashlib, json, os, subprocess\n",
@@ -1111,17 +1165,22 @@ for name, edits, fired in [
 # break these and they stay a statement about the rules.
 LIST_FIXTURE = textwrap.dedent("""\
     on:
-      pull_request_target:
-        paths:
-          - '.github/workflows/**'
-          - '.github/actions/**'
-          # a YAML comment is not an entry
-          - 'scripts/gate.py'
+      workflow_run:
+        workflows: [CI Integrity trigger]
+        types: [completed]
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    concurrency:
+      group: @GROUP@
+      cancel-in-progress: false
     jobs:
       guard-gating-workflows:
+        if: @IF@
+        runs-on: ubuntu-latest
         steps:
-          - env:
-              PR_NUMBER: "1"
+          - env: @ENV@
             run: |
               set -euo pipefail
               read -r -d '' NON_GATING <<'NONGATING' || true
@@ -1150,14 +1209,14 @@ LIST_FIXTURE = textwrap.dedent("""\
               WHOLE_FILE_GATES = {"scripts/gate.py": "gate#file"}
               PY
     """)
+for mark, value in (("@GROUP@", GUARD_CONCURRENCY["group"]), ("@IF@", GUARD_IF),
+                    ("@ENV@", json.dumps(GUARD_STEP_ENV))):
+    LIST_FIXTURE = LIST_FIXTURE.replace(mark, value)
 GLOB_ARM = ".github/workflows/*|.github/actions/*) ;;"
 EXACT_ARM = "scripts/gate.py) ;;"
 DEFAULT_ARM = "*) continue ;;"
-TRIGGER_EXACT = "- 'scripts/gate.py'"
-TRIGGER_ACTIONS = "- '.github/actions/**'"
-TRIGGER_WORKFLOWS = "- '.github/workflows/**'"
 TABLE = 'WHOLE_FILE_GATES = {"scripts/gate.py": "gate#file"}'
-ARM_BREAK, TRIGGER_BREAK = "\n              ", "\n      "
+ARM_BREAK = "\n              "
 
 
 def list_drift(edits):
@@ -1182,63 +1241,54 @@ for name, edits, fired in [
     ("the table gains a path",
      [(TABLE, 'WHOLE_FILE_GATES = {"scripts/gate.py": "gate#file", "x.py": "x#file"}')], [TABLE_KEYS]),
     ("the table loses a path", [(TABLE, "WHOLE_FILE_GATES = {}")], [TABLE_KEYS]),
-    ("the trigger gains an exact path",
-     [(TRIGGER_EXACT, TRIGGER_EXACT + TRIGGER_BREAK + "- 'x.py'")], [TABLE_KEYS, TRIG_EXACT]),
-    ("the exact arm is renamed", [(EXACT_ARM, "scripts/gatee.py) ;;")], [TRIG_EXACT]),
-    ("the exact arm is removed", [(EXACT_ARM, "")], [TRIG_EXACT]),
-    ("an alternation arm adds a path", [(EXACT_ARM, "scripts/gate.py|x.py) ;;")], [TRIG_EXACT]),
+    ("the exact arm is renamed", [(EXACT_ARM, "scripts/gatee.py) ;;")], [TABLE_KEYS]),
+    ("the exact arm is removed", [(EXACT_ARM, "")], [EXACT_ANY, TABLE_KEYS]),
+    ("an alternation arm adds a path", [(EXACT_ARM, "scripts/gate.py|x.py) ;;")], [TABLE_KEYS]),
     ("another `case` cannot stand in for the scope filter's arm",
-     [(EXACT_ARM, ""), ("unrelated.py) ;;", EXACT_ARM)], [TRIG_EXACT]),
+     [(EXACT_ARM, ""), ("unrelated.py) ;;", EXACT_ARM)], [EXACT_ANY, TABLE_KEYS]),
     ("two table paths share a token",
      [(TABLE, 'WHOLE_FILE_GATES = {"scripts/gate.py": "t#file", "x.py": "t#file"}')], [TABLE_KEYS, TOKENS]),
-    ("every exact path is gone from all three lists",
-     [(TRIGGER_EXACT, ""), (EXACT_ARM, ""), (TABLE, "WHOLE_FILE_GATES = {}")], [EXACT_ANY]),
-    # The glob half.
-    ("the trigger gains a glob with no arm",
-     [(TRIGGER_EXACT, TRIGGER_EXACT + TRIGGER_BREAK + "- '.github/scripts/**'")], [TRIG_GLOB]),
+    ("every exact path is gone from both lists",
+     [(EXACT_ARM, ""), (TABLE, "WHOLE_FILE_GATES = {}")], [EXACT_ANY]),
+    # The directory half.
     ("a glob arm is narrowed to a subdirectory",
-     [(GLOB_ARM, ".github/workflows/gates/*|.github/actions/*) ;;")], [TRIG_GLOB]),
-    ("a glob arm is dropped", [(GLOB_ARM, ".github/workflows/*) ;;")], [TRIG_GLOB]),
-    ("a glob arm is added with no trigger",
-     [(GLOB_ARM, ".github/workflows/*|.github/actions/*|docs/*) ;;")], [TRIG_GLOB]),
-    ("both sides narrow to the same subdirectory",
-     [(TRIGGER_ACTIONS, "- '.github/actions/gates/**'"),
-      (GLOB_ARM, ".github/workflows/*|.github/actions/gates/*) ;;")], [COVERS]),
-    ("both sides narrow workflows to the same subdirectory",
-     [(TRIGGER_WORKFLOWS, "- '.github/workflows/gates/**'"),
-      (GLOB_ARM, ".github/workflows/gates/*|.github/actions/*) ;;")], [COVERS]),
-    ("the trigger stops at one directory level", [(TRIGGER_ACTIONS, "- '.github/actions/*'")], [GLOB_FORM]),
-    ("both sides narrow to one extension",
-     [(TRIGGER_ACTIONS, "- '.github/actions/**/*.yml'"),
-      (GLOB_ARM, ".github/workflows/*|.github/actions/**/*.yml) ;;")], [COVERS, GLOB_FORM]),
-    ("a `?` in a trigger entry makes it a glob",
-     [(TRIGGER_EXACT, TRIGGER_EXACT + TRIGGER_BREAK + "- 'scripts/g?te.py'")], [GLOB_FORM, TRIG_GLOB]),
-    ("a `[` in a trigger entry makes it a glob",
-     [(TRIGGER_EXACT, TRIGGER_EXACT + TRIGGER_BREAK + "- 'scripts/g[a]te.py'")], [GLOB_FORM, TRIG_GLOB]),
-    # What narrows the trigger without touching a path. A `!` entry is an exception
-    # list with no justification attached, and the workflow's header records why it
-    # carries no base-branch filter.
-    ("a trigger negation exempts one workflow",
-     [(TRIGGER_EXACT, TRIGGER_EXACT + TRIGGER_BREAK + "- '!.github/workflows/ci.yml'")], [NEGATED]),
-    ("a base-branch filter comes back", [("    paths:\n", "    branches: [main]\n    paths:\n")], [ONLY_PATHS]),
+     [(GLOB_ARM, ".github/workflows/gates/*|.github/actions/*) ;;")], [COVERS]),
+    ("a glob arm is narrowed to one extension",
+     [(GLOB_ARM, ".github/workflows/*|.github/actions/*.yml) ;;")], [COVERS]),
+    ("a glob arm is dropped", [(GLOB_ARM, ".github/workflows/*) ;;")], [COVERS]),
+    ("a glob arm is added", [(GLOB_ARM, ".github/workflows/*|.github/actions/*|docs/*) ;;")], [COVERS]),
+    # What stops or widens the judge without touching a path.
+    ("a head-branch filter on the trigger",
+     [("    types: [completed]\n", "    types: [completed]\n    branches: [main]\n")], [ON]),
+    ("the guard listens for another workflow",
+     [("workflows: [CI Integrity trigger]", "workflows: [CI]")], [ON]),
+    ("`pull_request` joins the triggers", [("on:\n", "on:\n  pull_request: {}\n")], [ON]),
+    ("the token gains a scope", [("contents: read", "contents: write")], [PERMISSIONS]),
+    ("the token loses `checks: write`", [("  checks: write\n", "")], [PERMISSIONS]),
+    ("a newer event cancels a judge in progress",
+     [("cancel-in-progress: false", "cancel-in-progress: true")], [CONCURRENCY]),
+    ("the job moves to a self-hosted machine",
+     [("runs-on: ubuntu-latest", "runs-on: self-hosted")], [RUNS_ON]),
     # Every list agrees in these, and the path is dropped anyway.
     ("a `continue` carve-out of one gate",
      [(GLOB_ARM, ".github/workflows/secret-scan.yml) continue ;;" + ARM_BREAK + GLOB_ARM)], [SHAPE]),
     ("a `continue` carve-out by glob", [(GLOB_ARM, "*.sh) continue ;;" + ARM_BREAK + GLOB_ARM)], [SHAPE]),
     ("the exact arm sits after the default",
-     [(EXACT_ARM, ""), (DEFAULT_ARM, DEFAULT_ARM + ARM_BREAK + EXACT_ARM)], [SHAPE, TRIG_EXACT]),
+     [(EXACT_ARM, ""), (DEFAULT_ARM, DEFAULT_ARM + ARM_BREAK + EXACT_ARM)], [SHAPE, EXACT_ANY, TABLE_KEYS]),
     ("the default moves above every arm",
-     [(DEFAULT_ARM, ""), (GLOB_ARM, DEFAULT_ARM + ARM_BREAK + GLOB_ARM)], [SHAPE, TRIG_EXACT]),
+     [(DEFAULT_ARM, ""), (GLOB_ARM, DEFAULT_ARM + ARM_BREAK + GLOB_ARM)], [SHAPE, EXACT_ANY, TABLE_KEYS]),
     ("the default arm stops dropping paths", [(DEFAULT_ARM, "*) ;;")], [SHAPE]),
     ("the last arm drops only some paths", [(DEFAULT_ARM, "docs/*) continue ;;")], [SHAPE]),
     ("`esac` with a trailing comment still ends the filter", [("  esac\n", "  esac  # scope filter\n")], []),
-    ("an arm this parser cannot read", [(EXACT_ARM, "scripts/gate.py)" + ARM_BREAK + ";;")], [SHAPE, TRIG_EXACT]),
+    ("an arm this parser cannot read", [(EXACT_ARM, "scripts/gate.py)" + ARM_BREAK + ";;")], [SHAPE, EXACT_ANY, TABLE_KEYS]),
     # The filter cannot be found, or found twice: nothing it reports can be trusted.
     ("the scope filter's opening line is reworded",
-     [('case "${f}" in\n', 'case "$f" in\n')], [ONE_FILTER, TRIG_EXACT, TRIG_GLOB]),
+     [('case "${f}" in\n', 'case "$f" in\n')], [ONE_FILTER, EXACT_ANY, COVERS, TABLE_KEYS]),
     ("a second `case` on the same variable", [('case "${OTHER}" in\n', 'case "${f}" in\n')], [ONE_FILTER]),
     # Every list agrees in these too, and the job can no longer fail.
-    ("a job-level `if:`", [("    steps:\n", "    if: ${{ false }}\n    steps:\n")], [JOB_KEYS]),
+    ("the job's `if:` is tightened",
+     [("conclusion != 'skipped'\n    runs-on", "conclusion == 'success'\n    runs-on")], [JOB_IF]),
+    ("the job's `if:` is dropped", [("    if: " + GUARD_IF + "\n", "")], [JOB_IF]),
     ("a job-level `continue-on-error`",
      [("    steps:\n", "    continue-on-error: true\n    steps:\n")], [JOB_KEYS]),
     ("a step-level `continue-on-error`",
@@ -1246,7 +1296,9 @@ for name, edits, fired in [
     ("a step `shell:` that drops -e",
      [("        run: |", "        shell: bash {0}\n        run: |")], [STEP_KEYS]),
     ("a BASH_ENV in the step's env",
-     [('          PR_NUMBER: "1"', '          PR_NUMBER: "1"\n          BASH_ENV: /tmp/x')], [STEP_ENV]),
+     [('- env: {', '- env: {"BASH_ENV": "/tmp/x", ')], [STEP_ENV]),
+    ("the verdict's sha comes from somewhere else",
+     [('github.event.workflow_run.head_sha }}", "RUN_PRS', 'github.sha }}", "RUN_PRS')], [STEP_ENV]),
     ("workflow `defaults` set the shell",
      [("jobs:\n", "defaults:\n  run:\n    shell: sh\njobs:\n")], [WF_KEYS]),
     ("a second step joins the job",
