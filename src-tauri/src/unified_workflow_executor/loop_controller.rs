@@ -36,9 +36,8 @@ use super::states::UnifiedWorkflowState;
 use super::types::{
     step_execution_to_record, AgenticOutcome, LoopConfig, LoopResult, PhaseResult, SweepResult,
 };
-use crate::step_executor::get_parent_task_id;
+use crate::step_executor::{get_parent_task_id, start_a11y_run};
 use crate::str_utils::truncate_str;
-use qontinui_runner_lib::accessibility::connections::{A11yConnections, Owner};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 /// The main loop controller for unified workflows.
@@ -199,13 +198,19 @@ impl LoopController {
             .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>()
             .map(|s| s.inner().clone());
         let execution_id = config.execution_id.clone();
-        // The phase executors share one accessibility connection, and they
-        // outlive the run. This ends it however the run is left: return, error,
-        // panic, or a cancel that drops this future.
-        let _end_a11y = self
-            .app_handle
-            .try_state::<A11yConnections>()
-            .map(|connections| connections.end_on_drop(Owner::Run(execution_id.clone())));
+        // One accessibility connection for all phases of this run and no other,
+        // not even a resumed one with the same execution id. The scope ends it
+        // however the run is left: return, error, panic, or a cancel that drops
+        // this future.
+        let a11y = start_a11y_run(&self.app_handle);
+        let a11y_connection = a11y.as_ref().map(|run| run.connection());
+        self.setup_executor.set_a11y(a11y_connection.clone());
+        if let Some(ve) = Arc::get_mut(&mut self.verification_executor) {
+            ve.set_a11y(a11y_connection.clone());
+        } else {
+            warn!("verification executor is shared; it does not get the run's accessibility connection");
+        }
+        self.completion_executor.set_a11y(a11y_connection);
         if let Some(reg) = registrar.as_deref() {
             // The run's tenant follows its project's workspace + repo
             // (plan 2026-09-20 Phase 5); no project path is today's answer.

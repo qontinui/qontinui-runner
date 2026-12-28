@@ -42,6 +42,7 @@ pub mod query;
 pub mod ref_manager;
 pub mod traits;
 
+use anyhow::Context;
 use tracing::{debug, info, warn};
 
 use self::adapters::create_platform_adapter;
@@ -87,8 +88,15 @@ pub struct AccessibilityManager {
     /// The adapter may then still hold the previous target.
     unsettled: bool,
 
-    /// What the last successful connect was pointed at.
+    /// What the last successful connect was pointed at. Stays after a
+    /// disconnect.
     target: Option<ConnectionTarget>,
+
+    /// What the last connect was asked for, also if it failed.
+    requested: Option<ConnectionTarget>,
+
+    /// See [`Self::has_moved`].
+    moved: bool,
 
     /// Process of the window this manager last connected to. Used for the
     /// `jabswitch -enable` hint when a Java window reads as empty.
@@ -99,7 +107,12 @@ pub struct AccessibilityManager {
 impl AccessibilityManager {
     /// Create a new AccessibilityManager with default configuration.
     pub fn new() -> Self {
-        let mut manager = Self::with_adapter(create_platform_adapter());
+        Self::saving_refs(create_platform_adapter())
+    }
+
+    /// Create a manager around an explicit adapter that saves its refs to disk.
+    pub(crate) fn saving_refs(native_adapter: Box<dyn PlatformAdapter>) -> Self {
+        let mut manager = Self::with_adapter(native_adapter);
         if let Some(qontinui_dir) = crate::ambient::qontinui_dir() {
             manager
                 .ref_manager
@@ -125,6 +138,8 @@ impl AccessibilityManager {
             event_forwarder: None,
             unsettled: false,
             target: None,
+            requested: None,
+            moved: false,
             #[cfg(windows)]
             target_pid: None,
         }
@@ -142,9 +157,13 @@ impl AccessibilityManager {
         // Drop the previous connection's forwarder first: if this reconnect
         // fails, no stale forwarder may keep `has_native_events` true.
         self.stop_event_forwarding();
-        let connected = target.clone();
-        self.connect_adapter(target, timeout_ms).await?;
-        self.target = Some(connected);
+        self.requested = Some(target.clone());
+        self.connect_adapter(target.clone(), timeout_ms).await?;
+        self.moved |= self
+            .target
+            .as_ref()
+            .is_some_and(|previous| !previous.is_same_as(&target));
+        self.target = Some(target);
 
         let _ = self.event_tx.send(A11yEvent::ConnectionChanged {
             connected: true,
@@ -166,6 +185,7 @@ impl AccessibilityManager {
         timeout_ms: u64,
     ) -> anyhow::Result<()> {
         self.unsettled = true;
+        self.requested = Some(target.clone());
         self.cache.clear().await;
         self.ref_manager.reset();
         if self.native_adapter.is_connected() {
@@ -182,20 +202,33 @@ impl AccessibilityManager {
         Ok(())
     }
 
-    /// Be connected to `target`: does nothing if that is the current target, so
-    /// the last tree and its refs stay, and moves there otherwise.
-    pub async fn ensure_connected(
+    /// Capture `target`, moving there unless it is the current one.
+    ///
+    /// The current one can be gone without the adapter knowing, for example
+    /// after the application restarted. So if that capture fails, connect to
+    /// `target` anew and capture once more.
+    pub async fn capture_target(
         &mut self,
         target: ConnectionTarget,
         timeout_ms: u64,
-    ) -> anyhow::Result<()> {
+        max_depth: Option<u32>,
+        include_hidden: bool,
+    ) -> anyhow::Result<UnifiedSnapshot> {
         let is_there = self
             .connected_target()
             .is_some_and(|current| current.is_same_as(&target));
         if is_there {
-            return Ok(());
+            match self.capture(max_depth, include_hidden).await {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(e) => info!("Connecting to {} again, its capture failed: {}", target, e),
+            }
         }
-        self.move_to(target, timeout_ms).await
+        self.move_to(target, timeout_ms)
+            .await
+            .context("Failed to connect to accessibility source")?;
+        self.capture(max_depth, include_hidden)
+            .await
+            .context("Capture failed")
     }
 
     /// Point the adapter that can read `target` at it.
@@ -341,7 +374,6 @@ impl AccessibilityManager {
         }
 
         self.native_adapter.disconnect().await?;
-        self.target = None;
         self.cache.clear().await;
         self.ref_manager.reset();
 
@@ -362,6 +394,18 @@ impl AccessibilityManager {
     /// What this manager is connected to, if it is.
     pub fn connected_target(&self) -> Option<&ConnectionTarget> {
         self.target.as_ref().filter(|_| self.is_connected())
+    }
+
+    /// The target last asked for, also if it could not be reached.
+    pub fn requested_target(&self) -> Option<&ConnectionTarget> {
+        self.requested.as_ref()
+    }
+
+    /// Whether this manager was connected to more than one target. A ref alone
+    /// then does not tell which target it was read from: every capture numbers
+    /// its refs from the start.
+    pub fn has_moved(&self) -> bool {
+        self.moved
     }
 
     /// Capture the accessibility tree, assign refs, and update the cache.

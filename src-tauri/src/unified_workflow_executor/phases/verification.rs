@@ -15,6 +15,7 @@ use crate::step_registry::{StepEventKind, StepEventLogger};
 use crate::step_types::StepType;
 use crate::workflow_state::{in_stage, CheckpointManager, StepCheckpoint};
 use crate::AppState;
+use qontinui_runner_lib::accessibility::connections::RunConnection;
 
 use super::super::phase_helpers::{
     clear_console_errors, fetch_browser_events_from_ui_bridge, fetch_console_errors_from_ui_bridge,
@@ -74,6 +75,11 @@ impl VerificationExecutor {
     /// Set the task run ID on the inner step executor for database logging.
     pub fn set_task_run_id(&mut self, task_run_id: String) {
         self.executor.set_task_run_id(task_run_id);
+    }
+
+    /// Share the run's accessibility connection with the inner step executor.
+    pub fn set_a11y(&mut self, a11y: Option<RunConnection>) {
+        self.executor.set_a11y(a11y);
     }
 
     /// Set the workflow's account pick, propagated like the task run id.

@@ -15,7 +15,7 @@
 use crate::error::AppError;
 use crate::event_system::AppEvent;
 use crate::settings::{self, AccessibilitySettings};
-use qontinui_runner_lib::accessibility::connections::{A11yConnections, ConnectionLease, Owner};
+use qontinui_runner_lib::accessibility::connections::{A11yConnections, ConnectionLease};
 use qontinui_runner_lib::accessibility::model::UnifiedRole;
 use qontinui_runner_lib::accessibility::traits::ConnectionTarget;
 use qontinui_runner_lib::accessibility::AccessibilityManager;
@@ -250,11 +250,7 @@ pub fn check_chrome_available() -> Result<CommandResponse, String> {
 // Native Accessibility Manager Commands
 // ============================================================================
 
-/// The Explorer's connection. Requests over HTTP and workflow runs have others.
-fn explorer(connections: &A11yConnections) -> ConnectionLease {
-    connections.lease_owner(&Owner::Explorer)
-}
-
+/// The manager of the Explorer's connection.
 async fn manager(
     lease: &ConnectionLease,
 ) -> Result<MutexGuard<'_, AccessibilityManager>, AppError> {
@@ -271,7 +267,7 @@ pub(crate) async fn connect_explorer(
 ) -> Result<&'static str, AppError> {
     let target =
         ConnectionTarget::parse(target).map_err(|e| AppError::ValidationError(e.to_string()))?;
-    let lease = explorer(connections);
+    let lease = connections.explorer();
     let mut mgr = manager(&lease).await?;
     mgr.move_to(target, 30_000)
         .await
@@ -329,7 +325,7 @@ async fn a11y_capture_impl<R: Runtime>(
 
     let start = std::time::Instant::now();
 
-    let lease = explorer(connections);
+    let lease = connections.explorer();
     let mut mgr = manager(&lease).await?;
     let snapshot = mgr
         .capture(max_depth, include_hidden)
@@ -372,7 +368,7 @@ async fn a11y_query_impl(
     interactive_only: bool,
     connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
-    let lease = explorer(connections);
+    let lease = connections.explorer();
     let mgr = manager(&lease).await?;
 
     let snapshot = mgr
@@ -445,7 +441,7 @@ async fn a11y_click_impl(
     connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!("a11y_click: ref_id={}", ref_id);
-    let lease = explorer(connections);
+    let lease = connections.explorer();
     let mgr = manager(&lease).await?;
     let result = mgr
         .click(&ref_id)
@@ -478,7 +474,7 @@ async fn a11y_type_text_impl(
         "a11y_type_text: ref_id={}, clear_first={}",
         ref_id, clear_first
     );
-    let lease = explorer(connections);
+    let lease = connections.explorer();
     let mgr = manager(&lease).await?;
     let result = mgr
         .type_text(&ref_id, &text, clear_first)
@@ -508,7 +504,7 @@ async fn a11y_focus_impl(
     connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!("a11y_focus: ref_id={}", ref_id);
-    let lease = explorer(connections);
+    let lease = connections.explorer();
     let mgr = manager(&lease).await?;
     let result = mgr
         .focus(&ref_id)
@@ -537,7 +533,7 @@ pub async fn a11y_ai_context(
     interactive_only: bool,
     connections: tauri::State<'_, A11yConnections>,
 ) -> Result<String, String> {
-    let lease = explorer(&connections);
+    let lease = connections.explorer();
     let mgr = manager(&lease).await.map_err(String::from)?;
     let max = max_elements.unwrap_or(100);
     Ok(mgr.to_ai_context(max, interactive_only).await)
@@ -549,7 +545,7 @@ async fn a11y_disconnect_impl(
 ) -> Result<serde_json::Value, AppError> {
     info!("a11y_disconnect");
     connections
-        .close_owner(&Owner::Explorer)
+        .close_explorer()
         .await
         .map_err(|e| AppError::CommunicationError(format!("Disconnect failed: {}", e)))?;
 
