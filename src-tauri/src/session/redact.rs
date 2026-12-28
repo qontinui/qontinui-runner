@@ -31,18 +31,27 @@ static SECRET_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// Loopback-credential sweep: the runner's own credential headers
-/// (`X-Coord-…` / `X-Qontinui-…` `-Key`, `-Token` and `-Proof`,
-/// `X-UI-Bridge-Auth` and `-Tab-Key`) and `QONTINUI_…` `KEY` / `NONCE`
-/// environment variables, most of which [`SECRET_RE`] has no word for. Covers
-/// header lines, `NAME=value`, JSON at any escape depth, quoted call arguments,
-/// indexed assignment, and a `${VAR:-default}` reference's default. The
-/// minimum-length bound keeps placeholders and prose unmasked. A bare value
-/// printed with no name beside it is not catchable here.
+/// (`X-Coord-…` / `X-Qontinui-…` `-Key`, `-Token`, `-Proof` and `-Secret`,
+/// `X-UI-Bridge-Auth` and `-Tab-Key`, `X-Device-Machine-Key`) and
+/// `COORD_PROXY_KEY` / `QONTINUI_…` credential environment variables, most of
+/// which [`SECRET_RE`] has no word for or misses behind an escaped quote.
+/// Covers header lines, `NAME=value`, JSON at any escape depth, quoted call
+/// arguments, indexed assignment, and a `${VAR:-default}` reference's default.
+///
+/// The name has no leading `\b`: raw transcript JSONL spells a line break as
+/// `\` + `n`, and that `n` is a word character sitting right before the name.
+///
+/// The minimum-length bound keeps short or bracketed placeholders unmasked; a
+/// longer word after `name:` is masked, which is the safe direction. Not caught:
+/// a bare value with no name beside it, a `{"name": …, "value": …}` pair, a
+/// colour code between name and value, and a value cut from its name by a PTY
+/// read boundary.
 static PROXY_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(concat!(
-        r#"(?i)\b(x-(?:coord|qontinui)-[a-z0-9-]*(?:key|token|proof)|x-ui-bridge-(?:auth|tab-key)"#,
-        r#"|qontinui_[a-z0-9_]*(?:key|nonce)[a-z0-9_]*)"#,
-        r#"((?:(?:\\*["'])?\]?\s*[:=]\s*(?:\\*["'])?|\\*["']\s*,\s*\\*["'])(?:\$\{[a-z0-9_]+:-)?)"#,
+        r#"(?i)(x-(?:coord|qontinui)-[a-z0-9-]*(?:key|token|proof|secret)"#,
+        r#"|x-ui-bridge-(?:auth|tab-key)|x-device-machine-key|coord_proxy_key"#,
+        r#"|qontinui_[a-z0-9_]*(?:key|token|secret|password|nonce(?:_[a-z0-9_]+)?))"#,
+        r#"((?:(?:\\*["'])?\]?\s*(?:=>|[:=])\s*(?:\$?\\*["'])?|\\*["']\s*,\s*\\*["'])(?:\$\{[a-z0-9_]+:-)?)"#,
         r#"([A-Za-z0-9._~+/=-]{8,})"#,
     ))
     .expect("proxy header redaction regex is a valid literal")
@@ -514,6 +523,9 @@ mod tests {
             "QONTINUI_PERMREQ_KEY",
             "QONTINUI_PERMREQ_NONCE",
             "QONTINUI_RUNNER_LOOPBACK_KEY",
+            "QONTINUI_COORD_MCP_NONCE_ABC123",
+            "X-Device-Machine-Key",
+            "COORD_PROXY_KEY",
         ] {
             for (before, after) in [
                 (format!("curl -H '{name}: "), "' http://127.0.0.1:9876"),
@@ -523,12 +535,42 @@ mod tests {
                 (format!("{name}="), "\nPATH=/usr/bin"),
                 (format!("(\"{name}\", \""), "\")"),
                 (format!("$h['{name}'] = '"), "'"),
+                (format!("\"{name}\" => \""), "\""),
+                (format!("{name}=$'"), "'"),
+                // A word character directly before the name.
+                (format!("PATH=/bin\\n{name}="), "\\nHOME=/x"),
+                (format!("Host: a\\r\\n{name}: "), "\\r\\n"),
+                (format!("a\\t{name}: "), "\\t"),
+                (format!("\x1b[1m{name}: "), "\x1b[0m"),
+                (format!("curl -H{name}:"), " http://127.0.0.1:9876"),
                 (format!("\"{name}\": \"${{SOME_VAR_1:-"), "}\""),
             ] {
                 let input = format!("{before}{value}{after}");
                 let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
                 assert_eq!(out, format!("{before}{MASK}{after}"));
             }
+        }
+    }
+
+    #[test]
+    fn redacts_credential_names_behind_escaped_quotes() {
+        let value = ["01234567", "89abcdef"].concat().repeat(2);
+        for name in ["X-Coord-Admin-Secret", "QONTINUI_SAMPLE_TOKEN"] {
+            let input = format!("{{\\\"{name}\\\":\\\"{value}\\\"}}");
+            let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
+            assert_eq!(out, format!("{{\\\"{name}\\\":\\\"{MASK}\\\"}}"));
+        }
+    }
+
+    #[test]
+    fn short_values_and_non_credential_names_are_not_masked() {
+        for input in [
+            "X-Coord-Mcp-Proxy-Key: abc1234",
+            "QONTINUI_KEYBOARD_DELAY=disabled",
+            "QONTINUI_DISABLE_KEYCHAIN=true_value",
+            "qontinui_key_path = /home/u/key.txt",
+        ] {
+            assert_eq!(redact_secrets(input.as_bytes()), input.as_bytes());
         }
     }
 
